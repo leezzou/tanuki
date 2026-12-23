@@ -6,6 +6,9 @@ import { chmod, mkdtemp, mkdir, rm, symlink, writeFile, readdir, readFile } from
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { EventEmitter } from 'node:events'
+import { createRequire } from 'node:module'
+import { runInNewContext } from 'node:vm'
 
 const run = promisify(execFile)
 const helper = fileURLToPath(new URL('../app/src/main/assets/remote/managed-dsh.cjs', import.meta.url))
@@ -78,4 +81,32 @@ test('拒绝符号链接目录和未知操作', async t => {
   await symlink(join(home, 'elsewhere'), join(home, '.tanuki-remote'))
   assert.equal(await exec('start'), 'ERROR directory')
   assert.equal(await exec('restart'), 'ERROR request')
+})
+
+test('托管进程在接入后、查询送达前退出也会应答', async () => {
+  // 确定性复现客户端已连上但 GET 仅收到首字节时的退出，避免依赖调度速度。
+  const localRequire = createRequire(import.meta.url)
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+  let accept
+  const server = Object.assign(new EventEmitter(), {
+    listen(_, ready) { ready() },
+    close() {}
+  })
+  const require = name => {
+    if (name === 'node:child_process') return { spawn: () => child }
+    if (name === 'node:net') return { createServer(callback) { accept = callback; return server } }
+    return localRequire(name)
+  }
+  const supervise = runInNewContext(script.toString().replace(/\nmain\(\)\s*$/, '\nsupervise'),
+    { require, setTimeout, clearTimeout })
+  supervise('/synthetic')
+  const replies = []
+  const client = Object.assign(new EventEmitter(), {
+    setTimeout() {}, pause() {}, end(message) { replies.push(message) }
+  })
+  accept(client)
+  client.emit('data', Buffer.from('G'))
+  child.emit('close', 1)
+  client.emit('data', Buffer.from('ET\n'))
+  assert.deepEqual(replies, ['ERROR startup\n'])
 })

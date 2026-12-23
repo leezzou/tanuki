@@ -12,7 +12,7 @@ function supervise(path) {
   const net = require('node:net')
   const id = require('node:crypto').randomBytes(16).toString('hex')
   const clients = new Set()
-  let instance, reply, stopping = false
+  let instance, reply, stopping = false, finished = false
   const server = net.createServer(socket => {
     socket.on('error', () => socket.destroy())
     socket.setTimeout(95000, () => socket.destroy())
@@ -23,6 +23,8 @@ function supervise(path) {
       if (input.length > 64) return socket.destroy()
       if (!input.includes('\n')) return
       socket.pause()
+      // close 停止接收新连接，但已接入的套接字仍可能在子进程退出后才交付完整请求。
+      if (finished) return socket.end(input === 'GET\n' ? 'ERROR startup\n' : 'ERROR stale\n')
       if (input === 'GET\n') {
         if (stopping) return socket.end('ERROR stopping\n')
         if (reply) return socket.end(reply)
@@ -39,6 +41,7 @@ function supervise(path) {
     })
   })
   function shutdown() {
+    finished = true
     server.close()
     for (const client of clients) client.end(stopping ? 'STOPPED\n' : 'ERROR startup\n')
     clients.clear()

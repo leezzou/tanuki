@@ -31,10 +31,12 @@
 |---|---|---|
 | `bash scripts/verify-flutter.sh` | SDK、格式、分析和 33 项控件测试通过 | 终端小窗 700×180、按键及切换，五帧键盘动画只上报一次，2,000 条历史按需渲染 |
 | `./gradlew -I scripts/douya-preview.init.gradle -PtestBuildType=debug :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug` | 离线依赖、指定 0.1.23 / 28，JVM 1,602 项通过，lint 0 错误、129 警告、2 提示 | Lint 将 Play 的 ExpiredTargetSdkVersion 单项降为警告。首次集成构建的 FlutterChatIntegrationTest 少传 agentReady 已修复 |
-| `python3 -B scripts/test-*.py` 与 Node、协议检查 | 只运行[测试现状](../TEST-REPORT.md)列明的 10 组 Python、3 组 Node 和 2 组协议检查，186 + 19 项通过 | 依赖与安装回归含合成失败、乱序、符号链接和 SHA 校验，不代表真实上游永远可用 |
+| `python3 -B scripts/test-*.py` 与 Node、协议检查 | 只运行[测试现状](../TEST-REPORT.md)列明的 10 组 Python、3 组 Node 和 2 组协议检查，186 + 20 项通过 | 依赖与安装回归含合成失败、乱序、符号链接和 SHA 校验，不代表真实上游永远可用 |
 | `adb -s emulator-5582 shell am instrument -w -e douyaFixture isolated -e douyaAgents prepared -e class …` | 17 项通过。StableNavigationTest 验证逐帧导航避让，SetupPresentationTest 验证官网返回，FlutterChatIntegrationTest 验证真实 Flutter 纹理和合成聊天页、选择器、无服务终端页。LocalEnginesTest 验证 Direct 和 tawcroot 无回退启动、DSH HTTP 就绪、node-pty 输入和窗口大小、Direct 同步子命令、PRoot、自带安装器与四个适配器的真实初始化。SpeechCallTest 和 SpeechAudioPipeTest 通过 | Android 14，Pixel_7_API_34_arm64 临时数据。第一次选择 Flutter 测试方法误匹配 0 项，未计入。只在独立且已预置四个 Agent 的环境选择对应方法 |
 | 本机回环 JSch 与 Paramiko、真实 npm 及独立 HOME | 自装 ACP 不依赖 Node、无 Node、缺少命令、安装 Codex、复查成功 | 仅测试身份，未使用用户的电脑或凭据 |
-| `./gradlew -I scripts/workspace-verification.init.gradle -PdevelopmentReleaseSigning=true :app:assembleModernRelease` | 开发签名 APK 24,177,960 字节，SHA-256 `f2539833ec1a7fb4dacf3f8e9e839a668801632558123753de1b3e334c4a447f`。核对 ARM64、不可调试、证书、八个 Direct 文件、预加载脚本及 ACP 安装器。用 adb install -r 从 0.1.22 / 27 原渠道覆盖升级到 0.1.23 / 28，包名、证书和首次安装时间一致，启动成功。旧版是干净的隔离安装，未验证真实老工作区 | 开发签名。未用真实账号及生产签名 |
+| `./gradlew -I scripts/workspace-verification.init.gradle -PdevelopmentReleaseSigning=true :app:assembleModernRelease` | 开发签名 APK 24,178,060 字节，SHA-256 `413e760007bf37938370256d8b54df40a6a21e4d08e32e7a7318bfbad89a7f9f`。核对 ARM64、不可调试、证书、八个 Direct 文件、预加载脚本及 ACP 安装器。用 adb install -r 从 0.1.22 / 27 原渠道覆盖升级到 0.1.23 / 28，包名、证书和首次安装时间一致，启动成功。旧版是干净的隔离安装，未验证真实老工作区 | 开发签名。未用真实账号及生产签名 |
+
+PR #114 首轮托管启动用例在 Linux CI 超时。对 `assets/remote/managed-dsh.cjs` 补充子进程关闭后的请求处理，在 `scripts/test-managed-remote.mjs` 复现半条查询与退出交错。修复后四项测试连续十轮通过。重新构建 APK，运行 Android 构建、JVM 和 lint 任务，JVM 沿用未变输入的测试结果；再从 0.1.22 升级和冷启动。除托管脚本与构建时的版本控制元数据外分发内容相同。设备仪器和 Flutter 结果来自托管修复前的同轮验证，未重复执行。
 
 ## 未完成与暂停项
 
