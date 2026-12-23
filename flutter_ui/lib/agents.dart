@@ -44,18 +44,20 @@ String _setupLabel(Wire row, String command) {
 }
 
 Future<void> chooseAgent(BuildContext context, ChatModel chat) async {
-  final target = (chat.id, chat.text('host'), chat.has('sshOnly'));
+  (String, String, bool, bool) currentTarget() =>
+      (chat.id, chat.text('host'), chat.has('sshOnly'), chat.has('remote'));
+  final target = currentTarget();
   // 即使切回同名主机，也不能继续执行旧弹窗里的操作。
   var changed = false;
   void observe() {
-    if (target != (chat.id, chat.text('host'), chat.has('sshOnly')))
-      changed = true;
+    if (target != currentTarget()) changed = true;
   }
 
   chat.addListener(observe);
   try {
     final result = await showModalBottomSheet<String>(
       context: context,
+      sheetAnimationStyle: panelMotion(context),
       showDragHandle: true,
       isScrollControlled: true,
       constraints: BoxConstraints(
@@ -89,11 +91,29 @@ class _AgentPickerState extends State<_AgentPicker> {
       chat.has('agentBusy') ||
       sending ||
       chat.rows('agentSetup').any(_inProgress);
-  String get host => chat.text('host').isNotEmpty
-      ? chat.text('host')
-      : chat.has('sshOnly')
-      ? '当前 SSH 主机'
-      : '本机';
+  bool get remote => chat.has('remote') || chat.has('sshOnly');
+  String get host => _hostLabel(chat);
+
+  // 仅请求宿主打开系统浏览器。登录结果、取消确认都由宿主回传。
+  Future<void> login({bool cancel = false}) async {
+    if (remote ||
+        !widget.current() ||
+        sending ||
+        !chat
+            .rows('agentSetup')
+            .any(
+              (row) => row['program'] == 'CODEX' && row['state'] == 'INSTALLED',
+            ) ||
+        cancel != (chat.text('codexLogin') == 'pending'))
+      return;
+    if (!cancel && (!_agentReady(chat) || busy)) return;
+    setState(() => sending = true);
+    try {
+      await chat.action(cancel ? 'cancelCodexLogin' : 'loginCodex');
+    } finally {
+      if (mounted) setState(() => sending = false);
+    }
+  }
 
   Future<void> setup(String program, String label, [String? package]) async {
     bool valid() => mounted && widget.current() && _agentReady(chat) && !busy;
@@ -102,6 +122,7 @@ class _AgentPickerState extends State<_AgentPicker> {
       final name = host;
       final confirmed = await showDialog<bool>(
         context: context,
+        animationStyle: panelMotion(context),
         builder: (ctx) => AlertDialog(
           title: Text('安装 $label？'),
           scrollable: true,
@@ -118,7 +139,11 @@ class _AgentPickerState extends State<_AgentPicker> {
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
               ),
               const SizedBox(height: 12),
-              Text('安装后仍需在该主机上按 $label 的指引登录。请勿在对话中发送凭证。'),
+              Text(
+                !remote && program == 'CODEX'
+                    ? '安装后可用 ChatGPT 登录。请勿在对话中发送凭证。'
+                    : '安装后需在「$host」上登录。请勿在对话中发送凭证。',
+              ),
             ],
           ),
           actions: [
@@ -167,16 +192,27 @@ class _AgentPickerState extends State<_AgentPicker> {
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
         children: [
           Text('选择 Agent', style: Theme.of(ctx).textTheme.titleLarge),
-          const SizedBox(height: 8),
-          Text(
-            chat.has('agentBusy')
-                ? '本机环境正在维护，请稍后再试。'
-                : ready
-                ? '在「$host」上运行。点名称新建会话，安装后仍需登录。'
-                : '先准备本机运行环境，也可以通过 SSH 连接电脑。',
-            style: TextStyle(color: colors.onSurfaceVariant),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Icon(
+                remote ? Icons.dns_outlined : Icons.phone_android_rounded,
+                size: 16,
+                color: colors.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  host,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+              ),
+              if (chat.has('agentBusy')) const Text('维护中'),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           if (!ssh)
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -210,8 +246,8 @@ class _AgentPickerState extends State<_AgentPicker> {
           ),
           if (ready)
             Text(
-              '外部 Agent 使用主机权限。切换主机或退出应用后，临时会话将断开。',
-              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+              'Agent 使用所在设备的权限。切换主机或退出后，临时会话断开。',
+              style: Theme.of(ctx).textTheme.bodySmall,
             ),
         ],
       );
@@ -231,7 +267,10 @@ class _AgentPickerState extends State<_AgentPicker> {
     final active = _inProgress(state);
     final installed = state['state'] == 'INSTALLED';
     final ok = installed || state['state'] == 'AVAILABLE';
-    final launch = locked || state['state'] == 'MISSING'
+    final localCodex = program == 'CODEX' && !remote;
+    final auth = chat.text('codexLogin');
+    final waiting = localCodex && installed && auth == 'pending';
+    final launch = locked || waiting || state['state'] == 'MISSING'
         ? null
         : () => Navigator.pop(ctx, program);
     return Column(
@@ -248,7 +287,9 @@ class _AgentPickerState extends State<_AgentPicker> {
                     children: [
                       Text(label, style: Theme.of(ctx).textTheme.titleMedium),
                       Text(
-                        _setupLabel(state, command),
+                        localCodex && state['state'] == 'AVAILABLE'
+                            ? '检测到外部命令，安装内置版后可用 ChatGPT 登录'
+                            : _setupLabel(state, command),
                         style: TextStyle(
                           fontSize: 13,
                           color: ok || active
@@ -266,13 +307,13 @@ class _AgentPickerState extends State<_AgentPicker> {
             IconButton(
               tooltip: '检测 $label',
               icon: const Icon(Icons.manage_search_rounded),
-              onPressed: locked ? null : () => setup(program, label),
+              onPressed: locked || waiting ? null : () => setup(program, label),
             ),
             if (package != null && !installed)
               Tooltip(
                 message: '安装 $label',
                 child: TextButton(
-                  onPressed: locked
+                  onPressed: locked || waiting
                       ? null
                       : () => setup(program, label, package),
                   child: const Text('安装'),
@@ -286,6 +327,51 @@ class _AgentPickerState extends State<_AgentPicker> {
           height: 2,
           child: active ? const LinearProgressIndicator() : null,
         ),
+        if (localCodex && installed)
+          Container(
+            decoration: BoxDecoration(
+              color: colors.primaryContainer,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Row(
+              children: [
+                Icon(
+                  auth == 'success'
+                      ? Icons.check_circle_outline
+                      : Icons.account_circle_outlined,
+                  color: colors.primary,
+                  size: 19,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    switch (auth) {
+                      'success' => '已登录',
+                      'pending' => '等待浏览器登录',
+                      'failed' => '登录未完成',
+                      _ => '账号',
+                    },
+                    style: Theme.of(
+                      ctx,
+                    ).textTheme.bodySmall?.copyWith(color: colors.primary),
+                  ),
+                ),
+                if (waiting)
+                  TextButton(
+                    onPressed: sending ? null : () => login(cancel: true),
+                    child: const Text('取消登录'),
+                  )
+                else if (auth != 'success')
+                  TextButton(
+                    onPressed: locked ? null : () => login(),
+                    child: Text(auth == 'failed' ? '重试登录' : '用 ChatGPT 登录'),
+                  ),
+              ],
+            ),
+          ),
       ],
     );
   }
@@ -301,6 +387,7 @@ Future<void> reviewPermission(BuildContext context, ChatModel chat) async {
   if (request == null) return;
   final choice = await showDialog<Wire>(
     context: context,
+    animationStyle: panelMotion(context),
     builder: (ctx) => AlertDialog(
       title: Text('${chat.text('agent')} 请求授权'),
       content: SingleChildScrollView(
@@ -350,6 +437,7 @@ Future<void> closeExternal(
 ) async {
   final yes = await showDialog<bool>(
     context: context,
+    animationStyle: panelMotion(context),
     builder: (ctx) => AlertDialog(
       title: const Text('关闭 Agent 会话？'),
       content: Text('将停止「${item['title']}」的进程，并清除本页的临时对话。主机上的文件会保留。'),
@@ -427,11 +515,17 @@ class _PeerPageState extends State<PeerPage> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Text(
-                active.isEmpty
-                    ? '点击右上角的加号，先启动要协作的 Agent。'
-                    : '选择要执行这个任务的会话。每个 Agent 只会收到你在这里填写的内容，分别使用自己的上下文。',
-              ),
+              if (active.isEmpty)
+                FilledButton.icon(
+                  onPressed: () => chooseAgent(context, chat),
+                  icon: const Icon(Icons.add),
+                  label: const Text('启动 Agent'),
+                )
+              else
+                Text(
+                  '仅发送本次任务，历史对话互不共享。',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
               for (final session in active)
                 Row(
                   children: [

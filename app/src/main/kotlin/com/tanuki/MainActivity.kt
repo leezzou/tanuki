@@ -4,8 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.webkit.CookieManager
-import android.webkit.ValueCallback
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -44,6 +43,7 @@ import com.tanuki.storage.environmentBlocksFileWrites
 import com.tanuki.browser.AgentBrowserController
 import com.tanuki.browser.BrowserIntegration
 import com.tanuki.ui.AgentBrowserPage
+import com.tanuki.ui.PageDestination
 import com.tanuki.ui.BrowserControlUiState
 import com.tanuki.ui.DshApprovalController
 import com.tanuki.ui.DshComposerController
@@ -61,6 +61,8 @@ import com.tanuki.ui.TanukiUiCallbacks
 import com.tanuki.ui.TanukiUiModel
 import com.tanuki.notify.ChatNotificationPreferences
 import com.tanuki.notify.ChatNotifier
+import com.tanuki.notify.ChatNotificationRouting
+import com.tanuki.notify.ChatNotificationSession
 import com.tanuki.onboarding.OnboardingController
 import com.tanuki.onboarding.OnboardingFinish
 import com.tanuki.onboarding.OnboardingPermissionAction
@@ -68,8 +70,6 @@ import com.tanuki.onboarding.OnboardingPermissionNeed
 import com.tanuki.onboarding.OnboardingPermissions
 import com.tanuki.update.Release
 import com.tanuki.web.ChatNotificationDecision
-import com.tanuki.web.ChatNotificationRoute
-import com.tanuki.web.ChatNotificationRoutePolicy
 import com.tanuki.web.ChatNotificationTargetPolicy
 import com.tanuki.web.DshEndpoint
 import com.tanuki.web.DshAdminTransportAdapter
@@ -77,17 +77,13 @@ import com.tanuki.web.DshSessionAdminClient
 import com.tanuki.web.DshComposerClient
 import com.tanuki.web.DshNativeClient
 import com.tanuki.web.DshNativeComposerRemote
-import com.tanuki.web.DshUiMode
-import com.tanuki.web.DshWebView
-import com.tanuki.web.DshFileChooser
 import com.tanuki.web.OriginPolicy
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.withLock
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.concurrent.atomic.AtomicLong
@@ -100,16 +96,14 @@ class MainActivity : ComponentActivity() {
     private val apkUpdateChecks get() = (application as TanukiApp).apkUpdateChecks
     private val dshUpdateChecks get() = (application as TanukiApp).dshUpdateChecks
     private val deviceConditions get() = (application as TanukiApp).deviceConditions
-    private lateinit var browser: DshWebView
     private val dshWindowMode by lazy { com.tanuki.ui.DshWindowMode(window) }
     private var agentBrowser: AgentBrowserController? = null
     private var browserBackgroundHost: android.widget.FrameLayout? = null
     private var browserUnavailable by mutableStateOf<String?>(null)
     private var overlayPermissionPrompt by mutableStateOf(false)
-    private var browserOpenRequest by mutableIntStateOf(0)
-    private var dshOpenRequest by mutableIntStateOf(0)
-    private var remoteOpenRequest by mutableIntStateOf(0)
-    private var pendingChatSession by mutableStateOf<String?>(null)
+    private var pendingPage by mutableStateOf<PageDestination?>(null)
+    private var browserReset by mutableIntStateOf(0)
+    private var pendingChatSession by mutableStateOf<ChatNotificationSession?>(null)
     private var activityResumed = false
     private var dshTabVisible = false
     private val overlayPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -136,7 +130,6 @@ class MainActivity : ComponentActivity() {
     private var externalDescriptor by mutableStateOf<ExternalDocumentDescriptor?>(null)
     private var externalConsumedRequest: String? = null
     private val externalOpenSequence = AtomicLong(0)
-    private var filesOpenRequest by mutableIntStateOf(0)
     // 事件用独立标识去重，避免 Activity 重建后的计数归零吞掉下一次导入。
     private var importEvent by mutableStateOf<WorkspaceImportEvent?>(null)
     private var phoneStorageGranted by mutableStateOf(false)
@@ -230,12 +223,6 @@ class MainActivity : ComponentActivity() {
         if (!cleaned) manager.event(ExportCleanup.CANNOT_DELETE)
         return cleaned
     }
-    private var filesCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingDownload: String? = null
-    private var pendingBlob: File? = null
-    private val chooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        finishDshFiles(result.resultCode, result.data)
-    }
     private val importFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         // 取消系统选择器（空结果）不启动任务、不报错、不跳页。
         if (uris.isEmpty()) return@registerForActivityResult
@@ -251,52 +238,6 @@ class MainActivity : ComponentActivity() {
             catch (cancelled: CancellationException) { discardIncompleteExport(destination); throw cancelled }
             catch (error: Exception) { discardIncompleteExport(destination); manager.fail(error) }
         } }
-    }
-    private val downloadFile = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val url = pendingDownload; val blob = pendingBlob; pendingDownload = null; pendingBlob = null
-        if (uri == null) blob?.delete()
-        else if (blob != null) lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                manager.fileTransfers.track("保存网页 Blob 文件", blob.length()) { id ->
-                    contentResolver.openOutputStream(uri, "w")!!.use { out ->
-                        blob.inputStream().use { manager.fileTransfers.copy(it, out, id, blob.length()) }
-                    }
-                }
-                manager.event("官方 Blob 文件导出完成")
-            } catch (cancelled: CancellationException) {
-                // 取消会留下本次 CreateDocument 的空/截断目标，必须清理；失败时提示用户检查。
-                val cleaned = discardIncompleteExport(uri)
-                withContext(NonCancellable + Dispatchers.Main) {
-                    android.widget.Toast.makeText(this@MainActivity, ExportCleanup.cancelledNotice(cleaned),
-                        android.widget.Toast.LENGTH_LONG).show()
-                }
-                throw cancelled
-            }
-            catch (t: Exception) { discardIncompleteExport(uri); manager.fail(t) } finally { blob.delete() }
-        } else if (url != null) {
-            if (!manager.cookieReady()) {
-                discardIncompleteExport(uri)
-                manager.event("管理页 Cookie 隔离未就绪，已取消下载；请重启应用")
-            } else {
-                val cookie = CookieManager.getInstance().getCookie(url)
-                lifecycleScope.launch(Dispatchers.IO) {
-                    try { saveDownload(url, uri, cookie) }
-                    catch (cancelled: CancellationException) {
-                        val cleaned = discardIncompleteExport(uri)
-                        withContext(NonCancellable + Dispatchers.Main) {
-                            android.widget.Toast.makeText(this@MainActivity, ExportCleanup.cancelledNotice(cleaned),
-                                android.widget.Toast.LENGTH_LONG).show()
-                        }
-                        throw cancelled
-                    }
-                    catch (error: Exception) { discardIncompleteExport(uri); manager.fail(error) }
-                }
-            }
-        } else {
-            discardIncompleteExport(uri)
-            manager.fail(IllegalStateException("下载因页面或 Activity 重建而中断，请重新保存文件"))
-            android.widget.Toast.makeText(this, "下载已中断，请重新保存文件", android.widget.Toast.LENGTH_LONG).show()
-        }
     }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         manager.event(if (granted) "通知权限已授予" else "通知权限未授予；可在系统设置开启")
@@ -342,18 +283,6 @@ class MainActivity : ComponentActivity() {
         consumeChatIntent(intent)
         restoreExternalDocument(savedInstanceState)
         consumeExternalDocumentIntent(intent, restored = savedInstanceState != null)
-        browser = DshWebView(this, manager,
-            chooser = ::chooseDshFiles,
-            download = { url, name ->
-                if (pendingDownload == null && pendingBlob == null) { pendingDownload = url; downloadFile.launch(name) }
-                else manager.event("请先完成当前文件保存")
-            },
-            blobDownload = { file, name ->
-                if (pendingDownload == null && pendingBlob == null) { pendingBlob = file; downloadFile.launch(name) }
-                else { file.delete(); manager.event("请先完成当前文件保存") }
-            }, openPage = ::openDshPage)
-        savedInstanceState?.getBundle("web")?.let(browser::restore)
-        browser.checkSupport()
         runCatching {
             (application as TanukiApp).acquireBrowser()
         }.onSuccess { controller ->
@@ -363,7 +292,7 @@ class MainActivity : ComponentActivity() {
                 runCatching { BrowserIntegration.publish(this@MainActivity, manager.paths, controller.connection) }
                     .onFailure { withContext(Dispatchers.Main) { browserUnavailable = "Agent 连接准备失败，普通浏览仍可用；请检查同名 Skill 或重新打开应用。" } }
             }
-        }.onFailure { browserUnavailable = "受控浏览器需要支持独立资料的新版 WebView，请从设置更新内核。" }
+        }.onFailure { browserUnavailable = "浏览器需要支持独立资料的新版 WebView。" }
         setContent {
             TanukiTheme {
                 val s by manager.state.collectAsState()
@@ -387,33 +316,9 @@ class MainActivity : ComponentActivity() {
                 val nodeRequirement=remember(s.dsh,components.dshInstalled) { manager.components.dshNodeRequirement(s.dsh).orEmpty() }
                 val ubuntuSources=remember(components.selectedUbuntuVersion) { manager.components.sources(RuntimeComponent.UBUNTU) }
                 val nodeSources=remember(components.selectedNodeVersion) { manager.components.sources(RuntimeComponent.NODE) }
-                val webSupport by browser.support.collectAsState()
-                var legacyShim by remember { mutableStateOf(getSharedPreferences("web", MODE_PRIVATE).getBoolean("legacyPromise", true)) }
-                var blobExport by remember { mutableStateOf(getSharedPreferences("web", MODE_PRIVATE).getBoolean("blobExport", true)) }
                 var earlyStart by remember { mutableStateOf(getSharedPreferences("runtime", MODE_PRIVATE).getBoolean(EarlyRuntimeStart.PREFERENCE, true)) }
-                var nativeUiMode by remember {
-                    mutableStateOf(
-                        DshUiMode.parse(
-                            getSharedPreferences(DshUiMode.PREFERENCE_FILE, MODE_PRIVATE)
-                                .getString(DshUiMode.PREFERENCE_KEY, DshUiMode.NATIVE.storageValue)
-                        )
-                    )
-                }
-                // 首次启动引导：升级安装不算新用户，避免更新后被整套引导拦住。
-                val upgradedInstall = remember {
-                    runCatching {
-                        val info = packageManager.getPackageInfo(packageName, 0)
-                        info.lastUpdateTime - info.firstInstallTime > 60_000L
-                    }.getOrDefault(false)
-                }
-                // 首次启动引导：在首帧前读取本地记录，只有首次启动或未完成首次流程会自动展开；
-                // 跳过和版本提示只留在首页提示条，不重复整套引导。
-                val onboarding = remember {
-                    OnboardingController(applicationContext, BuildConfig.VERSION_NAME, upgradedInstall)
-                }
-                val onboardingPresentation = onboarding.presentation(nativeUiMode.isNative)
-                var nativeFallback by remember { mutableStateOf<String?>(null) }
-                var nativeChatRequest by remember { mutableStateOf<String?>(null) }
+                val onboarding = remember { OnboardingController(applicationContext) }
+                val onboardingPresentation = onboarding.presentation()
                 val connectionId = s.remote.agentConnectionId
                 val sshOnly = connectionId != null && !s.remote.connected
                 val agentReady = connectionId != null || (components.ubuntuInstalled && components.nodeInstalled)
@@ -439,7 +344,7 @@ class MainActivity : ComponentActivity() {
                     }
                     provider
                 }
-                val nativeClient = remember(nativeEndpointProvider) { DshNativeClient(endpointProvider = nativeEndpointProvider) }
+                val nativeClient = remember(nativeEndpointProvider, agents) { DshNativeClient(endpointProvider = nativeEndpointProvider) }
                 val nativeController = remember(nativeClient) {
                     val admin = DshSessionAdminClient(DshAdminTransportAdapter(nativeClient::call))
                     DshNativeController(
@@ -468,10 +373,18 @@ class MainActivity : ComponentActivity() {
                         sessionSync = (application as TanukiApp).dshSessions
                     )
                 }
+                val notificationHost = remember(s.remote.cookieScope) { ChatNotificationRouting.hostId(s.remote.cookieScope) }
                 val approvalController = remember(nativeClient) {
                     DshApprovalController(
                         endpointProvider = nativeEndpointProvider,
                         scope = lifecycleScope,
+                        onChatSignal = { signal ->
+                            if (nativeEndpointProvider() != null) {
+                                val visible = nativeController.state.value.selectedId.takeIf { agents.current == null }
+                                (application as TanukiApp).chatNotifications.onSignal(
+                                    signal.copy(visibleSessionId = visible), notificationHost)
+                            }
+                        },
                         toolLookup = { sessionId, callId -> nativeController.tool(sessionId, callId) }
                     )
                 }
@@ -487,6 +400,10 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 val nativeState by nativeController.state.collectAsState()
+                LaunchedEffect(approvalController, nativeController) {
+                    // 直接订阅当前控制器，避免主机切换首帧短暂复用上一次的列表。
+                    approvalController.seedRunning(nativeController.state.first { it.sessions.isNotEmpty() }.sessions)
+                }
                 DisposableEffect(nativeClient) {
                     onDispose {
                         approvalController.close()
@@ -497,22 +414,11 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(nativeController, nativeComposer) {
                     com.tanuki.ui.bindDshComposerRunState(nativeController.state, nativeComposer)
                 }
-                LaunchedEffect(nativeClient) { nativeFallback = null }
-                LaunchedEffect(nativeClient, nativeUiMode, nativeFallback) {
-                    if (nativeUiMode.isNative && endpointReady && nativeFallback == null) {
+                LaunchedEffect(nativeClient) {
+                    if (endpointReady) {
                         approvalController.start()
                         nativeController.refresh()
-                    } else {
-                        approvalController.close()
-                        nativeController.clear()
                     }
-                }
-                fun setNativePreference(enabled: Boolean) {
-                    val mode = if (enabled) DshUiMode.NATIVE else DshUiMode.OFFICIAL
-                    nativeUiMode = mode
-                    nativeFallback = null
-                    getSharedPreferences(DshUiMode.PREFERENCE_FILE, MODE_PRIVATE).edit()
-                        .putString(DshUiMode.PREFERENCE_KEY, mode.storageValue).apply()
                 }
                 var storageUsage by remember { mutableStateOf("点击统计各目录的实际占用") }
                 var notices by remember { mutableStateOf<String?>(null) }
@@ -560,8 +466,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 TanukiUi(
-                    model = TanukiUiModel(s, webSupport, versions, emptyList(), storageUsage, deviceInfo,
-                        backgroundResult, legacyShim, blobExport, BuildConfig.VERSION_NAME, freeBytes,liveLogs=manager.log.recent,
+                    model = TanukiUiModel(s, versions, emptyList(), storageUsage, deviceInfo,
+                        backgroundResult, BuildConfig.VERSION_NAME, freeBytes,liveLogs=manager.log.recent,
                         earlyStart=earlyStart,
                         components=components,ubuntuSources=ubuntuSources,nodeSources=nodeSources,
                         ubuntuSpeed=ubuntuSpeed,nodeSpeed=nodeSpeed,nodeRequirement=nodeRequirement,workspaceStorage=workspaceStorage,
@@ -574,6 +480,7 @@ class MainActivity : ComponentActivity() {
                         remotePendingHost=remoteHost.pendingHost,
                         remoteProfiles=remoteHost.profiles,
                         remoteActiveProfileId=remoteHost.activeProfileId,
+                        remoteSourceProfileId=remoteHost.sourceProfileId,
                         remoteStage=remoteHost.stage,
                         remoteCompletedStages=remoteHost.completedStages,
                         remoteFailure=remoteHost.failure,
@@ -583,7 +490,6 @@ class MainActivity : ComponentActivity() {
                         remoteAttemptProfileId=remoteHost.attemptProfileId,
                         cookieReady=manager.cookieReady(),
                         chatNotifications=chatStatus,
-                        nativeDshPreferred=nativeUiMode.isNative,nativeDshFallback=nativeFallback,
                         deviceCondition=deviceCondition,
                         onboarding=onboardingPresentation),
                     callbacks = TanukiUiCallbacks(
@@ -593,7 +499,7 @@ class MainActivity : ComponentActivity() {
                                 "START", "HEALTH", "BACKGROUND", "TOOLS" -> action(command)
                                 "CANCEL" -> { manager.cancel(); updates.cancel() }
                                 "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL",
-                                "INIT", "BASE", "STOP", "RESTART", "SLIM", "WEBVIEW_CHECK", "RECONNECT", "EXPORT", "BACKUP", "RESTORE", "RESUME_UPDATE", "CACHE",
+                                "INIT", "BASE", "STOP", "RESTART", "SLIM", "EXPORT", "BACKUP", "RESTORE", "RESUME_UPDATE", "CACHE",
                                 "RECOVERY_TRIAL", "RECOVERY_SAFE" -> confirmation = command
                                 else -> command.removePrefix("RETRY_OPERATION/").takeIf { command.startsWith("RETRY_OPERATION/") }
                                     ?.toLongOrNull()?.let(manager::retryOperation)
@@ -617,14 +523,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        toggleLegacy = { enabled ->
-                            legacyShim = enabled
-                            getSharedPreferences("web", MODE_PRIVATE).edit().putBoolean("legacyPromise", enabled).apply()
-                        },
-                        toggleBlob = { enabled ->
-                            blobExport = enabled
-                            getSharedPreferences("web", MODE_PRIVATE).edit().putBoolean("blobExport", enabled).apply()
-                        },
                         toggleEarlyStart = { enabled ->
                             earlyStart = enabled
                             getSharedPreferences("runtime", MODE_PRIVATE).edit().putBoolean(EarlyRuntimeStart.PREFERENCE, enabled).apply()
@@ -643,7 +541,6 @@ class MainActivity : ComponentActivity() {
                             if (android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33) notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                             else openAppSettings()
                         },
-                        connectDsh = { browser.connect() },
                         selectSource = { component,id -> runCatching { manager.components.selectSource(component,id) }.onFailure(manager::fail) },
                         selectVersion={ component,version->runCatching { manager.components.selectVersion(component,version) }.onFailure(manager::fail) },
                         testSources=manager.components::testSources,
@@ -666,15 +563,6 @@ class MainActivity : ComponentActivity() {
                             (application as TanukiApp).hideBrowserOverlay()
                             (application as TanukiApp).startBrowserBackground()
                         },
-                        toggleBrowserControl = {
-                            agentBrowser?.let { controller ->
-                                val state = controller.state.value
-                                if (!state.closed && !state.rendererFailed && !state.privatePage) {
-                                    if (state.authorizedClient != null) controller.takeControl() else controller.grantConnection()
-                                }
-                            }
-                        },
-                        openBrowserOverlay = ::requestBrowserOverlay,
                         checkAppUpdates = { requestUpdateNotifications(); appUpdates.check() },
                         downloadAppUpdate = appUpdates::download,
                         installAppUpdate = ::confirmApplicationUpdate,
@@ -698,13 +586,8 @@ class MainActivity : ComponentActivity() {
                             ChatNotificationPreferences.setEnabled(this@MainActivity, enabled)
                             (application as TanukiApp).chatNotifications.refresh()
                         },
-                        toggleNativeDsh = ::setNativePreference,
                         // 独立 Activity 由系统负责进入/返回，不加 Compose 页面或窗口自定义转场。
                         openSessionManager = { startActivity(DshSessionManagerActivity.intent(this@MainActivity)) },
-                        retryNativeDsh = {
-                            nativeFallback = null
-                            if (nativeUiMode.isNative && s.service == ServiceState.RUNNING) nativeController.refresh()
-                        },
                         onboardingContinue = onboarding::advance,
                         onboardingBack = onboarding::back,
                         onboardingSkip = onboarding::skip,
@@ -712,7 +595,7 @@ class MainActivity : ComponentActivity() {
                             if (manager.hasActiveOperation || updates.hasActiveOperation || appUpdates.hasActiveOperation) return@prepare
                             val command = when (localPreparationAction(manager.state.value, manager.components.state.value, manager.requiredTools.value)) {
                                 LocalPreparationAction.BUSY -> return@prepare
-                                LocalPreparationAction.OPEN_CHAT -> { dshOpenRequest += 1; return@prepare }
+                                LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
                                 LocalPreparationAction.RECOVERY -> { confirmation = "RESUME_UPDATE"; return@prepare }
                                 LocalPreparationAction.INITIALIZE -> "INIT"
                                 LocalPreparationAction.TOOLS -> "TOOLS"
@@ -734,45 +617,39 @@ class MainActivity : ComponentActivity() {
                         },
                         onboardingCancelPrepare = { manager.cancel(); updates.cancel() },
                         onboardingRefreshDevice = onboarding::refreshDevice,
-                        onboardingSelectInterface = ::setNativePreference,
                         onboardingComplete = { finish ->
                             val current = manager.state.value
-                            val canOpenChat = (current.remote.connected && manager.cookieReady()) ||
+                            val canOpenChat = current.remote.usingPhone && manager.cookieReady() &&
                                 localPreparationAction(current, manager.components.state.value,
                                     manager.requiredTools.value) == LocalPreparationAction.OPEN_CHAT
                             if (finish != OnboardingFinish.FIRST_MESSAGE || canOpenChat) {
                                 onboarding.complete()
                                 when (finish) {
-                                    OnboardingFinish.FIRST_MESSAGE -> dshOpenRequest += 1
-                                    OnboardingFinish.REMOTE -> remoteOpenRequest += 1
-                                    OnboardingFinish.HOME -> Unit
+                                    OnboardingFinish.FIRST_MESSAGE -> pendingPage = PageDestination.CHAT
+                                    OnboardingFinish.REMOTE -> pendingPage = PageDestination.REMOTE
+                                    OnboardingFinish.HOME -> pendingPage = PageDestination.WORKSPACE
                                 }
                             } else manager.event("助手连接尚未就绪，请先完成当前准备或启动，再进入对话")
                         },
                         onboardingOpen = { onboarding.open() },
-                        onboardingDismissBanner = onboarding::dismissBanner,
-                        onboardingDismissUpgrade = onboarding::dismissUpgradeNotice
+                        onboardingDismissBanner = onboarding::dismissBanner
                     ),
-                    browserView = browser.view,
-                    nativeDshPage = { modifier, openOfficial ->
+                    nativeDshPage = { modifier, navigate ->
                         ChatSurface(
                             this@MainActivity, nativeClient, nativeController, nativeComposer,
                             approvalController, agents, modifier,
                             host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
                             online = endpointReady, sshOnly = sshOnly,
                             installed = s.environment == EnvironmentState.READY, busy = s.operationActive, agentReady = agentReady,
-                            onBrowser = ::requestBrowserOverlay,
+                            onNavigate = navigate, onBrowser = ::requestBrowserOverlay,
                             onLink = { url ->
+                                // 聊天中的链接来自模型或工具，不能据此签发第三方授权上下文。
                                 require(OriginPolicy.browserPage(url, manager.origin))
-                                if (com.tanuki.web.DshOAuth.requiresPrivateTab(java.net.URI(url))) {
-                                    android.widget.Toast.makeText(this@MainActivity, "请从 DSH 官方页面发起登录", android.widget.Toast.LENGTH_LONG).show()
-                                } else {
-                                    check(agentBrowser?.newTab(url) != null)
-                                    browserOpenRequest++
-                                }
+                                require(!com.tanuki.web.DshOAuth.requiresPrivateTab(java.net.URI(url)))
+                                check(agentBrowser?.newTab(url) != null)
+                                requestBrowserPage()
                             },
-                            onHosts = { remoteOpenRequest++ },
-                            onOfficial = openOfficial,
+                            onHosts = { pendingPage = PageDestination.REMOTE },
                             onStart = {
                                 if (!s.operationActive && !sshOnly && !s.remote.connected) {
                                     if (s.environment == EnvironmentState.READY) action("START") else confirmation = "INIT"
@@ -780,10 +657,8 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     },
-                    browserOpenRequest = browserOpenRequest,
-                    dshOpenRequest = dshOpenRequest,
-                    filesOpenRequest = filesOpenRequest,
-                    remoteOpenRequest = remoteOpenRequest,
+                    pendingPage = pendingPage,
+                    onPageOpened = { if (pendingPage == it) pendingPage = null },
                     browserControl = browserControl,
                     filesPage = { modifier, bottomInset ->
                         val descriptor = externalDescriptor
@@ -792,7 +667,7 @@ class MainActivity : ComponentActivity() {
                                 ContentDocument.create(this@MainActivity, current)
                             }
                         }
-                        WorkspaceFilesPage(workspaceFiles,
+                        WorkspaceFilesPage(workspaceFiles, onClosePage = { pendingPage = PageDestination.CHAT },
                             onImport = { importFiles.launch(arrayOf("*/*")) },
                             onOpenExternal = { openExternalDocument.launch(arrayOf("*/*")) },
                             externalDocument = externalDocument,
@@ -839,59 +714,57 @@ class MainActivity : ComponentActivity() {
                     agentBrowserPage = { modifier, browserFullscreen, onBrowserFullscreen, onOpenSettings, bottomInset ->
                         agentBrowser?.let { AgentBrowserPage(it, modifier, browserUnavailable,
                             onShowOverlay = ::requestBrowserOverlay,
-                            onHideOverlay = { (application as TanukiApp).hideBrowserOverlay() }, openRequest = browserOpenRequest,
+                            onHideOverlay = { (application as TanukiApp).hideBrowserOverlay() }, openRequest = browserReset,
                             fullscreen = browserFullscreen, onFullscreen = onBrowserFullscreen,
-                            onSettings = onOpenSettings, bottomInset = bottomInset,
-                            // 完整工作区使用中央按钮，独立小窗仍保留本地控制入口。
-                            showControlBar = onOpenSettings == null) }
-                            ?: Column(modifier) {
+                            onSettings = onOpenSettings, bottomInset = bottomInset, onClosePage = { pendingPage = PageDestination.CHAT }) }
+                            ?: Column(modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
+                                TextButton(onClick = { pendingPage = PageDestination.CHAT }) { Text("返回聊天") }
+                                Spacer(Modifier.height(16.dp))
+                                Text("浏览器", style = MaterialTheme.typography.titleLarge)
+                                Spacer(Modifier.height(12.dp))
                                 Text(browserUnavailable ?: "浏览器暂不可用")
+                                TextButton(onClick = ::openWebViewUpdater) { Text("更新浏览器内核") }
                                 if (onOpenSettings != null) TextButton(onClick = onOpenSettings) { Text("设置") }
                             }
                     }
                 )
-                val chatNotificationRoute = ChatNotificationRoutePolicy.route(
-                    nativeUiMode,
-                    endpointReady,
-                    nativeFallback,
-                    s.web == WebState.CONNECTED
-                )
                 val chatTarget = pendingChatSession
-                val chatDecision = chatTarget?.let { target ->
-                    ChatNotificationTargetPolicy.decide(
+                var nativeChatRequest by remember(nativeClient) { mutableStateOf<String?>(null) }
+                LaunchedEffect(chatTarget, notificationHost, endpointReady, nativeClient, nativeChatRequest, nativeState.selectedId,
+                    nativeState.loading, nativeState.unavailableReason, nativeState.error) {
+                    val target = chatTarget?.sessionId ?: run { nativeChatRequest = null; return@LaunchedEffect }
+                    if (chatTarget.hostId != notificationHost || sshOnly) {
+                        pendingChatSession = null
+                        android.widget.Toast.makeText(this@MainActivity, "请连接发出通知的主机后再打开对话", android.widget.Toast.LENGTH_SHORT).show()
+                        return@LaunchedEffect
+                    }
+                    if (!endpointReady || nativeEndpointProvider() == null) {
+                        // 为冷启动留出时间。就绪或切换主机时会取消此等待，不能跨主机重放通知。
+                        kotlinx.coroutines.delay(30_000)
+                        if (pendingChatSession == chatTarget) {
+                            pendingChatSession = null
+                            android.widget.Toast.makeText(this@MainActivity, "对话连接尚未就绪，请稍后从会话列表打开", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        return@LaunchedEffect
+                    }
+                    when (ChatNotificationTargetPolicy.decide(
                         target = target,
-                        route = chatNotificationRoute,
                         nativeSelectedId = nativeState.selectedId,
                         nativeLoading = nativeState.loading,
-                        nativeUnavailable = nativeState.unavailableReason != null,
+                        nativeUnavailable = nativeState.unavailableReason != null || nativeState.error != null,
                         nativeRequestIssued = nativeChatRequest == target
-                    )
-                }
-                LaunchedEffect(chatTarget, chatDecision, chatNotificationRoute, nativeState.selectedId,
-                    nativeState.loading, nativeState.unavailableReason, s.web) {
-                    val target = chatTarget ?: run { nativeChatRequest = null; return@LaunchedEffect }
-                    when (chatDecision) {
+                    )) {
                         ChatNotificationDecision.REQUEST_NATIVE -> {
-                            // 原生目标未确认前保留 pending；列表失败回退官方时仍可转交。
-                            if (nativeChatRequest != target) {
-                                nativeChatRequest = target
-                                agents.select(null)
-                                nativeController.openSession(target)
-                            }
+                            nativeChatRequest = target
+                            agents.select(null)
+                            nativeController.openSession(target)
                         }
-                        ChatNotificationDecision.CONSUMED -> {
+                        ChatNotificationDecision.WAIT_FOR_NATIVE -> Unit
+                        ChatNotificationDecision.CONSUMED -> pendingChatSession = null
+                        ChatNotificationDecision.FAILED -> {
                             pendingChatSession = null
-                            nativeChatRequest = null
+                            android.widget.Toast.makeText(this@MainActivity, "未能打开对话，请从会话列表重试", android.widget.Toast.LENGTH_SHORT).show()
                         }
-                        ChatNotificationDecision.WAIT_FOR_FALLBACK -> {
-                            nativeFallback = nativeState.unavailableReason?.let(Redact::text)
-                        }
-                        ChatNotificationDecision.WAIT_FOR_WEB -> Unit
-                        ChatNotificationDecision.OPEN_OFFICIAL -> {
-                            nativeChatRequest = null
-                            consumeChatSessionWhenReady(s.web)
-                        }
-                        null -> Unit
                     }
                 }
                 if (chatNotifyDialog) AlertDialog(onDismissRequest = { chatNotifyDialog = false },
@@ -942,8 +815,6 @@ class MainActivity : ComponentActivity() {
                                         catch (error: Throwable) { manager.fail(error) }
                                     }
                                     "RECOVERY_TRIAL", "RECOVERY_SAFE" -> action(command)
-                                    "RECONNECT" -> if (browser.needsRecreation || s.web == WebState.RENDER_ERROR) recreate() else browser.connect(true)
-                                    "WEBVIEW_CHECK" -> if (browser.needsRecreation) recreate() else browser.checkSupport(true)
                                     "UPDATE" -> selected?.let(updates::install)
                                     "RESTORE" -> updates.restore()
                                     "RESUME_UPDATE" -> updates.resumeInterrupted()
@@ -1013,8 +884,6 @@ class MainActivity : ComponentActivity() {
         "RESTORE" -> "恢复数据快照"
         "RESUME_UPDATE" -> "检查当前版本"
         "SLIM" -> "整理 Ubuntu 安装缓存"
-        "WEBVIEW_CHECK" -> "重新检测 WebView"
-        "RECONNECT" -> "重新加载官方网页"
         "EXPORT" -> "导出项目"
         "BACKUP" -> "备份私有数据"
         "CACHE" -> "清除下载缓存"
@@ -1040,8 +909,6 @@ class MainActivity : ComponentActivity() {
         "RESTORE" -> "请先停止服务。恢复会覆盖快照之后的会话与配置；项目代码不回滚。"
         "RESUME_UPDATE" -> "检查当前已切换版本并保留现有数据与官方调度设置。失败时保留恢复入口，不自动回滚项目。"
         "SLIM" -> "启用后续安装的精简策略并清理 apt 下载缓存，保留已安装工具、版权文件、会话和项目。请先停止 DSH。"
-        "WEBVIEW_CHECK" -> "重新检测会重新加载网页，可能丢失尚未保存的草稿；本机 DSH 任务继续由服务管理。"
-        "RECONNECT" -> "重新连接会加载网页，可能丢失尚未保存的草稿；本机 DSH 任务继续由服务管理。"
         else -> "可能中断正在运行的任务。无法可靠判断所有 Agent 子任务状态，停止后不会自动重放操作。"
     }
 
@@ -1080,27 +947,6 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$provider")))
             }.onFailure { manager.event("无法打开系统 WebView 设置，请从系统应用管理进入") }
     }
-    private fun openDshPage(url: String) {
-        if (!OriginPolicy.browserPage(url, manager.origin)) return
-        val controller = agentBrowser
-        val runtime = manager
-        val opened = if (controller == null) false else if (com.tanuki.web.DshOAuth.isAuthorization(url)) {
-            val origin = runtime.origin; val identity = runtime.authenticatedUrl
-            origin != null && identity != null && controller.openDshAuthorization(url, origin, identity) {
-                runtime.origin to runtime.authenticatedUrl
-            }
-        } else controller.newTab(url) != null
-        if (!opened) {
-            android.widget.Toast.makeText(this, controller?.state?.value?.notice ?: browserUnavailable ?: "浏览器暂不可用，请先检查 WebView", android.widget.Toast.LENGTH_LONG).show()
-            return
-        }
-        if (android.provider.Settings.canDrawOverlays(this)) (application as TanukiApp).showBrowserOverlay()
-        else {
-            // Keep a usable login tab even if the user declines the OS overlay permission.
-            browserOpenRequest++
-            overlayPermissionPrompt = true
-        }
-    }
     private fun requestBrowserOverlay() {
         if (agentBrowser == null) {
             android.widget.Toast.makeText(this, browserUnavailable ?: "浏览器暂不可用，请先检查 WebView", android.widget.Toast.LENGTH_LONG).show()
@@ -1109,10 +955,14 @@ class MainActivity : ComponentActivity() {
         if (android.provider.Settings.canDrawOverlays(this)) (application as TanukiApp).showBrowserOverlay()
         else overlayPermissionPrompt = true
     }
+    private fun requestBrowserPage() {
+        browserReset++
+        pendingPage = PageDestination.BROWSER
+    }
     private fun consumeBrowserIntent(value: Intent?) {
         if (value?.getBooleanExtra(com.tanuki.browser.BrowserService.OPEN_BROWSER, false) == true) {
             value.removeExtra(com.tanuki.browser.BrowserService.OPEN_BROWSER)
-            browserOpenRequest++
+            requestBrowserPage()
             (application as TanukiApp).hideBrowserOverlay()
         }
     }
@@ -1129,7 +979,7 @@ class MainActivity : ComponentActivity() {
                     .copy(openToken = externalOpenSequence.incrementAndGet())
                 withContext(Dispatchers.Main) {
                     externalDescriptor = descriptor
-                    filesOpenRequest++
+                    pendingPage = PageDestination.FILES
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1163,7 +1013,7 @@ class MainActivity : ComponentActivity() {
         externalOpenSequence.set(
             ExternalDocumentPolicy.restoredTokenSequence(externalOpenSequence.get(), descriptor.openToken)
         )
-        filesOpenRequest++
+        pendingPage = PageDestination.FILES
     }
 
     /** 只消费尚未处理过的启动 Intent；重建时保留当前选择和关闭状态。 */
@@ -1300,29 +1150,10 @@ class MainActivity : ComponentActivity() {
     private fun consumeChatIntent(value: Intent?) {
         val sessionId = value?.getStringExtra(ChatNotifier.EXTRA_SESSION_ID) ?: return
         value.removeExtra(ChatNotifier.EXTRA_SESSION_ID)
-        if (sessionId.isBlank() || sessionId.length > 128 || !sessionId.all { it.code in 0x21..0x7e }) return
-        pendingChatSession = sessionId
-        dshOpenRequest += 1
+        pendingChatSession = ChatNotificationRouting.resolve(value.action, value.dataString, sessionId) ?: return
+        pendingPage = PageDestination.CHAT
     }
 
-    private fun consumeChatSessionWhenReady(web: WebState) {
-        val sessionId = pendingChatSession ?: return
-        if (web != WebState.CONNECTED) return
-        pendingChatSession = null
-        // 页面连通时侧栏可能收起/还没渲染；脚本会展开侧栏与工作区分组，并在实际选中后返回 true。
-        lifecycleScope.launch {
-            repeat(15) {
-                val opened = CompletableDeferred<Boolean>()
-                browser.openSession(sessionId) { opened.complete(it) }
-                if (withTimeoutOrNull(1200) { opened.await() } == true) return@launch
-                delay(300)
-            }
-            if (!isFinishing && !isDestroyed) {
-                android.widget.Toast.makeText(this@MainActivity,
-                    "无法定位该会话，请在 DSH 侧栏手动打开；任务本身未受影响", android.widget.Toast.LENGTH_LONG).show()
-            }
-        }
-    }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         importEvent?.let { event ->
@@ -1330,7 +1161,6 @@ class MainActivity : ComponentActivity() {
             outState.putString("workspaceImportProject", event.projectName)
             outState.putInt("workspaceImportCount", event.fileCount)
         }
-        val b = Bundle(); browser.save(b); outState.putBundle("web", b)
         agentBrowser?.let { controller -> val state = Bundle(); controller.saveState(state); outState.putBundle("agentBrowser", state) }
         // 关闭查看器后 descriptor 为空，已消费请求仍必须保存，避免恢复时重放旧 Intent。
         ExternalDocumentSaveState(externalDescriptor, externalConsumedRequest).entries().forEach { (key, value) ->
@@ -1348,40 +1178,10 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
     override fun onDestroy() {
-        val callback = filesCallback
-        filesCallback = null
-        callback?.onReceiveValue(null)
         browserBackgroundHost?.let { agentBrowser?.detachBackgroundHost(it) }
         browserBackgroundHost = null
         // The application and foreground browser service own tabs/RPC, not this Activity.
-        browser.destroy()
         super.onDestroy()
-    }
-
-    private fun chooseDshFiles(intent: Intent, callback: ValueCallback<Array<Uri>>) {
-        // 上一个系统选择器尚未返回时，拒绝新请求，避免旧结果串到新网页。
-        if (filesCallback != null) { callback.onReceiveValue(null); return }
-        filesCallback = callback
-        try { chooser.launch(intent) }
-        catch (_: android.content.ActivityNotFoundException) { cancelDshFiles() }
-        catch (_: SecurityException) { cancelDshFiles() }
-    }
-
-    private fun finishDshFiles(resultCode: Int, data: Intent?) {
-        val callback = filesCallback
-        filesCallback = null
-        val uris = runCatching { DshFileChooser.result(resultCode, data) }.getOrNull()
-        if (resultCode == RESULT_OK && (callback == null || uris == null)) {
-            android.widget.Toast.makeText(this, "未能取得附件，页面可能已重建，请重新选择文件", android.widget.Toast.LENGTH_LONG).show()
-        }
-        callback?.onReceiveValue(uris)
-    }
-
-    private fun cancelDshFiles() {
-        val callback = filesCallback
-        filesCallback = null
-        callback?.onReceiveValue(null)
-        android.widget.Toast.makeText(this, "无法打开系统文件选择器，请稍后重试", android.widget.Toast.LENGTH_LONG).show()
     }
 
     private suspend fun importProjectFiles(uris: List<Uri>, transferId: Long) {
@@ -1420,7 +1220,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun publishImported(destination: java.io.File, fileCount: Int) {
         withContext(NonCancellable + Dispatchers.Main) {
             importEvent = WorkspaceImportEvent(java.util.UUID.randomUUID().toString(), destination.name, fileCount)
-            filesOpenRequest++
+            pendingPage = PageDestination.FILES
         }
     }
     private suspend fun exportProjects(uri: Uri, transferId: Long) = manager.mutation.withLock {
@@ -1428,21 +1228,5 @@ class MainActivity : ComponentActivity() {
             com.tanuki.storage.ProjectArchive.write(manager.paths.workspaces, manager.paths.base, output) { manager.fileTransfers.update(transferId, it) }
         }
         manager.event("项目导出完成，不含 DSH 私有数据")
-    }
-    private suspend fun saveDownload(url: String, uri: Uri, cookie: String?) = manager.fileTransfers.track("下载网页文件") { id ->
-        require(OriginPolicy.sameOrigin(url, manager.origin)) { "下载服务来源已变更" }
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.instanceFollowRedirects = false; c.connectTimeout = 15000; c.readTimeout = 30000
-        c.setRequestProperty("Accept-Encoding", "identity")
-        cookie?.let { c.setRequestProperty("Cookie", it) }
-        try {
-            check(c.responseCode == 200) { "下载失败 HTTP ${c.responseCode}" }
-            val total = if (c.contentEncoding.isNullOrBlank() || c.contentEncoding == "identity") c.contentLengthLong else -1L
-            manager.fileTransfers.update(id, 0, total)
-            contentResolver.openOutputStream(uri, "w")!!.use { out ->
-                c.inputStream.use { manager.fileTransfers.copy(it, out, id, total) }
-            }
-            manager.event("官方文件下载完成")
-        } finally { c.disconnect() }
     }
 }

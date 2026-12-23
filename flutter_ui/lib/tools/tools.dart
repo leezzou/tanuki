@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
+import '../style.dart';
 
 part 'terminal.dart';
 part 'team.dart';
@@ -83,6 +84,7 @@ Future<bool> _confirm(
 ) async =>
     await showDialog<bool>(
       context: context,
+      animationStyle: panelMotion(context),
       builder: (context) => AlertDialog(
         title: Text(title),
         content: Text(message),

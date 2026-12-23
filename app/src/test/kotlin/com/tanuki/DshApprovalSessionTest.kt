@@ -1,5 +1,7 @@
 package com.tanuki
 
+import com.tanuki.web.ChatSignal
+import com.tanuki.web.ChatSignalKind
 import com.tanuki.web.DshApprovalOutcome
 import com.tanuki.web.DshApprovalRequest
 import com.tanuki.web.DshApprovalSession
@@ -95,6 +97,11 @@ class DshApprovalSessionTest {
             assertTrue(listener.ready.await(5, TimeUnit.SECONDS))
             assertTrue("未收到非审批 waterfall", listener.unsupportedLatch.await(5, TimeUnit.SECONDS))
             assertEquals("question-1", listener.unsupported.get())
+            assertEquals(listOf(
+                ChatSignal(ChatSignalKind.APPROVAL, "session-1", eventId = "event-1"),
+                ChatSignal(ChatSignalKind.STATUS, "session-2", running = true),
+                ChatSignal(ChatSignalKind.QUESTION, "session-1", eventId = "question-1")
+            ), listener.signals)
             val result = session.answerNext("question-1")
             assertTrue(result.exceptionOrNull()?.message, result.isSuccess)
             val args = JSONObject(server.answerBodies.single())
@@ -151,6 +158,8 @@ class DshApprovalSessionTest {
     }
 
     private class RecordingListener : DshApprovalSession.Listener {
+        val signals = CopyOnWriteArrayList<ChatSignal>()
+        override fun onChatSignal(signal: ChatSignal) { signals += signal }
         val ready = CountDownLatch(1)
         val approvalLatch = CountDownLatch(1)
         val approval = AtomicReference<DshApprovalRequest>()
@@ -238,6 +247,9 @@ class DshApprovalSessionTest {
                         .put("agentId", "session-1")
                         .put("request", JSONObject().put("toolName", "bash").put("callId", "call-1")))))
                     if (sendUnsupported) {
+                        output.write(serverText(item(JSONObject().put("type", "emit")
+                            .put("event", "api-session/status")
+                            .put("args", org.json.JSONArray().put("session-2").put(true)))))
                         output.write(serverText(item(JSONObject()
                             .put("type", "waterfall")
                             .put("event", "user-questions/request")

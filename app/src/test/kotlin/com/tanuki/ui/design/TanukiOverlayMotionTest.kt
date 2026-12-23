@@ -12,7 +12,7 @@ class TanukiOverlayMotionTest {
     @Test fun sheetAndScrimReachTargetsAtFrozenDurations() {
         val motion = TanukiMotionSpecs(false)
         for ((spec, duration) in listOf(
-            motion.sheet<Float>(true) to 280,
+            motion.sheet<Float>(true) to 240,
             motion.sheet<Float>(false) to 240,
             motion.scrim<Float>() to 160,
         )) {

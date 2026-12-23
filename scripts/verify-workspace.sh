@@ -97,7 +97,7 @@ preflight=(python3 scripts/device-preflight.py --phase pre
 [ -z "$expect_apk_sha256" ] || preflight+=(--expect-apk-sha256 "$expect_apk_sha256")
 [ -z "$expect_cert_sha256" ] || preflight+=(--expect-cert-sha256 "$expect_cert_sha256")
 "${preflight[@]}"
-classes='com.tanuki.RuntimeTreeCleanupTest,com.tanuki.WorkspaceFileManagerTest,com.tanuki.BrowserIntegrationTest,com.tanuki.AgentBrowserControlTest,com.tanuki.BrowserLibraryTest,com.tanuki.BrowserWorkspacePresentationTest,com.tanuki.FilesBrowserPresentationTest,com.tanuki.SetupPresentationTest,com.tanuki.WorkspaceStorageUiTest,com.tanuki.BrowserOverlayPresentationTest,com.tanuki.BrowserTabLifecycleTest,com.tanuki.DshViewportTest,com.tanuki.WebAuthenticationTest,com.tanuki.RuntimeFoundationToolsTest'
+classes='com.tanuki.RuntimeTreeCleanupTest,com.tanuki.WorkspaceFileManagerTest,com.tanuki.BrowserIntegrationTest,com.tanuki.AgentBrowserControlTest,com.tanuki.BrowserLibraryTest,com.tanuki.BrowserWorkspacePresentationTest,com.tanuki.FilesBrowserPresentationTest,com.tanuki.SetupPresentationTest,com.tanuki.WorkspaceStorageUiTest,com.tanuki.BrowserOverlayPresentationTest,com.tanuki.BrowserTabLifecycleTest,com.tanuki.RuntimeFoundationToolsTest'
 mkdir -p .build/logs
 log=".build/logs/workspace-regression-$(date -u +%Y%m%dT%H%M%SZ)-$$.txt"
 printf 'Running on explicitly selected test device %s; log: %s\n' "$TANUKI_DEVICE" "$log"

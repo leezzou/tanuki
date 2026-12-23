@@ -137,7 +137,7 @@ class _TerminalPageState extends State<TerminalPage> {
     if (!await _confirm(
           context,
           '新建终端？',
-          '命令以当前执行环境的用户权限运行，不经过助手审批。退出页面会保留进程。',
+          '命令直接使用当前用户权限，跳过助手审批。离开后进程继续运行。',
           '新建',
         ) ||
         !mounted)
@@ -293,6 +293,7 @@ class _TerminalPageState extends State<TerminalPage> {
     var title = info!['title'] as String;
     final next = await showDialog<String>(
       context: context,
+      animationStyle: panelMotion(context),
       builder: (context) => AlertDialog(
         title: const Text('重命名终端'),
         content: TextFormField(
@@ -559,7 +560,7 @@ class _TerminalPageState extends State<TerminalPage> {
                               ),
                               const SizedBox(height: 8),
                               const Text(
-                                '输出仅显示在终端中，不会加入对话。',
+                                '终端输出不会加入对话。',
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 20),

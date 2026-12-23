@@ -1,5 +1,18 @@
 # 测试现状
 
+## 豆芽 0.1.24 原生导航（2026-12-23）
+
+以合并 0.1.23 的 `f3081e7` 为基线。使用 JDK 17、SDK 36、NDK 27.2、Flutter 3.50.4，验证过程见[交接](handoffs/20261223-1708-native-only.md)。
+
+- `bash scripts/verify-flutter.sh` 格式、分析与 48 项通过。覆盖手机抽屉、宽屏侧栏、外观和系统栏、键盘、聊天与终端、Agent 安装、手机登录入口、SSH 首次新建和取消。
+- Gradle 使用 `-I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.24 -PtanukiVersionCode=29` 运行 `:app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug`。172 份 JVM 报告共 1,575 项，0 失败、0 错误、0 跳过。Lint 0 错误、116 警告、1 提示。包含本机回调地址检查、取消时管道 EOF、主机阶段、同地址连接凭据归属、指纹确认期间删除、失败重试与通知跳转回归。
+- Python 脚本 direct-build、tawcroot-build、app-release、merge-release、agent-workflow、publication、release-source、development-gates、check-handoff、native-cache 共 186 项通过。另用 Python 3.14 运行 scripts/remote-relay 下 test_remote_relay、test_quickstart、test_mdns 共 49 项通过。RPC 与原生对照检查通过。Node.js 验证 direct 6 项、acp-setup 10 项、managed-remote 4 项、browser-client 7 项、phone-client 18 项、phone-control 9 种场景、dsh-path-cache 10 项。
+- 模拟器为 Pixel_7_API_34_arm64，Android 14，emulator-5582，临时独立数据。仅在测试包 com.tanuki.modern.rewrite.workspacecheck 上用 `am instrument -w -e douyaFixture isolated -e douyaAgents prepared -e class …` 运行。本轮最终调试包 24 项通过。覆盖 UI 返回、引导续接和重开、远程连接时本机操作阻止、文件尾行和 200% 字号、真实 Flutter 引擎合成会话、浏览器切页保留草稿和底端控件、组件隔离、3 个启动探针与 2 个 PTY 后端。受管 Codex 只验证在本机产生符合要求的浏览器请求，在打开授权页之前终止。未登录真实账号。
+- 早期测试发现取消登录被 EOF 覆盖、色值对比度临界、合并语义后的定位器失效、引导遮挡抽屉、旧卸载测试仍要求删除当前版本、可选权限框拦住远程主机。已修复产品和测试。卸载测试验证拒绝选中版本并只移除明确选择的备用版本。修改期间一次 Lint 分析报告三处与实际文件不符的缩进问题，固定最终文件后重新分析无错误。远程主机页仅在点击「查找电脑」时请求附近设备权限。Android 镜像的 WebView 113 缺少独立资料能力，浏览器用例起初无法进入。仅在隔离数据中用项目脚本取得 Chromium 1731338 测试内核后复验，未放宽普通浏览器隔离要求。
+- `:app:assembleModernRelease` 传入 `-I scripts/workspace-verification.init.gradle -PdevelopmentReleaseSigning=true` 和相同版本参数。ARM64、minSdk 26、targetSdk 28、版本 0.1.24 / 29、不可调试，24,020,744 字节。使用 aapt、apksigner、解包检查和 SHA-256 核对。在隔离模拟器未安装豆芽的访客资料中安装并冷启动开发签名包，手动验证本机准备、返回重选、远程页未弹附近设备授权、设置与聊天返回、抽屉、WebView 113 更新提示和「返回聊天」。未下载完整环境。
+
+本轮未使用真机或真实账户，没有验证真实模型生成、线上授权回调、跨公网 SSH、中继服务运维或整套 Android 仪器测试。没有复跑 0.1.23 的所有语音、下载与安装验证。目标为侧载开发签名预发布版。
+
 ## 豆芽 0.1.23 验证（2026-12-23）
 
 本轮基线为 0.1.22 的 `fde5226`。安装身份沿用 `com.tanuki.modern.workspacecheck`，验证包使用独立的 `com.tanuki.modern.rewrite.workspacecheck`，最低 SDK 26，目标 SDK 28。构建与限制见[交接](handoffs/20261223-1615-duplex-runtime.md)。
@@ -782,7 +795,7 @@ ApkInstallAccessTest#actualInstallerReadsApkMetadataBeforeUserConfirmation
 - 确认既有Pixel_7_API_34_arm64/emulator-5572、ARM64/API34/WebView159，无node/proot/apt/dpkg/仪器或真实任务；核app/test身份、target与开发证书后仅覆盖安装，不清数据/卸载/快照。候选 `com.tanuki.modern.workspacecheck`、0.1.5/code7、debuggable=true、min26/target34，**14,112,591字节**，SHA-256 `2e6bd70c773540bcb0081b663a280d78d647e0e47ce361846edaad4f56a132c9`，开发证书 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。这是测试debug包，不是新release。
 - 核心 **6项全部通过，132.802秒**：真实触摸点击与拖动、松手吸附/取消、RTL/200%、跨4页不切页不重载、真实30秒交回图标和31秒显式撤销不恢复、旧提示失效及其他提示保留、私有登录页禁用。关联43项首跑42通过/1失败365.577秒。唯一外链真实点击超时在同PR5原样单例再现27.225秒，已合PR4等价基线同点失败24.818秒；不是只凭旧记录排除回归。实拍/诊断显示裸WebView旧触点y=96.84位于系统栏top=136之内。仅给测试FrameLayout补systemBars insets、可见/焦点/首帧与正确真触摸，保留全部原跳转/隔离/epoch断言；测试包/lint重编57秒，认证整类2项通过23.082秒，产品APK SHA不变。修正后触点y=232.83位于安全区，DOM pointerdown/up/click均trusted，forwarded=1，后续5跳转及Cookie恢复/有界失败全部通过。按方法集合去重 **49个不同用例最终全部通过**，无跳过/host timeout/断线；原始失败不抹去。另同方法宽屏2400x1800/420复测通过15.847秒，截图确认为真实左侧栏，显示已finally还原1080x2400/420。
 - 13张合成图复核：正常布局8图、宽屏2图、全屏/恢复/键盘3图；人/机器人与中央镜片实际绘制，侧栏确实是>=840dp布局，IME/全屏隐藏主导航后退出恢复。RTL/320dp/200%选中DSH文字两侧有轻微窄竖折射重影，未见功能遮挡、无同配置基线对照，未定为新增回归，不宣称视觉完全无瑕。原图不公开。
-- QA修补保存在[外链测试夹具](../app/src/androidTest/kotlin/com/tanuki/WebAuthenticationTest.kt)，仅测试宿主，不修改产品来源/手势/隐私校验；验证当时只存在于独立测试树。用户已于12:04确认合并，main f1fb102完整tree与862e510相同；本轮已同步并将该夹具应用到主目录，后续0.1.6另跑release验证后一次push再封装。版本已确认，不再询问。
+- QA修补保存在[外链测试夹具](https://github.com/leezzou/tanuki/blob/f3081e7d8cba9e99c5658eb8029cb2428e0e1cc4/app/src/androidTest/kotlin/com/tanuki/WebAuthenticationTest.kt)，仅测试宿主，不修改产品来源/手势/隐私校验；验证当时只存在于独立测试树。用户已于12:04确认合并，main f1fb102完整tree与862e510相同；本轮已同步并将该夹具应用到主目录，后续0.1.6另跑release验证后一次push再封装。版本已确认，不再询问。
 - 静态未见权限边界阻塞；仍须以真实30+31秒的图标像素/语义/权限/提示回归判断本机表现，不将作者记录的原始图标滞后未复现自动称作全面修复。private前已有AI权的mask、notice在private/关闭/渲染失败分支、中央撤销后重建同链未独立新增用例，不能扩称全部状态矩阵已测。
 - 真机/低API/真实模型与DSH任务、长期复杂页面压力、完整运行环境升级未验，API Key保存继续暂停。
 

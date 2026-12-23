@@ -25,7 +25,6 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
-import java.util.concurrent.atomic.AtomicLong
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
 import java.nio.file.LinkOption
@@ -42,13 +41,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     val state = MutableStateFlow(if (backgroundRecovery) Snapshot(environment = EnvironmentState.CHECKING,
         operation = "runtime-recovery", stage = "恢复运行环境状态") else Snapshot())
     private val remoteMachine = RemoteHostMachine()
-    @Volatile var cookieSwitchGuard: DshCookieSwitchGuard? = null
-        private set
     private val cookieIsolation = DshCookieIsolation(
         scopeStore = SharedPreferencesKeyValueStore(
             context.getSharedPreferences("remote-host-cookie-scope", Context.MODE_PRIVATE)
-        ),
-        guardProvider = { cookieSwitchGuard }
+        )
     )
     val remoteHost = RemoteHostController(
         storage = androidRemoteHostStorage(context),
@@ -99,7 +95,6 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     internal val hasPendingAutoRestart: Boolean get() = autoRestartJob?.isActive == true
     val components = RuntimeComponents(this)
     val npmSources = NpmSources(this)
-    private val browserGeneration=AtomicLong()
     val hasActiveOperation: Boolean get() = job?.isActive == true || serverJob?.isActive == true || mutation.isLocked
     val authenticatedUrl: String? get() = remoteMachine.authenticatedUrl
     val origin: String? get() = remoteMachine.origin
@@ -126,7 +121,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         val selectedVersion=meta.optString("dsh")
         val selectedEngine=if(selectedVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))File(paths.engines,selectedVersion) else null
         val installed = components.installedUbuntuVersion()!=null && components.installedNodeVersion()!=null && meta.optBoolean("ready") && meta.has("dsh") && meta.has("node") && meta.has("ubuntu") && File(paths.root, ".base-verified").isFile &&
-            (File(paths.node,"bin/node").isFile || File(paths.root,"opt/node/bin/node").isFile) && selectedEngine!=null &&
+            selectedEngine!=null &&
             File(selectedEngine,".installed").isFile && File(selectedEngine,"node_modules/@deepseek-ai/dsh/lib/bin.js").isFile
         val previous = paths.read("service")
         // 进程重启后恢复安全模式/试用状态；试用运行中进程消失视为试用失败，回到安全模式。
@@ -240,6 +235,14 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         return agentAccess.open(connectionId, program, install) {
             if (connectionId == null) localAgentPipe(program.argv, setup)
             else remoteHost.openAgentSetup(setup, connectionId)
+        }
+    }
+
+    /** 登录与安装互斥，只使用本机受管适配器，不向 SSH 通道传递授权。 */
+    internal suspend fun openCodexLogin(): AgentPipe {
+        val request = AgentSetupRequest.codexLogin(context)
+        return agentAccess.open(null, AgentProgram.CODEX, true) {
+            localAgentPipe(AgentProgram.CODEX.argv, request)
         }
     }
 
@@ -574,9 +577,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     suspend fun ensurePnpm(nodeHome:File?=null) {
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
         val shared = localAgentCount != 0
-        if (!shared) components.migrateLegacyLayers()
-        // 与 Launcher 选择相同的旧版路径。已有租约时不改动该路径，避免使运行中的绑定失效。
-        val pnpm = if (shared && !paths.pnpm.exists()) File(paths.root, "opt/pnpm") else paths.pnpm
+        val pnpm = paths.pnpm
         check(!Files.isSymbolicLink(pnpm.toPath())) { "pnpm 组件路径被重定向" }
         val destination=File(pnpm,PNPM)
         val previous=File(pnpm,"$PNPM.previous")
@@ -584,7 +585,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         for(directory in listOf(destination,previous,stage))check(!Files.isSymbolicLink(directory.toPath())) { "pnpm 组件路径被重定向" }
         fun verified(directory:File)=File(directory,".verified").takeIf { it.isFile }?.readText()==PNPM_SHA && File(directory,"package/bin/pnpm.cjs").isFile
         if (shared) {
-            // 并行启动 DSH 可以使用已验证的现有组件，但不能迁移或替换 Agent 正在使用的目录。
+            // 并行启动 DSH 可以使用已验证的现有组件，但不能替换 Agent 正在使用的目录。
             check(nodeHome == null && verified(destination)) { "启动前需准备 pnpm，请先关闭本机 Agent 会话" }
             return
         }
@@ -1050,7 +1051,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                 endpointPublished = { attempt.readyAtMillis != 0L },
                                 httpReady = { httpReady(remoteMachine.localOrigin) },
                                 onHttpWait = { attempt.trace.phase(StartupStage.HTTP) },
-                                checkEndpoint = { check(!cookieIsolationFailed) { "管理页 Cookie 隔离失败，已停止加载；请重启应用" } })
+                                checkEndpoint = { check(!cookieIsolationFailed) { "主机 Cookie 隔离失败，已停止加载；请重启应用" } })
                             return c to comp
                         }
                         val (c, comp) = try {
@@ -1101,7 +1102,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                 val restored=JSONObject(paths.read("restore-transaction") ?: "{}")
                                 paths.atomic("restore-transaction",restored.put("phase","verified").toString())
                                 state.update { it.copy(update=UpdateState.SUCCESS) }
-                                event("恢复后的版本已通过本机启动检查；会话内容仍可在官方页面核对")
+                                event("恢复后的版本已通过本机启动检查，可在聊天中核对会话内容")
                             } else {
                                 event("安全模式使用独立配置，未加载恢复的用户数据；恢复检查仍待正常模式完成")
                             }
@@ -1187,11 +1188,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             }
         }
     }
-    /** 由管理 WebView 注册；切换 Cookie 前用于停止旧文档和在途请求。 */
-    fun installCookieSwitchGuard(guard: DshCookieSwitchGuard?) {
-        cookieSwitchGuard = guard
-    }
-    /** 管理页端点只有在 Cookie 作用域与状态机一致时才允许加载/认证/下载。 */
+    /** 原生连接仍须确认本机和远端处于正确的认证作用域。 */
     fun cookieReady(): Boolean = cookieIsolation.currentScope() == remoteMachine.status.cookieScope
     /** 仅设备测试使用：注入本地端点，避免反射访问已移除的字段。 */
     internal fun attachLocalEndpointForTesting(origin: String, authenticatedUrl: String = "$origin/") {
@@ -1217,8 +1214,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             if (!current()) return@synchronized false
             cookieIsolationFailed = !switched
             if (!switched) {
-                event("管理页 Cookie 隔离失败，已拒绝加载本地端点；请重启应用")
-                state.update { it.copy(web = WebState.RENDER_ERROR, error = "管理页 Cookie 隔离失败，请重启应用") }
+                event("主机 Cookie 隔离失败，已拒绝加载本地端点；请重启应用")
+                state.update { it.copy(web = WebState.RENDER_ERROR, error = "主机 Cookie 隔离失败，请重启应用") }
                 return@synchronized false
             }
             remoteMachine.localConnected("http://127.0.0.1:${uri.port}", candidate)
@@ -1359,27 +1356,6 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             } finally { synchronized(this@RuntimeManager) { if (runtimeGeneration == stopGeneration) stopping = false } }
         }
     }
-    fun verifyBrowserCookie(cookie: String?) {
-        if (!cookieReady()) return
-        val expected = origin ?: return
-        val generation=browserGeneration.incrementAndGet()
-        scope.launch {
-            val result = runCatching {
-                val c = URL("$expected/").openConnection() as HttpURLConnection
-                c.instanceFollowRedirects = false; c.connectTimeout = 5000; c.readTimeout = 5000
-                cookie?.let { c.setRequestProperty("Cookie", it) }
-                try { c.responseCode } finally { c.disconnect() }
-            }.getOrNull()
-            state.update { current ->
-                if(origin==expected && browserGeneration.get()==generation &&
-                    current.web==WebState.AUTHENTICATING &&
-                    com.tanuki.web.DshConnectionPolicy.canVerifyCookie(origin, expected))
-                    current.copy(web=when(result){200->WebState.CONNECTED;401,403->WebState.AUTH_EXPIRED;else->WebState.DISCONNECTED})
-                else current
-            }
-        }
-    }
-    fun web(value: WebState) { browserGeneration.incrementAndGet();state.update { it.copy(web = value) } }
     fun deviceInfo(): String = "${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE} API ${Build.VERSION.SDK_INT}; ABI=${Build.SUPPORTED_ABIS.toList()}; uid=${Process.myUid()} pid=${Process.myPid()}; target=${context.applicationInfo.targetSdkVersion}; debuggable=${BuildConfig.DEBUG}; free=${paths.base.usableSpace}; WebView=${WebView.getCurrentWebViewPackage()?.versionName}"
     companion object {
         const val UBUNTU = "24.04.5"

@@ -142,30 +142,30 @@ class TanukiDesignTokensTest {
     }
 
     @Test
-    fun `纯白灰与豆芽绿浅深方案取值固定`() {
+    fun `浅深主题与统一豆芽色板一致`() {
         val light = TanukiColorTokens.Light
         val dark = TanukiColorTokens.Dark
-        assertEquals(0xFFFFFFFFL, light.canvas)
-        assertEquals(0xFFF5F6F7L, light.surfaceMuted)
+        assertEquals(0xFFF7F8FAL, light.canvas)
+        assertEquals(0xFFEFF2F5L, light.surfaceMuted)
         assertEquals(0xFFFFFFFFL, light.surface)
-        assertEquals(0xFFECEDEFL, light.outline)
-        assertEquals(0xFF111315L, light.textPrimary)
-        assertEquals(0xFF5A6068L, light.textSecondary)
+        assertEquals(0xFFE2E6EAL, light.outline)
+        assertEquals(0xFF171C22L, light.textPrimary)
+        assertEquals(0xFF636C77L, light.textSecondary)
         assertEquals(0xFF6B7280L, light.textTertiary)
         assertEquals(0xFF8C929AL, light.textDisabled)
         assertEquals(0xFF18896CL, light.accent)
         assertEquals(0xFFE3F5EDL, light.primaryContainer)
-        assertEquals(0xFF0E1012L, dark.canvas)
-        assertEquals(0xFF16181BL, dark.surfaceMuted)
-        assertEquals(0xFF1A1D21L, dark.surface)
-        assertEquals(0xFF24282DL, dark.outline)
-        assertEquals(0xFFF2F4F6L, dark.textPrimary)
-        assertEquals(0xFFA8AFB8L, dark.textSecondary)
+        assertEquals(0xFF111416L, dark.canvas)
+        assertEquals(0xFF242B2FL, dark.surfaceMuted)
+        assertEquals(0xFF1B2023L, dark.surface)
+        assertEquals(0xFF333B40L, dark.outline)
+        assertEquals(0xFFEEF2F4L, dark.textPrimary)
+        assertEquals(0xFFA9B3BAL, dark.textSecondary)
         assertEquals(0xFF9AA1AAL, dark.textTertiary)
         assertEquals(0xFF6F767FL, dark.textDisabled)
         assertEquals(0xFF6CD4A8L, dark.accent)
         assertEquals(0xFF133D31L, dark.primaryContainer)
-        assertEquals(0xFF93E4BBL, dark.primary)
+        assertEquals(0xFF79DDBBL, dark.primary)
         assertNotEquals(light.success, dark.success)
         assertNotEquals(light.warning, dark.warning)
         assertNotEquals(light.danger, dark.danger)
@@ -264,9 +264,11 @@ class TanukiDesignTokensTest {
     }
 
     @Test
-    fun `圆角阶梯为胶囊大于弹层大于卡片`() {
-        assertTrue(TanukiRadius.CARD_DP < TanukiRadius.SHEET_DP)
-        assertTrue(TanukiRadius.SHEET_DP <= TanukiRadius.CHROME_DP)
+    fun `控件卡片和弹层使用统一圆角`() {
+        assertEquals(12, TanukiRadius.CONTROL_DP)
+        assertEquals(16, TanukiRadius.CARD_DP)
+        assertEquals(16, TanukiRadius.CHROME_DP)
+        assertEquals(24, TanukiRadius.SHEET_DP)
         assertEquals(50, TanukiRadius.PILL_PERCENT)
         assertEquals(5, TanukiRadius.values.size)
     }
@@ -274,6 +276,11 @@ class TanukiDesignTokensTest {
     @Test
     fun `四档字体完整且等宽只用于代码`() {
         assertEquals(4, TanukiTypeRole.entries.size)
+        val title = TanukiTypeScale.token(TanukiTypeRole.Title, TanukiTypeSize.Medium)
+        assertEquals(20, title.fontSizeSp)
+        assertEquals(600, title.weight)
+        assertEquals(16, TanukiTypeScale.token(TanukiTypeRole.Body, TanukiTypeSize.Large).fontSizeSp)
+        assertEquals(13, TanukiTypeScale.token(TanukiTypeRole.Body, TanukiTypeSize.Small).fontSizeSp)
         for (role in TanukiTypeRole.entries) {
             val tokens = TanukiTypeScale.byRole(role)
             assertEquals("$role 应有三档", 3, tokens.size)
@@ -294,8 +301,8 @@ class TanukiDesignTokensTest {
     @Test
     fun `动效时长满足反馈结构与环境三档约束`() {
         assertEquals(160, TanukiMotion.FEEDBACK_MAX_MS)
-        assertEquals(240, TanukiMotion.STRUCTURAL_MIN_MS)
-        assertEquals(340, TanukiMotion.STRUCTURAL_MAX_MS)
+        assertEquals(180, TanukiMotion.STRUCTURAL_MIN_MS)
+        assertEquals(240, TanukiMotion.STRUCTURAL_MAX_MS)
         assertEquals(2400, TanukiMotion.AMBIENT_MS)
         for (token in TanukiMotion.tokens) {
             when (token.kind) {
@@ -304,7 +311,7 @@ class TanukiDesignTokensTest {
                     token.durationMs in 1..TanukiMotion.FEEDBACK_MAX_MS,
                 )
                 TanukiMotionKind.Structural -> assertTrue(
-                    "${token.name} 结构时长 ${token.durationMs} 不在 240–340ms",
+                    "${token.name} 结构时长 ${token.durationMs} 不在 180–240ms",
                     token.durationMs in TanukiMotion.STRUCTURAL_MIN_MS..TanukiMotion.STRUCTURAL_MAX_MS,
                 )
                 TanukiMotionKind.Ambient -> assertTrue(

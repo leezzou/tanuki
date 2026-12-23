@@ -45,8 +45,6 @@ internal fun AppearanceSettingsContent(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(TanukiSpace.XL_DP.dp)) {
         SettingsSearchAnchor(SettingsTarget.THEME, requestedTarget) {
             Text("主题模式", style = MaterialTheme.typography.titleMedium)
-            Text("选择应用内界面的明暗，保存后立即生效。", style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
             Column(Modifier.selectableGroup()) {
                 AppearanceMode.entries.forEach { mode ->
                     Row(
@@ -93,14 +91,10 @@ internal fun AppearanceSettingsContent(
         SettingsSearchAnchor(SettingsTarget.LANGUAGE, requestedTarget) {
             Text("界面语言", style = MaterialTheme.typography.titleMedium)
             Text("简体中文", style = MaterialTheme.typography.bodyLarge)
-            Text("应用内界面使用简体中文。网页语言可在网页界面调整。", style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         SettingsSearchAnchor(SettingsTarget.FONT_SIZE, requestedTarget) {
             Text("字体大小", style = MaterialTheme.typography.titleMedium)
             Text("跟随系统", style = MaterialTheme.typography.bodyLarge)
-            Text("在手机的系统显示设置中调整字号，应用内文字会随之变化。", style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Column {

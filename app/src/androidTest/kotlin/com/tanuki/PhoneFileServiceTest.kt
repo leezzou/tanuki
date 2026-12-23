@@ -188,11 +188,14 @@ class PhoneFileServiceTest {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
         try {
             instrumentation.runOnMainSync { runtime.state.value = runtime.state.value.copy(service = ServiceState.RUNNING) }
-            click("文件"); click("工作区"); click("手机存储 · 只读")
+            openFromChatDrawer("文件", ::nodes); click("工作区"); click("手机存储 · 只读")
             assertFalse(runtime.phoneFiles.writeAllowed.value)
-            click("授权 DSH 写入"); click("保持只读"); assertFalse(runtime.phoneFiles.writeAllowed.value)
-            click("授权 DSH 写入"); click("允许本次写入"); assertTrue(runtime.phoneFiles.writeAllowed.value)
-            click("撤销 DSH 写入权限"); assertFalse(runtime.phoneFiles.writeAllowed.value)
+            click("权限：只读，点击管理"); click("允许本次写入"); click("保持只读")
+            assertFalse(runtime.phoneFiles.writeAllowed.value)
+            click("权限：只读，点击管理"); click("允许本次写入"); click("允许本次写入")
+            assertTrue(runtime.phoneFiles.writeAllowed.value)
+            click("权限：可写，点击管理"); click("撤销助手写入")
+            assertFalse(runtime.phoneFiles.writeAllowed.value)
         } finally {
             runtime.phoneFiles.stop()
             instrumentation.runOnMainSync { runtime.state.value = original; activity.finish() }

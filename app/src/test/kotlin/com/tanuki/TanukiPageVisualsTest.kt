@@ -61,7 +61,7 @@ class TanukiPageVisualsTest {
                     token.durationMs in 1..TanukiMotion.FEEDBACK_MAX_MS,
                 )
                 TanukiMotionKind.Structural -> assertTrue(
-                    "${token.name} 结构时长 ${token.durationMs}ms 不在 240-340ms",
+                    "${token.name} 结构时长 ${token.durationMs}ms 不在 180-240ms",
                     token.durationMs in TanukiMotion.STRUCTURAL_MIN_MS..TanukiMotion.STRUCTURAL_MAX_MS,
                 )
                 TanukiMotionKind.Ambient -> assertEquals(TanukiMotion.AMBIENT_MS, token.durationMs)

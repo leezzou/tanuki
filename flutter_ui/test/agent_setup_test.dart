@@ -42,7 +42,7 @@ void main() {
   testWidgets('安装明确告知主机、来源与登录，确认前没有请求', (tester) async {
     await open(tester);
     await tap(tester, find.byTooltip('安装 Codex'));
-    expect(find.textContaining('将在「开发机」上'), findsOneWidget);
+    expect(find.textContaining('将在「远程主机 开发机」上'), findsOneWidget);
     expect(find.textContaining('@zed-industries/codex-acp'), findsOneWidget);
     expect(find.textContaining('https://registry.npmjs.org'), findsOneWidget);
     expect(
@@ -71,7 +71,7 @@ void main() {
       ('OpenCode', 'OPENCODE', 'opencode-ai'),
     ]) {
       await tap(tester, find.byTooltip('安装 $title'));
-      expect(find.textContaining('将在「本机」上'), findsOneWidget);
+      expect(find.textContaining('将在「这台手机」上'), findsOneWidget);
       expect(find.textContaining(package), findsOneWidget);
       expect(find.textContaining('/$program/current/'), findsOneWidget);
       await tap(tester, find.text('确认安装'));
@@ -173,6 +173,73 @@ void main() {
     await tap(tester, find.text('远程主机'));
     expect(calls.last.$1, 'hosts');
   });
+
+  testWidgets('手机安装 Codex 后可发起登录，显示真实进度并可取消、重试和新建', (tester) async {
+    await open(tester, {'id': 'one', 'installed': true, 'remote': false});
+    expect(find.text('这台手机'), findsOneWidget);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    chat.apply({
+      'codexLogin': 'idle',
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('用 ChatGPT 登录'));
+    expect(calls.single.$1, 'loginCodex');
+    expect(calls.single.$2, {'id': 'one'});
+    chat.apply({'codexLogin': 'pending'});
+    await tester.pumpAndSettle();
+    expect(find.text('等待浏览器登录'), findsOneWidget);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, find.text('取消登录'));
+    expect(calls.last.$1, 'cancelCodexLogin');
+    chat.apply({'codexLogin': 'failed'});
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('重试登录'));
+    expect(calls.last.$1, 'loginCodex');
+    chat.apply({'codexLogin': 'success'});
+    await tester.pumpAndSettle();
+    expect(find.text('已登录'), findsOneWidget);
+    await tap(tester, find.text('Codex'));
+    expect(calls.last.$1, 'agent');
+    expect(calls.last.$2['program'], 'CODEX');
+  });
+
+  testWidgets('检测到自行安装的 Codex 仍可启动，登录入口只适用于内置版', (tester) async {
+    await open(tester, {
+      'id': 'one',
+      'installed': true,
+      'remote': false,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'AVAILABLE'},
+      ],
+    });
+    expect(find.textContaining('安装内置版后可用 ChatGPT 登录'), findsOneWidget);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, find.text('Codex'));
+    expect(calls.single.$1, 'agent');
+  });
+
+  for (final ssh in [true, false]) {
+    testWidgets('远程主机不显示手机上的 Codex 登录入口，SSH 模式 $ssh', (tester) async {
+      await open(tester, {
+        'id': 'one',
+        'host': '开发机',
+        'online': true,
+        'remote': true,
+        'sshOnly': ssh,
+        'codexLogin': 'pending',
+        'agentSetup': [
+          {'program': 'CODEX', 'state': 'INSTALLED'},
+        ],
+      });
+      expect(find.text('远程主机 开发机'), findsOneWidget);
+      expect(find.text('用 ChatGPT 登录'), findsNothing);
+      expect(find.text('取消登录'), findsNothing);
+      expect(calls, isEmpty);
+    });
+  }
 
   testWidgets('窄屏上检测失败后允许重试', (tester) async {
     tester.view.physicalSize = const Size(320, 640);

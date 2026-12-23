@@ -51,7 +51,9 @@ internal data class TanukiDesignTokens(
     val reducedMotion: Boolean,
     val colors: TanukiColorTokens,
     val type: TanukiTextStyles,
-)
+) {
+    val motion = TanukiMotionSpecs(reducedMotion)
+}
 
 /** 圆角令牌的 Compose 形态。 */
 internal object TanukiShapeTokens {
@@ -70,7 +72,7 @@ internal object TanukiShapeTokens {
      * 映射到 Material3 的通用圆角阶梯。
      *
      * 这里刻意不放 `sheet`：底部弹层的“只有上圆角”是专用形状，放进通用阶梯
-     * 会让普通卡片出现方下角。通用 large/extraLarge 统一使用 chrome 的 28dp
+     * 会让普通卡片出现方下角。通用 large/extraLarge 统一使用 chrome 的 16dp
      * 全圆角，弹层继续读 [TanukiSheetShape]。
      */
     val material: Shapes = Shapes(
@@ -101,7 +103,7 @@ internal object TanukiDesign {
         get() = LocalTanukiDesignTokens.current
     val motion: TanukiMotionSpecs
         @Composable @ReadOnlyComposable
-        get() = TanukiMotionSpecs(tokens.reducedMotion)
+        get() = tokens.motion
 }
 
 private val LocalTanukiDesignTokens = staticCompositionLocalOf<TanukiDesignTokens> {
@@ -130,8 +132,8 @@ internal fun TanukiDesignTheme(
     }
     CompositionLocalProvider(LocalTanukiDesignTokens provides tokens) {
         MaterialTheme(
-            colorScheme = tokens.colors.toMaterialColorScheme(),
-            typography = tokens.type.toMaterialTypography(),
+            colorScheme = remember(tokens.colors) { tokens.colors.toMaterialColorScheme() },
+            typography = remember(tokens.type) { tokens.type.toMaterialTypography() },
             shapes = TanukiShapeTokens.material,
             content = content,
         )

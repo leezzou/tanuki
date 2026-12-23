@@ -13,10 +13,10 @@ android {
     defaultConfig {
         applicationId = "com.tanuki"
         minSdk = 26
-        // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动，主渠道与兼容渠道沿用相同目标版本。
+        // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 19
-        versionName = requestedVersion ?: "0.1.14"
+        versionCode = configuredCode ?: 29
+        versionName = requestedVersion ?: "0.1.24"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -24,7 +24,6 @@ android {
     flavorDimensions += "execution"
     productFlavors {
         create("modern") { dimension = "execution"; applicationIdSuffix = ".modern" }
-        create("compat") { dimension = "execution" }
     }
     buildTypes {
         debug { isDebuggable = true }

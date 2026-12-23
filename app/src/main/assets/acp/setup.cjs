@@ -220,5 +220,12 @@ if (args[0] === '-') {
   args.shift();
   if (args[0] === '--') args.shift();
 }
-try { say(run(args)); }
+try {
+  const status = run(args);
+  say(status);
+  // 只有本机的专用请求会附上登录处理函数。常规检测和 SSH 不会发起登录。
+  if (status === 'INSTALLED' && args[0] === 'CHECK' && args[1] === 'CODEX' && typeof loginCodex === 'function') {
+    loginCodex().catch(() => say('FAILED'));
+  }
+}
 catch { say('FAILED'); }

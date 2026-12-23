@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -75,6 +74,7 @@ import com.tanuki.lan.LanDiscoveredHost
 import com.tanuki.lan.LanDiscoveryController
 import com.tanuki.lan.LanDiscoveryCopy
 import com.tanuki.lan.LanDiscoveryPermission
+import com.tanuki.lan.LanDiscoveryPermission.Decision as DiscoveryAccess
 import com.tanuki.lan.LanDiscoveryPreferences
 import com.tanuki.lan.LanDiscoveryState
 import com.tanuki.runtime.PairingClipboardStatus
@@ -104,7 +104,7 @@ import kotlinx.coroutines.withContext
  * 远程页：独立滚动容器，支持下拉刷新。
  *
  * 页面可见时启动系统 NsdManager 发现，之后每 5 秒重扫；离开页面立即停止并释放多播锁。
- * Android 13+ 首次进入只询问一次附近设备权限；拒绝后降级为扫码/粘贴，不再自动弹窗。
+ * Android 13+ 仅当用户点击查找时才申请附近设备权限，手动或扫码连接无需此权限。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,30 +115,26 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
     val discovery by controller.state.collectAsState()
     val preferences = remember(context) { LanDiscoveryPreferences(context) }
     var permissionGranted by remember { mutableStateOf(LanDiscoveryController.hasPermission(context)) }
-    var permissionDenied by remember { mutableStateOf(false) }
+    var askedBefore by remember { mutableStateOf(preferences.permissionAsked()) }
+    val access = LanDiscoveryPermission.decide(Build.VERSION.SDK_INT, permissionGranted, askedBefore)
     var manualRefresh by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         permissionGranted = granted
-        permissionDenied = !granted
+        askedBefore = true
         preferences.markPermissionAsked()
         if (granted && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) controller.start()
     }
 
-    LaunchedEffect(Unit) {
-        when (LanDiscoveryPermission.decide(
-            Build.VERSION.SDK_INT,
-            LanDiscoveryController.hasPermission(context),
-            preferences.permissionAsked()
-        )) {
-            LanDiscoveryPermission.Decision.REQUEST -> {
-                preferences.markPermissionAsked()
-                permissionLauncher.launch(LanDiscoveryPermission.PERMISSION)
+    fun requestDiscovery() {
+        when (access) {
+            DiscoveryAccess.ALLOWED -> controller.refresh()
+            DiscoveryAccess.REQUEST -> permissionLauncher.launch(LanDiscoveryPermission.PERMISSION)
+            DiscoveryAccess.DEGRADED -> {
+                val intent = android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.fromParts("package", context.packageName, null))
+                runCatching { context.startActivity(intent) }
             }
-            LanDiscoveryPermission.Decision.ALLOWED -> {
-                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) controller.start()
-            }
-            LanDiscoveryPermission.Decision.DEGRADED -> permissionDenied = true
         }
     }
 
@@ -149,7 +145,7 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
                 Lifecycle.Event.ON_RESUME -> {
                     val granted = LanDiscoveryController.hasPermission(context)
                     permissionGranted = granted
-                    permissionDenied = !granted && preferences.permissionAsked()
+                    askedBefore = true && preferences.permissionAsked()
                     if (granted) controller.start() else controller.stop()
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> controller.stop()
@@ -180,9 +176,6 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
             if (permissionGranted) {
                 manualRefresh = true
                 controller.refresh()
-            } else {
-                // 已拒绝过权限时不再自动弹系统框，只保留扫码/粘贴降级路径。
-                permissionDenied = true
             }
         },
         modifier = Modifier.fillMaxSize()
@@ -191,27 +184,27 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 32.dp + bottomInset),
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp + bottomInset),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             RemoteHostSettingsContent(
                 model = model,
                 c = c,
                 discovery = discovery,
-                permissionDenied = permissionDenied || discovery.permissionDenied,
-                onRefresh = { if (permissionGranted) controller.refresh() }
+                access = access,
+                onRefresh = ::requestDiscovery
             )
         }
     }
 }
 
-/** 远程页主体；顺序固定为「当前主机状态 → 局域网发现的电脑 → 我的连接 → 其他方式」。 */
+/** 远程页主体；有连接时先展示状态，常用连接方式始终可见。 */
 @Composable
 private fun RemoteHostSettingsContent(
     model: TanukiUiModel,
     c: TanukiUiCallbacks,
     discovery: LanDiscoveryState,
-    permissionDenied: Boolean,
+    access: DiscoveryAccess,
     onRefresh: () -> Unit
 ) {
     var wizard by remember { mutableStateOf<WizardSession?>(null) }
@@ -223,19 +216,9 @@ private fun RemoteHostSettingsContent(
     val currentModel by rememberUpdatedState(model)
     val connectionsEnabled = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     val saved = model.remoteHost
-    val savedProfile = saved?.let { config ->
-        model.remoteProfiles.firstOrNull {
-            it.config.sameServiceAs(config)
-        }
-    }
+    val savedProfile = model.remoteProfiles.firstOrNull { it.id == model.remoteSourceProfileId }
     val failedConfig = model.remoteAttemptConfig
-    val failedProfile = model.remoteAttemptProfileId?.let { id ->
-        model.remoteProfiles.firstOrNull { it.id == id }
-    } ?: failedConfig?.let { config ->
-        model.remoteProfiles.firstOrNull {
-            it.config.sameServiceAs(config)
-        }
-    }
+    val failedProfile = model.remoteProfiles.firstOrNull { it.id == model.remoteAttemptProfileId }
 
     fun canOpenWizard(): Boolean {
         if (RemoteWizardAttemptGuard.canOpen(currentModel.remoteBusy, currentModel.remotePendingFingerprint)) return true
@@ -301,43 +284,40 @@ private fun RemoteHostSettingsContent(
             onStopManaged = c.stopManagedRemote,
             onEdit = { saved?.let { openExisting(it, savedProfile?.name.orEmpty(), savedProfile?.id) } },
             onForget = { confirmForget = true },
-            onConnectSaved = { saved?.let { c.connectRemoteHost(it) } },
+            onConnectSaved = { saved?.let { c.connectRemoteHost(it, model.remoteSourceProfileId) } },
             onEditFailed = {
                 failedConfig?.let {
                     openExisting(it, failedProfile?.name.orEmpty(), failedProfile?.id)
                 }
             },
-            onRetry = { (failedConfig ?: saved)?.let { c.connectRemoteHost(it) } }
+            onRetry = { failedConfig?.let { c.connectRemoteHost(it, model.remoteAttemptProfileId) } }
         )
 
         if (model.remotePendingFingerprint != null && wizard == null) {
             HostKeyConfirmationCard(model.remotePendingFingerprint, model.remotePendingHost, c)
         }
 
-        DshRemoteCard(enabled = connectionsEnabled)
+        if (model.remoteProfiles.isNotEmpty()) {
+            SavedProfilesCard(
+                model = model,
+                onConnect = { pendingConnect = it },
+                onEdit = { profile -> openExisting(profile.config, profile.name, profile.id) },
+                onDelete = { pendingDelete = it }
+            )
+        }
 
-        LanDiscoveryCard(
-            state = discovery,
-            permissionDenied = permissionDenied,
-            connectionEnabled = connectionsEnabled,
-            onRefresh = onRefresh,
-            onSelect = { if (canOpenWizard()) pendingLanHost = it },
-            onUseQr = ::scanQr,
-            onPaste = { openPairingWizard() }
-        )
-
-        SavedProfilesCard(
-            model = model,
-            onConnect = { pendingConnect = it },
-            onEdit = { profile -> openExisting(profile.config, profile.name, profile.id) },
-            onDelete = { pendingDelete = it }
-        )
-
-        OtherWaysCard(
+        ConnectionActions(
             enabled = connectionsEnabled,
             onUseQr = ::scanQr,
             onPaste = { openPairingWizard() },
             onUseManual = ::openManualWizard
+        )
+        LanDiscoveryCard(
+            state = discovery,
+            access = access,
+            onRefresh = onRefresh,
+            onSelect = { if (canOpenWizard()) pendingLanHost = it },
+            connectionEnabled = connectionsEnabled,
         )
 
         if (scanNotice.isNotBlank()) Text(scanNotice, style = MaterialTheme.typography.bodySmall)
@@ -416,7 +396,7 @@ private fun RemoteHostSettingsContent(
             title = { Text("删除连接“${profile.name}”？") },
             text = { Text("会删除本机加密保存的密码/私钥/配对密钥和该连接的配置；不会修改远程主机。当前已建立的远程会话不受影响。") },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = connectionsEnabled, onClick = {
                     pendingDelete = null
                     c.deleteRemoteProfile(profile.id)
                 }) { Text("删除") }
@@ -445,25 +425,24 @@ private fun RemoteHostSettingsContent(
 @Composable
 private fun LanDiscoveryCard(
     state: LanDiscoveryState,
-    permissionDenied: Boolean,
+    access: DiscoveryAccess,
     connectionEnabled: Boolean,
     onRefresh: () -> Unit,
-    onSelect: (LanDiscoveredHost) -> Unit,
-    onUseQr: () -> Unit,
-    onPaste: () -> Unit
+    onSelect: (LanDiscoveredHost) -> Unit
 ) {
     Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(LanDiscoveryCopy.SECTION_TITLE, style = MaterialTheme.typography.titleSmall)
                     Text(
                         when {
-                            permissionDenied -> "未开启权限"
+                            access == DiscoveryAccess.REQUEST -> "查找同一 Wi-Fi 下的电脑"
+                            access == DiscoveryAccess.DEGRADED -> "未开启权限"
                             state.scanning -> "正在查找同一 Wi-Fi 下的电脑…"
                             state.hosts.isEmpty() -> "未发现电脑"
                             else -> "已发现 ${state.hosts.size} 台 · 每 5 秒自动刷新"
@@ -472,12 +451,18 @@ private fun LanDiscoveryCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                TextButton(onClick = onRefresh, enabled = !permissionDenied) { Text("刷新") }
+                TextButton(onClick = onRefresh) {
+                    Text(when (access) {
+                        DiscoveryAccess.REQUEST -> "查找电脑"
+                        DiscoveryAccess.DEGRADED -> "去设置"
+                        DiscoveryAccess.ALLOWED -> "刷新"
+                    })
+                }
             }
 
             when {
-                permissionDenied -> PermissionDegraded(connectionEnabled, onUseQr, onPaste)
-                state.hosts.isEmpty() -> LanEmptyState(enabled = connectionEnabled, onUseQr = onUseQr)
+                access == DiscoveryAccess.DEGRADED -> Text(LanDiscoveryCopy.PERMISSION_DENIED, style = MaterialTheme.typography.bodySmall)
+                state.hosts.isEmpty() -> TanukiDetails("如何在电脑上开启发现") { LanEmptyState() }
                 else -> state.hosts.forEach { host ->
                     LanHostRow(host = host, enabled = connectionEnabled, onClick = { onSelect(host) })
                 }
@@ -491,26 +476,10 @@ private fun LanDiscoveryCard(
 }
 
 @Composable
-private fun PermissionDegraded(enabled: Boolean, onUseQr: () -> Unit, onPaste: () -> Unit) {
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(LanDiscoveryCopy.PERMISSION_DENIED, style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = onUseQr, enabled = enabled) { Text("扫码连接") }
-            TextButton(onClick = onPaste, enabled = enabled) { Text("粘贴配对链接") }
-        }
-    }
-}
-
-@Composable
-private fun LanEmptyState(enabled: Boolean, onUseQr: () -> Unit) {
+private fun LanEmptyState() {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(LanDiscoveryCopy.EMPTY_TITLE, style = MaterialTheme.typography.titleSmall)
         Text(
             LanDiscoveryCopy.EMPTY_DETAIL,
             style = MaterialTheme.typography.bodySmall,
@@ -534,9 +503,6 @@ private fun LanEmptyState(enabled: Boolean, onUseQr: () -> Unit) {
                     copied = true
                 }) { Text(if (copied) LanDiscoveryCopy.COPIED else LanDiscoveryCopy.COPY_COMMAND) }
             }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = onUseQr, enabled = enabled) { Text(LanDiscoveryCopy.USE_QR) }
         }
     }
 }
@@ -572,31 +538,14 @@ private fun LanHostRow(host: LanDiscoveredHost, enabled: Boolean, onClick: () ->
 
 /** 扫码/粘贴与手动填写；与局域网列表并列，作为网络不支持发现时的稳定入口。 */
 @Composable
-private fun OtherWaysCard(enabled: Boolean, onUseQr: () -> Unit, onPaste: () -> Unit, onUseManual: () -> Unit) {
-    Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(LanDiscoveryCopy.OTHER_TITLE, style = MaterialTheme.typography.titleSmall)
-            Text(
-                LanDiscoveryCopy.OTHER_DETAIL,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Button(onClick = onUseQr, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-                Text("扫码连接")
-            }
-            OutlinedButton(onClick = onPaste, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text("粘贴配对链接") }
-            TextButton(onClick = onUseManual, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-                Text(LanDiscoveryCopy.USE_MANUAL)
-            }
-            Text(
-                "向导会自动读取剪贴板里的配对链接；读不到时仍可手动粘贴。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+private fun ConnectionActions(enabled: Boolean, onUseQr: () -> Unit, onPaste: () -> Unit, onUseManual: () -> Unit) {
+    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            ActionRow(LanDiscoveryCopy.USE_MANUAL, "SSH · 已有服务或自动托管", enabled = enabled, onClick = onUseManual)
+            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            ActionRow("扫码连接", enabled = enabled, onClick = onUseQr)
+            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            ActionRow("粘贴配对链接", enabled = enabled, onClick = onPaste)
         }
     }
 }
@@ -647,6 +596,8 @@ private fun StatusCard(
     val saved = model.remoteHost
     var confirmStop by remember(status.managedConnectionId) { mutableStateOf(false) }
     val managedId = status.managedConnectionId
+    if (status.phase == RemotePhase.LOCAL && saved == null && !model.remoteBusy &&
+        model.remoteFailure == null && model.remoteError.isBlank() && model.remoteMessage.isBlank()) return
     if (confirmStop && managedId != null) {
         AlertDialog(
             onDismissRequest = { confirmStop = false },
@@ -661,11 +612,11 @@ private fun StatusCard(
         )
     }
     Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("当前主机状态", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 Text(
@@ -674,11 +625,6 @@ private fun StatusCard(
                     color = if (status.sshConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Text(
-                modeImpact(status.phase),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             if (status.sshConnected) {
                 RemoteFact("远程主机", status.host)
                 status.localPort?.let { RemoteFact("SSH 隧道", "127.0.0.1:$it") }
@@ -747,50 +693,43 @@ private fun SavedProfilesCard(
     onEdit: (RemoteHostProfile) -> Unit,
     onDelete: (RemoteHostProfile) -> Unit
 ) {
+    val enabled = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("我的连接", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 TanukiAnimatedCount("${model.remoteProfiles.size} 个", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (model.remoteProfiles.isEmpty()) {
-                Text(
-                    "还没有保存的连接。完成向导的“测试连接”后，可以命名保存，下次一键连接。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                model.remoteProfiles.forEach { profile ->
-                    val endpoint = profile.config.relay?.let {
-                        "TLS 中继 · ${it.endpointLabel()} · ${profile.config.user}"
-                    } ?: "${profile.config.user}@${profile.config.host}:${profile.config.sshPort}"
-                    Surface(
-                        shape = MaterialTheme.shapes.large,
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(profile.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                if (profile.id == model.remoteActiveProfileId) {
-                                    AssistChip(onClick = {}, label = { Text("上次使用") })
-                                }
+            model.remoteProfiles.forEach { profile ->
+                val endpoint = profile.config.relay?.let {
+                    "TLS 中继 · ${it.endpointLabel()} · ${profile.config.user}"
+                } ?: "${profile.config.user}@${profile.config.host}:${profile.config.sshPort}"
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(profile.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            if (profile.id == model.remoteActiveProfileId) {
+                                AssistChip(onClick = {}, label = { Text("上次使用") })
                             }
-                            Text(endpoint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(
-                                profile.config.serviceLabel(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(onClick = { onConnect(profile) }, enabled = !model.remoteBusy) { Text("连接") }
-                                TextButton(onClick = { onEdit(profile) }, enabled = !model.remoteBusy) { Text("编辑") }
-                                TextButton(onClick = { onDelete(profile) }, enabled = !model.remoteBusy) { Text("删除") }
-                            }
+                        }
+                        Text(endpoint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            profile.config.serviceLabel(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { onConnect(profile) }, enabled = enabled) { Text("连接") }
+                            TextButton(onClick = { onEdit(profile) }, enabled = enabled) { Text("编辑") }
+                            TextButton(onClick = { onDelete(profile) }, enabled = enabled) { Text("删除") }
                         }
                     }
                 }
@@ -808,7 +747,7 @@ private fun HostKeyConfirmationCard(fingerprint: String, host: String, c: Tanuki
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("首次连接：核对远程主机密钥", style = MaterialTheme.typography.titleSmall)
             if (host.isNotBlank()) Text("远程主机：$host", style = MaterialTheme.typography.bodySmall)
             SelectionContainer {
@@ -922,7 +861,9 @@ private fun RemoteWizardDialog(
             session.machine.onFailure(
                 com.tanuki.runtime.RemoteConnectionErrors.validation("连接配置不完整，请返回上一步检查主机、账号和认证信息")
             )
-        } else if (!session.attempt.submit(config, currentModel.remoteBusy, currentModel.remotePendingFingerprint, c.testRemoteHost)) {
+        } else if (!session.attempt.submit(config, currentModel.remoteBusy, currentModel.remotePendingFingerprint) {
+                c.testRemoteHost(it, state.editingProfileId)
+            }) {
             // 防御迟到点击：控制器拒绝并发尝试时，不能让向导停在等待别人的结果的状态。
             session.machine.onFailure(com.tanuki.runtime.RemoteConnectionErrors.validation("当前另有连接正在进行，请完成后重新测试"))
         }
@@ -1042,7 +983,7 @@ private fun RemoteWizardDialog(
                             model = model,
                             session = session,
                             state = state,
-                            onRetryConnect = { if (canBeginTest()) session.machine.buildConfig()?.let(c.connectRemoteHost) },
+                            onRetryConnect = { if (canBeginTest()) session.machine.buildConfig()?.let { c.connectRemoteHost(it, state.editingProfileId) } },
                             onRetest = ::retest
                         )
                     }
@@ -1828,43 +1769,6 @@ object RemoteHostSwitchPresentation {
 }
 
 /**
- * 供 DshNativePage 头部复用的主机切换 chip。
- *
- * 接线方只需要传入真实的 [status] 与本地服务是否运行；不要用“上次成功”的本地状态冒充。
- */
-@Composable
-fun RemoteHostSwitchChip(
-    status: RemoteHostStatus,
-    localRunning: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val visual = RemoteHostSwitchPresentation.of(status, localRunning)
-    val dotColor = when (visual.tone) {
-        RemoteHostChipTone.LOCAL, RemoteHostChipTone.REMOTE -> MaterialTheme.colorScheme.primary
-        RemoteHostChipTone.BUSY -> MaterialTheme.colorScheme.tertiary
-        RemoteHostChipTone.ERROR -> MaterialTheme.colorScheme.error
-        RemoteHostChipTone.OFFLINE -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Surface(
-        onClick = onClick,
-        enabled = RemoteHostSwitchPresentation.canSwitch(status),
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = modifier
-    ) {
-        Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(Modifier.size(8.dp).background(dotColor, CircleShape))
-            Text(visual.label, style = MaterialTheme.typography.labelMedium)
-        }
-    }
-}
-
-/**
  * 主机切换 sheet；由页面根部持有是否显示。
  *
  * 切换失败时保留 [RemoteHostStatus.error] 与“返回原主机”动作，不静默回到另一台主机。
@@ -1977,19 +1881,6 @@ private fun phaseLabel(phase: RemotePhase): String = when (phase) {
     RemotePhase.SSH_ONLY -> "已连接 · 仅 SSH"
     RemotePhase.REMOTE -> "远程已连接"
     RemotePhase.FALLBACK -> "已回退本地"
-}
-
-private fun modeImpact(phase: RemotePhase): String = when (phase) {
-    RemotePhase.LOCAL ->
-        "当前使用手机上的 DSH。选择下面的电脑即可开始连接。"
-    RemotePhase.CONNECTING ->
-        "正在连接电脑，请稍候。"
-    RemotePhase.SSH_ONLY ->
-        "新建对话时请选择电脑上的外部 Agent。断开后可继续使用手机上的 DSH。"
-    RemotePhase.REMOTE ->
-        "当前使用电脑上的 DSH。断开后会回到手机。"
-    RemotePhase.FALLBACK ->
-        "未能连接电脑，已回到手机。可以按下方提示重试。"
 }
 
 /**

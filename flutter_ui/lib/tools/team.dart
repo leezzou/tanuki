@@ -56,7 +56,7 @@ class _TeamPageState extends State<TeamPage> {
 
   Future<void> askLead() async {
     if (await _compose(context, api) == true && mounted) {
-      _toast(context, '已提交给主助手。成员和任务将在创建后显示。');
+      _toast(context, '已提交给主助手');
       await refresh();
     }
   }
@@ -90,7 +90,7 @@ class _TeamPageState extends State<TeamPage> {
         ],
       ),
       body: widget.sessionId.isEmpty
-          ? const Center(child: Text('先打开一个主会话，再管理协作。'))
+          ? const Center(child: Text('请先打开主会话'))
           : RefreshIndicator(
               onRefresh: refresh,
               child: ListView(
@@ -102,10 +102,10 @@ class _TeamPageState extends State<TeamPage> {
                   if (error != null) _Notice(error!, retry: refresh),
                   if (board != null) ...[
                     if (board?['incomplete'] == true)
-                      const _Notice('主机会话中有无法读取的协作记录，以下仅显示已确认的信息。'),
+                      const _Notice('部分协作记录暂不可用'),
                     Material(
                       color: colors.primaryContainer,
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(16),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(18, 16, 14, 12),
                         child: Column(
@@ -143,7 +143,7 @@ class _TeamPageState extends State<TeamPage> {
                             ),
                             Text(
                               members.isEmpty
-                                  ? '说明目标，让主助手分配任务。'
+                                  ? '分配任务给团队'
                                   : '${members.length} 位成员  ·  ${tasks.isEmpty ? "暂无任务" : "已完成 $done / ${tasks.length} 项任务"}',
                               style: theme.textTheme.bodyMedium?.copyWith(
                                 color: colors.onPrimaryContainer,
@@ -171,7 +171,7 @@ class _TeamPageState extends State<TeamPage> {
                     if (members.isEmpty)
                       const Padding(
                         padding: EdgeInsets.symmetric(vertical: 18),
-                        child: Text('还没有子代理。主助手创建后，成员会自动出现在这里。'),
+                        child: Text('还没有子代理'),
                       ),
                     for (final member in members)
                       ListTile(
@@ -203,8 +203,8 @@ class _TeamPageState extends State<TeamPage> {
                         padding: const EdgeInsets.symmetric(vertical: 18),
                         child: Text(
                           board?['teamEnabled'] == true
-                              ? '主助手尚未发布任务。'
-                              : '当前引擎未返回团队任务板。启用官方团队插件后可查看分工和进度。',
+                              ? '暂无任务'
+                              : '启用团队插件后可查看任务。',
                         ),
                       ),
                     for (final task in tasks) _TaskTile(task),
@@ -419,6 +419,7 @@ class _MemberPageState extends State<_MemberPage> {
 Future<bool?> _compose(BuildContext context, _Tools api, {String? child}) =>
     showDialog<bool>(
       context: context,
+      animationStyle: panelMotion(context),
       barrierDismissible: false,
       builder: (_) => _PromptDialog(api: api, child: child),
     );

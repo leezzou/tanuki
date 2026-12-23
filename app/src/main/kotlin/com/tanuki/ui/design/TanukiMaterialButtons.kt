@@ -16,20 +16,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
 
-/** 仅覆盖 Material 按钮配色；尺寸、交互、内容和调用方的显式语义色保持原样。 */
+/** Material 按钮使用统一控件圆角和配色，保留调用方的显式样式。 */
 @Composable
 internal fun TanukiButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    shape: Shape = ButtonDefaults.shape,
+    shape: Shape = TanukiShapeTokens.control,
     colors: ButtonColors = ButtonDefaults.buttonColors(
         containerColor = Color(TanukiDesign.tokens.colors.primaryFill),
         contentColor = Color(TanukiDesign.tokens.colors.onPrimary),
         disabledContainerColor = Color(TanukiDesign.tokens.colors.surfaceMuted),
         disabledContentColor = Color(TanukiDesign.tokens.colors.textDisabled),
     ),
-    elevation: ButtonElevation? = ButtonDefaults.buttonElevation(),
+    elevation: ButtonElevation? = null,
     border: BorderStroke? = null,
     contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
     interactionSource: MutableInteractionSource? = null,
@@ -53,7 +53,7 @@ internal fun TanukiOutlinedButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    shape: Shape = ButtonDefaults.outlinedShape,
+    shape: Shape = TanukiShapeTokens.control,
     colors: ButtonColors = ButtonDefaults.outlinedButtonColors(
         containerColor = Color(TanukiDesign.tokens.colors.surface),
         contentColor = Color(TanukiDesign.tokens.colors.textPrimary),
@@ -75,14 +75,14 @@ internal fun TanukiTonalButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    shape: Shape = ButtonDefaults.filledTonalShape,
+    shape: Shape = TanukiShapeTokens.control,
     colors: ButtonColors = ButtonDefaults.filledTonalButtonColors(
         containerColor = Color(TanukiDesign.tokens.colors.surface),
         contentColor = Color(TanukiDesign.tokens.colors.textPrimary),
         disabledContainerColor = Color(TanukiDesign.tokens.colors.surfaceMuted),
         disabledContentColor = Color(TanukiDesign.tokens.colors.textDisabled),
     ),
-    elevation: ButtonElevation? = ButtonDefaults.filledTonalButtonElevation(),
+    elevation: ButtonElevation? = null,
     border: BorderStroke? = BorderStroke(1.dp, Color(TanukiDesign.tokens.colors.outline)),
     contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
     interactionSource: MutableInteractionSource? = null,

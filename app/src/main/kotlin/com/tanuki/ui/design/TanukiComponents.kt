@@ -99,11 +99,11 @@ internal fun TanukiPillButton(
                     scaleX = if (tokens.reducedMotion) 1f else scale
                     scaleY = if (tokens.reducedMotion) 1f else scale
                 }
-                .clip(TanukiShapeTokens.pill)
+                .clip(TanukiShapeTokens.control)
                 .background(Color(colors.background))
                 .then(
                     if (colors.border != null) {
-                        Modifier.border(1.dp, Color(colors.border), TanukiShapeTokens.pill)
+                        Modifier.border(1.dp, Color(colors.border), TanukiShapeTokens.control)
                     } else {
                         Modifier
                     },
@@ -118,7 +118,7 @@ internal fun TanukiPillButton(
                 .semantics(mergeDescendants = true) {
                     if (loading) stateDescription = "处理中"
                 }
-                .padding(horizontal = TanukiSpace.XL_DP.dp, vertical = TanukiSpace.MD_DP.dp),
+                .padding(horizontal = TanukiSpace.LG_DP.dp, vertical = TanukiSpace.MD_DP.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(TanukiSpace.SM_DP.dp, Alignment.CenterHorizontally),
         ) {
@@ -257,7 +257,7 @@ internal fun TanukiStatusChip(
     val interaction = remember { MutableInteractionSource() }
     val base = modifier
         .heightIn(min = if (onClick != null) TanukiSpace.TOUCH_TARGET_MIN_DP.dp else 28.dp)
-        .clip(TanukiShapeTokens.pill)
+        .clip(if (onClick != null) TanukiShapeTokens.control else TanukiShapeTokens.pill)
         .background(if (tokens.reducedMotion) Color(role.container) else background)
         // 需要更完整说法（例如“权限：可写，点击管理”）时覆盖朗读内容；
         // 不传时保留下面的可见标签，不产生额外语义节点。

@@ -5,7 +5,6 @@ import com.tanuki.runtime.DshCookieIsolation
 import com.tanuki.runtime.DshCookieJar
 import com.tanuki.runtime.RemoteHostConfig
 import com.tanuki.runtime.RemoteRelayPairing
-import com.tanuki.web.DshConnectionPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -83,21 +82,6 @@ class DshRemoteIsolationTest {
         assertEquals(listOf("port-auth"), jar.load(otherDshPort.cookieScope()).map { it.name })
         assertTrue(jar.load(otherUser.cookieScope()).none { it.value.contains("alice-secret") })
         assertTrue(jar.load(otherDshPort.cookieScope()).none { it.value.contains("alice-secret") })
-    }
-
-    @Test
-    fun authStateUsesActiveEndpointNotLocalProcessState() {
-        val remote = "http://127.0.0.1:42000"
-        val url = "$remote/?token=synthetic"
-        // 本地 STOPPED 时端点已被清理，不能把旧页面认证结果当成当前连接。
-        assertFalse(DshConnectionPolicy.canVerifyCookie(null, remote))
-        // 远程独立连接没有本地 ServiceState.RUNNING，但活动端点仍允许 200/401 收敛。
-        assertTrue(DshConnectionPolicy.canVerifyCookie(remote, remote))
-        assertTrue(DshConnectionPolicy.canRetryAuthentication(remote, url, remote, url))
-        // Cookie 失效后若端点或 token URL 已变化，不允许把旧票据重放给新连接。
-        assertFalse(DshConnectionPolicy.canRetryAuthentication(remote, url, "http://127.0.0.1:42001", url))
-        assertFalse(DshConnectionPolicy.canRetryAuthentication(remote, "$remote/?token=other", remote, url))
-        assertFalse(DshConnectionPolicy.canVerifyCookie("http://127.0.0.1:42001", remote))
     }
 
     private fun cookie(name: String, value: String) = DshCookie(name, value)

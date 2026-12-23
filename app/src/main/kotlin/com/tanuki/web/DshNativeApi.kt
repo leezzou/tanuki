@@ -537,7 +537,7 @@ class DshNativeClient(
                 }
                 "api-session/error" -> {
                     if (frame.args.length() < 1 || frame.args.optString(0) != sessionId) return null
-                    DshLiveEvent.Failure("官方 Agent 报告错误，可切换官方界面查看详情")
+                    DshLiveEvent.Failure("Agent 报告错误，请检查模型和登录状态后重试")
                 }
                 else -> null
             }
@@ -589,7 +589,7 @@ class DshNativeClient(
             throw error
         } catch (_: Exception) {
             // 不回显响应正文/凭据；失败后断开聊天 Peer，让 Host 继续交给可见审批入口。
-            throw IOException("审批转交失败，已断开聊天实时连接；请刷新重连或切换官方界面处理")
+            throw IOException("审批转交失败，已断开聊天实时连接。请重新连接后再处理审批")
         }
     }
 

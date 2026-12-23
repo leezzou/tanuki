@@ -49,12 +49,8 @@ internal fun tanukiPageMotion(
     layoutDirection: LayoutDirection,
     webView: Boolean = false,
 ): TanukiPageMotion {
-    val duration = when {
-        reducedMotion || navigation == TanukiPageNavigation.Instant -> 0
-        navigation == TanukiPageNavigation.Peer -> TanukiMotion.toggle.durationMs
-        navigation == TanukiPageNavigation.Forward -> TanukiMotion.page.durationMs
-        else -> TanukiMotion.sheetDismiss.durationMs
-    }
+    val duration = if (navigation == TanukiPageNavigation.Instant) 0
+        else TanukiMotion.durationMs(TanukiMotion.page, reducedMotion)
     val easing = when (navigation) {
         TanukiPageNavigation.Forward -> TanukiMotionEasing.enter
         TanukiPageNavigation.Back -> TanukiMotionEasing.exit
@@ -62,16 +58,20 @@ internal fun tanukiPageMotion(
     }
     val direction = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f
     val offset = if (duration == 0 || webView) 0f else when (navigation) {
-        TanukiPageNavigation.Forward -> 16f * direction
-        TanukiPageNavigation.Back -> -16f * direction
+        TanukiPageNavigation.Forward -> 8f * direction
+        TanukiPageNavigation.Back -> -8f * direction
         else -> 0f
     }
     return TanukiPageMotion(duration, offset, tween(durationMillis = duration, easing = easing))
 }
 
-/** 设置页是主目的地的子层级，分区是设置页的下一层；不维护第二份返回栈。 */
+/** 聊天是主页，从会话抽屉打开的页面同级，设置分区再深入一级。 */
 internal data class TanukiPageRoute(val destination: Int, val section: String? = null) {
-    val depth: Int get() = if (destination == 4) if (section == null) 1 else 2 else 0
+    val depth: Int get() = when {
+        destination == 1 -> 0
+        section == null -> 1
+        else -> 2
+    }
 }
 
 internal fun tanukiPageNavigation(from: TanukiPageRoute, to: TanukiPageRoute): TanukiPageNavigation = when {

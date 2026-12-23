@@ -134,7 +134,7 @@ class UpdateManager(
                 check(manager.state.value.service == ServiceState.RUNNING) { "新版本使用正式数据启动失败；请恢复匹配快照" }
                 File(manager.paths.state, "update-transaction").delete()
                 manager.state.update { it.copy(update = UpdateState.SUCCESS,stage="DSH ${release.version} 安装与本机启动检查完成",error="",failure=null) }
-                manager.event("DSH 安装与本机 Web 健康检查通过；官方网页需重新认证。模型和数据迁移兼容性仍需人工验收")
+                manager.event("DSH 已安装，本机服务检查通过")
                 manager.completeOperationRetry(retryId)
             } catch (t: Throwable) {
                 manager.fail(t)

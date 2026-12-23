@@ -67,22 +67,22 @@ internal object TanukiFileVisuals {
     fun emptyCopy(query: String, hasEntries: Boolean, writable: Boolean): TanukiFileEmptyCopy = when {
         query.isNotEmpty() -> TanukiFileEmptyCopy(
             title = "暂无匹配文件",
-            detail = "试试更短的文件名，或清除搜索。",
+            detail = "试试更短的文件名。",
             actionLabel = "清除搜索",
         )
         hasEntries -> TanukiFileEmptyCopy(
             title = "暂无可见文件",
-            detail = "当前只有隐藏文件；在“排序与显示”中显示隐藏文件。",
+            detail = "此处只有隐藏文件。",
             actionLabel = "显示隐藏文件",
         )
         writable -> TanukiFileEmptyCopy(
             title = "暂无文件",
-            detail = "从手机导入文件，或新建文件夹开始整理。",
+            detail = "导入会创建新项目，也可以新建文件夹。",
             actionLabel = "从手机导入",
         )
         else -> TanukiFileEmptyCopy(
             title = "暂无文件",
-            detail = "此位置暂无内容，可以刷新后重试。",
+            detail = "刷新后重试。",
             actionLabel = "刷新",
         )
     }

@@ -40,7 +40,7 @@ internal class TanukiMotionSpecs(val reducedMotion: Boolean) {
     )
     fun <T> state(): TweenSpec<T> = toggle()
     fun <T> sheet(opening: Boolean): TweenSpec<T> = tween(
-        duration(if (opening) TanukiMotion.sheetOpen else TanukiMotion.layout),
+        duration(if (opening) TanukiMotion.sheetOpen else TanukiMotion.sheetDismiss),
         easing = if (opening) TanukiMotionEasing.enter else TanukiMotionEasing.exit,
     )
     fun <T> scrim(): TweenSpec<T> = toggle()

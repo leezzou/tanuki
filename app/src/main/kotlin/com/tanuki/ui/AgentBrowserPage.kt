@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -42,6 +43,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -74,7 +76,7 @@ private fun browserFileSize(bytes: Long): String = when {
 fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Modifier, connectionError: String? = null,
     onShowOverlay: (() -> Unit)? = null, onHideOverlay: () -> Unit = {}, openRequest: Int = 0,
     fullscreen: Boolean = false, onFullscreen: (Boolean) -> Unit = {},
-    onSettings: (() -> Unit)? = null, bottomInset: Dp = 0.dp, showControlBar: Boolean = true) {
+    onSettings: (() -> Unit)? = null, bottomInset: Dp = 0.dp, onClosePage: (() -> Unit)? = null) {
     val state by controller.state.collectAsState()
     val interactionModifier = modifier.pointerInput(controller) {
         awaitPointerEventScope {
@@ -108,6 +110,10 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val id = exporting; exporting = null
         if (uri != null && id != null) controller.library.export(context.applicationContext, id, uri) { controller.notify(it) }
+    }
+    fun toggleAiControl() {
+        if (state.closed || state.rendererFailed || state.privatePage) return
+        if (state.authorizedClient != null) controller.takeControl() else controller.grantConnection()
     }
     fun open() { if (address.text.isNotBlank()) { focus.clearFocus(); keyboard?.hide(); controller.navigateInput(address.text) } }
     fun showPage(name: String) { menu = null; libraryQuery = ""; screen = name }
@@ -150,38 +156,57 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
     if (screen == null) Surface(pageModifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().imePadding()) {
-            if (!fullscreen) Row(Modifier.fillMaxWidth().zIndex(1f).padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (onSettings != null) Text("浏览器", style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                // 标签放在外层，避免覆盖编辑节点的文本选择语义。
-                Box(Modifier.weight(1f).semantics { contentDescription = "网址输入框" }) {
-                    BasicTextField(address, { controller.noteHumanInteraction(); address = it.copy(text = it.text.take(8192)) },
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).focusRequester(addressFocus),
-                        interactionSource = addressInteractions,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        singleLine = true, enabled = !state.closed && !state.rendererFailed,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { open() }),
-                        decorationBox = { field ->
-                            Box {
-                                // 视觉背板更薄，触摸和大字体高度仍由内容决定。
-                                Box(Modifier.matchParentSize().padding(vertical = 4.dp)
-                                    .background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.extraLarge))
-                                Row(Modifier.heightIn(min = 48.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Box(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                                        if (address.text.isEmpty()) Text("搜索或输入网址", style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        field()
-                                    }
-                                    IconButton(onClick = ::open, enabled = address.text.isNotBlank() && !state.closed && !state.rendererFailed) {
-                                        Icon(Icons.Default.ArrowForward, "前往", Modifier.size(20.dp))
+            if (!fullscreen) BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {
+                // 窄屏或大字体下优先保证输入区，避免「前往」占据地址框中心。
+                val titleWidth = with(LocalDensity.current) { MaterialTheme.typography.titleLarge.fontSize.toDp() * 3 }
+                val actionWidth = (if (onShowOverlay == null) 0.dp else 54.dp) +
+                    (if (onClosePage == null) 0.dp else 46.dp)
+                val showTitle = maxWidth >= titleWidth + 310.dp + actionWidth
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .padding(start = if (onClosePage == null) 16.dp else 8.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (onClosePage != null) IconButton(onClick = onClosePage) {
+                        TanukiIcon(TanukiGlyph.Back, "返回聊天")
+                    }
+                    if (showTitle) Text("浏览器", style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                    // 标签放在外层，避免覆盖编辑节点的文本选择语义。
+                    Box(Modifier.weight(1f).semantics { contentDescription = "网址输入框" }) {
+                        BasicTextField(address, { controller.noteHumanInteraction(); address = it.copy(text = it.text.take(8192)) },
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).focusRequester(addressFocus),
+                            interactionSource = addressInteractions,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            singleLine = true, enabled = !state.closed && !state.rendererFailed,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(onGo = { open() }),
+                            decorationBox = { field ->
+                                Box {
+                                    // 视觉背板更薄，触摸和大字体高度仍由内容决定。
+                                    Box(Modifier.matchParentSize().padding(vertical = 4.dp)
+                                        .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.small)
+                                        .border(1.dp, if (addressFocused) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small))
+                                    Row(Modifier.heightIn(min = 48.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                                            if (address.text.isEmpty()) Text("搜索或输入网址", style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            field()
+                                        }
+                                        IconButton(onClick = ::open, enabled = address.text.isNotBlank() && !state.closed && !state.rendererFailed) {
+                                            Icon(Icons.Default.ArrowForward, "前往", Modifier.size(20.dp))
+                                        }
                                     }
                                 }
-                            }
-                        })
+                            })
+                    }
+                    BrowserPermissionToggle(state, ::toggleAiControl)
+                    if (onShowOverlay != null) {
+                        val overlay = state.overlayFrame != null
+                        IconButton(onClick = if (overlay) onHideOverlay else onShowOverlay) {
+                            TanukiIcon(TanukiGlyph.Browser, if (overlay) "收回浏览器小窗" else "浏览器小窗")
+                        }
+                    }
                 }
-                if (onSettings != null) IconButton(onClick = onSettings) { TanukiIcon(TanukiGlyph.Settings, "设置") }
             }
             if (!fullscreen) Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
@@ -202,22 +227,12 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
                 IconButton(onClick = { focus.clearFocus(); keyboard?.hide(); onFullscreen(true) }) { TanukiIcon(TanukiGlyph.Expand, "浏览器进入全屏") }
                 IconButton(onClick = { menu = "main" }) { Icon(Icons.Default.Menu, "浏览器菜单") }
             }
-            if (!fullscreen && !showControlBar && state.privatePage) Text("登录授权页 · AI 不可查看或操作",
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
-            if (!fullscreen && showControlBar) Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (state.authorizedClient != null) Icons.Default.SmartToy else Icons.Default.Person, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                    Text(if (state.privatePage) "登录授权页 · AI 不可查看或操作" else if (state.takeoverRequested) "AI 可查看，操作已暂停" else if (state.authorizedClient != null) "AI 可操作 · 点网页可临时接管"
-                        else state.idleReturnSeconds?.let { "你在操作 · ${it}秒未操作后交回 AI" } ?: "AI 可查看 · 操作权已收回",
-                        Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.labelSmall)
-                    TextButton(onClick = { if (state.authorizedClient != null) controller.takeControl() else controller.grantConnection() }, enabled = !state.closed && !state.rendererFailed && !state.privatePage) {
-                        Text(if (state.authorizedClient != null) "撤销 AI 操作权限" else "交回 AI", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-            }
+            if (!fullscreen && state.privatePage) Text("登录授权页 · AI 不可查看或操作",
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (showFind && !fullscreen) Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(findText, { controller.noteHumanInteraction(); findText = it.take(200); controller.find(findText) }, Modifier.weight(1f).semantics { contentDescription = "页内查找输入框" }, singleLine = true,
-                    shape = MaterialTheme.shapes.large, label = { Text("页内查找") }, supportingText = { Text("${state.findIndex} / ${state.findCount}") })
+                    shape = MaterialTheme.shapes.small, label = { Text("页内查找") }, supportingText = { Text("${state.findIndex} / ${state.findCount}") })
                 IconButton(onClick = { controller.findNext(false) }, enabled = state.findCount > 0) { Icon(Icons.Default.KeyboardArrowUp, "上一个匹配") }
                 IconButton(onClick = { controller.findNext(true) }, enabled = state.findCount > 0) { Icon(Icons.Default.KeyboardArrowDown, "下一个匹配") }
                 IconButton(onClick = { showFind = false; controller.clearFind() }) { Icon(Icons.Default.Close, "关闭查找") }
@@ -228,13 +243,14 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
                 Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 IconButton(onClick = controller::dismissNotice) { Icon(Icons.Default.Close, "关闭提示") }
             } }
-            if (state.loading) LinearProgressIndicator(progress = state.loadProgress / 100f, modifier = Modifier.fillMaxWidth())
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+                // 进度覆盖在视口顶端，加载开始或结束时不重新测量网页。
+                if (state.loading) LinearProgressIndicator(progress = state.loadProgress / 100f,
+                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(2.dp).zIndex(1f))
                 if (state.overlayFrame != null) Column(Modifier.fillMaxSize().padding(bottom = bottomInset).padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically), horizontalAlignment = Alignment.CenterHorizontally) {
                     TanukiIcon(TanukiGlyph.Browser, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.primary)
                     Text("网页正在悬浮窗中显示", style = MaterialTheme.typography.titleMedium)
-                    Text("可显示在其他应用上方，拖动左下角或右下角调整大小。", style = MaterialTheme.typography.bodyMedium)
                     FilledTonalButton(onClick = onHideOverlay) { Text("收回到完整浏览器") }
                 }
                 else if (!state.closed && !state.rendererFailed && state.url.isNotEmpty()) key(state.activeTab) {
@@ -256,20 +272,15 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
                 }
                 if (state.overlayFrame == null && state.url.isEmpty() && !state.rendererFailed) Column(Modifier.fillMaxSize().padding(bottom = bottomInset).verticalScroll(rememberScrollState()).padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                        Box(Modifier.size(68.dp), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Public, null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                    Text("开始浏览", style = MaterialTheme.typography.headlineSmall)
+                    Icon(Icons.Default.Public, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
+                    Text("开始浏览", style = MaterialTheme.typography.titleLarge)
                     if (fullscreen) FilledTonalButton(onClick = { onFullscreen(false) }) { Text("退出全屏后输入网址") }
                     else FilledTonalButton(onClick = { addressFocus.requestFocus(); keyboard?.show() }) { Text("搜索或输入网址") }
-                    Text("${BrowserSearchEngine.from(library.searchEngine).title} · 收藏、历史和下载在顶部菜单", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
-        if (fullscreen) Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(25.dp),
-            color = MaterialTheme.colorScheme.surface, tonalElevation = 6.dp,
+        if (fullscreen) Surface(shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp,
             modifier = Modifier.align(Alignment.TopEnd).zIndex(1f).displayCutoutPadding().statusBarsPadding().padding(end = 12.dp, top = 8.dp)) {
             IconButton(onClick = { onFullscreen(false) }, modifier = Modifier.size(48.dp)) {
                 TanukiIcon(TanukiGlyph.Contract, "浏览器退出全屏")
@@ -285,7 +296,7 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
         when (screen) {
             "页面总览" -> {
                 Text("${state.tabs.size} 个页面", Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
-                LazyVerticalGrid(columns = GridCells.Adaptive(144.dp), modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                LazyVerticalGrid(columns = GridCells.Adaptive(144.dp), modifier = Modifier.weight(1f).padding(horizontal = 16.dp),
                     contentPadding = PaddingValues(bottom = bottomInset + 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(state.tabs, key = { it.id }) { tab -> Surface(shape = MaterialTheme.shapes.large,
@@ -304,17 +315,18 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
             }
             "浏览器设置" -> Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomInset)) {
                 BrowserPreference("通用", "搜索引擎与页面显示", Icons.Default.Tune) { screen = "通用" }
-                BrowserPreference("权限与后台", "AI 接管、收回权限和后台运行", Icons.Default.Security) { screen = "权限与后台" }
+                BrowserPreference("权限与后台", "AI 操作权限、悬浮窗和后台运行", Icons.Default.Security) { screen = "权限与后台" }
                 BrowserPreference("数据管理", "历史、收藏与下载文件", Icons.Default.FolderOpen) { screen = "数据管理" }
                 BrowserPreference("关于浏览器", "内核与数据隔离说明", Icons.Default.Info) { screen = "关于浏览器" }
             }
             "通用" -> Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomInset)) {
                 BrowserPreference("搜索引擎", BrowserSearchEngine.from(library.searchEngine).title, Icons.Default.Search) { dialog = "搜索引擎" }
                 BrowserPreference("当前页面显示模式", BrowserPageMode.from(state.pageMode).title, Icons.Default.Devices) { selectedMode = BrowserPageMode.from(state.pageMode); dialog = "页面显示模式" }
-                ListItem(modifier = Modifier.padding(horizontal = 4.dp).toggleable(library.avoidBottomControls,
+                // 仅有浮动遮挡的宿主需要额外预留视口。
+                if (bottomInset > 0.dp) ListItem(modifier = Modifier.padding(horizontal = 4.dp).toggleable(library.avoidBottomControls,
                     role = Role.Switch, onValueChange = controller.library::setAvoidBottomControls),
                     headlineContent = { Text("避让网页底部控件") },
-                    supportingContent = { Text("开启后预留底部空间，避免网页自己的固定输入框或按钮被导航遮挡") },
+                    supportingContent = { Text("为网页底部的输入框和按钮留出空间") },
                     leadingContent = { Icon(Icons.Default.KeyboardArrowUp, null) },
                     trailingContent = { Switch(library.avoidBottomControls, onCheckedChange = null) })
             }
@@ -324,46 +336,55 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
                 BrowserPreference("下载与截图", "${library.downloads.size} 个文件 · 查看、导出或删除", Icons.Default.Download) { showPage("下载与截图") }
                 BrowserPreference("清空历史记录", "不会删除收藏或下载", Icons.Default.DeleteOutline) { dialog = "清空历史记录" }
             }
-            "权限与后台" -> Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomInset).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text(if (state.authorizedClient != null) "AI 可以操作浏览器" else "浏览器由你控制", style = MaterialTheme.typography.titleMedium)
-                Text("当前工具连接可查看普通网页，默认允许操作；登录授权临时页始终不向 AI 开放。触碰网页先暂停 AI；临时接管后，30 秒没有点击、滑动或输入会交回 AI。切页与后台不会另外撤销权限。")
-                FilledTonalButton(onClick = { if (state.authorizedClient != null) controller.takeControl() else controller.grantConnection() }) { Text(if (state.authorizedClient != null) "撤销 AI 操作权限" else "交回 AI") }
-                Text("显式撤销会记住你的选择，不因空闲、切页或重启自动交回。提交、付款、发布等业务操作仍需另外确认。", style = MaterialTheme.typography.bodySmall)
+            "权限与后台" -> Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomInset).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(when {
+                    state.privatePage -> "登录授权页 · AI 不可查看或操作"
+                    state.authorizedClient != null -> "AI 可以操作浏览器"
+                    else -> "浏览器由你控制"
+                }, style = MaterialTheme.typography.titleMedium)
+                Text("触碰网页可暂停 AI。临时接管后，空闲 30 秒会交回操作权。主动撤销后，只有你能重新开启。", style = MaterialTheme.typography.bodyMedium)
+                FilledTonalButton(onClick = ::toggleAiControl, enabled = !state.closed && !state.rendererFailed && !state.privatePage) {
+                    Text(if (state.authorizedClient != null) "撤销 AI 操作权限" else "交回 AI")
+                }
+                Text("连接的工具仍可查看普通网页，登录授权页始终受保护。提交、付款和发布需另行确认。", style = MaterialTheme.typography.bodySmall)
                 HorizontalDivider()
                 Text(if (state.backgroundEnabled) "后台运行已开启" else "后台运行已停止", style = MaterialTheme.typography.titleSmall)
-                Text("后台通知可收回 AI 操作权或停止浏览器及下载，不会停止 DSH。Android 仍可能限制后台网络或回收进程。", style = MaterialTheme.typography.bodySmall)
+                Text("可从通知撤销 AI 操作权限或停止浏览器和下载。系统可能限制后台运行。", style = MaterialTheme.typography.bodySmall)
                 if (onShowOverlay != null) {
                     HorizontalDivider()
                     Text("系统悬浮窗", style = MaterialTheme.typography.titleSmall)
-                    Text("显示在其他应用上方；拖动顶部移动，拖动左下或右下角改变大小。首次使用需要系统悬浮窗授权。AI 始终读取完整文档，不受小窗裁切；敏感系统页面可能隐藏悬浮窗。", style = MaterialTheme.typography.bodySmall)
+                    Text("拖动顶部移动，拖动下方两角调整大小。悬浮窗显示范围不会限制 AI 读取整页内容。", style = MaterialTheme.typography.bodySmall)
                     FilledTonalButton(onClick = if (state.overlayFrame == null) onShowOverlay else onHideOverlay) { Text(if (state.overlayFrame == null) "打开系统悬浮窗" else "关闭系统悬浮窗") }
                 }
                 Text(state.operations.joinToString("\n").ifBlank { "暂无操作记录" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            "关于浏览器" -> Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomInset).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            "关于浏览器" -> Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomInset).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text("独立 Android WebView", style = MaterialTheme.typography.titleMedium)
-                Text("浏览器与 DSH 管理页隔离 Cookie 和网站存储。参考 Via 的交互组织，不是 Via 内核，也不会读取 Via 的数据。")
-                Text("页面显示模式修改 User-Agent；切换为 PC 或 Mac 不会更换浏览器内核。文件上传、相机、麦克风和定位默认不开放。")
-                Text("连接权限不等于经过认证的单个模型或会话身份。只有持有本机连接能力的工具可以请求操作。", style = MaterialTheme.typography.bodySmall)
+                Text("网页使用独立的 Cookie 和网站存储。")
+                Text("切换显示模式只更改 User-Agent。文件上传、相机、麦克风和定位默认关闭。")
+                Text("操作权限授予本机工具连接，适用于共享该连接的会话和模型。", style = MaterialTheme.typography.bodySmall)
             }
             else -> {
-                OutlinedTextField(libraryQuery, { controller.noteHumanInteraction(); libraryQuery = it.take(200) }, Modifier.fillMaxWidth().padding(12.dp), label = { Text("筛选$screen") }, singleLine = true)
+                OutlinedTextField(libraryQuery, { controller.noteHumanInteraction(); libraryQuery = it.take(200) }, Modifier.fillMaxWidth().padding(16.dp), shape = MaterialTheme.shapes.small, label = { Text("筛选$screen") }, singleLine = true)
                 LazyColumn(Modifier.weight(1f).padding(horizontal = 16.dp), contentPadding = PaddingValues(bottom = bottomInset + 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     when (screen) {
                         "历史记录" -> {
                             val entries = library.history.filter { (it.title + it.url).contains(libraryQuery, true) }
-                            if (entries.isEmpty()) item { Text("还没有匹配的历史记录。") }
+                            if (entries.isEmpty()) item { Text("暂无匹配记录") }
                             items(entries, key = { it.url }) { entry -> TextButton(onClick = { controller.navigate(entry.url); screen = null }) {
-                                Column(Modifier.fillMaxWidth()) { Text(entry.title.ifBlank { entry.url }, maxLines = 2, overflow = TextOverflow.Ellipsis); Text(entry.url, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) }
+                                Column(Modifier.fillMaxWidth()) { Text(entry.title.ifBlank { entry.url }, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                                    if (entry.title.isNotBlank()) Text(entry.url, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                             } }
                         }
                         "收藏夹" -> {
                             val groups = library.bookmarks.filter { (it.title + it.url + it.folder).contains(libraryQuery, true) }.groupBy { it.folder }
-                            if (groups.isEmpty()) item { Text("还没有匹配的收藏。打开网页后，选择菜单里的「收藏当前页」。") }
+                            if (groups.isEmpty()) item { Text("暂无匹配收藏") }
                             groups.forEach { (folder, bookmarks) ->
                                 item(key = "folder:$folder") { Text(folder, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary) }
                                 items(bookmarks, key = { it.id }) { entry -> Column {
-                                    TextButton(onClick = { controller.navigate(entry.url); screen = null }) { Text(entry.title, Modifier.fillMaxWidth(), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                                    TextButton(onClick = { controller.navigate(entry.url); screen = null }) { Text(entry.title, Modifier.fillMaxWidth(), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface) }
                                     Row { TextButton(onClick = { controller.newTab(entry.url); screen = null }) { Text("新页面打开") }; TextButton(onClick = { controller.library.removeBookmark(entry.id) }) { Text("移除收藏") } }
                                 } }
                             }
@@ -372,7 +393,7 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
                             val entries = library.downloads.filter { (it.name + it.status).contains(libraryQuery, true) }
                             if (entries.isEmpty()) item { Text("下载和网页截图保存在这里。卸载应用前请导出需要保留的内容。") }
                             items(entries, key = { it.id }) { record -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(record.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                                Text(record.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
                                 Text("${record.status} · ${browserFileSize(record.received)}" + if (record.total > 0) " / ${browserFileSize(record.total)}" else "", style = MaterialTheme.typography.bodySmall)
                                 if (record.status in setOf("等待中", "下载中")) {
                                     if (record.total > 0) LinearProgressIndicator(progress = (record.received.toDouble() / record.total).toFloat().coerceIn(0f, 1f), modifier = Modifier.fillMaxWidth())

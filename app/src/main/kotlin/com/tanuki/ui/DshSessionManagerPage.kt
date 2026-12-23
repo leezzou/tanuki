@@ -1526,7 +1526,7 @@ private fun DetailProgressTab(session: DshAdminSession) {
     }
     DetailUnavailable(
         title = "待办与目标暂不支持",
-        detail = "手机界面暂不支持查看待办和目标，请切换到网页界面。"
+        detail = "当前会话暂未提供待办和目标。"
     )
 }
 
@@ -1534,7 +1534,7 @@ private fun DetailProgressTab(session: DshAdminSession) {
 private fun DetailArtifactsTab() {
     DetailUnavailable(
         title = "产物列表与预览暂不支持",
-        detail = "手机界面暂不支持查看对话产物，请切换到网页界面。"
+        detail = "当前会话暂未提供产物。"
     )
 }
 
@@ -1719,7 +1719,7 @@ private fun ModelsPane(
     }
     if (catalog.groups.isEmpty()) {
         Text(
-            "没有可选模型，请在网页界面配置模型服务后重试。",
+            "没有可选模型，请检查当前主机的模型配置。",
             style = MaterialTheme.typography.bodySmall
         )
         TextButton(onClick = onRetry) { Text("重新读取") }
@@ -1877,13 +1877,13 @@ private fun CatalogPane(state: DshSessionManagerState, onRetry: () -> Unit) {
     if (state.catalogLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
     SectionTitle("技能", state.skills.size)
     if (!state.catalogLoading && state.skills.isEmpty()) {
-        Text("这段对话还没有技能，请在网页界面添加。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("暂无技能", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     state.skills.forEach { skill -> SkillRow(skill) }
     Spacer(Modifier.height(4.dp))
     SectionTitle("快捷命令", state.commands.size)
     if (!state.catalogLoading && state.commands.isEmpty()) {
-        Text("这段对话没有快捷命令，请在网页界面查看。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("暂无快捷命令", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     state.commands.forEach { command -> CommandRow(command) }
     if (!state.catalogLoading && state.catalogError != null) TextButton(onClick = onRetry) { Text("重试") }

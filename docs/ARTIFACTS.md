@@ -1,5 +1,13 @@
 # 豆芽构建产物
 
+## 豆芽 0.1.24
+
+Android ARM64，最低 Android 8.0，targetSdk 28，版本代码 29。开发签名预发布包为 `com.tanuki.modern.workspacecheck`。本版采用新引导和独立组件目录，不对旧配置和安装做迁移保证。更新检查使用的附件名仍含 Tanuki，启动器名称为豆芽。
+
+- 安装包为 `artifacts/releases/0.1.24/Tanuki-0.1.24-workspacecheck-arm64-release.apk`。
+- 同一目录包含 `app-update.json`、源码 ZIP、原生对应源码 TAR 和两份 SHA-256 清单。对外发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
+- 调试包使用独立的 `com.tanuki.modern.rewrite.workspacecheck`，只用于本机验证。
+
 ## 豆芽 0.1.23
 
 0.1.23 / code 28，targetSdk 28，Android ARM64，最低 Android 8.0。开发签名 Pre-release 使用旧版相同的 `com.tanuki.modern.workspacecheck` 包名。应用名称已更换，原更新器需要的文件名和仓库地址继续保留。可在旧版中手动检查更新或下载 APK 覆盖安装。

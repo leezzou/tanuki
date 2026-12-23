@@ -131,7 +131,7 @@ class FlutterChatIntegrationTest {
                     Modifier.fillMaxSize().systemBarsPadding(), host = "本机", online = true,
                     sshOnly = false, installed = true, busy = false, agentReady = true,
                     onBrowser = { sample.forbidden() }, onLink = { sample.forbidden() },
-                    onHosts = { sample.forbidden() }, onOfficial = { sample.forbidden() },
+                    onHosts = { sample.forbidden() },
                     onStart = { sample.forbidden() }
                 )
             }
@@ -241,13 +241,12 @@ class FlutterChatIntegrationTest {
             await(TITLE)
             await(QUESTION)
             capture(scenario, "chat", ANSWER)
-            tap("DSH")
+            tap("切换 Agent")
             await("Claude Code")
             capture(scenario, "agents", "Codex")
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             await(QUESTION)
-            tap("更多功能")
-            tap("交互式终端")
+            tap("终端")
             await("新建终端")
             capture(scenario, "terminal", "会话终端")
             assertFalse("出现非预期调用", sample.unexpected.get())

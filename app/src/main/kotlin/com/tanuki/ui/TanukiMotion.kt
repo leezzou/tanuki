@@ -2,7 +2,6 @@ package com.tanuki.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -16,14 +15,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import com.tanuki.ui.design.TanukiDesign
 import com.tanuki.ui.design.TanukiMotion as TanukiMotionTokens
 import com.tanuki.ui.design.TanukiMotionToken
 import com.tanuki.ui.design.TanukiSpace
-
-private val TanukiEnterEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+import com.tanuki.ui.design.TanukiMotionEasing
 
 /**
  * 读取动效令牌时长。
@@ -44,16 +43,15 @@ internal fun tanukiToggleSpec(): FiniteAnimationSpec<Float> = TanukiDesign.motio
 internal fun Modifier.tanukiEnter(): Modifier = composed {
     // 页面宿主已接管时保留兼容调用，但不创建第二个入场动画。
     if (LocalTanukiPageMotionOwned.current) return@composed this
-    // 结构动画走 page 令牌（320ms，落在 240–340ms 区间）；移除动画时直接显示。
     val durationMs = tanukiMotionMs(TanukiMotionTokens.page)
     if (durationMs == 0) return@composed this
-    val progress = remember { Animatable(if (durationMs == 0) 1f else 0f) }
+    val progress = remember { Animatable(0f) }
     LaunchedEffect(durationMs) {
-        progress.animateTo(1f, animationSpec = tween(durationMillis = durationMs, easing = TanukiEnterEasing))
+        progress.animateTo(1f, animationSpec = tween(durationMillis = durationMs, easing = TanukiMotionEasing.enter))
     }
     graphicsLayer {
         alpha = progress.value
-        translationY = (1f - progress.value) * TanukiSpace.MD_DP.dp.toPx()
+        translationY = (1f - progress.value) * TanukiSpace.SM_DP.dp.toPx()
     }
 }
 
@@ -82,27 +80,9 @@ internal fun TanukiExpandVisibility(
     }
 }
 
-/** 顶部仅保留低透明度烟灰层次，向背景色收敛以维持长页面阅读对比度。 */
+/** 纯色背景和内容表面沿用同一调色板，页面切换时保持颜色稳定。 */
 @Composable
-internal fun tanukiPageBrush(): Brush {
-    val colors = MaterialTheme.colorScheme
-    return Brush.verticalGradient(
-        listOf(
-            colors.surfaceContainerHigh.copy(alpha = 0.30f),
-            colors.surfaceContainerLow.copy(alpha = 0.12f),
-            colors.background,
-        )
-    )
-}
+internal fun tanukiPageBrush(): Brush = SolidColor(MaterialTheme.colorScheme.background)
 
-/** 首屏使用低反差灰阶静态渐变，不循环、不随时间变化。 */
 @Composable
-internal fun tanukiHeroBrush(): Brush {
-    val colors = MaterialTheme.colorScheme
-    return Brush.linearGradient(
-        listOf(
-            colors.surfaceContainerLow,
-            colors.surfaceContainerHigh,
-        )
-    )
-}
+internal fun tanukiHeroBrush(): Brush = SolidColor(MaterialTheme.colorScheme.surface)

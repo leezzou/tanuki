@@ -116,11 +116,10 @@ object DshApprovalProtocol {
                 .put("outcome", outcome)))
             .toString()
 
-    /**
-     * 解析一条 WebSocket 文本帧。只接受外层 `item` 信封，并只读取
-     * `ready`、`approval/request` waterfall 和 `cancel` 三类值。
-     */
-    fun parseStreamItem(raw: String?): DshEventFrame {
+    fun parseStreamItem(raw: String?): DshEventFrame = parseStreamItem(raw, null)
+
+    /** 只解析一次信封。通知只观察 item，审批回答仍由原有协议处理。 */
+    internal fun parseStreamItem(raw: String?, onSignal: ((ChatSignal) -> Unit)?): DshEventFrame {
         if (raw.isNullOrBlank() || raw.length > MAX_FRAME_BYTES) return DshEventFrame.Ignored
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return DshEventFrame.Ignored
         if (root.optString("type") == "error") {
@@ -131,7 +130,9 @@ object DshApprovalProtocol {
         }
         if (root.optString("type") != "item") return DshEventFrame.Ignored
         val value = root.optJSONObject("value") ?: return DshEventFrame.Ignored
-        return parseValue(value)
+        val frame = parseValue(value)
+        if (onSignal != null) DshChatProtocol.parse(value, frame)?.let(onSignal)
+        return frame
     }
 
     fun parseValue(value: JSONObject): DshEventFrame = when (value.optString("type")) {

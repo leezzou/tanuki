@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'chat.dart';
+import 'style.dart';
 import 'tools/tools.dart';
 
 part 'conversation.dart';
@@ -24,50 +25,8 @@ class DouyaApp extends StatelessWidget {
   const DouyaApp({super.key, required this.chat});
   final ChatModel chat;
 
-  static final _light = _theme(Brightness.light);
-  static final _dark = _theme(Brightness.dark);
-  static ThemeData _theme(Brightness brightness) {
-    final dark = brightness == Brightness.dark;
-    final colors =
-        ColorScheme.fromSeed(
-          seedColor: const Color(0xff11664e),
-          brightness: brightness,
-        ).copyWith(
-          primary: dark ? const Color(0xff93e4bb) : const Color(0xff09654e),
-          onPrimary: dark ? const Color(0xff033c2e) : Colors.white,
-          surface: dark ? const Color(0xff101714) : Colors.white,
-          surfaceContainerLow: dark
-              ? const Color(0xff1b2621)
-              : const Color(0xfff5f8f6),
-          surfaceContainer: dark
-              ? const Color(0xff26332c)
-              : const Color(0xffedf4ef),
-          onSurface: dark ? const Color(0xffe8f1ea) : const Color(0xff18221d),
-          onSurfaceVariant: dark
-              ? const Color(0xffb7c9bf)
-              : const Color(0xff56645c),
-          outlineVariant: dark
-              ? const Color(0xff3b4e45)
-              : const Color(0xffdae5de),
-        );
-    return ThemeData(
-      useMaterial3: true,
-      colorScheme: colors,
-      scaffoldBackgroundColor: colors.surface,
-      appBarTheme: AppBarThemeData(
-        backgroundColor: colors.surface,
-        scrolledUnderElevation: 0,
-      ),
-      dividerTheme: DividerThemeData(
-        color: colors.outlineVariant,
-        thickness: .7,
-        space: 1,
-      ),
-      snackBarTheme: const SnackBarThemeData(
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
-  }
+  static final _light = douyaTheme(Brightness.light);
+  static final _dark = douyaTheme(Brightness.dark);
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -91,12 +50,85 @@ class DouyaApp extends StatelessWidget {
           data: chat.has('customTheme')
               ? (chat.has('dark') ? _dark : _light)
               : Theme.of(context),
-          child: content!,
+          child: Builder(
+            builder: (context) {
+              final theme = Theme.of(context);
+              final icons = theme.brightness == Brightness.dark
+                  ? Brightness.light
+                  : Brightness.dark;
+              return AnnotatedRegion<SystemUiOverlayStyle>(
+                value: SystemUiOverlayStyle(
+                  statusBarColor: theme.scaffoldBackgroundColor,
+                  statusBarIconBrightness: icons,
+                  systemNavigationBarColor: theme.scaffoldBackgroundColor,
+                  systemNavigationBarIconBrightness: icons,
+                ),
+                child: content!,
+              );
+            },
+          ),
         ),
       ),
     ),
     home: Workbench(chat: chat),
   );
+}
+
+const _files = ('files', Icons.folder_open_rounded, '文件');
+const _browser = ('openBrowser', Icons.language_rounded, '浏览器');
+const _navigation = [
+  ('workspace', Icons.dashboard_outlined, '工作台'),
+  _files,
+  _browser,
+  ('settings', Icons.settings_outlined, '设置'),
+];
+
+class _Shortcut extends StatelessWidget {
+  const _Shortcut(this.icon, this.label, this.onTap, {this.compact = false});
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.scaffoldBackgroundColor,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            vertical: compact ? 9 : 12,
+            horizontal: 3,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                color: theme.colorScheme.primary,
+                size: compact ? 21 : 23,
+              ),
+              SizedBox(height: compact ? 4 : 7),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class Workbench extends StatefulWidget {
@@ -150,175 +182,186 @@ class _WorkbenchState extends State<Workbench> {
   }
 
   Future<void> _menu() async {
-    final available = chat.id.isNotEmpty;
+    final source = chat.id;
+    final available = source.isNotEmpty;
+    final nativeDsh = chat.has('online') && !chat.has('acp');
+    final quick = [
+      ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
+      ('hosts', Icons.dns_outlined, '远程主机'),
+      ('peers', Icons.groups_outlined, '并行协作'),
+      if (available && nativeDsh) ('terminal', Icons.terminal_rounded, '终端'),
+      if (available && nativeDsh) ('team', Icons.hub_outlined, 'Agent 团队'),
+      if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
+      _files,
+      _browser,
+      ('phone', Icons.phone_android_rounded, '手机协助'),
+      ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
+      if (!chat.has('sshOnly') || chat.has('acp'))
+        ('refresh', Icons.refresh_rounded, '重新连接'),
+    ];
     final result = await showModalBottomSheet<String>(
       context: context,
+      sheetAnimationStyle: panelMotion(context),
       showDragHandle: true,
       isScrollControlled: true,
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * .9,
-      ),
-      builder: (ctx) => ListView(
-        shrinkWrap: true,
-        padding: const EdgeInsets.only(bottom: 12),
-        children: [
-          for (final (id, icon, label) in [
-            ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
-            ('peers', Icons.groups_outlined, '并行协作'),
-            if (available && !chat.has('acp'))
-              ('terminal', Icons.terminal_rounded, '交互式终端'),
-            if (available && !chat.has('acp'))
-              ('team', Icons.hub_outlined, 'Agent 团队'),
-            if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
-            ('hosts', Icons.devices_rounded, '连接远程主机'),
-            ('browser', Icons.language_rounded, '浏览器小窗'),
-            ('phone', Icons.phone_android_rounded, '手机协助'),
-            if (chat.has('online') && !chat.has('acp'))
-              ('manage', Icons.tune_rounded, '模型、插件与对话设置'),
-            if (!chat.has('sshOnly'))
-              ('official', Icons.open_in_browser_rounded, '打开 DSH 官方网页'),
-            if (chat.has('online') && !chat.has('acp'))
-              ('refresh', Icons.refresh_rounded, '重新连接'),
-            ('licenses', Icons.description_outlined, '开源许可'),
-          ])
-            ListTile(
-              leading: Icon(icon),
-              title: Text(label),
-              onTap: () => Navigator.pop(ctx, id),
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * .82,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('对话工具', style: theme.textTheme.titleLarge),
+                const SizedBox(height: 16),
+                LayoutBuilder(
+                  builder: (context, bounds) {
+                    final count = bounds.maxWidth >= 280 ? 3 : 2;
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final (id, icon, label) in quick)
+                          SizedBox(
+                            width: (bounds.maxWidth - 8 * (count - 1)) / count,
+                            child: _Shortcut(
+                              icon,
+                              label,
+                              () => Navigator.pop(ctx, id),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+                for (final (id, icon, label) in [
+                  if (nativeDsh) ('manage', Icons.tune_rounded, '模型、插件与会话'),
+                  ('licenses', Icons.description_outlined, '开源许可'),
+                ])
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    leading: Icon(icon),
+                    title: Text(label),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => Navigator.pop(ctx, id),
+                  ),
+              ],
             ),
-        ],
-      ),
+          ),
+        );
+      },
     );
-    if (mounted && result != null) _open(result);
+    if (mounted && result != null && chat.id == source) _open(result);
   }
 
   @override
   Widget build(BuildContext context) {
     final viewport = MediaQuery.sizeOf(context);
-    // 宿主在 840dp 开始预留自己的导航栏，Flutter 看到的是剩余宽度。
-    // 同一门槛可避免窗口放宽时会话列表先出现、被导航挤掉、再出现。
+    // 侧栏只占用宽屏空间，手机上通过左上角或从屏幕边缘滑动打开。
     final wide = viewport.width >= 840;
-    final headerHeight = math.min(60.0, viewport.height * .35);
-    final colors = Theme.of(context).colorScheme;
+    final headerHeight = math.min(56.0, viewport.height * .35);
     return ListenableBuilder(
       listenable: chat,
       builder: (context, _) {
+        // 宿主还未送达首帧，暂不猜测选择了哪台主机、是否需要安装。
+        if (!chat.hasFrame) {
+          return const Scaffold(body: Center(child: _Sprout(size: 52)));
+        }
         final id = chat.id;
-        final title = chat.text('title');
-        final host = chat.text('host');
-        final path =
-            chat.text('cwd').split('/').where((s) => s.isNotEmpty).lastOrNull ??
-            '';
-        final ready = chat.has('live');
-        final drawer = _Sessions(chat: chat, wide: wide);
+        final drawer = _Sessions(
+          chat: chat,
+          wide: wide,
+          onCreate: () {
+            // 选择器的回调依赖主页，不能依赖收起后就销毁的抽屉。
+            if (!wide) _scaffold.currentState?.closeDrawer();
+            _open('create');
+          },
+        );
+        final agent = chat.text('agent');
+        final name = chat.text('title');
+        final host = _hostLabel(chat);
+        final detail = [
+          if (agent.isNotEmpty) agent,
+          if (chat.has('running'))
+            '回复中'
+          else if (chat.has('loading'))
+            '连接中'
+          else
+            host,
+        ].join(' · ');
         return Scaffold(
           key: _scaffold,
-          drawer: wide ? null : Drawer(child: drawer),
+          drawerEdgeDragWidth: 32,
+          drawer: wide
+              ? null
+              : Drawer(
+                  width: (viewport.width - 24).clamp(0.0, 320.0),
+                  child: drawer,
+                ),
           body: Row(
             children: [
-              if (wide) SizedBox(width: 260, child: drawer),
+              if (wide) SizedBox(width: 296, child: drawer),
               Expanded(
                 child: Column(
                   children: [
                     SizedBox(
                       height: headerHeight,
-                      child: Row(
-                        children: [
-                          if (!wide)
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: viewport.width < 320 ? 2 : 8,
+                        ),
+                        child: Row(
+                          children: [
+                            if (!wide)
+                              IconButton(
+                                tooltip: '对话列表',
+                                icon: const Icon(Icons.menu_rounded),
+                                onPressed: () =>
+                                    _scaffold.currentState?.openDrawer(),
+                              ),
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: _SessionSelector(
+                                  title: name.isNotEmpty ? name : '豆芽',
+                                  detail: detail,
+                                  live: chat.has('live'),
+                                  onTap: () => _open('agents'),
+                                ),
+                              ),
+                            ),
+                            if (id.isNotEmpty && viewport.width >= 365)
+                              IconButton(
+                                tooltip: chat.has('acp') ? '并行协作' : '终端',
+                                icon: Icon(
+                                  chat.has('acp')
+                                      ? Icons.groups_outlined
+                                      : Icons.terminal_rounded,
+                                  size: 21,
+                                ),
+                                onPressed: () => _open(
+                                  chat.has('acp') ? 'peers' : 'terminal',
+                                ),
+                              ),
+                            if (viewport.width >= 280)
+                              IconButton(
+                                tooltip: '新对话',
+                                icon: const Icon(Icons.edit_square, size: 21),
+                                onPressed: chat.has('creating')
+                                    ? null
+                                    : () => _open('create'),
+                              ),
                             IconButton(
-                              tooltip: '对话列表',
-                              icon: const Icon(Icons.menu_rounded),
-                              onPressed: _scaffold.currentState == null
-                                  ? () => _scaffold.currentState?.openDrawer()
-                                  : () => _scaffold.currentState!.openDrawer(),
+                              tooltip: '更多功能',
+                              icon: const Icon(Icons.more_horiz_rounded),
+                              onPressed: _menu,
                             ),
-                          if (wide) const SizedBox(width: 16),
-                          Expanded(
-                            child: InkWell(
-                              onTap: () => _open(
-                                chat.has('online') && !chat.has('acp')
-                                    ? 'manage'
-                                    : 'agents',
-                              ),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      title.isEmpty ? '豆芽' : title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                  Flexible(
-                                    child: Row(
-                                      children: [
-                                        Container(
-                                          width: 7,
-                                          height: 7,
-                                          decoration: BoxDecoration(
-                                            shape: BoxShape.circle,
-                                            color: ready
-                                                ? const Color(0xff239464)
-                                                : colors.outline,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Flexible(
-                                          child: Text(
-                                            [
-                                              if (host.isNotEmpty) host,
-                                              if (chat.has('sshOnly')) '仅 SSH',
-                                              if (path.isNotEmpty) path,
-                                              if (!ready && id.isNotEmpty)
-                                                chat.has('loading')
-                                                    ? '连接中'
-                                                    : '未连接',
-                                            ].join(' · '),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              color: colors.onSurfaceVariant,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          if (id.isNotEmpty &&
-                              !chat.has('acp') &&
-                              viewport.width >= 365)
-                            IconButton(
-                              tooltip: '终端',
-                              icon: const Icon(
-                                Icons.terminal_rounded,
-                                size: 21,
-                              ),
-                              onPressed: () => _open('terminal'),
-                            ),
-                          IconButton(
-                            tooltip: '新对话',
-                            icon: const Icon(Icons.edit_square, size: 21),
-                            onPressed: chat.has('creating')
-                                ? null
-                                : () => _open('create'),
-                          ),
-                          IconButton(
-                            tooltip: '更多功能',
-                            icon: const Icon(Icons.more_horiz_rounded),
-                            onPressed: _menu,
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                     SizedBox(
@@ -331,10 +374,13 @@ class _WorkbenchState extends State<Workbench> {
                       child: Center(
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(maxWidth: 820),
-                          child: Conversation(
-                            key: ValueKey(id),
-                            chat: chat,
-                            open: _open,
+                          child: _SessionView(
+                            id: id,
+                            child: Conversation(
+                              key: ValueKey(id),
+                              chat: chat,
+                              open: _open,
+                            ),
                           ),
                         ),
                       ),
@@ -358,18 +404,167 @@ class _WorkbenchState extends State<Workbench> {
   }
 }
 
+// 只为新会话做入场，旧消息立即卸载，不与新主机的内容叠显。
+class _SessionView extends StatefulWidget {
+  const _SessionView({required this.id, required this.child});
+  final String id;
+  final Widget child;
+  @override
+  State<_SessionView> createState() => _SessionViewState();
+}
+
+class _SessionViewState extends State<_SessionView>
+    with SingleTickerProviderStateMixin {
+  late final _arrival = AnimationController(
+    value: 1,
+    duration: const Duration(milliseconds: 180),
+    vsync: this,
+  );
+  late final _progress = _arrival.drive(CurveTween(curve: Curves.easeOutCubic));
+  late final _offset = _progress.drive(
+    Tween(begin: const Offset(0, .015), end: Offset.zero),
+  );
+
+  @override
+  void didUpdateWidget(_SessionView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.id == oldWidget.id) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _arrival.value = 1;
+    } else {
+      _arrival.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _arrival.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: _progress,
+    child: SlideTransition(position: _offset, child: widget.child),
+  );
+}
+
+String _hostLabel(ChatModel chat) {
+  final name = chat.text('host').trim();
+  if (!chat.has('remote') && !chat.has('sshOnly')) return '这台手机';
+  return name.isEmpty ? '远程主机' : '远程主机 $name';
+}
+
+class _SessionSelector extends StatelessWidget {
+  const _SessionSelector({
+    required this.title,
+    required this.detail,
+    required this.live,
+    required this.onTap,
+  });
+  final String title;
+  final String detail;
+  final bool live;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Tooltip(
+      message: '切换 Agent',
+      child: Material(
+        color: colors.surface,
+        shape: StadiumBorder(side: BorderSide(color: colors.outlineVariant)),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            height: 1.15,
+                          ),
+                        ),
+                      ),
+                      Flexible(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.circle,
+                              size: 7,
+                              color: live
+                                  ? colors.primary
+                                  : colors.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                detail,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.expand_more_rounded,
+                  color: colors.onSurfaceVariant,
+                  size: 18,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _Sessions extends StatefulWidget {
   final ChatModel chat;
   final bool wide;
-  const _Sessions({required this.chat, required this.wide});
+  final VoidCallback onCreate;
+  const _Sessions({
+    required this.chat,
+    required this.wide,
+    required this.onCreate,
+  });
   @override
   State<_Sessions> createState() => _SessionsState();
 }
 
 class _SessionsState extends State<_Sessions> {
-  String filter = '';
+  final _header = GlobalKey();
+  final _search = TextEditingController();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   void pick(String method, [Wire args = const {}]) {
+    FocusManager.instance.primaryFocus?.unfocus();
     if (!widget.wide) Navigator.pop(context);
     widget.chat.action(method, args);
   }
@@ -379,6 +574,7 @@ class _SessionsState extends State<_Sessions> {
     var text = item['title'] as String;
     final name = await showDialog<String>(
       context: context,
+      animationStyle: panelMotion(context),
       builder: (ctx) => AlertDialog(
         title: const Text('重命名对话'),
         content: TextFormField(
@@ -415,99 +611,24 @@ class _SessionsState extends State<_Sessions> {
   Widget build(BuildContext context) {
     final chat = widget.chat;
     final colors = Theme.of(context).colorScheme;
+    final filter = _search.text.trim().toLowerCase();
     final list = chat.sessions
         .where(
           (s) => '${s['title']} ${s['cwd']}'.toLowerCase().contains(filter),
         )
         .toList();
-    final pane = Column(
+    final short = MediaQuery.sizeOf(context).height < 340;
+    final host = Column(
       children: [
-        ListTile(
-          leading: const _Sprout(size: 32),
-          title: const Text(
-            '豆芽',
-            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 20),
-          ),
-          trailing: IconButton(
-            tooltip: '新对话',
-            onPressed: () {
-              if (chat.has('sshOnly') && !chat.has('acp')) {
-                chooseAgent(context, chat);
-              } else {
-                pick('create');
-              }
-            },
-            icon: const Icon(Icons.edit_square),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-          child: TextField(
-            onChanged: (s) => setState(() => filter = s.trim().toLowerCase()),
-            decoration: InputDecoration(
-              hintText: '搜索对话或目录',
-              prefixIcon: const Icon(Icons.search_rounded),
-              filled: true,
-              fillColor: colors.surface,
-              border: const OutlineInputBorder(
-                borderSide: BorderSide.none,
-                borderRadius: BorderRadius.all(Radius.circular(18)),
-              ),
-            ),
-          ),
-        ),
-        Expanded(
-          child: list.isEmpty
-              ? Center(child: Text(filter.isEmpty ? '暂无对话' : '没有匹配的对话'))
-              : ListView.builder(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  itemCount: list.length,
-                  itemBuilder: (context, i) {
-                    final item = list[i];
-                    return ListTile(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      selected: item['id'] == chat.id,
-                      selectedTileColor: colors.secondaryContainer,
-                      title: Text(
-                        item['title'],
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: item['cwd'] == null
-                          ? null
-                          : Text(
-                              (item['pending'] == true
-                                      ? '待授权 · '
-                                      : item['running'] == true
-                                      ? '运行中 · '
-                                      : '') +
-                                  item['cwd'],
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                      trailing: item['external'] == true
-                          ? IconButton(
-                              tooltip: '关闭会话',
-                              icon: const Icon(Icons.close, size: 18),
-                              onPressed: () =>
-                                  closeExternal(context, chat, item),
-                            )
-                          : item['running'] == true
-                          ? Icon(Icons.graphic_eq, color: colors.primary)
-                          : null,
-                      onTap: () => pick('select', {'target': item['id']}),
-                      onLongPress: () => rename(item),
-                    );
-                  },
-                ),
-        ),
         const Divider(),
         ListTile(
-          leading: const Icon(Icons.devices),
+          leading: Icon(
+            chat.has('remote') || chat.has('sshOnly')
+                ? Icons.dns_outlined
+                : Icons.phone_android_rounded,
+          ),
           title: Text(
-            chat.text('host').isEmpty ? '远程主机' : chat.text('host'),
+            _hostLabel(chat),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -516,17 +637,150 @@ class _SessionsState extends State<_Sessions> {
         ),
       ],
     );
-    // 横屏带键盘时，允许整栏滚动，让新建、搜索和主机入口仍可到达。
-    return Material(
-      color: colors.surfaceContainerLow,
-      child: LayoutBuilder(
-        builder: (context, bounds) => SingleChildScrollView(
-          primary: false,
-          child: SizedBox(
-            height: math.max(280.0, bounds.maxHeight),
-            child: pane,
+    // 充足高度时保留四个导航入口，键盘压缩窗口时移动同一棵子树，保留搜索焦点。
+    final header = Padding(
+      key: _header,
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              const _Sprout(size: 32),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '豆芽',
+                  style: Theme.of(context).textTheme.titleLarge,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              IconButton.filled(
+                tooltip: '新对话',
+                onPressed: chat.has('creating') ? null : widget.onCreate,
+                icon: const Icon(Icons.edit_square, size: 20),
+              ),
+            ],
           ),
-        ),
+          const SizedBox(height: 8),
+          Row(
+            spacing: 6,
+            children: [
+              for (final (method, icon, label) in _navigation)
+                Expanded(
+                  child: _Shortcut(
+                    icon,
+                    label,
+                    () => pick(method),
+                    compact: true,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _search,
+            onChanged: (_) => setState(() {}),
+            decoration: InputDecoration(
+              hintText: '搜索对话或目录',
+              prefixIcon: const Icon(Icons.search_rounded),
+              suffixIcon: _search.text.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: '清空搜索',
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      onPressed: () => setState(_search.clear),
+                    ),
+              filled: true,
+              isDense: true,
+              fillColor: colors.surfaceContainerLow,
+              border: const OutlineInputBorder(
+                borderSide: BorderSide.none,
+                borderRadius: BorderRadius.all(Radius.circular(12)),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    return Material(
+      color: colors.surface,
+      child: Column(
+        children: [
+          if (!short) header,
+          Expanded(
+            // 窄屏键盘弹出时整栏滚动，长对话列表仍按视口加载。
+            child: CustomScrollView(
+              primary: false,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              slivers: [
+                if (short) ...[
+                  SliverToBoxAdapter(child: header),
+                  SliverToBoxAdapter(child: host),
+                ],
+                if (list.isEmpty)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 24),
+                      child: Center(
+                        child: Text(
+                          filter.isEmpty ? '暂无对话' : '没有匹配的对话',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    sliver: SliverList.builder(
+                      itemCount: list.length,
+                      itemBuilder: (context, i) {
+                        final item = list[i];
+                        return ListTile(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          selected: item['id'] == chat.id,
+                          selectedTileColor: colors.secondaryContainer,
+                          title: Text(
+                            item['title'],
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: item['cwd'] == null
+                              ? null
+                              : Text(
+                                  (item['pending'] == true
+                                          ? '待授权 · '
+                                          : item['running'] == true
+                                          ? '运行中 · '
+                                          : '') +
+                                      item['cwd'],
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                          trailing: item['external'] == true
+                              ? IconButton(
+                                  tooltip: '关闭会话',
+                                  icon: const Icon(Icons.close, size: 18),
+                                  onPressed: () =>
+                                      closeExternal(context, chat, item),
+                                )
+                              : item['running'] == true
+                              ? Icon(Icons.graphic_eq, color: colors.primary)
+                              : null,
+                          onTap: () => pick('select', {'target': item['id']}),
+                          onLongPress: () => rename(item),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (!short) host,
+        ],
       ),
     );
   }

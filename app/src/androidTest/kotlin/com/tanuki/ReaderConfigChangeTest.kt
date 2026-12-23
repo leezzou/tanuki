@@ -9,7 +9,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.tanuki.onboarding.OnboardingRecord
-import com.tanuki.onboarding.OnboardingStep
+import com.tanuki.onboarding.OnboardingStatus
 import com.tanuki.onboarding.OnboardingStore
 import com.tanuki.storage.FileLocation
 import com.tanuki.ui.PreferencesReaderStateStore
@@ -44,15 +44,7 @@ class ReaderConfigChangeTest {
             "Use scripts/workspace-verification.init.gradle for UI test isolation"
         }
         // 让首页直接进入主界面，避免首次启动引导遮住文件入口。
-        OnboardingStore(context).save(
-            OnboardingRecord(
-                lastSeenVersion = BuildConfig.VERSION_NAME,
-                completedVersion = BuildConfig.VERSION_NAME,
-                completedSteps = OnboardingStep.entries.toSet(),
-                bannerDismissed = true,
-                upgradeNoticeSeenVersion = BuildConfig.VERSION_NAME,
-            )
-        )
+        OnboardingStore(context).save(OnboardingRecord(status = OnboardingStatus.FINISHED))
         store.clear()
         File(runtime.paths.workspaces, FILE_NAME).writeText(
             buildString {
@@ -88,7 +80,7 @@ class ReaderConfigChangeTest {
 
     @Test fun configurationChangeKeepsSameFileScrollOffsetAndLineNumberChoice() {
         val activity = launch()
-        click("文件")
+        openFromChatDrawer("文件", ::nodes)
         click(FILE_NAME)
 
         // 默认行号开启；先关闭行号，验证显示偏好也会随配置重建恢复。
@@ -107,8 +99,7 @@ class ReaderConfigChangeTest {
         // Activity 重建等价于深色切换/字体缩放引发的配置重建；保存状态必须恢复文件与位置。
         instrumentation.runOnMainSync { activity.recreate() }
         waitForRecreated(activity)
-        // 若重建后落在首页，重新进入文件页；从 Bundle/偏好恢复的阅读页会继续显示该文件。
-        click("文件")
+        // 重建应直接恢复阅读器，重新走抽屉会掩盖页面丢失的问题。
 
         val restored = findTextStartingWith("LINE-0000")
         assertTrue("配置重建后不应显示行号", restored.text.toString().startsWith("LINE-0000"))
@@ -128,7 +119,7 @@ class ReaderConfigChangeTest {
 
     @Test fun configurationChangeKeepsThirdSegmentAndAllowsGoingBack() {
         val activity = launch()
-        click("文件")
+        openFromChatDrawer("文件", ::nodes)
         click(FILE_NAME)
         findTextStartingWith("   1  LINE-0000")
         click("行号")
@@ -145,7 +136,6 @@ class ReaderConfigChangeTest {
         // 模拟系统深色或字体配置引起的重建；必须恢复当前分段而不是首段。
         instrumentation.runOnMainSync { activity.recreate() }
         waitForRecreated(activity)
-        click("文件")
         findTextStartingWith(body.take(100))
         val after = requireNotNull(store.load()).view
         assertEquals(before.pageIndex, after.pageIndex)

@@ -1,0 +1,278 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tanuki_ui/chat.dart';
+import 'package:tanuki_ui/main.dart';
+
+void main() {
+  final calls = <String>[];
+
+  Future<ChatModel> open(WidgetTester tester, [Wire state = const {}]) async {
+    calls.clear();
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 720);
+    addTearDown(tester.view.reset);
+    final chat = ChatModel(dispatch: (method, _) async => calls.add(method));
+    chat.apply({
+      'id': 'a',
+      'online': true,
+      'live': true,
+      'customTheme': true,
+      ...state,
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.pumpAndSettle();
+    return chat;
+  }
+
+  testWidgets('等待宿主首帧期间不会闪现本机初始化', (tester) async {
+    final chat = ChatModel(dispatch: (_, _) async {});
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    expect(find.text('在哪里运行？'), findsNothing);
+    chat.apply({'id': '', 'sshOnly': true, 'host': '开发机'});
+    await tester.pump();
+    expect(find.text('远程主机 开发机'), findsOneWidget);
+    expect(find.text('准备本机环境'), findsNothing);
+  });
+
+  testWidgets('首次连接失败保留原生重试、切换主机和切换助手', (tester) async {
+    await open(tester, {'id': '', 'error': '服务未响应'});
+    expect(find.textContaining('网页'), findsNothing);
+    expect(find.text('选择 Agent'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    await tester.tap(find.text('远程主机'));
+    expect(calls, ['refresh', 'hosts']);
+  });
+
+  testWidgets('首次准备可选手机或远程主机，安装中进入工作台看进度', (tester) async {
+    final chat = await open(tester, {'id': '', 'online': false});
+    expect(find.text('在哪里运行？'), findsOneWidget);
+    await tester.tap(find.text('准备本机环境'));
+    await tester.tap(find.text('连接电脑或服务器'));
+    chat.apply({'busy': true});
+    await tester.pump();
+    await tester.tap(find.text('查看准备进度'));
+    expect(calls, ['start', 'hosts', 'workspace']);
+  });
+
+  testWidgets('小窗无会话也可直接打开抽屉四个入口，选择后自动收起', (tester) async {
+    await open(tester, {'id': '', 'online': false});
+    tester.view.physicalSize = const Size(240, 180);
+    await tester.pumpAndSettle();
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byType(BottomNavigationBar), findsNothing);
+    for (final label in ['工作台', '文件', '浏览器', '设置']) {
+      await tester.tap(find.byTooltip('对话列表'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label).hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text(label).hitTestable(), findsNothing);
+      expect(tester.takeException(), isNull);
+    }
+    expect(calls, ['workspace', 'files', 'openBrowser', 'settings']);
+  });
+
+  testWidgets('仅 SSH 首次新建先收起抽屉，取消和选择 Agent 均回到聊天', (tester) async {
+    final chat = await open(tester, {
+      'id': '',
+      'online': false,
+      'sshOnly': true,
+      'remote': true,
+      'host': '开发机',
+    });
+    Future<void> create() async {
+      await tester.tap(find.byTooltip('对话列表'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(Drawer),
+          matching: find.byTooltip('新对话'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(Drawer), findsNothing);
+      expect(find.text('Codex').hitTestable(), findsOneWidget);
+    }
+
+    await create();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    expect(find.byTooltip('对话列表').hitTestable(), findsOneWidget);
+    await create();
+    await tester.tap(find.text('Codex'));
+    await tester.pumpAndSettle();
+    expect(calls, ['agent']);
+    chat.apply({
+      'id': 'first',
+      'title': '首个远程对话',
+      'acp': true,
+      'sshOnly': true,
+      'remote': true,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('首个远程对话').hitTestable(), findsOneWidget);
+    expect(find.byType(Drawer), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('横屏侧栏保留导航，长会话列表按需构建', (tester) async {
+    await open(tester, {
+      'acp': true,
+      'sshOnly': true,
+      'sessions': List.generate(500, (i) => {'id': 's$i', 'title': '对话$i'}),
+    });
+    tester.view.physicalSize = const Size(920, 150);
+    await tester.pumpAndSettle();
+    for (final label in ['工作台', '文件', '浏览器', '设置']) {
+      await tester.tap(find.text(label).hitTestable());
+    }
+    expect(calls, ['workspace', 'files', 'openBrowser', 'settings']);
+    expect(find.text('对话499'), findsNothing);
+    await tester.drag(
+      find.byType(CustomScrollView).first,
+      const Offset(0, -170),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('对话0').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('长列表滚动不掩盖抽屉导航，键盘变高保留筛选与焦点', (tester) async {
+    await open(tester, {
+      'sessions': List.generate(500, (i) => {'id': 's$i', 'title': '对话$i'}),
+    });
+    await tester.dragFrom(const Offset(6, 300), const Offset(320, 0));
+    await tester.pumpAndSettle();
+    final drawer = find.byType(Drawer);
+    final sessions = find.descendant(
+      of: drawer,
+      matching: find.byType(CustomScrollView),
+    );
+    final field = find.descendant(of: drawer, matching: find.byType(TextField));
+    await tester.drag(sessions, const Offset(0, -250));
+    await tester.pumpAndSettle();
+    expect(find.text('工作台').hitTestable(), findsOneWidget);
+    await tester.enterText(field, '对话461');
+    await tester.pump();
+    final focus = FocusManager.instance.primaryFocus;
+    for (final height in [348.0, 330.0, 200.0, 390.0]) {
+      tester.view.physicalSize = Size(390, height);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus, same(focus));
+      expect(
+        find.text('对话461', skipOffstage: false),
+        findsNWidgets(2),
+        reason: '高度 $height',
+      );
+      expect(tester.takeException(), isNull);
+    }
+    await tester.tap(find.byTooltip('清空搜索'));
+    await tester.pumpAndSettle();
+    expect(find.text('对话0'), findsOneWidget);
+  });
+
+  testWidgets('切换会话不保留旧内容，减少动态效果时直接显示工具', (tester) async {
+    final chat = await open(tester, {
+      'history': [
+        {'user': true, 'text': '旧主机消息', 'seq': 1},
+      ],
+    });
+    expect(find.text('旧主机消息'), findsOneWidget);
+    chat.apply({
+      'id': 'b',
+      'history': [
+        {'user': true, 'text': '新会话消息', 'seq': 1},
+      ],
+    });
+    await tester.pump();
+    expect(find.text('旧主机消息'), findsNothing);
+    expect(find.text('新会话消息'), findsOneWidget);
+    await tester.pumpAndSettle();
+    tester.binding.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(
+      tester.binding.platformDispatcher.clearAccessibilityFeaturesTestValue,
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('更多功能'));
+    await tester.pumpAndSettle();
+    expect(
+      ModalRoute.of(tester.element(find.text('对话工具')))?.transitionDuration,
+      Duration.zero,
+    );
+  });
+
+  testWidgets('聊天工具保留浏览器、协作与原生设置入口', (tester) async {
+    await open(tester);
+    await tester.tap(find.byTooltip('更多功能'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('网页'), findsNothing);
+    for (final name in [
+      '终端',
+      '并行协作',
+      'Agent 团队',
+      '语音通话',
+      '手机协助',
+      '远程主机',
+      '文件',
+      '浏览器',
+      '浏览器小窗',
+    ]) {
+      expect(find.text(name), findsOneWidget);
+    }
+    await tester.tap(find.text('模型、插件与会话'));
+    await tester.pumpAndSettle();
+    expect(calls, ['manage']);
+    for (final label in ['文件', '浏览器', '浏览器小窗']) {
+      await tester.tap(find.byTooltip('更多功能'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    expect(calls, ['manage', 'files', 'openBrowser', 'browser']);
+  });
+
+  testWidgets('外部 Agent 仅展示可用工具，同时保留主机和设备入口', (tester) async {
+    await open(tester, {'acp': true, 'agent': 'Codex', 'sshOnly': true});
+    await tester.tap(find.byTooltip('更多功能'));
+    await tester.pumpAndSettle();
+    expect(find.text('终端'), findsNothing);
+    expect(find.text('Agent 团队'), findsNothing);
+    expect(find.text('模型、插件与会话'), findsNothing);
+    expect(find.text('远程主机'), findsOneWidget);
+    await tester.tap(find.text('手机协助'));
+    await tester.pumpAndSettle();
+    expect(calls.single, 'phone');
+  });
+
+  testWidgets('宿主切换主题时保留当前会话，并使用一致的表面色和标题', (tester) async {
+    final chat = await open(tester, {'draft': '保留草稿'});
+    ThemeData theme() => Theme.of(tester.element(find.byType(Workbench)));
+    SystemUiOverlayStyle overlay() => tester
+        .widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+          find
+              .ancestor(
+                of: find.byType(Workbench),
+                matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
+              )
+              .first,
+        )
+        .value;
+    expect(overlay().statusBarIconBrightness, Brightness.dark);
+    expect(theme().scaffoldBackgroundColor, const Color(0xfff7f8fa));
+    expect(theme().colorScheme.surface, Colors.white);
+    expect(theme().colorScheme.onSurface, const Color(0xff171c22));
+    expect(theme().textTheme.titleLarge?.fontSize, 20);
+    expect(theme().textTheme.titleLarge?.fontWeight, FontWeight.w600);
+    chat.apply({'dark': true});
+    await tester.pumpAndSettle();
+    expect(overlay().statusBarIconBrightness, Brightness.light);
+    expect(theme().scaffoldBackgroundColor, const Color(0xff111416));
+    expect(theme().colorScheme.surface, const Color(0xff1b2023));
+    expect(theme().colorScheme.primary, const Color(0xff79ddbb));
+    expect(chat.input.text, '保留草稿');
+  });
+}

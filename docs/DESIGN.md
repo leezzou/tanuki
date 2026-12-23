@@ -1,6 +1,6 @@
 # 豆芽架构
 
-豆芽的对话页使用 Flutter，Android Kotlin 宿主管理连接、运行时、文件、设备权限和审批。设置、工作台、文件管理器和浏览器继续使用现有 Android 界面。技术标识 `com.tanuki` 与客体路径保持兼容。
+豆芽的对话页使用 Flutter，Android Kotlin 宿主管理连接、运行时、文件、设备权限和审批。设置、工作台、文件管理器和浏览器继续使用现有 Android 界面。Android 源码命名空间为 `com.tanuki`。
 
 ```mermaid
 flowchart TD
@@ -20,20 +20,23 @@ flowchart TD
     D --> SSH[SSH 直连或中继]
     A --> SSH
     SSH --> H[电脑已有服务、托管实例或 ACP]
-    UI --> WV[官方网页 WebView]
-    WV -->|回环端口和独立 Cookie| U
-    UI --> R[DSH Remote 独立网页工作区]
+    UI --> FILE[文件管理器]
+    UI --> BROWSER[独立浏览器和小窗]
 ```
 
 [对话工作台](WORKBENCH.md) · [启动与回退](RUNTIME-LAUNCH.md) · [远程连接](REMOTE-CONNECT.md) · [接口](INTERFACES.md)
 
-minSdk 26：使用 Android 8 的前台服务、NIO 文件操作、WebView renderer 故障回调等系统能力；并非宣称已在 Android 8 真机通过。编译使用 SDK 36。标准 modern 变体 targetSdk 34；compat 的 28 变体仅用于对照实验，标准运行实验成功后不以降低 SDK 为解决方案。唯一实测系统是 API 34 ARM64 Emulator；HyperOS 未连接。
+## 原生导航与设计
 
-安装、健康、DSH 进程、HTTP 服务与 WebView 认证分别建模。进程活着且网页断开是合法状态。WebView 的 CONNECTED 表示同一回环 origin 的带 cookie HTTP 请求返回 200；不会据此宣称所有 WebSocket 通道或 Agent 任务已完成。手机界面根据实际事件与会话投影展示任务状态。
+本轮以 [DSH Go 对照版本](https://github.com/ccch1mneyyy/dsh-Go/tree/3ceb5a92500a3d6f7888b100c023e9b7eacccabf/app/lib/ui) 的 `onboarding/runtime_choice.dart`、`onboarding/onboarding_scaffold.dart`、`shell/sessions_drawer.dart`、`settings/settings_widgets.dart` 和 `theme/motion.dart` 为参考。豆芽首启保留主机选择和准备两步，配置入口按任务归组。主界面使用原生对话和会话抽屉，文件、浏览器与设置作为子页面。返回先处理内部导航，退出子页面回到聊天。
 
-WebView provider、Chromium 版本和 CSS 能力独立于运行环境状态。App 在离线页实际测量 subgrid / light-dark()，未通过 Chromium 123+ 要求时显示升级页面，保持 Linux 与后端状态。更新 AndroidX WebKit 只提供宿主 API，不能升级引擎；本工程不通过修改 CSS.supports 结果宣称支持。
+Flutter 的 `style.dart` 和 Compose 的 `ui/design` 共用浅深色基准、绿色强调、边距和控件层级。设置页由搜索、分组列表和二级页面组成。选项点击时即时反馈，页面轻移渐显，弹层按系统减少动效设置处理。聊天和终端只消费一次键盘避让，工具进度覆盖在内容上方。
 
-用户可设置启动应用时自动运行上次正常停止的前台服务（默认开启，可关闭）；Activity 只连接它，页面切换不会停止 DSH，不自动刷新运行中的网页。Activity 重建保存 WebView 状态，不能保证官方网页未持久化的输入草稿。启动端口由 `--port 0` 交给系统选择，只有官方就绪日志中精确的 127.0.0.1 URL 可以成为 WebView origin。DSH `web` 启动期可预加载只读路径缓存，官方就绪行或超时后卸载；该缓存只加速启动，不改变文件系统边界。
+引导进度由 `OnboardingStore` 保存，只记录当前步骤和进行、稍后、隐藏提示或完成状态。首次安装不依赖安装时间或应用版本，不读取旧引导记录。下载源读取带模式的当前配置。切换 DSH 引擎版本的快照和兼容检查仍然有效。
+
+## 服务边界
+
+Android ARM64 最低 SDK 26，编译 SDK 36，当前侧载渠道 targetSdk 28。启动端口由 `--port 0` 分配。DSH 的 `web --no-open` 进程继续提供原生客户端使用的 HTTP 和 WebSocket 服务。应用不创建 DSH 管理 WebView，不在协议失败时打开网页。连接就绪与会话成功分别判断。独立浏览器保留自己的 WebView 和授权，网页内核能力不参与聊天启动判定。
 
 目录（均在应用私有 files 目录）：
 
@@ -53,13 +56,13 @@ WebView provider、Chromium 版本和 CSS 能力独立于运行环境状态。Ap
 | logs | 有上限的脱敏运行日志 |
 | state | AtomicFile 元数据、安装与更新 journal、固定诊断结果 |
 
-概览统一管理 Ubuntu、Node.js 和 DSH。Ubuntu 与 Node 使用独立目录，旧安装在停止服务后迁移；组件重装通过 journal 保留旧目录，候选成功后提交，中断可恢复。Ubuntu 卸载保留 Node / pnpm / 编译缓存，Node 卸载清理这些工具目录，DSH 卸载只移除所选程序版本。项目、HOME 与 DSH 数据不作为组件删除目标。
+概览统一管理 Ubuntu、Node.js 和 DSH。Node、pnpm 使用各自的独立目录。Ubuntu 的 `/opt/node`、`/opt/pnpm` 仅作挂载点，不从中识别或迁移程序。组件重装保留事务日志与原目录，候选成功后提交，中断可恢复。Ubuntu 卸载保留 Node / pnpm / 编译缓存，Node 卸载清理这些工具目录，DSH 卸载只移除所选程序版本。项目、HOME 与 DSH 数据不作为组件删除目标。
 
 Ubuntu 与 Node 可各自选择已验证的下载源；所有源下载同一固定版本，使用相同 SHA-256 校验。下载状态包含来源、字节进度、速度；未知总大小不显示伪百分比。DSH 版本来自官方 npm 元数据，备用程序安装不切换正式数据，降级需匹配数据快照。
 
-DSH 全屏只改变原生工具栏、导航和系统栏，不重建 WebView；悬浮按钮与返回键可退出。Node 恢复默认四线程 I/O 池，并将 V8 编译缓存放在私有可重建目录；编译缓存不包含会话快照。
+Node 恢复默认四线程 I/O 池，并将 V8 编译缓存放在私有可重建目录；编译缓存不包含会话快照。
 
-宿主 /dev、/proc、/sys 绑定进客体；不启动 systemd、桌面或 VNC。不将 PRoot 当恶意代码沙箱。Flutter 终端由当前 DSH 的 PTY 接口提供。官方网页不接入任意命令 WebView Bridge。
+宿主 /dev、/proc、/sys 绑定进客体；不启动 systemd、桌面或 VNC。不将 PRoot 当恶意代码沙箱。Flutter 终端由当前 DSH 的 PTY 接口提供。
 
 附加工具：apt 安装保存在 Ubuntu 系统；项目 npm 依赖保存在工作区；插件和 Skills 沿用官方机制。当前项目导出只覆盖工作区文件，不覆盖系统工具、会话和账号。私有数据快照覆盖 userdata 及匹配版本元数据，Ubuntu 与 Node 不在其中，因此不能宣称可跨任意依赖组合回退。卸载 App 会删除所有这些私有目录。
 

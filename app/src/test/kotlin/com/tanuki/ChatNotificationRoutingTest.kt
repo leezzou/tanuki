@@ -4,10 +4,29 @@ import com.tanuki.notify.ChatNotificationRouting
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatNotificationRoutingTest {
+    @Test fun sameSessionOnAnotherHostNeverReusesTheNotificationOrIntent() {
+        val host = ChatNotificationRouting.hostId("remote:test.example:22:alice:3080")
+        val otherHost = ChatNotificationRouting.hostId("remote:test.example:22:bob:3080")
+        val a = ChatNotificationRouting.child("s-1", host)
+        val b = ChatNotificationRouting.child("s-1", otherHost)
+        assertNotEquals(a.tag, b.tag)
+        assertNotEquals(a.dataUri, b.dataUri)
+        assertFalse(a.dataUri.contains("test.example"))
+        assertFalse(a.dataUri.contains("alice"))
+        val target = ChatNotificationRouting.resolve(a.action, a.dataUri, "s-1")!!
+        assertEquals(host, target.hostId)
+        assertEquals("s-1", target.sessionId)
+        assertNull(ChatNotificationRouting.resolve(null, a.dataUri, "s-1"))
+        assertNull(ChatNotificationRouting.resolve(a.action, a.dataUri, "s-2"))
+        assertNull(ChatNotificationRouting.resolve(a.action, a.dataUri + "/other", "s-1"))
+        assertNull(ChatNotificationRouting.resolve(a.action, ChatNotificationRouting.SESSION_URI_PREFIX + "s-1", "s-1"))
+    }
+
     @Test fun sameSessionKeepsStableTagAndFixedIdAcrossProcesses() {
         val first = ChatNotificationRouting.child("session-1")
         val second = ChatNotificationRouting.child("session-1")

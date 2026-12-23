@@ -24,6 +24,7 @@ data class ChatEvent(
     val sessionId: String,
     val eventId: String,
     val dshVersion: String,
+    val hostId: String = ChatNotificationRouting.localHostId,
 )
 
 /**
@@ -86,12 +87,13 @@ class ChatNotificationPolicy(private val maxRemembered: Int = 256) {
         visibleSessionId: String,
         permission: ChatPermissionState,
     ): ChatNotificationDecision {
-        if (!isSafeIdentity(event.sessionId) || !isSafeIdentity(event.eventId) ||
+        if (!ChatNotificationRouting.validSessionId(event.sessionId) ||
+            !ChatNotificationRouting.validHostId(event.hostId) || !isSafeIdentity(event.eventId) ||
             !isSafeIdentity(event.dshVersion, maxLength = 64)
         ) {
             return ChatNotificationDecision(false, ChatSuppression.INVALID_EVENT, "")
         }
-        val key = "${event.dshVersion}\u0000${event.sessionId}\u0000${event.type.name}\u0000${event.eventId}"
+        val key = "${event.hostId}\u0000${event.dshVersion}\u0000${event.sessionId}\u0000${event.type.name}\u0000${event.eventId}"
         permission.blockedReason()?.let { return ChatNotificationDecision(false, it, key) }
         // 前台且对应会话已打开时不重复弹；离开该会话或退到后台后才会提醒。
         if (appForeground && visibleSessionId == event.sessionId) {

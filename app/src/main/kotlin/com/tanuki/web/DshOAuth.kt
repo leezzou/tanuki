@@ -8,7 +8,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** 官方账号使用独立浏览器；只转交固定登录入口和一次性本机回调，不共享管理资料。 */
 object DshOAuth {
-    const val POPUP_WAIT_MILLIS = 90_000L
     private const val PLATFORM = "platform.deepseek.com"
 
     private fun platform(raw: String, path: String): URI? = runCatching {

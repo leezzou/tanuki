@@ -194,8 +194,11 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                              startupTools: File?, startupConfig: DshStartupConfig?, launchMode: EngineLaunchMode,
                              agent: Boolean, managed: AgentProgram? = null): Child {
         val lib = context.applicationInfo.nativeLibraryDir
-        val node = nodeHome ?: if (File(paths.node, "bin/node").isFile || !File(root, "opt/node/bin/node").isFile) paths.node else File(root, "opt/node")
-        val pnpm = if (paths.pnpm.exists() || !File(root, "opt/pnpm").exists()) paths.pnpm else File(root, "opt/pnpm")
+        val node = nodeHome ?: paths.node
+        val pnpm = paths.pnpm
+        for (dir in listOf(node, pnpm, File(root, "opt"), File(root, "opt/node"), File(root, "opt/pnpm"))) {
+            check(!java.nio.file.Files.isSymbolicLink(dir.toPath())) { "组件目录被重定向，已停止启动" }
+        }
         check(!java.nio.file.Files.isSymbolicLink(paths.downloads.toPath()) &&
             !java.nio.file.Files.isSymbolicLink(paths.npmArchives.toPath())) { "下载缓存目录被重定向" }
         listOf(paths.npmArchives, File(root,"opt/download-cache"), node, pnpm, paths.nodeCache, home, dshHome, workspace, File(root, "opt/node"), File(root, "opt/pnpm"), File(root, "opt/node-cache"), File(root, "opt/engines"), File(root, "workspaces"), File(root, "home/tanuki"), File(root, "dsh-data")).forEach { it.mkdirs() }

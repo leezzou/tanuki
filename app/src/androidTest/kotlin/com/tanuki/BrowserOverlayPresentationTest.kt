@@ -122,7 +122,7 @@ class BrowserOverlayPresentationTest {
         check(geometry.edit().clear().commit())
         try {
             // 前一用例可能已撤权；通过原生入口恢复当前连接，不借RPC自行授权。
-            click("浏览器"); await { browser.state.value.visible }
+            openFromChatDrawer("浏览器") { nodes() }; await { browser.state.value.visible }
             ui {
                 check(browser.newTab() != null); browser.grantConnection()
                 assertEquals(browser.connection.clientId, browser.state.value.authorizedClient)
@@ -159,7 +159,7 @@ class BrowserOverlayPresentationTest {
         permission(true)
         ui { browser.navigate(server.base + "/") }
         await { !browser.state.value.loading && browser.state.value.title == "Browser laboratory" }
-        click("DSH"); click("浏览器小窗")
+        click("浏览器小窗")
         await { browser.state.value.overlayFrame != null }
         find("拖动浏览器悬浮窗"); find("Browser laboratory")
     }
@@ -171,7 +171,7 @@ class BrowserOverlayPresentationTest {
         click("浏览器控制")
         val view = browser.webView
         val epoch = js(browser, "performance.timeOrigin")
-        click("DSH"); find("浏览器控制"); assertNull(browser.state.value.authorizedClient); click("浏览器小窗")
+        assertNull(browser.state.value.authorizedClient); click("浏览器小窗")
         await { browser.state.value.overlayFrame != null }
         find("Browser laboratory"); find("你在操作 · AI 可查看")
         val page = Rect()
@@ -191,7 +191,7 @@ class BrowserOverlayPresentationTest {
 
     @Test fun permissionDisclosureAndDeniedReturnNeverOpenAnOverlay() = fixture { activity, browser, _ ->
         permission(false)
-        click("DSH"); click("浏览器小窗")
+        click("浏览器小窗")
         find("允许浏览器悬浮窗"); find("前往系统设置"); screenshot("system-overlay-permission.png")
         assertNull(browser.state.value.overlayFrame)
         click("暂不开启"); assertNull(browser.state.value.overlayFrame)
@@ -379,6 +379,7 @@ class BrowserOverlayPresentationTest {
         assertTrue(browser.state.value.backgroundEnabled); assertTrue(snapshot(browser).getBoolean("ok"))
         assertFalse(nodes().any { it.contentDescription?.toString() == "浏览器系统悬浮窗" && it.isVisibleToUser })
         shell("am start -n ${context.packageName}/com.tanuki.MainActivity")
-        click("浏览器"); find("Browser laboratory")
+        if (!browser.state.value.visible) openFromChatDrawer("浏览器") { nodes() }
+        find("Browser laboratory")
     }
 }

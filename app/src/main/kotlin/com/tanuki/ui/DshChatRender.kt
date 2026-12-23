@@ -85,7 +85,7 @@ object DshChatRenderPolicy {
     /** 单个代码块最多显示行数；完整内容仍可复制。 */
     const val MAX_CODE_LINES = 400
 
-    /** 单张表格最多显示行数；完整表格仍可从官方界面查看。 */
+    /** 单张表格显示的最大行数。 */
     const val MAX_TABLE_ROWS = 60
 
     /** 单张表格最多渲染列数，防止超宽表把一次布局拖死。 */
@@ -409,7 +409,7 @@ object DshErrorPresenter {
         val lower = detail.lowercase(Locale.ROOT)
         return when {
             lower.contains("401") || lower.contains("unauthorized") || detail.contains("认证") ->
-                DshErrorInfo(DshErrorKind.AUTH, "连接认证已失效", "切换到官方界面重新连接后再试。", detail)
+                DshErrorInfo(DshErrorKind.AUTH, "连接认证已失效", "请重新连接当前主机后再试。", detail)
             lower.contains("agent-busy") || lower.contains("busy") || detail.contains("正在处理") ->
                 DshErrorInfo(DshErrorKind.BUSY, "助手正在处理其他消息", "等待本次回复结束后再重试。", detail)
             lower.contains("timeout") || lower.contains("timed out") || detail.contains("超时") ->
@@ -418,10 +418,10 @@ object DshErrorPresenter {
                 lower.contains("eof") || lower.contains("websocket") || detail.contains("网络") ->
                 DshErrorInfo(DshErrorKind.NETWORK, "网络连接中断", "检查助手是否在运行后重试。", detail)
             lower.contains("json") || lower.contains("格式") || lower.contains("响应") ->
-                DshErrorInfo(DshErrorKind.PROTOCOL, "暂时无法读取回复", "可复制错误信息，或切换网页界面查看。", detail)
+                DshErrorInfo(DshErrorKind.PROTOCOL, "暂时无法读取回复", "请重试或复制错误信息。", detail)
             lower.contains("cancel") || detail.contains("取消") ->
                 DshErrorInfo(DshErrorKind.CANCELLED, "操作已取消", "如仍需要结果，请重新发送。", detail)
-            else -> DshErrorInfo(DshErrorKind.UNKNOWN, "操作未完成", "可复制错误信息，或切换官方界面处理。", detail)
+            else -> DshErrorInfo(DshErrorKind.UNKNOWN, "操作未完成", "可复制错误信息以排查原因。", detail)
         }
     }
 }

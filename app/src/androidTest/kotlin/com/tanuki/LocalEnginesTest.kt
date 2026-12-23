@@ -58,6 +58,34 @@ class LocalEnginesTest {
         }
     }
 
+    /** 隔离测试环境无账号。仅验证受管适配器能请求合法的系统浏览器登录，绝不打开或保存地址。 */
+    @Test fun codexRequestsLocalBrowser(): Unit = runBlocking {
+        requireFixture()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("douyaAgents") == "prepared")
+        val leases = LocalAgentLeases(kotlinx.coroutines.sync.Mutex(), this) {}
+        val request = AgentSetupRequest.codexLogin(context)
+        assertTrue(runCatching { request.remoteCommand() }.isFailure)
+        var requested = false
+        withTimeout(45_000) {
+            leases.open({}, { runtime.launcher.spawnAgent(request.program.argv, request) }).use { pipe ->
+                val timeout = launch(Dispatchers.IO) { delay(35_000); pipe.close() }
+                try {
+                    val stop = IllegalStateException("已拦截系统浏览器")
+                    try {
+                        com.tanuki.chat.readCodexLogin(pipe.input) {
+                            requested = true
+                            throw stop
+                        }
+                    } catch (e: IllegalStateException) {
+                        if (e !== stop) throw e
+                    }
+                } finally { timeout.cancel() }
+            }
+            while (leases.count > 0) delay(50)
+        }
+        assertTrue(requested)
+    }
+
     @Test fun directSynchronousShell(): Unit = runBlocking {
         requireFixture()
         val script = """

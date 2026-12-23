@@ -55,7 +55,7 @@ class _CallPageState extends State<CallPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 560),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.all(22),
+                padding: const EdgeInsets.all(16),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -94,9 +94,9 @@ class _CallPageState extends State<CallPage> {
                           ? caption
                           : active
                           ? muted
-                                ? '恢复麦克风后可以继续说话。'
-                                : '说完稍作停顿，识别完成后自动发送。'
-                          : '通话时可以直接开口打断，建议佩戴耳机。系统语音服务可能联网，识别的文字会自动发到当前对话。离开页面或切到后台即挂断。',
+                                ? '恢复麦克风后继续'
+                                : '说完后自动发送'
+                          : '语音识别可能联网，文字自动发送到当前对话。离开即挂断。',
                       maxLines: 7,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,

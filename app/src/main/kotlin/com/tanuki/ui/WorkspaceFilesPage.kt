@@ -68,7 +68,6 @@ import com.tanuki.ui.design.TanukiPillButton
 import com.tanuki.ui.design.TanukiPillButtonTone
 import com.tanuki.ui.design.TanukiShapeTokens
 import com.tanuki.ui.design.TanukiSpace
-import com.tanuki.ui.design.TanukiStatusChip
 import com.tanuki.ui.design.TanukiStatusDot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -131,6 +130,7 @@ internal fun WorkspaceFilesPage(
     ) -> WorkspaceTransferReport = { _, _, _, _, _ -> error("文件传输尚未连接，请返回后重试") },
     previewMaxDimension: Int = PdfRenderPolicy.MAX_DIMENSION,
     previewMaxPixels: Int = PdfRenderPolicy.MAX_PIXELS,
+    onClosePage: (() -> Unit)? = null,
 ) {
     var writePermissionDialog by remember { mutableStateOf(false) }
     var location by rememberSaveable { mutableStateOf(FileLocation.WORKSPACE) }
@@ -509,27 +509,25 @@ internal fun WorkspaceFilesPage(
     Surface(pageModifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.fillMaxSize().imePadding()) {
             Column(Modifier.fillMaxSize()) {
-                // 顶部只保留位置、一级导入、更多和权限；低频浏览操作放进更多菜单。
+                // 位置选择器兼作标题。权限与路径同行，避免在小屏上挤掉导入操作。
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 2.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                        .padding(start = if (onClosePage == null) 16.dp else 8.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.weight(1f).padding(start = 2.dp)) {
-                        Surface(
-                            onClick = { locations = true },
-                            enabled = !busy,
-                            shape = MaterialTheme.shapes.extraLarge,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                    if (onClosePage != null) IconButton(onClick = onClosePage) {
+                        TanukiIcon(TanukiGlyph.Back, "返回聊天")
+                    }
+                    Box(Modifier.weight(1f)) {
+                        Row(
+                            Modifier.clickable(enabled = !busy, role = Role.Button) { locations = true }
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                Modifier.fillMaxSize().padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(location.title, Modifier.weight(1f), maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-                                Icon(Icons.Default.ArrowDropDown, null, Modifier.size(18.dp))
-                            }
+                            Text(location.title, Modifier.weight(1f, fill = false), maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
+                            Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         DropdownMenu(locations, { locations = false }) {
                             FileLocation.entries.forEach { area ->
@@ -567,12 +565,8 @@ internal fun WorkspaceFilesPage(
                             }
                             DropdownMenuItem(text = { Text("打开手机/其他应用文件") },
                                 onClick = { menu = false; onOpenExternal() })
-                            DropdownMenuItem(text = {
-                                Column {
-                                    Text("导入为新项目")
-                                    Text("会创建一个新文件夹，不覆盖现有项目", style = MaterialTheme.typography.bodySmall)
-                                }
-                            }, onClick = { menu = false; requestImport() })
+                            DropdownMenuItem(text = { Text("导入为新项目") },
+                                onClick = { menu = false; requestImport() })
                             DropdownMenuItem(text = { Text("复制当前目录路径") },
                                 onClick = { menu = false; copyPath(directory) })
                         }
@@ -588,10 +582,9 @@ internal fun WorkspaceFilesPage(
                                 onClick = { hidden = !hidden; sortMenu = false })
                         }
                     }
-                    PermissionChip(access, onClick = { permissionSheet = true })
                 }
                 recentImportName?.let { project ->
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text("刚刚导入：$project", style = MaterialTheme.typography.bodyMedium)
                         TextButton(onClick = {
@@ -606,7 +599,7 @@ internal fun WorkspaceFilesPage(
                 when {
                     selected.isNotEmpty() -> Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                            .horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(onClick = { selected = emptySet() }) { Icon(Icons.Default.Close, "取消选择") }
@@ -646,7 +639,7 @@ internal fun WorkspaceFilesPage(
                         }
                     }
                     searching -> Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         OutlinedTextField(
@@ -654,7 +647,7 @@ internal fun WorkspaceFilesPage(
                             onValueChange = { query = it },
                             modifier = Modifier.weight(1f).focusRequester(searchFocus),
                             singleLine = true,
-                            shape = MaterialTheme.shapes.extraLarge,
+                            shape = TanukiShapeTokens.control,
                             textStyle = MaterialTheme.typography.bodyMedium,
                             placeholder = { Text("搜索当前文件夹") },
                             leadingIcon = { Icon(Icons.Default.Search, null) },
@@ -666,29 +659,32 @@ internal fun WorkspaceFilesPage(
                         )
                     }
                     else -> Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (directory.isNotEmpty()) IconButton(
-                            onClick = { navigate(directory.substringBeforeLast('/', "")) }, enabled = !busy,
-                        ) { TanukiIcon(TanukiGlyph.Back, "返回上一级") }
-                        TextButton(onClick = { navigate("") }, enabled = !busy,
-                            modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text(location.guestPath, maxLines = 1)
+                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            if (directory.isNotEmpty()) IconButton(
+                                onClick = { navigate(directory.substringBeforeLast('/', "")) }, enabled = !busy,
+                            ) { TanukiIcon(TanukiGlyph.Back, "返回上一级") }
+                            TextButton(onClick = { navigate("") }, enabled = !busy,
+                                modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text(location.guestPath, maxLines = 1)
+                            }
+                            val parts = directory.split('/').filter { it.isNotEmpty() }
+                            parts.forEachIndexed { index, part ->
+                                Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                TextButton(
+                                    onClick = { navigate(parts.take(index + 1).joinToString("/")) },
+                                    enabled = !busy,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) { Text(part, maxLines = 1) }
+                            }
+                            TanukiAnimatedCount("${shown.size} 项", Modifier.padding(horizontal = 12.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        val parts = directory.split('/').filter { it.isNotEmpty() }
-                        parts.forEachIndexed { index, part ->
-                            Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            TextButton(
-                                onClick = { navigate(parts.take(index + 1).joinToString("/")) },
-                                enabled = !busy,
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) { Text(part, maxLines = 1) }
-                        }
-                        TanukiAnimatedCount("${shown.size} 项", Modifier.padding(horizontal = 12.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        PermissionChip(access, onClick = { permissionSheet = true })
                     }
                 }
                 val row: @Composable (WorkspaceFileManager.Entry, Boolean, Modifier) -> Unit = { entry, tile, itemModifier ->
@@ -696,7 +692,7 @@ internal fun WorkspaceFilesPage(
                     // 选中态切换属于反馈类动效：走 toggle 令牌，系统移除动画时立即变色。
                     val rowColor by animateColorAsState(
                         targetValue = if (entry.path in selected) MaterialTheme.colorScheme.primaryContainer
-                            else if (tile) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.background,
+                            else MaterialTheme.colorScheme.surface,
                         animationSpec = tween(durationMillis = tanukiMotionMs(TanukiMotionTokens.toggle)),
                         label = "fileSelection",
                     )
@@ -709,11 +705,19 @@ internal fun WorkspaceFilesPage(
                             .combinedClickable(enabled = !busy,
                                 onClick = { if (selected.isNotEmpty()) toggle(entry.path) else if (entry.directory) navigate(entry.path)
                                     else openReader(entry) },
-                                onLongClick = { toggle(entry.path) }).padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)) {
+                                onLongClick = { toggle(entry.path) }).padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 if (selected.isNotEmpty()) Checkbox(checked = entry.path in selected, onCheckedChange = { toggle(entry.path) })
-                                else TanukiIcon(if (entry.directory) TanukiGlyph.Folder else TanukiGlyph.File, modifier = Modifier.size(if (tile) 32.dp else 24.dp),
-                                    tint = if (entry.directory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                else Box(
+                                    Modifier.size(40.dp).background(
+                                        if (entry.directory) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.background, TanukiShapeTokens.control),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TanukiIcon(if (entry.directory) TanukiGlyph.Folder else TanukiGlyph.File,
+                                        modifier = Modifier.size(22.dp),
+                                        tint = if (entry.directory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 if (!tile) {
                                     Spacer(Modifier.width(12.dp))
                                     Column(Modifier.weight(1f)) { FileEntryLabel(entry, false) }
@@ -738,27 +742,28 @@ internal fun WorkspaceFilesPage(
                                     }
                                 }
                             }
-                            if (tile) FileEntryLabel(entry, true)
+                            if (tile) Column(Modifier.padding(top = 8.dp, end = 8.dp, bottom = 4.dp)) {
+                                FileEntryLabel(entry, true)
+                            }
                         }
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     if (!canBrowse) {
-                        // 未授权页保留原有说明与动作，只换成令牌字号和胶囊主操作。
                         Column(
                             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                                .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 24.dp + bottomInset),
+                                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 24.dp + bottomInset),
                             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
                         ) {
                             TanukiIcon(TanukiGlyph.Folder, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
                             Text("浏览手机文件", style = MaterialTheme.typography.titleLarge)
-                            Text("用于浏览手机共享文件和存储卡，不会开放其他应用的私有目录。", style = MaterialTheme.typography.bodyMedium)
+                            Text("允许后可浏览共享文件和存储卡，不含其他应用的私有目录。", style = MaterialTheme.typography.bodyMedium)
                             TanukiPillButton(
                                 text = "允许访问文件",
                                 onClick = onRequestStoragePermission,
                                 tone = TanukiPillButtonTone.Filled,
                             )
-                            Text("拒绝后仍可从系统文件选择器导入。\n可在系统设置中修改豆芽的文件访问权限（较新系统为“所有文件访问权限”）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("也可直接用系统文件选择器导入。稍后能在系统设置中更改文件权限。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     } else {
                         // 三态占位只在没有可显示内容时接管页面；列表上的操作失败仍走 Snackbar。
@@ -797,10 +802,10 @@ internal fun WorkspaceFilesPage(
                         } else key(files, listDataset) {
                             // 换目录/筛选重建行动画宿主；列表与网格的滚动状态仍按目录保存在外层。
                             if (grid) LazyVerticalGrid(
-                                GridCells.Adaptive(160.dp),
+                                GridCells.Adaptive(140.dp),
                                 Modifier.fillMaxSize(),
                                 state = gridState,
-                                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 72.dp + bottomInset),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 72.dp + bottomInset),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -814,7 +819,7 @@ internal fun WorkspaceFilesPage(
                             } else LazyColumn(
                                 Modifier.fillMaxSize(),
                                 state = listState,
-                                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 72.dp + bottomInset),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 72.dp + bottomInset),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 items(shown, key = { it.path }) { entry ->
@@ -995,14 +1000,14 @@ private fun FileListState(
     onCancelTransfer: (Long) -> Unit,
 ) {
     val modifier = Modifier.fillMaxWidth()
-        .padding(start = 24.dp, end = 24.dp, top = 24.dp, bottom = 24.dp + bottomInset)
+        .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 24.dp + bottomInset)
     val copy = TanukiFileVisuals.emptyCopy(query = query, hasEntries = hasEntries, writable = writable)
     when (kind) {
         TanukiStateKind.LOADING -> TanukiStateView(
             kind = kind,
             modifier = modifier,
             subject = "文件",
-            detail = "正在读取当前文件夹，请稍候。",
+            detail = "正在读取文件夹…",
         )
         TanukiStateKind.ERROR -> TanukiStateView(
             kind = kind,
@@ -1029,7 +1034,7 @@ private fun FileListState(
                     kind = TanukiStateKind.LOADING,
                     modifier = modifier,
                     title = "正在导入文件",
-                    detail = "文件正在复制到 /workspaces，完成后会刷新文件列表。",
+                    detail = "正在复制到工作区…",
                 ) {
                     importItems.forEach { item ->
                         key(item.id) {
@@ -1044,8 +1049,7 @@ private fun FileListState(
                     modifier = modifier,
                     subject = "文件",
                     title = copy.title,
-                    detail = if (actions.primary == FileEmptyCommand.IMPORT)
-                        "导入文件会按源文件名创建新项目，不覆盖已有项目。" else copy.detail,
+                    detail = copy.detail,
                     icon = Icons.Default.FolderOpen,
                     actionLabel = actions.primaryLabel,
                     actionFilled = actions.primary == FileEmptyCommand.IMPORT,
@@ -1160,15 +1164,19 @@ private fun PermissionChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    TanukiStatusChip(
-        tone = TanukiFileVisuals.permissionTone(state),
-        label = state.label,
-        onClick = onClick,
-        contentDescription = TanukiFileVisuals.permissionDescription(state.label),
-        modifier = modifier
-            .height(TanukiSpace.TOUCH_TARGET_MIN_DP.dp)
-            .widthIn(min = 56.dp, max = 76.dp),
-    )
+    val description = TanukiFileVisuals.permissionDescription(state.label)
+    Row(
+        modifier.heightIn(min = TanukiSpace.TOUCH_TARGET_MIN_DP.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description }
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TanukiStatusDot(tone = TanukiFileVisuals.permissionTone(state), decorative = true)
+        Text(state.label, maxLines = 1, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 /** 关闭期间只保存展示字段；权限动作仍校验当前 visible。 */
@@ -1207,7 +1215,7 @@ private fun PermissionSheet(
         val phoneWritingAvailable = shown.phoneWritingAvailable
         Column(
             Modifier.fillMaxWidth().heightIn(max = 620.dp).verticalScroll(rememberScrollState())
-                .navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 28.dp),
+                .navigationBarsPadding().padding(horizontal = 16.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1257,13 +1265,13 @@ private fun PermissionSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (location == FileLocation.PHONE) {
-                Text("文件页对手机存储只读；如需放入工作区，请使用条目的「复制到工作区」或「移动到工作区」。",
+                Text("从文件菜单选择「复制到工作区」或「移动到工作区」。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (state.canStopRuntime) {
                 HorizontalDivider()
-                Text("停止助手后可修改工作区文件；助手当前任务会中断。",
+                Text("停止助手会中断当前任务。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TanukiPillButton(
@@ -1274,7 +1282,7 @@ private fun PermissionSheet(
                 )
             }
             if (location == FileLocation.WORKSPACE && !runtimeRunning) {
-                Text("手机存储的写入授权在该位置的权限 chip 中单独管理。",
+                Text("手机存储的写入权限需单独授权。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -1357,7 +1365,7 @@ private fun TransferSheet(
     ) { shown ->
         Column(
             Modifier.fillMaxWidth().heightIn(max = 620.dp).verticalScroll(rememberScrollState())
-                .navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 28.dp),
+                .navigationBarsPadding().padding(horizontal = 16.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1379,9 +1387,6 @@ private fun TransferSheet(
                     }, enabled = visible && transfers.any { it.id == item.id })
                 }
             }
-            Text("进度按实际复制或下载的字节计算；总大小未知时显示不定进度，不估造百分比。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -1433,8 +1438,11 @@ internal fun TransferRow(
 @Composable
 private fun FileEntryLabel(entry: WorkspaceFileManager.Entry, tile: Boolean) {
     Text(entry.name, maxLines = if (tile) 2 else 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
-    Text((if (entry.directory) "文件夹" else (if (entry.linked) "链接 · " else "") + fileSize(entry.bytes)) +
-        if (!tile && entry.modified > 0) " · " + DateFormat.getDateInstance(DateFormat.SHORT).format(Date(entry.modified)) else "",
+    val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
+    val modified = remember(tile, entry.modified, locale) {
+        if (!tile && entry.modified > 0) " · " + DateFormat.getDateInstance(DateFormat.SHORT, locale).format(Date(entry.modified)) else ""
+    }
+    Text((if (entry.directory) "文件夹" else (if (entry.linked) "链接 · " else "") + fileSize(entry.bytes)) + modified,
         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 

@@ -72,11 +72,7 @@ internal fun SettingsSearch(
             modifier = Modifier.fillMaxWidth(),
         )
         when {
-            query.isBlank() -> Text(
-                "输入设置名称或用途，例如“夜间”“自动启动”。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            query.isBlank() -> Unit
             results.isEmpty() -> Column(
                 Modifier.padding(vertical = TanukiSpace.MD_DP.dp).semantics { liveRegion = LiveRegionMode.Polite },
                 verticalArrangement = Arrangement.spacedBy(TanukiSpace.SM_DP.dp),

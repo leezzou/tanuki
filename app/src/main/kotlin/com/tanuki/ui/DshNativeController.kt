@@ -47,7 +47,7 @@ data class DshNativeState(
     /** 已从内存释放的更早消息条数；再向上翻页时会重新读取。 */
     val releasedOlder: Int = 0,
     val error: String? = null,
-    /** 会话列表都读不到时置位；界面据此回退官方页面。 */
+    /** 无法读取会话列表时，保留原因供用户重试。 */
     val unavailableReason: String? = null,
     val sending: Boolean = false,
     /** 一键新建会话正在进行；页面据此禁用重复点击并显示进度。 */
@@ -87,7 +87,7 @@ data class DshFailedPrompt(
 )
 
 /**
- * 原生页控制器。列表/历史失败仍按原策略回退官方；实时流或单次操作失败只提示，
+ * 原生页控制器。列表与历史加载失败时保留错误信息。实时流或单次操作失败只提示，
  * 不把整个原生页判死，也不伪造消息、审批或运行状态。
  */
 class DshNativeController(

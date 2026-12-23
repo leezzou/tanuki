@@ -97,85 +97,131 @@ class _ConversationState extends State<Conversation> {
     final problem = chat.text('error');
     if (rows.isEmpty && !busy && stream.isEmpty) {
       if (chat.has('loading')) return const SizedBox.shrink();
+      final failed = problem.isNotEmpty;
+      final needsSession = chat.id.isEmpty;
+      final ssh = chat.has('sshOnly');
+      final online = chat.has('online');
+      final preparing = chat.has('busy') && !online && !ssh;
+      final setup =
+          !failed && needsSession && !chat.has('remote') && !_agentReady(chat);
       return Center(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const _Sprout(size: 60),
+              if (failed)
+                Icon(
+                  Icons.cloud_off_outlined,
+                  size: 38,
+                  color: colors.onSurfaceVariant,
+                )
+              else
+                const _Sprout(size: 52),
               const SizedBox(height: 16),
               Text(
-                problem.isEmpty ? '今天想做点什么？' : '暂时无法载入对话',
-                style: const TextStyle(
-                  fontWeight: FontWeight.w600,
-                  fontSize: 22,
+                failed
+                    ? '暂时无法载入对话'
+                    : setup
+                    ? '在哪里运行？'
+                    : needsSession
+                    ? '开始对话'
+                    : '今天想做点什么？',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 16),
+              if (setup) ...[
+                for (final (icon, title, hint, method) in [
+                  (
+                    Icons.phone_android_rounded,
+                    '这台手机',
+                    preparing ? '查看准备进度' : '准备本机环境',
+                    preparing ? 'workspace' : 'start',
+                  ),
+                  (Icons.dns_outlined, '远程主机', '连接电脑或服务器', 'hosts'),
+                ])
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 380),
+                    child: Card(
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      clipBehavior: Clip.antiAlias,
+                      child: ListTile(
+                        leading: Icon(icon, color: colors.primary),
+                        title: Text(title),
+                        subtitle: Text(hint),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () => widget.open(method),
+                      ),
+                    ),
+                  ),
+                TextButton.icon(
+                  onPressed: () => widget.open('agents'),
+                  icon: const Icon(Icons.swap_horiz_rounded),
+                  label: const Text('选择 Agent'),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                problem.isNotEmpty
-                    ? problem
-                    : chat.id.isEmpty
-                    ? chat.has('sshOnly')
-                          ? '已通过 SSH 连接，选择电脑上的 Agent'
-                          : chat.has('busy')
-                          ? '正在准备运行环境，请在首页查看进度'
-                          : '新建对话，或连接电脑继续工作'
-                    : '从当前目录开始，随时查看每一步',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 14),
-              ),
-              const SizedBox(height: 20),
-              if (problem.isNotEmpty)
-                Wrap(
-                  children: [
-                    TextButton(
-                      onPressed: () => widget.open('refresh'),
-                      child: const Text('重试'),
+              ] else if (failed || needsSession) ...[
+                if (failed)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: SelectableText(
+                      problem,
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodySmall,
                     ),
-                    TextButton(
-                      onPressed: () =>
-                          widget.open(chat.has('acp') ? 'agents' : 'official'),
-                      child: Text(chat.has('acp') ? '选择其他 Agent' : '打开官方网页'),
-                    ),
-                  ],
-                )
-              else if (chat.id.isEmpty) ...[
+                  ),
                 FilledButton.icon(
-                  onPressed:
-                      chat.has('creating') ||
-                          (chat.has('busy') &&
-                              !chat.has('online') &&
-                              !chat.has('sshOnly'))
+                  onPressed: preparing || chat.has('creating')
                       ? null
-                      : () => widget.open('create'),
-                  icon: const Icon(Icons.add),
+                      : () => widget.open(
+                          failed
+                              ? 'refresh'
+                              : ssh
+                              ? 'agents'
+                              : 'create',
+                        ),
+                  icon: Icon(
+                    failed
+                        ? Icons.refresh
+                        : ssh
+                        ? Icons.swap_horiz_rounded
+                        : Icons.add,
+                  ),
                   label: Text(
-                    chat.has('sshOnly')
+                    failed
+                        ? '重试'
+                        : ssh
                         ? '选择 Agent'
-                        : chat.has('online')
+                        : online
                         ? '新建对话'
+                        : preparing
+                        ? '正在准备环境'
                         : chat.has('installed')
                         ? '启动 DSH'
                         : '准备本机环境',
                   ),
                 ),
-                if (!chat.has('sshOnly'))
-                  TextButton.icon(
-                    onPressed: () => widget.open('agents'),
-                    icon: const Icon(Icons.swap_horiz_rounded),
-                    label: const Text('选择 Agent'),
-                  ),
-                TextButton.icon(
-                  onPressed: () => widget.open('hosts'),
-                  icon: const Icon(Icons.devices),
-                  label: const Text('连接远程主机'),
+                const SizedBox(height: 8),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (!ssh || failed)
+                      TextButton.icon(
+                        onPressed: () => widget.open('agents'),
+                        icon: const Icon(Icons.swap_horiz_rounded),
+                        label: const Text('选择 Agent'),
+                      ),
+                    TextButton.icon(
+                      onPressed: () => widget.open('hosts'),
+                      icon: const Icon(Icons.dns_outlined),
+                      label: const Text('远程主机'),
+                    ),
+                  ],
                 ),
               ] else
                 Wrap(
                   alignment: WrapAlignment.center,
-                  spacing: 10,
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
                     ActionChip(
                       avatar: const Icon(Icons.folder_open_rounded, size: 18),
@@ -207,7 +253,7 @@ class _ConversationState extends State<Conversation> {
             reverse: true,
             findChildIndexCallback: (key) => _indices[key],
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
             itemCount: rows.length + 2,
             itemBuilder: (context, i) {
               if (i == rows.length + 1) {
@@ -316,7 +362,7 @@ class _Message extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
           decoration: BoxDecoration(
             color: colors.surfaceContainer,
-            borderRadius: BorderRadius.circular(21),
+            borderRadius: BorderRadius.circular(16),
           ),
           child: SelectableText(text, style: style),
         ),
@@ -366,11 +412,12 @@ class _Message extends StatelessWidget {
                       fontFamily: 'monospace',
                       color: colors.onSurface,
                       backgroundColor: colors.surfaceContainerLow,
-                      fontSize: 14,
+                      fontSize: 13,
                     ),
                     codeblockDecoration: BoxDecoration(
-                      color: colors.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(14),
+                      color: colors.surface,
+                      border: Border.all(color: colors.outlineVariant),
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
               imageBuilder: (uri, title, alt) => Text(alt ?? title ?? '图片'),
@@ -421,129 +468,166 @@ class _StepsState extends State<_Steps> {
     final steps = widget.steps;
     final busy = steps.any((item) => item['status'] == 'RUNNING');
     final errors = steps.where((item) => item['status'] == 'FAILED').length;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        InkWell(
-          onTap: () => setState(() => expanded = !expanded),
-          borderRadius: BorderRadius.circular(10),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 48),
-            child: Row(
-              children: [
-                Icon(
-                  busy
-                      ? Icons.pending_outlined
-                      : errors > 0
-                      ? Icons.error_outline
-                      : Icons.done_all_rounded,
-                  size: 19,
-                  color: errors > 0 ? colors.error : colors.onSurfaceVariant,
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: errors > 0
-                          ? colors.error
-                          : colors.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                Icon(
-                  expanded ? Icons.expand_less : Icons.expand_more,
-                  size: 19,
-                  color: colors.onSurfaceVariant,
-                ),
-              ],
-            ),
-          ),
+    final motion = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 160);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Material(
+        color: colors.surface,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(color: colors.outlineVariant),
+          borderRadius: BorderRadius.circular(16),
         ),
-        if (expanded)
-          for (final step in steps)
-            Padding(
-              padding: const EdgeInsets.only(left: 12, bottom: 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    [
-                      step['name'],
-                      switch (step['status']) {
-                        'FAILED' => '失败',
-                        'SUCCESS' => '完成',
-                        _ => '进行中',
-                      },
-                      if (step['ms'] != null) '${step['ms']} ms',
-                    ].join(' · '),
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  if (step['command'] != null ||
-                      step['output'] != null ||
-                      step['error'] != null ||
-                      step['args'] != null)
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      margin: const EdgeInsets.only(top: 6),
-                      constraints: const BoxConstraints(maxHeight: 280),
-                      color: colors.surfaceContainerLow,
-                      child: SingleChildScrollView(
-                        child: SelectableText(
-                          [
-                            step['command'] ?? step['args'],
-                            step['output'],
-                            step['error'],
-                            if (step['cut'] == true) '… 输出已截断',
-                          ].whereType<String>().join('\n'),
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
-                            height: 1.5,
-                            fontSize: 13,
+        clipBehavior: Clip.antiAlias,
+        child: AnimatedSize(
+          duration: motion,
+          alignment: Alignment.topCenter,
+          curve: Curves.easeOutCubic,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                InkWell(
+                  onTap: () => setState(() => expanded = !expanded),
+                  borderRadius: BorderRadius.circular(12),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Row(
+                      children: [
+                        Icon(
+                          busy
+                              ? Icons.pending_outlined
+                              : errors > 0
+                              ? Icons.error_outline
+                              : Icons.done_all_rounded,
+                          size: 19,
+                          color: errors > 0
+                              ? colors.error
+                              : colors.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: errors > 0
+                                  ? colors.error
+                                  : colors.onSurfaceVariant,
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  for (final diff in records(step['diffs']))
-                    ExpansionTile(
-                      title: Text(
-                        diff['path'],
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                      children: [
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 300),
-                          child: SingleChildScrollView(
-                            child: SelectableText.rich(
-                              TextSpan(
-                                style: const TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 13,
-                                ),
-                                children: [
-                                  if (diff['old'] != null)
-                                    TextSpan(
-                                      text:
-                                          '- ${diff['old'].replaceAll('\n', '\n- ')}\n',
-                                      style: TextStyle(color: colors.error),
-                                    ),
-                                  TextSpan(
-                                    text:
-                                        '+ ${diff['new'].replaceAll('\n', '\n+ ')}',
-                                    style: TextStyle(color: colors.primary),
-                                  ),
-                                ],
-                              ),
-                            ),
+                        AnimatedRotation(
+                          turns: expanded ? .5 : 0,
+                          duration: motion,
+                          child: Icon(
+                            Icons.expand_more,
+                            size: 19,
+                            color: colors.onSurfaceVariant,
                           ),
                         ),
                       ],
                     ),
-                ],
-              ),
+                  ),
+                ),
+                if (expanded)
+                  for (final step in steps)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            [
+                              step['name'],
+                              switch (step['status']) {
+                                'FAILED' => '失败',
+                                'SUCCESS' => '完成',
+                                _ => '进行中',
+                              },
+                              if (step['ms'] != null) '${step['ms']} ms',
+                            ].join(' · '),
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          if (step['command'] != null ||
+                              step['output'] != null ||
+                              step['error'] != null ||
+                              step['args'] != null)
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              margin: const EdgeInsets.only(top: 6),
+                              constraints: const BoxConstraints(maxHeight: 280),
+                              decoration: BoxDecoration(
+                                color: colors.surfaceContainerLow,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: SingleChildScrollView(
+                                child: SelectableText(
+                                  [
+                                    step['command'] ?? step['args'],
+                                    step['output'],
+                                    step['error'],
+                                    if (step['cut'] == true) '… 输出已截断',
+                                  ].whereType<String>().join('\n'),
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    height: 1.5,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          for (final diff in records(step['diffs']))
+                            ExpansionTile(
+                              title: Text(
+                                diff['path'],
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                              children: [
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxHeight: 300,
+                                  ),
+                                  child: SingleChildScrollView(
+                                    child: SelectableText.rich(
+                                      TextSpan(
+                                        style: const TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 13,
+                                        ),
+                                        children: [
+                                          if (diff['old'] != null)
+                                            TextSpan(
+                                              text:
+                                                  '- ${diff['old'].replaceAll('\n', '\n- ')}\n',
+                                              style: TextStyle(
+                                                color: colors.error,
+                                              ),
+                                            ),
+                                          TextSpan(
+                                            text:
+                                                '+ ${diff['new'].replaceAll('\n', '\n+ ')}',
+                                            style: TextStyle(
+                                              color: colors.primary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+              ],
             ),
-      ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -4,6 +4,7 @@ import com.tanuki.agents.AcpSession
 import com.tanuki.runtime.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import java.io.Closeable
 import java.util.UUID
 
@@ -99,6 +100,50 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
     val threads get() = all.values
     fun changed() { changes.value++ }
 
+    var codexLogin = "idle"
+        private set
+    private var loginJob: Job? = null
+
+    fun loginCodex(activity: androidx.activity.ComponentActivity) {
+        check(runtime.state.value.remote.usingPhone)
+        check(!remote && loginJob == null && setup.active == null)
+        check(all.values.none { it.program == AgentProgram.CODEX && (it.loading || it.live) })
+        codexLogin = "pending"
+        changed()
+        loginJob = scope.launch(start = CoroutineStart.LAZY) {
+            val login = coroutineContext.job
+            // 开始连接另一台主机即取消，不能等到 SSH 分配连接编号才关闭本机回调。
+            val watchHost = launch(start = CoroutineStart.UNDISPATCHED) {
+                runtime.state.first { !it.remote.usingPhone }
+                login.cancel()
+            }
+            try {
+                withTimeout(300_000) {
+                    authenticateCodex(runtime::openCodexLogin) { url ->
+                        check(!activity.isFinishing && !activity.isDestroyed && runtime.state.value.remote.usingPhone)
+                        activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                            .addCategory(android.content.Intent.CATEGORY_BROWSABLE))
+                    }
+                }
+                codexLogin = "success"
+            } catch (_: TimeoutCancellationException) {
+                codexLogin = "failed"
+            } catch (e: CancellationException) {
+                codexLogin = "idle"
+                throw e
+            } catch (_: Exception) {
+                codexLogin = "failed"
+            } finally {
+                watchHost.cancel()
+                loginJob = null
+                changed()
+            }
+        }
+        loginJob?.start()
+    }
+
+    fun cancelCodexLogin() { loginJob?.cancel() }
+
     val setup = AgentSetup(scope, ::changed) { program, install ->
         runtime.openAgentSetup(program, install, connectionId)
     }
@@ -147,7 +192,7 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                     thread.running = false
                     thread.permissions.clear()
                     thread.error = if (thread.live) "Agent 进程已断开，可新建对话重新连接"
-                        else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在目标主机完成登录。"
+                        else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
                     thread.live = false
                     changed()
                 }

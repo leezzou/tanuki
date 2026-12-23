@@ -1,5 +1,9 @@
 package com.tanuki.notify
 
+import java.security.MessageDigest
+
+data class ChatNotificationSession(val hostId: String, val sessionId: String)
+
 /**
  * 通知与点击 Intent 的稳定身份。
  *
@@ -28,14 +32,30 @@ object ChatNotificationRouting {
     const val SESSION_URI_PREFIX = "tanuki://dsh-chat/session/"
 
     private val safeSessionId = Regex("[A-Za-z0-9_.:-]{1,128}")
+    private val safeHostId = Regex("[0-9a-f]{64}")
 
-    fun child(sessionId: String): ChatNotificationTarget {
-        require(safeSessionId.matches(sessionId)) { "invalid session id" }
+    /** 本机及各 SSH 用户、端口独立。通知与 Intent 不写入地址、用户名或登录信息。 */
+    fun hostId(scope: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(scope.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+    val localHostId = hostId("local")
+    fun validSessionId(value: String) = safeSessionId.matches(value)
+    fun validHostId(value: String) = safeHostId.matches(value)
+
+    fun resolve(action: String?, uri: String?, sessionId: String): ChatNotificationSession? {
+        if (action != SESSION_ACTION || !validSessionId(sessionId) || uri == null) return null
+        val host = uri.removePrefix(SESSION_URI_PREFIX).substringBefore('/')
+        if (!validHostId(host) || uri != "$SESSION_URI_PREFIX$host/$sessionId") return null
+        return ChatNotificationSession(host, sessionId)
+    }
+
+    fun child(sessionId: String, hostId: String = localHostId): ChatNotificationTarget {
+        require(validSessionId(sessionId) && validHostId(hostId)) { "invalid notification identity" }
         return ChatNotificationTarget(
-            tag = "dsh-chat:$sessionId",
+            tag = "dsh-chat:$hostId:$sessionId",
             id = CHILD_ID,
             action = SESSION_ACTION,
-            dataUri = SESSION_URI_PREFIX + sessionId,
+            dataUri = "$SESSION_URI_PREFIX$hostId/$sessionId",
             requestCode = CHILD_ID,
             // 每个通过策略去重的新事件都应再次发声；重复事件已在策略层丢弃。
             onlyAlertOnce = false,

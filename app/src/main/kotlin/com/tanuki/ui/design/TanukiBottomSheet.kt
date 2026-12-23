@@ -57,7 +57,7 @@ import com.tanuki.ui.tanukiOverlayInput
  *
  * - 遮罩点击、返回键、向下拖动超过约 96dp 都会请求关闭。
  * - 拖动只改变弹层自身位移，不改变页面滚动或内容状态。
- * - 面板仅位移：打开 280ms enter，关闭 240ms exit；遮罩单独淡化 160ms。
+ * - 面板仅位移：打开 240ms enter，关闭 240ms exit；遮罩单独淡化 160ms。
  * - 调用方应把本组件放在页面根部，确保遮罩覆盖整个页面。
  * - 内容区不内置滚动；长内容由调用方使用 LazyColumn 或 verticalScroll，
  *   并自行处理与下拉手势的边界。
