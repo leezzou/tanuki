@@ -1400,7 +1400,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
         OutlinedTextField(
             value = state.draft.token,
             onValueChange = { value -> session.machine.updateDraft { it.copy(token = value) } },
-            label = { Text("DSH token（可选）") },
+            label = { Text("DSH token（原生对话必填）") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             isError = state.fieldErrors[RemoteWizardField.TOKEN] != null,

@@ -34,8 +34,10 @@
 | `python3 -B scripts/check-rpc-contract.py`、`check-native-parity.py`、以 Python 运行 `scripts/remote-relay/` 下 `test_remote_relay.py`、`test_quickstart.py`、`test_mdns.py`，以 Node 运行 `scripts/test-dsh-path-cache.mjs`、`test-chat-session-open.mjs` | 全部通过 | RPC 与功能清单结构、9 + 20 + 20 项中继回归、路径缓存与打开会话 |
 | 本机 DSH 0.2.2-rc.5，临时 HOME 与回环网络 | 托管脚本启动、复用、停止通过。独立协议测试真实 PTY 的创建、双向附加、缩放、回显、关闭均通过 | 无模型，见[终端验证](../WORKBENCH-TOOLS.md) |
 | 在 Android 14 模拟器以「仅 SSH」连接本机回环测试服务 | 核对指纹并建立两条 ACP 管道，单次发送和多选并行发送均收到预期回复 | 调试构建的合成 Codex、OpenCode 适配器，未调用实际供应商 |
-| [最终集成命令和设备记录](../TEST-REPORT.md) | 0.1.22 debug、AndroidTest、release 构建成功，1568 项 JVM 全过，lint 0 错误 / 128 警告 / 2 提示，模拟器 3 项仪器通过 | 0.1.21 同渠道覆盖升级，验证身份和引导偏好不变。真实 APK 连接回环测试 SSH 和真实 DSH，托管复用、PTY 输入回显、团队入口和停止服务通过 |
+| [首轮集成命令和设备记录](../TEST-REPORT.md) | 0.1.22 debug、AndroidTest、release 构建成功，1568 项 JVM 全过，lint 0 错误 / 128 警告 / 2 提示，模拟器 3 项仪器通过 | 0.1.21 同渠道覆盖升级，验证身份和引导偏好不变。真实 APK 连接回环测试 SSH 和真实 DSH，托管复用、PTY 输入回显、团队入口和停止服务通过 |
 | `python3 scripts/check-handoff.py` 的 PR、集成与发布检查，`package-source.py`、`check-publication.py` | 候选源码清单与 ZIP 校验通过，APK 扫描的两处格式标记与许可邮箱已对照旧包核实 | 仅第三方原始 POM 和许可存在上游空白行，项目代码空白检查通过 |
+
+独立审查发现聊天 Markdown 链接可能以普通标签打开 DSH 授权页面。补充普通标签、恢复入口、子请求和重定向拦截，官方登录继续走单独临时标签。修正已有 DSH 主机的登录令牌提示。原生归档的 tawcroot 重建条件已在测试记录更正。首轮推送后因安全问题单独追加修复，发布前重新绑定最终提交的独立审查与 CI。复用同一组 Gradle 任务重跑成功，1569 项 JVM 通过，lint 0 错误、128 警告、2 提示。完整测试命令与 APK 身份见[最终候选](../TEST-REPORT.md)。同一测试 AVD 的独立临时系统 WebView 113 缺多资料支持，新增浏览器用例无法创建控制器。改用该 AVD 的 WebView 159 只读副本（emulator-5584）重跑，品牌、密钥存储、Flutter 对话与普通标签授权页拦截共 4 项通过。在 emulator-5582 临时盘复验 0.1.21 到最终候选覆盖升级和已安装文件散列。
 
 ## 未完成与暂停项
 

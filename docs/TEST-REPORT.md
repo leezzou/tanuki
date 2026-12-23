@@ -2,14 +2,23 @@
 
 ## 豆芽 0.1.22 候选验证（2026-12-23）
 
-本次沿用 0.1.21 的 workspacecheck 开发签名，候选版本代码 27。测试与实现边界见[交接记录](handoffs/20261223-1437-douya-workbench.md)和[工作台说明](WORKBENCH.md)。
+首轮候选对应 `ba529c83`。之后的授权链接修复单独复测，首轮 APK 的散列不作为发布依据。本次沿用 0.1.21 的 workspacecheck 开发签名，候选版本代码 27。测试与实现边界见[交接记录](handoffs/20261223-1437-douya-workbench.md)和[工作台说明](WORKBENCH.md)。
 
-### 主机测试
+### 修复登录页隔离后的最终候选
+
+独立审查发现聊天链接可能把官方授权页打开为普通标签。现在聊天入口、普通标签与后续导航会拒绝 DSH 授权及完成地址，只有官方管理入口可以创建隔离的临时登录页。相关断言见 `DshOAuthPolicyTest.chatAndOrdinaryTabsMustNotOpenDshAccountPages` 和 `BrowserTabLifecycleTest.chatCannotCreateOrdinaryOAuthTabs`。
+
+- 完整重跑下列 Gradle 构建、测试和 lint，离线复用已校验的依赖，5 分 48 秒成功。167 份 XML 共 **1569 项**，失败、错误、跳过均为 0。lint 0 错误、128 警告、2 提示。Flutter 15 项通过，安全修复没有更改 Dart 源码。
+- 同一 Pixel 7 API 34 ARM64 测试 AVD。独立临时数据盘（emulator-5582）的 WebView 113 无法提供多资料隔离，品牌、Keystore、聊天 3 项通过，浏览器测试在创建控制器时失败。改用该测试 AVD 的只读副本（emulator-5584、WebView 159）和独立调试包，以上 4 项全部通过。新增用例验证授权与完成链接无法新开普通标签，历史不变且没有生成 WebView。未接触实际登录数据。
+- 在临时数据盘从已校验的 0.1.21 直接覆盖升级到安全修复后的 0.1.22，安装标识、首次安装时间和稍后设置偏好相同。实际启动豆芽首页和 AOT 聊天页。安装后 `base.apk` 与发布候选逐字节散列相同。托管、终端、团队和双路 ACP 的操作证据来自首轮测试，未在这次隔离修复后重跑。
+- ARM64、minSdk 26、targetSdk 34、不可调试。沿用下方的既有开发证书。最终 APK 22,414,733 字节，SHA-256 为 `65c65910b324fc6db3392fd73999a8c110e906916e150ca1972f602cd1c2fe86`。单独扫描 APK 的两处提示与首轮同源，已重新对照上版许可文件和四个格式标记。
+
+### 首轮主机测试
 
 - Flutter 3.50.4 / Dart 3.14.4 的 `bash scripts/verify-flutter.sh` 校验工具链、锁文件、格式与静态分析，15 项测试通过。包含窄屏、平板、草稿回声、权限、终端自动回包、挂断和多选任务。
 - JDK 17、SDK 36 与 NDK 27.2.12479018。完整 `testModernDebugUnitTest` 产生 167 份 JUnit XML，1568 项通过，失败、错误和跳过均为 0。覆盖启动方式、环境进程互锁、SSH、托管协议、ACP、语音、会话切换与终端。产品与测试分批更新导致的中间构建失败不计入通过结果。
-- 最终 Gradle 集成构建成功（5 分 4 秒），包含 debug、AndroidTest、release 和 lint。Android lint 0 错误、128 警告、2 提示。
-- Node、Python 的工作流、分发、协议、远端中继与合成工具测试见交接命令表。原生组件源码包含 tawcroot 的上游许可与对应源码。第三方 POM 与 License 按原字节保留。
+- 首次完整 Gradle 集成构建成功（5 分 4 秒），包含 debug、AndroidTest、release 和 lint。Android lint 0 错误、128 警告、2 提示。
+- Node、Python 的工作流、分发、协议、远端中继与合成工具测试见交接命令表。随附 PRoot 与 talloc 源码、tawcroot 许可及固定下载和校验脚本。重建时首次使用 tawcroot 需要联网获取对应上游归档。第三方 POM 与 License 按原字节保留。
 - 在仅限回环网络的独立 HOME 测试真实 DSH 0.2.2-rc.5。内置托管脚本启动服务，第二次复用同一实例，随后停止。独立协议客户端创建空会话与真实 PTY，接收终端快照、调整尺寸、输入测试命令、检查回显和序号并关闭，详见[终端验证](WORKBENCH-TOOLS.md)。
 
 本机在已有开发证书和已配置的 Android、Flutter SDK 下，按下列参数生成候选。第二个安装后缀脚本只调整 debug 与 probe，release 使用原包名。构建时本地复用经过中央仓库校验的 Kotlin 编译器缓存。
@@ -32,7 +41,7 @@
 - 在升级后实际 APK 的「托管 DSH」中手动核对临时主机指纹并连接。测试用 SSH 服务仅监听回环，接收与 APK 内置脚本逐字节匹配的请求，在独立 HOME 启动真实 DSH，连接时复用。通过隧道新建 DSH 空会话和终端，使用手机键盘输入 `echo Douya` 与 `node --version`，分别回显 Douya 与 v26.15.1。确认结束终端，打开团队空列表与语音说明页，最后从手机停止托管实例并切回本地。未访问用户工作目录或模型凭据。
 - 本次不验收真机、已有 Ubuntu 和模型数据的迁移、真实账号、模型计费任务、跨网 DSH Remote、系统语音引擎、无障碍实控、Shizuku、ADB 协助及实验性运行方式的设备兼容性。API Key 保存问题仍暂停。旧测试报告只适用于原提交。
 
-### 签名与公开内容检查
+### 首轮候选签名与公开内容检查
 
 - 用 aapt、apksigner、ZIP 校验及运行时工具逐字节比较，核对 `com.tanuki.modern.workspacecheck`、显示名豆芽、0.1.22 / 27、minSdk 26、targetSdk 34、仅 arm64-v8a、不可调试，包含 Flutter AOT 和完整运行时。开发证书 SHA-256 为 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`，与公开旧包一致。APK 22,413,369 字节，SHA-256 为 `4f9c0d5b426632a2a32262e018683b922f4eb90d52e79e721d943e2c1c15fa4e`。
 - 候选源码 ZIP 经 `check-publication.py --archive` 检查，无发现。对 APK 单独运行同一检查返回两处需复核。与官方 v0.1.21 APK 对比，jBCrypt 第三方许可证的内容逐字节一致，四个 DEX 密钥格式判断字符串均止于开头标记，标记后的内容长度为零，数量和长度与旧版相同。保留原始第三方许可和格式校验，不把自动扫描记为零告警。

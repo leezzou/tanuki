@@ -762,8 +762,13 @@ class MainActivity : ComponentActivity() {
                             installed = s.environment == EnvironmentState.READY, busy = s.operationActive,
                             onBrowser = ::requestBrowserOverlay,
                             onLink = { url ->
-                                require(com.tanuki.web.OriginPolicy.browserPage(url, manager.origin))
-                                if (agentBrowser?.newTab(url) != null) browserOpenRequest++
+                                require(OriginPolicy.browserPage(url, manager.origin))
+                                if (com.tanuki.web.DshOAuth.requiresPrivateTab(java.net.URI(url))) {
+                                    android.widget.Toast.makeText(this@MainActivity, "请从 DSH 官方页面发起登录", android.widget.Toast.LENGTH_LONG).show()
+                                } else {
+                                    check(agentBrowser?.newTab(url) != null)
+                                    browserOpenRequest++
+                                }
                             },
                             onHosts = { remoteOpenRequest++ },
                             onOfficial = { setNativePreference(false) },

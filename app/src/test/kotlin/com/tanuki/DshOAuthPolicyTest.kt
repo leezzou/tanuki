@@ -8,12 +8,26 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URI
 
 class DshOAuthPolicyTest {
     private val origin = "http://127.0.0.1:45678"
     private val authorization = "https://platform.deepseek.com/dsh/authorize?authorize_id=synthetic&theme=dark"
     private val callback = "$origin/oauth/callback?code=synthetic-code&state=synthetic-state"
     private val completion = "https://platform.deepseek.com/dsh/authorized?result=fixture&login_source=web"
+
+    @Test fun chatAndOrdinaryTabsMustNotOpenDshAccountPages() {
+        listOf(authorization, completion, "https://platform.deepseek.com/dsh/authorized",
+            "https://PLATFORM.DeepSeek.com.:443/dsh/%61uthorize?x=demo#login",
+            "https://platform.deepseek.com/other/%2E%2e/dsh/authorize/",
+            "http://platform.deepseek.com//dsh/authorized/").forEach {
+            assertTrue(it, DshOAuth.requiresPrivateTab(URI(it)))
+        }
+        listOf("https://platform.deepseek.com/docs", "https://platform.deepseek.com/dsh/authorize-help",
+            "https://elsewhere.example/dsh/authorize").forEach {
+            assertFalse(it, DshOAuth.requiresPrivateTab(URI(it)))
+        }
+    }
 
     @Test fun officialAuthorizationQueryIsOpaqueAndAsyncPopupOutlivesHostInitialization() {
         assertTrue(DshOAuth.isAuthorization(authorization))

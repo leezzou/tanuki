@@ -46,6 +46,32 @@ class BrowserTabLifecycleTest {
             JSONObject(response.substringAfter("\r\n\r\n"))
         }
     }
+    @Test fun chatCannotCreateOrdinaryOAuthTabs() {
+        val target = instrumentation.targetContext
+        check(target.packageName.endsWith(".workspacecheck"))
+        val directory = File(target.cacheDir, "oauth-link-${UUID.randomUUID()}").apply { check(mkdirs()) }
+        val context = object : ContextWrapper(target) { override fun getFilesDir() = directory }
+        try {
+            ui {
+                val browser = AgentBrowserController(context)
+                try {
+                    val before = browser.state.value
+                    for (url in listOf("https://platform.deepseek.com/dsh/authorize?synthetic=1",
+                        "https://platform.deepseek.com/dsh/%61uthorized?login_source=web")) {
+                        assertNull(browser.newTab(url))
+                    }
+                    assertEquals(before.tabs, browser.state.value.tabs)
+                    assertEquals(before.history, browser.state.value.history)
+                    assertEquals(0, browser.liveTabCount())
+                } finally {
+                    browser.close()
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test(timeout = 240_000) fun fifteenLoadedTabsKeepDraftsAndRestoreRemainingMetadataLazily() {
         val target = instrumentation.targetContext
         check(target.packageName.endsWith(".workspacecheck"))

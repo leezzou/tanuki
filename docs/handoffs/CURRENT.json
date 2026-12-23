@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261223-1437-douya-workbench.md",
-  "recordSha256": "e1f7de0b61cd70375b2cc38895b66882d07f508c17f34ea15d35caebe1c3e15e",
-  "sourceFingerprint": "58463910ed2d6c39a3b1d99fff79cb615591a1bc28cbefa376cd38798179f3b1",
-  "evidenceFingerprint": "e556f788edc3de961bd34d26c69ce6eb8b78a1802f363986cd9556cd329bbfb6",
+  "recordSha256": "6e736f330bb56e6f6ba86248f36188bd11cf4ff2d45a6cdd6f87c944fe10c687",
+  "sourceFingerprint": "9800e3faadbd57a0aa8f66800742bf9141cba517cead74f707742512e0ffc980",
+  "evidenceFingerprint": "79dae1f841f455d0ce4f42418f104734082db79b33ceb19e11155c206d3a6700",
   "fileCount": 974
 }
