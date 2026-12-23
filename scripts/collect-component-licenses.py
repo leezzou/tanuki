@@ -26,10 +26,13 @@ for entry in entries:
     folder.mkdir(exist_ok=True)
     folder_dir=artifact_dir(group,name,version)
     poms=sorted(folder_dir.glob('*/*.pom')) if folder_dir else []
+    # Gradle 可只复用二进制和元数据。精确坐标已有发布 POM 时保留原许可声明。
+    if not poms and (folder/'published.pom').is_file():
+        poms=[folder/'published.pom']
     declared=[]
     if poms:
         pom=poms[0]
-        (folder/'published.pom').write_bytes(pom.read_bytes())
+        if pom != folder/'published.pom': (folder/'published.pom').write_bytes(pom.read_bytes())
         tree=ET.fromstring(pom.read_bytes())
         for license in tree.findall('m:licenses/m:license',ns):
             declared.append({'name':license.findtext('m:name',default='',namespaces=ns),'url':license.findtext('m:url',default='',namespaces=ns)})

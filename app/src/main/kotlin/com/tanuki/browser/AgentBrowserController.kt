@@ -150,7 +150,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
         @Volatile var oauthAttempt: DshOAuthAttempt? = null
         var oauthIdentity: (() -> Pair<String?, String?>)? = null
         var oauthJob: Job? = null
-        var privateLogin = false
+        @Volatile var privateLogin = false
     }
     private val tabs = mutableListOf<Tab>()
     private var selected = ""
@@ -264,9 +264,9 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
                 publishTabs()
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                handleOAuthCallback(tab, request.url.toString(), request.method, request.isForMainFrame) || blocked(request.url.toString())
+                handleOAuthCallback(tab, request.url.toString(), request.method, request.isForMainFrame) || blocked(request.url.toString(), tab)
             @Deprecated("Legacy WebView callback")
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = blocked(url)
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = blocked(url, tab)
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val url = request.url.toString()
                 val attempt = tab.oauthAttempt
@@ -275,11 +275,11 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
                     main.post { handleOAuthCallback(tab, url, request.method, request.isForMainFrame) }
                     return deniedResource()
                 }
-                return if (allowed(url)) null else deniedResource()
+                return if (allowed(url, tab.privateLogin)) null else deniedResource()
             }
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 if (tab.id == selected) invalidateDocument()
-                if (url != null && !allowed(url)) { view.stopLoading(); tab.error = "已阻止此地址"; tab.loading = false; publishTabs(); return }
+                if (url != null && !allowed(url, tab.privateLogin)) { view.stopLoading(); tab.error = "已阻止此地址"; tab.loading = false; publishTabs(); return }
                 tab.url = url.orEmpty().take(8192); tab.loading = true; tab.error = null; tab.query = ""; tab.match = 0; tab.matches = 0
                 tab.preview = null
                 tab.baseScale = 0f; tab.zoom = 100; tab.manualZoom = false; tab.fittingWidth = false; tab.fittedViewWidth = 0
@@ -288,7 +288,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
             override fun onPageFinished(view: WebView, url: String?) {
                 if (stopped.get() || tab !in tabs) return
                 tab.loading = false; tab.progress = 100
-                if (url != null && allowed(url)) {
+                if (url != null && allowed(url, tab.privateLogin)) {
                     tab.url = url
                     if (!tab.privateLogin) { library.visit(url, view.title.orEmpty()); update { copy(history = library.state.value.history) } }
                 }
@@ -435,7 +435,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
     }
     private fun restoreTab() {
         val tab = current
-        if (tab.needsRestore && !tab.gone) { tab.needsRestore = false; if (allowed(tab.url)) tab.view.loadUrl(tab.url) }
+        if (tab.needsRestore && !tab.gone) { tab.needsRestore = false; if (allowed(tab.url, tab.privateLogin)) tab.view.loadUrl(tab.url) }
     }
     fun newTab(url: String? = null): String? {
         uiThread(); if (stopped.get()) return null
@@ -560,7 +560,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
     fun pageMode(mode: BrowserPageMode) = manual {
         current.mode = mode; webView.settings.userAgentString = mode.userAgent(WebSettings.getDefaultUserAgent(context))
         current.baseScale = 0f; current.zoom = 100; saveTabs()
-        if (current.url.isNotBlank() && allowed(current.url)) { invalidateDocument(); webView.reload() }
+        if (current.url.isNotBlank() && allowed(current.url, current.privateLogin)) { invalidateDocument(); webView.reload() }
     }
     fun saveState(bundle: android.os.Bundle) { uiThread(); if (!stopped.get() && !rendererGone && !current.privateLogin) webView.saveState(bundle); saveTabs() }
     fun restoreState(bundle: android.os.Bundle) {
@@ -572,7 +572,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
     fun clearHistory() { uiThread(); tabs.filterNot { it.gone }.forEach { it.rendered?.clearHistory() }; library.clearHistory(); update { copy(history = emptyList()) }; refresh() }
     fun back() = manual { if (webView.canGoBack()) { invalidateDocument(); webView.goBack() } }
     fun forward() = manual { if (webView.canGoForward()) { invalidateDocument(); webView.goForward() } }
-    fun reload() = manual { if (allowed(current.url)) { invalidateDocument(); if (webView.url == null) load(current.url) else webView.reload() } }
+    fun reload() = manual { if (allowed(current.url, current.privateLogin)) { invalidateDocument(); if (webView.url == null) load(current.url) else webView.reload() } }
     fun find(query: String) = manual { current.query = query.take(200); current.match = 0; current.matches = 0; webView.findAllAsync(current.query) }
     fun findNext(forward: Boolean) = manual { webView.findNext(forward) }
     fun clearFind() = manual { current.query = ""; current.match = 0; current.matches = 0; webView.clearMatches() }
@@ -663,17 +663,17 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
         if (uri.rawUserInfo != null || uri.port !in -1..65535) return null
         "$scheme://$host:${if (uri.port == -1) if (scheme == "https") 443 else 80 else uri.port}"
     }.getOrNull()
-    private fun allowed(url: String): Boolean = runCatching {
-        if (url.length > 8192) return false
+    private fun allowed(url: String, privateLogin: Boolean = false): Boolean = runCatching {
+        if (url.length > 8192 || (!privateLogin && DshOAuth.requiresPrivateTab(URI(url)))) return false
         val candidate = origin(url) ?: return false
         val port = URI(url).port.let { if (it == -1) if (URI(url).scheme.equals("https", true)) 443 else 80 else it }
         if (port == connection.port) return false
         privateOrigins().none { origin(it) == candidate || runCatching { URI(it).port == port }.getOrDefault(false) }
     }.getOrDefault(false)
-    private fun blocked(url: String): Boolean { if (allowed(url)) return false; failPage("已阻止此地址"); return true }
+    private fun blocked(url: String, tab: Tab): Boolean { if (allowed(url, tab.privateLogin)) return false; failPage("已阻止此地址"); return true }
     private fun deniedResource() = WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
     private fun load(url: String) {
-        if (!allowed(url)) throw RpcFailure("navigation_blocked")
+        if (!allowed(url, current.privateLogin)) throw RpcFailure("navigation_blocked")
         current.needsRestore = false; current.url = url; current.loading = true; current.error = null
         invalidateDocument(); webView.loadUrl(url); publishTabs(); saveTabs()
     }

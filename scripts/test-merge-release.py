@@ -163,6 +163,48 @@ class MergeReleaseTests(unittest.TestCase):
             with self.assertRaises(r.ReleaseError):
                 r.next_version([invalid])
 
+    def test_douya_title_and_upgrade_guide_preserve_legacy_update_contract(self):
+        runner = mock.Mock()
+        provider = r.GitHub("example/repository", runner)
+        job = self.job | {"version": "0.1.22", "code": 27}
+        with mock.patch.object(provider, "pages", return_value=[]):
+            provider.create(job, self.home / "notes.md")
+        create = runner.run.call_args[0][0]
+        self.assertEqual("豆芽 v0.1.22", create[create.index("--title") + 1])
+        self.assertIn("--prerelease", create)
+        self.assertEqual(6, len(r.attachment_names("0.1.22")))
+        self.assertIn("Tanuki-0.1.22-workspacecheck-arm64-release.apk", r.attachment_names("0.1.22"))
+        old = self.job | {"version": "0.1.21", "code": 26}
+        self.assertEqual(6, len(r.bundle_inventory(fixture(self.home / "legacy", old), old)))
+        state, executor = self.state(), Executor(self.home)
+        executor.committed = [A, B]
+        self.provider.identities = lambda exclude_tag=None: (["0.1.21"], [26])
+        r.run_once(state, lambda: None, executor, self.provider, self.home)
+        notes = (self.home / "bundles" / (B + "-notes.md")).read_text()
+        for marker in ("豆芽 v0.1.22", "0.1.21", "手动", "覆盖", "Tanuki-0.1.22-workspacecheck-arm64-release.apk"):
+            self.assertIn(marker, notes)
+
+    def test_flutter_sdk_preflight_follows_the_target_checkout(self):
+        runner = r.Runner({})
+        executor = r.Executor({}, self.home, runner, self.provider)
+        executor.check_flutter()
+        (executor.checkout / "flutter_ui").mkdir(parents=True)
+        (executor.checkout / "flutter_ui/pubspec.yaml").write_text("name: synthetic")
+        runner.env = {"FLUTTER_ROOT": str(self.home / "missing")}
+        with self.assertRaisesRegex(r.ReleaseError, "FLUTTER_ROOT"):
+            executor.check_flutter()
+        sdk = self.home / "flutter"
+        (sdk / "bin").mkdir(parents=True)
+        (sdk / "bin/flutter").write_text("synthetic")
+        (sdk / "bin/flutter").chmod(0o755)
+        runner.env = {"FLUTTER_ROOT": str(sdk)}
+        executor.check_flutter()
+        r.atomic_json(self.home / "config.json", {"repo": "example/repository", "environment": runner.env})
+        r.atomic_json(self.home / "state.json", self.state())
+        with mock.patch.object(sys, "argv", ["queue", "--home", str(self.home), "status"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(0, r.main())
+
     def test_same_candidate_does_not_increase_itself_forever(self):
         state = self.state()
         r.enqueue(state, [B])
@@ -346,6 +388,7 @@ class MergeReleaseTests(unittest.TestCase):
         native = {"sha256": "e" * 64}
         with mock.patch.object(executor, "pin", return_value=B), mock.patch.object(executor, "git", return_value=A), \
                 mock.patch.object(executor, "_native_state", return_value=(None, native, False)) as state, \
+                mock.patch.object(executor, "check_flutter") as flutter, \
                 mock.patch.object(executor, "_record_native", return_value=native):
             result = executor._build(job)
             inventory = job["inventory"].copy()
@@ -353,6 +396,7 @@ class MergeReleaseTests(unittest.TestCase):
             state.return_value = (None, {"sha256": "f" * 64}, False)
             with self.assertRaisesRegex(r.ReleaseError, "工具链身份改变"):
                 executor._build(job)
+            flutter.assert_called_once_with()
         commands = [c for c in calls if "scripts/prepare-app-release.py" in c]
         self.assertEqual(2, len(commands))
         for command in commands:
@@ -455,6 +499,18 @@ class MergeReleaseTests(unittest.TestCase):
             self.assertNotIn(str(ROOT), json.dumps(plist))
             with self.assertRaises(ValueError):
                 service.main()
+            chat_sdk = self.home / "flutter"
+            arguments[3] = str(self.home / "service-with-flutter")
+            arguments.extend(["--flutter", str(chat_sdk)])
+            with self.assertRaisesRegex(ValueError, "Flutter"):
+                service.main()
+            (chat_sdk / "bin").mkdir(parents=True)
+            (chat_sdk / "bin/flutter").write_text("synthetic")
+            (chat_sdk / "bin/flutter").chmod(0o755)
+            self.assertEqual(0, service.main())
+            config = r.read_json(self.home / "service-with-flutter/config.json")
+            self.assertEqual(str(chat_sdk), config["environment"]["FLUTTER_ROOT"])
+            launch.assert_not_called()
         for path in (ROOT, ROOT / ".build/service", Path.home(), Path("/")):
             with self.assertRaises(ValueError):
                 service.stable(path)

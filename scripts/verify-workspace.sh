@@ -5,7 +5,7 @@ usage() {
   printf '%s\n' \
     'Usage: bash scripts/verify-workspace.sh [--run-device-tests --confirm-test-data --device SERIAL]' \
     '       [--expect-apk-sha256 SHA256] [--expect-cert-sha256 SHA256] [--min-webview-major N]' \
-    'Default: build isolated workspacecheck app/test APKs, JVM tests and lint; no device changes.' \
+    'Default: verify Flutter UI, build isolated workspacecheck app/test APKs, JVM tests and lint; no device changes.' \
     'Device tests install in place and may change the test environment/settings. Use ONLY test data.' \
     'Prepare Ubuntu -> Node -> tools -> DSH first; stop DSH/installers before device tests.' \
     'Device runs verify APK hash/package/version/signature/ABI/native libs and WebView, and refuse' \
@@ -80,6 +80,7 @@ if [ "$run_device" = true ]; then
   abi="$("$TANUKI_ADB" -s "$TANUKI_DEVICE" shell getprop ro.product.cpu.abi | tr -d '\r')"
   [ "$abi" = arm64-v8a ] || { printf 'Unsupported test device ABI: %s (arm64-v8a required).\n' "$abi" >&2; exit 2; }
 fi
+bash scripts/verify-flutter.sh
 ./gradlew -PtestBuildType=debug -I scripts/workspace-verification.init.gradle \
   :app:assembleModernDebug :app:assembleModernDebugAndroidTest \
   :app:testModernDebugUnitTest :app:lintModernDebug

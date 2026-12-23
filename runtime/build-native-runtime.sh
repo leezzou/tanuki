@@ -74,5 +74,6 @@ make -C "$SRC/termux-proot/src" -j2 HAS_LOADER_32BIT= \
 cp "$SRC/termux-proot/src/proot" app/src/main/jniLibs/arm64-v8a/libproot.so
 cp "$SRC/termux-proot/src/loader/loader" app/src/main/jniLibs/arm64-v8a/libproot-loader.so
 "$CC" "$PROJECT_PREFIX_MAP" "$SDK_PREFIX_MAP" -O2 -fPIE -pie -Wl,-z,max-page-size=16384 app/src/main/cpp/supervisor.c -o app/src/main/jniLibs/arm64-v8a/libsupervisor.so
+python3 runtime/build-tawcroot.py "$NDK/bin" app/src/main/jniLibs/arm64-v8a/libtawcroot.so
 "$NDK/bin/llvm-readelf" -l app/src/main/jniLibs/arm64-v8a/libproot.so
 shasum -a 256 app/src/main/jniLibs/arm64-v8a/*.so > "$OUT/SHA256SUMS"

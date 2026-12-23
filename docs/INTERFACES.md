@@ -1,4 +1,4 @@
-# Tanuki 接口契约
+# 豆芽接口契约
 
 本文件固定当前源码中的控制面、RPC 工具面与进程/挂载面契约，作为原生层、guest 客户端、Skill 文档和测试的共同依据。源码是最终事实；本文件与源码冲突时先查证并同时修正两者，不能只改客户端或只改 native。
 
@@ -177,14 +177,18 @@ HTTP 200..399 或 401 → 存活
 
 引导准备按钮在点击时按当前完整组件、工具标记、环境元数据和运行状态选择初始化/补工具/检查/启动，已有完整环境不重新初始化。页面重建不触发这些动作；跳转聊天前再次校验本地运行+HTTP健康，或已连接且Cookie作用域就绪的远程环境。远程入口不要求本地组件。初始化沿用完整元数据选定的已安装非默认DSH及其已校验锁；所选非默认程序缺失时先拒绝并指引修复该版本，不回落默认程序或猜测官方SRI。损坏元数据仍拒绝，恢复确认仍生效。
 
-### 1.5 远程主机 SSH 隧道（直连切片）
+### 1.5 远程主机、SSH 通道与 DSH Remote
 
-远程模式只把远程 DSH 的 loopback 端口经 SSH 本地转发到本机，不引入中继、WebRTC 或远程进程管理。
+SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择。DSH Remote 网页入口独立，见[远程连接](REMOTE-CONNECT.md)。
 
 | 项目 | 契约 |
 |---|---|
 | 配置 | `host`（IPv4/IPv6/域名）、`sshPort` 1..65535、`user`、密码或 OpenSSH/PEM 私钥（可带口令）、`remoteDshPort` 1..65535、可选 token |
-| SSH 实现 | `com.github.mwiede:jsch:2.28.8`，只使用公钥/密码认证与 `direct-tcpip` 本地转发；本切片支持 RSA/ECDSA，Ed25519 需后续引入 BouncyCastle |
+| SSH 实现 | `com.github.mwiede:jsch:2.28.8`，使用公钥/密码认证、`direct-tcpip` 本地转发及限定的 `exec` 通道；本切片支持 RSA/ECDSA，Ed25519 需后续引入 BouncyCastle |
+| 模式 | 旧配置默认为已有 DSH。`managed=true` 和 `sshOnly=true` 互斥，均不接收已有实例 token。托管模式固定命令经 stdin 载入 `assets/remote/managed-dsh.cjs`，回包为 `READY <32 位小写十六进制代次> <port> <token>` 或固定错误码。停止仅接受匹配的代次 |
+| 仅 SSH | `RemotePhase.SSH_ONLY` 跳过端口转发和 HTTP 探测。此时 `sshConnected=true`，`connected=false`，`localPort`、`origin` 与 `authenticatedUrl` 为 null。断开后恢复本地端点 |
+| 外部 Agent | 每次建立 SSH 时重新分配 `agentConnectionId`，`openAgent(program, agentConnectionId)` 只在当前已确认连接启动白名单命令。首行为远程绝对 cwd，之后按 ACP v1 使用 UTF-8 单行 JSON-RPC 2.0，单帧最多 1 MiB。每进程只创建一个会话，一次只接受一轮请求。权限选项按对端提供的 ID 校验，取消时回答 `cancelled` |
+| DSH Remote | 选定服务的 `/app` 由隔离 WebView 或外部浏览器打开。登录快捷入口只接受 `/api/v1/auth/oauth/providers` 返回的同站相对登录路径。此入口不创建 SSH、DSH 聊天端点或原生设备配对 |
 | 监听 | 本地转发绑定 `127.0.0.1` 的系统分配端口；不绑定 `0.0.0.0`，不开放局域网 |
 | 主机密钥 | 首次连接先读取主机公钥并展示 `SHA256:` 指纹，用户确认后才发送认证信息；之后按 `host:sshPort` 比对，不一致返回 `CHANGED` 并拒绝连接 |
 | origin | 远程模式 origin 固定为 `http://127.0.0.1:<本地转发端口>`；管理 WebView、`OriginPolicy`、Cookie 校验和 Blob 导出继续只认这个精确 origin |
@@ -199,7 +203,7 @@ HTTP 200..399 或 401 → 存活
 | 命名连接 | 最多 50 条，名称 1-64 字符；非敏感字段与应用私有配置分离，密码/私钥/口令/token 只经 Android Keystore AES-256-GCM 保存；删除一条不影响其他连接；同一时间仍只允许一个活动远程连接 |
 | 活动副本归属 | 成功连接时在活动配置存储写入稳定的 `sourceProfileId`；公开“连接当前配置”/失败重试在配置匹配时恢复来源，新手工配置不继承旧来源；删除命名连接按来源 ID 清理对应活动副本（编辑目标后仍正确），同服务的其他 profile 不被误删；已建立隧道保持到用户断开 |
 | 失败 | 认证、超时、主机密钥变化、端口不可达都返回中文阶段化错误并关闭隧道；不自动重试、不静默降级为明文 |
-| 未实现 | 中继/WebRTC、远程 DSH 启停、多台远程主机同时连接、Ed25519 私钥/主机密钥；均标注为后续切片 |
+| 未实现 | 原生 DSH Remote 设备协议、WebRTC、多台 SSH 主机同时连接、Ed25519 私钥及主机密钥 |
 
 ### 1.6 无公网 IP 中继配对（反向注册切片）
 
@@ -680,3 +684,10 @@ TANUKI_IDENTITY pid=<pid> ppid=<parent> uid=<uid> euid=<euid> gid=<gid> pgid=<pg
 - 不让 RPC 自行授予浏览器操作权或手机写权限。
 - 不把 `/phone/...` 宣传成 guest 真实挂载，不把 PRoot 宣传成恶意代码沙箱。
 - 不通过关闭 Bearer、Origin 检查、超时、大小限制或签名校验来“兼容”。
+
+## Flutter 与 Android 宿主
+
+- `tanuki/chat` 是当前页面引擎私有的方法通道。Flutter 先发 `ready`，宿主推送 `state`。同一会话发送字段增量，切换 `id` 时发送完整快照。所有写请求带当前 `id`，外部审批另带该连接随机生成的 `request` 和原始 `option`。草稿使用 `edit` 序号拒绝迟到回声。
+- `tanuki/tools` 和 `tanuki/tools/events` 按页面代号、端点和 DSH 会话绑定。终端只能显式创建或附加。窗口大小、输入与回执走原生连接。页面退出时解除附加。
+- ACP v1 在本机或 SSH 上使用独立进程的标准输入输出，逐行 JSON-RPC。程序表见 `AgentProgram.kt`。握手、会话和权限解析见 `agents/AcpSession.kt`。客户端没有声明文件读写或代执行终端能力。无法使用模拟能力绕过登录或授权。
+- `VoiceBinding` 捕获会话与语音轮次，`SpeechCall` 只接收当前回复累计文本和最终结果，不将工具输出送入朗读服务。协议测试见 `WorkbenchTest`、`SpeechStreamTest` 和 `AcpSessionTest`。

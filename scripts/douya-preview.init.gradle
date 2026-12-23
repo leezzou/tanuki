@@ -1,0 +1,10 @@
+// 豆芽预览包单独安装，避免覆盖已有安装和工作区验证包。仅显式传入时生效。
+allprojects { candidate ->
+    candidate.plugins.withId('com.android.application') {
+        candidate.extensions.getByName('androidComponents').finalizeDsl { androidDsl ->
+            ['debug', 'probe'].each { type ->
+                androidDsl.buildTypes.getByName(type).applicationIdSuffix = '.rewrite.workspacecheck'
+            }
+        }
+    }
+}

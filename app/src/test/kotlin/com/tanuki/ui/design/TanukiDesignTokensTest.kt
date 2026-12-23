@@ -142,7 +142,7 @@ class TanukiDesignTokensTest {
     }
 
     @Test
-    fun `纯白灰与靛蓝浅深方案取值固定`() {
+    fun `纯白灰与豆芽绿浅深方案取值固定`() {
         val light = TanukiColorTokens.Light
         val dark = TanukiColorTokens.Dark
         assertEquals(0xFFFFFFFFL, light.canvas)
@@ -153,8 +153,8 @@ class TanukiDesignTokensTest {
         assertEquals(0xFF5A6068L, light.textSecondary)
         assertEquals(0xFF6B7280L, light.textTertiary)
         assertEquals(0xFF8C929AL, light.textDisabled)
-        assertEquals(0xFF4D6BFEL, light.accent)
-        assertEquals(0xFFEEF0FFL, light.primaryContainer)
+        assertEquals(0xFF18896CL, light.accent)
+        assertEquals(0xFFE3F5EDL, light.primaryContainer)
         assertEquals(0xFF0E1012L, dark.canvas)
         assertEquals(0xFF16181BL, dark.surfaceMuted)
         assertEquals(0xFF1A1D21L, dark.surface)
@@ -163,21 +163,21 @@ class TanukiDesignTokensTest {
         assertEquals(0xFFA8AFB8L, dark.textSecondary)
         assertEquals(0xFF9AA1AAL, dark.textTertiary)
         assertEquals(0xFF6F767FL, dark.textDisabled)
-        assertEquals(0xFF899BFFL, dark.accent)
-        assertEquals(0xFF232B50L, dark.primaryContainer)
-        assertEquals(0xFFA6B3FFL, dark.primary)
+        assertEquals(0xFF6CD4A8L, dark.accent)
+        assertEquals(0xFF133D31L, dark.primaryContainer)
+        assertEquals(0xFF93E4BBL, dark.primary)
         assertNotEquals(light.success, dark.success)
         assertNotEquals(light.warning, dark.warning)
         assertNotEquals(light.danger, dark.danger)
     }
 
     @Test
-    fun `强调蓝不直接用作白字按钮或浅色正文`() {
+    fun `强调绿不直接用作白字按钮或浅色正文`() {
         for (tokens in listOf(TanukiColorTokens.Light, TanukiColorTokens.Dark)) {
             assertTrue(TanukiColorMath.contrastRatio(tokens.onPrimary, tokens.accent) < 4.5)
             assertNotEquals(tokens.primaryFill, tokens.accent)
             assertNotEquals(tokens.primary, tokens.accent)
-            assertEquals(0xFF3D56D6L, tokens.primaryFill)
+            assertEquals(0xFF09654EL, tokens.primaryFill)
             assertEquals(0xFFFFFFFFL, tokens.onPrimary)
             assertNotEquals(tokens.textTertiary, tokens.textDisabled)
             assertTrue(TanukiContrastAudit.checks(tokens).none { it.foreground == tokens.textDisabled })

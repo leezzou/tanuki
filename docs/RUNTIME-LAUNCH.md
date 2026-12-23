@@ -1,0 +1,36 @@
+# 本机 Ubuntu 启动方式
+
+设置中的“本机启动方式”只作用于下一次手动启动本机 DSH。默认使用 PRoot。已有 Ubuntu ARM64、Node.js、DSH、工作区与用户配置继续原位使用。切换方式无需重装。远程主机的启动方式由远端管理，本设置不影响 SSH 或远程服务。
+
+| 方式 | 启动路径 | 可用条件 |
+| --- | --- | --- |
+| PRoot | 原生 supervisor → PRoot → 客体 env → Node.js | 默认兼容路径。安装、维护、安全模式、自动恢复、还原后的首次核验及独立 ACP 进程都使用它 |
+| tawcroot | supervisor → 静态 ARM64 tawcroot → 客体 env → Node.js | 实验性。Android 10 以上（含 10），内核、系统策略和客体组件须通过实机自检 |
+| Direct | supervisor → Ubuntu 自带的 glibc 加载器 → Node.js | 实验性。只在系统已经提供同一 Linux 目录视图，且允许直接执行客体加载器时尝试 |
+
+**常规 Android 设备通常无法使用 Direct。** Android 10 及以上对 target 29 及以上应用[限制从应用数据目录执行文件](https://developer.android.com/about/versions/10/behavior-changes-10#execute-permission)。豆芽保持原 target，在这些系统上禁用该选项。其余系统仍检查加载器路径、执行权限、全部绑定目标与关键 Linux 目录是否指向相同文件。没有预先映射时直接回退。应用不申请 root、不尝试修改挂载点或改变系统策略。
+
+## 自检和回退
+
+1. `EngineLaunchPreferences` 只持久化所选值。未知值按 PRoot 处理。设置页显示最近一次启动结果，诊断驻留内存。
+2. `Launcher.probeEngine` 用所选路径启动固定 Node.js 自检，核对工作目录、数据目录、组件与受控手机文件工具入口，并运行一次 `/bin/sh` 子进程。12 秒超时。自检不启动 DSH、不连接模型。
+3. 自检通过后使用同一方式启动本机 DSH，仍要求官方就绪信息和本机 HTTP 检查通过。首次发布端点前失败且该次启动仍有效时，先停止旧进程、等输出收集结束，再检查一次代次和端点，最多改用一次 PRoot。用户停止、启动被取代、旧进程清理失败或已发布端点时不自动重放。
+4. 回退不重写偏好。设备长期不兼容时，将偏好改回 PRoot 可省去下次探测。自检只覆盖启动依赖，个别插件或系统调用仍可能在运行时失败。
+
+三条路径都由应用私有 supervisor 创建会话。宿主不把共享存储映射为工作区，不切换 DSH 审批策略。tawcroot 对工具、Node 和引擎目录使用只读绑定，使用上游的共享内存处理，不重复挂载 PRoot 的 `/dev/shm`。PRoot、tawcroot 和 Direct 都不提供对恶意代码的安全隔离。只运行可信的组件与插件。
+
+## 独立本机 ACP 适配器
+
+`RuntimeManager.openLocalAgent` 只接受 `AgentProgram` 中的完整固定参数列表。请在本机 Ubuntu 的既有 PATH 中预先安装所选适配器。程序通过原始 stdin/stdout 管道交换消息，不经过 shell。工作目录为 `/workspaces`，复用用户 HOME，另用独立的 `/dsh-data`，不挂载浏览器或手机文件工具。适配器仍可访问工作区与同一 HOME，仅安装可信软件。
+
+宿主单独读取 stderr 的第一行校验 supervisor 身份，最多等待 3 秒。其余 stderr 持续排空并丢弃，启动器不记录 ACP 参数和管道内容。调用方持有 `AgentPipe`，结束时调用 `close()`。启动握手只能确认进程归属，协议初始化成功才表明适配器可用。
+
+本机 Agent 与 DSH 分别拥有自己的进程。运行时在环境锁内检查状态和工作区容量、登记租约，随后释放锁。启动或停止 DSH 不会等待 ACP 会话结束。若启动需要迁移目录或安装缺失工具，先关闭本机 Agent。进程仍在启动、运行或退出期间，宿主会拒绝安装、卸载、替换组件和还原快照。关闭管道只触发异步停止，进程实际退出后才释放租约。自然退出、握手失败和交接时取消均由运行时回收，详见 `LocalAgentLeasesTest`。
+
+## 构建与验证
+
+`runtime/build-native-runtime.sh` 使用原有 Android NDK 27.2.12479018 构建 PRoot、supervisor 和 tawcroot。首次构建需要网络。原生缓存核对四个 ELF 文件，旧的三个文件不足以复用整组产物。
+
+`runtime/build-tawcroot.py` 固定 [wmww/tawc 的 tawcroot 源码](https://github.com/wmww/tawc/tree/dbbb0028b95c229b61c32f65f5d3138e68b210e1/tawcroot)，归档 SHA-256 为 `fd5239f7bc72e36de7cbbceee1defe556f3ef87d89bf4b710f903dcaf24102c3`。仅从已验字节中提取所需源码，不运行上游脚本。许可与署名见 `THIRD_PARTY_NOTICES`。两处行为差异为拒绝向客体谎报 seccomp 规则已安装，以及禁止创建与 PRoot 不兼容的模拟硬链接存储。系统拒绝硬链接时，相关工具须能处理 EXDEV。安装及升级组件仍走 PRoot。
+
+主机回归可运行 `python3 -B scripts/test-tawcroot-build.py`、`python3 -B scripts/test-native-cache.py` 和 JVM 的 `EngineLaunchTest`、`AgentProcessTest`。这些检查覆盖来源、补丁、ELF、命令构造、回退条件和 ACP 管道边界。实际 Android 上仍需分别验证首次安装、旧环境启动、兼容性失败回退、启动中停止、就绪后退出、ACP 协议收发，以及所用插件。构建成功不代表特定设备可运行实验性路径。

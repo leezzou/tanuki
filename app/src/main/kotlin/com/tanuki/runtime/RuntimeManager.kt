@@ -52,7 +52,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     )
     val remoteHost = RemoteHostController(
         storage = androidRemoteHostStorage(context),
-        transport = RoutingSshTransport(),
+        transport = androidRemoteSshTransport(context),
         scope = scope,
         machine = remoteMachine,
         onStatus = { status ->
@@ -75,6 +75,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     val fileTransfers = FileTransfers { android.os.SystemClock.elapsedRealtime() }
     val phoneFiles = com.tanuki.storage.PhoneFileService(context, paths, fileTransfers)
     val mutation = Mutex()
+    private val localAgents = LocalAgentLeases(mutation, scope) {
+        event("本机 Agent 正在退出，进程停止前暂缓修改环境")
+    }
     /** 版本元数据窄锁：切换、卸载与更新检查串行，避免并发读写 installed.json 与 engines。 */
     val versionGate = DshVersionGate()
     private val stopMutex = Mutex()
@@ -91,7 +94,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     @Volatile private var child: Child? = null
     val workspaceStorage = WorkspaceStorage(paths)
     val requiredTools = MutableStateFlow(RequiredToolsStatus())
-    internal val hasLiveChild: Boolean get() = child != null
+    internal val localAgentCount: Int get() = localAgents.count
+    internal val hasLiveChild: Boolean get() = child != null || localAgentCount != 0
     internal val hasPendingAutoRestart: Boolean get() = autoRestartJob?.isActive == true
     val components = RuntimeComponents(this)
     val npmSources = NpmSources(this)
@@ -217,6 +221,38 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     internal fun phase(label: String, env: EnvironmentState) { state.update { it.copy(stage = label, environment = env, bytes = 0, total = -1, download = null, phasePercent = null) }; event(label) }
     fun cancel() { job?.cancel() }
 
+    /** 本机 ACP 共用 Ubuntu、Node、工作区和 HOME。租约覆盖创建进程到实际退出。 */
+    suspend fun openLocalAgent(program: List<String>): AgentPipe {
+        val args = AgentProcess.checked(program)
+        check(awaitInitialized()) { "运行环境恢复未完成" }
+        fun checkReady() {
+            val current = state.value
+            check(!stopping && !current.operationActive && !externalBusyActive() &&
+                current.environment == EnvironmentState.READY && current.recovery.mode == RecoveryMode.NORMAL &&
+                current.remote.phase in setOf(RemotePhase.LOCAL, RemotePhase.FALLBACK) &&
+                current.update !in setOf(UpdateState.RECOVERY_REQUIRED, UpdateState.RESTORED_PENDING_CHECK)) {
+                "本机运行环境暂不可用"
+            }
+        }
+        checkReady()
+        return localAgents.open(admit = {
+            checkReady()
+            workspaceStorage.requireCanStart()
+            checkReady()
+        }, spawn = { launcher.spawnAgent(args) })
+    }
+
+    /** 变更环境的调用方在 mutation 内检查，禁止锁外检查后再异步替换组件。 */
+    internal fun requireLocalAgentsIdle() = localAgents.requireIdle()
+
+    internal fun rejectLocalAgentMutation(): Boolean {
+        if (localAgentCount == 0) return false
+        val message = "请先关闭本机 Agent 会话，等待进程退出后再修改环境"
+        state.update { it.copy(error = message, stage = "操作未开始：本机 Agent 正在使用环境") }
+        event(message)
+        return true
+    }
+
     @Synchronized internal fun beginOperationRetry(action: () -> Unit): Long {
         val id = operationRetry.begin(action)
         state.update { it.copy(failedOperation = null) }
@@ -256,6 +292,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                     event("另一个操作占用环境，请稍后重试")
                     // 不能只写事件日志：版本按钮失败时用户需要看到中文原因。
                     state.update { it.copy(error = "另一个安装、切换、卸载或更新操作正在进行，请稍后重试", stage = "操作未开始：环境正被其他操作占用") }
+                    return@launch
+                }
+                if (label !in setOf("background-probe", "service-http-check") && rejectLocalAgentMutation()) {
+                    mutation.unlock()
                     return@launch
                 }
                 val before=state.value
@@ -346,6 +386,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         // DSH resolves its default workspace via the standard Linux xdg-user-dir command.
         val binary=File(paths.root,"usr/bin/xdg-user-dir")
         if(!binary.isFile || !binary.canExecute()) {
+            requireLocalAgentsIdle()
             state.update { it.copy(stage="补齐工作区基础组件（Ubuntu 签名软件源）") }
             configureMinimalUbuntu()
             checked(listOf("/usr/bin/dpkg","--configure","-a"),600000)
@@ -509,12 +550,21 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     private suspend fun installNode() = components.ensureNode(preparedTools = requiredTools.value)
     suspend fun ensurePnpm(nodeHome:File?=null) {
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
-        components.migrateLegacyLayers()
-        val destination=File(paths.pnpm,PNPM)
-        val previous=File(paths.pnpm,"$PNPM.previous")
-        val stage=File(paths.pnpm,"$PNPM.staging")
+        val shared = localAgentCount != 0
+        if (!shared) components.migrateLegacyLayers()
+        // 与 Launcher 选择相同的旧版路径。已有租约时不改动该路径，避免使运行中的绑定失效。
+        val pnpm = if (shared && !paths.pnpm.exists()) File(paths.root, "opt/pnpm") else paths.pnpm
+        check(!Files.isSymbolicLink(pnpm.toPath())) { "pnpm 组件路径被重定向" }
+        val destination=File(pnpm,PNPM)
+        val previous=File(pnpm,"$PNPM.previous")
+        val stage=File(pnpm,"$PNPM.staging")
         for(directory in listOf(destination,previous,stage))check(!Files.isSymbolicLink(directory.toPath())) { "pnpm 组件路径被重定向" }
         fun verified(directory:File)=File(directory,".verified").takeIf { it.isFile }?.readText()==PNPM_SHA && File(directory,"package/bin/pnpm.cjs").isFile
+        if (shared) {
+            // 并行启动 DSH 可以使用已验证的现有组件，但不能迁移或替换 Agent 正在使用的目录。
+            check(nodeHome == null && verified(destination)) { "启动前需准备 pnpm，请先关闭本机 Agent 会话" }
+            return
+        }
         if(previous.exists()) {
             if(verified(destination))deleteTree(previous)
             else { deleteTree(destination);check(previous.renameTo(destination)) { "pnpm 恢复未完成" } }
@@ -920,44 +970,92 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         // 正常模式只给客体受控客户端；安全模式不加载用户插件/配置，也不挂载手机写入工具。
                         if (!safe) phoneFiles.start()
                         attempt.trace.phase(StartupStage.PROCESS)
-                        val c = launcher.start(
-                            paths.root,
-                            listOf("/opt/node/bin/node") + dshArguments,
-                            home = if (safe) paths.safeHome else paths.home,
-                            dshHome = if (safe) safeDshData else paths.dshData,
-                            workspace = paths.workspaces,
-                            phoneFiles = !safe,
-                            startupTools = startupTools,
-                            startupConfig = startupConfig
-                        )
-                        launchedChild = c
-                        synchronized(this@RuntimeManager) {
-                            if (runtimeGeneration != attempt.trace.snapshot().attemptId || stopping) {
-                                throw CancellationException("启动请求已停止，未登记旧进程")
+                        val selected = if (safe || automatic || state.value.update == UpdateState.RESTORED_PENDING_CHECK)
+                            EngineLaunchMode.PROOT else EngineLaunchPreferences.read(context)
+                        val attemptId = attempt.trace.snapshot().attemptId
+                        fun isCurrent() = runtimeGeneration == attemptId && !stopping
+                        var fallback = ""
+                        suspend fun launchAndAwait(mode: EngineLaunchMode): Pair<Child, Deferred<CommandResult>> {
+                            currentCoroutineContext().ensureActive()
+                            if (!isCurrent()) throw CancellationException("启动请求已失效")
+                            if (mode != EngineLaunchMode.PROOT) {
+                                fallback = EngineLaunchPreferences.restriction(context, mode).orEmpty()
+                                check(fallback.isEmpty())
+                                fallback = "${mode.title} 兼容性检查未通过"
+                                EngineLaunchPreferences.report("正在检查 ${mode.title} 的兼容性")
+                                check(launcher.probeEngine(mode))
+                                currentCoroutineContext().ensureActive()
+                                if (!isCurrent()) throw CancellationException("启动请求已失效")
+                                fallback = "${mode.title} 未能启动助手"
+                                EngineLaunchPreferences.report("正在使用 ${mode.title} 启动助手")
                             }
-                            child = c
-                            launched = true
-                            monitorWorkspace(c)
-                        }
-                        // 日志采集独立于 Activity；等待方同时观察其失败，不能空等就绪期限。
-                        attempt.trace.phase(StartupStage.OUTPUT)
-                        val comp = scope.async {
-                            launcher.collect(c) { raw ->
-                                val accepted = captureUrl(raw, c, attempt.trace.snapshot().attemptId) { attempt.trace.phase(StartupStage.ENDPOINT) }
-                                synchronized(this@RuntimeManager) {
-                                    if (accepted && child === c && runtimeGeneration == attempt.trace.snapshot().attemptId &&
-                                        !stopping && attempt.readyAtMillis == 0L) {
-                                        attempt.readyAtMillis = System.currentTimeMillis()
+                            val c = launcher.start(
+                                paths.root,
+                                listOf("/opt/node/bin/node") + dshArguments,
+                                home = if (safe) paths.safeHome else paths.home,
+                                dshHome = if (safe) safeDshData else paths.dshData,
+                                workspace = paths.workspaces,
+                                phoneFiles = !safe,
+                                startupTools = startupTools,
+                                startupConfig = startupConfig,
+                                launchMode = mode
+                            )
+                            launchedChild = c
+                            synchronized(this@RuntimeManager) {
+                                if (runtimeGeneration != attempt.trace.snapshot().attemptId || stopping) {
+                                    throw CancellationException("启动请求已停止，未登记旧进程")
+                                }
+                                child = c
+                                launched = true
+                                monitorWorkspace(c)
+                            }
+                            // 日志采集独立于 Activity；等待方同时观察其失败，不能空等就绪期限。
+                            attempt.trace.phase(StartupStage.OUTPUT)
+                            val comp = scope.async {
+                                launcher.collect(c) { raw ->
+                                    val accepted = captureUrl(raw, c, attempt.trace.snapshot().attemptId) { attempt.trace.phase(StartupStage.ENDPOINT) }
+                                    synchronized(this@RuntimeManager) {
+                                        if (accepted && child === c && runtimeGeneration == attempt.trace.snapshot().attemptId &&
+                                            !stopping && attempt.readyAtMillis == 0L) {
+                                            attempt.readyAtMillis = System.currentTimeMillis()
+                                        }
                                     }
                                 }
                             }
+                            completion = comp
+                            awaitStartupReady(comp, alive = { c.process.isAlive },
+                                endpointPublished = { attempt.readyAtMillis != 0L },
+                                httpReady = { httpReady(remoteMachine.localOrigin) },
+                                onHttpWait = { attempt.trace.phase(StartupStage.HTTP) },
+                                checkEndpoint = { check(!cookieIsolationFailed) { "管理页 Cookie 隔离失败，已停止加载；请重启应用" } })
+                            return c to comp
                         }
-                        completion = comp
-                        awaitStartupReady(comp, alive = { c.process.isAlive },
-                            endpointPublished = { attempt.readyAtMillis != 0L },
-                            httpReady = { httpReady(remoteMachine.localOrigin) },
-                            onHttpWait = { attempt.trace.phase(StartupStage.HTTP) },
-                            checkEndpoint = { check(!cookieIsolationFailed) { "管理页 Cookie 隔离失败，已停止加载；请重启应用" } })
+                        val (c, comp) = try {
+                            launchAndAwait(selected)
+                        } catch (error: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            // 必须在首次端点发布前，且用户没有停止。清理和旧输出完成后再检查一次，
+                            // 绝不对已经可见的会话或已失效的启动代次重放启动。
+                            fun canRetry() = permitEngineRetry(selected,
+                                attempt.trace.snapshot().stage >= StartupStage.ENDPOINT, isCurrent(),
+                                error is CancellationException && error !is TimeoutCancellationException)
+                            if (error is EngineProbeCleanupFailure || !canRetry()) throw error
+                            launchedChild?.stop()
+                            completion?.join()
+                            synchronized(this@RuntimeManager) {
+                                if (!canRetry() || child !== launchedChild) throw error
+                                child = null
+                                workspaceMonitor?.cancel()
+                                workspaceMonitor = null
+                                launchedChild = null
+                                completion = null
+                                launched = false
+                            }
+                            val message = "$fallback，改用 PRoot"
+                            EngineLaunchPreferences.report(message)
+                            event(message)
+                            launchAndAwait(EngineLaunchMode.PROOT)
+                        }
                         val preparedReady = synchronized(this@RuntimeManager) {
                             if (child !== c || runtimeGeneration != attempt.trace.snapshot().attemptId || stopping) {
                                 throw CancellationException("启动请求已停止，未发布就绪状态")
@@ -969,6 +1067,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             state.update { it.copy(service = ServiceState.RUNNING, webHealthy = true, recovery = readyRecovery, error = "", failure = null) }
                             paths.atomic("service", "running"); paths.atomic("last-error", "")
                             attempt.trace.finish(StartupOutcome.READY)
+                            EngineLaunchPreferences.report(if (c.launchMode == selected)
+                                "上次启动使用 ${c.launchMode.title}" else "$fallback，上次启动改用 PRoot")
                             event(if (readyRecovery.mode == RecoveryMode.SAFE) "DSH 已用安全模式启动：独立最小配置，未加载用户插件与配置" else "DSH 本机服务已就绪")
                             scheduleStability(c)
                             readyRecovery
@@ -1023,6 +1123,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                     } catch (t: Throwable) {
                         val errorText = Redact.text(t.message ?: t.javaClass.simpleName)
                         timedOut = t is TimeoutCancellationException
+                        EngineLaunchPreferences.report(if (t is CancellationException && !timedOut)
+                            "上次启动已取消" else "上次启动未完成，请查看运行记录")
                         attempt.trace.finish(if (t is CancellationException && !timedOut) StartupOutcome.CANCELLED else StartupOutcome.FAILED)
                         val cleanup = runCatching {
                             withContext(NonCancellable) {

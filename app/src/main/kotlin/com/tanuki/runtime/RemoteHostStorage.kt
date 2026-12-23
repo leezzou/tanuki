@@ -174,6 +174,8 @@ class RemoteHostStorage(
             password = runCatching { vault.get(SECRET_PASSWORD) }.getOrNull().orEmpty(),
             privateKey = runCatching { vault.get(SECRET_PRIVATE_KEY) }.getOrNull().orEmpty(),
             passphrase = runCatching { vault.get(SECRET_PASSPHRASE) }.getOrNull().orEmpty(),
+            managed = config.getString(KEY_MANAGED) == "true",
+            sshOnly = config.getString(KEY_SSH_ONLY) == "true",
             remoteDshPort = config.getString(KEY_REMOTE_DSH_PORT)?.toIntOrNull() ?: 3080,
             token = runCatching { vault.get(SECRET_TOKEN) }.getOrNull().orEmpty(),
             relay = relay
@@ -200,6 +202,8 @@ class RemoteHostStorage(
         config.putString(KEY_USER, value.user)
         config.putString(KEY_AUTH, value.auth.name)
         config.putString(KEY_REMOTE_DSH_PORT, value.remoteDshPort.toString())
+        config.putString(KEY_MANAGED, value.managed.toString())
+        config.putString(KEY_SSH_ONLY, value.sshOnly.toString())
         val relay = value.relay
         if (relay == null) {
             config.putString(KEY_MODE, MODE_DIRECT)
@@ -267,6 +271,8 @@ class RemoteHostStorage(
         private const val KEY_SSH_PORT = "sshPort"
         private const val KEY_USER = "user"
         private const val KEY_AUTH = "auth"
+        private const val KEY_MANAGED = "managed"
+        private const val KEY_SSH_ONLY = "sshOnly"
         private const val KEY_REMOTE_DSH_PORT = "remoteDshPort"
         private const val KEY_MODE = "mode"
         private const val KEY_SOURCE_PROFILE = "sourceProfileId"

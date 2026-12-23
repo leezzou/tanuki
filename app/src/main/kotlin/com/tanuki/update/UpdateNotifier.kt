@@ -35,7 +35,7 @@ object UpdateNotifier {
         post(
             context = context,
             id = APK_NOTIFICATION_ID,
-            title = "Tanuki 有可用更新",
+            title = "豆芽有可用更新",
             text = "发现 $version，请到设置的“引擎与更新 → 应用更新”查看；由你选择下载和安装。"
         )
     }

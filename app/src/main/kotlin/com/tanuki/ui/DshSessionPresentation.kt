@@ -46,7 +46,7 @@ object DshSessionHosts {
         busy: Boolean,
         pendingHostKey: Boolean = false
     ): List<DshSessionHost> = listOf(
-        local(localRunning, status.connected),
+        local(localRunning, status.sshConnected),
         remote(saved, status, busy, pendingHostKey)
     )
 
@@ -67,6 +67,7 @@ object DshSessionHosts {
         val label = saved?.displayName()?.takeIf { it.isNotBlank() } ?: "远程主机"
         val detail = when {
             saved == null -> "未保存配置"
+            saved.sshOnly -> "仅 SSH · 请在聊天页使用外部 Agent"
             pendingHostKey -> "等待主机密钥确认"
             status.phase == RemotePhase.CONNECTING || busy -> "连接中"
             status.phase == RemotePhase.REMOTE -> "已连接"
@@ -78,7 +79,7 @@ object DshSessionHosts {
             label = label,
             detail = detail,
             active = status.connected,
-            available = saved != null && !busy && status.phase != RemotePhase.CONNECTING && !pendingHostKey,
+            available = saved != null && !saved.sshOnly && !busy && status.phase != RemotePhase.CONNECTING && !pendingHostKey,
             busy = busy || status.phase == RemotePhase.CONNECTING || pendingHostKey
         )
     }
@@ -155,7 +156,7 @@ object DshPermissionPresentation {
     fun fullAccessRisks(): List<String> = listOf(
         "工具可以读写工作区之外、应用有权访问的文件。",
         "误操作、提示注入或恶意脚本造成的影响不再被工作区边界限制。",
-        "Tanuki 不会自动切换该模式；切回其他预设仍通过官方命令提交。"
+        "豆芽不会自动切换该模式；切回其他预设仍通过官方命令提交。"
     )
 
     /** `custom` 由官方组合配置，本页只读展示，不能伪造切换动作。 */

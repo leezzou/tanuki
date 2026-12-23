@@ -10,7 +10,7 @@ enum class RemoteAuthType { PASSWORD, PRIVATE_KEY }
 /**
  * 远程 DSH 主机配置。
  *
- * 这里只描述直连 SSH + 本地端口转发所需的最小字段；中继/WebRTC 不在此配置内。
+ * 直连和 Tanuki 中继均可选已有 DSH、当前用户的托管实例或仅 SSH。
  * 覆盖 toString，避免日志或异常把密码、私钥、口令和 token 带出去。
  */
 data class RemoteHostConfig(
@@ -24,7 +24,9 @@ data class RemoteHostConfig(
     val remoteDshPort: Int = 3080,
     val token: String = "",
     /** 非空表示经中继配对连接；此时 host 只作展示名，实际 SSH 连接走中继桥。 */
-    val relay: RemoteRelayPairing? = null
+    val relay: RemoteRelayPairing? = null,
+    val managed: Boolean = false,
+    val sshOnly: Boolean = false
 ) {
     /**
      * 管理页 Cookie 的逻辑服务身份。
@@ -32,9 +34,10 @@ data class RemoteHostConfig(
      * 中继用稳定 hostId + SSH 用户 + 远程 DSH 端口；room 不参与，所以同一服务换房间仍复用
      * Cookie，但同一主机上的不同用户/DSH 端口必须隔离，避免把 A 的认证 Cookie 发给 B。
      */
-    fun cookieScope(): String =
-        relay?.let { "relay:${it.hostId}:$user:$remoteDshPort" }
-            ?: "remote:${normalizedHost() ?: host.trim()}:$sshPort:$user:$remoteDshPort"
+    fun cookieScope(): String = if (managed) {
+        "managed:${hostIdentity()}:$user"
+    } else relay?.let { "relay:${it.hostId}:$user:$remoteDshPort" }
+        ?: "remote:${normalizedHost() ?: host.trim()}:$sshPort:$user:$remoteDshPort"
 
     /**
      * 规范化主机名：IPv4/域名返回小写形式，方括号 IPv6 去掉方括号。
@@ -78,6 +81,8 @@ data class RemoteHostConfig(
                 if (passphrase.length > MAX_PASSPHRASE_CHARS) return "私钥口令过长（上限 $MAX_PASSPHRASE_CHARS 字符）"
             }
         }
+        if (sshOnly && (managed || token.isNotEmpty())) return "仅 SSH 不能同时托管 DSH 或设置登录令牌"
+        if (managed && token.isNotEmpty()) return "托管 DSH 不接受已有实例的登录令牌"
         if (token.length > MAX_TOKEN_CHARS) return "远程 DSH token 过长（上限 $MAX_TOKEN_CHARS 字符）"
         if (token.any { it.isWhitespace() || it.isISOControl() }) return "远程 DSH token 不能包含空白或控制字符"
         return null
@@ -87,13 +92,14 @@ data class RemoteHostConfig(
     fun sameServiceAs(other: RemoteHostConfig): Boolean =
         hostIdentity() == other.hostIdentity() &&
             user == other.user &&
-            remoteDshPort == other.remoteDshPort
+            sshOnly == other.sshOnly && managed == other.managed &&
+            (sshOnly || managed || remoteDshPort == other.remoteDshPort)
 
     /** 连接身份用于 known_hosts 查询；中继模式用稳定 hostId，换房间仍沿用同一主机密钥信任。 */
     fun hostIdentity(): String? =
         relay?.let { "relay:${it.hostId}" } ?: normalizedHost()?.let { "$it:$sshPort" }
 
-    fun endpointFor(localPort: Int): RemoteEndpoint? = RemoteEndpoint.loopback(localPort, token)
+    fun endpointFor(localPort: Int): RemoteEndpoint? = if (sshOnly) null else RemoteEndpoint.loopback(localPort, token)
 
     override fun toString(): String =
         "RemoteHostConfig(host=$host, sshPort=$sshPort, user=$user, auth=$auth, " +
@@ -134,7 +140,7 @@ object HostKeyFingerprint {
     }
 }
 
-enum class RemotePhase { LOCAL, CONNECTING, REMOTE, FALLBACK }
+enum class RemotePhase { LOCAL, CONNECTING, REMOTE, SSH_ONLY, FALLBACK }
 
 /** 远程主机连接状态；FALLBACK 表示失败后已回退本地。 */
 data class RemoteHostStatus(
@@ -144,9 +150,12 @@ data class RemoteHostStatus(
     val fingerprint: String = "",
     val message: String = "",
     val error: String = "",
-    val cookieScope: String = DshCookieIsolation.LOCAL_SCOPE
+    val cookieScope: String = DshCookieIsolation.LOCAL_SCOPE,
+    val managedConnectionId: Int? = null,
+    val agentConnectionId: Int? = null
 ) {
     val connected: Boolean get() = phase == RemotePhase.REMOTE
+    val sshConnected: Boolean get() = connected || phase == RemotePhase.SSH_ONLY
 }
 
 /**
@@ -162,10 +171,10 @@ class RemoteHostMachine {
     val status: RemoteHostStatus get() = current
 
     @get:Synchronized
-    val origin: String? get() = remoteEndpoint?.origin ?: localEndpoint?.origin
+    val origin: String? get() = if (current.phase == RemotePhase.SSH_ONLY) null else remoteEndpoint?.origin ?: localEndpoint?.origin
 
     @get:Synchronized
-    val authenticatedUrl: String? get() = remoteEndpoint?.authenticatedUrl ?: localEndpoint?.authenticatedUrl
+    val authenticatedUrl: String? get() = if (current.phase == RemotePhase.SSH_ONLY) null else remoteEndpoint?.authenticatedUrl ?: localEndpoint?.authenticatedUrl
 
     @get:Synchronized
     val localOrigin: String? get() = localEndpoint?.origin
@@ -180,7 +189,7 @@ class RemoteHostMachine {
     @Synchronized
     fun localConnected(origin: String, authenticatedUrl: String) {
         localEndpoint = RemoteEndpoint(origin, authenticatedUrl)
-        if (remoteEndpoint == null && current.phase != RemotePhase.FALLBACK) {
+        if (current.phase == RemotePhase.LOCAL) {
             current = current.copy(
                 phase = RemotePhase.LOCAL,
                 host = "",
@@ -188,6 +197,8 @@ class RemoteHostMachine {
                 fingerprint = "",
                 message = "本地运行时",
                 error = "",
+                managedConnectionId = null,
+                agentConnectionId = null,
                 cookieScope = DshCookieIsolation.LOCAL_SCOPE
             )
         }
@@ -197,7 +208,7 @@ class RemoteHostMachine {
     @Synchronized
     fun localCleared() {
         localEndpoint = null
-        if (remoteEndpoint == null) {
+        if (!current.sshConnected && current.phase != RemotePhase.CONNECTING) {
             current = current.copy(
                 phase = RemotePhase.LOCAL,
                 host = "",
@@ -205,13 +216,15 @@ class RemoteHostMachine {
                 fingerprint = "",
                 message = "本地运行时未启动",
                 error = "",
+                managedConnectionId = null,
+                agentConnectionId = null,
                 cookieScope = DshCookieIsolation.LOCAL_SCOPE
             )
         }
     }
 
     @Synchronized
-    fun remoteConnecting(host: String) {
+    fun remoteConnecting(host: String, sshOnly: Boolean = false) {
         // 新连接会替换旧远程端点；失败后统一回退本地，避免 UI 与实际隧道不一致。
         remoteEndpoint = null
         current = current.copy(
@@ -219,8 +232,10 @@ class RemoteHostMachine {
             host = host,
             localPort = null,
             fingerprint = "",
-            message = "正在建立 SSH 隧道并检测远程 DSH…",
+            message = if (sshOnly) "正在连接 SSH 主机…" else "正在建立 SSH 隧道并检测远程 DSH…",
             error = "",
+            managedConnectionId = null,
+            agentConnectionId = null,
             cookieScope = DshCookieIsolation.LOCAL_SCOPE
         )
     }
@@ -231,7 +246,9 @@ class RemoteHostMachine {
         host: String,
         localPort: Int,
         fingerprint: String,
-        cookieScope: String = "remote:$host"
+        cookieScope: String = "remote:$host",
+        managedConnectionId: Int? = null,
+        agentConnectionId: Int? = null
     ) {
         remoteEndpoint = endpoint
         current = current.copy(
@@ -241,7 +258,22 @@ class RemoteHostMachine {
             fingerprint = fingerprint,
             message = "已通过 SSH 隧道连接远程主机 $host",
             error = "",
+            managedConnectionId = managedConnectionId,
+            agentConnectionId = agentConnectionId,
             cookieScope = cookieScope
+        )
+    }
+
+    /** 仅 SSH 没有 DSH 转发。断开前隐藏本地端点，防止误把手机上的任务当作远程任务。 */
+    @Synchronized
+    fun sshConnected(host: String, fingerprint: String, connectionId: Int) {
+        remoteEndpoint = null
+        current = RemoteHostStatus(
+            phase = RemotePhase.SSH_ONLY,
+            host = host,
+            fingerprint = fingerprint,
+            agentConnectionId = connectionId,
+            message = "已连接 $host，可新建远程 Agent 对话"
         )
     }
 
@@ -254,6 +286,8 @@ class RemoteHostMachine {
             localPort = null,
             message = "已回退本地运行时：$message",
             error = message,
+            managedConnectionId = null,
+            agentConnectionId = null,
             cookieScope = DshCookieIsolation.LOCAL_SCOPE
         )
     }
@@ -268,6 +302,8 @@ class RemoteHostMachine {
             fingerprint = "",
             message = message,
             error = "",
+            managedConnectionId = null,
+            agentConnectionId = null,
             cookieScope = DshCookieIsolation.LOCAL_SCOPE
         )
     }

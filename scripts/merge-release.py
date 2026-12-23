@@ -214,7 +214,7 @@ class GitHub:
             self.runner.run(["gh", "api", "--method", "POST", "repos/" + self.repo + "/git/refs",
                              "-f", "ref=refs/tags/" + tag, "-f", "sha=" + job["sha"]])
         self.runner.run(["gh", "release", "create", tag, "--repo", self.repo, "--target", job["sha"],
-                         "--title", "Tanuki " + tag, "--notes-file", notes, "--draft", "--prerelease"])
+                         "--title", "豆芽 " + tag, "--notes-file", notes, "--draft", "--prerelease"])
 
     def upload(self, tag, path):
         self.runner.run(["gh", "release", "upload", tag, path, "--repo", self.repo], timeout=900)
@@ -500,6 +500,16 @@ class Executor:
         atomic_json(self.home / "native-cache.json", module.receipt(self.checkout, value, apk))
         return value
 
+    def check_flutter(self):
+        # 旧提交无需 Flutter。按当前已固定的工程检查 SDK，具体引擎版本仍由该工程的构建脚本核验。
+        if not (self.checkout / "flutter_ui/pubspec.yaml").is_file():
+            return
+        environment = self.runner.env if self.runner.env is not None else os.environ
+        root = Path(environment.get("FLUTTER_ROOT", self.checkout / ".build/rewrite/flutter"))
+        binary = root / "bin/flutter"
+        require(root.is_absolute() and binary.is_file() and os.access(binary, os.X_OK),
+                "缺少目标源码要求的 Flutter SDK，请在服务配置中设置绝对路径 FLUTTER_ROOT")
+
     def _build(self, job):
         job["tree"] = self.pin(job["sha"])
         require(all((self.checkout / "scripts" / name).is_file()
@@ -513,8 +523,10 @@ class Executor:
         # 已封装完成的候选由 inventory 固定，失败后的完整 APK 通过固定字节模式复用。
         candidate = self.checkout / "app/build/outputs/apk/modern/release/app-modern-release.apk"
         receipt = self.home / "candidates" / (job["sha"] + ".json")
-        module, native_identity, native_reused = self._native_state()
         fixed = receipt.exists()
+        if not fixed:
+            self.check_flutter()
+        module, native_identity, native_reused = self._native_state()
         if fixed:
             tested = read_json(receipt)
             require(tested["sha"] == job["sha"] and tested["version"] == job["version"] and tested["code"] == job["code"]
@@ -611,11 +623,16 @@ def run_once(state, save, executor, provider, home, stopped=lambda: False):
             else:
                 directory = home / "bundles" / job["sha"]
             notes = home / "bundles" / (job["sha"] + "-notes.md")
-            notes.write_text("Tanuki v%s · workspacecheck 开发签名 Pre-release\n\n"
+            upgrade = ""
+            if version_key(job["version"]) > 21:
+                upgrade = ("\n从 Tanuki 0.1.21 升级时，请先结束正在运行的任务，手动检查应用更新，"
+                           "或下载同包同签名的 `Tanuki-%s-workspacecheck-arm64-release.apk` 覆盖安装。"
+                           "无需卸载。安装后应用显示为「豆芽」。\n" % job["version"])
+            notes.write_text("豆芽 v%s · workspacecheck 开发签名 Pre-release\n\n"
                              "Source commit: `%s`\nSource tree: `%s`\nPR: #%d\n\n"
                              "ARM64 · minSdk26 / targetSdk34 · non-debuggable\nCertificate SHA-256: `%s`\n\n%s\n\n"
-                             "完整源码、原生对应源码、更新清单和实际 APK 散列见六附件。\n" %
-                             (job["version"], job["sha"], job["tree"], job["pr"], CERTIFICATE, job["validation"]))
+                             "完整源码、原生对应源码、更新清单和实际 APK 散列见六附件。\n%s" %
+                             (job["version"], job["sha"], job["tree"], job["pr"], CERTIFICATE, job["validation"], upgrade))
             require(not stopped(), "执行器停止，候选保留")
             with writer(home / "floor", "versionCode floor/发布"):
                 minimum, floor_data = known_floor(home, state)
@@ -657,7 +674,8 @@ def main():
     args = parser.parse_args()
     home = args.home.expanduser().resolve()
     config = read_json(home / "config.json")
-    allowed_env = {"PATH", "TANUKI_JDK", "ANDROID_SDK_ROOT", "ANDROID_HOME", "GRADLE_USER_HOME", "TANUKI_WORKSPACECHECK_KEYSTORE"}
+    allowed_env = {"PATH", "TANUKI_JDK", "ANDROID_SDK_ROOT", "ANDROID_HOME", "GRADLE_USER_HOME",
+                   "TANUKI_WORKSPACECHECK_KEYSTORE", "FLUTTER_ROOT"}
     require(set(config.get("environment", {})) <= allowed_env, "服务环境配置包含不允许的字段")
     runner = Runner(dict(os.environ, **config.get("environment", {})))
     provider = GitHub(config["repo"], runner)

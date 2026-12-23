@@ -16,7 +16,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,19 +125,21 @@ class DshNativeController(
     private var acceptExternalChanges = false
     private var listSyncJob: Job? = null
 
-    init {
-        sessionSync?.let { sync ->
-            scope.launch {
-                // 跳过初始版本，只响应另一侧的显式变更。
-                sync.changes.drop(1).collect { change ->
-                    if (change.origin !== this@DshNativeController && acceptExternalChanges) syncSessionList()
-                }
+    private val syncObserver = sessionSync?.let { sync ->
+        scope.launch {
+            // 跳过初始版本，只响应另一侧的显式变更。
+            sync.changes.drop(1).collect { change ->
+                if (change.origin !== this@DshNativeController && acceptExternalChanges) syncSessionList()
             }
         }
     }
 
     /** 有官方写入通道时才展示新建入口，不能用本地占位会话伪造创建。 */
     val canCreateSession: Boolean get() = createRemote != null
+
+    fun dismissFeedback() {
+        _state.update { it.copy(notice = null, sendError = null, actionError = null) }
+    }
 
     fun refresh() {
         acceptExternalChanges = true
@@ -233,14 +237,16 @@ class DshNativeController(
         }
     }
 
-    /** 重命名复用官方接口；失败保留原标题，切换会话后不再发布旧请求结果。 */
-    suspend fun renameSession(sessionId: String, title: String): Result<Unit> {
+    /** 侧栏可以指定列表中的其他会话，旧会话页的操作仍须匹配当前选中项。 */
+    suspend fun renameSession(sessionId: String, title: String, fromList: Boolean = false): Result<Unit> {
         val rename = renameRemote ?: return Result.failure(IOException("当前无法重命名对话"))
         val clean = title.trim()
         if (clean.isEmpty() || clean.length > 200 || clean.any { it.code < 0x20 || it.code == 0x7f }) {
             return Result.failure(IllegalArgumentException("标题不能为空、不能超过 200 字或包含控制字符"))
         }
-        if (_state.value.selectedId != sessionId) return Result.failure(IOException("对话已切换，请重新打开标题"))
+        val current = _state.value
+        val validTarget = if (fromList) current.sessions.any { it.id == sessionId } else current.selectedId == sessionId
+        if (!validTarget) return Result.failure(IOException("对话已切换，请重新打开标题"))
         val token = generation
         return rename(sessionId, clean).fold(
             onSuccess = { officialTitle ->
@@ -307,6 +313,7 @@ class DshNativeController(
                 lastTodoSeq = null,
                 loading = true,
                 running = session?.running ?: it.running,
+                sending = false,
                 stopping = false,
                 sendError = null,
                 actionError = null,
@@ -326,6 +333,14 @@ class DshNativeController(
         if (liveInvalidated || liveJob?.isActive != true) startLive(sessionId, token)
         refreshMessages(sessionId, token)
     }
+
+    /** 页面退出只取消等待。已提交的语音请求由控制器收尾，避免返回页面时一直显示发送中。 */
+    suspend fun sendVoice(sessionId: String, text: String): Boolean =
+        scope.async(start = CoroutineStart.UNDISPATCHED) {
+            ensureActive()
+            val current = _state.value
+            current.selectedId == sessionId && !current.running && send(text)
+        }.await()
 
     /** 发送失败返回 false；成功只表示官方已接受，不代表回合已完成。 */
     suspend fun send(text: String): Boolean {
@@ -449,6 +464,7 @@ class DshNativeController(
 
     /** 服务停止或页面销毁时丢弃内存 Cookie 与实时 socket；仅切换界面不重启服务。 */
     fun close() {
+        syncObserver?.cancel()
         acceptExternalChanges = false
         listSyncJob?.cancel()
         clear()

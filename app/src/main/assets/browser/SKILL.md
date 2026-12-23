@@ -1,11 +1,11 @@
 ---
 name: tanuki-browser
-description: 查看与操作 Tanuki 的独立多页面浏览器。当前连接可查看普通网页；用户收回操作权后仍可查看，但必须停止操作，不能自行重新授权。登录授权临时页不向 AI 开放。
+description: 查看与操作豆芽的独立多页面浏览器。当前连接可查看普通网页；用户收回操作权后仍可查看，但必须停止操作，不能自行重新授权。登录授权临时页不向 AI 开放。
 metadata:
   managed-by: Tanuki
 ---
 
-# Tanuki 浏览器
+# 豆芽浏览器
 
 这是应用自己的 Android WebView 浏览器，不是 Via，也不是 DSH 管理页面。只通过以下客户端操作，不读取 connection.json，不打印令牌，不自行连接管理端口。
 

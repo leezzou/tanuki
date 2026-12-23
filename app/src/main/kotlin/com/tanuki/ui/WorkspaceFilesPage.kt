@@ -758,7 +758,7 @@ internal fun WorkspaceFilesPage(
                                 onClick = onRequestStoragePermission,
                                 tone = TanukiPillButtonTone.Filled,
                             )
-                            Text("拒绝后仍可从系统文件选择器导入。\n可在系统设置中修改 Tanuki 的文件访问权限（较新系统为“所有文件访问权限”）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("拒绝后仍可从系统文件选择器导入。\n可在系统设置中修改豆芽的文件访问权限（较新系统为“所有文件访问权限”）。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     } else {
                         // 三态占位只在没有可显示内容时接管页面；列表上的操作失败仍走 Snackbar。

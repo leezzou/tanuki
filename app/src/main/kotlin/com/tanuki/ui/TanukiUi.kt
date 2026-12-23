@@ -64,7 +64,6 @@ import com.tanuki.ui.design.TanukiMotion as TanukiMotionTokens
 import com.tanuki.ui.design.TanukiShapeTokens
 import com.tanuki.ui.design.TanukiSpace
 import com.tanuki.web.DshUiMode
-import com.tanuki.web.DshUiSwitchPolicy
 import com.tanuki.web.WebViewSupport
 import com.tanuki.web.WebViewSupportState
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -183,6 +182,7 @@ data class TanukiUiCallbacks(
     val confirmRemoteHostKey: () -> Unit = {},
     val cancelRemoteHostKey: () -> Unit = {},
     val disconnectRemoteHost: () -> Unit = {},
+    val stopManagedRemote: (Int) -> Unit = {},
     val forgetRemoteHost: () -> Unit = {},
     val saveRemoteProfile: (String, RemoteHostConfig, String?, Boolean) -> Unit = { _, _, _, _ -> },
     val deleteRemoteProfile: (String) -> Unit = {},
@@ -215,7 +215,7 @@ internal val Snapshot.tanukiBusy: Boolean get() = operationActive
 internal val Snapshot.tanukiIdle: Boolean get() = !tanukiBusy &&
     service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)
 private enum class TanukiDestination(val title: String, val glyph: TanukiGlyph) {
-    WORKSPACE("工作台", TanukiGlyph.Home), DSH("DSH", TanukiGlyph.Terminal),
+    WORKSPACE("工作台", TanukiGlyph.Home), DSH("对话", TanukiGlyph.Terminal),
     FILES("文件", TanukiGlyph.Folder), BROWSER("浏览器", TanukiGlyph.Browser), SETTINGS("设置", TanukiGlyph.Settings)
 }
 internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File, Browser, Back, Refresh, Stop, Chevron, Download, Expand, Contract }
@@ -270,11 +270,9 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
     DisposableEffect(Unit) { onDispose { callbacks.dshVisible(false) } }
     val s = model.snapshot
     // 远程主机只有官方 Web UI，远程连接期间强制走 WebView，不能进入本地原生 DSH。
-    val nativeActive = DshUiSwitchPolicy.useNative(
-        if (model.nativeDshPreferred) DshUiMode.NATIVE else DshUiMode.OFFICIAL,
-        s.service == ServiceState.RUNNING && !s.remote.connected,
-        model.nativeDshFallback
-    )
+    // 独立 Agent 和纯 SSH 连接不依赖本机 DSH 服务。
+    val nativeActive = s.remote.phase == com.tanuki.runtime.RemotePhase.SSH_ONLY ||
+        (model.nativeDshPreferred && model.nativeDshFallback == null)
     LaunchedEffect(tab, s.service, s.remote.phase, s.remote.localPort, model.cookieReady, nativeActive) {
         if (tab == 1 && (s.service == ServiceState.RUNNING || s.remote.connected) && model.cookieReady && !nativeActive) callbacks.connectDsh()
     }
@@ -528,11 +526,10 @@ private fun TanukiHeader(tab: Int, title: String, c: TanukiUiCallbacks, stoppabl
             verticalAlignment = Alignment.CenterVertically) {
             if (tab == 4) IconButton(onClick = back) { TanukiIcon(TanukiGlyph.Back, "返回上一页") }
             if (tab == 0) {
-                Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                    Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
-                        TanukiIcon(TanukiGlyph.Terminal, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(21.dp))
-                    }
-                }
+                androidx.compose.foundation.Image(
+                    androidx.compose.ui.res.painterResource(R.drawable.ic_tanuki),
+                    contentDescription = null, modifier = Modifier.size(38.dp)
+                )
                 Spacer(Modifier.width(12.dp))
             }
             Text(if (tab == 0) stringResource(R.string.app_name) else title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
@@ -951,7 +948,11 @@ private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: St
             onOpenSettings = c.appSettings)
         return
     }
-    if (section == "组件维护与诊断") { EnvironmentSection(model, c, onOpenStorage = onOpenStorage); return }
+    if (section == "组件维护与诊断") {
+        SettingsGroup("运行方式") { EngineLaunchSettings() }
+        EnvironmentSection(model, c, onOpenStorage = onOpenStorage)
+        return
+    }
     if (section == "项目与备份") SettingsGroup("项目与备份") {
         ActionRow("导入文件", "保存为新项目", enabled = s.tanukiIdle, onClick = c.importFiles)
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -964,7 +965,7 @@ private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: St
         }
     }
     if (section == "网页与兼容性") SettingsGroup("网页与兼容性") {
-        ToggleRow("使用手机界面", model.nativeDshPreferred, c.toggleNativeDsh)
+        ToggleRow("使用多 Agent 聊天界面", model.nativeDshPreferred, c.toggleNativeDsh)
         Caption("开启后用手机界面对话；不可用时回到网页界面。两者共用对话，切换不中断助手。")
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         ActionRow("管理对话", "查找和整理对话，选择模型与权限", onClick = c.openSessionManager)
@@ -1034,7 +1035,7 @@ private fun NotificationAndBackgroundSettings(model: TanukiUiModel, c: TanukiUiC
         DeviceConditionSettings(model.deviceCondition, c)
         TanukiDetails("后台运行说明") {
             Caption("关闭自动启动后，需手动启动助手；后台和息屏运行仍受系统限制。")
-            Caption("若后台提醒延迟，请在系统通知、电池或自启动设置中允许 Tanuki。")
+            Caption("若后台提醒延迟，请在系统通知、电池或自启动设置中允许豆芽。")
         }
     }
 }
@@ -1067,7 +1068,7 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
     val s = model.snapshot
     val density = LocalDensity.current
     var headerPixels by remember { mutableIntStateOf(with(density) { 60.dp.roundToPx() }) }
-    val topInset = if (fullscreen) 0.dp else with(density) { headerPixels.toDp() }
+    val topInset = if (fullscreen || native) 0.dp else with(density) { headerPixels.toDp() }
     val remoteActive = s.remote.connected
     val showBrowser = (s.service == ServiceState.RUNNING || remoteActive) && model.support.state == WebViewSupportState.SUPPORTED && s.web != WebState.RENDER_ERROR && model.cookieReady
     val originalLayer = remember(browser) { browser.layerType }
@@ -1082,17 +1083,14 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
         // 原生页不持有 WebView；官方页仍是同一个 WebView 实例，切换界面不会重建或重启 DSH。
         if (native) {
             // 崩溃或启动失败时，恢复卡直接留在当前页，不必先返回工作台。
-            Column(Modifier.fillMaxSize().padding(top = topInset, bottom = bottomInset)) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottomInset)) {
                 if (s.displayFailure()?.domain == FailureDomain.RUNTIME || s.recovery.mode != RecoveryMode.NORMAL || s.recovery.lastFailure != null) {
                     Box(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                         RuntimeRecoveryCard(s, c, model.components, onOpenStorage)
                     }
                 }
                 Box(Modifier.weight(1f)) {
-                    nativePage(
-                        Modifier.fillMaxSize()
-                            .then(if (fullscreen) Modifier.statusBarsPadding() else Modifier)
-                    )
+                    nativePage(Modifier.fillMaxSize())
                 }
             }
         } else if (s.web != WebState.RENDER_ERROR) key(browser) {
@@ -1156,7 +1154,7 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
                 TextButton(onClick = c.retryNativeDsh) { Text("重试") }
             }
         }
-        if (!fullscreen) Surface(color = MaterialTheme.colorScheme.surface,
+        if (!fullscreen && !native) Surface(color = MaterialTheme.colorScheme.surface,
             modifier = Modifier.align(Alignment.TopCenter).zIndex(1f).onSizeChanged { headerPixels = it.height }) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = home) { TanukiIcon(TanukiGlyph.Back, "返回概览") }
@@ -1164,7 +1162,6 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
                     Text("DSH", style = MaterialTheme.typography.titleMedium)
                     Text(
                         when {
-                            native -> "原生界面"
                             remoteActive -> "远程 · ${s.remote.host}"
                             else -> s.web.label
                         },
@@ -1174,18 +1171,12 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
                 }
                 IconButton(onClick = openBrowserWindow) { TanukiIcon(TanukiGlyph.Browser, "浏览器小窗") }
                 IconButton(onClick = { onFullscreen(true) }) { TanukiIcon(TanukiGlyph.Expand, "进入全屏") }
-                if (native) {
-                    IconButton(onClick = c.retryNativeDsh, enabled = s.service == ServiceState.RUNNING) {
-                        TanukiIcon(TanukiGlyph.Refresh, "刷新原生会话")
-                    }
-                } else {
-                    IconButton(
-                        onClick = { c.command("RECONNECT") },
-                        enabled = (s.service == ServiceState.RUNNING || remoteActive) &&
-                            model.support.state == WebViewSupportState.SUPPORTED
-                    ) {
-                        TanukiIcon(TanukiGlyph.Refresh, "重新连接 DSH 网页")
-                    }
+                IconButton(
+                    onClick = { c.command("RECONNECT") },
+                    enabled = (s.service == ServiceState.RUNNING || remoteActive) &&
+                        model.support.state == WebViewSupportState.SUPPORTED
+                ) {
+                    TanukiIcon(TanukiGlyph.Refresh, "重新连接 DSH 网页")
                 }
                 IconButton(onClick = settings) { TanukiIcon(TanukiGlyph.Settings, "设置") }
             }

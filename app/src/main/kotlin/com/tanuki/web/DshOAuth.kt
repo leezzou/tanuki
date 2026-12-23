@@ -20,6 +20,21 @@ object DshOAuth {
     // 授权 query 是平台的不透明数据；官方 state 经 Host POST 发送，不能要求它出现在此 URL。
     fun isAuthorization(url: String): Boolean = platform(url, "/dsh/authorize") != null
 
+    /** 普通标签拦截授权和完成页的等价路径。只有官方精确入口能单独签发登录上下文。 */
+    fun requiresPrivateTab(uri: URI): Boolean {
+        if (!uri.host?.trimEnd('.').equals(PLATFORM, ignoreCase = true)) return false
+        val segments = mutableListOf<String>()
+        for (part in uri.path.orEmpty().split('/', '\\')) {
+            when (val segment = part.substringBefore(';')) {
+                "", "." -> Unit
+                ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
+                else -> segments += segment
+            }
+        }
+        return segments.size >= 2 && segments[0].equals("dsh", true) &&
+            (segments[1].equals("authorize", true) || segments[1].equals("authorized", true))
+    }
+
     fun isCallback(url: String, origin: String, method: String, mainFrame: Boolean): Boolean = runCatching {
         if (!mainFrame || method != "GET" || url.length > 8192 || !OriginPolicy.sameOrigin(url, origin)) return false
         val uri = URI(url)

@@ -10,7 +10,7 @@ import subprocess
 import time
 import zipfile
 
-LIBRARIES = ("libproot.so", "libproot-loader.so", "libsupervisor.so")
+LIBRARIES = ("libproot.so", "libproot-loader.so", "libsupervisor.so", "libtawcroot.so")
 
 
 def require(value, message):

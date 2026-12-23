@@ -104,3 +104,10 @@ id_ed25519*
 
 # 固定版本的构建引导文件是必要源码，不排除 Gradle Wrapper。
 !gradle/wrapper/gradle-wrapper.jar
+
+# Flutter SDK 由宿主提供，Dart 包和构建缓存按锁文件重建。
+.dart_tool/
+.flutter-plugins*
+flutter_ui/.android/
+flutter_ui/.ios/
+flutter_ui/coverage/

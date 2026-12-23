@@ -111,13 +111,13 @@ internal data class TanukiColorTokens(
     val outline: Long,
     val outlineStrong: Long,
     val hairline: Long,
-    /** 可读强调文字；浅色深靛蓝、深色浅靛蓝，普通文字必须达到 4.5:1。 */
+    /** 可读强调文字；浅色深豆芽绿、深色浅豆芽绿，普通文字必须达到 4.5:1。 */
     val primary: Long,
-    /** 强调靛蓝用于选中、进度、状态点和细描边；正文与白字背景使用独立角色。 */
+    /** 强调豆芽绿用于选中、进度、状态点和细描边；正文与白字背景使用独立角色。 */
     val accent: Long,
-    /** 图标需达到 3:1；按明暗主题选择靛蓝，保证信息图标可辨认。 */
+    /** 图标需达到 3:1；按明暗主题选择豆芽绿，保证信息图标可辨认。 */
     val accentIcon: Long,
-    /** 白字主按钮独立于主题文字色；两种主题均用深靛蓝。 */
+    /** 白字主按钮独立于主题文字色；两种主题均用深豆芽绿。 */
     val primaryFill: Long,
     val primaryPressed: Long,
     val onPrimary: Long,
@@ -165,7 +165,7 @@ internal data class TanukiColorTokens(
     }
 
     companion object {
-        /** 浅色主题使用纯白/中性灰，靛蓝只强调操作与状态。 */
+        /** 浅色主题使用纯白/中性灰，豆芽绿只强调操作与状态。 */
         val Light: TanukiColorTokens = TanukiColorTokens(
             isDark = false,
             canvas = 0xFFFFFFFF,
@@ -183,14 +183,14 @@ internal data class TanukiColorTokens(
             outline = 0xFFECEDEF,
             outlineStrong = 0xFFECEDEF,
             hairline = 0xFFECEDEF,
-            primary = 0xFF3D56D6,
-            accent = 0xFF4D6BFE,
-            accentIcon = 0xFF3D56D6,
-            primaryFill = 0xFF3D56D6,
-            primaryPressed = 0xFF3348B8,
+            primary = 0xFF09654E,
+            accent = 0xFF18896C,
+            accentIcon = 0xFF09654E,
+            primaryFill = 0xFF09654E,
+            primaryPressed = 0xFF074B3B,
             onPrimary = 0xFFFFFFFF,
-            primaryContainer = 0xFFEEF0FF,
-            onPrimaryContainer = 0xFF3D56D6,
+            primaryContainer = 0xFFE3F5ED,
+            onPrimaryContainer = 0xFF09654E,
             // 成功/警告实色仅用于语义图形；深色前景保证实色标签的文字对比度。
             success = 0xFF16A34A,
             onSuccess = 0xFF052E16,
@@ -204,10 +204,10 @@ internal data class TanukiColorTokens(
             onDanger = 0xFFFFFFFF,
             dangerContainer = 0xFFFEF2F2,
             onDangerContainer = 0xFFB91C1C,
-            info = 0xFF3D56D6,
+            info = 0xFF09654E,
             onInfo = 0xFFFFFFFF,
-            infoContainer = 0xFFEEF0FF,
-            onInfoContainer = 0xFF3D56D6,
+            infoContainer = 0xFFE3F5ED,
+            onInfoContainer = 0xFF09654E,
             neutralStatus = 0xFF5A6068,
             onNeutralStatus = 0xFFFFFFFF,
             neutralStatusContainer = 0xFFF5F6F7,
@@ -232,14 +232,14 @@ internal data class TanukiColorTokens(
             outline = 0xFF24282D,
             outlineStrong = 0xFF24282D,
             hairline = 0xFF24282D,
-            primary = 0xFFA6B3FF,
-            accent = 0xFF899BFF,
-            accentIcon = 0xFF899BFF,
-            primaryFill = 0xFF3D56D6,
-            primaryPressed = 0xFF3348B8,
+            primary = 0xFF93E4BB,
+            accent = 0xFF6CD4A8,
+            accentIcon = 0xFF6CD4A8,
+            primaryFill = 0xFF09654E,
+            primaryPressed = 0xFF074B3B,
             onPrimary = 0xFFFFFFFF,
-            primaryContainer = 0xFF232B50,
-            onPrimaryContainer = 0xFFA6B3FF,
+            primaryContainer = 0xFF133D31,
+            onPrimaryContainer = 0xFF93E4BB,
             success = 0xFF4ADE80,
             onSuccess = 0xFF052E16,
             successContainer = 0xFF102A1B,
@@ -252,10 +252,10 @@ internal data class TanukiColorTokens(
             onDanger = 0xFF450A0A,
             dangerContainer = 0xFF32181B,
             onDangerContainer = 0xFFFCA5A5,
-            info = 0xFFA6B3FF,
+            info = 0xFF93E4BB,
             onInfo = 0xFF0E1012,
-            infoContainer = 0xFF232B50,
-            onInfoContainer = 0xFFA6B3FF,
+            infoContainer = 0xFF133D31,
+            onInfoContainer = 0xFF93E4BB,
             neutralStatus = 0xFFA8AFB8,
             onNeutralStatus = 0xFF0E1012,
             neutralStatusContainer = 0xFF16181B,

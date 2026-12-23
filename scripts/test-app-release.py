@@ -297,6 +297,63 @@ class AppReleaseTests(unittest.TestCase):
             with mock.patch.object(release, "run", side_effect=values), self.assertRaises(ValueError):
                 release.inspect_workspace_payload(self.apk, Path("/synthetic-sdk"))
 
+    def test_douya_requires_flutter_aot_and_tawcroot_without_rejecting_old_apks(self):
+        elf = b"\x7fELF\x02\x01" + b"\x00" * 12 + b"\xb7\x00"
+        base = {f"lib/arm64-v8a/{n}.so": elf for n in ("libproot", "libproot-loader", "libsupervisor")}
+        extra = {f"lib/arm64-v8a/{n}.so": elf for n in ("libflutter", "libapp", "libtawcroot")}
+        extra["assets/flutter_assets/AssetManifest.bin"] = b"{}"
+
+        def check(contents, version="0.1.22", code=27):
+            with zipfile.ZipFile(self.apk, "w") as archive:
+                for name, data in contents.items():
+                    archive.writestr(name, data)
+            with mock.patch.object(release, "run", side_effect=["34", "false", "26"]):
+                release.inspect_workspace_payload(self.apk, Path("/synthetic-sdk"), version, code)
+
+        check(base, "0.1.21", 26)
+        check(base | extra)
+        for name in extra:
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                check({k: v for k, v in (base | extra).items() if k != name})
+            with self.subTest(empty=name), self.assertRaises(ValueError):
+                check(base | extra | {name: b""})
+        for version, code in (("0.1.22", 27), ("0.1.100", 26), ("0.1.21", 27)):
+            with self.subTest(version=version, code=code), self.assertRaises(ValueError):
+                check(base, version, code)
+        with self.assertRaises(ValueError):
+            check(base | {"lib/arm64-v8a/libflutter.so": elf}, "0.1.14", 19)
+        with self.assertRaises(ValueError):
+            check(base | extra | {"lib/arm64-v8a/libapp.so": b"x" * 20})
+        with self.assertRaises(ValueError):
+            check(base | extra | {"assets/flutter_assets/kernel_blob.bin": b"debug"})
+
+    def test_device_preflight_accepts_complete_debug_or_aot_but_not_a_partial_chat(self):
+        spec = importlib.util.spec_from_file_location("device_fixture", ROOT / "scripts/device-preflight.py")
+        preflight = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preflight)
+        legacy = set(preflight.REQUIRED_LIBS)
+        common = legacy | {"lib/arm64-v8a/libtawcroot.so", "lib/arm64-v8a/libflutter.so",
+                           "assets/flutter_assets/AssetManifest.bin"}
+        debug = common | {"assets/flutter_assets/kernel_blob.bin", "assets/flutter_assets/isolate_snapshot_data"}
+        aot = common | {"lib/arm64-v8a/libapp.so"}
+
+        def check(names, version="0.1.14", code=19):
+            with zipfile.ZipFile(self.apk, "w") as archive:
+                for name in names:
+                    archive.writestr(name, b"synthetic")
+            preflight.apk_abis(self.apk, version, code)
+
+        check(legacy, "0.1.21", 26)
+        check(debug)
+        check(aot)
+        for missing in debug - legacy:
+            with self.subTest(missing=missing), self.assertRaises(preflight.GateError):
+                check(debug - {missing})
+        with self.assertRaises(preflight.GateError):
+            check(legacy, "0.1.22", 27)
+        with self.assertRaises(preflight.GateError):
+            check(debug | aot)
+
     def test_source_pin_requires_exact_clean_commit(self):
         with mock.patch.object(release, "run", side_effect=["a" * 40, "", "b" * 40]):
             self.assertEqual("b" * 40, release.pinned_source("a" * 40))

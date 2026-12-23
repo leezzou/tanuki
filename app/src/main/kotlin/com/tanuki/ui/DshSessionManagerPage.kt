@@ -1844,7 +1844,7 @@ private fun PermissionsPane(
                     }
                     if (option.value == "danger-full-access") {
                         Text(
-                            "需要二次确认并勾选风险确认；Tanuki 不会自动切换。",
+                            "需要二次确认并勾选风险确认；豆芽不会自动切换。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error
                         )

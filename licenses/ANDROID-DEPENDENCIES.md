@@ -1,6 +1,6 @@
 # Android 运行依赖实际清单
 
-由 Gradle modernProbeRuntimeClasspath 实际解析结果生成，共 93 个 AAR/JAR。哈希对应构建缓存中的真实归档；许可证声明来自发布 POM，归档内可识别的 LICENSE / NOTICE 文本一同保留。此表不包含构建工具、测试库或手机首次下载的 Ubuntu / Node / DSH。完整法律审阅仍需核对缺失声明和上游要求。
+由 Gradle modernProbeRuntimeClasspath 实际解析结果生成，共 101 个 AAR/JAR。哈希对应构建缓存中的真实归档；许可证声明来自发布 POM，归档内可识别的 LICENSE / NOTICE 文本一同保留。此表不包含构建工具、测试库或手机首次下载的 Ubuntu / Node / DSH。完整法律审阅仍需核对缺失声明和上游要求。
 
 | 组件 | 发布 POM 的许可声明 | 归档 SHA-256 |
 |---|---|---|
@@ -36,10 +36,13 @@
 | `androidx.core:core:1.16.0` | The Apache Software License, Version 2.0 | `6bf03d39dbe3744acce227d3b697374c3625aae1025fbec8ad9fd7bd58bce431` |
 | `androidx.core:core-ktx:1.16.0` | The Apache Software License, Version 2.0 | `1766dbd82f64a12dcd359ecb6f15f3cf35db4d66d22961a7c51b2ffc6468314c` |
 | `androidx.core:core-viewtree:1.0.0` | The Apache Software License, Version 2.0 | `dc1b678d58ebcf2bfa1587be68ff826694ce3d221251b9ef30d4d4b36297e6de` |
+| `androidx.customview:customview:1.0.0` | The Apache Software License, Version 2.0 | `20e5b8f6526a34595a604f56718da81167c0b40a7a94a57daa355663f2594df2` |
 | `androidx.customview:customview-poolingcontainer:1.0.0` | The Apache Software License, Version 2.0 | `3584102fc49bf399c56e3b7be4bfe12000c46112320cd8cf85cc0a8f93f3e752` |
 | `androidx.documentfile:documentfile:1.0.0` | The Apache Software License, Version 2.0 | `865a061ef2fad16522f8433536b8d47208c46ff7c7745197dfa1eeb481869487` |
 | `androidx.dynamicanimation:dynamicanimation:1.0.0` | The Apache Software License, Version 2.0 | `ce005162c229bf308d2d5b12fb6cad0874069cbbeaccee63a8193bd08d40de04` |
 | `androidx.emoji2:emoji2:1.4.0` | The Apache Software License, Version 2.0 | `433febd3434a45667176c76a64f3f205ca6335a6b544c5b5d57f25a38a375242` |
+| `androidx.exifinterface:exifinterface:1.4.1` | The Apache Software License, Version 2.0 | `17e17a6b86bb54074d3a7ecfa695ab920eaff4cf667a8371ed82e377580cfcf6` |
+| `androidx.fragment:fragment:1.7.1` | The Apache Software License, Version 2.0 | `7ddebe9d830a04963733dcb340cab4bac1e69dfca797a6d59aa7bc56282150af` |
 | `androidx.graphics:graphics-path:1.0.1` | The Apache Software License, Version 2.0 | `8ca4032b6d79b351f0b59ad4b580eddbb9423e1652f7c958830687f1eee2ec03` |
 | `androidx.interpolator:interpolator:1.0.0` | The Apache Software License, Version 2.0 | `33193135a64fe21fa2c35eec6688f1a76e512606c0fc83dc1b689e37add7732a` |
 | `androidx.legacy:legacy-support-core-utils:1.0.0` | The Apache Software License, Version 2.0 | `a7edcf01d5b52b3034073027bc4775b78a4764bb6202bb91d61c829add8dd1c7` |
@@ -74,17 +77,22 @@
 | `androidx.tracing:tracing:1.2.0` | The Apache Software License, Version 2.0 | `6faa90390d1fdbf0adb9a99bf99de67b94c6c6f35aea9510593a9d17973736a2` |
 | `androidx.transition:transition:1.6.0` | The Apache Software License, Version 2.0 | `248c45e1254d31181d2047b0b01394f09a2e539a5d9e89b773d53c62c96860f6` |
 | `androidx.versionedparcelable:versionedparcelable:1.1.1` | The Apache Software License, Version 2.0 | `57e8d93260d18d5b9007c9eed3c64ad159de90c8609ebfc74a347cbd514535a4` |
+| `androidx.viewpager:viewpager:1.0.0` | The Apache Software License, Version 2.0 | `147af4e14a1984010d8f155e5e19d781f03c1d70dfed02a8e0d18428b8fc8682` |
 | `androidx.webkit:webkit:1.10.0` | The Apache Software License, Version 2.0 | `fdc05992036d0665090b77d7050f9babce74dce95b5364c79026d1df4dc46aba` |
 | `androidx.window:window:1.5.0` | The Apache Software License, Version 2.0 | `5de2d48aa578402f46deb5294a955cee62f0c7d8c1840ef626fc7afb8abe22f9` |
 | `androidx.window:window-core-android:1.5.0` | The Apache Software License, Version 2.0 | `d0d50db0756194a6d49a66ad8dafd17b24b4c5fbd8379375056e2eb9bdfeaf22` |
+| `androidx.window:window-java:1.5.0` | The Apache Software License, Version 2.0 | `63a1b2ba72a19547e6eb54afd88851f389386f2da7f8e9f9ce1f8c5effd81e5c` |
 | `androidx.work:work-runtime:2.9.1` | The Apache Software License, Version 2.0 | `1be76486b894af179462941a39cab242b00d7235c3aeb4d756f45262b0c2e4a3` |
 | `androidx.work:work-runtime-ktx:2.9.1` | The Apache Software License, Version 2.0 | `8f4cc53ac1879665b14d2f17ad4fbcb3045a4b74774250b99829b1c13f7b7728` |
+| `com.getkeepsafe.relinker:relinker:1.4.5` | The Apache Software License, Version 2.0 | `b03b4d113a9fef79400ae854c17757c2915725e6ffd1d61116eadaeb5613374a` |
 | `com.github.mwiede:jsch:2.28.8` | Revised BSD; Revised BSD; ISC | `2afca1357d816028f2ac33f22407d2488a68406682973949cebb1b8ea6688a8b` |
 | `com.google.guava:listenablefuture:1.0` | POM 未声明，需人工核对 | `e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069` |
 | `com.google.zxing:core:3.4.1` | POM 未声明，需人工核对 | `acfa30338c26267b6cab665509c2251bb96e8350bfcad89d59b949ba77011f8d` |
 | `com.journeyapps:zxing-android-embedded:4.3.0` | The Apache License, Version 2.0 | `4ab03353127c34e55cbb80fbc9a34031decbcfb1ec5e8f991944d2d494621a33` |
 | `commons-codec:commons-codec:1.17.1` | POM 未声明，需人工核对 | `f9f6cb103f2ddc3c99a9d80ada2ae7bf0685111fd6bffccb72033d1da4e6ff23` |
 | `commons-io:commons-io:2.16.1` | POM 未声明，需人工核对 | `f41f7baacd716896447ace9758621f62c1c6b0a91d89acee488da26fc477c84f` |
+| `io.flutter:arm64_v8a_release:1.0.0-9cd60c2018612c4602571f959abc20236181c996` | POM 未声明，需人工核对 | `b144f38dd6f93635c90ab4ac587aa0cd35e11dab859c744a48236cf9743caf1b` |
+| `io.flutter:flutter_embedding_release:1.0.0-9cd60c2018612c4602571f959abc20236181c996` | POM 未声明，需人工核对 | `9fe04aa7a7bcb5d7650ecd902f81dfc74b6f537c55bd92f652a2bde4f9091465` |
 | `io.github.kyant0:backdrop:1.0.6` | The Apache License, Version 2.0 | `92f42dc2d3a9119bfdd9ad0f5eb608e64ac30028f5b4f564f4d8dd29a1b28145` |
 | `io.github.kyant0:shapes-android:1.2.0` | The Apache License, Version 2.0 | `df3b36f8c475dc5d8855e2f96af188ab96fca2182aad93e22e1b5d18ef6e169d` |
 | `org.apache.commons:commons-compress:1.27.1` | POM 未声明，需人工核对 | `293d80f54b536b74095dcd7ea3cf0a29bbfc3402519281332495f4420d370d16` |

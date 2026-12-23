@@ -1,0 +1,143 @@
+package com.tanuki.tools
+
+import com.tanuki.web.DshApiProtocol
+import com.tanuki.web.DshComposerProtocol
+import com.tanuki.web.DshOutgoingPart
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+/** 仅开放本页实际使用的官方方法。参数来源为受信任的 Flutter 页面，不接受任意 RPC 名称。 */
+internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) {
+    private fun agent(session: String) = JSONObject().put("agentId", session)
+    private fun target(session: String, id: String) = agent(session).put("id", terminalId(id))
+
+    suspend fun terminals(session: String): List<Map<String, Any?>> {
+        val items = call("terminal/list", JSONObject().put("sessionId", session)) as JSONArray
+        return items.objects().map(::terminalInfo)
+    }
+
+    suspend fun create(session: String, cols: Int, rows: Int): Map<String, Any?> {
+        val request = dimensions(cols, rows).put("id", UUID.randomUUID().toString())
+        val info = call("terminal/create", agent(session).put("request", request)) as JSONObject
+        check(info.getString("id") == request.getString("id"))
+        return terminalInfo(info)
+    }
+
+    suspend fun close(session: String, id: String) {
+        call("terminal/close", target(session, id))
+    }
+
+    suspend fun rename(session: String, id: String, title: String) {
+        require(title.isNotBlank() && title.length <= 120 && !title.any(Char::isISOControl))
+        call("terminal/rename", target(session, id).put("title", title))
+    }
+
+    private suspend fun projections(session: String): JSONObject {
+        val args = JSONObject().put("request", JSONObject().put("sessionId", session))
+        return call("session/projections", args) as JSONObject
+    }
+
+    /** 以父会话的直接子项为权威；不同插件、历史版本可能只有成员或只有子代理目录。 */
+    suspend fun team(session: String): Map<String, Any> {
+        val snapshot = projections(session)
+        check(snapshot.optString("kind") == "sequenced")
+        val values = snapshot.getJSONObject("values")
+        val board = values.optJSONObject("agentTeam")
+        val catalog = values.optJSONArray("subagentCatalog").objects().associateBy { it.getString("id") }
+        val members = board?.optJSONArray("members").objects()
+            .filter { it.optString("role") == "teammate" }.associateBy { it.getString("id") }
+        val ids = members.keys + catalog.keys
+        val sessions = if (ids.isEmpty()) emptyMap() else {
+            val response = call("session/list", JSONObject().put("_request", JSONObject())) as JSONObject
+            response.optJSONArray("items").objects().filter { it.optString("parentSessionId") == session }
+                .associateBy { it.getString("sessionId") }
+        }
+        val children = ids.filter { it != session && DshComposerProtocol.validSessionId(it) }.map { id ->
+            val member = members[id]
+            val child = catalog[id]
+            val info = sessions[id]
+            mapOf(
+                "id" to id,
+                "name" to (member?.optString("name")?.ifBlank { null }
+                    ?: child?.optString("label")?.ifBlank { null } ?: id.take(12)).take(200),
+                "mode" to (child?.optString("mode") ?: "unknown"),
+                "phase" to member?.optString("phase"),
+                "running" to info?.optBoolean("running"),
+            )
+        }
+        val tasks = board?.optJSONArray("tasks").objects().map {
+            mapOf(
+                "id" to it.getString("id"),
+                "subject" to it.optString("subject").take(500),
+                "description" to it.optString("description").take(4000),
+                "owner" to it.optString("ownerName"),
+                "status" to it.optString("status"),
+                "ready" to it.optBoolean("ready"),
+                "blocked" to (it.optJSONArray("blockedBy")?.length() ?: 0),
+            )
+        }
+        return mapOf(
+            "members" to children, "tasks" to tasks, "teamEnabled" to (board != null),
+            "incomplete" to (board?.has("failure") == true),
+        )
+    }
+
+    /** 子代理的历史必须带上父子地址；不能用普通 session 地址冒充。 */
+    suspend fun history(session: String, child: String, mode: String): List<Map<String, String>> {
+        require(mode in setOf("continuable", "one-shot", "unknown"))
+        val cut = projections(child)
+        check(cut.optString("kind") == "sequenced")
+        val latest = cut.getLong("asOfSeq")
+        if (latest < 0) return emptyList()
+        val address = childAddress(session, child).put("mode", mode).put("kind", "subagent")
+        val request = JSONObject().put("address", address).put("throughSeq", latest).put("maxMessages", 30)
+        val page = call("session/page", JSONObject().put("request", request)) as JSONObject
+        return DshApiProtocol.parseRecords(page.getJSONArray("records")).map {
+            mapOf("role" to it.role.name, "text" to it.text)
+        }
+    }
+
+    private fun childAddress(session: String, child: String): JSONObject {
+        require(DshComposerProtocol.validSessionId(child) && child != session)
+        return JSONObject().put("parentSessionId", session).put("childSessionId", child)
+            .put("mode", "continuable")
+    }
+
+    suspend fun interrupt(session: String, child: String) {
+        val receipt = call("subagents/interruptByParent", childAddress(session, child)) as JSONObject
+        check(receipt.optBoolean("accepted"))
+    }
+
+    /** 只有主会话的真实 inbox 接受请求才返回；是否新建成员由官方 Agent 工具与用户审批决定。 */
+    suspend fun prompt(session: String, child: String?, delivery: String, text: String) {
+        require(delivery in setOf("queue", "steer") && text.isNotBlank() && text.length <= 16000)
+        val requestId = UUID.randomUUID().toString()
+        val part = DshOutgoingPart.Text(text)
+        if (child == null) {
+            val args = DshComposerProtocol.promptArgs(requestId, session, delivery, listOf(part), null)
+            val receipt = call("session/prompt", args) as JSONObject
+            check(receipt.optBoolean("accepted"))
+        } else {
+            val request = childAddress(session, child).put("delivery", delivery)
+                .put("requestId", requestId).put("content", JSONArray().put(part.toJson()))
+            val receipt = call("subagents/prompt", JSONObject().put("request", request)) as JSONObject
+            check(receipt.getString("messageId").isNotBlank())
+        }
+    }
+}
+
+private fun JSONArray?.objects(): List<JSONObject> =
+    if (this == null) emptyList() else List(length()) { getJSONObject(it) }
+
+internal fun terminalId(id: String) = id.also { require(it.matches(Regex("[A-Za-z0-9_-]{1,128}"))) }
+
+internal fun dimensions(cols: Int, rows: Int): JSONObject = JSONObject()
+    .put("cols", cols.coerceIn(2, 500)).put("rows", rows.coerceIn(1, 200))
+
+internal fun terminalInfo(info: JSONObject): Map<String, Any?> = mapOf(
+    "id" to terminalId(info.getString("id")), "title" to info.optString("title").take(120),
+    "state" to info.getString("state"), "cwd" to info.optString("cwd").take(512),
+    "cols" to info.getInt("cols"), "rows" to info.getInt("rows"),
+    "exitCode" to if (info.isNull("exitCode")) null else info.optInt("exitCode")
+)

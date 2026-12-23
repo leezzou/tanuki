@@ -1,0 +1,528 @@
+part of 'main.dart';
+
+class Conversation extends StatefulWidget {
+  const Conversation({super.key, required this.chat, required this.open});
+  final ChatModel chat;
+  final ValueChanged<String> open;
+  @override
+  State<Conversation> createState() => _ConversationState();
+}
+
+class _ConversationState extends State<Conversation> {
+  ChatModel get chat => widget.chat;
+  final _scroll = ScrollController();
+  bool _away = false;
+  int _attempt = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _attempt = chat.number('attempt');
+    _scroll.addListener(() {
+      final away = _scroll.offset > 96;
+      if (away != _away) {
+        setState(() => _away = away);
+        chat.action('viewport', {'reading': away});
+      }
+    });
+    chat.addListener(_changed);
+  }
+
+  void _changed() {
+    final next = chat.number('attempt');
+    if (_attempt != next) {
+      _attempt = next;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _latest();
+      });
+    }
+  }
+
+  void _latest() {
+    if (!_scroll.hasClients) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _scroll.jumpTo(0);
+    } else {
+      _scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    chat.removeListener(_changed);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final rows = chat.history;
+    final stream = chat.text('stream');
+    final busy = chat.has('running') || chat.has('sending');
+    final problem = chat.text('error');
+    if (rows.isEmpty && !busy && stream.isEmpty) {
+      if (chat.has('loading')) return const SizedBox.shrink();
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const _Sprout(size: 60),
+              const SizedBox(height: 16),
+              Text(
+                problem.isEmpty ? '今天想做点什么？' : '暂时无法载入对话',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 22,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                problem.isNotEmpty
+                    ? problem
+                    : chat.id.isEmpty
+                    ? chat.has('sshOnly')
+                          ? '已通过 SSH 连接，选择电脑上的 Agent'
+                          : chat.has('busy')
+                          ? '正在准备运行环境，请在首页查看进度'
+                          : '新建对话，或连接电脑继续工作'
+                    : '从当前目录开始，随时查看每一步',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 14),
+              ),
+              const SizedBox(height: 20),
+              if (problem.isNotEmpty)
+                Wrap(
+                  children: [
+                    TextButton(
+                      onPressed: () => widget.open('refresh'),
+                      child: const Text('重试'),
+                    ),
+                    TextButton(
+                      onPressed: () =>
+                          widget.open(chat.has('acp') ? 'agents' : 'official'),
+                      child: Text(chat.has('acp') ? '选择其他 Agent' : '打开官方网页'),
+                    ),
+                  ],
+                )
+              else if (chat.id.isEmpty) ...[
+                FilledButton.icon(
+                  onPressed:
+                      chat.has('creating') ||
+                          (chat.has('busy') &&
+                              !chat.has('online') &&
+                              !chat.has('sshOnly'))
+                      ? null
+                      : () => widget.open('create'),
+                  icon: const Icon(Icons.add),
+                  label: Text(
+                    chat.has('sshOnly')
+                        ? '选择 Agent'
+                        : chat.has('online')
+                        ? '新建对话'
+                        : chat.has('installed')
+                        ? '启动 DSH'
+                        : '准备本机环境',
+                  ),
+                ),
+                if (!chat.has('sshOnly'))
+                  TextButton.icon(
+                    onPressed: () => widget.open('agents'),
+                    icon: const Icon(Icons.swap_horiz_rounded),
+                    label: const Text('选择 Agent'),
+                  ),
+                TextButton.icon(
+                  onPressed: () => widget.open('hosts'),
+                  icon: const Icon(Icons.devices),
+                  label: const Text('连接远程主机'),
+                ),
+              ] else
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 10,
+                  children: [
+                    ActionChip(
+                      avatar: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: const Text('梳理项目'),
+                      onPressed: () =>
+                          chat.insert('帮我阅读当前项目，梳理目录结构、运行方式和主要模块。'),
+                    ),
+                    ActionChip(
+                      avatar: const Icon(Icons.difference_outlined, size: 18),
+                      label: const Text('检查改动'),
+                      onPressed: () =>
+                          chat.insert('检查工作区里尚未提交的改动，按风险列出问题和验证建议。'),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+    return Stack(
+      children: [
+        Align(
+          alignment: Alignment.topCenter,
+          child: ListView.builder(
+            // 内容少时让对话从标题下方开始，长会话继续按需构建最新消息。
+            shrinkWrap: rows.length < 10,
+            controller: _scroll,
+            reverse: true,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
+            itemCount: rows.length + 2,
+            itemBuilder: (context, i) {
+              if (i == rows.length + 1) {
+                if (!chat.has('older') && !chat.has('loadingOlder'))
+                  return const SizedBox.shrink();
+                return Center(
+                  child: TextButton(
+                    onPressed: chat.has('loadingOlder')
+                        ? null
+                        : () => chat.action('older'),
+                    child: Text(chat.has('loadingOlder') ? '正在载入…' : '查看更早的消息'),
+                  ),
+                );
+              }
+              if (i == 0) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (stream.isNotEmpty)
+                      _Message(
+                        text: stream,
+                        user: false,
+                        streaming: true,
+                        chat: chat,
+                      )
+                    else if (busy)
+                      Row(
+                        children: [
+                          SizedBox.square(
+                            dimension: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: colors.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 9),
+                          Text(
+                            chat.has('sending') ? '正在发送' : '正在处理',
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    if (problem.isNotEmpty)
+                      _Notice(
+                        message: problem,
+                        label: chat.has('acp')
+                            ? (chat.has('live') ? '关闭' : '另开会话')
+                            : '重连',
+                        onTap: () => chat.action('refresh'),
+                      ),
+                  ],
+                );
+              }
+              final row = rows[rows.length - i];
+              return KeyedSubtree(
+                key: ValueKey(row['seq']),
+                child: row.containsKey('steps')
+                    ? _Steps(steps: records(row['steps']))
+                    : _Message(
+                        text: row['text'],
+                        user: row['user'] == true,
+                        chat: chat,
+                      ),
+              );
+            },
+          ),
+        ),
+        if (_away)
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: FloatingActionButton.small(
+                heroTag: null,
+                tooltip: '回到最新消息',
+                onPressed: _latest,
+                child: const Icon(Icons.arrow_downward),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _Message extends StatelessWidget {
+  final String text;
+  final bool user;
+  final bool streaming;
+  final ChatModel chat;
+  const _Message({
+    required this.text,
+    required this.user,
+    required this.chat,
+    this.streaming = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final style = TextStyle(
+      fontSize: 16,
+      height: 1.58,
+      color: colors.onSurface,
+    );
+    final width = MediaQuery.sizeOf(context).width;
+    if (user) {
+      return Align(
+        alignment: Alignment.centerRight,
+        child: Container(
+          constraints: BoxConstraints(maxWidth: math.min(width * .79, 610)),
+          margin: const EdgeInsets.only(top: 12, bottom: 20),
+          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
+          decoration: BoxDecoration(
+            color: colors.surfaceContainer,
+            borderRadius: BorderRadius.circular(21),
+          ),
+          child: SelectableText(text, style: style),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const _Sprout(size: 24),
+              const SizedBox(width: 8),
+              Text(
+                chat.has('acp') ? chat.text('agent') : '豆芽',
+                style: TextStyle(
+                  color: colors.onSurface,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // 流式文本用轻量渲染，落盘后解析 Markdown。远端图片必须由用户明确打开。
+          if (streaming)
+            Text(text, style: style)
+          else
+            MarkdownBody(
+              selectable: true,
+              data: text,
+              shrinkWrap: true,
+              styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
+                  .copyWith(
+                    p: style,
+                    blockSpacing: 12,
+                    h1: style.copyWith(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    h2: style.copyWith(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    code: TextStyle(
+                      fontFamily: 'monospace',
+                      color: colors.onSurface,
+                      backgroundColor: colors.surfaceContainerLow,
+                      fontSize: 14,
+                    ),
+                    codeblockDecoration: BoxDecoration(
+                      color: colors.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+              imageBuilder: (uri, title, alt) => Text(alt ?? title ?? '图片'),
+              onTapLink: (_, href, _) {
+                if (href != null) chat.action('link', {'url': href});
+              },
+            ),
+          if (!streaming)
+            Row(
+              children: [
+                IconButton(
+                  tooltip: '复制回答',
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: text));
+                    chat.message('已复制回答');
+                  },
+                  color: colors.onSurfaceVariant,
+                  icon: const Icon(Icons.copy_rounded, size: 17),
+                ),
+                IconButton(
+                  tooltip: '引用回答',
+                  onPressed: () => chat.insert(
+                    '${text.split('\n').map((s) => '> $s').join('\n')}\n\n',
+                  ),
+                  color: colors.onSurfaceVariant,
+                  icon: const Icon(Icons.format_quote_rounded, size: 21),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Steps extends StatefulWidget {
+  final List<Wire> steps;
+  const _Steps({required this.steps});
+  @override
+  State<_Steps> createState() => _StepsState();
+}
+
+class _StepsState extends State<_Steps> {
+  bool expanded = false;
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final steps = widget.steps;
+    final busy = steps.any((item) => item['status'] == 'RUNNING');
+    final errors = steps.where((item) => item['status'] == 'FAILED').length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          onTap: () => setState(() => expanded = !expanded),
+          borderRadius: BorderRadius.circular(10),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Row(
+              children: [
+                Icon(
+                  busy
+                      ? Icons.pending_outlined
+                      : errors > 0
+                      ? Icons.error_outline
+                      : Icons.done_all_rounded,
+                  size: 19,
+                  color: errors > 0 ? colors.error : colors.onSurfaceVariant,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: errors > 0
+                          ? colors.error
+                          : colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                Icon(
+                  expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 19,
+                  color: colors.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (expanded)
+          for (final step in steps)
+            Padding(
+              padding: const EdgeInsets.only(left: 12, bottom: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    [
+                      step['name'],
+                      switch (step['status']) {
+                        'FAILED' => '失败',
+                        'SUCCESS' => '完成',
+                        _ => '进行中',
+                      },
+                      if (step['ms'] != null) '${step['ms']} ms',
+                    ].join(' · '),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  if (step['command'] != null ||
+                      step['output'] != null ||
+                      step['error'] != null ||
+                      step['args'] != null)
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      margin: const EdgeInsets.only(top: 6),
+                      constraints: const BoxConstraints(maxHeight: 280),
+                      color: colors.surfaceContainerLow,
+                      child: SingleChildScrollView(
+                        child: SelectableText(
+                          [
+                            step['command'] ?? step['args'],
+                            step['output'],
+                            step['error'],
+                            if (step['cut'] == true) '… 输出已截断',
+                          ].whereType<String>().join('\n'),
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            height: 1.5,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ),
+                  for (final diff in records(step['diffs']))
+                    ExpansionTile(
+                      title: Text(
+                        diff['path'],
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                      children: [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 300),
+                          child: SingleChildScrollView(
+                            child: SelectableText.rich(
+                              TextSpan(
+                                style: const TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 13,
+                                ),
+                                children: [
+                                  if (diff['old'] != null)
+                                    TextSpan(
+                                      text:
+                                          '- ${diff['old'].replaceAll('\n', '\n- ')}\n',
+                                      style: TextStyle(color: colors.error),
+                                    ),
+                                  TextSpan(
+                                    text:
+                                        '+ ${diff['new'].replaceAll('\n', '\n+ ')}',
+                                    style: TextStyle(color: colors.primary),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+      ],
+    );
+  }
+}

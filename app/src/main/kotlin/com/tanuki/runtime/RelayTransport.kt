@@ -385,8 +385,7 @@ private class RelaySshTunnel(
     private val tunnel: SshTunnel,
     private val bridge: RelayBridge,
     private val session: RelayClientSession
-) : SshTunnel {
-    override val localPort: Int get() = tunnel.localPort
+) : SshTunnel by tunnel {
 
     override fun isAlive(): Boolean = tunnel.isAlive() && bridge.isAlive()
 
@@ -552,5 +551,7 @@ class RoutingSshTransport(
         expectedFingerprint: String,
         onStage: (RemoteConnectionStage) -> Unit
     ): SshTunnel = (target as? StagedSshTransport)?.open(config, expectedFingerprint, onStage)
-        ?: target.open(config, expectedFingerprint).also { onStage(RemoteConnectionStage.PORT_FORWARD) }
+        ?: target.open(config, expectedFingerprint).also {
+            if (!config.sshOnly) onStage(RemoteConnectionStage.PORT_FORWARD)
+        }
 }

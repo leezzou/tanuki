@@ -49,7 +49,8 @@ import com.tanuki.ui.DshApprovalController
 import com.tanuki.ui.DshComposerController
 import com.tanuki.ui.DshComposerSendRecorder
 import com.tanuki.ui.DshNativeController
-import com.tanuki.ui.DshNativePage
+import com.tanuki.chat.AgentPool
+import com.tanuki.chat.ChatSurface
 import com.tanuki.ui.DshSessionManagerActivity
 import com.tanuki.ui.SharedPreferencesDshDraftStore
 import com.tanuki.ui.WorkspaceFilesPage
@@ -394,7 +395,7 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(
                         DshUiMode.parse(
                             getSharedPreferences(DshUiMode.PREFERENCE_FILE, MODE_PRIVATE)
-                                .getString(DshUiMode.PREFERENCE_KEY, DshUiMode.OFFICIAL.storageValue)
+                                .getString(DshUiMode.PREFERENCE_KEY, DshUiMode.NATIVE.storageValue)
                         )
                     )
                 }
@@ -413,13 +414,32 @@ class MainActivity : ComponentActivity() {
                 val onboardingPresentation = onboarding.presentation(nativeUiMode.isNative)
                 var nativeFallback by remember { mutableStateOf<String?>(null) }
                 var nativeChatRequest by remember { mutableStateOf<String?>(null) }
-                val nativeEndpointProvider: () -> DshEndpoint? = {
-                    val origin = manager.origin
-                    val launchUrl = manager.authenticatedUrl
-                    if (origin != null && launchUrl != null) DshEndpoint(origin, launchUrl) else null
+                val connectionId = s.remote.agentConnectionId
+                val sshOnly = connectionId != null && !s.remote.connected
+                val agents = remember(connectionId, s.remote.cookieScope, s.environment == EnvironmentState.READY) {
+                    AgentPool(manager, connectionId)
                 }
-                val nativeClient = remember { DshNativeClient(endpointProvider = nativeEndpointProvider) }
-                val nativeController = remember {
+                DisposableEffect(agents) { onDispose { agents.close() } }
+                val endpointReady = !sshOnly && manager.cookieReady() &&
+                    (s.remote.connected || (s.service == ServiceState.RUNNING && s.recovery.mode == RecoveryMode.NORMAL))
+                val origin = manager.origin
+                val launchUrl = manager.authenticatedUrl
+                // 绑定本次连接，避免在切换主机后把旧会话的回调发送到新端点。
+                val nativeEndpointProvider: () -> DshEndpoint? = remember(
+                    endpointReady, origin, launchUrl, s.remote.cookieScope, connectionId
+                ) {
+                    val scope = s.remote.cookieScope
+                    val fixed = if (endpointReady && origin != null && launchUrl != null) DshEndpoint(origin, launchUrl) else null
+                    val provider = {
+                        fixed?.takeIf {
+                            manager.cookieReady() && manager.origin == it.origin && manager.authenticatedUrl == it.launchUrl &&
+                                manager.state.value.remote.let { remote -> remote.cookieScope == scope && remote.agentConnectionId == connectionId }
+                        }
+                    }
+                    provider
+                }
+                val nativeClient = remember(nativeEndpointProvider) { DshNativeClient(endpointProvider = nativeEndpointProvider) }
+                val nativeController = remember(nativeClient) {
                     val admin = DshSessionAdminClient(DshAdminTransportAdapter(nativeClient::call))
                     DshNativeController(
                         client = nativeClient,
@@ -447,49 +467,43 @@ class MainActivity : ComponentActivity() {
                         sessionSync = (application as TanukiApp).dshSessions
                     )
                 }
-                val approvalController = remember {
+                val approvalController = remember(nativeClient) {
                     DshApprovalController(
                         endpointProvider = nativeEndpointProvider,
                         scope = lifecycleScope,
                         toolLookup = { sessionId, callId -> nativeController.tool(sessionId, callId) }
                     )
                 }
-                val approvalState by approvalController.state.collectAsState()
-                val composerRecorder = remember {
+                val composerRecorder = remember(nativeClient) {
                     DshComposerSendRecorder(DshNativeComposerRemote(nativeClient))
                 }
-                val nativeComposer = remember {
+                val nativeComposer = remember(nativeClient) {
                     DshComposerController(
                         client = DshComposerClient(composerRecorder),
-                        drafts = SharedPreferencesDshDraftStore(this@MainActivity),
+                        drafts = if (s.remote.connected) com.tanuki.ui.MemoryDshDraftStore() else SharedPreferencesDshDraftStore(this@MainActivity),
                         scope = lifecycleScope,
                         onSent = nativeController::onPromptAccepted
                     )
                 }
                 val nativeState by nativeController.state.collectAsState()
-                DisposableEffect(Unit) {
+                DisposableEffect(nativeClient) {
                     onDispose {
                         approvalController.close()
                         nativeComposer.close()
                         nativeController.close()
                     }
                 }
-                LaunchedEffect(nativeState.selectedId) {
-                    nativeComposer.setSession(nativeState.selectedId)
+                LaunchedEffect(nativeController, nativeComposer) {
+                    com.tanuki.ui.bindDshComposerRunState(nativeController.state, nativeComposer)
                 }
-                LaunchedEffect(s.service, nativeUiMode, nativeFallback) {
-                    if (nativeUiMode.isNative && s.service == ServiceState.RUNNING && nativeFallback == null) {
+                LaunchedEffect(nativeClient) { nativeFallback = null }
+                LaunchedEffect(nativeClient, nativeUiMode, nativeFallback) {
+                    if (nativeUiMode.isNative && endpointReady && nativeFallback == null) {
                         approvalController.start()
+                        nativeController.refresh()
                     } else {
                         approvalController.close()
-                    }
-                }
-                LaunchedEffect(s.service, nativeUiMode) {
-                    nativeFallback = null
-                    when {
-                        nativeUiMode.isNative && s.service == ServiceState.RUNNING -> nativeController.refresh()
-                        s.service == ServiceState.RUNNING -> nativeController.clear()
-                        else -> nativeController.close()
+                        nativeController.clear()
                     }
                 }
                 fun setNativePreference(enabled: Boolean) {
@@ -498,8 +512,6 @@ class MainActivity : ComponentActivity() {
                     nativeFallback = null
                     getSharedPreferences(DshUiMode.PREFERENCE_FILE, MODE_PRIVATE).edit()
                         .putString(DshUiMode.PREFERENCE_KEY, mode.storageValue).apply()
-                    if (mode.isNative && s.service == ServiceState.RUNNING) nativeController.refresh()
-                    else nativeController.clear()
                 }
                 var storageUsage by remember { mutableStateOf("点击统计各目录的实际占用") }
                 var notices by remember { mutableStateOf<String?>(null) }
@@ -672,6 +684,7 @@ class MainActivity : ComponentActivity() {
                         confirmRemoteHostKey = manager.remoteHost::confirmHostKey,
                         cancelRemoteHostKey = manager.remoteHost::cancelHostKey,
                         disconnectRemoteHost = manager.remoteHost::disconnect,
+                        stopManagedRemote = manager.remoteHost::stopManagedRemote,
                         forgetRemoteHost = manager.remoteHost::forget,
                         saveRemoteProfile = manager.remoteHost::saveProfile,
                         deleteRemoteProfile = manager.remoteHost::deleteProfile,
@@ -741,21 +754,29 @@ class MainActivity : ComponentActivity() {
                     ),
                     browserView = browser.view,
                     nativeDshPage = { modifier ->
-                        DshNativePage(
-                            controller = nativeController,
-                            composer = nativeComposer,
-                            modifier = modifier,
-                            onFallback = { reason -> nativeFallback = Redact.text(reason) },
-                            onSwitchOfficial = { setNativePreference(false) },
-                            approvalState = approvalState,
-                            onApprovalAnswer = { eventId, outcome, remember ->
-                                approvalController.answer(eventId, outcome, remember)
+                        ChatSurface(
+                            this@MainActivity, nativeClient, nativeController, nativeComposer,
+                            approvalController, agents, modifier,
+                            host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
+                            online = endpointReady, sshOnly = sshOnly,
+                            installed = s.environment == EnvironmentState.READY, busy = s.operationActive,
+                            onBrowser = ::requestBrowserOverlay,
+                            onLink = { url ->
+                                require(OriginPolicy.browserPage(url, manager.origin))
+                                if (com.tanuki.web.DshOAuth.requiresPrivateTab(java.net.URI(url))) {
+                                    android.widget.Toast.makeText(this@MainActivity, "请从 DSH 官方页面发起登录", android.widget.Toast.LENGTH_LONG).show()
+                                } else {
+                                    check(agentBrowser?.newTab(url) != null)
+                                    browserOpenRequest++
+                                }
                             },
-                            onApprovalRetry = approvalController::retry,
-                            onClearRemembered = approvalController::clearRemembered,
-                            onForgetRemembered = approvalController::forgetRemembered,
-                            onDismissNotice = approvalController::dismissNotice,
-                            composerSendFailures = composerRecorder.failures
+                            onHosts = { remoteOpenRequest++ },
+                            onOfficial = { setNativePreference(false) },
+                            onStart = {
+                                if (!s.operationActive && !sshOnly && !s.remote.connected) {
+                                    if (s.environment == EnvironmentState.READY) action("START") else confirmation = "INIT"
+                                }
+                            }
                         )
                     },
                     browserOpenRequest = browserOpenRequest,
@@ -830,7 +851,7 @@ class MainActivity : ComponentActivity() {
                 )
                 val chatNotificationRoute = ChatNotificationRoutePolicy.route(
                     nativeUiMode,
-                    s.service == ServiceState.RUNNING,
+                    endpointReady,
                     nativeFallback,
                     s.web == WebState.CONNECTED
                 )
@@ -853,6 +874,7 @@ class MainActivity : ComponentActivity() {
                             // 原生目标未确认前保留 pending；列表失败回退官方时仍可转交。
                             if (nativeChatRequest != target) {
                                 nativeChatRequest = target
+                                agents.select(null)
                                 nativeController.openSession(target)
                             }
                         }
@@ -860,7 +882,9 @@ class MainActivity : ComponentActivity() {
                             pendingChatSession = null
                             nativeChatRequest = null
                         }
-                        ChatNotificationDecision.WAIT_FOR_FALLBACK,
+                        ChatNotificationDecision.WAIT_FOR_FALLBACK -> {
+                            nativeFallback = nativeState.unavailableReason?.let(Redact::text)
+                        }
                         ChatNotificationDecision.WAIT_FOR_WEB -> Unit
                         ChatNotificationDecision.OPEN_OFFICIAL -> {
                             nativeChatRequest = null
@@ -875,7 +899,7 @@ class MainActivity : ComponentActivity() {
                         Column {
                             Text(chatStatus.summaryText())
                             Spacer(Modifier.height(8.dp))
-                            Text("用于提醒回复完成、待确认、出错和待授权，不含对话内容。\n拒绝后仍可对话，但不会收到提醒；可在系统设置的“Tanuki → 通知”中开启。", style = MaterialTheme.typography.bodySmall)
+                            Text("用于提醒回复完成、待确认、出错和待授权，不含对话内容。\n拒绝后仍可对话，但不会收到提醒；可在系统设置的“豆芽 → 通知”中开启。", style = MaterialTheme.typography.bodySmall)
                             Row {
                                 if (android.os.Build.VERSION.SDK_INT >= 33 && !chatStatus.permission.runtimeGranted) {
                                     TextButton(onClick = { chatNotifyDialog = false; requestChatNotificationPermission() }) { Text("允许通知") }
@@ -938,6 +962,7 @@ class MainActivity : ComponentActivity() {
                                         try {
                                             manager.fileTransfers.track("清理下载缓存") {
                                                 manager.mutation.withLock {
+                                                    manager.requireLocalAgentsIdle()
                                                     RuntimeManager.deleteTree(manager.paths.downloads)
                                                     manager.paths.downloads.mkdirs(); manager.event("下载缓存已清除")
                                                 }
@@ -1203,7 +1228,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (android.os.Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-            android.app.AlertDialog.Builder(this).setTitle("允许安装 Tanuki 更新")
+            android.app.AlertDialog.Builder(this).setTitle("允许安装豆芽更新")
                 .setMessage("需要在系统设置中允许此应用安装更新。授权后请返回应用，再次点击安装；不会自动安装或清除数据。")
                 .setNegativeButton("取消", null).setPositiveButton("前往设置") { _, _ ->
                     runCatching { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
@@ -1211,7 +1236,7 @@ class MainActivity : ComponentActivity() {
                 }.show()
             return
         }
-        android.app.AlertDialog.Builder(this).setTitle("覆盖更新 Tanuki？")
+        android.app.AlertDialog.Builder(this).setTitle("覆盖更新豆芽？")
             .setMessage("已核对同包名、同签名和更高版本。Ubuntu、Node.js、DSH 与项目会保留；请勿卸载旧应用。下一步仍需在 Android 安装器中确认。")
             .setNegativeButton("取消", null).setPositiveButton("继续安装") { _, _ ->
                 appUpdates.prepareInstall { installer ->

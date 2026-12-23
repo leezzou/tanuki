@@ -17,7 +17,7 @@ object AppUpdateFailure {
             FailureInput(
                 message = state.message,
                 operation = "app-update",
-                stage = "Tanuki 应用更新",
+                stage = "豆芽应用更新",
                 domainHint = FailureDomain.UPDATE,
                 // app 不是运行组件；用它区分应用更新与应用内版本更新。
                 componentId = "app",

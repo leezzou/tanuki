@@ -38,7 +38,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (!result.ok) process.exitCode = 1;
   } catch {
     // 不返回异常原文，避免路径或 HTTP 错误泄露凭据。
-    process.stderr.write('Browser unavailable or invalid request. Check Tanuki browser status and ask the user to explicitly authorize this connection.\n');
+    process.stderr.write('Browser unavailable or invalid request. Check 豆芽 browser status and ask the user to explicitly authorize this connection.\n');
     process.exitCode = 1;
   }
 }

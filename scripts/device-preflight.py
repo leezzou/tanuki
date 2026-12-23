@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import re
@@ -21,7 +22,7 @@ import xml.etree.ElementTree as ET
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 BUSY_PROCESS = re.compile(
-    r"^(apt|apt-get|dpkg|dpkg-deb|node|proot|supervisor|libproot\.so|libsupervisor\.so)$",
+    r"^(apt|apt-get|dpkg|dpkg-deb|node|proot|supervisor|libproot\.so|libsupervisor\.so|libtawcroot\.so)$",
     re.IGNORECASE,
 )
 REQUIRED_LIBS = (
@@ -29,6 +30,9 @@ REQUIRED_LIBS = (
     "lib/arm64-v8a/libproot-loader.so",
     "lib/arm64-v8a/libsupervisor.so",
 )
+FLUTTER_LIBS = ("lib/arm64-v8a/libtawcroot.so", "lib/arm64-v8a/libflutter.so")
+AOT_LIB = "lib/arm64-v8a/libapp.so"
+KERNEL = "assets/flutter_assets/kernel_blob.bin"
 
 
 class GateError(Exception):
@@ -120,10 +124,38 @@ def certificate_sha256(sdk: Path, apk: Path) -> str:
     return values[0].lower()
 
 
-def apk_abis(apk: Path) -> tuple[list[str], set[str]]:
+def runtime_layout(archive: zipfile.ZipFile, version: str | None, code: int | None, *,
+                   release: bool = False, preview: bool = False) -> tuple[str, ...]:
+    """与发布脚本共用。按实际身份识别历史三库包，预览包即使沿用开发版号仍须有完整聊天模块。"""
+    entries = Counter(archive.namelist())
+    parsed = re.fullmatch(r"0\.1\.([0-9]{1,9})(?:-[A-Za-z0-9.-]+)?", version or "")
+    historical = (parsed and int(parsed[1]) <= 21 and code is not None and code <= 26)
+    has_chat = any(name in entries for name in (*FLUTTER_LIBS, AOT_LIB)) or any(
+        name.startswith("assets/flutter_assets/") for name in entries)
+    libraries = REQUIRED_LIBS
+    assets = ()
+    if preview or has_chat or (not historical and (version is not None or code is not None)):
+        libraries += FLUTTER_LIBS
+        assets = ("assets/flutter_assets/AssetManifest.bin",)
+        if KERNEL in entries:
+            if release or AOT_LIB in entries:
+                fail("发布包或 AOT 包不能包含 Flutter 调试内核")
+            assets += (KERNEL, "assets/flutter_assets/isolate_snapshot_data")
+        else:
+            libraries += (AOT_LIB,)
+    invalid = [name for name in libraries + assets
+               if entries[name] != 1 or archive.getinfo(name).file_size <= 0]
+    if invalid:
+        fail("APK 运行时条目缺失、重复或为空：" + ", ".join(invalid))
+    return libraries
+
+
+def apk_abis(apk: Path, version: str | None = None, code: int | None = None, *,
+             preview: bool = False) -> tuple[list[str], set[str]]:
     try:
         with zipfile.ZipFile(apk) as archive:
             names = set(archive.namelist())
+            runtime_layout(archive, version, code, preview=preview)
     except (OSError, zipfile.BadZipFile) as error:
         fail(f"无法读取 APK {apk.name}: {error}")
     abis = sorted({name.split("/")[1] for name in names if name.startswith("lib/") and name.count("/") >= 2})
@@ -270,12 +302,10 @@ def check_identity(sdk: Path, app_apk: Path, test_apk: Path, package: str,
         fail("应用/测试 APK 签名证书不一致")
     if expected_cert and app_cert != expected_cert.lower():
         fail(f"APK 证书 SHA-256 与预期不符: {app_cert}")
-    abis, names = apk_abis(app_apk)
+    abis, _ = apk_abis(app_apk, app["versionName"], app["versionCode"],
+                       preview=package.endswith(".rewrite.workspacecheck"))
     if "arm64-v8a" not in abis:
         fail(f"APK 缺少 arm64-v8a: {abis}")
-    missing = [name for name in REQUIRED_LIBS if name not in names]
-    if missing:
-        fail("APK 缺少原生运行时 " + ", ".join(missing) + "；CI 编译包不能用于设备验收")
     app["abis"] = abis
     app["certificateSha256"] = app_cert
     test["certificateSha256"] = test_cert

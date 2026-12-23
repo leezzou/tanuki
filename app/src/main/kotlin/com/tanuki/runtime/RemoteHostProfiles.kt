@@ -72,6 +72,8 @@ class RemoteHostProfileStore(
                 password = runCatching { vault.get(prefix + SECRET_PASSWORD) }.getOrNull().orEmpty(),
                 privateKey = runCatching { vault.get(prefix + SECRET_PRIVATE_KEY) }.getOrNull().orEmpty(),
                 passphrase = runCatching { vault.get(prefix + SECRET_PASSPHRASE) }.getOrNull().orEmpty(),
+                managed = config.getString(prefix + KEY_MANAGED) == "true",
+                sshOnly = config.getString(prefix + KEY_SSH_ONLY) == "true",
                 remoteDshPort = config.getString(prefix + KEY_REMOTE_DSH_PORT)?.toIntOrNull() ?: 3080,
                 token = runCatching { vault.get(prefix + SECRET_TOKEN) }.getOrNull().orEmpty(),
                 relay = relay
@@ -120,6 +122,8 @@ class RemoteHostProfileStore(
         config.putString(prefix + KEY_USER, value.user)
         config.putString(prefix + KEY_AUTH, value.auth.name)
         config.putString(prefix + KEY_REMOTE_DSH_PORT, value.remoteDshPort.toString())
+        config.putString(prefix + KEY_MANAGED, value.managed.toString())
+        config.putString(prefix + KEY_SSH_ONLY, value.sshOnly.toString())
         val relay = value.relay
         if (relay == null) {
             config.putString(prefix + KEY_MODE, MODE_DIRECT)
@@ -151,6 +155,8 @@ class RemoteHostProfileStore(
         config.remove(prefix + KEY_AUTH)
         config.remove(prefix + KEY_REMOTE_DSH_PORT)
         config.remove(prefix + KEY_MODE)
+        config.remove(prefix + KEY_MANAGED)
+        config.remove(prefix + KEY_SSH_ONLY)
         RELAY_KEYS.forEach { config.remove(prefix + it) }
         SECRET_KEYS.forEach { runCatching { vault.remove(prefix + it) } }
         val remaining = ids().filterNot { it == id }
@@ -212,6 +218,8 @@ class RemoteHostProfileStore(
         private const val KEY_SSH_PORT = "sshPort"
         private const val KEY_USER = "user"
         private const val KEY_AUTH = "auth"
+        private const val KEY_MANAGED = "managed"
+        private const val KEY_SSH_ONLY = "sshOnly"
         private const val KEY_REMOTE_DSH_PORT = "remoteDshPort"
         private const val KEY_MODE = "mode"
         private const val KEY_RELAY_HOST = "relayHost"

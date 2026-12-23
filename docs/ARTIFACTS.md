@@ -1,4 +1,14 @@
-# Tanuki 构建产物：从哪里取包
+# 豆芽构建产物
+
+## 豆芽 0.1.22
+
+0.1.22 / code 27，Android ARM64，最低 Android 8.0。开发签名 Pre-release 使用旧版相同的 `com.tanuki.modern.workspacecheck` 包名。应用名称已更换，原更新器需要的文件名和仓库地址继续保留。可在旧版中手动检查更新或下载 APK 覆盖安装。
+
+- 安装包为 `artifacts/releases/0.1.22/Tanuki-0.1.22-workspacecheck-arm64-release.apk`。
+- 同一目录包含 `app-update.json`、完整源码 ZIP、原生对应源码 TAR 和两份 SHA-256 清单。对外发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
+- 仅用于调试的 `com.tanuki.modern.rewrite.workspacecheck` 是独立测试身份，不能覆盖旧渠道，不能发布。
+
+## 原有发布记录
 
 **启用前历史已核发布基线：0.1.14/code19，workspacecheck；tag `v0.1.14` 指向 `3c56167b94efeff47a20bd609b389708ba080ce5`。** 以下候选构建的原源码基线为 `16c07591b7ba170a77fdc0720b201a77e5477db3`。 实核 `com.tanuki.modern.workspacecheck`、ARM64、non-debuggable、minSdk26/targetSdk34；普通准备入口重新生成 `artifacts/releases/0.1.14/` 六附件。APK **13,073,258 字节**，SHA-256 `57c2038c22f206f62a2a3b8424bc435e2bb1c515de397620a024f95cf9b89fff`；证书 SHA-256 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。 PR #105 已合并，六附件已发布为 Pre-release。后续[自动发布队列](RELEASE.md)将候选持久保存在服务目录 `bundles/<merge-sha>/`，代码/状态不依赖临时工作树；启用前仍须完成审查与适用验证。
 

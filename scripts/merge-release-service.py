@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--repo", default="leezzou/tanuki")
     parser.add_argument("--jdk", type=Path)
     parser.add_argument("--sdk", type=Path)
+    parser.add_argument("--flutter", type=Path, help="Flutter SDK 根目录。构建豆芽时应指向持久 SDK。")
     parser.add_argument("--keystore", type=Path)
     parser.add_argument("--build-slot", type=Path)
     parser.add_argument("--gate-receipts", type=Path)
@@ -62,6 +63,11 @@ def main():
         if not gh:
             raise ValueError("缺少现有 gh CLI")
         tools = [args.jdk, args.sdk, keystore, Path(gh), Path(sys.executable)]
+        if args.flutter:
+            flutter = args.flutter.expanduser().resolve()
+            if not (flutter / "bin/flutter").is_file() or not os.access(flutter / "bin/flutter", os.X_OK):
+                raise ValueError("Flutter SDK 不可用，请提供包含可执行 bin/flutter 的目录")
+            tools.append(flutter)
         if any(".ao" in path.expanduser().resolve().parts for path in tools):
             raise ValueError("服务工具与证书路径不能依赖会归档的 AO 目录")
         environment = {"PATH": str(Path(gh).parent) + ":/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
@@ -69,6 +75,8 @@ def main():
                        "ANDROID_SDK_ROOT": str(args.sdk.expanduser().resolve()),
                        "TANUKI_WORKSPACECHECK_KEYSTORE": str(keystore),
                        "GRADLE_USER_HOME": str(home / "gradle")}
+        if args.flutter:
+            environment["FLUTTER_ROOT"] = str(flutter)
         home.mkdir(parents=True, mode=0o700)
         (home / "bin").mkdir()
         for name in SCRIPTS:
