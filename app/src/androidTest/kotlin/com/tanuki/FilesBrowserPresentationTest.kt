@@ -210,7 +210,7 @@ class FilesBrowserPresentationTest {
         val folder = fixture()
         val activity = launch()
         try {
-            click("文件"); click(folder.name); find("hello.txt")
+            openFromChatDrawer("文件", ::nodes); click(folder.name); find("hello.txt")
             screenshot("files-list-light.png")
             click("hello.txt"); click("编辑"); input("edited on Android")
             click("保存"); await { File(folder, "hello.txt").readText() == "edited on Android" }
@@ -226,7 +226,7 @@ class FilesBrowserPresentationTest {
             screenshot("files-grid.png")
             click("工作区"); find("Ubuntu 文件 · 只读"); screenshot("files-locations.png")
             instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
-            click("设置"); find("返回上一页"); click("返回上一页"); find("hello.txt")
+            click("返回聊天"); openFromChatDrawer("文件", ::nodes); find("hello.txt")
             assertTrue("Original source survives copying", File(folder, "hello.txt").exists())
         } finally { ui { activity.finish() }; folder.deleteRecursively() }
     }
@@ -263,15 +263,15 @@ class FilesBrowserPresentationTest {
                 click("浏览器控制"); assertNull(controller.state.value.authorizedClient)
                 assertTrue(rpc("snapshot").getBoolean("ok")); assertFalse(rpc("back").getBoolean("ok"))
                 assertTrue(rpc("request_control").getBoolean("ok")); click("浏览器控制")
-                click("文件"); await { !controller.state.value.visible }
+                click("返回聊天"); openFromChatDrawer("文件", ::nodes); await { !controller.state.value.visible }
                 assertEquals(client, controller.state.value.authorizedClient)
                 assertTrue(rpc("snapshot").getJSONObject("result").getString("text").contains("Browser fixture"))
-                click("浏览器"); find("Browser fixture")
+                click("返回聊天"); openFromChatDrawer("浏览器", ::nodes); find("Browser fixture")
                 assertEquals(page.url, controller.state.value.url)
                 assertEquals(client, controller.state.value.authorizedClient)
                 click("浏览器控制"); assertNull(controller.state.value.authorizedClient)
                 click("浏览器菜单"); click("历史记录"); find("Browser fixture"); screenshot("browser-history.png"); click("返回浏览器")
-                click("设置"); find("返回上一页"); click("返回上一页"); find("Browser fixture")
+                click("返回聊天"); openFromChatDrawer("浏览器", ::nodes); find("Browser fixture")
             }
         } finally { ui { controller.revoke(); controller.library.setAiControlEnabled(originalPolicy); fixtureTab?.let(controller::closeTab); controller.selectTab(originalTab); activity.finish() } }
     }
@@ -283,7 +283,7 @@ class FilesBrowserPresentationTest {
         var fixtureTab: String? = null
         try {
             AgentBrowserControlTest.LocalPage().use { page ->
-                click("浏览器")
+                openFromChatDrawer("浏览器", ::nodes)
                 ui { controller.revoke(); fixtureTab = controller.newTab() }
                 assertRenderedText("网址输入框"); assertRenderedGoIcon(expectedEnabled = false)
                 screenshot("browser-address-empty.png")
@@ -482,7 +482,7 @@ class FilesBrowserPresentationTest {
         File(folder, "document.pdf").writeBytes("%PDF-1.4\nsynthetic document\n".toByteArray())
         val activity = launch()
         try {
-            click("文件"); click(folder.name); click("large.txt")
+            openFromChatDrawer("文件", ::nodes); click(folder.name); click("large.txt")
             find("下一段"); find("文本编码"); find("使用其他应用打开")
             click("下一段"); find("上一段"); click("关闭文件")
             click("document.pdf"); find("application/pdf"); find("使用其他应用打开")
@@ -504,7 +504,7 @@ class FilesBrowserPresentationTest {
                 }
             }
             click("工作区"); click("手机存储 · 只读")
-            find("浏览手机文件"); click("授权访问手机文件")
+            find("浏览手机文件"); click("允许访问文件")
             find("内部共享存储"); click("内部共享存储"); click("hello.txt")
             find("original text"); find("导出此文件"); click("关闭文件")
             click("文件操作"); find("导入为新项目")
@@ -520,7 +520,7 @@ class FilesBrowserPresentationTest {
             .put("data".toByteArray()).putInt(sampleBytes)
         File(folder, "silence.wav").writeBytes(wave.array())
         try {
-            click("文件"); click(folder.name); click("silence.wav")
+            openFromChatDrawer("文件", ::nodes); click(folder.name); click("silence.wav")
             find("播放"); click("播放"); find("暂停")
             click("暂停"); find("播放"); click("关闭文件")
             find("silence.wav")
@@ -531,11 +531,12 @@ class FilesBrowserPresentationTest {
         repeat(6000) { index -> File(folder, "entry${index.toString().padStart(4, '0')}.txt").writeText("synthetic $index") }
         val activity = launch()
         try {
-            click("文件"); click(folder.name)
-            find("显示 6002 项 · 共 6003 项")
+            openFromChatDrawer("文件", ::nodes); click(folder.name)
+            find("6002 项")
             click("文件操作"); click("搜索当前文件夹"); input("entry5999"); input("missing"); input("entry5999")
-            find("显示 1 项 · 共 6003 项"); find("entry5999.txt")
-            click("返回上一级"); find(folder.name)
+            find("entry5999.txt")
+            assertFalse("搜索只应显示匹配项", nodes().any { it.text?.toString() == "entry0000.txt" && it.isVisibleToUser })
+            click("关闭搜索"); click("返回上一级"); find(folder.name)
             assertFalse("切换目录后不能保留旧目录的筛选结果", nodes().any { it.text?.toString() == "entry5999.txt" })
         } finally { ui { activity.finish() }; folder.deleteRecursively() }
     }
@@ -569,7 +570,7 @@ class FilesBrowserPresentationTest {
             File(folder, "scroll-new.txt").writeText("new")
             click("文件操作"); click("刷新文件")
             val total = folder.listFiles().orEmpty().size
-            find("显示 ${total - 1} 项 · 共 $total 项")
+            find("${total - 1} 项")
             assertTrue("刷新后仍应停留在原滚动位置", nodes().any { it.isVisibleToUser && it.text?.toString() in visibleBefore })
             assertFalse("刷新不能把列表拉回顶部", nodes().any { it.isVisibleToUser && it.text?.toString() == "scroll000.txt" })
         } finally { ui { activity.finish() }; folder.deleteRecursively() }

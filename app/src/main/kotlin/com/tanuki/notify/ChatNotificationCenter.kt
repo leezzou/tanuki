@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * DSH 会话通知的运行时编排。
  *
- * 页面桥只送来最小事件；这里维护“是否在前台”“对应会话是否可见”“回合是否曾运行”以及
+ * 原生事件流只送来最小事件。这里维护“是否在前台”“对应会话是否可见”“回合是否曾运行”以及
  * 去重/权限判断。所有状态都在应用进程内，不写入日志、会话或通知正文。
  */
 class ChatNotificationCenter(
@@ -19,7 +19,8 @@ class ChatNotificationCenter(
 ) {
     private val notifier = ChatNotifier(context.applicationContext)
     private val policy = ChatNotificationPolicy()
-    private val turns = ChatTurnState()
+    private var turns = ChatTurnState()
+    private var sourceId: String? = null
     private var appForeground = false
     private var lastSuppression: ChatSuppression? = null
     private var delivered = 0
@@ -37,7 +38,13 @@ class ChatNotificationCenter(
         refresh()
     }
 
-    fun onSignal(signal: ChatSignal) {
+    fun onSignal(signal: ChatSignal, hostId: String) {
+        if (!ChatNotificationRouting.validSessionId(signal.sessionId) || !ChatNotificationRouting.validHostId(hostId)) return
+        // 不同主机可能使用同名会话，上一条连接的运行状态不能触发当前主机的完成通知。
+        if (sourceId != signal.sourceId) {
+            sourceId = signal.sourceId
+            turns = ChatTurnState()
+        }
         val version = safeVersion(versionProvider())
         val sessionId = signal.sessionId
         when (signal.kind) {
@@ -46,23 +53,23 @@ class ChatNotificationCenter(
                 if (!turns.observeStatus(sessionId, running)) return
                 emit(
                     ChatEvent(ChatEventType.TURN_COMPLETED, sessionId,
-                        "turn:${signal.pageId}:${signal.sequence}", version),
+                        java.util.UUID.randomUUID().toString(), version, hostId),
                     signal.visibleSessionId,
                 )
             }
             ChatSignalKind.ERROR -> emit(
                 ChatEvent(ChatEventType.ERROR, sessionId,
-                    "error:${signal.pageId}:${signal.sequence}", version),
+                    java.util.UUID.randomUUID().toString(), version, hostId),
                 signal.visibleSessionId,
             )
             ChatSignalKind.APPROVAL -> emit(
                 ChatEvent(ChatEventType.PERMISSION_REQUEST, sessionId,
-                    "event:${signal.eventId ?: "${signal.pageId}:${signal.sequence}"}", version),
+                    signal.eventId ?: return, version, hostId),
                 signal.visibleSessionId,
             )
             ChatSignalKind.QUESTION -> emit(
                 ChatEvent(ChatEventType.WAITING_CONFIRMATION, sessionId,
-                    "event:${signal.eventId ?: "${signal.pageId}:${signal.sequence}"}", version),
+                    signal.eventId ?: return, version, hostId),
                 signal.visibleSessionId,
             )
         }
@@ -84,9 +91,14 @@ class ChatNotificationCenter(
             permission = notifier.permissionState(),
         )
         if (decision.notify) {
-            notifier.post(event)
-            delivered += 1
-            lastSuppression = null
+            try {
+                notifier.post(event)
+                delivered += 1
+                lastSuppression = null
+            } catch (_: SecurityException) {
+                // 系统授权可能在检查之后、实际投递之前被收回。
+                lastSuppression = notifier.permissionState().blockedReason() ?: ChatSuppression.RUNTIME_PERMISSION_MISSING
+            }
         } else {
             lastSuppression = decision.suppression
         }

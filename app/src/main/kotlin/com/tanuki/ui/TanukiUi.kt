@@ -4,13 +4,12 @@ import com.tanuki.ui.design.TanukiOutlinedButton as OutlinedButton
 
 import com.tanuki.ui.design.TanukiButton as Button
 
-import android.os.Build
-import android.view.ViewGroup
-import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -30,7 +29,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -39,10 +37,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -52,8 +47,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import com.tanuki.R
 import com.tanuki.power.DeviceConditionState
 import com.tanuki.runtime.*
 import com.tanuki.storage.WorkspaceStorageState
@@ -63,11 +56,6 @@ import com.tanuki.update.Release
 import com.tanuki.ui.design.TanukiMotion as TanukiMotionTokens
 import com.tanuki.ui.design.TanukiShapeTokens
 import com.tanuki.ui.design.TanukiSpace
-import com.tanuki.web.DshUiMode
-import com.tanuki.web.WebViewSupport
-import com.tanuki.web.WebViewSupportState
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
@@ -78,14 +66,11 @@ private val EMPTY_TRANSFERS: StateFlow<List<FileTransferProgress>> = MutableStat
 /** Presentation only. The host owns permissions, confirmations, jobs and WebView lifetime. */
 data class TanukiUiModel(
     val snapshot: Snapshot,
-    val support: WebViewSupport,
     val versions: List<Release>,
     val recentLogs: List<String>,
     val storageUsage: String,
     val deviceInfo: String,
     val backgroundResult: String?,
-    val legacyShim: Boolean,
-    val blobExport: Boolean,
     val versionName: String,
     val freeBytes: Long,
     val components: ComponentInventory = ComponentInventory(),
@@ -117,6 +102,7 @@ data class TanukiUiModel(
     val remotePendingHost: String = "",
     val remoteProfiles: List<RemoteHostProfile> = emptyList(),
     val remoteActiveProfileId: String? = null,
+    val remoteSourceProfileId: String? = null,
     val remoteStage: RemoteConnectionStage? = null,
     val remoteCompletedStages: Set<RemoteConnectionStage> = emptySet(),
     val remoteFailure: RemoteFailureInfo? = null,
@@ -127,10 +113,6 @@ data class TanukiUiModel(
     val cookieReady: Boolean = true,
     val deviceCondition: DeviceConditionState = DeviceConditionState(),
     val earlyStart: Boolean = true,
-    /** 用户偏好；默认官方界面。 */
-    val nativeDshPreferred: Boolean = false,
-    /** 原生接口不可用时的回退原因；为空表示未回退。 */
-    val nativeDshFallback: String? = null,
     /** 首次启动引导；为空表示从未打开过，不显示提示条。 */
     val onboarding: com.tanuki.onboarding.OnboardingPresentation? = null)
 
@@ -141,15 +123,12 @@ data class TanukiUiCallbacks(
     val checkDshUpdate: () -> Unit = {},
     val importFiles: () -> Unit,
     val measureStorage: () -> Unit,
-    val toggleLegacy: (Boolean) -> Unit,
-    val toggleBlob: (Boolean) -> Unit,
     val toggleEarlyStart: (Boolean) -> Unit = {},
     val showNotices: () -> Unit,
     val updateWebView: () -> Unit,
     val webViewSettings: () -> Unit,
     val appSettings: () -> Unit,
     val notifications: () -> Unit,
-    val connectDsh: () -> Unit,
     /** 生产入口继续走确认框与前台服务，并携带失败时的目标版本。 */
     val retryFailure: (FailureRetry) -> Unit = { command(it.command) },
     val selectSource: (RuntimeComponent, String) -> Unit = { _, _ -> },
@@ -171,14 +150,12 @@ data class TanukiUiCallbacks(
     val testNpmSources: (String) -> Unit = {},
     val cancelNpmSourceTests: () -> Unit = {},
     val openBrowser: () -> Unit = {},
-    val toggleBrowserControl: () -> Unit = {},
-    val openBrowserOverlay: (() -> Unit)? = null,
     val checkAppUpdates: () -> Unit = {},
     val downloadAppUpdate: () -> Unit = {},
     val installAppUpdate: () -> Unit = {},
     val cancelAppUpdate: () -> Unit = {},
-    val testRemoteHost: (RemoteHostConfig) -> Boolean = { false },
-    val connectRemoteHost: (RemoteHostConfig) -> Unit = {},
+    val testRemoteHost: (RemoteHostConfig, String?) -> Boolean = { _, _ -> false },
+    val connectRemoteHost: (RemoteHostConfig, String?) -> Unit = { _, _ -> },
     val confirmRemoteHostKey: () -> Unit = {},
     val cancelRemoteHostKey: () -> Unit = {},
     val disconnectRemoteHost: () -> Unit = {},
@@ -192,10 +169,8 @@ data class TanukiUiCallbacks(
     val dshVisible: (Boolean) -> Unit = {},
     val chatNotifications: () -> Unit = {},
     val toggleChatNotifications: (Boolean) -> Unit = {},
-    val toggleNativeDsh: (Boolean) -> Unit = {},
-    val retryNativeDsh: () -> Unit = {},
     val cancelTransfer: (Long) -> Unit = {},
-    /** 打开发送独立原生会话管理页；不改变官方/原生 DSH 页选择。 */
+    /** 打开会话管理并保留当前对话。 */
     val openSessionManager: () -> Unit = {},
     // 首次启动引导：界面只转发用户动作，状态与持久化由 OnboardingController 负责。
     val onboardingContinue: () -> Unit = {},
@@ -204,30 +179,27 @@ data class TanukiUiCallbacks(
     val onboardingPrepare: () -> Unit = {},
     val onboardingCancelPrepare: () -> Unit = { command("CANCEL") },
     val onboardingRefreshDevice: () -> Unit = {},
-    val onboardingSelectInterface: (Boolean) -> Unit = {},
     val onboardingComplete: (com.tanuki.onboarding.OnboardingFinish) -> Unit = {},
     val onboardingOpen: () -> Unit = {},
-    val onboardingDismissBanner: () -> Unit = {},
-    val onboardingDismissUpgrade: () -> Unit = {}
+    val onboardingDismissBanner: () -> Unit = {}
 )
 
 internal val Snapshot.tanukiBusy: Boolean get() = operationActive
 internal val Snapshot.tanukiIdle: Boolean get() = !tanukiBusy &&
     service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)
-private enum class TanukiDestination(val title: String, val glyph: TanukiGlyph) {
-    WORKSPACE("工作台", TanukiGlyph.Home), DSH("对话", TanukiGlyph.Terminal),
-    FILES("文件", TanukiGlyph.Folder), BROWSER("浏览器", TanukiGlyph.Browser), SETTINGS("设置", TanukiGlyph.Settings)
-}
 internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File, Browser, Back, Refresh, Stop, Chevron, Download, Expand, Contract }
 
+/** 宿主只保留最近一次尚未处理的请求，避免退出引导时重新跳到旧页面。 */
+enum class PageDestination { WORKSPACE, CHAT, FILES, BROWSER, REMOTE }
+
 @Composable
-fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: WebView,
+fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
              filesPage: @Composable (Modifier, Dp) -> Unit = { _, _ -> },
              agentBrowserPage: @Composable (Modifier, Boolean, (Boolean) -> Unit, (() -> Unit)?, Dp) -> Unit = { _, _, _, _, _ -> },
-             nativeDshPage: @Composable (Modifier, () -> Unit) -> Unit = { _, _ -> },
-             browserOpenRequest: Int = 0, dshOpenRequest: Int = 0, filesOpenRequest: Int = 0,
-             browserControl: BrowserControlUiState = BrowserControlUiState(),
-             remoteOpenRequest: Int = 0) {
+             nativeDshPage: @Composable (Modifier, (String) -> Unit) -> Unit = { _, _ -> },
+             pendingPage: PageDestination? = null,
+             onPageOpened: (PageDestination) -> Unit = {},
+             browserControl: BrowserControlUiState = BrowserControlUiState()) {
     // 首次启动引导占据整屏；此时不创建导航与 WebView 相关的页面状态。
     val onboarding = model.onboarding
     if (onboarding?.open == true) {
@@ -237,8 +209,6 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
             conversationReady = model.cookieReady,
             components = model.components,
             tools = model.tools,
-            webViewSupported = model.support.state != com.tanuki.web.WebViewSupportState.UPDATE_REQUIRED,
-            onUpdateWebView = callbacks.updateWebView,
             onCommand = callbacks.command,
             onContinue = callbacks.onboardingContinue,
             onBack = callbacks.onboardingBack,
@@ -246,75 +216,65 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
             onPrepare = callbacks.onboardingPrepare,
             onCancelPrepare = callbacks.onboardingCancelPrepare,
             onRefreshDevice = callbacks.onboardingRefreshDevice,
-            onSelectInterface = callbacks.onboardingSelectInterface,
             onComplete = callbacks.onboardingComplete,
         )
         return
     }
-    var tab by rememberSaveable(key = "tanuki-navigation-5") { mutableIntStateOf(0) }
+    // 会话抽屉是唯一主入口。子页沿用原有编号，便于恢复文件和浏览器状态。
+    var tab by rememberSaveable(key = "douya-navigation") { mutableIntStateOf(1) }
     val pageStates = rememberSaveableStateHolder()
-    var fullscreen by rememberSaveable { mutableStateOf(false) }
     var browserFullscreen by rememberSaveable { mutableStateOf(false) }
-    var floatingBrowser by rememberSaveable { mutableStateOf(false) }
+    var settingsReturn by rememberSaveable { mutableIntStateOf(1) }
+    var settingsSection by rememberSaveable { mutableStateOf<String?>(null) }
+    var settingsParent by rememberSaveable { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchTarget by rememberSaveable { mutableStateOf<String?>(null) }
     fun navigate(index: Int) {
-        if (index == 3) { callbacks.openBrowser(); floatingBrowser = false }
+        if (index == 3) callbacks.openBrowser()
+        if (index == 4 || tab == 4) {
+            settingsReturn = 1
+            settingsSection = null
+            settingsParent = null
+            searchTarget = null
+            query = ""
+        }
         tab = index
     }
-    LaunchedEffect(browserOpenRequest) { if (browserOpenRequest > 0) navigate(3) }
-    // 通知点击可能要求直接回到 DSH 页；保留当前会话选择，只切换导航。
-    LaunchedEffect(dshOpenRequest) { if (dshOpenRequest > 0) tab = 1 }
-    // 外部 content:// 文件或应用内选择器打开文件时直接进入文件页，避免用户再手动切页。
-    LaunchedEffect(filesOpenRequest) { if (filesOpenRequest > 0) tab = 2 }
     LaunchedEffect(tab) { callbacks.dshVisible(tab == 1) }
     DisposableEffect(Unit) { onDispose { callbacks.dshVisible(false) } }
     val s = model.snapshot
-    // 聊天里的网页是临时页面。离开对话或换主机即失效，不切换用户的默认界面，也不释放会话控制器。
-    var officialPreview by remember(tab, s.remote.cookieScope, s.remote.agentConnectionId,
-        model.nativeDshPreferred, model.nativeDshFallback) { mutableStateOf(false) }
-    val nativeActive = s.remote.phase == com.tanuki.runtime.RemotePhase.SSH_ONLY ||
-        (model.nativeDshPreferred && model.nativeDshFallback == null && !officialPreview)
-    val activeFullscreen = (fullscreen && tab == 1 && !nativeActive) ||
-        (browserFullscreen && tab == 3) || (model.fileFullscreen && tab == 2)
-    LaunchedEffect(nativeActive) { if (nativeActive) fullscreen = false }
-    fun returnToChat() {
-        fullscreen = false
-        when {
-            officialPreview -> officialPreview = false
-            model.nativeDshFallback != null -> callbacks.retryNativeDsh()
-            else -> callbacks.toggleNativeDsh(true)
-        }
-    }
-    LaunchedEffect(tab, s.service, s.remote.phase, s.remote.localPort, model.cookieReady, nativeActive) {
-        if (tab == 1 && (s.service == ServiceState.RUNNING || s.remote.connected) && model.cookieReady && !nativeActive) callbacks.connectDsh()
-    }
+    val activeFullscreen = (browserFullscreen && tab == 3) || (model.fileFullscreen && tab == 2)
     LaunchedEffect(activeFullscreen) { callbacks.setFullscreen(activeFullscreen) }
     DisposableEffect(Unit) { onDispose { callbacks.setFullscreen(false) } }
-    BackHandler(tab == 1) {
-        if (activeFullscreen) {
-            fullscreen = false
-        } else if (officialPreview) {
-            returnToChat()
-        } else if (nativeActive) {
-            tab = 0
-        } else if ((s.service == ServiceState.RUNNING || s.remote.connected) && model.support.state == WebViewSupportState.SUPPORTED &&
-            s.web != WebState.RENDER_ERROR && browserView.canGoBack()) browserView.goBack() else tab = 0
+    fun openSection(section: String? = null) {
+        val previous = tab
+        navigate(4)
+        settingsReturn = previous.takeUnless { it == 4 } ?: 1
+        settingsSection = section
     }
-    var settingsReturn by rememberSaveable { mutableIntStateOf(0) }
-    var settingsSection by rememberSaveable { mutableStateOf<String?>(null) }
-    // 首次引导完成时可直接进入远程主机设置；与普通设置返回栈保持同一入口。
-    LaunchedEffect(remoteOpenRequest) {
-        if (remoteOpenRequest > 0) {
-            settingsReturn = tab.takeUnless { it == 4 } ?: 0
-            settingsSection = "远程主机"
-            tab = 4
+    fun openSettings() = openSection()
+    fun openStorageSettings() = openSection("存储与空间")
+    fun settingsBack() {
+        when {
+            settingsSection != null -> {
+                settingsSection = settingsParent
+                settingsParent = null
+                searchTarget = null
+            }
+            query.isNotEmpty() -> query = ""
+            else -> navigate(settingsReturn)
         }
     }
-    fun openSettings() { settingsReturn = tab.takeUnless { it == 4 } ?: 0; settingsSection = null; tab = 4 }
-    fun settingsBack() { if (settingsSection != null) settingsSection = null else tab = settingsReturn }
-    fun openStorageSettings() {
-        settingsReturn = tab.takeUnless { it == 4 } ?: 0
-        settingsSection = "存储与空间"
-        tab = 4
+    LaunchedEffect(pendingPage) {
+        val destination = pendingPage ?: return@LaunchedEffect
+        when (destination) {
+            PageDestination.WORKSPACE -> navigate(0)
+            PageDestination.CHAT -> navigate(1)
+            PageDestination.FILES -> navigate(2)
+            PageDestination.BROWSER -> navigate(3)
+            PageDestination.REMOTE -> openSection("远程主机")
+        }
+        onPageOpened(destination)
     }
 
     // 全局错误条只认一份统一模型；运行失败优先，应用更新失败在其后。
@@ -332,11 +292,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
             return
         }
         performFailureAction(failure, kind, callbacks, ::openStorageSettings,
-            onViewVersions = {
-                settingsReturn = tab.takeUnless { it == 4 } ?: 0
-                settingsSection = "组件维护与诊断"
-                tab = 4
-            },
+            onViewVersions = { openSection("组件维护与诊断") },
             versionsAvailable = model.versions.isNotEmpty(),
             onSwitchSource = {
                 val component = when (failure.componentId) {
@@ -352,12 +308,10 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                 }
             })
     }
-    BackHandler(tab != 0 && tab != 1 && tab != 4) {
-        if (tab == 3 && activeFullscreen) browserFullscreen = false else tab = 0
+    BackHandler(tab != 1 && tab != 4) {
+        if (tab == 3 && activeFullscreen) browserFullscreen = false else navigate(1)
     }
     BackHandler(tab == 4) { settingsBack() }
-    val destinations = TanukiDestination.entries.take(4)
-    val navigationBackdrop = rememberLayerBackdrop()
     val hasRuntimeProgress = fileProgressHost(s, false) == FileProgressHost.RUNTIME
     val progressEntry: @Composable (Modifier) -> Unit = { modifier ->
         OperationProgressEntry(snapshot = s, transfers = model.transfers,
@@ -368,108 +322,64 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                 } else callbacks.command(command)
             }, modifier = modifier.widthIn(max = 360.dp))
     }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= 840.dp
-        val floatingNavigation = !wide && !activeFullscreen
-        // 各页共用浮动布局；只录制原生内容，网页维持原生绘制。
-        val nativeGlass = floatingNavigation && tab in setOf(0, 2, 4) && Build.VERSION.SDK_INT >= 33
-        Row(Modifier.fillMaxSize()) {
-            if (wide && !activeFullscreen) NavigationRail(containerColor = Color.Transparent,
-                modifier = Modifier.fillMaxHeight().width(96.dp)) {
-                Spacer(Modifier.height(20.dp))
-                Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                    Column(Modifier.padding(vertical = 12.dp)) {
-                        destinations.forEachIndexed { index, destination ->
-                            if (index == 2) Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                BrowserControlButton(browserControl, callbacks.toggleBrowserControl)
-                            }
-                            NavigationRailItem(selected = tab == index, onClick = { navigate(index) },
-                                icon = { TanukiIcon(destination.glyph, destination.title) }, label = { Text(destination.title) },
-                                colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                                ))
-                            Spacer(Modifier.height(8.dp))
-                        }
+    Scaffold(modifier = Modifier.fillMaxSize(), containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = if (activeFullscreen) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
+        topBar = {
+            Column {
+                if (tab == 0 || tab == 4) TanukiHeader(
+                    title = if (tab == 4) settingsSection ?: "设置" else "工作台",
+                    nested = tab == 4 && (settingsSection != null || settingsReturn != 1),
+                    back = { if (tab == 4) settingsBack() else navigate(1) },
+                ) {
+                    if (tab == 0 && s.service in setOf(ServiceState.STARTING, ServiceState.RUNNING))
+                        StopButton(callbacks, true)
+                }
+                if (browserControl.requestPending && tab != 3) Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Row(Modifier.fillMaxWidth().then(if (tab == 1 || tab == 2) Modifier.statusBarsPadding() else Modifier).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("浏览器有待处理请求", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                        TextButton(onClick = { navigate(3) }) { Text("查看请求") }
                     }
                 }
+                visibleFailure?.let { failure ->
+                    GlobalFailureBar(
+                        failure = failure,
+                        onOpen = { failureDetail = failure },
+                        onDismiss = { dismissedFailureKey = failure.stableKey },
+                        modifier = when {
+                            tab == 3 && activeFullscreen -> Modifier.displayCutoutPadding().statusBarsPadding()
+                            tab == 3 || (tab in 1..2 && !browserControl.requestPending) -> Modifier.statusBarsPadding()
+                            else -> Modifier
+                        }
+                    )
+                }
             }
-            Scaffold(modifier = Modifier.weight(1f), containerColor = MaterialTheme.colorScheme.background,
-                contentWindowInsets = if (activeFullscreen) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
-                topBar = {
-                    Column {
-                        if (tab != 1 && tab != 3 && !activeFullscreen) TanukiHeader(tab, if (tab == 4) settingsSection ?: "设置" else TanukiDestination.entries[tab].title, callbacks,
-                            s.service in setOf(ServiceState.STARTING, ServiceState.RUNNING),
-                            settings = ::openSettings, back = ::settingsBack)
-                        if (browserControl.requestPending && tab != 3) Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        ) {
-                            Row(Modifier.fillMaxWidth().then(if (tab == 1) Modifier.statusBarsPadding() else Modifier).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("浏览器有待处理请求", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                                TextButton(onClick = { navigate(3) }) { Text("查看请求") }
-                            }
-                        }
-                        visibleFailure?.let { failure ->
-                            GlobalFailureBar(
-                                failure = failure,
-                                onOpen = { failureDetail = failure },
-                                onDismiss = { dismissedFailureKey = failure.stableKey },
-                                modifier = when {
-                                    tab == 3 && activeFullscreen -> Modifier.displayCutoutPadding().statusBarsPadding()
-                                    tab == 3 || (tab == 1 && !browserControl.requestPending) -> Modifier.statusBarsPadding()
-                                    else -> Modifier
-                                }
-                            )
-                        }
-                    }
-                }, bottomBar = {
-                    if (floatingNavigation) Column(
-                        Modifier.fillMaxWidth().stableNavigation(WindowInsets.ime).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)
-                            .semantics { contentDescription = "主导航栏" }
-                    ) {
-                        GlassNavigationBar(
-                            selectedIndex = tab,
-                            labels = destinations.map { it.title },
-                            onSelect = ::navigate,
-                            backdrop = if (nativeGlass) navigationBackdrop else null,
-                            translucentBackground = floatingNavigation && !nativeGlass,
-                            centerAction = { BrowserControlButton(browserControl, callbacks.toggleBrowserControl) },
-                        ) { index, tint ->
-                            TanukiIcon(destinations[index].glyph, destinations[index].title, tint = tint)
-                        }
-                    }
-                }) { padding ->
-                // 外壳统一预留导航与系统栏，子页不重复叠加同一 inset。
-                val bottomInset = 0.dp
-                // 录制仍与导航共用坐标原点，任务浮层不改变内容视口。
-                val pageModifier = Modifier.fillMaxSize()
-                    .then(if (nativeGlass) Modifier.layerBackdrop(navigationBackdrop) else Modifier)
-                    .background(MaterialTheme.colorScheme.background)
-                    .padding(padding)
-                    .consumeWindowInsets(padding)
-                    .imePadding()
-                Box(Modifier.fillMaxSize()) {
-                TanukiPageTransitionHost(
-                    target = TanukiPageRoute(tab, settingsSection.takeIf { tab == 4 }),
-                    navigation = ::tanukiPageNavigation,
-                    modifier = pageModifier,
-                    webView = tab == 3 || (tab == 1 && !nativeActive),
-                ) { pageContentModifier ->
+        }) { padding ->
+        // 外壳统一预留系统栏，子页不重复叠加同一 inset。
+        val bottomInset = 0.dp
+        val pageModifier = Modifier.fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(padding)
+            .consumeWindowInsets(padding)
+            .imePadding()
+        Box(Modifier.fillMaxSize()) {
+            TanukiPageTransitionHost(
+                target = TanukiPageRoute(tab, settingsSection.takeIf { tab == 4 }),
+                navigation = ::tanukiPageNavigation,
+                modifier = pageModifier,
+                webView = tab == 3,
+            ) { pageContentModifier ->
                 when (tab) {
-                    1 -> DshPage(model, callbacks, browserView, pageContentModifier, returnToChat = ::returnToChat,
-                        fullscreen = activeFullscreen, onFullscreen = { fullscreen = it }, settings = ::openSettings, bottomInset = bottomInset,
-                        onOpenStorage = ::openStorageSettings,
-                        native = nativeActive, nativePage = { content ->
-                            nativeDshPage(content) { officialPreview = true }
-                        }, fallback = model.nativeDshFallback,
-                        openBrowserWindow = {
-                            if (callbacks.openBrowserOverlay != null) callbacks.openBrowserOverlay.invoke()
-                            else { if (!floatingBrowser) callbacks.openBrowser(); floatingBrowser = !floatingBrowser }
-                        })
+                    1 -> nativeDshPage(pageContentModifier) { destination ->
+                        when (destination) {
+                            "workspace" -> navigate(0)
+                            "files" -> navigate(2)
+                            "openBrowser" -> navigate(3)
+                            "settings" -> openSettings()
+                        }
+                    }
                     2 -> pageStates.SaveableStateProvider("files") {
                         CompositionLocalProvider(LocalFileOperationOverlay provides if (hasRuntimeProgress) progressEntry else null) {
                             filesPage(pageContentModifier, bottomInset)
@@ -478,7 +388,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                     3 -> pageStates.SaveableStateProvider("browser") {
                         agentBrowserPage(pageContentModifier, browserFullscreen, { browserFullscreen = it }, ::openSettings, bottomInset)
                     }
-                    else -> key(tab, settingsSection.takeIf { tab == 4 }) {
+                    else -> pageStates.SaveableStateProvider("content-$tab-${settingsSection.takeIf { tab == 4 }}") {
                         val bottomSpace = 32.dp + bottomInset
                         Box(pageContentModifier.background(tanukiPageBrush())) {
                             // 远程页自带滚动与下拉刷新；放进外层 verticalScroll 会嵌套滚动并让手势失效。
@@ -487,42 +397,43 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                                     RemoteHostSettingsPage(model, callbacks, bottomInset)
                                 }
                             } else {
-                                Column(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize().imePadding()
-                                    .verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = bottomSpace),
-                                    verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                                Column(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize()
+                                    .verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomSpace),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                     if (tab == 0) {
                                         model.onboarding?.banner?.let { banner ->
                                             OnboardingBannerCard(
                                                 banner = banner,
                                                 onOpen = callbacks.onboardingOpen,
-                                                onDismiss = if (banner.kind == com.tanuki.onboarding.OnboardingBannerKind.UPGRADE)
-                                                    callbacks.onboardingDismissUpgrade else callbacks.onboardingDismissBanner,
+                                                onDismiss = callbacks.onboardingDismissBanner,
                                             )
                                         }
-                                        Overview(model, callbacks, openDsh = { tab = 1 }, onOpenStorage = ::openStorageSettings)
+                                        SetupOverview(model, callbacks, openDsh = { navigate(1) },
+                                            onOpenStorage = ::openStorageSettings, onOpenHosts = { openSection("远程主机") })
                                     }
-                                    else SettingsPage(model, callbacks, settingsSection, ::openStorageSettings) { settingsSection = it }
+                                    else SettingsPage(model, callbacks, settingsSection, ::openStorageSettings,
+                                        query, { query = it }, SettingsTarget.fromSavedName(searchTarget),
+                                        onSearch = { target ->
+                                            searchTarget = target.name
+                                            settingsParent = null
+                                            settingsSection = target.section
+                                        }) { section ->
+                                        settingsParent = settingsSection
+                                        searchTarget = null
+                                        settingsSection = section
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                }
-                    // 文件页的唯一宿主按查看器高度定位；其他页面由外壳统一定位。
-                    if (tab != 2) progressEntry(Modifier.align(Alignment.BottomCenter)
-                        .padding(padding).consumeWindowInsets(padding).imePadding()
-                        .padding(horizontal = 24.dp)
-                        .padding(bottom = FileViewerLayout.FloatingGap))
-                }
             }
+            // 文件页的唯一宿主按查看器高度定位；其他页面由外壳统一定位。
+            if (tab != 2) progressEntry(Modifier.align(Alignment.BottomCenter)
+                .padding(padding).consumeWindowInsets(padding).imePadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = FileViewerLayout.FloatingGap))
         }
-        if (floatingBrowser && tab != 3) BrowserFloatingWindow(
-            modifier = Modifier.fillMaxSize().safeDrawingPadding(),
-            onClose = { floatingBrowser = false },
-            onExpand = { floatingBrowser = false; tab = 3 },
-            content = { floatingModifier -> agentBrowserPage(floatingModifier, false, { enabled ->
-                if (enabled) { floatingBrowser = false; browserFullscreen = true; tab = 3 }
-            }, null, 0.dp) })
     }
     val shownFailure = failureDetail
     FailureDetailSheet(
@@ -534,29 +445,15 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
 }
 
 @Composable
-private fun TanukiHeader(tab: Int, title: String, c: TanukiUiCallbacks, stoppable: Boolean,
-                         settings: () -> Unit, back: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.background) {
-        Row(Modifier.statusBarsPadding().fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (tab == 4) IconButton(onClick = back) { TanukiIcon(TanukiGlyph.Back, "返回上一页") }
-            if (tab == 0) {
-                androidx.compose.foundation.Image(
-                    androidx.compose.ui.res.painterResource(R.drawable.ic_tanuki),
-                    contentDescription = null, modifier = Modifier.size(38.dp)
-                )
-                Spacer(Modifier.width(12.dp))
-            }
-            Text(if (tab == 0) stringResource(R.string.app_name) else title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            if (stoppable && tab == 0) StopButton(c, true)
-            if (tab != 4) IconButton(onClick = settings) { TanukiIcon(TanukiGlyph.Settings, "设置") }
-        }
+private fun TanukiHeader(title: String, nested: Boolean, back: () -> Unit, actions: @Composable RowScope.() -> Unit) {
+    Row(Modifier.statusBarsPadding().fillMaxWidth().heightIn(min = 56.dp)
+        .padding(start = 4.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = back) { TanukiIcon(TanukiGlyph.Back, if (nested) "返回上一页" else "返回聊天") }
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        actions()
     }
 }
-
-@Composable
-private fun Overview(model: TanukiUiModel, c: TanukiUiCallbacks, openDsh: () -> Unit, onOpenStorage: () -> Unit) =
-    SetupOverview(model,c,openDsh,onOpenStorage)
 
 @Composable
 internal fun OperationCard(s: Snapshot, c: TanukiUiCallbacks, onOpenStorage: () -> Unit = {}) {
@@ -590,30 +487,7 @@ private fun componentFailureAction(
         })
 }
 
-@Composable
-internal fun WebViewCard(support: WebViewSupport, idle: Boolean, c: TanukiUiCallbacks) {
-    val needsUpdate = support.state == WebViewSupportState.UPDATE_REQUIRED
-    TanukiCard {
-        Text(when (support.state) {
-            WebViewSupportState.UPDATE_REQUIRED -> "升级 WebView，打开 DSH"
-            WebViewSupportState.FAILED -> "WebView 检测未完成"
-            WebViewSupportState.CHECKING -> "正在检查网页支持"
-            else -> "先检测 WebView 能力"
-        }, style = MaterialTheme.typography.titleMedium)
-        if (needsUpdate) {
-            Text("Chromium ${support.chromium ?: support.version} → 123+", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-            Caption(if (support.missing.isNotEmpty()) "实测缺失：${support.missing.joinToString("、")}" else "${cssResult("subgrid", support.subgrid)} · ${cssResult("light-dark()", support.lightDark)}")
-            Caption("先保存任务并停止 DSH；更新内核可能关闭其他使用它的应用。")
-            Button(onClick = c.updateWebView, enabled = idle, shape = MaterialTheme.shapes.medium) { Text("官方更新入口") }
-            if (!idle) Caption("停止服务并等待当前操作完成后可更新。")
-        } else {
-            Caption(if (support.state == WebViewSupportState.FAILED) support.error.ifBlank { "请重新检测渲染能力。" } else "需要 Chromium 123+，并实测支持 subgrid 与 light-dark()。")
-            TextButton(onClick = { c.command("WEBVIEW_CHECK") }, enabled = support.state != WebViewSupportState.CHECKING) { Text("检测 WebView") }
-        }
-    }
-}
-
-private val DSH_VERSION = Regex("[0-9]+\\.[0-9]+\\.[0-9]+.*")
+private val DSH_VERSION = Regex("""[0-9]+\.[0-9]+\.[0-9]+.*""")
 
 @Composable
 internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guideStep:Int?=null, onOpenStorage: () -> Unit = {}) {
@@ -834,7 +708,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         TanukiDetails("运行诊断") {
         Fact("助手", s.service.label)
         Fact("本机 Web 健康", if (s.webHealthy) "就绪" else "未就绪")
-        Fact("网页认证", s.web.label)
+        Fact("对话连接", if (model.cookieReady && (s.webHealthy || s.remote.connected)) "可连接" else "未连接")
         Fact("健康检查", s.health.label)
         Fact("DSH 沙箱探测", s.confinement.label)
         Fact("启动模式", s.recovery.mode.label)
@@ -863,43 +737,61 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
 }
 
 @Composable
-private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: String?, onOpenStorage: () -> Unit, select: (String) -> Unit) {
+private fun SettingsPage(
+    model: TanukiUiModel, c: TanukiUiCallbacks, section: String?, onOpenStorage: () -> Unit,
+    query: String, onQuery: (String) -> Unit, target: SettingsTarget?,
+    onSearch: (SettingsTarget) -> Unit, select: (String) -> Unit,
+) {
     val s = model.snapshot
     if (section == null) {
-        val categories = listOf(
-            "外观与语言" to "主题、语言和字体大小",
-            "通知与后台" to "对话提醒、更新通知与后台运行",
-            "存储与空间" to "工作区限额、空间用量与项目备份",
-            "引擎与更新" to "更新应用、维护运行环境与网页组件",
-            "远程主机" to "连接自己的电脑，使用电脑上的助手",
-            "关于与诊断" to "检查运行状态、清理缓存与查看许可")
-        Column(Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("使用偏好", style = MaterialTheme.typography.headlineMedium)
-            Caption("选择要调整的设置。")
-        }
-        Surface(
-            Modifier.fillMaxWidth(),
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = TanukiShapeTokens.card,
-        ) {
-            Column { categories.forEachIndexed { index, (title, detail) ->
-                ActionRow(
-                    title,
-                    detail,
-                    contentPadding = PaddingValues(horizontal = TanukiSpace.XL_DP.dp, vertical = TanukiSpace.MD_DP.dp),
-                ) { select(title) }
-                if (index != categories.lastIndex) {
-                    HorizontalDivider(
-                        Modifier.padding(horizontal = TanukiSpace.XL_DP.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
+        SettingsSearch(query, onQuery, onSearch)
+        if (query.isNotBlank()) return
+        val groups = listOf(
+            listOf("外观与语言", "通知与后台", "浏览器设置"),
+            listOf("远程主机", "存储与空间", "引擎与更新"),
+            listOf("关于与诊断"),
+        )
+        groups.forEach { group ->
+            Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface, shape = TanukiShapeTokens.card) {
+                Column {
+                    group.forEachIndexed { index, title ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(start = 60.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                        val icon = when (title) {
+                            "外观与语言" -> Icons.Default.Edit
+                            "通知与后台" -> Icons.Default.Notifications
+                            "浏览器设置" -> Icons.Default.Search
+                            "远程主机" -> Icons.Default.Share
+                            "存储与空间" -> Icons.Default.List
+                            "引擎与更新" -> Icons.Default.Settings
+                            else -> Icons.Default.Info
+                        }
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                            .clickable(role = Role.Button) { select(title) }.padding(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(32.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(50)),
+                                contentAlignment = Alignment.Center) {
+                                Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                            }
+                            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                            TanukiIcon(TanukiGlyph.Chevron, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
-            } }
+            }
         }
         return
     }
     if (section == "外观与语言") {
-        AppearanceSettings(select)
+        TanukiCard { AppearanceSettingsPage(select, target) }
+        return
+    }
+    if (section == "浏览器设置") {
+        TanukiCard {
+            ActionRow("更新浏览器内核", enabled = s.tanukiIdle, onClick = c.updateWebView)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            ActionRow("系统 WebView 设置", enabled = s.tanukiIdle, onClick = c.webViewSettings)
+            if (!s.tanukiIdle) Caption("请先停止本机服务")
+        }
         return
     }
     if (section == "通知与后台") {
@@ -919,7 +811,6 @@ private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: St
         }
         SettingsGroup("项目与备份") {
             ActionRow("导入导出与备份", "导入项目、导出文件或备份应用数据", onClick = { select("项目与备份") })
-            Caption("导出项目便于分享；应用数据备份用于恢复配置和对话。")
         }
         return
     }
@@ -929,20 +820,18 @@ private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: St
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("组件维护与诊断", "管理运行环境和助手版本，检查运行状态", onClick = { select("组件维护与诊断") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("网页与兼容性", "选择对话界面，更新或检查网页组件", onClick = { select("网页与兼容性") })
+            ActionRow("管理对话", "会话、模型与权限", onClick = c.openSessionManager)
         }
-        Caption("更新应用或运行环境前，请先保存正在编辑的内容。")
         return
     }
     if (section == "关于与诊断") {
         SettingsGroup("诊断与高级") {
             ActionRow("运行诊断与组件状态", "查看助手状态，排查启动或连接问题", onClick = { select("组件维护与诊断") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("高级选项与许可", "调整旧网页组件兼容性，查看许可和来源", onClick = { select("高级与关于") })
+            ActionRow("许可与组件来源", onClick = c.showNotices)
         }
         SettingsGroup("首次启动引导") {
-            ActionRow("重新查看引导", "重新选择运行方式和对话界面", onClick = c.onboardingOpen)
-            Caption("已完成的步骤会保留；跳过的步骤可在工作台继续。")
+            ActionRow("重新查看引导", onClick = c.onboardingOpen)
         }
         SettingsGroup("关于") {
             ReadOnlyRow("应用版本", model.versionName)
@@ -951,7 +840,6 @@ private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: St
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("清除下载缓存", "保留运行环境和项目", enabled = s.tanukiIdle) { c.command("CACHE") }
         }
-        Caption("备份入口在“存储与空间”，连接电脑请返回设置选择“远程主机”。")
         return
     }
     if (section == "应用更新") {
@@ -978,56 +866,6 @@ private fun SettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, section: St
             ActionRow("恢复应用数据", "覆盖备份后的配置和对话，项目文件保持当前内容", enabled = s.tanukiIdle) { c.command("RESTORE") }
             Caption("应用数据备份只保存在应用内，卸载即丢失；不能代替项目导出。")
         }
-    }
-    if (section == "网页与兼容性") SettingsGroup("网页与兼容性") {
-        ToggleRow("使用多 Agent 聊天界面", model.nativeDshPreferred, c.toggleNativeDsh)
-        Caption("开启后用手机界面对话；不可用时回到网页界面。两者共用对话，切换不中断助手。")
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("管理对话", "查找和整理对话，选择模型与权限", onClick = c.openSessionManager)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("更新网页组件", "当前版本 ${model.support.version}", enabled = s.tanukiIdle, onClick = c.updateWebView)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("网页组件设置", enabled = s.tanukiIdle, onClick = c.webViewSettings)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("重新检查", "会重新加载网页，请先保存草稿", enabled = model.support.state != WebViewSupportState.CHECKING) { c.command("WEBVIEW_CHECK") }
-        TanukiDetails("检测详情") {
-            Text(model.support.provider, style = MaterialTheme.typography.bodySmall)
-            Caption("要求 Chromium 123+；${cssResult("subgrid", model.support.subgrid)} · ${cssResult("light-dark()", model.support.lightDark)}")
-            SelectableCopy(model.support.description)
-            Caption("JavaScript 兼容层不能升级系统内核或补齐 CSS 渲染能力。")
-        }
-    }
-    if (section == "高级与关于") SettingsGroup("高级与关于") {
-        TanukiDetails("高级选项") {
-            ToggleRow("兼容旧网页组件", model.legacyShim, c.toggleLegacy)
-            Caption("尝试改善旧网页组件的使用体验；无法解决显示问题。修改后需重新连接。")
-            ToggleRow("网页文件导出", model.blobExport, c.toggleBlob)
-            Caption("允许保存网页界面生成的文件，每次需选择保存位置，上限 8 MiB；重新连接后生效。")
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("许可与组件来源", "${model.versionName} · ARM64 · GPL-3.0-or-later", onClick = c.showNotices)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("清除下载缓存", "保留运行环境和项目", enabled = s.tanukiIdle) { c.command("CACHE") }
-    }
-}
-
-@Composable
-private fun AppearanceSettings(select: (String) -> Unit) {
-    SettingsGroup("主题") {
-        ReadOnlyRow("当前主题", "跟随系统")
-        Caption("跟随系统切换浅色或深色；手动切换暂不支持。网页主题请在网页界面设置。")
-    }
-    SettingsGroup("语言") {
-        ReadOnlyRow("界面语言", "简体中文")
-        Caption("手机界面仅提供简体中文，切换语言暂不支持。网页语言请在网页界面设置。")
-    }
-    SettingsGroup("显示与常用入口") {
-        ReadOnlyRow("字体大小", "跟随系统")
-        Caption("跟随系统字体大小；单独调整暂不支持。")
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("通知与后台", "对话提醒、更新通知与后台运行") { select("通知与后台") }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        ActionRow("存储与空间", "工作区限额、空间用量与项目备份") { select("存储与空间") }
     }
 }
 
@@ -1070,157 +908,6 @@ private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> 
                 Modifier.padding(horizontal = TanukiSpace.XL_DP.dp, vertical = TanukiSpace.XS_DP.dp),
                 content = content,
             )
-        }
-    }
-}
-
-/** 键盘只改变导航的放置，保留已测高度。页面消费底栏后仅避让键盘超出的部分。 */
-internal fun Modifier.stableNavigation(ime: WindowInsets): Modifier = layout { measurable, constraints ->
-    val bar = measurable.measure(constraints)
-    val density = this
-    layout(bar.width, bar.height) {
-        if (ime.getBottom(density) == 0) bar.placeRelative(0, 0)
-    }
-}
-
-@Composable
-private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView, modifier: Modifier,
-                    returnToChat: () -> Unit, fullscreen: Boolean, onFullscreen: (Boolean) -> Unit, settings: () -> Unit, bottomInset: Dp,
-                    onOpenStorage: () -> Unit,
-                    native: Boolean, nativePage: @Composable (Modifier) -> Unit, fallback: String?,
-                    openBrowserWindow: () -> Unit) {
-    val s = model.snapshot
-    val density = LocalDensity.current
-    var headerPixels by remember { mutableIntStateOf(with(density) { 60.dp.roundToPx() }) }
-    val topInset = if (fullscreen || native) 0.dp else with(density) { headerPixels.toDp() }
-    val remoteActive = s.remote.connected
-    val showBrowser = (s.service == ServiceState.RUNNING || remoteActive) && model.support.state == WebViewSupportState.SUPPORTED && s.web != WebState.RENDER_ERROR && model.cookieReady
-    val originalLayer = remember(browser) { browser.layerType }
-    DisposableEffect(browser, fullscreen) {
-        // On some WebView/GPU combinations the direct draw path goes blank when system
-        // bars are hidden. A dedicated HARDWARE layer keeps immersive pixels composited;
-        // release it on exit rather than retaining a full-screen texture in normal mode.
-        browser.setLayerType(if (fullscreen) android.view.View.LAYER_TYPE_HARDWARE else originalLayer, null)
-        onDispose { browser.setLayerType(originalLayer, null) }
-    }
-    Box(modifier.fillMaxSize().imePadding()) {
-        // 原生页不持有 WebView；官方页仍是同一个 WebView 实例，切换界面不会重建或重启 DSH。
-        if (native) {
-            // 崩溃或启动失败时，恢复卡直接留在当前页，不必先返回工作台。
-            Column(Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottomInset)) {
-                if (s.displayFailure()?.domain == FailureDomain.RUNTIME || s.recovery.mode != RecoveryMode.NORMAL || s.recovery.lastFailure != null) {
-                    Box(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
-                        RuntimeRecoveryCard(s, c, model.components, onOpenStorage)
-                    }
-                }
-                Box(Modifier.weight(1f)) {
-                    nativePage(Modifier.fillMaxSize())
-                }
-            }
-        } else if (s.web != WebState.RENDER_ERROR) key(browser) {
-            // 正常模式预留导航及其间隙；键盘或全屏隐藏导航时 bottomInset 为零。
-            AndroidView(factory = { context ->
-                android.widget.FrameLayout(context).apply {
-                    clipChildren = true; clipToPadding = true
-                    (browser.parent as? ViewGroup)?.removeView(browser)
-                    addView(browser, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                }
-            }, modifier = Modifier.fillMaxSize().padding(top = topInset, bottom = bottomInset).clipToBounds(),
-                update = {
-                    browser.visibility = if (showBrowser) android.view.View.VISIBLE else android.view.View.INVISIBLE
-                })
-        }
-        if (!native && !showBrowser) Column(Modifier.fillMaxSize().padding(top = topInset).verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp + bottomInset), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            TanukiCard {
-                TanukiIcon(TanukiGlyph.Terminal, tint = MaterialTheme.colorScheme.primary)
-                Text(when {
-                    remoteActive -> "远程 DSH 已连接"
-                    s.service != ServiceState.RUNNING -> "助手尚未启动"
-                    s.web == WebState.RENDER_ERROR -> "网页渲染已中断"
-                    else -> "先准备兼容的网页内核"
-                }, style = MaterialTheme.typography.titleLarge)
-                if (remoteActive) {
-                    Fact("远程主机", s.remote.host)
-                    Fact("SSH 隧道", "127.0.0.1:${s.remote.localPort ?: "分配中"}")
-                    Fact("主机密钥", s.remote.fingerprint)
-                    Caption("远程 token 只通过本机 SSH 隧道传输；本地运行时保持原状。")
-                } else {
-                    Fact("助手", s.service.label)
-                    Fact("对话连接", if (s.webHealthy) "就绪" else "未就绪")
-                    Fact("启动模式", s.recovery.mode.label)
-                    s.recovery.lastFailure?.let {
-            Fact("最近失败", FailureCatalog.fromRuntimeFailure(it, s.recovery, s.error, s.recovery.lastFailureAtMillis).reason)
-        }
-                }
-                Caption("网页状态：${s.web.label}")
-                if (!remoteActive && s.service != ServiceState.RUNNING) Button(onClick = { c.command(if (s.environment == EnvironmentState.READY) "START" else "INIT") },
-                    enabled = !s.tanukiBusy && s.update != UpdateState.RECOVERY_REQUIRED) { Text(if (s.environment == EnvironmentState.READY) "启动助手" else "准备运行环境") }
-                if (remoteActive) OutlinedButton(onClick = { c.disconnectRemoteHost() }) { Text("断开远程并切回本地") }
-                if (s.web == WebState.RENDER_ERROR) OutlinedButton(onClick = { c.command("RECONNECT") }, enabled = s.service == ServiceState.RUNNING || remoteActive) { Text("恢复网页连接") }
-                if (s.remote.error.isNotBlank()) Caption(s.remote.error)
-            }
-            RuntimeRecoveryCard(s, c, model.components, onOpenStorage)
-            OperationCard(s, c, onOpenStorage)
-            if (model.support.state != WebViewSupportState.SUPPORTED) WebViewCard(model.support, s.tanukiIdle, c)
-        }
-        if (!native && fallback != null && s.service == ServiceState.RUNNING && model.nativeDshPreferred) Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.align(Alignment.TopCenter).zIndex(0.6f).padding(top = topInset + 8.dp, start = 20.dp, end = 20.dp)
-        ) {
-            Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("原生界面不可用，已显示官方界面", style = MaterialTheme.typography.labelLarge)
-                    Text(fallback, style = MaterialTheme.typography.bodySmall)
-                }
-                TextButton(onClick = c.retryNativeDsh) { Text("重试") }
-            }
-        }
-        if (!fullscreen && !native) Surface(color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.align(Alignment.TopCenter).zIndex(1f).onSizeChanged { headerPixels = it.height }) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClick = returnToChat),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    TanukiIcon(TanukiGlyph.Back, "返回豆芽对话")
-                    Column(Modifier.weight(1f)) {
-                        Text("豆芽对话", style = MaterialTheme.typography.titleSmall, maxLines = 1)
-                        Text(
-                            when {
-                                remoteActive -> "远程 · ${s.remote.host}"
-                                else -> s.web.label
-                            },
-                            style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                IconButton(onClick = openBrowserWindow) { TanukiIcon(TanukiGlyph.Browser, "浏览器小窗") }
-                IconButton(onClick = { onFullscreen(true) }) { TanukiIcon(TanukiGlyph.Expand, "进入全屏") }
-                IconButton(
-                    onClick = { c.command("RECONNECT") },
-                    enabled = (s.service == ServiceState.RUNNING || remoteActive) &&
-                        model.support.state == WebViewSupportState.SUPPORTED
-                ) {
-                    TanukiIcon(TanukiGlyph.Refresh, "重新连接 DSH 网页")
-                }
-                IconButton(onClick = settings) { TanukiIcon(TanukiGlyph.Settings, "设置") }
-            }
-        }
-        if (fullscreen) Surface(
-            shape = RoundedCornerShape(25.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            modifier = Modifier.align(Alignment.TopEnd).zIndex(1f).statusBarsPadding().padding(end = 12.dp, top = 8.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = returnToChat) { TanukiIcon(TanukiGlyph.Back, "返回豆芽对话") }
-                IconButton(onClick = openBrowserWindow, modifier = Modifier.size(48.dp)) { TanukiIcon(TanukiGlyph.Browser, "浏览器小窗") }
-                IconButton(onClick = { onFullscreen(false) }, modifier = Modifier.size(48.dp)) {
-                    TanukiIcon(TanukiGlyph.Contract, "退出全屏")
-                }
-            }
         }
     }
 }
@@ -1362,7 +1049,7 @@ private fun ReadOnlyRow(title: String, value: String) {
 }
 
 @Composable
-private fun ActionRow(title: String, detail: String? = null, enabled: Boolean = true,
+internal fun ActionRow(title: String, detail: String? = null, enabled: Boolean = true,
                       contentPadding: PaddingValues = PaddingValues(vertical = TanukiSpace.MD_DP.dp), onClick: () -> Unit) {
     val contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else tanukiDisabledContentColor()
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -1432,7 +1119,6 @@ internal fun SelectableCopy(text: String, error: Boolean = false) {
     }
 }
 
-private fun cssResult(name: String, supported: Boolean?): String = "$name ${when (supported) { true -> "支持"; false -> "缺失"; null -> "待检测" }}"
 private fun byteSize(bytes: Long): String = when {
     bytes < 0 -> "未知"
     bytes >= 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.1f GiB", bytes / (1024.0 * 1024 * 1024))

@@ -33,6 +33,7 @@ class ChatModel extends ChangeNotifier {
   Wire? get permission =>
       _state['permission'] == null ? null : Wire.from(_state['permission']);
   String get id => text('id');
+  bool get hasFrame => _state.isNotEmpty;
   static const maxLength = 64000;
   bool get tooLong => input.text.length > maxLength;
   final _longDrafts = <String, String>{};

@@ -1,5 +1,7 @@
 package com.tanuki.ui
 
+import android.content.Intent
+
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -760,7 +762,7 @@ private fun DshTable(
                     if (view.truncatedRows) append("仅显示前 ${view.rows.size} 行（共 ${view.totalRows} 行）")
                     if (view.truncatedRows && view.truncatedColumns) append("；")
                     if (view.truncatedColumns) append("仅显示前 ${view.headers.size} 列")
-                    append("；完整表格请在官方界面查看。")
+                    append("。")
                 },
                 Modifier.padding(8.dp),
                 style = MaterialTheme.typography.labelSmall,
@@ -1087,4 +1089,22 @@ private object DshLocalImageLoader {
 
     private fun sampleSize(bounds: BitmapFactory.Options): Int =
         DshImageSampling.sampleSize(bounds.outWidth, bounds.outHeight)
+}
+
+/** 分享使用系统选择器；只有用户点击后才将本条内容交给目标应用。 */
+@Composable
+private fun DshShareButton(text: String) {
+    val context = LocalContext.current
+    var failed by remember { mutableStateOf(false) }
+    TextButton(onClick = {
+        failed = runCatching {
+            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }, "分享内容"))
+        }.isFailure
+    }) { Text("分享") }
+    if (failed) AlertDialog(onDismissRequest = { failed = false }, title = { Text("分享未完成") },
+        text = { Text("系统未能打开分享面板，可复制内容后重试。") },
+        confirmButton = { TextButton(onClick = { failed = false }) { Text("关闭") } })
 }

@@ -20,12 +20,12 @@ class TanukiMotionSpecsTest {
     private val reduced = TanukiMotionSpecs(true)
 
     @Test fun durationsAndCompatibilityAliasesMatchFrozenContract() {
-        assertEquals(listOf(0, 100, 140, 160, 240, 280, 300, 320, 340, 2400), listOf(
+        assertEquals(listOf(0, 100, 140, 160, 180, 240, 240, 180, 240, 2400), listOf(
             TanukiMotion.instant, TanukiMotion.pressIn, TanukiMotion.pressOut, TanukiMotion.toggle,
             TanukiMotion.layout, TanukiMotion.sheetOpen, TanukiMotion.expand,
             TanukiMotion.page, TanukiMotion.pageMax, TanukiMotion.ambientPulse,
         ).map { it.durationMs })
-        assertEquals(TanukiMotion.sheetDismiss.durationMs, TanukiMotion.layout.durationMs)
+        assertEquals(240, TanukiMotion.sheetDismiss.durationMs)
         assertEquals(10, TanukiMotion.tokens.size)
         assertEquals(1_500L, TanukiMotionSpecs.COPY_CONFIRMATION_MS)
     }
@@ -37,14 +37,14 @@ class TanukiMotionSpecsTest {
         assertSpec(normal.icon<Float>(true), 160, TanukiMotionEasing.enter)
         assertSpec(normal.icon<Float>(false), 100, TanukiMotionEasing.exit)
         assertSpec(normal.state<Float>(), 160, TanukiMotionEasing.standard)
-        assertSpec(normal.expand<Float>(true), 240, TanukiMotionEasing.standard)
-        assertSpec(normal.expand<Float>(true, longDetail = true), 300, TanukiMotionEasing.enter)
-        assertSpec(normal.expand<Float>(false, longDetail = true), 240, TanukiMotionEasing.exit)
+        assertSpec(normal.expand<Float>(true), 180, TanukiMotionEasing.standard)
+        assertSpec(normal.expand<Float>(true, longDetail = true), 240, TanukiMotionEasing.enter)
+        assertSpec(normal.expand<Float>(false, longDetail = true), 180, TanukiMotionEasing.exit)
         assertSpec(normal.count<Float>(), 160, TanukiMotionEasing.enter)
         assertSpec(normal.copy<Float>(), 160, TanukiMotionEasing.standard)
         assertSpec(normal.progress<Float>(), 100, LinearEasing)
         val list = normal.list()
-        assertEquals(240, (list.placement as TweenSpec<*>).durationMillis)
+        assertEquals(180, (list.placement as TweenSpec<*>).durationMillis)
         assertEquals(160, (list.fadeIn as TweenSpec<*>).durationMillis)
         assertEquals(140, (list.fadeOut as TweenSpec<*>).durationMillis)
     }

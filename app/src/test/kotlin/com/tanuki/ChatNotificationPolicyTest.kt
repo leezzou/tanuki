@@ -3,6 +3,7 @@ package com.tanuki
 import com.tanuki.notify.ChatEvent
 import com.tanuki.notify.ChatEventType
 import com.tanuki.notify.ChatNotificationPolicy
+import com.tanuki.notify.ChatNotificationRouting
 import com.tanuki.notify.ChatNotificationStatus
 import com.tanuki.notify.ChatPermissionState
 import com.tanuki.notify.ChatSuppression
@@ -28,6 +29,17 @@ class ChatNotificationPolicyTest {
         eventId: String = "turn-1",
         version: String = "0.2.1-rc.5",
     ) = ChatEvent(type, session, eventId, version)
+
+    @Test fun invalidSessionNeverReachesAndroidAndDeduplicationIsPerHost() {
+        val policy = ChatNotificationPolicy()
+        fun decide(value: ChatEvent) = policy.decide(value, false, "", permission())
+        listOf("s/1", "s?1", "s#1", "s=1").forEach {
+            assertEquals(ChatSuppression.INVALID_EVENT, decide(event(session = it)).suppression)
+        }
+        assertTrue(decide(event()).notify)
+        assertTrue(decide(event().copy(hostId = ChatNotificationRouting.hostId("remote:test"))).notify)
+        assertFalse(decide(event()).notify)
+    }
 
     @Test fun turnCompletionNeedsObservedRunningAndDoesNotRepeat() {
         val turns = ChatTurnState()

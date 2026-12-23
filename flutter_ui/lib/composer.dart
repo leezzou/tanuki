@@ -6,8 +6,10 @@ class Composer extends StatelessWidget {
   final ValueChanged<String> open;
 
   Future<void> _add(BuildContext context) async {
+    final source = chat.id;
     final picked = await showModalBottomSheet<String>(
       context: context,
+      sheetAnimationStyle: panelMotion(context),
       showDragHandle: true,
       isScrollControlled: true,
       constraints: BoxConstraints(
@@ -23,8 +25,7 @@ class Composer extends StatelessWidget {
             ('clipboard', Icons.content_paste_outlined, '粘贴剪贴板图片'),
             ('@', Icons.alternate_email_rounded, '引用文件或对话'),
             ('/', Icons.bolt_outlined, '快捷命令'),
-            ('team', Icons.hub_outlined, 'Agent 团队'),
-            ('terminal', Icons.terminal, '终端'),
+            ('manage', Icons.tune, '模型、插件与会话'),
           ])
             ListTile(
               leading: Icon(icon),
@@ -34,7 +35,7 @@ class Composer extends StatelessWidget {
         ],
       ),
     );
-    if (!context.mounted || picked == null) return;
+    if (!context.mounted || picked == null || chat.id != source) return;
     if (picked == '@' || picked == '/') {
       chat.insert(picked);
     } else {
@@ -60,10 +61,14 @@ class Composer extends StatelessWidget {
     final notice = chat.text('notice');
     final hints = chat.rows('hints');
     final todo = chat.text('todo');
-    // 键盘动画中可用空间逐帧改变。预留操作栏和内边距，输入框按剩余高度连续收缩。
+    // 工具与输入框同行，不在开始输入或收起键盘时改变消息视口的高度。
+    final actionWidth = (MediaQuery.sizeOf(context).width * .15).clamp(
+      36.0,
+      48.0,
+    );
     final fieldHeight = math.max(
       44.0,
-      MediaQuery.sizeOf(context).height * .56 - 66,
+      MediaQuery.sizeOf(context).height * .56 - 24,
     );
     void send([bool steer = false]) {
       if (hasText && !locked && !(acp && busy))
@@ -72,7 +77,7 @@ class Composer extends StatelessWidget {
 
     return SingleChildScrollView(
       reverse: true,
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -135,7 +140,7 @@ class Composer extends StatelessWidget {
                 ),
               ],
             ),
-            padding: const EdgeInsets.fromLTRB(5, 0, 5, 4),
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -178,99 +183,105 @@ class Composer extends StatelessWidget {
                   ),
                 if (chat.has('uploading'))
                   const LinearProgressIndicator(minHeight: 2),
-                CallbackShortcuts(
-                  bindings: {
-                    const SingleActivator(
-                      LogicalKeyboardKey.enter,
-                      control: true,
-                    ): send,
-                    const SingleActivator(LogicalKeyboardKey.enter, meta: true):
-                        send,
-                  },
-                  child: TextField(
-                    controller: chat.input,
-                    minLines: 1,
-                    maxLines: 5,
-                    onChanged: chat.edit,
-                    textCapitalization: TextCapitalization.sentences,
-                    textInputAction: TextInputAction.newline,
-                    decoration: InputDecoration(
-                      constraints: chat.tooLong
-                          ? null
-                          : BoxConstraints(maxHeight: fieldHeight),
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.fromLTRB(13, 14, 13, 6),
-                      hintStyle: TextStyle(
-                        color: colors.onSurfaceVariant,
-                        fontSize: 16,
-                      ),
-                      errorText: chat.tooLong
-                          ? '最多 64000 字，请分段。超长草稿仅在当前页面保留。'
-                          : null,
-                      hintText: busy && !acp ? '补充要求，或排队发送' : '发送消息…',
-                    ),
-                  ),
-                ),
-                _actionBar(
-                  Row(
-                    children: [
-                      if (!acp)
-                        IconButton(
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (!acp)
+                      SizedBox(
+                        width: actionWidth,
+                        height: 48,
+                        child: IconButton(
                           tooltip: '附件与工具',
+                          padding: EdgeInsets.zero,
                           icon: const Icon(Icons.add_rounded),
                           onPressed: () => _add(context),
                         ),
-                      Expanded(
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: TextButton(
-                            onPressed: () => open('agents'),
-                            style: TextButton.styleFrom(
-                              foregroundColor: colors.onSurface,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                              ),
+                      ),
+                    Expanded(
+                      child: CallbackShortcuts(
+                        bindings: {
+                          const SingleActivator(
+                            LogicalKeyboardKey.enter,
+                            control: true,
+                          ): send,
+                          const SingleActivator(
+                            LogicalKeyboardKey.enter,
+                            meta: true,
+                          ): send,
+                        },
+                        child: TextField(
+                          controller: chat.input,
+                          minLines: 1,
+                          maxLines: 5,
+                          onChanged: chat.edit,
+                          textCapitalization: TextCapitalization.sentences,
+                          textInputAction: TextInputAction.newline,
+                          decoration: InputDecoration(
+                            constraints: chat.tooLong
+                                ? null
+                                : BoxConstraints(maxHeight: fieldHeight),
+                            border: InputBorder.none,
+                            isDense: true,
+                            contentPadding: EdgeInsets.fromLTRB(
+                              acp ? 12 : 2,
+                              12,
+                              4,
+                              12,
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    chat.text('agent').isEmpty
-                                        ? 'DSH'
-                                        : chat.text('agent'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                const Icon(Icons.expand_more_rounded, size: 18),
-                              ],
+                            hintStyle: TextStyle(
+                              color: colors.onSurfaceVariant,
+                              fontSize: 16,
                             ),
+                            errorText: chat.tooLong
+                                ? '最多 64000 字，请分段。超长草稿仅在当前页面保留。'
+                                : null,
+                            hintMaxLines: 1,
+                            hintText: busy && !acp ? '补充要求…' : '发送消息…',
                           ),
                         ),
                       ),
-                      if (busy && !acp && hasText)
-                        IconButton(
+                    ),
+                    if (busy && !acp && hasText)
+                      SizedBox(
+                        width: actionWidth,
+                        height: 48,
+                        child: IconButton(
                           tooltip: '立即插话',
                           onPressed: locked ? null : () => send(true),
-                          icon: const Icon(Icons.subdirectory_arrow_left),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(
+                            Icons.subdirectory_arrow_left_rounded,
+                          ),
                         ),
-                      if (busy)
-                        IconButton(
+                      ),
+                    if (busy)
+                      SizedBox(
+                        width: actionWidth,
+                        height: 48,
+                        child: IconButton(
                           tooltip: '停止回复',
+                          padding: EdgeInsets.zero,
+                          onPressed: chat.has('stopping')
+                              ? null
+                              : () => open('stop'),
                           icon: const Icon(
                             Icons.stop_circle_outlined,
                             size: 26,
                           ),
-                          onPressed: chat.has('stopping')
-                              ? null
-                              : () => open('stop'),
                         ),
-                      if (hasText || sending)
-                        IconButton.filled(
-                          tooltip: busy && !acp ? '排队发送' : '发送',
-                          onPressed: locked || (acp && busy) ? null : send,
+                      ),
+                    if (hasText || sending || !busy)
+                      SizedBox(
+                        width: actionWidth,
+                        height: 48,
+                        child: IconButton.filled(
+                          tooltip: hasText || sending
+                              ? (busy && !acp ? '排队发送' : '发送')
+                              : '语音通话',
+                          padding: EdgeInsets.zero,
+                          onPressed: hasText || sending
+                              ? (locked || (acp && busy) ? null : send)
+                              : () => open('voice'),
                           icon: sending
                               ? const SizedBox.square(
                                   dimension: 17,
@@ -278,20 +289,23 @@ class Composer extends StatelessWidget {
                                     strokeWidth: 2,
                                   ),
                                 )
-                              : Icon(
-                                  busy && !acp
-                                      ? Icons.playlist_add_rounded
-                                      : Icons.arrow_upward_rounded,
+                              : AnimatedSwitcher(
+                                  duration:
+                                      MediaQuery.disableAnimationsOf(context)
+                                      ? Duration.zero
+                                      : const Duration(milliseconds: 140),
+                                  child: Icon(
+                                    !hasText
+                                        ? Icons.graphic_eq_rounded
+                                        : busy && !acp
+                                        ? Icons.playlist_add_rounded
+                                        : Icons.arrow_upward_rounded,
+                                    key: ValueKey((hasText, busy)),
+                                  ),
                                 ),
-                        )
-                      else if (!busy)
-                        IconButton.filled(
-                          tooltip: '语音通话',
-                          onPressed: () => open('voice'),
-                          icon: const Icon(Icons.graphic_eq_rounded),
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
                 ),
               ],
             ),
@@ -300,18 +314,6 @@ class Composer extends StatelessWidget {
       ),
     );
   }
-
-  // 极窄分屏优先保留发送、插话和停止按钮，其他操作可横向滑动查看。
-  Widget _actionBar(Widget row) => LayoutBuilder(
-    builder: (context, bounds) {
-      if (bounds.maxWidth >= 260) return row;
-      return SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        reverse: true,
-        child: SizedBox(width: 260, child: row),
-      );
-    },
-  );
 }
 
 class _Notice extends StatelessWidget {

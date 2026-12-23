@@ -25,8 +25,7 @@ class PhoneFileGuestClientTest {
         assertTrue("不得干扰其他文件任务", runtime.fileTransfers.state.value.isEmpty())
         assertTrue(runtime.state.value.service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED))
         assertTrue("只使用已存在的 Ubuntu，不在测试中下载环境", File(runtime.paths.root, "usr/bin/env").isFile)
-        assertTrue("只使用已存在的 Node，不在测试中下载环境", File(runtime.paths.node, "bin/node").isFile ||
-            File(runtime.paths.root, "opt/node/bin/node").isFile)
+        assertTrue("只使用已存在的 Node，不在测试中下载环境", File(runtime.paths.node, "bin/node").isFile)
         assertTrue("宿主须在仪器测试前授权共享存储，组后由宿主恢复", PhoneStorageAccess.isGranted(context))
         assertTrue("写入探针需要宿主提供 Android 层写权限，原生 AI 写许可仍默认关闭", PhoneStorageAccess.isWriteGranted(context))
         assertFalse("不得接管一个已经允许写入的连接", runtime.phoneFiles.writeAllowed.value)

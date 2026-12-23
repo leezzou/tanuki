@@ -15,7 +15,7 @@ import org.junit.Test
 class DshChatMotionTest {
     @Test fun shortAndLongDetailsUseFrozenTimingAndTopRevealCurves() {
         val motion = TanukiMotionSpecs(false)
-        for ((longDetail, expected) in listOf(false to 240, true to 300)) {
+        for ((longDetail, expected) in listOf(false to 180, true to 240)) {
             val spec = motion.expand<Float>(true, longDetail)
             assertEquals(expected, spec.durationMillis)
             assertEquals(if (longDetail) TanukiMotionEasing.enter else TanukiMotionEasing.standard, spec.easing)
@@ -25,7 +25,7 @@ class DshChatMotionTest {
             assertTrue(animation.getValueFromNanos((expected - 16) * 1_000_000L) < 1f)
             assertEquals(1f, animation.getValueFromNanos(animation.durationNanos), 0f)
             val exit = motion.expand<Float>(false, longDetail)
-            assertEquals(240, exit.durationMillis)
+            assertEquals(180, exit.durationMillis)
             assertEquals(TanukiMotionEasing.exit, exit.easing)
         }
         assertEquals(160, motion.toggle<Float>().durationMillis)
@@ -46,7 +46,7 @@ class DshChatMotionTest {
         assertEquals(480, DshChatMotionPolicy.diffViewportDp(true))
     }
 
-    @Test fun onlyLongUserDetailsReceiveThreeHundredMillis() {
+    @Test fun onlyLongUserDetailsReceiveExtendedTiming() {
         assertFalse(DshChatMotionPolicy.isLongDetail(null, "短参数", "短输出"))
         assertTrue(DshChatMotionPolicy.isLongDetail("x".repeat(601)))
         assertTrue(DshChatMotionPolicy.isLongDetail(null, "行\n".repeat(6)))

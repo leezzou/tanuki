@@ -110,7 +110,7 @@ fun DshPlanCard(
             plan.steps.forEach { step -> PlanStepRow(step) }
             if (plan.truncated) {
                 Text(
-                    "仅显示前 ${plan.steps.size} 个步骤；完整计划请到官方界面查看。",
+                    "仅显示前 ${plan.steps.size} 个步骤。",
                     style = MaterialTheme.typography.labelSmall
                 )
             }
@@ -131,7 +131,7 @@ fun DshPlanCard(
                 }
             } else if (plan.review == DshPlanReviewState.AWAITING) {
                 Text(
-                    "计划待审阅；当前版本尚未接入审阅操作，请到官方界面处理。",
+                    "计划待审阅。当前版本暂不支持审阅操作。",
                     style = MaterialTheme.typography.labelSmall
                 )
             } else if (plan.review == DshPlanReviewState.APPROVED) {

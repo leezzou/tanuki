@@ -145,7 +145,7 @@ object DshPlanParser {
      * 从计划审阅 waterfall 的 request 负载合成计划；默认标记为“待审阅”。
      *
      * 真实字段未在 PRoot DSH 验证；接线方拿到 `user-questions/request` 或计划审阅事件后
-     * 可先调用本方法，解析失败时回退官方界面，不猜计划内容。
+     * 可先调用本方法。解析失败时保留原文，不推测计划内容。
      */
     fun fromReviewPayload(seq: Int, id: String, payload: JSONObject): DshPlan? =
         fromJson(

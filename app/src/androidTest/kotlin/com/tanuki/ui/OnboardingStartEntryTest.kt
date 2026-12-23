@@ -50,19 +50,18 @@ class OnboardingStartEntryTest {
             TanukiDesignTheme(dark = false) {
                 OnboardingScreen(
                     presentation = OnboardingPresentation(true, fixture.step.value, OnboardingRecord(),
-                        DeviceProfile(8L * 1024 * 1024 * 1024, 64L * 1024 * 1024 * 1024, listOf("arm64-v8a"), 34), false, null),
+                        DeviceProfile(8L * 1024 * 1024 * 1024, 64L * 1024 * 1024 * 1024, listOf("arm64-v8a"), 34), null),
                     snapshot = fixture.snapshot.value,
                     components = fixture.components, tools = fixture.tools,
-                    webViewSupported = true, onUpdateWebView = {},
                     conversationReady = fixture.conversationReady.value,
-                    onContinue = { fixture.step.value.next?.let { fixture.step.value = it } },
-                    onBack = { fixture.step.value = OnboardingStep.WELCOME }, onSkip = {},
+                    onContinue = { fixture.step.value = OnboardingStep.ENVIRONMENT },
+                    onBack = { fixture.step.value = OnboardingStep.WELCOME }, onSkip = { fixture.commands += "SKIP" },
                     onPrepare = fixture::prepare,
                     onCommand = { command ->
                         assertEquals("START", command)
                         fixture.prepare()
                     },
-                    onCancelPrepare = {}, onRefreshDevice = {}, onSelectInterface = {},
+                    onCancelPrepare = {}, onRefreshDevice = {},
                     onComplete = { finish ->
                         assertTrue(fixture.conversationReady.value)
                         assertEquals(LocalPreparationAction.OPEN_CHAT,
@@ -91,8 +90,27 @@ class OnboardingStartEntryTest {
         }
     }
 
-    @Test fun readyStoppedDonePageCanStartBeforeFirstMessage() {
-        assertStartAndConversationGate(OnboardingStep.DONE)
+    @Test fun remoteConnectionBlocksLocalActionUntilDisconnected() {
+        val fixture = render(OnboardingStep.ENVIRONMENT)
+        compose.runOnIdle {
+            fixture.snapshot.value = fixture.snapshot.value.copy(remote = RemoteHostStatus(phase = RemotePhase.SSH_ONLY))
+        }
+        compose.onNodeWithText("管理远程主机").assertIsEnabled()
+        compose.onNodeWithText("启动并进入对话").assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(fixture.commands.isEmpty())
+            fixture.snapshot.value = fixture.snapshot.value.copy(remote = RemoteHostStatus())
+        }
+        compose.onNodeWithText("启动并进入对话").assertIsEnabled()
+    }
+
+    @Test fun backReturnsToChoiceThenDismissesGuide() {
+        val fixture = render(OnboardingStep.ENVIRONMENT)
+        compose.waitForIdle()
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        compose.runOnIdle { assertEquals(OnboardingStep.WELCOME, fixture.step.value) }
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        compose.runOnIdle { assertEquals(listOf("SKIP"), fixture.commands) }
     }
 
     @Test fun readyStoppedEnvironmentPageHasAnExecutableEntryAndCanFinishTheJourney() {

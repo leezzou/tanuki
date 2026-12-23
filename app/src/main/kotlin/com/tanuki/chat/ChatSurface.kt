@@ -33,7 +33,7 @@ internal fun ChatSurface(
     composer: DshComposerController, approval: DshApprovalController, agents: AgentPool,
     modifier: Modifier, host: String, online: Boolean, sshOnly: Boolean, installed: Boolean, busy: Boolean, agentReady: Boolean,
     onBrowser: () -> Unit, onLink: (String) -> Unit, onHosts: () -> Unit,
-    onOfficial: () -> Unit, onStart: () -> Unit
+    onStart: () -> Unit, onNavigate: (String) -> Unit = {}
 ) = key(transport, agents) {
     val engine = remember { FlutterEngine(activity, null, false) }
     val view = remember { FlutterView(activity, FlutterTextureView(activity)) }
@@ -91,7 +91,7 @@ internal fun ChatSurface(
                 voice.grant(true)
             } else permission.launch(Manifest.permission.RECORD_AUDIO)
         },
-        onBrowser, onLink, onHosts, onOfficial, onStart
+        onBrowser, onLink, onHosts, onStart, onNavigate
     ))
 
     val delta = remember { ChatDeltas() }
@@ -108,6 +108,7 @@ internal fun ChatSurface(
     }
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + mapOf(
         "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
+        "remote" to agents.remote, "codexLogin" to agents.codexLogin,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )

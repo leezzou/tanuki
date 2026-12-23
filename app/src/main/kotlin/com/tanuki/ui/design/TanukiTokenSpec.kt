@@ -41,14 +41,14 @@ internal object TanukiSpace {
 /**
  * 圆角阶梯：胶囊、卡片、弹层分别有明确上限。
  *
- * 胶囊用 50% 形成真正的两端半圆；卡片 20dp、弹层 28dp，数值随层级递增。
+ * 胶囊用 50% 形成真正的两端半圆；卡片 16dp、弹层 24dp，数值随层级递增。
  */
 internal object TanukiRadius {
     const val SMALL_DP: Int = 8
     const val CONTROL_DP: Int = 12
-    const val CARD_DP: Int = 20
-    const val SHEET_DP: Int = 28
-    const val CHROME_DP: Int = 28
+    const val CARD_DP: Int = 16
+    const val SHEET_DP: Int = 24
+    const val CHROME_DP: Int = 16
     const val PILL_PERCENT: Int = 50
 
     val values: Map<String, Int> = linkedMapOf(
@@ -100,10 +100,10 @@ internal data class TanukiTypeToken(
 internal object TanukiTypeScale {
     val tokens: List<TanukiTypeToken> = listOf(
         TanukiTypeToken(TanukiTypeRole.Title, TanukiTypeSize.Large, 28, 36, 600, -0.020, TanukiFontToken.System),
-        TanukiTypeToken(TanukiTypeRole.Title, TanukiTypeSize.Medium, 22, 30, 600, -0.015, TanukiFontToken.System),
-        TanukiTypeToken(TanukiTypeRole.Title, TanukiTypeSize.Small, 17, 24, 600, -0.010, TanukiFontToken.System),
-        TanukiTypeToken(TanukiTypeRole.Body, TanukiTypeSize.Large, 17, 26, 400, 0.0, TanukiFontToken.System),
-        TanukiTypeToken(TanukiTypeRole.Body, TanukiTypeSize.Medium, 15, 23, 400, 0.0, TanukiFontToken.System),
+        TanukiTypeToken(TanukiTypeRole.Title, TanukiTypeSize.Medium, 20, 28, 600, 0.0, TanukiFontToken.System),
+        TanukiTypeToken(TanukiTypeRole.Title, TanukiTypeSize.Small, 16, 24, 600, 0.0, TanukiFontToken.System),
+        TanukiTypeToken(TanukiTypeRole.Body, TanukiTypeSize.Large, 16, 24, 400, 0.0, TanukiFontToken.System),
+        TanukiTypeToken(TanukiTypeRole.Body, TanukiTypeSize.Medium, 14, 21, 400, 0.0, TanukiFontToken.System),
         TanukiTypeToken(TanukiTypeRole.Body, TanukiTypeSize.Small, 13, 20, 400, 0.0, TanukiFontToken.System),
         TanukiTypeToken(TanukiTypeRole.Caption, TanukiTypeSize.Large, 13, 18, 500, 0.0, TanukiFontToken.System),
         TanukiTypeToken(TanukiTypeRole.Caption, TanukiTypeSize.Medium, 12, 17, 500, 0.0, TanukiFontToken.System),
@@ -133,27 +133,27 @@ internal data class TanukiMotionToken(
 )
 
 /**
- * 动效令牌：反馈不超过 160ms，结构动画 240–340ms，环境动画约 2.4s。
+ * 动效令牌：反馈不超过 160ms，结构动画 180–240ms，环境动画约 2.4s。
  *
  * 系统开启“移除动画”时，`durationMs()` 统一返回 0，所有令牌都立即完成。
  */
 internal object TanukiMotion {
     const val FEEDBACK_MAX_MS: Int = 160
-    const val STRUCTURAL_MIN_MS: Int = 240
-    const val STRUCTURAL_MAX_MS: Int = 340
+    const val STRUCTURAL_MIN_MS: Int = 180
+    const val STRUCTURAL_MAX_MS: Int = 240
     const val AMBIENT_MS: Int = 2400
 
     // 即时档与语义别名不重复加入历史枚举列表，避免调用方重复统计同一时长档。
     val instant = TanukiMotionToken("instant", 0, TanukiMotionKind.Feedback)
-    val layout = TanukiMotionToken("layout", 240, TanukiMotionKind.Structural)
+    val layout = TanukiMotionToken("layout", 180, TanukiMotionKind.Structural)
     val pressIn = TanukiMotionToken("pressIn", 100, TanukiMotionKind.Feedback)
     val pressOut = TanukiMotionToken("pressOut", 140, TanukiMotionKind.Feedback)
     val toggle = TanukiMotionToken("toggle", 160, TanukiMotionKind.Feedback)
     val sheetDismiss = TanukiMotionToken("sheetDismiss", 240, TanukiMotionKind.Structural)
-    val sheetOpen = TanukiMotionToken("sheetOpen", 280, TanukiMotionKind.Structural)
-    val expand = TanukiMotionToken("expand", 300, TanukiMotionKind.Structural)
-    val page = TanukiMotionToken("page", 320, TanukiMotionKind.Structural)
-    val pageMax = TanukiMotionToken("pageMax", 340, TanukiMotionKind.Structural)
+    val sheetOpen = TanukiMotionToken("sheetOpen", 240, TanukiMotionKind.Structural)
+    val expand = TanukiMotionToken("expand", 240, TanukiMotionKind.Structural)
+    val page = TanukiMotionToken("page", 180, TanukiMotionKind.Structural)
+    val pageMax = TanukiMotionToken("pageMax", 240, TanukiMotionKind.Structural)
     val ambientPulse = TanukiMotionToken("ambientPulse", AMBIENT_MS, TanukiMotionKind.Ambient)
     val ambientShimmer = TanukiMotionToken("ambientShimmer", AMBIENT_MS, TanukiMotionKind.Ambient)
 
@@ -213,17 +213,17 @@ internal object TanukiElevation {
     val pill = TanukiLayerSpec(
         layer = TanukiSurfaceLayer.Pill,
         zIndex = 2f,
-        shadowDp = 6,
-        shadowAlpha = 0.10,
-        fillAlpha = 0.78,
+        shadowDp = 2,
+        shadowAlpha = 0.06,
+        fillAlpha = 0.94,
         blurEnabled = true,
         blurRadiusDp = 8,
     )
     val sheet = TanukiLayerSpec(
         layer = TanukiSurfaceLayer.Sheet,
         zIndex = 3f,
-        shadowDp = 18,
-        shadowAlpha = 0.18,
+        shadowDp = 8,
+        shadowAlpha = 0.10,
         fillAlpha = 1.0,
         blurEnabled = false,
         blurRadiusDp = 0,
@@ -231,11 +231,11 @@ internal object TanukiElevation {
     val chrome = TanukiLayerSpec(
         layer = TanukiSurfaceLayer.Chrome,
         zIndex = 4f,
-        shadowDp = 14,
-        shadowAlpha = 0.14,
-        fillAlpha = 0.86,
+        shadowDp = 2,
+        shadowAlpha = 0.06,
+        fillAlpha = 0.96,
         blurEnabled = true,
-        blurRadiusDp = 16,
+        blurRadiusDp = 8,
     )
 
     val all: List<TanukiLayerSpec> = listOf(card, pill, sheet, chrome)

@@ -217,8 +217,8 @@ class UserStopStateTest {
         var retry: FailureRetry? = null
         val commands = mutableListOf<String>()
         val callbacks = TanukiUiCallbacks(command = { commands += it }, install = {}, checkUpdates = {}, importFiles = {},
-            measureStorage = {}, toggleLegacy = {}, toggleBlob = {}, showNotices = {}, updateWebView = {},
-            webViewSettings = {}, appSettings = {}, notifications = {}, connectDsh = {}, retryFailure = { retry = it })
+            measureStorage = {}, showNotices = {}, updateWebView = {},
+            webViewSettings = {}, appSettings = {}, notifications = {}, retryFailure = { retry = it })
         performFailureAction(shown, shown.primaryAction.kind, callbacks, {}, {})
         assertEquals(FailureRetry("STOP"), retry)
         assertTrue(commands.isEmpty())

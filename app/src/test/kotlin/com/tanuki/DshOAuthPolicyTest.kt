@@ -29,10 +29,9 @@ class DshOAuthPolicyTest {
         }
     }
 
-    @Test fun officialAuthorizationQueryIsOpaqueAndAsyncPopupOutlivesHostInitialization() {
+    @Test fun officialAuthorizationRequiresExactOriginAndAllowsOpaqueQuery() {
         assertTrue(DshOAuth.isAuthorization(authorization))
         assertTrue(DshOAuth.isAuthorization("https://platform.deepseek.com/dsh/authorize?opaque=fixture"))
-        assertTrue(DshOAuth.POPUP_WAIT_MILLIS > 30_000L)
         listOf("http://platform.deepseek.com/dsh/authorize", "https://elsewhere.example/dsh/authorize",
             "https://platform.deepseek.com/dsh/authorize/", authorization.replace("https://", "https://synthetic-user" + '@'),
             "$authorization#fragment", "https://platform.deepseek.com:444/dsh/authorize").forEach {

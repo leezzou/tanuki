@@ -21,7 +21,7 @@ import com.tanuki.ui.design.TanukiPillButton
 import com.tanuki.ui.design.TanukiPillButtonTone
 
 @Composable
-internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->Unit,onOpenStorage:()->Unit={}) {
+internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->Unit,onOpenStorage:()->Unit={},onOpenHosts:()->Unit={}) {
     val s=model.snapshot
     val comp=model.components
     val toolsPassed=model.tools.passed && model.tools.ubuntuMarker.startsWith("${comp.ubuntuVersion} ") && comp.nodeInstalled
@@ -33,12 +33,16 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
     if (!showSteps) {
         val journey = rememberSetupJourney(s, comp, model.tools)
         val report = model.onboarding?.device?.let { com.tanuki.onboarding.OnboardingEnvironment.evaluate(it) }
-        SetupJourneyContent(journey, s, canPrepare = report?.canContinue != false,
-            onPrepare = c.onboardingPrepare,
-            onCommand = { if (it == "OPEN_COMPONENTS") showSteps = true else c.command(it) },
-            onCancel = c.onboardingCancelPrepare, onOpenChat = openDsh,
-            webViewSupported = model.support.state != com.tanuki.web.WebViewSupportState.UPDATE_REQUIRED,
-            conversationReady = model.cookieReady)
+        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("这台手机", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                SetupJourneyContent(journey, s, canPrepare = report?.canContinue != false,
+                    onPrepare = c.onboardingPrepare,
+                    onCommand = { if (it == "OPEN_COMPONENTS") showSteps = true else c.command(it) },
+                    onCancel = c.onboardingCancelPrepare, onOpenChat = openDsh,
+                    conversationReady = model.cookieReady)
+            }
+        }
         if (journey.phase == SetupJourneyPhase.FAILED) s.displayFailure()?.let { failure ->
             failure.primaryAction.takeIf { it.kind != FailureActionKind.RETRY }?.let { action ->
                 TextButton(onClick = {
@@ -58,17 +62,20 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
                 SetupCaption(it.advice ?: "${it.title}：${it.actual}，要求 ${it.requirement}")
             }
         }
-        SetupDependencySummary(comp, model.tools)
-        if (ready) {
-            TextButton(onClick = { showPermissions = !showPermissions }, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text(if (showPermissions) "收起权限说明" else "权限说明")
+        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                ActionRow("远程主机", s.remote.host.takeIf { s.remote.agentConnectionId != null }, onClick = onOpenHosts)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ActionRow("管理对话", "会话、模型与权限", onClick = c.openSessionManager)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ActionRow("组件与下载设置", onClick = { showSteps = true })
+                if (ready) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    ActionRow(if (showPermissions) "收起权限说明" else "权限说明", onClick = { showPermissions = !showPermissions })
+                    if (showPermissions) SandboxGuidance(s)
+                }
             }
-            if (showPermissions) SandboxGuidance(s)
         }
-        TextButton(onClick = { showSteps = true }, modifier = Modifier.heightIn(min = 48.dp)) {
-            Text("组件与下载设置")
-        }
-        if(model.support.state==com.tanuki.web.WebViewSupportState.UPDATE_REQUIRED)WebViewCard(model.support,s.setupIdle,c)
         RecoveryGuidance(s,c)
         RuntimeRecoveryCard(s,c,comp,onOpenStorage)
         DeviceConditionBanner(model.deviceCondition)
@@ -94,7 +101,6 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
         step==3 && !toolsPassed -> 2
         else -> null
     }
-    if(model.support.state==com.tanuki.web.WebViewSupportState.UPDATE_REQUIRED)WebViewCard(model.support,s.setupIdle,c)
     SetupGuide(steps,step,onStep={step=it},busy=s.setupBusy,
         isReady=ready,
         onOpenDsh={if(s.service!=ServiceState.RUNNING)c.command("START");openDsh()}) {

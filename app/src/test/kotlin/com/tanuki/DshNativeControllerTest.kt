@@ -2,7 +2,6 @@ package com.tanuki
 
 import com.tanuki.ui.DshNativeController
 import com.tanuki.web.ChatNotificationDecision
-import com.tanuki.web.ChatNotificationRoute
 import com.tanuki.web.ChatNotificationTargetPolicy
 import com.tanuki.web.DshMessage
 import com.tanuki.web.DshMessageRole
@@ -57,7 +56,7 @@ class DshNativeControllerTest {
         assertEquals(listOf("message-B"), state.messages.map { it.text })
     }
 
-    @Test fun nativeListFailureLeavesControllerUnavailableForOfficialFallback() {
+    @Test fun nativeListFailureEndsNotificationRequestWithoutAutomaticRetry() {
         val source = FakeSource(listOf(session("A")), failSessions = true)
         val controller = controller(source)
         controller.openSession("B")
@@ -66,6 +65,20 @@ class DshNativeControllerTest {
         }
         assertNull(state.selectedId)
         assertTrue(state.unavailableReason!!.contains("DSH 接口"))
+        assertEquals(ChatNotificationDecision.FAILED,
+            ChatNotificationTargetPolicy.decide("B", state.selectedId, state.loading, true, true))
+        // 再次明确点击通知时，旧失败状态不拦截新请求。
+        assertEquals(ChatNotificationDecision.REQUEST_NATIVE,
+            ChatNotificationTargetPolicy.decide("B", state.selectedId, state.loading, true, false))
+    }
+
+    @Test fun pendingNotificationWaitsDuringLoadingAndStopsOnSelectionChange() {
+        assertEquals(ChatNotificationDecision.WAIT_FOR_NATIVE,
+            ChatNotificationTargetPolicy.decide("A", "B", true, false, true))
+        assertEquals(ChatNotificationDecision.FAILED,
+            ChatNotificationTargetPolicy.decide("A", "B", false, false, true))
+        assertEquals(ChatNotificationDecision.FAILED,
+            ChatNotificationTargetPolicy.decide("A", "A", false, true, true))
     }
 
     @Test fun notificationDecisionForSelectedSessionForcesReloadBeforeConsuming() {
@@ -81,7 +94,7 @@ class DshNativeControllerTest {
         assertEquals(
             ChatNotificationDecision.REQUEST_NATIVE,
             ChatNotificationTargetPolicy.decide(
-                "A", ChatNotificationRoute.NATIVE, before.selectedId, before.loading,
+                "A", before.selectedId, before.loading,
                 nativeUnavailable = false, nativeRequestIssued = requestIssued
             )
         )
@@ -96,7 +109,7 @@ class DshNativeControllerTest {
         assertEquals(
             ChatNotificationDecision.CONSUMED,
             ChatNotificationTargetPolicy.decide(
-                "A", ChatNotificationRoute.NATIVE, after.selectedId, after.loading,
+                "A", after.selectedId, after.loading,
                 nativeUnavailable = false, nativeRequestIssued = requestIssued
             )
         )

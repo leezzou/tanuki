@@ -10,17 +10,18 @@ import org.junit.Test
 
 /** 使用真实 Compose 时间采样锁定方向、时长和即时终态；不冒充设备渲染。 */
 class TanukiPageTransitionsTest {
-    @Test fun everyPeerDestinationPairOnlyFadesFor160ms() {
-        for (from in 0..3) for (to in 0..3) if (from != to) {
+    @Test fun everyPeerDestinationPairOnlyFadesFor180ms() {
+        val drawerPages = listOf(0, 2, 3, 4)
+        for (from in drawerPages) for (to in drawerPages) if (from != to) {
             val navigation = tanukiPageNavigation(TanukiPageRoute(from), TanukiPageRoute(to))
             assertEquals(TanukiPageNavigation.Peer, navigation)
             for (direction in LayoutDirection.entries) {
                 val policy = tanukiPageMotion(navigation, false, direction)
-                assertEquals(160, policy.durationMs)
+                assertEquals(180, policy.durationMs)
                 assertEquals(TanukiMotionEasing.standard, policy.spec.easing)
                 val animation = animation(policy)
-                assertEquals(160_000_000L, animation.durationNanos)
-                for (millis in 0..160 step 8) {
+                assertEquals(180_000_000L, animation.durationNanos)
+                for (millis in 0..180 step 8) {
                     val progress = animation.getValueFromNanos(millis * 1_000_000L)
                     assertEquals(0f, policy.offsetDp(progress), 0f)
                     assertTrue(policy.alpha(progress) in 0f..1f)
@@ -35,15 +36,15 @@ class TanukiPageTransitionsTest {
         for (direction in LayoutDirection.entries) {
             val forward = tanukiPageMotion(TanukiPageNavigation.Forward, false, direction)
             val back = tanukiPageMotion(TanukiPageNavigation.Back, false, direction)
-            assertEquals(320, forward.durationMs)
-            assertEquals(240, back.durationMs)
+            assertEquals(180, forward.durationMs)
+            assertEquals(180, back.durationMs)
             assertEquals(TanukiMotionEasing.enter, forward.spec.easing)
             assertEquals(TanukiMotionEasing.exit, back.spec.easing)
-            assertEquals(if (direction == LayoutDirection.Ltr) 16f else -16f, forward.offsetDp(0f), 0f)
+            assertEquals(if (direction == LayoutDirection.Ltr) 8f else -8f, forward.offsetDp(0f), 0f)
             assertEquals(-forward.offsetDp(0f), back.offsetDp(0f), 0f)
             for (policy in listOf(forward, back)) {
                 val animation = animation(policy)
-                var lastDistance = 16f
+                var lastDistance = 8f
                 for (millis in 0..policy.durationMs step 8) {
                     val distance = kotlin.math.abs(policy.offsetDp(animation.getValueFromNanos(millis * 1_000_000L)))
                     assertTrue("位移不能反弹或越过目标", distance <= lastDistance + .0001f)
@@ -77,15 +78,24 @@ class TanukiPageTransitionsTest {
         }
     }
 
+    @Test fun chatOpensDrawerDestinationsAndReceivesTheirBackNavigation() {
+        val chat = TanukiPageRoute(1)
+        for (target in listOf(0, 2, 3, 4)) {
+            val page = TanukiPageRoute(target)
+            assertEquals(TanukiPageNavigation.Forward, tanukiPageNavigation(chat, page))
+            assertEquals(TanukiPageNavigation.Back, tanukiPageNavigation(page, chat))
+        }
+    }
+
     @Test fun settingsDepthDoesNotInventANavigationStack() {
         val home = TanukiPageRoute(0)
         val settings = TanukiPageRoute(4)
         val remote = TanukiPageRoute(4, "远程主机")
         val storage = TanukiPageRoute(4, "存储与空间")
-        assertEquals(TanukiPageNavigation.Forward, tanukiPageNavigation(home, settings))
+        assertEquals(TanukiPageNavigation.Peer, tanukiPageNavigation(home, settings))
         assertEquals(TanukiPageNavigation.Forward, tanukiPageNavigation(settings, remote))
         assertEquals(TanukiPageNavigation.Back, tanukiPageNavigation(remote, settings))
-        assertEquals(TanukiPageNavigation.Back, tanukiPageNavigation(settings, home))
+        assertEquals(TanukiPageNavigation.Peer, tanukiPageNavigation(settings, home))
         assertEquals(TanukiPageNavigation.Back, tanukiPageNavigation(storage, TanukiPageRoute(2)))
         assertEquals(TanukiPageNavigation.Peer, tanukiPageNavigation(remote, storage))
         assertEquals(TanukiPageNavigation.Instant, tanukiPageNavigation(remote, remote))

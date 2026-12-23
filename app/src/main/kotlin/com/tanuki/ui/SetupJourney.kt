@@ -37,15 +37,14 @@ internal fun SetupJourneyContent(
     onCommand: (String) -> Unit,
     onCancel: () -> Unit,
     onOpenChat: () -> Unit,
-    webViewSupported: Boolean = true,
     conversationReady: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
     val progress = journey.progress
     var enterAfterStart by remember { mutableStateOf(false) }
     // 只有本页用户主动启动才自动进入；离页后该意图丢弃，不劫持之后的导航。
-    LaunchedEffect(journey.phase, conversationReady, webViewSupported, enterAfterStart) {
-        if (enterAfterStart && journey.phase == SetupJourneyPhase.RUNNING && conversationReady && webViewSupported) {
+    LaunchedEffect(journey.phase, conversationReady, enterAfterStart) {
+        if (enterAfterStart && journey.phase == SetupJourneyPhase.RUNNING && conversationReady) {
             enterAfterStart = false
             onOpenChat()
         } else if (journey.phase in setOf(SetupJourneyPhase.FAILED, SetupJourneyPhase.CANCELLED, SetupJourneyPhase.RECOVERY)) {
@@ -53,15 +52,14 @@ internal fun SetupJourneyContent(
         }
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(journey.title, style = MaterialTheme.typography.headlineMedium,
+        Text(journey.title, style = MaterialTheme.typography.titleLarge,
             color = if (journey.phase == SetupJourneyPhase.FAILED) colors.error else colors.onSurface,
             modifier = Modifier.semantics { heading() })
-        Text(journey.detail, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
         if (journey.phase == SetupJourneyPhase.PREPARE) {
-            Text("需要联网下载组件，建议使用 Wi-Fi，并预留 4 GB 空间。首次准备耗时取决于网络和手机性能。",
-                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-            Text("开始时会请求通知权限，用于显示后台进度；拒绝后仍可继续。浏览手机文件时才会请求文件权限。",
-                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            Text("联网下载运行组件，建议使用 Wi-Fi 并预留 4 GB。", style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurfaceVariant)
+        } else if (journey.phase != SetupJourneyPhase.RUNNING && journey.command != "START") {
+            Text(journey.detail, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         }
         if (progress?.active == true) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -81,7 +79,7 @@ internal fun SetupJourneyContent(
                 }
                 progress.quietWarning?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.error) }
             }
-            Text("可以离开此页，准备会继续；回来后会显示当前状态。", style = MaterialTheme.typography.bodySmall,
+            Text("可在后台继续。", style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant)
             if (progress.canCancel) TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("停止准备")
@@ -101,9 +99,8 @@ internal fun SetupJourneyContent(
                 },
                 enabled = (journey.phase !in setOf(SetupJourneyPhase.PREPARE, SetupJourneyPhase.CANCELLED, SetupJourneyPhase.FAILED) ||
                     journey.command != null || canPrepare) &&
-                    (webViewSupported || (journey.command != "START" && journey.phase != SetupJourneyPhase.RUNNING)) &&
                     (journey.phase != SetupJourneyPhase.RUNNING || conversationReady),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text(when {
                 journey.phase == SetupJourneyPhase.RUNNING && !conversationReady -> "等待对话连接"
                 journey.command == "START" -> "启动并进入对话"

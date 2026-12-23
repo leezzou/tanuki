@@ -66,7 +66,7 @@ class ChatNotifier(private val context: Context) {
         ensureChannel()
         val title = ChatNotificationCopy.title(event.type)
         val text = ChatNotificationCopy.text(event.type)
-        val target = ChatNotificationRouting.child(event.sessionId)
+        val target = ChatNotificationRouting.child(event.sessionId, event.hostId)
         manager.notify(target.tag, target.id, childNotification(target, event.sessionId, title, text))
         // 摘要静默跟随；子通知独立发声，重复事件由策略层拦截。
         val summary = ChatNotificationRouting.summary()

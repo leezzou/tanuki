@@ -995,6 +995,70 @@ class RemoteWizardTest {
     }
 
     @Test
+    fun activeCopyEditsOnlyItsSourceWhenTwoProfilesShareAnEndpoint() = runBlocking {
+        val fixture = Fixture()
+        val store = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+        val value = config(auth = RemoteAuthType.PASSWORD, password = "synthetic-a")
+        val first = store.save("电脑 A", value)
+        val second = store.save("电脑 B", value.copy(password = "synthetic-b"))
+        store.activate(first.id)
+        fixture.storage.trustFingerprint(value.host, 22, "SHA256:staged")
+        val controller = controller(fixture, StagedFakeTransport(), profileStore = store)
+        assertTrue(controller.attempt(second.config, true, profileId = second.id) is RemoteAttemptResult.Success)
+        val ui = controller.ui.value
+        assertEquals(first.id, ui.activeProfileId)
+        assertEquals(second.id, ui.sourceProfileId)
+        controller.saveProfile("电脑 B", requireNotNull(ui.saved).copy(password = "synthetic-c"), ui.sourceProfileId, false)
+        assertEquals("synthetic-a", store.load(first.id)?.config?.password)
+        assertEquals("synthetic-c", store.load(second.id)?.config?.password)
+        assertTrue(controller.attempt(value.copy(host = ""), false) is RemoteAttemptResult.Failure)
+        assertNull(controller.ui.value.attemptProfileId)
+        assertEquals(second.id, controller.ui.value.sourceProfileId)
+    }
+
+    @Test
+    fun pendingFingerprintBlocksDeletionUntilCancelled() = runBlocking {
+        val fixture = Fixture()
+        val store = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+        val profile = store.save("电脑", config())
+        val transport = StagedFakeTransport()
+        val controller = controller(fixture, transport, profileStore = store)
+        assertTrue(controller.attempt(profile.config, true, profileId = profile.id) is RemoteAttemptResult.HostKeyConfirmation)
+        controller.deleteProfile(profile.id)
+        assertNotNull(store.load(profile.id))
+        assertNotNull(controller.ui.value.pendingFingerprint)
+        controller.cancelHostKey()
+        controller.deleteProfile(profile.id)
+        assertNull(store.load(profile.id))
+        assertTrue(controller.confirmHostKeyNow() is RemoteAttemptResult.Failure)
+        assertEquals(0, transport.openCalls)
+        assertNull(fixture.storage.load())
+    }
+
+    @Test
+    fun deletingProfileAfterFailedWizardTestDropsOnlyItsRetry() = runBlocking {
+        val fixture = Fixture()
+        val store = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+        val first = store.save("电脑 A", config())
+        val second = store.save("电脑 B", config(host = "b.example.test"))
+        fixture.storage.save(second.config, second.id)
+        fixture.storage.trustFingerprint(first.config.host, 22, "SHA256:staged")
+        val controller = controller(fixture, StagedFakeTransport(openError = IOException("Auth fail")), profileStore = store)
+        assertTrue(controller.test(first.config, first.id))
+        assertEquals(first.id, controller.ui.value.attemptProfileId)
+        assertNotNull(controller.ui.value.failure)
+        controller.deleteProfile(first.id)
+        val ui = controller.ui.value
+        assertNull(ui.attemptConfig)
+        assertNull(ui.attemptProfileId)
+        assertNull(ui.failure)
+        assertNull(ui.stage)
+        assertTrue(ui.completedStages.isEmpty())
+        assertEquals(second.id, ui.sourceProfileId)
+        assertEquals(second.config.host, ui.saved?.host)
+    }
+
+    @Test
     fun deletingOneOfTwoProfilesWithSameServiceKeepsActiveCopyOfOther() = runBlocking {
         val fixture = Fixture()
         val profileStore = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
@@ -1075,6 +1139,7 @@ class RemoteWizardTest {
         withTimeout(5_000) {
             while (restarted.ui.value.saved == null) delay(10)
         }
+        assertEquals(profile.id, restarted.ui.value.sourceProfileId)
         restarted.connect(restarted.ui.value.saved!!)
         withTimeout(5_000) {
             while (restartedMachine.status.phase != RemotePhase.REMOTE) delay(10)
@@ -1143,7 +1208,7 @@ class RemoteWizardTest {
     }
 
     @Test
-    fun legacyActiveCopyWithoutSourceClearsForSameHostDifferentAccount() = runBlocking {
+    fun manualConnectionKeepsOwnCredentialsWhenMatchingProfileIsDeleted() = runBlocking {
         val fixture = Fixture()
         val profileStore = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
         val tunnel = FakeTunnel(45678)
@@ -1169,20 +1234,22 @@ class RemoteWizardTest {
             "bob",
             config(host = "a.example.test", user = "bob", auth = RemoteAuthType.PASSWORD, password = "bob-secret")
         )
-        assertTrue(controller.attempt(alice.config, keepTunnel = true, profileId = alice.id) is RemoteAttemptResult.Success)
-
-        // 模拟从旧版本升级：活动副本存在，但没有 sourceProfileId。
-        fixture.storage.save(alice.config)
+        // 手工连接与命名连接指向同一服务，二者凭据独立。
+        val manual = alice.config.copy(password = "manual-secret")
+        assertTrue(controller.attempt(manual, keepTunnel = true) is RemoteAttemptResult.Success)
         assertNull(fixture.storage.sourceProfileId())
 
         controller.deleteProfile(alice.id)
         withTimeout(5_000) {
             while (controller.ui.value.profiles.any { it.id == alice.id }) delay(10)
         }
-        assertNull("同主机不同账号不能阻止删除方清理自己的活动凭据", fixture.storage.load())
-        assertNull(controller.ui.value.saved)
+        val persisted = requireNotNull(fixture.storage.load())
+        assertEquals(manual.host, persisted.host)
+        assertEquals(manual.user, persisted.user)
+        assertEquals(manual.password, persisted.password)
+        assertNull(controller.ui.value.sourceProfileId)
+        assertEquals(manual, controller.ui.value.saved)
         assertFalse(tunnel.closed)
-        // bob 仍共享同一主机密钥信任，但 alice 的凭据副本已被清理。
         assertNotNull(fixture.storage.knownFingerprint("a.example.test", 22))
         assertTrue(controller.ui.value.profiles.any { it.name == "bob" })
     }
@@ -1501,7 +1568,8 @@ class RemoteWizardTest {
         fixture: Fixture,
         transport: StagedFakeTransport,
         machine: RemoteHostMachine = RemoteHostMachine(),
-        probeResult: Boolean = true
+        probeResult: Boolean = true,
+        profileStore: RemoteHostProfileStore? = null
     ): RemoteHostController {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         scopes += scope
@@ -1510,7 +1578,8 @@ class RemoteWizardTest {
             transport = transport,
             scope = scope,
             machine = machine,
-            httpProbe = { probeResult }
+            httpProbe = { probeResult },
+            profileStore = profileStore
         )
     }
 

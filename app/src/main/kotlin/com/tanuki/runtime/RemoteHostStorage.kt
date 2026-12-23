@@ -229,7 +229,7 @@ class RemoteHostStorage(
         }
     }
 
-    /** 生成当前活动配置副本的 profile ID；旧版本可能没有记录。 */
+    /** 生成当前活动配置副本的 profile ID，手动连接没有来源 ID。 */
     fun sourceProfileId(): String? = config.getString(KEY_SOURCE_PROFILE)
 
     fun clear() {

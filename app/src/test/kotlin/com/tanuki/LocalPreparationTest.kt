@@ -37,6 +37,17 @@ class LocalPreparationTest {
     private val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 synthetic-hash", 123)
     private val ready = Snapshot(environment = EnvironmentState.READY)
 
+    @Test fun remoteSessionsCannotEnterLocalChatFromGuide() {
+        val running = ready.copy(service = ServiceState.RUNNING, webHealthy = true)
+        for (phase in RemotePhase.entries) {
+            val expected = if (phase == RemotePhase.LOCAL || phase == RemotePhase.FALLBACK)
+                LocalPreparationAction.OPEN_CHAT else LocalPreparationAction.BUSY
+            assertEquals(expected, localPreparationAction(running.copy(remote = RemoteHostStatus(phase = phase)), components, tools))
+        }
+        val pending = running.copy(remote = RemoteHostStatus(agentConnectionId = 2))
+        assertEquals(LocalPreparationAction.BUSY, localPreparationAction(pending, components, tools))
+    }
+
     @Test fun ubuntuReadyAloneCannotStartOrOpenChat() {
         assertEquals(LocalPreparationAction.INITIALIZE,
             localPreparationAction(ready, ComponentInventory(ubuntuInstalled = true), tools))

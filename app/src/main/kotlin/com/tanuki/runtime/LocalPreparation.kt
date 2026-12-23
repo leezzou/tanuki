@@ -5,8 +5,12 @@ import org.json.JSONObject
 /** 引导点击时重新决定动作，不以页面曾经显示 READY 作为安装或导航依据。 */
 enum class LocalPreparationAction { BUSY, INITIALIZE, TOOLS, START, HEALTH, OPEN_CHAT, RECOVERY }
 
+/** 建连过程中没有连接 ID，也不能把当前主机当成手机。 */
+internal val RemoteHostStatus.usingPhone: Boolean
+    get() = agentConnectionId == null && (phase == RemotePhase.LOCAL || phase == RemotePhase.FALLBACK)
+
 fun localPreparationAction(snapshot: Snapshot, components: ComponentInventory, tools: RequiredToolsStatus): LocalPreparationAction {
-    if (snapshot.operationActive) return LocalPreparationAction.BUSY
+    if (!snapshot.remote.usingPhone || snapshot.operationActive) return LocalPreparationAction.BUSY
     if (snapshot.update == UpdateState.RECOVERY_REQUIRED) return LocalPreparationAction.RECOVERY
     val installed = components.ubuntuInstalled && components.nodeInstalled && components.dshInstalled &&
         snapshot.environment == EnvironmentState.READY

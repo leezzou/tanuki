@@ -92,7 +92,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         expected.sha256==actual.sha256 && expected.filename==actual.filename
     fun installedUbuntuVersion():String?=RuntimeCatalog.ubuntuFromMarker(File(paths.root,".base-verified").takeIf { it.isFile }?.readText())?.version
     fun installedNodeVersion():String? {
-        val root=if(File(paths.node,"bin/node").isFile)paths.node else File(paths.root,"opt/node")
+        val root=paths.node
         if(!File(root,"bin/node").isFile)return null
         val marker=File(root,".component-version")
         val version=if(marker.isFile)marker.readText().trim() else paths.metadata().optString("node",RuntimeManager.NODE)
@@ -127,12 +127,9 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     }
     private data class SourceChoice(val mode:String,val id:String)
     private fun preferences() = runCatching { JSONObject(paths.read("download-sources.json") ?: "{}") }.getOrDefault(JSONObject())
-    /** Legacy files store a bare source id; without a stored mode the component is automatic. */
     private fun choice(component:RuntimeComponent):SourceChoice {
-        val stored=preferences().opt(component.name)
-        val id=when(stored) { is JSONObject->stored.optString("id"); is String->stored; else->"" }
-        val mode=if(stored is JSONObject && stored.optString("mode")==MANUAL)MANUAL else AUTO
-        return SourceChoice(mode,id)
+        val stored = preferences().optJSONObject(component.name) ?: return SourceChoice(AUTO, "")
+        return SourceChoice(if (stored.optString("mode") == MANUAL) MANUAL else AUTO, stored.optString("id"))
     }
     @Synchronized private fun persist(component:RuntimeComponent,choice:SourceChoice) {
         paths.atomic("download-sources.json",preferences().put(component.name,
@@ -247,7 +244,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val installedDshVersions=DshVersions.installedVersions(paths.engines)
         val inventory=ComponentInventory(
             File(paths.root,".base-verified").isFile,
-            File(paths.node,"bin/node").isFile || File(paths.root,"opt/node/bin/node").isFile,
+            File(paths.node,"bin/node").isFile,
             engine!=null && version in installedDshVersions,
             sourceFor(RuntimeComponent.UBUNTU).id,sourceFor(RuntimeComponent.NODE).id,
             installedDshVersions,installedUbuntuVersion() ?: "未知镜像",installedNodeVersion() ?: "未安装",
@@ -275,18 +272,10 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         }
     }
     private fun remove(file: File) { owned(file); RuntimeManager.deleteTree(file) }
-    fun migrateLegacyLayers() {
-        check(!manager.hasLiveChild) { "请先停止 DSH 再迁移组件" }
-        for((legacy,destination) in listOf(File(paths.root,"opt/node") to paths.node,File(paths.root,"opt/pnpm") to paths.pnpm)) {
-            owned(legacy);owned(destination)
-            if(!legacy.exists())continue
-            if(destination.isDirectory && destination.listFiles()?.isEmpty()==true)check(destination.delete())
-            if(!destination.exists()) {
-                check(legacy.renameTo(destination)) { "无法迁移 ${destination.name}，原目录已保留" }
-                manager.event("${destination.name} 已迁移至独立组件目录")
-            }
-        }
-        refresh(false)
+    private fun checkToolPaths() {
+        check(!manager.hasLiveChild) { "请先停止正在运行的服务" }
+        owned(paths.node)
+        owned(paths.pnpm)
     }
     /** A journal interrupted before commit restores the old component; committed cleanup is resumable. */
     fun recover() {
@@ -309,7 +298,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             } else {
                 val targets=when(name) {
                     "ubuntu"->listOf(paths.root,paths.stage)
-                    else->listOf(paths.node,paths.pnpm,paths.nodeCache,File(paths.root,"opt/node"),File(paths.root,"opt/pnpm"))
+                    else->listOf(paths.node,paths.pnpm,paths.nodeCache)
                 }
                 targets.forEach(::remove)
             }
@@ -390,7 +379,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         } finally { withContext(NonCancellable) { remove(isolated) } }
     }
     suspend fun ensureNode(force: Boolean = false, preparedTools: RequiredToolsStatus? = null) {
-        migrateLegacyLayers()
+        checkToolPaths()
         // 只有一键准备在持有同一 mutation 时传入刚完成的检查，Ubuntu 更换后标记不匹配则重检。
         val reuseTools = preparedTools?.passedFor(File(paths.root, ".base-verified").takeIf { it.isFile }?.readText().orEmpty()) == true
         if(!force && File(paths.node,"bin/node").isFile)return
@@ -428,7 +417,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val retry = FailureRetry.component(component, force, selected(component).version)
         manager.launchExclusive("component-${component.name.lowercase()}", retry) {
             recover()
-            migrateLegacyLayers()
+            checkToolPaths()
             try {
                 when(component) {
                     RuntimeComponent.NODE -> {
@@ -452,8 +441,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         }
     }
     fun uninstall(component: RuntimeComponent) = manager.launchExclusive("component-uninstall-${component.name.lowercase()}", FailureRetry("${component.name}_UNINSTALL")) {
-        recover();migrateLegacyLayers()
-        val targets=if(component==RuntimeComponent.UBUNTU)listOf(paths.root,paths.stage) else listOf(paths.node,paths.pnpm,paths.nodeCache,File(paths.root,"opt/node"),File(paths.root,"opt/pnpm"))
+        recover();checkToolPaths()
+        val targets=if(component==RuntimeComponent.UBUNTU)listOf(paths.root,paths.stage) else listOf(paths.node,paths.pnpm,paths.nodeCache)
         targets.forEach(::owned)
         manager.phase("正在卸载 ${if(component==RuntimeComponent.UBUNTU)"Ubuntu" else "Node.js"}",EnvironmentState.INSTALLING)
         val journal=JSONObject().put("component",if(component==RuntimeComponent.UBUNTU)"ubuntu" else "node").put("action","uninstall")
@@ -516,8 +505,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                 targetLockVerified=DshVersions.isLockVerified(paths.engines,target),
                 serviceStopped=manager.state.value.service in setOf(ServiceState.STOPPED,ServiceState.FAILED,ServiceState.INTERRUPTED),
                 busy=false,liveChild=manager.hasLiveChild,updateBusy=updateBusy())
-            check(installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
-                (File(paths.node,"bin/node").isFile || File(paths.root,"opt/node/bin/node").isFile)) {
+            check(installedUbuntuVersion()!=null && installedNodeVersion()!=null) {
                 "请先安装 Ubuntu 和 Node.js，再切换 DSH 版本"
             }
             // 目标可能是在较新 Node 下安装的备用程序；当前 Node 降级后必须在这里拒绝，

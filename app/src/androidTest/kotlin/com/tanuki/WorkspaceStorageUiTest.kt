@@ -128,7 +128,7 @@ class WorkspaceStorageUiTest {
         val activity = launch()
         val previous = runtime.workspaceStorage.state.value.limitBytes
         try {
-            click("设置")
+            openFromChatDrawer("设置", ::nodes)
             click("存储与空间")
             click("调整容量预算")
             click("自定容量上限")

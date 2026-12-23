@@ -136,20 +136,15 @@ class BrowserWorkspacePresentationTest {
         }
     }
     private fun openPage(browser: AgentBrowserController, url: String) {
-        click("浏览器"); input(url); click("前往")
+        openFromChatDrawer("浏览器", ::nodes); input(url); click("前往")
         await { !browser.state.value.loading && browser.state.value.title == "Browser laboratory" }
         find("Browser laboratory")
     }
-    @Test fun navigationControlTogglesFromEveryPageWithoutSwitchingOrReloading() = fixture { _, browser, server ->
+    @Test fun browserControlTogglesWithoutReloadAndDoesNotFollowChat() = fixture { _, browser, server ->
         openPage(browser, server.base + "/")
         ui { browser.grantConnection() }
         val view = browser.webView; val origin = js(browser, "performance.timeOrigin")
         js(browser, "document.querySelector('#draft').value='control draft';true")
-        fun selected(label: String) = nodes().filter { it.text?.toString() == label }.any { candidate ->
-            var node: AccessibilityNodeInfo? = candidate; var value = false
-            while (node != null && node.refresh()) { value = value || node.isSelected; node = node.parent }
-            value
-        }
         fun tapControl() {
             val r = Rect().also(find("浏览器控制")::getBoundsInScreen)
             val down = SystemClock.uptimeMillis()
@@ -159,19 +154,19 @@ class BrowserWorkspacePresentationTest {
                 SystemClock.sleep(60)
             }
         }
-        click("工作台"); await { !browser.state.value.visible }
-        assertTrue(selected("工作台")); find("浏览器控制")
+        val top = Rect().also(find("网址输入框")::getBoundsInScreen)
         tapControl(); await { browser.state.value.authorizedClient == null }
-        assertFalse(browser.library.state.value.aiControlEnabled); assertTrue(selected("工作台"))
+        assertFalse(browser.library.state.value.aiControlEnabled); assertTrue(browser.state.value.visible)
+        assertEquals("权限切换应保留地址栏尺寸", top, Rect().also(find("网址输入框")::getBoundsInScreen))
         tapControl(); await { browser.state.value.authorizedClient == browser.connection.clientId }
-        assertTrue(browser.library.state.value.aiControlEnabled); assertTrue(selected("工作台"))
-        for (page in listOf("文件", "DSH", "浏览器")) {
-            click(page); find("浏览器控制"); assertTrue(selected(page))
-            tapControl(); await { browser.state.value.authorizedClient == null }; assertTrue(selected(page))
-            tapControl(); await { browser.state.value.authorizedClient == browser.connection.clientId }; assertTrue(selected(page))
-            assertTrue(nodes().none { it.text?.toString()?.startsWith("AI 已获浏览器操作权") == true })
-        }
-        assertTrue(nodes().none { it.text?.toString() == "AI 可操作 · 点网页可临时接管" })
+        assertTrue(browser.library.state.value.aiControlEnabled); assertTrue(browser.state.value.visible)
+        click("返回聊天"); await { !browser.state.value.visible }
+        assertFalse("操作权开关只在浏览器内显示", nodes().any {
+            it.contentDescription?.toString() == "浏览器控制" && it.isVisibleToUser
+        })
+        assertEquals(browser.connection.clientId, browser.state.value.authorizedClient)
+        openFromChatDrawer("浏览器", ::nodes); await { browser.state.value.visible }
+        find("浏览器控制")
         assertSame(view, browser.webView); assertEquals(origin, js(browser, "performance.timeOrigin"))
         assertEquals("control draft", js(browser, "document.querySelector('#draft').value"))
         screenshot("navigation-browser-control-ai.png")
@@ -180,7 +175,7 @@ class BrowserWorkspacePresentationTest {
         assertEquals("permission_required", rpc(browser, "back").getJSONObject("error").getString("code"))
         screenshot("navigation-browser-control-human.png")
     }
-    @Test(timeout = 120_000) fun navigationControlTracksRealIdleReturnAndExplicitRevoke() = fixture { _, browser, server ->
+    @Test(timeout = 120_000) fun browserControlTracksRealIdleReturnAndExplicitRevoke() = fixture { _, browser, server ->
         val originalNotice = browser.state.value.notice
         openPage(browser, server.base + "/")
         ui { browser.grantConnection() }
@@ -217,15 +212,15 @@ class BrowserWorkspacePresentationTest {
             click("临时接管")
             await { description() == "你在临时操作，空闲30秒后交回 AI" }
             val human = icon(); assertTrue(changed(ai, human) > ai.width * ai.height / 4)
-            click("工作台"); await { !browser.state.value.visible }
-            // 切到原生玻璃页后真正静待30秒，不再触摸/切页或缩短计时；核对授权、语义与图标。
+            click("返回聊天"); await { !browser.state.value.visible }
+            // 切页后实际等待 30 秒，回到浏览器再核对授权、语义与图标。
             val deadline = SystemClock.elapsedRealtime() + 40_000
             while (browser.state.value.authorizedClient == null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
             assertEquals(browser.connection.clientId, browser.state.value.authorizedClient)
+            assertEquals("30 秒未操作，浏览器权限已交回 AI", browser.state.value.notice)
+            openFromChatDrawer("浏览器", ::nodes); await { browser.state.value.visible }
             await { description() == "AI 可操作浏览器" }
             assertTrue("Robot pixels must return without user input", changed(ai, icon()) < ai.width * ai.height / 50)
-            assertEquals("30 秒未操作，浏览器权限已交回 AI", browser.state.value.notice)
-            click("浏览器"); await { browser.state.value.visible }
             click("浏览器控制"); await { description() == "你在操作，AI 仅可查看" }
             assertNull(browser.state.value.authorizedClient); assertNull(browser.state.value.idleReturnSeconds)
             assertFalse(browser.library.state.value.aiControlEnabled)
@@ -243,7 +238,7 @@ class BrowserWorkspacePresentationTest {
             ui { if (originalNotice == null) browser.dismissNotice() else browser.notify(originalNotice) }
         }
     }
-    @Test fun navigationControlCannotGrantOnPrivateLoginPage() = fixture { _, browser, server ->
+    @Test fun browserControlCannotGrantOnPrivateLoginPage() = fixture { _, browser, server ->
         openPage(browser, server.base + "/")
         ui {
             browser.takeControl()
@@ -255,7 +250,9 @@ class BrowserWorkspacePresentationTest {
         }
         await { !find("浏览器控制").isEnabled }
         find("登录授权页 · AI 不可查看或操作")
-        click("工作台"); assertFalse(find("浏览器控制").isEnabled)
+        click("返回聊天"); await { !browser.state.value.visible }
+        openFromChatDrawer("浏览器", ::nodes); await { browser.state.value.visible }
+        assertFalse(find("浏览器控制").isEnabled)
         val point = Rect().also(find("浏览器控制")::getBoundsInScreen)
         val down = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
@@ -266,24 +263,27 @@ class BrowserWorkspacePresentationTest {
         assertFalse(browser.library.state.value.aiControlEnabled)
         assertEquals("private_page", rpc(browser, "snapshot").getJSONObject("error").getString("code"))
     }
-    @Test fun compactChromeSharesTitleRowAndWebPixelsShowBehindNavigation() = fixture { _, browser, server ->
+    @Test fun compactChromeUsesViewportToItsBottomEdge() = fixture { _, browser, server ->
         ui { browser.library.setAvoidBottomControls(false) }
         openPage(browser, server.base + "/")
         fun bounds(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen)
         val address = bounds(find("网址输入框"))
-        val title = nodes().filter { it.text?.toString() == "浏览器" && it.isVisibleToUser }.minBy { bounds(it).top }
-        assertTrue("Address must share the browser title row", bounds(title).centerY() in address.top..address.bottom)
-        assertTrue("Address follows the title", bounds(title).right <= address.left)
+        val control = bounds(find("浏览器控制"))
+        assertTrue("地址和权限开关应同处顶栏", control.centerY() in address.top..address.bottom)
+        assertTrue("权限开关不可覆盖输入区", control.left >= address.right)
         val back = bounds(find("后退")); val tabs = bounds(find("页面总览"))
         assertTrue("Navigation tools sit below the address", back.top >= address.bottom && tabs.top >= address.bottom)
         val web = browser.webView
         val location = IntArray(2)
         ui { web.getLocationOnScreen(location) }
         assertTrue("Tools stay above the page", back.bottom <= location[1] && tabs.bottom <= location[1])
-        var nav = find("DSH")
-        while (!nav.isClickable) nav = requireNotNull(nav.parent)
-        val bottomTab = bounds(nav)
-        assertTrue("WebView must extend behind floating navigation", location[1] + web.height >= bottomTab.bottom)
+        val close = bounds(find("返回聊天"))
+        assertTrue("返回聊天与地址栏应在同一行", close.centerY() in address.top..address.bottom)
+        val webBottom = location[1] + web.height
+        assertFalse("网页下方不应保留导航栏", nodes().any {
+            it.isVisibleToUser && bounds(it).top >= webBottom &&
+                (it.text?.toString() in setOf("聊天", "文件", "工作台") || it.contentDescription?.toString() in setOf("聊天", "文件", "工作台"))
+        })
         val origin = js(browser, "performance.timeOrigin")
         fun paint(color: String): Bitmap {
             js(browser, "document.documentElement.style.background='$color';document.body.style.background='$color'")
@@ -292,52 +292,43 @@ class BrowserWorkspacePresentationTest {
         }
         val red = paint("rgb(255,32,32)"); val blue = paint("rgb(32,32,255)")
         try {
-            // 同时核验导航前方及背后的真实网页像素，不以DOM存在替代绘制结果。
-            val x = bottomTab.centerX(); val y = bottomTab.top - (2 * context.resources.displayMetrics.density).toInt()
+            // 核验视口底部仍有实际绘制的网页像素。
+            val x = location[0] + web.width / 2; val y = webBottom - (2 * context.resources.displayMetrics.density).toInt()
             assertTrue("Red web pixels paint at the safe viewport bottom", android.graphics.Color.red(red.getPixel(x, y)) - android.graphics.Color.red(blue.getPixel(x, y)) > 25)
             assertTrue("Blue web pixels paint at the safe viewport bottom", android.graphics.Color.blue(blue.getPixel(x, y)) - android.graphics.Color.blue(red.getPixel(x, y)) > 25)
-            val behind = bottomTab.top + (2 * context.resources.displayMetrics.density).toInt()
-            assertTrue("Red web pixels must also show behind navigation", android.graphics.Color.red(red.getPixel(x, behind)) - android.graphics.Color.red(blue.getPixel(x, behind)) > 25)
-            assertTrue("Blue web pixels must also show behind navigation", android.graphics.Color.blue(blue.getPixel(x, behind)) - android.graphics.Color.blue(red.getPixel(x, behind)) > 25)
         } finally { red.recycle(); blue.recycle() }
-        screenshot("browser-compact-overlay.png")
+        screenshot("browser-compact.png")
         click("页面总览"); find("新建页面"); click("返回浏览器")
-        click("设置"); find("返回上一页"); click("返回上一页")
+        click("返回聊天"); openFromChatDrawer("浏览器", ::nodes); find("网址输入框")
         assertSame(web, browser.webView); assertEquals(origin, js(browser, "performance.timeOrigin"))
         click("浏览器进入全屏"); find("浏览器退出全屏"); click("浏览器退出全屏"); find("网址输入框")
         assertSame(web, browser.webView); assertEquals(origin, js(browser, "performance.timeOrigin"))
     }
 
-    @Test fun optionalBottomAvoidanceKeepsFixedControlsClickableWithoutReload() = fixture { _, browser, _ ->
+    @Test fun bottomPageControlsStayClickableWithoutNavigationOrExtraInsets() = fixture { _, browser, _ ->
         FixedBottomControlsFixture.Server().use { server ->
             ui { browser.library.setAvoidBottomControls(false) }
             openPage(browser, server.url)
             val view = browser.webView
             val origin = js(browser, "performance.timeOrigin")
-            val floatingHeight = view.height
-            fun toggleAvoidance() {
-                click("浏览器菜单"); click("浏览器设置"); click("通用")
-                click("避让网页底部控件"); click("返回浏览器"); click("返回浏览器")
-                val painted = CountDownLatch(1)
-                ui { view.postVisualStateCallback(1, object : android.webkit.WebView.VisualStateCallback() {
-                    override fun onComplete(requestId: Long) { painted.countDown() }
-                }) }
-                assertTrue("Resized document must finish drawing", painted.await(10, TimeUnit.SECONDS))
-            }
-            toggleAvoidance()
-            assertTrue(browser.library.state.value.avoidBottomControls)
-            await { view.height < floatingHeight }
+            val initialHeight = view.height
+            click("浏览器菜单"); click("浏览器设置"); click("通用")
+            find("搜索引擎")
+            assertFalse("无底栏时应隐藏避让选项", nodes().any { it.text?.toString() == "避让网页底部控件" })
+            click("返回浏览器"); click("返回浏览器")
+            await { view.height == initialHeight && view.isShown }
+            val painted = CountDownLatch(1)
+            ui { view.postVisualStateCallback(1, object : android.webkit.WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) { painted.countDown() }
+            }) }
+            assertTrue("网页必须恢复绘制", painted.await(10, TimeUnit.SECONDS))
             assertSame(view, browser.webView); assertEquals(origin, js(browser, "performance.timeOrigin"))
             ui { browser.takeControl() }
             instrumentation.waitForIdleSync(); SystemClock.sleep(300)
-            fun browserSelected(): Boolean = nodes().filter { it.text?.toString() == "浏览器" || it.contentDescription?.toString() == "浏览器" }
-                .any { candidate ->
-                    var node: AccessibilityNodeInfo? = candidate
-                    var selected = false
-                    while (node != null) { selected = selected || node.isSelected; node = node.parent }
-                    selected
-                }
-            assertTrue("Browser navigation must be selected before the touch", browserSelected())
+            fun browserSelected(): Boolean = browser.state.value.visible && nodes().any {
+                it.isVisibleToUser && it.contentDescription?.toString() == "网址输入框"
+            }
+            assertTrue("触摸前应显示浏览器", browserSelected())
             screenshot("browser-fixed-bottom-before.png")
             for ((id, event) in listOf("fixed-send" to "send", "fixed-more" to "more", "fixed-input" to "focus")) {
                 val geometry = js(browser, "(()=>{const r=document.getElementById('$id').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,w:innerWidth,h:innerHeight}})()") as JSONObject
@@ -358,22 +349,23 @@ class BrowserWorkspacePresentationTest {
                 val selected = browserSelected()
                 assertTrue("Fixed-bottom $id must receive its center touch ($x,$y), event=$count, browserSelected=$selected", count == 1 && selected)
             }
-            toggleAvoidance()
-            assertFalse(browser.library.state.value.avoidBottomControls)
-            await { view.height == floatingHeight }
+            // 兼容旧版已开启避让的用户，无底栏时不能缩小可见区域。
+            ui { browser.library.setAvoidBottomControls(true) }
+            instrumentation.waitForIdleSync()
+            assertEquals(initialHeight, view.height)
             assertSame(view, browser.webView); assertEquals(origin, js(browser, "performance.timeOrigin"))
             assertEquals(1, (js(browser, "window.__fixedBottomEvents.send") as Number).toInt())
         }
     }
 
-    @Test fun revokedAiKeepsDshBrowserEntryAndUserPageVisible() = fixture { _, browser, server ->
+    @Test fun revokedAiKeepsBrowserEntryAndUserPageVisible() = fixture { _, browser, server ->
         openPage(browser, server.base + "/")
         if (browser.state.value.authorizedClient == null) click("浏览器控制")
         val view = browser.webView
         val epoch = js(browser, "performance.timeOrigin")
         js(browser, "document.querySelector('#draft').value='human draft';true")
         click("浏览器控制")
-        click("DSH"); find("浏览器控制"); assertNull(browser.state.value.authorizedClient); click("浏览器")
+        click("返回聊天"); await { !browser.state.value.visible }; assertNull(browser.state.value.authorizedClient); openFromChatDrawer("浏览器", ::nodes)
         find("Browser laboratory")
         assertSame(view, browser.webView)
         assertEquals(epoch, js(browser, "performance.timeOrigin"))
@@ -420,14 +412,14 @@ class BrowserWorkspacePresentationTest {
         touchPage(); click("临时接管"); assertTrue(browser.library.state.value.aiControlEnabled)
         assertNotNull(browser.state.value.idleReturnSeconds)
         click("浏览器控制"); click("浏览器控制"); assertFalse(browser.library.state.value.aiControlEnabled)
-        click("文件"); click("浏览器"); assertNull(browser.state.value.authorizedClient)
+        click("返回聊天"); openFromChatDrawer("文件", ::nodes); click("返回聊天"); openFromChatDrawer("浏览器", ::nodes); assertNull(browser.state.value.authorizedClient)
         click("浏览器控制"); assertTrue(browser.library.state.value.aiControlEnabled)
         val view = browser.webView
         val time = js(browser, "performance.timeOrigin")
         js(browser, "document.querySelector('#draft').value='keep draft';window.__probeTick=0;setInterval(()=>window.__probeTick++,200);true")
-        click("DSH"); assertTrue(rpc(browser, "snapshot").getJSONObject("result").getString("text").contains("Browser laboratory"))
+        click("返回聊天"); assertTrue(rpc(browser, "snapshot").getJSONObject("result").getString("text").contains("Browser laboratory"))
         // Real cross-app dragging/resizing is covered by BrowserOverlayPresentationTest.
-        click("浏览器"); find("Browser laboratory"); assertSame(view, browser.webView)
+        openFromChatDrawer("浏览器", ::nodes); find("Browser laboratory"); assertSame(view, browser.webView)
         assertEquals("keep draft", js(browser, "document.querySelector('#draft').value"))
         assertEquals(time, js(browser, "performance.timeOrigin"))
         ui { activity.moveTaskToBack(true) }
@@ -451,7 +443,7 @@ class BrowserWorkspacePresentationTest {
         assertTrue(rpc(browser, "snapshot").getBoolean("ok")); assertFalse(rpc(browser, "back").getBoolean("ok"))
     }
     @Test fun tabOverviewCanCreateBeyondTwelveWithAnAccessibleBadge() = fixture { _, browser, server ->
-        click("浏览器")
+        openFromChatDrawer("浏览器", ::nodes)
         val count = maxOf(13, browser.state.value.tabs.size + 1)
         ui { while (browser.state.value.tabs.size < count) assertNotNull(browser.newTab()) }
         click("页面总览"); find("$count 个页面")
@@ -570,7 +562,7 @@ class BrowserWorkspacePresentationTest {
         assertEquals(epoch, js(browser, "performance.timeOrigin"))
     }
     @Test fun emptyBrowserCanExitFullscreenWithoutFocusingAMissingAddressField() = fixture { _, browser, _ ->
-        click("浏览器")
+        openFromChatDrawer("浏览器", ::nodes)
         assertTrue(browser.state.value.url.isEmpty())
         click("浏览器进入全屏")
         find("浏览器退出全屏")

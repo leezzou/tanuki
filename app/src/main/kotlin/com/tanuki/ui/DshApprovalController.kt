@@ -1,5 +1,9 @@
 package com.tanuki.ui
 
+import com.tanuki.web.ChatSignal
+import com.tanuki.web.ChatSignalKind
+import com.tanuki.web.DshChatProtocol
+import com.tanuki.web.DshSession
 import com.tanuki.web.DshApprovalMemory
 import com.tanuki.web.DshApprovalOutcome
 import com.tanuki.web.DshApprovalFailure
@@ -79,19 +83,33 @@ class DshApprovalController(
     private val toolLookup: suspend (sessionId: String, callId: String) -> DshToolItem? = { _, _ -> null },
     private val sessionFactory: (DshApprovalSession.Listener) -> DshApprovalTransport =
         { listener -> DshApprovalSession(endpointProvider, listener) },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onChatSignal: (ChatSignal) -> Unit = {}
 ) {
     private val _state = MutableStateFlow(DshApprovalState())
     val state: StateFlow<DshApprovalState> = _state.asStateFlow()
     private val memory = DshApprovalMemory()
     private var session: DshApprovalTransport? = null
     private var generation = 0
+    private val signalSource = java.util.UUID.randomUUID().toString()
+    private var beforeFirstList: MutableSet<String>? = mutableSetOf()
     private var connectJob: Job? = null
     private var connectedOrigin: String? = null
     /** eventId -> 发起回答时的连接代次；断线/重连后旧回答不能清理新状态。 */
     private val answering = HashMap<String, Int>()
     /** eventId -> 发起参数查询时的连接代次；重连后需要重新启动被旧代次丢弃的查询。 */
     private val lookupTokens = HashMap<String, Int>()
+
+    /** 首次加载时补入已经开始的回合。实时状态优先，避免旧列表覆盖已经结束的回合。 */
+    fun seedRunning(sessions: List<DshSession>) {
+        val observed = beforeFirstList ?: return
+        if (sessions.isEmpty()) return
+        beforeFirstList = null
+        for (session in sessions) {
+            if (!session.running || session.id in observed || DshChatProtocol.sessionId(session.id) == null) continue
+            onChatSignal(ChatSignal(ChatSignalKind.STATUS, session.id, running = true, sourceId = signalSource))
+        }
+    }
 
     /** 打开审批通道；重复调用不会建立第二条连接。 */
     fun start() {
@@ -107,7 +125,7 @@ class DshApprovalController(
             _state.value = DshApprovalState(
                 remembered = memory.snapshot(),
                 notice = if (dropped > 0) {
-                    "DSH 服务地址已变化，$dropped 个旧待审批已失效；请到官方界面重新处理。"
+                    "DSH 服务地址已变化，$dropped 个旧待审批已失效。请重新打开对应会话。"
                 } else {
                     null
                 }
@@ -121,6 +139,15 @@ class DshApprovalController(
         connectJob?.cancel()
         _state.update { it.copy(connecting = true, error = null, errorRetryable = false) }
         val created = sessionFactory(object : DshApprovalSession.Listener {
+            override fun onChatSignal(signal: ChatSignal) {
+                // WebSocket 读线程不直接操作通知状态。切换主机时丢弃队列中的旧连接事件。
+                scope.launch {
+                    if (token != generation || session == null) return@launch
+                    if (signal.kind == ChatSignalKind.STATUS) beforeFirstList?.add(signal.sessionId)
+                    this@DshApprovalController.onChatSignal(signal.copy(sourceId = signalSource))
+                }
+            }
+
             override fun onReady() {
                 if (token != generation) return
                 _state.update {

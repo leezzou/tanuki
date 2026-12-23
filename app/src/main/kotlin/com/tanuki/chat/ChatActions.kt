@@ -111,8 +111,8 @@ internal class ChatActions(
     private val browser: () -> Unit,
     private val link: (String) -> Unit,
     private val hosts: () -> Unit,
-    private val official: () -> Unit,
-    private val start: () -> Unit
+    private val start: () -> Unit,
+    private val navigate: (String) -> Unit
 ) {
     suspend fun dispatch(call: MethodCall) {
         fun str(name: String) = requireNotNull(call.argument<String>(name))
@@ -124,6 +124,7 @@ internal class ChatActions(
         require(str("id") == id)
         when (call.method) {
             "phone" -> activity.startActivity(Intent(activity, PhoneControlActivity::class.java))
+            "workspace", "files", "openBrowser", "settings" -> navigate(call.method)
             "hosts" -> hosts()
             "browser" -> browser()
             "link" -> {
@@ -132,7 +133,8 @@ internal class ChatActions(
                 require(uri.scheme in setOf("https", "http") && uri.host != null && uri.userInfo == null)
                 link(url)
             }
-            "official" -> if (!sshOnly) official()
+            "loginCodex" -> agents.loginCodex(activity)
+            "cancelCodexLogin" -> agents.cancelCodexLogin()
             "start" -> if (!online && !sshOnly) start()
             "call" -> { require(id.isNotBlank()); voice.request(); requestVoice() }
             "hangup" -> voice.hangup()

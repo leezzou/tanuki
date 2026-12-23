@@ -165,9 +165,9 @@ class FailureRecoveryFollowupTest {
         val commands = mutableListOf<String>()
         fun callbacks() = TanukiUiCallbacks(
             command = { commands += it }, install = {}, checkUpdates = { checks++ },
-            importFiles = {}, measureStorage = {}, toggleLegacy = {}, toggleBlob = {},
+            importFiles = {}, measureStorage = {},
             showNotices = {}, updateWebView = {}, webViewSettings = {}, appSettings = {},
-            notifications = {}, connectDsh = {}, retryFailure = { retry = it }
+            notifications = {}, retryFailure = { retry = it }
         )
     }
 }

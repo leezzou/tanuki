@@ -19,9 +19,9 @@ class OperationProgressLayoutTest {
         val page = ui("TanukiUi.kt")
         assertTrue("全局应接入细进度入口", page.contains("OperationProgressEntry("))
         assertFalse("进度入口不能占用 topBar 的测量高度",
-            page.substringAfter("topBar = {").substringBefore("}, bottomBar = {").contains("OperationProgressEntry("))
-        assertFalse("进度入口不能占用 bottomBar 的测量高度",
-            page.substringAfter("}, bottomBar = {").substringBefore("}) { padding ->").contains("OperationProgressEntry("))
+            page.substringAfter("topBar = {").substringBefore("}) { padding ->").contains("OperationProgressEntry("))
+        assertFalse("抽屉导航不占底部空间", page.contains("bottomBar ="))
+        assertFalse(page.contains("GlassNavigationBar("))
         assertFalse("页面不得再调用常驻进度卡", page.contains("OperationBanner("))
 
         val progress = ui("OperationProgress.kt")
@@ -30,11 +30,11 @@ class OperationProgressLayoutTest {
         assertFalse("进度详情不应再用旧 AlertDialog 卡片", progress.contains("AlertDialog"))
     }
 
-    @Test fun `底部导航由外层统一避让且文件页只有一个进度宿主`() {
+    @Test fun `系统栏由外层统一避让且文件页只有一个进度宿主`() {
         val page = ui("TanukiUi.kt")
         assertTrue(page.contains(".padding(padding)"))
         assertTrue(page.contains(".consumeWindowInsets(padding)"))
-        assertTrue(page.contains(".stableNavigation(WindowInsets.ime)"))
+        assertTrue(page.contains(".imePadding()"))
         assertFalse(page.contains("bottom = if (floatingNavigation) 0.dp"))
         assertTrue(page.contains("val bottomInset = 0.dp"))
         assertEquals("全局进度入口只定义一次", 1, Regex("OperationProgressEntry\\s*\\(").findAll(page).count())

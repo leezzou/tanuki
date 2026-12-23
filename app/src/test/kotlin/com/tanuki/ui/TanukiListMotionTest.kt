@@ -42,9 +42,9 @@ class TanukiListMotionTest {
         val placement = specs.placement!!
         assertEquals(TanukiMotionEasing.standard, (placement as TweenSpec<*>).easing)
         val animation = TargetBasedAnimation(placement, IntOffset.VectorConverter, IntOffset.Zero, IntOffset(0, 100))
-        assertEquals(240_000_000L, animation.durationNanos)
-        assertTrue(animation.getValueFromNanos(120_000_000L).y in 1..99)
-        assertEquals(IntOffset(0, 100), animation.getValueFromNanos(240_000_000L))
+        assertEquals(180_000_000L, animation.durationNanos)
+        assertTrue(animation.getValueFromNanos(90_000_000L).y in 1..99)
+        assertEquals(IntOffset(0, 100), animation.getValueFromNanos(180_000_000L))
         assertEquals(160, (specs.fadeIn as TweenSpec<*>).durationMillis)
         assertEquals(TanukiMotionEasing.enter, specs.fadeIn.easing)
         assertEquals(140, (specs.fadeOut as TweenSpec<*>).durationMillis)

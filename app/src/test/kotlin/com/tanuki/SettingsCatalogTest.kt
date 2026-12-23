@@ -16,7 +16,9 @@ class SettingsCatalogTest {
 
     @Test fun pathsAndMultipleTermsNarrowResults() {
         assertEquals(listOf(SettingsTarget.DATA_RESTORE), SettingsCatalog.search("存储与空间 恢复"))
-        assertEquals(listOf(SettingsTarget.WEBVIEW_UPDATE), SettingsCatalog.search("引擎与更新 > 网页与兼容性 > 更新网页组件"))
+        assertEquals(listOf(SettingsTarget.WEBVIEW_UPDATE), SettingsCatalog.search("浏览器设置 > 更新浏览器内核"))
+        assertTrue(SettingsCatalog.search("网页界面").isEmpty())
+        assertEquals(SettingsTarget.SESSION_MANAGER, SettingsCatalog.search("会话").first())
         assertTrue(SettingsCatalog.search("不存在的设置").isEmpty())
     }
 

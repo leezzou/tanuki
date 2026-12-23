@@ -172,7 +172,9 @@ class AcpSession(
         val error = frame.optJSONObject("error")
         if (error != null) {
             val message = when (error.optInt("code")) {
-                -32000 -> "${program.title} 需要登录，请先在目标主机完成认证"
+                -32000 -> if (remote) "${program.title} 需要登录，请在远程主机完成认证"
+                    else if (program == AgentProgram.CODEX) "请在选择 Agent 中点击 Codex 下的「用 ChatGPT 登录」"
+                    else "${program.title} 需要登录，请在这台手机上完成认证"
                 -32601 -> "${program.title} 不支持所需的 ACP 方法"
                 else -> "${program.title} 请求失败，请检查适配器、模型和登录状态"
             }

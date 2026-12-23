@@ -93,7 +93,7 @@ class WorkspaceVideoPresentationTest {
         try {
             activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
-            click("文件")
+            openFromChatDrawer("文件", ::nodes)
             click(folder.name)
             click(movie.name)
             click("播放视频")
@@ -175,7 +175,7 @@ class WorkspaceVideoPresentationTest {
     }
 
     @Test fun coverSeekSpeedAndFullscreenKeepOneNativePlaybackSession() = withSyntheticMovie { activity, folder, movie ->
-        click("文件"); click(folder.name); click(movie.name)
+        openFromChatDrawer("文件", ::nodes); click(folder.name); click(movie.name)
         await("必须显示提取出的封面") { visible("视频封面") != null }
         instrumentation.waitForIdleSync()
         val bounds = Rect().also(requireNotNull(visible("视频封面"))::getBoundsInScreen)

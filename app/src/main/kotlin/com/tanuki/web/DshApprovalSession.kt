@@ -25,6 +25,8 @@ class DshApprovalSession(
         /** 官方 `$events` 流已就绪，可以回答审批。 */
         fun onReady()
 
+        fun onChatSignal(signal: ChatSignal) = Unit
+
         fun onApproval(request: DshApprovalRequest)
 
         /** Host 撤回了审批请求；界面应移除对应卡片。 */
@@ -64,7 +66,10 @@ class DshApprovalSession(
             override fun onOpen() = Unit
 
             override fun onText(text: String) {
-                when (val frame = DshApprovalProtocol.parseStreamItem(text)) {
+                val frame = DshApprovalProtocol.parseStreamItem(text) { signal ->
+                    if (synchronized(lock) { ready && !closed }) listener.onChatSignal(signal)
+                }
+                when (frame) {
                     is DshEventFrame.Ready -> {
                         synchronized(lock) {
                             if (closed) return

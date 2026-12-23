@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261223-1615-duplex-runtime.md",
-  "recordSha256": "4b891b6b452c3e925638a10af9709b426a789de44a96511e8e6fa54777097027",
-  "sourceFingerprint": "5934feee12dff0598b2d31749918fcaa4de094cee78d8116c859d43bb0864e50",
-  "evidenceFingerprint": "96e4eca1ad0d1c27adc8c1c7247ec973707b662b95c851de790b983c5fe99a89",
-  "fileCount": 1009
+  "record": "docs/handoffs/20261223-1708-native-only.md",
+  "recordSha256": "e509b52fa41de7813ed8c4818ac6eb46ccff9429a172fcf56a538365b5e7d4e7",
+  "sourceFingerprint": "cf2f1c2a4b271b3e9d2d859302dde8e7a89e77da31ae5f76623258728b34673e",
+  "evidenceFingerprint": "2b7c5500a8532171d06c7c15a68a4e7b0e1d762c1eb607b89115c8c88551a190",
+  "fileCount": 990
 }

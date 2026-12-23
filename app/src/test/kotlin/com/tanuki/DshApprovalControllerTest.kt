@@ -1,6 +1,9 @@
 package com.tanuki
 
 import com.tanuki.ui.DshApprovalController
+import com.tanuki.web.ChatSignal
+import com.tanuki.web.ChatSignalKind
+import com.tanuki.web.DshSession
 import com.tanuki.web.DshApprovalOutcome
 import com.tanuki.web.DshApprovalRequest
 import com.tanuki.web.DshApprovalSession
@@ -22,6 +25,23 @@ import org.junit.Test
 import java.io.IOException
 
 class DshApprovalControllerTest {
+    @Test fun nativeNotificationsSeedOnlyNewRunningTurnsAndIgnoreStaleConnections() {
+        val harness = Harness()
+        harness.controller.start()
+        val listener = harness.transports.single().listener
+        fun running(id: String) = DshSession(id, "", 0L, true, false, true, null)
+        listener.onChatSignal(ChatSignal(ChatSignalKind.STATUS, "a", false))
+        harness.controller.seedRunning(emptyList())
+        harness.controller.seedRunning(listOf(running("a"), running("b"), running("bad id")))
+        harness.controller.seedRunning(listOf(running("c")))
+        assertEquals(listOf("a" to false, "b" to true), harness.signals.map { it.sessionId to it.running })
+        assertTrue(harness.signals.first().sourceId.isNotEmpty())
+        assertEquals(1, harness.signals.map { it.sourceId }.distinct().size)
+        harness.controller.close()
+        listener.onChatSignal(ChatSignal(ChatSignalKind.ERROR, "c"))
+        assertEquals(2, harness.signals.size)
+    }
+
     @Test fun startAnswersAndRemembersSameToolAndRisk() {
         val harness = Harness()
         harness.controller.start()
@@ -325,6 +345,7 @@ class DshApprovalControllerTest {
         var lookup: (suspend (String, String) -> DshToolItem?)? = null
         val lookupCalls = mutableListOf<Pair<String, String>>()
         val transports = mutableListOf<FakeTransport>()
+        val signals = mutableListOf<ChatSignal>()
         val controller = DshApprovalController(
             endpointProvider = { DshEndpoint(origin, "$origin/?token=t") },
             scope = CoroutineScope(Dispatchers.Unconfined),
@@ -338,7 +359,8 @@ class DshApprovalControllerTest {
                     transports += it
                 }
             },
-            ioDispatcher = Dispatchers.Unconfined
+            ioDispatcher = Dispatchers.Unconfined,
+            onChatSignal = { signals += it }
         )
     }
 

@@ -6,7 +6,7 @@
 
 ## 1. 项目是什么
 
-豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 对话界面，保留 Compose 管理页面和官方 DSH Web UI。APK 原生 supervisor 默认通过 PRoot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。tawcroot 与 Direct 的适用条件、兼容性自检及回退见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
+豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 对话界面，使用 Compose 管理工作台、设置、文件和浏览器。APK 原生 supervisor 默认通过 PRoot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。tawcroot 与 Direct 的适用条件、兼容性自检及回退见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
 
 数据与程序分开：`runtime`、`engines`、`userdata`、`workspaces`，模拟硬链接内容另存 `link-store`。升级/卸载组件和卸载 App 不是一回事。不要用清数据或旧快照“修复”用户问题。
 
@@ -17,7 +17,7 @@
 需要：
 
 - 完整 JDK17，含 `jlink`；Gradle8.13 Wrapper、AGP8.13.2、Kotlin2.3.10及同版Compose编译插件由项目配置。Compose BOM2026.02.00 对齐 UI1.10.3/Material3 1.4.0，液态导航使用 Backdrop1.0.6。
-- Android SDK：platform-tools、platforms/android-36、build-tools/35.0.0、cmdline-tools/latest；发布签名脚本仍需保留 build-tools/34.0.0。compileSdk36、minSdk26，modern 与 compat 两种包均使用 targetSdk28，已有 SDK34 不必删除。
+- Android SDK：platform-tools、platforms/android-36、build-tools/35.0.0、cmdline-tools/latest；发布签名脚本仍需保留 build-tools/34.0.0。compileSdk36、minSdk26，仅保留 modern 构建，使用 targetSdk28，已有 SDK34 不必删除。
 - NDK `27.2.12479018`、Git、GNU make、patch、curl、Python3。原生脚本不需要 CMake。
 - [Flutter SDK 归档](https://docs.flutter.dev/install/archive) 中的 **3.50.4 stable**，使用随附的 Dart 3.14.4。Android 端依赖同一引擎的 Flutter embedding 与 ARM64 运行库。不要单独升级 Dart 或替换 Gradle 中的 `engineRevision`。
 - 首次构建需要访问 Gradle/Maven、Flutter 官方存储、pub.dev、固定 GitHub PRoot 和 tawcroot 提交与官方 talloc 来源。打包的原生对应源码不等于自动离线构建，缓存齐全后才尝试 `--offline`。
@@ -137,7 +137,7 @@ bash scripts/verify-workspace.sh \
 | 子进程/日志 | `app/src/main/kotlin/com/tanuki/runtime/Launcher.kt`（含EventLog）、`RuntimeService.kt` |
 | 下载/选源/进度 | `app/src/main/kotlin/com/tanuki/download/Downloader.kt`、`runtime/SourceSpeedTester.kt`、`runtime/OperationProgress.kt` |
 | Node/npm/DSH依赖 | `app/src/main/kotlin/com/tanuki/runtime/NpmPackageDownloads.kt`、`NpmDownloadProgress.kt` |
-| DSH网页/认证/紧凑/导出 | `app/src/main/kotlin/com/tanuki/web/DshWebView.kt`、`DshViewport.kt`、`OriginPolicy.kt`、`BlobDownloads.kt` |
+| DSH 原生协议与聊天 | `app/src/main/kotlin/com/tanuki/web/DshNativeApi.kt`、`chat/ChatSurface.kt`、`flutter_ui/lib/main.dart` |
 | 独立浏览器/工具RPC | `app/src/main/kotlin/com/tanuki/browser/AgentBrowserController.kt`、`BrowserIntegration.kt`、`BrowserLibrary.kt` |
 | 系统悬浮窗/后台 | `app/src/main/kotlin/com/tanuki/browser/BrowserService.kt`、`BrowserOverlayWindow.kt`、`BrowserOverlayGeometry.kt` |
 | 文件/存储权限/阅读器 | `app/src/main/kotlin/com/tanuki/storage/WorkspaceFileManager.kt`、`FileTypeCatalog.kt`（扩展名/MIME 分类）、`storage/docx/`（DOCX 原生解析，见 [DOCX-PREVIEW](DOCX-PREVIEW.md)）、`XlsxWorkbook.kt`、`XlsxValueFormatter.kt`、`PhoneStorageAccess.kt`、`TextFileReader.kt`、`TextPageLayout.kt`（行号/截断策略）、`WorkspaceStorage.kt`、`L2sStore.kt`；界面见 `app/src/main/kotlin/com/tanuki/ui/WorkspaceFilesPage.kt`、`WorkspaceFileViewer.kt`、`WorkspacePdfPreview.kt`、`WorkspaceDocxPreview.kt`、`WorkspaceXlsxPreview.kt`、`XlsxPreviewPolicy.kt`、`ZoomableContent.kt` |

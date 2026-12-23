@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -14,20 +13,16 @@ import org.junit.Test
 class StableNavigationTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun keyboardFramesDoNotAddOrRemoveBarTwice() {
+    @Test fun keyboardConsumesOnlyTheInsetBeyondSystemNavigation() {
         val keyboard = mutableIntStateOf(0)
         var full = 0
-        var bar = 0
+        val bar = 32
         var content = 0
         compose.setContent {
             val ime = WindowInsets(bottom = keyboard.intValue)
             Scaffold(
                 modifier = Modifier.fillMaxSize().onSizeChanged { full = it.height },
-                contentWindowInsets = WindowInsets(0),
-                bottomBar = {
-                    Box(Modifier.fillMaxWidth().stableNavigation(ime).height(60.dp)
-                        .onSizeChanged { bar = it.height })
-                }
+                contentWindowInsets = WindowInsets(bottom = bar)
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
                     .windowInsetsPadding(ime).onSizeChanged { content = it.height })

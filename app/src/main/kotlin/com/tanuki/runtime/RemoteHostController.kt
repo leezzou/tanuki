@@ -23,6 +23,8 @@ data class RemoteHostUiState(
     val pendingHost: String = "",
     val profiles: List<RemoteHostProfile> = emptyList(),
     val activeProfileId: String? = null,
+    /** 当前活动配置的来源，独立于最近使用的命名连接。 */
+    val sourceProfileId: String? = null,
     val stage: RemoteConnectionStage? = null,
     val completedStages: Set<RemoteConnectionStage> = emptySet(),
     val failure: RemoteFailureInfo? = null,
@@ -52,7 +54,7 @@ class RemoteHostController(
     private val machine: RemoteHostMachine,
     private val onStatus: (RemoteHostStatus) -> Unit = {},
     private val httpProbe: (Int) -> Boolean = { RemoteHttpProbe.probe(it) },
-    /** 在切换管理页端点前交换 Cookie 容器；失败时拒绝远程连接/回退。 */
+    /** 在切换主机端点前交换 Cookie 容器；失败时拒绝远程连接/回退。 */
     private val activateScope: (String) -> Unit = {},
     /** 命名连接库；为空时仍可连接，只是不能保存到“我的连接”。 */
     private val profileStore: RemoteHostProfileStore? = null
@@ -72,18 +74,19 @@ class RemoteHostController(
                 mutableUi.update { it.copy(error = "已保存的远程配置无法读取：${friendlyStorage(error)}") }
                 null
             }
-            mutableUi.update { it.copy(saved = saved) }
+            val source = saved?.let { runCatching { storage.sourceProfileId() }.getOrNull() }
+            mutableUi.update { it.copy(saved = saved, sourceProfileId = source) }
             refreshProfiles()
         }
     }
 
     /** 返回是否接收本次测试；拒绝并发时，调用方不能进入等待结果的状态。 */
-    fun test(config: RemoteHostConfig): Boolean = launchAttempt(config, keepTunnel = false)
+    fun test(config: RemoteHostConfig, profileId: String? = null): Boolean =
+        launchAttempt(config, keepTunnel = false, profileId = profileId)
 
-    fun connect(config: RemoteHostConfig, profileId: String? = null) {
-        // “连接当前配置”/失败重试只拿到 config；此时必须从活动副本或本次失败尝试恢复来源，
-        // 否则成功保存会把 sourceProfileId 清空，删除 profile 时漏清旧凭据。
-        launchAttempt(config, keepTunnel = true, profileId = profileId ?: sourceProfileIdFor(config))
+    // 仅从配置重连的入口沿用已知来源；向导显式传入空 ID 表示新增。
+    fun connect(config: RemoteHostConfig, profileId: String? = sourceProfileIdFor(config)) {
+        launchAttempt(config, keepTunnel = true, profileId = profileId)
     }
 
     /** 连接命名连接：先标记“上次使用”，再走与手动配置相同的严格流程。 */
@@ -127,55 +130,63 @@ class RemoteHostController(
 
     /** 删除命名连接及加密凭据；当前已建立的远程会话不受影响，直到用户断开。 */
     fun deleteProfile(id: String) {
+        if (!canDeleteProfile()) return
         scope.launch {
-            val store = profileStore ?: return@launch
-            val removed = runCatching { store.list().firstOrNull { it.id == id } }.getOrNull()
-            runCatching { store.delete(id) }.getOrElse { error ->
-                mutableUi.update { it.copy(error = error.message ?: "删除连接失败，请重试") }
-                return@launch
+            mutex.withLock {
+                if (canDeleteProfile() && pending == null) deleteProfileLocked(id)
             }
-            val identity = removed?.config?.hostIdentity()
-            if (identity != null && !store.identityUsedByOthers(identity, id)) {
-                // 只有没有其他连接复用同一主机身份时才清理信任指纹，避免误伤。
-                runCatching { storage.forgetFingerprint(identity) }
-            }
-            // 成功连接会把同一份凭据复制到活动配置存储；删除命名连接时必须同步清掉这份副本，
-            // 否则重启后仍可通过“连接当前配置”使用已被删除的凭据。只清活动配置，不动 known_hosts。
-            // 归属以写入时记录的稳定 sourceProfileId 为准：编辑同一 profile 的目标后，host/user/端口
-            // 已经变化，不能再用它们判断；同服务的另一条 profile 也不能被误删。
-            val sourceId = runCatching { storage.sourceProfileId() }.getOrNull()
-            val activeCopy = runCatching { storage.load() }.getOrNull() ?: mutableUi.value.saved
-            val legacyMatch = sourceId == null && removed != null && activeCopy != null &&
-                sameRemoteService(activeCopy, removed.config) &&
-                // known_hosts 可以按主机身份共享，但活动凭据必须按完整服务归属判断；
-                // 同主机不同账号/DSH 端口不能阻止删除方清理自己的密码/私钥。
-                !store.serviceUsedByOthers(removed.config, id)
-            val removeActiveCopy = removed != null && (sourceId == id || legacyMatch)
-            val activeCleared = if (removeActiveCopy) {
-                runCatching { storage.clearConfig() }.isSuccess
-            } else {
-                false
-            }
-            refreshProfiles()
-            mutableUi.update {
-                it.copy(
-                    saved = if (removeActiveCopy && activeCleared) null else it.saved,
-                    attemptConfig = if (removed != null && it.attemptConfig != null &&
-                        sameRemoteService(it.attemptConfig, removed.config)
-                    ) {
-                        null
-                    } else {
-                        it.attemptConfig
-                    },
-                    attemptProfileId = if (it.attemptProfileId == id) null else it.attemptProfileId,
-                    message = "已删除连接${removed?.name?.let { name -> "“$name”" } ?: ""}；当前远程会话不受影响",
-                    error = if (removeActiveCopy && !activeCleared) {
-                        "已删除连接，但活动配置副本清理失败；请使用“清除当前活动配置”"
-                    } else {
-                        ""
-                    }
-                )
-            }
+        }
+    }
+
+    private fun canDeleteProfile(): Boolean = mutableUi.value.let {
+        RemoteWizardAttemptGuard.canOpen(it.busy, it.pendingFingerprint)
+    }
+
+    private fun deleteProfileLocked(id: String) {
+        val store = profileStore ?: return
+        val removed = runCatching { store.list().firstOrNull { it.id == id } }.getOrNull()
+        runCatching { store.delete(id) }.getOrElse { error ->
+            mutableUi.update { it.copy(error = error.message ?: "删除连接失败，请重试") }
+            return
+        }
+        val identity = removed?.config?.hostIdentity()
+        if (identity != null && !store.identityUsedByOthers(identity, id)) {
+            // 只有没有其他连接复用同一主机身份时才清理信任指纹，避免误伤。
+            runCatching { storage.forgetFingerprint(identity) }
+        }
+        // 成功连接会把同一份凭据复制到活动配置存储；删除命名连接时必须同步清掉这份副本，
+        // 否则重启后仍可通过“连接当前配置”使用已被删除的凭据。只清活动配置，不动 known_hosts。
+        // 归属以写入时记录的稳定 sourceProfileId 为准：编辑同一 profile 的目标后，host/user/端口
+        // 已经变化，不能再用它们判断；同服务的另一条 profile 也不能被误删。
+        val sourceId = runCatching { storage.sourceProfileId() }.getOrNull()
+        // 手动连接没有来源 ID，不按服务器地址猜测它属于哪个命名连接。
+        val removeActiveCopy = sourceId == id
+        val activeCleared = if (removeActiveCopy) {
+            runCatching { storage.clearConfig() }.isSuccess
+        } else {
+            false
+        }
+        refreshProfiles()
+        mutableUi.update {
+            val state = if (it.attemptProfileId != id) it else it.copy(
+                attemptConfig = null,
+                attemptProfileId = null,
+                failure = null,
+                stage = null,
+                completedStages = emptySet(),
+                attemptSucceeded = false,
+                localPort = null
+            )
+            state.copy(
+                saved = if (activeCleared) null else it.saved,
+                sourceProfileId = if (activeCleared) null else it.sourceProfileId,
+                message = "已删除连接${removed?.name?.let { name -> "“$name”" } ?: ""}；当前远程会话不受影响",
+                error = if (removeActiveCopy && !activeCleared) {
+                    "已删除连接，但活动配置副本清理失败；请使用“清除当前活动配置”"
+                } else {
+                    ""
+                }
+            )
         }
     }
 
@@ -187,7 +198,7 @@ class RemoteHostController(
     internal suspend fun confirmHostKeyNow(): RemoteAttemptResult {
         val value = pending ?: return RemoteAttemptResult.Failure("没有待确认的主机密钥")
         pending = null
-        mutableUi.update { it.copy(pendingFingerprint = null, pendingHost = "") }
+        mutableUi.update { it.copy(busy = true, pendingFingerprint = null, pendingHost = "") }
         return attempt(value.config, value.keepTunnel, value.fingerprint, value.profileId)
     }
 
@@ -342,7 +353,7 @@ class RemoteHostController(
     ): RemoteAttemptResult = mutex.withLock {
         pending = null
         // 直接调用 attempt 的测试/内部路径也要记录本次配置/来源，保证失败重试与删除清理可定位。
-        mutableUi.update { it.copy(attemptConfig = config, attemptProfileId = profileId ?: it.attemptProfileId) }
+        mutableUi.update { it.copy(attemptConfig = config, attemptProfileId = profileId) }
         val problem = config.validationError()
         // 配置本身无效时不要拆掉已经连着的远程隧道。
         if (problem != null) return failWith(RemoteConnectionErrors.validation(problem), keepTunnel = false)
@@ -398,7 +409,7 @@ class RemoteHostController(
                 }
                 return RemoteAttemptResult.HostKeyConfirmation(probe.fingerprint)
             }
-            openAndVerify(config, identity, trusted, keepTunnel)
+            openAndVerify(config, identity, trusted, keepTunnel, profileId)
         } catch (error: Throwable) {
             failWith(RemoteConnectionErrors.from(error, mutableUi.value.stage), keepTunnel, error)
         } finally {
@@ -410,7 +421,8 @@ class RemoteHostController(
         config: RemoteHostConfig,
         identity: String,
         fingerprint: String,
-        keepTunnel: Boolean
+        keepTunnel: Boolean,
+        profileId: String?
     ): RemoteAttemptResult {
         mutableUi.update {
             it.copy(
@@ -473,7 +485,7 @@ class RemoteHostController(
                 }
                 return RemoteAttemptResult.Success(message, port)
             }
-            runCatching { storage.save(config, mutableUi.value.attemptProfileId) }.getOrElse {
+            runCatching { storage.save(config, profileId) }.getOrElse {
                 throw RemoteHostFailure("凭据无法加密保存，已取消远程连接")
             }
             val endpoint = if (port == null) null else {
@@ -481,7 +493,7 @@ class RemoteHostController(
                     ?: throw RemoteHostFailure("本机 SSH 隧道端口无效")
             }
             if (endpoint != null && switchScope(config.cookieScope()) != null) {
-                throw RemoteHostFailure("无法隔离管理网页 Cookie，已取消远程连接")
+                throw RemoteHostFailure("无法隔离主机 Cookie，已取消远程连接")
             }
             val established = candidate
             closeTunnel()
@@ -506,6 +518,7 @@ class RemoteHostController(
                 machine.status,
                 message = machine.status.message,
                 saved = config,
+                sourceProfileId = profileId,
                 attemptSucceeded = true,
                 localPort = port,
                 stage = RemoteConnectionStage.COMPLETE,
@@ -600,7 +613,7 @@ class RemoteHostController(
     }
 
     private fun switchScope(scope: String): String? =
-        runCatching { activateScope(scope) }.exceptionOrNull()?.let { "管理页 Cookie 隔离失败，请重启应用后重试" }
+        runCatching { activateScope(scope) }.exceptionOrNull()?.let { "主机 Cookie 隔离失败，请重启应用后重试" }
 
     private fun closeTunnel() {
         watchJob?.cancel()
@@ -619,11 +632,13 @@ class RemoteHostController(
         completedStages: Set<RemoteConnectionStage> = emptySet(),
         attemptSucceeded: Boolean = false,
         localPort: Int? = null,
-        clearAttempt: Boolean = false
+        clearAttempt: Boolean = false,
+        sourceProfileId: String? = mutableUi.value.sourceProfileId
     ) {
         mutableUi.update {
             it.copy(
                 saved = saved,
+                sourceProfileId = sourceProfileId.takeIf { saved != null },
                 status = status,
                 busy = false,
                 message = message,
@@ -708,10 +723,6 @@ class RemoteHostController(
         }
         return null
     }
-
-    /** 判断两份配置是否指向同一远程 DSH 服务；用于删除命名连接时定位活动配置副本。 */
-    private fun sameRemoteService(first: RemoteHostConfig, second: RemoteHostConfig): Boolean =
-        first.sameServiceAs(second)
 
     private data class PendingConnection(
         val config: RemoteHostConfig,

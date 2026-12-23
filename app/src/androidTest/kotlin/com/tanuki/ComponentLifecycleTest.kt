@@ -59,14 +59,6 @@ class ComponentLifecycleTest {
             File(m.paths.pnpm, "${RuntimeManager.PNPM}/.verified").writeText("fixture")
         }
 
-        fun seedLegacyNode() {
-            File(m.paths.root, "opt/node/bin/node").apply { parentFile.mkdirs() }.writeText(NODE_BIN_TEXT)
-            File(m.paths.root, "opt/node/lib/node_modules/npm/legacy-marker.txt")
-                .apply { parentFile.mkdirs() }.writeText("legacy")
-            File(m.paths.root, "opt/pnpm/${RuntimeManager.PNPM}/package/bin/pnpm.cjs")
-                .apply { parentFile.mkdirs() }.writeText(PNPM_ENTRY_TEXT)
-        }
-
         fun seedDshEngines(vararg versions: String) {
             versions.forEach { v ->
                 File(m.paths.engines, "$v/node_modules/@deepseek-ai/dsh/lib/bin.js")
@@ -105,24 +97,16 @@ class ComponentLifecycleTest {
     }
 
     @Test
-    fun legacyMigrationThenUbuntuUninstallPreservesOtherLayersAndData(): Unit = runBlocking {
+    fun ubuntuUninstallPreservesOtherLayersAndData(): Unit = runBlocking {
         val f = Fixture()
         try {
             f.seedUserSentinels()
             f.seedUbuntuRoot()
-            f.seedLegacyNode()
+            f.seedNewNode()
             f.seedDshEngines(RuntimeManager.DSH, OTHER_ENGINE)
             f.writeInstalledMetadata()
             f.components.refresh()
             awaitInventory(f) { it.ubuntuInstalled && it.nodeInstalled && it.dshInstalled }
-
-            f.components.migrateLegacyLayers()
-
-            val migratedNode = File(f.m.paths.node, "bin/node")
-            assertTrue("legacy node should move to runtime/node", migratedNode.isFile && migratedNode.readText() == NODE_BIN_TEXT)
-            assertEquals(PNPM_ENTRY_TEXT,File(f.m.paths.pnpm,"${RuntimeManager.PNPM}/package/bin/pnpm.cjs").readText())
-            assertFalse("legacy root/opt/node should be gone after migration", File(f.m.paths.root, "opt/node").exists())
-            assertFalse("legacy root/opt/pnpm should be gone after migration", File(f.m.paths.root, "opt/pnpm").exists())
 
             f.components.uninstall(RuntimeComponent.UBUNTU)
             awaitIdle(f.m)
@@ -131,8 +115,8 @@ class ComponentLifecycleTest {
 
             assertFalse("ubuntu uninstall must remove runtime/ubuntu", f.m.paths.root.exists())
             assertFalse("ubuntu uninstall must remove runtime/ubuntu.staging", f.m.paths.stage.exists())
-            assertTrue("migrated node must survive ubuntu uninstall", File(f.m.paths.node, "bin/node").isFile)
-            assertTrue("migrated pnpm must survive ubuntu uninstall", File(f.m.paths.pnpm, "${RuntimeManager.PNPM}/package/bin/pnpm.cjs").isFile)
+            assertTrue("node must survive ubuntu uninstall", File(f.m.paths.node, "bin/node").isFile)
+            assertTrue("pnpm must survive ubuntu uninstall", File(f.m.paths.pnpm, "${RuntimeManager.PNPM}/package/bin/pnpm.cjs").isFile)
             assertTrue(File(f.m.paths.home, "home-sentinel.txt").isFile)
             assertTrue(File(f.m.paths.dshData, "dsh-sentinel.txt").isFile)
             assertTrue(File(f.m.paths.workspaces, "ws-sentinel.txt").isFile)
@@ -183,7 +167,7 @@ class ComponentLifecycleTest {
     }
 
     @Test
-    fun activeDshUninstallPreservesOtherEnginesMetadataAndData(): Unit = runBlocking {
+    fun inactiveDshUninstallPreservesActiveEngineMetadataAndData(): Unit = runBlocking {
         val f = Fixture()
         try {
             f.seedUserSentinels()
@@ -194,18 +178,21 @@ class ComponentLifecycleTest {
             f.components.refresh()
             awaitInventory(f) { it.ubuntuInstalled && it.nodeInstalled && it.dshInstalled }
 
-            f.components.uninstallDsh()
+            // 当前版本必须拒绝卸载。只有显式指定的备用版本允许移除。
+            assertTrue(OTHER_ENGINE in f.components.state.value.installedDshVersions)
+            f.components.uninstallDsh(RuntimeManager.DSH)
             awaitIdle(f.m)
-            awaitInventory(f) { !it.dshInstalled }
-            delay(200)
-
-            assertFalse("selected dsh engine dir must be removed", f.m.paths.engines.resolve(RuntimeManager.DSH).exists())
+            assertTrue(f.m.paths.engines.resolve(RuntimeManager.DSH).exists())
+            assertTrue(f.m.paths.engines.resolve(OTHER_ENGINE).exists())
+            f.components.uninstallDsh(OTHER_ENGINE)
+            awaitIdle(f.m)
+            awaitInventory(f) { it.dshInstalled && OTHER_ENGINE !in it.installedDshVersions }
+            assertFalse(f.m.paths.engines.resolve(OTHER_ENGINE).exists())
             val meta = f.m.paths.metadata()
             assertTrue("installed.json must survive dsh uninstall", meta.optBoolean("ready"))
             assertEquals("selected dsh version must be preserved in installed.json",
                 RuntimeManager.DSH, meta.optString("dsh"))
-            assertTrue("other cached engine must survive dsh uninstall",
-                File(f.m.paths.engines, "$OTHER_ENGINE/node_modules/@deepseek-ai/dsh/lib/bin.js").isFile)
+            assertTrue(File(f.m.paths.engines, "${RuntimeManager.DSH}/node_modules/@deepseek-ai/dsh/lib/bin.js").isFile)
             assertTrue("dsh data must survive dsh uninstall", File(f.m.paths.dshData, "dsh-sentinel.txt").isFile)
             assertTrue("ubuntu root must survive dsh uninstall", File(f.m.paths.root, ".base-verified").isFile)
             assertTrue("node must survive dsh uninstall", File(f.m.paths.node, "bin/node").isFile)
@@ -217,30 +204,23 @@ class ComponentLifecycleTest {
     }
 
     @Test
-    fun migrateLegacyLayersRejectsSymlinkedLegacyNode(): Unit = runBlocking {
+    fun ubuntuMountPointIsNeverUsedAsNodeInstallation(): Unit = runBlocking {
         val f = Fixture()
         try {
             f.seedUserSentinels()
             f.seedUbuntuRoot()
             f.writeInstalledMetadata()
-            // Real workspace content that the legacy symlink points at; the new installer rejects
-            // symlinked canonical paths, so migrate must throw and the workspace file must be
-            // untouched.
+            // Ubuntu 下的挂载点即便指向可执行文件，也不能充当独立安装。
             val workspaceBinDir = File(f.m.paths.workspaces, "legacy-node-repo/bin").apply { mkdirs() }
             val workspaceNode = File(workspaceBinDir, "node").apply { writeText(NODE_BIN_TEXT) }
             File(f.m.paths.root, "opt").apply { mkdirs() }
             Files.createSymbolicLink(File(f.m.paths.root, "opt/node").toPath(), f.m.paths.workspaces.resolve("legacy-node-repo").toPath())
 
-            var threw = false
-            try {
-                f.components.migrateLegacyLayers()
-            } catch (t: Throwable) {
-                if (t is AssertionError) throw t
-                threw = true
-            }
-            assertTrue("migrateLegacyLayers must reject symlinked legacy node", threw)
-
-            assertEquals("workspace file must be unchanged after rejected migration", NODE_BIN_TEXT, workspaceNode.readText())
+            f.components.refresh()
+            awaitInventory(f) { it.ubuntuInstalled }
+            assertFalse(f.components.state.value.nodeInstalled)
+            assertEquals(null, f.components.installedNodeVersion())
+            assertEquals(NODE_BIN_TEXT, workspaceNode.readText())
         } finally {
             f.teardown()
         }
