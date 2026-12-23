@@ -3,7 +3,8 @@ package com.tanuki.ui
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.TweenSpec
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -125,12 +126,14 @@ internal fun <T> TanukiPageTransitionHost(
     val nextKind = if (changed) navigation(committed, target) else kind
     val policy = tanukiPageMotion(nextKind, reduced || parentActive, direction, webView)
     // 目标变化的首帧即使用起点，避免 LaunchedEffect 启动前先闪出完整的新页。
-    val fraction = when {
-        policy.durationMs == 0 -> 1f
+    // 图层与遮罩直接读取逐帧进度。仅在进入或结束动画时重组页面树。
+    val moving by remember { derivedStateOf { progress.value < 1f } }
+    val active = policy.durationMs != 0 && (changed || moving)
+    fun fraction() = when {
+        !active -> 1f
         changed -> 0f
         else -> progress.value
     }
-    val active = fraction < 1f
     LaunchedEffect(target, reduced, parentActive) {
         if (committed != target) {
             kind = navigation(committed, target)
@@ -147,14 +150,15 @@ internal fun <T> TanukiPageTransitionHost(
             LocalTanukiPageMotionActive provides (parentActive || active),
         ) {
             val pageModifier = if (webView) Modifier.fillMaxSize() else Modifier.fillMaxSize().graphicsLayer {
-                alpha = policy.alpha(fraction)
-                translationY = policy.offsetDp(fraction).dp.toPx()
+                alpha = policy.alpha(fraction())
+                translationY = policy.offsetDp(fraction()).dp.toPx()
             }
             content(pageModifier)
         }
         if (webView && active) {
             // 遮罩不接收输入、没有语义；页面状态、权限与返回处理始终立即生效。
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = 1f - fraction)))
+            val background = MaterialTheme.colorScheme.background
+            Box(Modifier.fillMaxSize().drawBehind { drawRect(background.copy(alpha = 1f - fraction())) })
         }
     }
 }

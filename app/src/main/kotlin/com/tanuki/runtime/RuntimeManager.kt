@@ -221,15 +221,36 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     internal fun phase(label: String, env: EnvironmentState) { state.update { it.copy(stage = label, environment = env, bytes = 0, total = -1, download = null, phasePercent = null) }; event(label) }
     fun cancel() { job?.cancel() }
 
+    private val agentAccess = AgentAccess()
+
+    internal suspend fun openProgram(program: AgentProgram, connectionId: Int?): AgentPipe =
+        agentAccess.open(connectionId, program, null) {
+            if (connectionId == null) localAgentPipe(program.argv, null)
+            else remoteHost.openAgent(program.argv, connectionId)
+        }
+
     /** 本机 ACP 共用 Ubuntu、Node、工作区和 HOME。租约覆盖创建进程到实际退出。 */
     suspend fun openLocalAgent(program: List<String>): AgentPipe {
+        val args = AgentProcess.checked(program)
+        return openProgram(AgentProgram.entries.single { it.argv == args }, null)
+    }
+
+    internal suspend fun openAgentSetup(program: AgentProgram, install: Boolean, connectionId: Int?): AgentPipe {
+        val setup = withContext(Dispatchers.IO) { AgentSetupRequest.load(context, program, install) }
+        return agentAccess.open(connectionId, program, install) {
+            if (connectionId == null) localAgentPipe(program.argv, setup)
+            else remoteHost.openAgentSetup(setup, connectionId)
+        }
+    }
+
+    private suspend fun localAgentPipe(program: List<String>, setup: AgentSetupRequest?): AgentPipe {
         val args = AgentProcess.checked(program)
         check(awaitInitialized()) { "运行环境恢复未完成" }
         fun checkReady() {
             val current = state.value
-            check(!stopping && !current.operationActive && !externalBusyActive() &&
-                current.environment == EnvironmentState.READY && current.recovery.mode == RecoveryMode.NORMAL &&
-                current.remote.phase in setOf(RemotePhase.LOCAL, RemotePhase.FALLBACK) &&
+            if (stopping || current.operationActive || externalBusyActive()) throw AgentBusy()
+            check(current.environment in setOf(EnvironmentState.READY, EnvironmentState.ABSENT) &&
+                current.recovery.mode == RecoveryMode.NORMAL && current.remote.phase in setOf(RemotePhase.LOCAL, RemotePhase.FALLBACK) &&
                 current.update !in setOf(UpdateState.RECOVERY_REQUIRED, UpdateState.RESTORED_PENDING_CHECK)) {
                 "本机运行环境暂不可用"
             }
@@ -239,7 +260,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             checkReady()
             workspaceStorage.requireCanStart()
             checkReady()
-        }, spawn = { launcher.spawnAgent(args) })
+            // 仅外部 Agent 不需要安装 DSH。在环境锁内核对基础组件的磁盘标记。
+            check(components.baseReady()) { "请先准备 Ubuntu 和 Node.js" }
+        }, spawn = { launcher.spawnAgent(args, setup) })
     }
 
     /** 变更环境的调用方在 mutation 内检查，禁止锁外检查后再异步替换组件。 */

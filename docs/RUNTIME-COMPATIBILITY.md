@@ -6,7 +6,7 @@
 
 | 项目 | 当前实现/边界 |
 |---|---|
-| SDK/ABI | minSdk26、compileSdk36、modern targetSdk34、arm64-v8a；compat/target28仅实验对照 |
+| SDK/ABI | minSdk26、compileSdk36、modern 和 compat 均为 targetSdk28、arm64-v8a。0.1.22 及更早的 modern 为 targetSdk34 |
 | 历史运行环境 | Android14/API34 ARM64模拟器、SELinux Enforcing；未覆盖全部内核/真机 |
 | 原生构建 | NDK `27.2.12479018`、Android26 Bionic工具链；源码与补丁固定来源 |
 | 初始客体 | Ubuntu Base24.04.5 ARM64、glibc2.39；不启动客体内核/systemd/桌面 |

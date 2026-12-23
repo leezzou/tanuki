@@ -157,6 +157,7 @@ class AcpSessionTest {
             "not an absolute path" to true,
             """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":99}}""" to false,
             """{"jsonrpc":"2.0","id":99,"error":{"message":"synthetic-secret"}}""" to false,
+            """{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"synthetic-secret"}}""" to false,
             """{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"synthetic-secret"}}""" to false,
             "synthetic-secret" to false,
             "x".repeat(1024 * 1024 + 100) to false,
@@ -168,7 +169,8 @@ class AcpSessionTest {
                 override fun close() = Unit
             }
             val failure = runCatching { AcpSession(AgentProgram.CLAUDE, pipe, remote) {}.run() }.exceptionOrNull()
-            assertTrue(failure is IllegalStateException)
+            assertTrue(failure is AcpSession.Failure)
+            if ("-32000" in frame) assertTrue(failure!!.message!!.contains("需要登录"))
             assertFalse(failure.toString().contains("synthetic-secret"))
         }
     }

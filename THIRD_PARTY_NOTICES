@@ -23,13 +23,34 @@ Bundled native components:
   Local modification: runtime/patches/proot-exitkill.patch.
   Build: runtime/build-native-runtime.sh using Android NDK r27c, API 26,
   ARM64, external static ELF loader in the APK's nativeLibraryDir.
-  This uses a foundational Android PRoot component only; no Termux application,
-  DSH Android wrapper, wrapper scripts, runtime distribution, or UI was copied.
+  This component does not include the Termux application or UI.
+
+* Direct ARM64 runtime, GNU C Library 2.44 for Android
+  https://ftp.gnu.org/gnu/libc/glibc-2.44.tar.xz
+  https://github.com/termux-pacman/glibc-packages/tree/c2b00b9e5c58d87f548b1793149d389f48bf9bc5/gpkg/glibc
+  The APK includes eight unmodified shared objects from the signed
+  glibc-2.44-0-aarch64.pkg.tar.xz package. See runtime/build-direct.py
+  for the exact files, the archive digest and the per-file digests.
+  GNU C Library copyright Free Software Foundation, Inc. and contributors.
+  The GNU C Library uses LGPL-2.1-or-later and per-file terms. The package
+  declares GPL-3.0 and LGPL-3.0. See LICENSE and licenses/direct/ for the
+  license texts and the additional notices in glibc-LICENSES.txt.
+  Android adaptations are distributed by termux-pacman. Its packaging
+  repository carries the MIT license, copyright (c) 2023 Ivan Max.
+  It adapts libandroid-shmem (BSD-3-Clause), Android logging
+  (AOSP 2010 BSD, AOSP 2014 Apache-2.0), shared memory (AOSP 2008
+  Apache-2.0) and system IDs (AOSP 2007 Apache-2.0). Copyright (C)
+  2007, 2008, 2010, 2014 The Android Open Source Project.
+  The corresponding GNU source, Android patches, Termux build scripts
+  and rebuild instructions are in the native source attachment next to
+  the APK. The Termux build infrastructure uses Apache-2.0. These libraries
+  are loaded only in Direct mode, separately from the Ubuntu installation.
 
 * tawcroot https://github.com/wmww/tawc/tree/dbbb0028b95c229b61c32f65f5d3138e68b210e1/tawcroot
   MIT (tawcroot/src and tawcroot/include only, no deps/ code).
-  Local changes: deny simulated guest seccomp success and avoid incompatible
-  hardlink emulation. Source pin and build: runtime/build-tawcroot.py.
+  Local changes deny simulated guest seccomp success, avoid incompatible
+  hardlink emulation and honor an explicit private /dev/shm mount.
+  Source pin and build: runtime/build-tawcroot.py.
 
 Copyright (c) 2026 Sophie Winter
 

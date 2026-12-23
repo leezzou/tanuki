@@ -44,6 +44,12 @@ def once(source, match, replacement):
     return source.replace(match, replacement, 1)
 
 
+def honor_shared_memory_mount(source):
+    # 当前上游 view_below 对精确目录绑定返回原始后缀指针，对父目录绑定则先跳过目录名。
+    # 前者交给普通路径翻译，沿用宿主的读写限制和共享目录；后者仍使用内置 IPC 代理。
+    return once(source, "if (!rel) return SHM_PEEK_NONE;", "if (!rel || rel == t->path) return SHM_PEEK_NONE;")
+
+
 def prepare(directory):
     # 只复制编译需要的普通源码，不执行上游脚本或跟随链接。
     pattern = re.compile(rf"tawc-{COMMIT}/tawcroot/((?:include(?:/arch)?|src)/[A-Za-z0-9_]+\.[ch]|src/arch/aarch64_(?:stub|loader_jump)\.S)")
@@ -68,6 +74,8 @@ def prepare(directory):
     path = directory / "src/syscalls_link.c"
     path.write_text(once(path.read_text(), "if (in_bind || fs_path_in_bind(tnew))",
                          "if (tawcroot_linkstore_state() == TAWCROOT_STORE_OFF) return TAWC_EXDEV;\n\tif (in_bind || fs_path_in_bind(tnew))"))
+    path = directory / "src/syscalls_fs.c"
+    path.write_text(honor_shared_memory_mount(path.read_text()))
 
 
 def check_elf(output):

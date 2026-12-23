@@ -1,87 +1,294 @@
 part of 'main.dart';
 
+const _agentPrograms = [
+  ('CODEX', 'Codex', 'codex-acp', '@zed-industries/codex-acp'),
+  (
+    'CLAUDE',
+    'Claude Code',
+    'claude-agent-acp',
+    '@zed-industries/claude-agent-acp',
+  ),
+  ('GEMINI', 'Gemini CLI', 'gemini --acp', '@google/gemini-cli'),
+  ('OPENCODE', 'OpenCode', 'opencode acp', 'opencode-ai'),
+  ('CUSTOM', '其他 ACP', 'tanuki-acp', null),
+];
+
+bool _agentReady(ChatModel chat) =>
+    chat.has('agentReady') ||
+    chat.has('sshOnly') ||
+    chat.has('installed') ||
+    chat.has('online');
+
+bool _inProgress(Wire row) =>
+    const {'START', 'DOWNLOAD', 'VERIFY'}.contains(row['state']);
+
+String _setupLabel(Wire row, String command) {
+  final label = switch (row['state']) {
+    'START' => '准备中',
+    'DOWNLOAD' => '正在下载',
+    'VERIFY' => '正在校验',
+    'INSTALLED' => '已安装',
+    'AVAILABLE' => '已找到命令',
+    'MISSING' => row['program'] == 'CUSTOM' ? '请先在主机上配置 tanuki-acp' : '未找到命令',
+    'NO_NODE' || 'OLD_NODE' => '需要 Node.js 20 或更高版本',
+    'NO_NPM' => '请在主机上安装 npm',
+    'UNSUPPORTED' => '当前系统或架构不支持安装',
+    'FAILED' => '操作失败，请检查网络和主机权限',
+    'TIMEOUT' => '操作超时，请重新检测',
+    'BUSY' => '主机正忙，请稍后重试',
+    _ => '',
+  };
+  if (label.isEmpty) return command;
+  final elapsed = row['elapsed'];
+  return elapsed is int && elapsed >= 0 ? '$label · $elapsed 秒' : label;
+}
+
 Future<void> chooseAgent(BuildContext context, ChatModel chat) async {
-  final id = chat.id;
-  final ssh = chat.has('sshOnly');
-  final local = !ssh && !chat.has('online') && !chat.has('installed');
-  final result = await showModalBottomSheet<String>(
-    context: context,
-    showDragHandle: true,
-    isScrollControlled: true,
-    constraints: BoxConstraints(
-      maxHeight: MediaQuery.sizeOf(context).height * .9,
-    ),
-    builder: (ctx) => ListView(
-      shrinkWrap: true,
-      padding: const EdgeInsets.fromLTRB(8, 0, 8, 20),
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-          child: Text('选择 Agent', style: Theme.of(ctx).textTheme.titleLarge),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Text(
-            local
-                ? '先准备本机运行环境，也可以通过 SSH 连接电脑。'
-                : '在 ${chat.text('host')} 上运行。请先安装对应命令并完成登录。外部 Agent 会按自身设置使用主机权限。',
-          ),
-        ),
-        const SizedBox(height: 12),
-        if (!ssh)
-          ListTile(
-            leading: const _Sprout(size: 26),
-            title: const Text('DSH'),
-            subtitle: Text(
-              local
-                  ? '准备本机环境'
-                  : chat.has('online')
-                  ? '返回已有对话'
-                  : '启动本机服务',
-            ),
-            onTap: () => Navigator.pop(ctx, 'DSH'),
-          ),
-        for (final (program, label, command) in [
-          ('CODEX', 'Codex', 'codex-acp'),
-          ('CLAUDE', 'Claude Code', 'claude-agent-acp'),
-          ('GEMINI', 'Gemini CLI', 'gemini --acp'),
-          ('OPENCODE', 'OpenCode', 'opencode acp'),
-          ('CUSTOM', '其他 ACP', 'tanuki-acp'),
-        ])
-          ListTile(
-            leading: const Icon(Icons.terminal_rounded),
-            title: Text(label),
-            subtitle: Text(
-              command,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-            ),
-            trailing: const Icon(Icons.add),
-            enabled: !local,
-            onTap: () => Navigator.pop(ctx, program),
-          ),
-        const Divider(),
-        ListTile(
-          leading: const Icon(Icons.devices),
-          title: const Text('远程主机'),
-          onTap: () => Navigator.pop(ctx, 'hosts'),
-        ),
-        if (!local)
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 16),
-            child: Text(
-              '每次启动都会新建独立会话。会话仅在当前应用进程内保留，切换主机或退出会断开。',
-              style: TextStyle(fontSize: 12),
-            ),
-          ),
-      ],
-    ),
-  );
-  if (!context.mounted || result == null || chat.id != id) return;
-  if (result == 'hosts') {
-    await chat.action('hosts');
-    return;
+  final target = (chat.id, chat.text('host'), chat.has('sshOnly'));
+  // 即使切回同名主机，也不能继续执行旧弹窗里的操作。
+  var changed = false;
+  void observe() {
+    if (target != (chat.id, chat.text('host'), chat.has('sshOnly')))
+      changed = true;
   }
-  await chat.action('agent', {'program': result});
+
+  chat.addListener(observe);
+  try {
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * .9,
+      ),
+      builder: (ctx) => _AgentPicker(chat: chat, current: () => !changed),
+    );
+    if (!context.mounted || result == null || changed) return;
+    if (result == 'hosts' || result == 'start') {
+      await chat.action(result);
+    } else if (result == 'DSH' || _agentReady(chat)) {
+      await chat.action('agent', {'program': result});
+    }
+  } finally {
+    chat.removeListener(observe);
+  }
+}
+
+class _AgentPicker extends StatefulWidget {
+  const _AgentPicker({required this.chat, required this.current});
+  final ChatModel chat;
+  final bool Function() current;
+  @override
+  State<_AgentPicker> createState() => _AgentPickerState();
+}
+
+class _AgentPickerState extends State<_AgentPicker> {
+  ChatModel get chat => widget.chat;
+  bool sending = false;
+  bool get busy =>
+      chat.has('agentBusy') ||
+      sending ||
+      chat.rows('agentSetup').any(_inProgress);
+  String get host => chat.text('host').isNotEmpty
+      ? chat.text('host')
+      : chat.has('sshOnly')
+      ? '当前 SSH 主机'
+      : '本机';
+
+  Future<void> setup(String program, String label, [String? package]) async {
+    bool valid() => mounted && widget.current() && _agentReady(chat) && !busy;
+    if (!valid()) return;
+    if (package != null) {
+      final name = host;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('安装 $label？'),
+          scrollable: true,
+          content: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '将在「$name」上通过 npm 从 https://registry.npmjs.org 下载 $package 及其依赖。',
+              ),
+              const SizedBox(height: 12),
+              const Text('独立命令目录'),
+              SelectableText(
+                '~/.local/share/douya-agents/$program/current/node_modules/.bin',
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              Text('安装后仍需在该主机上按 $label 的指引登录。请勿在对话中发送凭证。'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认安装'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !valid()) return;
+    }
+    setState(() => sending = true);
+    try {
+      await chat.action(package == null ? 'checkAgent' : 'installAgent', {
+        'program': program,
+      });
+    } finally {
+      if (mounted) setState(() => sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: chat,
+    builder: (ctx, _) {
+      if (!widget.current()) {
+        return const Padding(
+          padding: EdgeInsets.all(24),
+          child: Text('主机或会话已切换，请重新选择 Agent。'),
+        );
+      }
+      final ready = _agentReady(chat);
+      final ssh = chat.has('sshOnly');
+      final colors = Theme.of(ctx).colorScheme;
+      final states = {
+        for (final row in chat.rows('agentSetup')) row['program']: row,
+      };
+      final locked = busy;
+      return ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+        children: [
+          Text('选择 Agent', style: Theme.of(ctx).textTheme.titleLarge),
+          const SizedBox(height: 8),
+          Text(
+            chat.has('agentBusy')
+                ? '本机环境正在维护，请稍后再试。'
+                : ready
+                ? '在「$host」上运行。点名称新建会话，安装后仍需登录。'
+                : '先准备本机运行环境，也可以通过 SSH 连接电脑。',
+            style: TextStyle(color: colors.onSurfaceVariant),
+          ),
+          const SizedBox(height: 12),
+          if (!ssh)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const _Sprout(size: 26),
+              title: Text(ready ? 'DSH' : '准备本机环境'),
+              subtitle: ready
+                  ? Text(chat.has('online') ? '返回已有对话' : '启动本机服务')
+                  : null,
+              onTap: !ready && chat.has('busy')
+                  ? null
+                  : () => Navigator.pop(ctx, ready ? 'DSH' : 'start'),
+            ),
+          if (ready)
+            for (final (program, label, command, package) in _agentPrograms)
+              _option(
+                ctx,
+                program,
+                label,
+                command,
+                package,
+                states[program] ?? const {},
+                locked,
+              ),
+          const Divider(),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.devices),
+            title: const Text('远程主机'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.pop(ctx, 'hosts'),
+          ),
+          if (ready)
+            Text(
+              '外部 Agent 使用主机权限。切换主机或退出应用后，临时会话将断开。',
+              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+            ),
+        ],
+      );
+    },
+  );
+
+  Widget _option(
+    BuildContext ctx,
+    String program,
+    String label,
+    String command,
+    String? package,
+    Wire state,
+    bool locked,
+  ) {
+    final colors = Theme.of(ctx).colorScheme;
+    final active = _inProgress(state);
+    final installed = state['state'] == 'INSTALLED';
+    final ok = installed || state['state'] == 'AVAILABLE';
+    final launch = locked || state['state'] == 'MISSING'
+        ? null
+        : () => Navigator.pop(ctx, program);
+    return Column(
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: InkWell(
+                onTap: launch,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(label, style: Theme.of(ctx).textTheme.titleMedium),
+                      Text(
+                        _setupLabel(state, command),
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: ok || active
+                              ? colors.primary
+                              : state.isEmpty
+                              ? colors.onSurfaceVariant
+                              : colors.error,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: '检测 $label',
+              icon: const Icon(Icons.manage_search_rounded),
+              onPressed: locked ? null : () => setup(program, label),
+            ),
+            if (package != null && !installed)
+              Tooltip(
+                message: '安装 $label',
+                child: TextButton(
+                  onPressed: locked
+                      ? null
+                      : () => setup(program, label, package),
+                  child: const Text('安装'),
+                ),
+              )
+            else
+              TextButton(onPressed: launch, child: const Text('启动')),
+          ],
+        ),
+        SizedBox(
+          height: 2,
+          child: active ? const LinearProgressIndicator() : null,
+        ),
+      ],
+    );
+  }
 }
 
 Future<void> reviewPermission(BuildContext context, ChatModel chat) async {

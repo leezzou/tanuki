@@ -2,7 +2,7 @@
 
 豆芽是一个 Android AI 编程工作台。可以在手机上运行 Ubuntu ARM64、Node.js 和 DSH，也可以连接自己的电脑。无需 Root 或单独安装 Termux。
 
-在「对话」里使用流式聊天、语音、交互式终端和 Agent 团队。装好对应的 ACP 适配器后，还可以使用 Codex、Claude Code、Gemini CLI、OpenCode 或自定义 Agent，分别对话或并行处理任务。
+在「对话」里使用流式聊天、语音、交互式终端和 Agent 团队。在「选择 Agent」里可检测和安装 Codex、Claude Code、Gemini CLI 或 OpenCode 的 ACP 适配器。完成各自的登录后即可分别对话或并行处理任务，也能接入自定义 Agent。
 
 原 Tanuki 安装沿用原包名与数据目录。开发签名预发布版支持原渠道覆盖升级，安装包见 [Releases](https://github.com/leezzou/tanuki/releases)。
 

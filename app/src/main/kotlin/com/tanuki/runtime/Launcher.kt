@@ -154,12 +154,15 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         }
     }
     /** 仅由 RuntimeManager 持有本机租约后调用。ACP 原始管道不进入 DSH 日志收集器。 */
-    internal fun spawnAgent(program: List<String>): LocalAgentChild {
+    internal fun spawnAgent(program: List<String>, setup: AgentSetupRequest? = null): LocalAgentChild {
         val args = AgentProcess.checked(program)
         val data = File(paths.runtime, "acp-data")
         check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "Agent 数据目录被重定向" }
-        val child = startProcess(paths.root, args, paths.home, data,
-            paths.workspaces, paths.engines, null, false, null, null, EngineLaunchMode.PROOT, true)
+        val target = AgentProgram.entries.single { it.argv == args }
+        require(setup == null || setup.program == target)
+        val child = startProcess(paths.root, setup?.localArgs() ?: args, paths.home, data,
+            paths.workspaces, paths.engines, null, false, null, null, EngineLaunchMode.PROOT, true,
+            if (setup == null) target else null)
         return LocalAgentChild(child.process, child::stop) {
             val registered = CountDownLatch(1)
             Thread({
@@ -189,7 +192,7 @@ class Launcher(private val context: Context, private val paths: Paths, private v
     private fun startProcess(root: File, args: List<String>, home: File, dshHome: File,
                              workspace: File, engineHome: File, nodeHome: File?, phoneFiles: Boolean,
                              startupTools: File?, startupConfig: DshStartupConfig?, launchMode: EngineLaunchMode,
-                             agent: Boolean): Child {
+                             agent: Boolean, managed: AgentProgram? = null): Child {
         val lib = context.applicationInfo.nativeLibraryDir
         val node = nodeHome ?: if (File(paths.node, "bin/node").isFile || !File(root, "opt/node/bin/node").isFile) paths.node else File(root, "opt/node")
         val pnpm = if (paths.pnpm.exists() || !File(root, "opt/pnpm").exists()) paths.pnpm else File(root, "opt/pnpm")
@@ -244,9 +247,10 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             "-b", "${dshHome.absolutePath}:/dsh-data", "-b", "${workspace.absolutePath}:/workspaces",
             "-b", "${paths.npmArchives.absolutePath}:/opt/download-cache",
             "-b", "${engineHome.absolutePath}:/opt/engines", "-b", "${node.absolutePath}:/opt/node", "-b", "${pnpm.absolutePath}:/opt/pnpm", "-b", "${paths.nodeCache.absolutePath}:/opt/node-cache")
+        val prefix = managed?.bin("/home/tanuki")?.let { "$it:" }.orEmpty()
         val agentBin = if (agent) ":/home/tanuki/.local/bin" else ""
         val environment = listOf(
-            "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
+            "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=${prefix}/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
             "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=xterm-256color", "DEBIAN_FRONTEND=noninteractive",
             "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4", "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
@@ -255,9 +259,10 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                 dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty() && engineHome == paths.engines &&
                 nodeHome == null && args.firstOrNull() == "/opt/node/bin/node") { "仅正常模式的本机助手可使用加速方式" }
             check(EngineLaunchPreferences.restriction(context, launchMode) == null) { "当前系统不支持所选启动方式" }
-            if (launchMode == EngineLaunchMode.DIRECT) checkDirectMounts(root, binds)
+            if (launchMode == EngineLaunchMode.TAWCROOT) TawcDevices.prepare(paths.base)
         }
-        val plan = EngineLaunchPlan.create(launchMode, lib, paths.base, root, workspace, binds, environment, effectiveArgs)
+        val dns = if (launchMode == EngineLaunchMode.DIRECT) DirectEngine.prepare(context, paths, node) else emptyList()
+        val plan = EngineLaunchPlan.create(launchMode, lib, paths.base, root, workspace, binds, environment, effectiveArgs, dns)
         val pb = ProcessBuilder(plan.command).directory(plan.directory)
         pb.environment().apply {
             clear()
@@ -273,18 +278,6 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         log.append("launch $effectiveArgs root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
         return Child(spawn(pb), log, effectiveArgs.firstOrNull() ?: "child", launchMode)
     }
-    // Direct 不实施路径翻译。拒绝回落到宿主的同名目录，防止误写或丢失控制客户端。
-    private fun checkDirectMounts(root: File, binds: List<String>) {
-        val loader = File(root, "lib/ld-linux-aarch64.so.1")
-        check(loader.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()) && loader.canExecute())
-        for (spec in binds.chunked(2).map { it.last() } + listOf("${root.absolutePath}/usr/bin:/usr/bin",
-            "${root.absolutePath}/bin:/bin", "${root.absolutePath}/etc:/etc")) {
-            val host = File(spec.substringBefore(':'))
-            val guest = File(spec.substringAfter(':'))
-            check(java.nio.file.Files.isSameFile(host.toPath(), guest.toPath())) { "Direct 缺少客体目录映射" }
-        }
-    }
-
     /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
     internal suspend fun probeEngine(mode: EngineLaunchMode): Boolean {
         val program = """
@@ -292,8 +285,17 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             if (process.cwd() !== '/workspaces' || process.env.DSH_HOME !== '/dsh-data') process.exit(2)
             for (const path of ['/home/tanuki', '/dsh-data', '/opt/engines', '/opt/tanuki-phone/tanuki-phone.mjs'])
                 fs.accessSync(path, fs.constants.R_OK)
-            const sh = require('node:child_process').spawnSync('/bin/sh', ['-c', 'test -d /workspaces'], {timeout: 3000})
-            if (sh.status !== 0) process.exit(3)
+            const dir = fs.mkdtempSync('/dev/shm/douya-')
+            try {
+                const sample = dir + '/sample'
+                const fd = fs.openSync('/dev/urandom', 'r')
+                const bytes = Buffer.alloc(8)
+                try { if (fs.readSync(fd, bytes) !== 8) process.exitCode = 4 } finally { fs.closeSync(fd) }
+                fs.writeFileSync(sample, bytes.toString('hex'))
+                const sh = require('node:child_process').spawnSync('/bin/sh',
+                    ['-c', 'test -d /workspaces && test -c /dev/null && cat "$1"', 'probe', sample], {timeout: 5000})
+                if (sh.status !== 0 || sh.stdout?.toString() !== bytes.toString('hex')) process.exitCode = 3
+            } finally { fs.rmSync(dir, {recursive: true, force: true}) }
             process.stdout.write('TANUKI_ENGINE_OK')
         """.trimIndent()
         val probe = start(paths.root, listOf("/opt/node/bin/node", "-e", program),

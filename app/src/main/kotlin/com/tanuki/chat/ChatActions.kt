@@ -6,7 +6,6 @@ import com.tanuki.device.PhoneControlActivity
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.ui.*
 import com.tanuki.web.DshAttachmentKind
-import com.tanuki.web.DshMessageRole
 import io.flutter.plugin.common.MethodCall
 import java.net.URI
 import kotlinx.coroutines.*
@@ -18,8 +17,11 @@ internal class VoiceBinding(
     private val dsh: DshNativeController, private val agents: AgentPool,
     emit: (Frame) -> Unit
 ) {
-    val speech = SpeechCall(activity, ::onText, emit)
-    private var turn: Job? = null
+    private val replies = VoiceReplies(scope)
+    val speech = SpeechCall(activity, ::onText, replies::interrupt) { frame ->
+        if (frame["voice"] == "error") replies.detach()
+        emit(frame)
+    }
     private var target: String? = null
     private fun selected() = agents.current?.id ?: dsh.state.value.selectedId
 
@@ -30,16 +32,13 @@ internal class VoiceBinding(
     }
     fun hangup() {
         target = null
-        turn?.cancel()
-        turn = null
+        replies.detach()
         speech.hangup()
     }
-    suspend fun interrupt() {
-        val waiting = turn?.isActive == true && target == selected()
-        turn?.cancel()
-        turn = null
+    fun interrupt() {
+        val response = speech.responseId ?: return
         speech.interrupt()
-        if (waiting) agents.current?.let { agents.cancel(it) } ?: dsh.stop()
+        replies.interrupt(response)
     }
 
     private fun onText(text: String) {
@@ -47,27 +46,38 @@ internal class VoiceBinding(
         val id = target ?: return
         if (id != selected()) return hangup()
         val agent = agents.current
-        turn = scope.launch {
+        fun sameTarget() = selected() == id && target == id && agents.current === agent
+        replies.start(response, { speech.fail(response, "上一轮尚未停止，本句未发送，请检查对话") }) {
+            if (!sameTarget() || speech.responseId != response) return@start
             try {
                 val answer = withTimeoutOrNull(180_000L) {
                     if (agent == null) {
-                        val state = dsh.state.value
-                        val before = state.messages.maxOfOrNull { it.seq } ?: 0
-                        if (state.running || state.sending) return@withTimeoutOrNull null
-                        if (selected() != id || target != id || !dsh.sendVoice(id, text)) return@withTimeoutOrNull null
-                        var fresh = state.streamingText.isEmpty()
-                        val done = dsh.state.first { frame ->
-                            if (frame.streamingText != state.streamingText) fresh = true
-                            if (fresh && frame.selectedId == id && frame.running && target == id) {
-                                speech.stream(response, frame.streamingText)
-                            }
-                            frame.selectedId != id || frame.sendError != null || (!frame.running && !frame.sending &&
-                                frame.messages.any { it.seq > before && it.role == DshMessageRole.ASSISTANT })
+                        val selection = dsh.selectionGeneration
+                        fun sameSession() = sameTarget() && dsh.selectionGeneration == selection
+                        // 先等历史加载，避免上次说过的同一句话在本轮被误认成新回显。
+                        val state = dsh.state.first { !sameSession() || !it.loading }
+                        if (!sameSession() || state.running || state.sending || state.stopping) return@withTimeoutOrNull null
+                        val reply = DshVoiceReply(state, text)
+                        stop = {
+                            // 发出请求到服务器确认间也可插话。待原发送结束再取消，避免停止消息先于请求到达。
+                            val sent = dsh.state.first { !sameSession() || !it.sending }
+                            if (sameSession() && sent.running && !sent.stopping && !reply.superseded(sent)) dsh.stop()
+                            dsh.state.first { !sameSession() || (!it.running && !it.sending && !it.stopping) }
                         }
-                        done.messages.lastOrNull { it.seq > before && it.role == DshMessageRole.ASSISTANT }?.text
+                        if (!dsh.sendVoice(id, text)) return@withTimeoutOrNull null
+                        dsh.state.first { frame ->
+                            !sameSession() || reply.observe(frame) { speech.stream(response, it) }
+                        }
+                        reply.answer
                     } else {
                         val before = agent.response
-                        agents.send(agent, text, clearDraft = false)
+                        val sent = agents.send(agent, text, clearDraft = false)
+                        val attempt = agent.attempt
+                        stop = {
+                            sent.join()
+                            if (sameTarget() && agent.running && agent.attempt == attempt) agents.cancel(agent)
+                            agents.changes.first { !agent.running || !sameTarget() || agent.attempt != attempt }
+                        }
                         agents.changes.first {
                             if (agents.current === agent && agent.running && target == id) {
                                 speech.stream(response, agent.stream.toString())
@@ -128,6 +138,7 @@ internal class ChatActions(
             "hangup" -> voice.hangup()
             "mute" -> voice.speech.mute()
             "interrupt" -> voice.interrupt()
+            "checkAgent", "installAgent" -> agents.prepare(AgentProgram.valueOf(str("program")), call.method == "installAgent")
             "agent" -> {
                 val program = str("program")
                 if (program == "DSH") {

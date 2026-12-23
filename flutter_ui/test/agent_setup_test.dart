@@ -1,0 +1,204 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tanuki_ui/chat.dart';
+import 'package:tanuki_ui/main.dart';
+
+void main() {
+  late ChatModel chat;
+  late List<(String, Wire)> calls;
+
+  Future<void> open(WidgetTester tester, [Wire? state]) async {
+    calls = [];
+    chat = ChatModel(
+      dispatch: (method, args) async => calls.add((method, args)),
+    );
+    chat.apply(state ?? {'id': 'one', 'host': '开发机', 'sshOnly': true});
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: chat.navigator,
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => chooseAgent(context, chat),
+              child: const Text('打开'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+  }
+
+  Future<void> tap(WidgetTester tester, Finder control) async {
+    await tester.ensureVisible(control);
+    await tester.pumpAndSettle();
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('安装明确告知主机、来源与登录，确认前没有请求', (tester) async {
+    await open(tester);
+    await tap(tester, find.byTooltip('安装 Codex'));
+    expect(find.textContaining('将在「开发机」上'), findsOneWidget);
+    expect(find.textContaining('@zed-industries/codex-acp'), findsOneWidget);
+    expect(find.textContaining('https://registry.npmjs.org'), findsOneWidget);
+    expect(
+      find.textContaining(
+        '~/.local/share/douya-agents/CODEX/current/node_modules/.bin',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('登录。请勿在对话中发送凭证'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    await tap(tester, find.text('取消'));
+    expect(calls, isEmpty);
+    await tap(tester, find.byTooltip('安装 Codex'));
+    await tap(tester, find.text('确认安装'));
+    expect(calls.single.$1, 'installAgent');
+    expect(calls.single.$2, {'id': 'one', 'program': 'CODEX'});
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byTooltip('检测 Codex'), findsOneWidget);
+  });
+
+  testWidgets('本机确认的软件包与发给宿主的枚举一致', (tester) async {
+    await open(tester, {'id': 'one', 'online': true, 'host': '本机'});
+    for (final (title, program, package) in [
+      ('Claude Code', 'CLAUDE', '@zed-industries/claude-agent-acp'),
+      ('Gemini CLI', 'GEMINI', '@google/gemini-cli'),
+      ('OpenCode', 'OPENCODE', 'opencode-ai'),
+    ]) {
+      await tap(tester, find.byTooltip('安装 $title'));
+      expect(find.textContaining('将在「本机」上'), findsOneWidget);
+      expect(find.textContaining(package), findsOneWidget);
+      expect(find.textContaining('/$program/current/'), findsOneWidget);
+      await tap(tester, find.text('确认安装'));
+      expect(calls.last.$1, 'installAgent');
+      expect(calls.last.$2, {'id': 'one', 'program': program});
+    }
+    expect(calls, hasLength(3));
+  });
+
+  testWidgets('无 DSH 的本机也能管理 Agent，其他 ACP 只检测', (tester) async {
+    await open(tester, {'id': '', 'agentReady': true, 'host': '本机'});
+    await tap(tester, find.byTooltip('检测 其他 ACP'));
+    expect(calls.single.$1, 'checkAgent');
+    expect(calls.single.$2, {'id': '', 'program': 'CUSTOM'});
+    expect(find.byTooltip('安装 其他 ACP'), findsNothing);
+    chat.apply({
+      'agentSetup': [
+        {'program': 'CUSTOM', 'state': 'MISSING', 'elapsed': 1},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('tanuki-acp'), findsOneWidget);
+    await tap(tester, find.text('Gemini CLI'));
+    expect(calls.last.$1, 'agent');
+    expect(calls.last.$2['program'], 'GEMINI');
+  });
+
+  testWidgets('进度来自宿主，安装过程不可发起第二项操作', (tester) async {
+    await open(tester);
+    await tap(tester, find.byTooltip('检测 Codex'));
+    for (final (state, label, seconds) in [
+      ('START', '准备中', 0),
+      ('DOWNLOAD', '正在下载', 17),
+      ('VERIFY', '正在校验', 28),
+    ]) {
+      chat.apply({
+        'agentSetup': [
+          {'program': 'CODEX', 'state': state, 'elapsed': seconds},
+        ],
+      });
+      await tester.pump();
+      expect(find.textContaining('$label · $seconds 秒'), findsOneWidget);
+      expect(
+        tester
+            .widget<LinearProgressIndicator>(
+              find.byType(LinearProgressIndicator),
+            )
+            .value,
+        isNull,
+      );
+      await tester.tap(find.byTooltip('检测 Claude Code'));
+      await tester.pump();
+      expect(calls, hasLength(1));
+    }
+    chat.apply({
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED', 'elapsed': 32},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已安装'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    await tap(tester, find.text('Codex'));
+    expect(calls.last.$1, 'agent');
+  });
+
+  testWidgets('主机或会话变化后旧确认失效', (tester) async {
+    for (final changes in [
+      [
+        {'host': '新主机'},
+      ],
+      [
+        {'id': 'two'},
+      ],
+      [
+        {'host': '本机', 'sshOnly': false},
+        {'host': '开发机', 'sshOnly': true},
+      ],
+    ]) {
+      await open(tester);
+      await tap(tester, find.byTooltip('安装 Claude Code'));
+      for (final change in changes) {
+        chat.apply(change);
+      }
+      await tester.pumpAndSettle();
+      final button = find.text('确认安装');
+      if (button.evaluate().isNotEmpty) await tap(tester, button);
+      expect(calls, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('本机未准备时只能准备环境或选择主机', (tester) async {
+    await open(tester, {'id': '', 'host': '本机'});
+    expect(find.byTooltip('安装 Codex'), findsNothing);
+    await tap(tester, find.text('准备本机环境'));
+    expect(calls.single.$1, 'start');
+    await tap(tester, find.text('打开'));
+    await tap(tester, find.text('远程主机'));
+    expect(calls.last.$1, 'hosts');
+  });
+
+  testWidgets('窄屏上检测失败后允许重试', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await open(tester, {'id': 'one', 'installed': true, 'host': '本机'});
+    for (final state in [
+      'NO_NODE',
+      'NO_NPM',
+      'UNSUPPORTED',
+      'FAILED',
+      'TIMEOUT',
+      'BUSY',
+      'OLD_NODE',
+      'AVAILABLE',
+    ]) {
+      chat.apply({
+        'agentSetup': [
+          {'program': 'CLAUDE', 'state': state, 'elapsed': 14},
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    await tap(tester, find.byTooltip('检测 Claude Code'));
+    expect(calls.single.$1, 'checkAgent');
+    expect(calls.single.$2['program'], 'CLAUDE');
+  });
+}

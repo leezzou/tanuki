@@ -1,6 +1,8 @@
 # 应用内更新
 
-**当前公开测试版：0.1.14/code19，workspacecheck；tag `v0.1.14` 指向 `3c56167b94efeff47a20bd609b389708ba080ce5`。** 以下构建记录的源码基线为 `16c07591b7ba170a77fdc0720b201a77e5477db3`，属于历史候选验证。 实核 `com.tanuki.modern.workspacecheck`、ARM64、non-debuggable、minSdk26/targetSdk34；普通准备入口重新生成 `artifacts/releases/0.1.14/` 六附件。APK **13,073,258 字节**，SHA-256 `57c2038c22f206f62a2a3b8424bc435e2bb1c515de397620a024f95cf9b89fff`；证书 SHA-256 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。 PR #105 已合并，六附件已发布为 Pre-release；自动发布方案及启用边界见[发布说明](RELEASE.md)。
+0.1.23 / code 28 保持 `com.tanuki.modern.workspacecheck`、开发证书、ARM64 和最低 SDK 26。发布脚本对 code 28 起的包核验 targetSdk 28，保留 code 27 及更早版本的 targetSdk 34 记录。发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
+
+**历史测试版：0.1.14/code19，workspacecheck；tag `v0.1.14` 指向 `3c56167b94efeff47a20bd609b389708ba080ce5`。** 以下构建记录的源码基线为 `16c07591b7ba170a77fdc0720b201a77e5477db3`，属于历史候选验证。 实核 `com.tanuki.modern.workspacecheck`、ARM64、non-debuggable、minSdk26/targetSdk34；普通准备入口重新生成 `artifacts/releases/0.1.14/` 六附件。APK **13,073,258 字节**，SHA-256 `57c2038c22f206f62a2a3b8424bc435e2bb1c515de397620a024f95cf9b89fff`；证书 SHA-256 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。 PR #105 已合并，六附件已发布为 Pre-release；自动发布方案及启用边界见[发布说明](RELEASE.md)。
 
 0.1.14 已合入最终 main 的 #104 常驻 sheet 宿主完整断言，覆盖单一宿主、visible互斥、直属层级和失败详情可空模型；传输与失败详情的产品代码不变。已包含此前 #98/#103 及主题/文案、聊天/分页、动效 A/B/C/D/E/F 等实现。本轮测试类与最终main按字节相等，不保留上一轮发布分支的最小替代断言。
 
@@ -58,7 +60,7 @@
 
 ## 发布者必须提供什么
 
-按用户最新要求，main 每次合并由[本机持久队列](RELEASE.md)按整数递增 patch 和 versionCode 后程序化上传，不逐次询问版本、不派 Agent 上传。`0.1.99` 后是 `0.1.100`、`0.1.101`。封装前核对公开、已安装上限配置及队列保留身份，确保 code 严格递增；重试不重占身份。独立审查、CI、适用 QA 继续在合并前完成。沿用原 workspacecheck 开发证书；目标为 `com.tanuki.modern.workspacecheck`、ARM64、non-debuggable、minSdk26/targetSdk34。
+按用户最新要求，main 每次合并由[本机持久队列](RELEASE.md)按整数递增 patch 和 versionCode 后程序化上传，不逐次询问版本、不派 Agent 上传。`0.1.99` 后是 `0.1.100`、`0.1.101`。封装前核对公开、已安装上限配置及队列保留身份，确保 code 严格递增；重试不重占身份。独立审查、CI、适用 QA 继续在合并前完成。沿用原 workspacecheck 开发证书；目标为 `com.tanuki.modern.workspacecheck`、ARM64、non-debuggable、minSdk26/targetSdk28。
 
 
 下面命令保留 0.1.14/code19 的手工封装示例；该版本已公开发布，不能重建覆盖。自动发布由持久队列传入本次保留版本/code：

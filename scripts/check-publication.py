@@ -141,7 +141,8 @@ def scan_blob(name: str, data: bytes, markers: tuple[bytes, ...], depth: int = 0
     attribution = (member.startswith("licenses/") or "/licenses/" in member
                    or member.rsplit("/", 1)[-1] == "THIRD_PARTY_NOTICES"
                    or ("native-corresponding-sources.tar.gz!" in name and member.startswith(
-                       (".build/sources/termux-proot/", ".build/sources/talloc-2.4.3/"))))
+                       (".build/sources/termux-proot/", ".build/sources/talloc-2.4.3/",
+                        "direct/glibc-packages/", "direct/termux-packages/"))))
     results = [(name, line, rule) for line, rule in content_findings(data, markers, attribution, member.endswith(".kt"))]
     results += [(name, 0, rule) for _, rule in content_findings(name.encode(), markers)]
     if not name.endswith(ZIP_SUFFIXES + (".tar.gz", ".tgz", ".tar")):

@@ -13,7 +13,8 @@ android {
     defaultConfig {
         applicationId = "com.tanuki"
         minSdk = 26
-        targetSdk = 34
+        // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动，主渠道与兼容渠道沿用相同目标版本。
+        targetSdk = 28
         versionCode = configuredCode ?: 19
         versionName = requestedVersion ?: "0.1.14"
         ndk { abiFilters += "arm64-v8a" }
@@ -22,8 +23,8 @@ android {
     testBuildType = providers.gradleProperty("testBuildType").getOrElse("probe")
     flavorDimensions += "execution"
     productFlavors {
-        create("modern") { dimension = "execution"; targetSdk = 34; applicationIdSuffix = ".modern" }
-        create("compat") { dimension = "execution"; targetSdk = 28 }
+        create("modern") { dimension = "execution"; applicationIdSuffix = ".modern" }
+        create("compat") { dimension = "execution" }
     }
     buildTypes {
         debug { isDebuggable = true }
@@ -52,7 +53,11 @@ android {
             excludes += "**/libVkLayer_khronos_validation.so"
         }
     }
-    lint { abortOnError = true }
+    lint {
+        abortOnError = true
+        // GitHub 侧载版本不提交 Google Play。保留商店目标版本告警，其他 lint 错误仍阻止构建。
+        warning += "ExpiredTargetSdkVersion"
+    }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 val noticesDirectory = layout.buildDirectory.dir("generated/notices")
@@ -60,18 +65,28 @@ val syncNotices = tasks.register<Sync>("syncNotices") {
     from(rootProject.file("THIRD_PARTY_NOTICES"))
     from(rootProject.file("LICENSE")) { into("licenses"); rename { "Tanuki-GPL-3.0.txt" } }
     from(rootProject.file("licenses/android-runtime-notices")) { into("licenses/android"); exclude("**/*.pom") }
+    from(rootProject.file("licenses/direct")) { into("licenses/direct") }
     from(rootProject.file("licenses/Flutter-BSD.txt")) { into("licenses") }
     from(rootProject.file("licenses/ANDROID-DEPENDENCIES.md")) { into("licenses") }
     into(noticesDirectory)
 }
 android.sourceSets.getByName("main").assets.srcDir(noticesDirectory)
+// Direct 的 Android 兼容 glibc 与 Ubuntu 自带库分开保存。私有资源只由已签名 APK 分发。
+val directAssets = layout.buildDirectory.dir("generated/direct/assets")
+val directRuntime = tasks.register<Exec>("buildDirectRuntime") {
+    workingDir(rootProject.projectDir)
+    inputs.file(rootProject.file("runtime/build-direct.py"))
+    outputs.dir(directAssets)
+    commandLine("python3", "-B", "runtime/build-direct.py", directAssets.get().asFile.resolve("direct-arm64"))
+}
+android.sourceSets.getByName("main").assets.srcDir(directAssets)
 val nativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
     workingDir(rootProject.projectDir)
     commandLine("bash", "runtime/build-native-runtime.sh")
     inputs.files(rootProject.file("runtime/build-native-runtime.sh"), rootProject.file("runtime/build-tawcroot.py"),rootProject.file("runtime/patches/proot-exitkill.patch"),file("src/main/cpp/supervisor.c"))
     outputs.dir(file("src/main/jniLibs/arm64-v8a"))
 }
-tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncNotices,nativeRuntime) }
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncNotices, nativeRuntime, directRuntime) }
 dependencies {
     implementation("androidx.webkit:webkit:1.10.0")
     implementation("androidx.activity:activity-compose:1.9.0")

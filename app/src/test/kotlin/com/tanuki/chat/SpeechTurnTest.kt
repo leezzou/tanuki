@@ -90,18 +90,19 @@ class SpeechTurnTest {
         assertFalse(call.muted)
     }
 
-    @Test fun noSpeechRetriesAreBoundedAndRequireNewRecognizer() {
+    @Test fun audioConflictRetriesAreBoundedAndRequireNewRecognizer() {
         val call = connected()
+        val input = call.input
         repeat(2) {
-            val old = call.token
-            assertTrue(call.retry(old))
-            assertFalse(call.retry(old))
-            assertNull(call.finish(old, "迟到"))
+            val old = input.open()
+            assertTrue(input.retry(old))
+            assertFalse(input.retry(old))
+            assertNull(input.receive(old, "迟到", true, 100))
         }
-        assertFalse(call.retry(call.token))
-        assertEquals("恢复", call.finish(call.token, "恢复"))
+        assertFalse(input.retry(input.open()))
+        assertEquals("恢复", input.receive(input.open(), "恢复", true, 100)?.sentence)
         call.resume()
-        assertTrue(call.retry(call.token))
+        assertTrue(input.retry(input.open()))
     }
 
     @Test fun speechChunksRespectLengthAndSurrogatePairsWithoutLosingText() {

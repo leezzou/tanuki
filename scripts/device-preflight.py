@@ -143,6 +143,11 @@ def runtime_layout(archive: zipfile.ZipFile, version: str | None, code: int | No
             assets += (KERNEL, "assets/flutter_assets/isolate_snapshot_data")
         else:
             libraries += (AOT_LIB,)
+    if code is not None and code >= 28:
+        assets += ("assets/direct.cjs", "assets/acp/setup.cjs")
+        assets += tuple("assets/direct-arm64/" + name for name in (
+            "ld-linux-aarch64.so.1", "libc.so.6", "libdl.so.2", "libm.so.6", "libpthread.so.0",
+            "libresolv.so.2", "librt.so.1", "libutil.so.1"))
     invalid = [name for name in libraries + assets
                if entries[name] != 1 or archive.getinfo(name).file_size <= 0]
     if invalid:

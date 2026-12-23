@@ -36,10 +36,13 @@ class _CallPageState extends State<CallPage> {
           final speaking = phase == 'speaking';
           final waiting = phase == 'waiting';
           final muted = chat.has('muted');
+          final duplex = chat.has('duplex');
+          final hearing = !muted && chat.has('hearing');
+          final partial = hearing ? chat.text('partial') : '';
           final message = switch (phase) {
             'listening' => '正在听',
             'waiting' => '等待回复',
-            'speaking' => '正在朗读',
+            'speaking' => '正在回答',
             'starting' => '连接语音服务…',
             'muted' => '麦克风已关闭',
             'error' => '语音不可用',
@@ -56,30 +59,44 @@ class _CallPageState extends State<CallPage> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      padding: EdgeInsets.all(speaking ? 44 : 32),
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: colors.primary.withValues(
-                          alpha: muted ? .04 : .10,
+                    _CallIndicator(
+                      speaking: speaking,
+                      muted: muted,
+                      hearing: hearing,
+                      level: chat.number('micLevel'),
+                    ),
+                    const SizedBox(height: 24),
+                    if (active && phase != 'starting') ...[
+                      Text(
+                        muted
+                            ? '已静音'
+                            : duplex
+                            ? hearing
+                                  ? '全双工 · 正在收音'
+                                  : '正在连接麦克风'
+                            : '兼容模式 · 交替收音',
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          color: hearing
+                              ? colors.primary
+                              : colors.onSurfaceVariant,
                         ),
                       ),
-                      child: const _Sprout(size: 76),
-                    ),
-                    const SizedBox(height: 32),
+                      const SizedBox(height: 8),
+                    ],
                     Text(
                       message,
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 16),
                     Text(
                       caption.isNotEmpty
                           ? caption
                           : active
-                          ? '说完稍作停顿，识别完成后自动发送。'
-                          : '使用系统语音识别和朗读服务，可能需要联网。识别后的文字会自动发送到当前对话。离开页面或切到后台即结束通话。',
+                          ? muted
+                                ? '恢复麦克风后可以继续说话。'
+                                : '说完稍作停顿，识别完成后自动发送。'
+                          : '通话时可以直接开口打断，建议佩戴耳机。系统语音服务可能联网，识别的文字会自动发到当前对话。离开页面或切到后台即挂断。',
                       maxLines: 7,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
@@ -88,6 +105,20 @@ class _CallPageState extends State<CallPage> {
                         height: 1.6,
                       ),
                     ),
+                    if (partial.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        partial,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(color: colors.primary),
+                      ),
+                    ] else if (hearing && duplex && (speaking || waiting)) ...[
+                      const SizedBox(height: 12),
+                      Text('可以直接开口打断', style: TextStyle(color: colors.primary)),
+                    ],
                     const SizedBox(height: 32),
                     if (chat.text('approval').isNotEmpty)
                       TextButton(
@@ -142,6 +173,64 @@ class _CallPageState extends State<CallPage> {
         if (didPop) _hangup();
       },
       child: content,
+    );
+  }
+}
+
+/// 内圈表示助手播报，外圈大小只随设备返回的麦克风音量变化。
+class _CallIndicator extends StatelessWidget {
+  const _CallIndicator({
+    required this.speaking,
+    required this.hearing,
+    required this.muted,
+    required this.level,
+  });
+  final bool speaking;
+  final bool hearing;
+  final bool muted;
+  final int level;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final amplitude = hearing ? level.clamp(0, 100) / 100 : 0.0;
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 110);
+    return SizedBox.square(
+      dimension: 184,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          AnimatedContainer(
+            duration: duration,
+            width: 148 + 36 * amplitude,
+            height: 148 + 36 * amplitude,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: colors.primary.withValues(
+                alpha: hearing ? .05 + .11 * amplitude : 0,
+              ),
+            ),
+          ),
+          AnimatedContainer(
+            duration: duration,
+            width: speaking ? 136 : 120,
+            height: speaking ? 136 : 120,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: colors.primary.withValues(alpha: muted ? .04 : .10),
+              border: speaking
+                  ? Border.all(
+                      color: colors.primary.withValues(alpha: .45),
+                      width: 2,
+                    )
+                  : null,
+            ),
+            child: const Center(child: _Sprout(size: 76)),
+          ),
+        ],
+      ),
     );
   }
 }

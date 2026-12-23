@@ -2,7 +2,9 @@
 
 模型使用 API，必要上下文会发送给所配置的模型提供商。DSH、项目文件、Shell 与依赖安装在 Android 本机执行。不能宣传完全离线或代码绝不离开设备。
 
-启动链是 APK 中的 Android ELF supervisor → Bionic PRoot → APK 中的 PRoot ELF loader → Ubuntu glibc 程序。下载文件不是简单 chmod 后直接由 Android execve。实际 targetSdk 34、非 debuggable、SELinux Enforcing 下的启动结果见测试报告；不要求 Root、Termux App、关闭 SELinux 或修改系统镜像。
+默认启动链为 APK 中的 Android ELF supervisor → Bionic PRoot → APK 中的 PRoot ELF loader → Ubuntu glibc 程序。可选的 tawcroot 与 Direct 启动路径见[本机启动方式](RUNTIME-LAUNCH.md)。从 0.1.23 起侧载包采用 targetSdk 28，以允许 Direct 加载私有运行库。使用旧目标版本会改变系统的执行和权限兼容行为，系统可能显示旧应用提醒。不得依赖这些启动方式来隔离不可信代码。无需 Root、Termux App、关闭 SELinux 或修改系统镜像。
+
+外部 Agent 仅在用户确认后安装到所选主机。内置脚本固定 npm 包、版本、平台和 SHA-512，使用独立临时 HOME、缓存和配置执行 `npm ci --ignore-scripts`，校验入口后原子切换。安装器只返回限定的阶段标识，原始诊断不进入聊天。SSH 主机、命令和 npm 自身仍须可信。运行后的 Agent 可使用所选账号的权限访问项目和 HOME，遵循各自的授权配置。
 
 PRoot 不隔离恶意插件与 App 自己的数据，也不提供恶意代码执行的完整边界。官方 DSH 默认权限与审批不被外壳关闭。所选版本的 Linux 沙箱链为 bwrap / Landlock，本模拟器实际返回 `LANDLOCK_ENFORCEMENT=unusable`，首页与诊断保留此结果。不能把程序成功启动当作沙箱成功；不使用假 runner 冒充隔离，也不静默切换 danger-full-access。
 

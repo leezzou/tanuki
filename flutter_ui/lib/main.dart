@@ -176,7 +176,7 @@ class _WorkbenchState extends State<Workbench> {
             if (chat.has('online') && !chat.has('acp'))
               ('manage', Icons.tune_rounded, '模型、插件与对话设置'),
             if (!chat.has('sshOnly'))
-              ('official', Icons.open_in_browser_rounded, '切换到官方网页'),
+              ('official', Icons.open_in_browser_rounded, '打开 DSH 官方网页'),
             if (chat.has('online') && !chat.has('acp'))
               ('refresh', Icons.refresh_rounded, '重新连接'),
             ('licenses', Icons.description_outlined, '开源许可'),
@@ -194,7 +194,11 @@ class _WorkbenchState extends State<Workbench> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 780;
+    final viewport = MediaQuery.sizeOf(context);
+    // 宿主在 840dp 开始预留自己的导航栏，Flutter 看到的是剩余宽度。
+    // 同一门槛可避免窗口放宽时会话列表先出现、被导航挤掉、再出现。
+    final wide = viewport.width >= 840;
+    final headerHeight = math.min(60.0, viewport.height * .35);
     final colors = Theme.of(context).colorScheme;
     return ListenableBuilder(
       listenable: chat,
@@ -206,7 +210,6 @@ class _WorkbenchState extends State<Workbench> {
             chat.text('cwd').split('/').where((s) => s.isNotEmpty).lastOrNull ??
             '';
         final ready = chat.has('live');
-        final thin = MediaQuery.sizeOf(context).height < 370;
         final drawer = _Sessions(chat: chat, wide: wide);
         return Scaffold(
           key: _scaffold,
@@ -218,7 +221,7 @@ class _WorkbenchState extends State<Workbench> {
                 child: Column(
                   children: [
                     SizedBox(
-                      height: thin ? 48 : 60,
+                      height: headerHeight,
                       child: Row(
                         children: [
                           if (!wide)
@@ -252,51 +255,49 @@ class _WorkbenchState extends State<Workbench> {
                                       ),
                                     ),
                                   ),
-                                  if (!thin)
-                                    Flexible(
-                                      child: Row(
-                                        children: [
-                                          Container(
-                                            width: 7,
-                                            height: 7,
-                                            decoration: BoxDecoration(
-                                              shape: BoxShape.circle,
-                                              color: ready
-                                                  ? const Color(0xff239464)
-                                                  : colors.outline,
+                                  Flexible(
+                                    child: Row(
+                                      children: [
+                                        Container(
+                                          width: 7,
+                                          height: 7,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: ready
+                                                ? const Color(0xff239464)
+                                                : colors.outline,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Flexible(
+                                          child: Text(
+                                            [
+                                              if (host.isNotEmpty) host,
+                                              if (chat.has('sshOnly')) '仅 SSH',
+                                              if (path.isNotEmpty) path,
+                                              if (!ready && id.isNotEmpty)
+                                                chat.has('loading')
+                                                    ? '连接中'
+                                                    : '未连接',
+                                            ].join(' · '),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: colors.onSurfaceVariant,
                                             ),
                                           ),
-                                          const SizedBox(width: 6),
-                                          Flexible(
-                                            child: Text(
-                                              [
-                                                if (host.isNotEmpty) host,
-                                                if (chat.has('sshOnly'))
-                                                  '仅 SSH',
-                                                if (path.isNotEmpty) path,
-                                                if (!ready && id.isNotEmpty)
-                                                  chat.has('loading')
-                                                      ? '连接中'
-                                                      : '未连接',
-                                              ].join(' · '),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                color: colors.onSurfaceVariant,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
+                                        ),
+                                      ],
                                     ),
+                                  ),
                                 ],
                               ),
                             ),
                           ),
                           if (id.isNotEmpty &&
                               !chat.has('acp') &&
-                              MediaQuery.sizeOf(context).width >= 365)
+                              viewport.width >= 365)
                             IconButton(
                               tooltip: '终端',
                               icon: const Icon(
@@ -320,8 +321,12 @@ class _WorkbenchState extends State<Workbench> {
                         ],
                       ),
                     ),
-                    if (chat.has('loading') || chat.has('creating'))
-                      const LinearProgressIndicator(minHeight: 2),
+                    SizedBox(
+                      height: math.min(2.0, viewport.height * .05),
+                      child: chat.has('loading') || chat.has('creating')
+                          ? const LinearProgressIndicator()
+                          : null,
+                    ),
                     Expanded(
                       child: Center(
                         child: ConstrainedBox(
@@ -338,7 +343,7 @@ class _WorkbenchState extends State<Workbench> {
                       ConstrainedBox(
                         constraints: BoxConstraints(
                           maxWidth: 820,
-                          maxHeight: MediaQuery.sizeOf(context).height * .56,
+                          maxHeight: viewport.height * .56,
                         ),
                         child: Composer(chat: chat, open: _open),
                       ),
@@ -415,103 +420,113 @@ class _SessionsState extends State<_Sessions> {
           (s) => '${s['title']} ${s['cwd']}'.toLowerCase().contains(filter),
         )
         .toList();
-    return Material(
-      color: colors.surfaceContainerLow,
-      child: Column(
-        children: [
-          ListTile(
-            leading: const _Sprout(size: 32),
-            title: const Text(
-              '豆芽',
-              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 20),
-            ),
-            trailing: IconButton(
-              tooltip: '新对话',
-              onPressed: () {
-                if (chat.has('sshOnly') && !chat.has('acp')) {
-                  chooseAgent(context, chat);
-                } else {
-                  pick('create');
-                }
-              },
-              icon: const Icon(Icons.edit_square),
-            ),
+    final pane = Column(
+      children: [
+        ListTile(
+          leading: const _Sprout(size: 32),
+          title: const Text(
+            '豆芽',
+            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 20),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-            child: TextField(
-              onChanged: (s) => setState(() => filter = s.trim().toLowerCase()),
-              decoration: InputDecoration(
-                hintText: '搜索对话或目录',
-                prefixIcon: const Icon(Icons.search_rounded),
-                filled: true,
-                fillColor: colors.surface,
-                border: const OutlineInputBorder(
-                  borderSide: BorderSide.none,
-                  borderRadius: BorderRadius.all(Radius.circular(18)),
-                ),
+          trailing: IconButton(
+            tooltip: '新对话',
+            onPressed: () {
+              if (chat.has('sshOnly') && !chat.has('acp')) {
+                chooseAgent(context, chat);
+              } else {
+                pick('create');
+              }
+            },
+            icon: const Icon(Icons.edit_square),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+          child: TextField(
+            onChanged: (s) => setState(() => filter = s.trim().toLowerCase()),
+            decoration: InputDecoration(
+              hintText: '搜索对话或目录',
+              prefixIcon: const Icon(Icons.search_rounded),
+              filled: true,
+              fillColor: colors.surface,
+              border: const OutlineInputBorder(
+                borderSide: BorderSide.none,
+                borderRadius: BorderRadius.all(Radius.circular(18)),
               ),
             ),
           ),
-          Expanded(
-            child: list.isEmpty
-                ? Center(child: Text(filter.isEmpty ? '暂无对话' : '没有匹配的对话'))
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    itemCount: list.length,
-                    itemBuilder: (context, i) {
-                      final item = list[i];
-                      return ListTile(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        selected: item['id'] == chat.id,
-                        selectedTileColor: colors.secondaryContainer,
-                        title: Text(
-                          item['title'],
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: item['cwd'] == null
-                            ? null
-                            : Text(
-                                (item['pending'] == true
-                                        ? '待授权 · '
-                                        : item['running'] == true
-                                        ? '运行中 · '
-                                        : '') +
-                                    item['cwd'],
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                        trailing: item['external'] == true
-                            ? IconButton(
-                                tooltip: '关闭会话',
-                                icon: const Icon(Icons.close, size: 18),
-                                onPressed: () =>
-                                    closeExternal(context, chat, item),
-                              )
-                            : item['running'] == true
-                            ? Icon(Icons.graphic_eq, color: colors.primary)
-                            : null,
-                        onTap: () => pick('select', {'target': item['id']}),
-                        onLongPress: () => rename(item),
-                      );
-                    },
-                  ),
+        ),
+        Expanded(
+          child: list.isEmpty
+              ? Center(child: Text(filter.isEmpty ? '暂无对话' : '没有匹配的对话'))
+              : ListView.builder(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  itemCount: list.length,
+                  itemBuilder: (context, i) {
+                    final item = list[i];
+                    return ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      selected: item['id'] == chat.id,
+                      selectedTileColor: colors.secondaryContainer,
+                      title: Text(
+                        item['title'],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: item['cwd'] == null
+                          ? null
+                          : Text(
+                              (item['pending'] == true
+                                      ? '待授权 · '
+                                      : item['running'] == true
+                                      ? '运行中 · '
+                                      : '') +
+                                  item['cwd'],
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                      trailing: item['external'] == true
+                          ? IconButton(
+                              tooltip: '关闭会话',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () =>
+                                  closeExternal(context, chat, item),
+                            )
+                          : item['running'] == true
+                          ? Icon(Icons.graphic_eq, color: colors.primary)
+                          : null,
+                      onTap: () => pick('select', {'target': item['id']}),
+                      onLongPress: () => rename(item),
+                    );
+                  },
+                ),
+        ),
+        const Divider(),
+        ListTile(
+          leading: const Icon(Icons.devices),
+          title: Text(
+            chat.text('host').isEmpty ? '远程主机' : chat.text('host'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
-          const Divider(),
-          ListTile(
-            leading: const Icon(Icons.devices),
-            title: Text(
-              chat.text('host').isEmpty ? '远程主机' : chat.text('host'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            trailing: const Icon(Icons.unfold_more),
-            onTap: () => pick('hosts'),
+          trailing: const Icon(Icons.unfold_more),
+          onTap: () => pick('hosts'),
+        ),
+      ],
+    );
+    // 横屏带键盘时，允许整栏滚动，让新建、搜索和主机入口仍可到达。
+    return Material(
+      color: colors.surfaceContainerLow,
+      child: LayoutBuilder(
+        builder: (context, bounds) => SingleChildScrollView(
+          primary: false,
+          child: SizedBox(
+            height: math.max(280.0, bounds.maxHeight),
+            child: pane,
           ),
-        ],
+        ),
       ),
     );
   }

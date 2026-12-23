@@ -32,7 +32,9 @@ class OperationProgressLayoutTest {
 
     @Test fun `底部导航由外层统一避让且文件页只有一个进度宿主`() {
         val page = ui("TanukiUi.kt")
-        assertTrue(page.contains("bottom = padding.calculateBottomPadding()"))
+        assertTrue(page.contains(".padding(padding)"))
+        assertTrue(page.contains(".consumeWindowInsets(padding)"))
+        assertTrue(page.contains(".stableNavigation(WindowInsets.ime)"))
         assertFalse(page.contains("bottom = if (floatingNavigation) 0.dp"))
         assertTrue(page.contains("val bottomInset = 0.dp"))
         assertEquals("全局进度入口只定义一次", 1, Regex("OperationProgressEntry\\s*\\(").findAll(page).count())

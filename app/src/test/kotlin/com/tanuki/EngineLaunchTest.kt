@@ -28,11 +28,11 @@ class EngineLaunchTest {
             bindings + listOf("-w", "/workspaces", "/usr/bin/env", "-i") + environment + args, plan.command)
     }
 
-    @Test fun acceleratedKeepsPrivateWorkspaceAndControlledToolsWithoutReusingProotShm() {
+    @Test fun acceleratedKeepsPrivateWorkspaceDeviceViewAndSharedMemoryAcrossBackends() {
         val plan = plan(EngineLaunchMode.TAWCROOT)
         assertEquals(workspace, plan.directory)
-        assertEquals(listOf("/native/libsupervisor.so", "/native/libtawcroot.so", "-r", root.path, "-b", "/dev:/dev",
-            "-b", "/proc:/proc", "-b", "/private/workspace:/workspaces", "-b", "/private/browser:/opt/tanuki:ro",
+        assertEquals(listOf("/native/libsupervisor.so", "/native/libtawcroot.so", "-r", root.path, "-b", "/private/tawc-dev:/dev",
+            "-b", "/proc:/proc", "-b", "/private/shm:/dev/shm", "-b", "/private/workspace:/workspaces", "-b", "/private/browser:/opt/tanuki:ro",
             "-b", "/private/phone:/opt/tanuki-phone:ro", "-b", "/private/node:/opt/node:ro",
             "--", "/usr/bin/env", "-i") + environment + args, plan.command)
         assertFalse(plan.command.any { it.contains("sdcard") })
@@ -40,16 +40,39 @@ class EngineLaunchTest {
     }
 
     @Test fun directPreservesGuestIdentityAndDoesNotInheritHostEnvironment() {
-        val plan = plan(EngineLaunchMode.DIRECT)
+        val mounts = bindings + listOf("-b", "/private/home:/home/tanuki", "-b", "/private/dsh:/dsh-data",
+            "-b", "/private/engines:/opt/engines", "-b", "/private/startup:/opt/tanuki-startup")
+        val entry = "/opt/engines/0.2.1-rc.5/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        val args = listOf(node, "--require", "/opt/tanuki-startup/path-cache.cjs", entry,
+            "web", "--no-open", "--host", "127.0.0.1", "--port", "0")
+        fun direct(command: List<String>, binds: List<String> = mounts) = EngineLaunchPlan.create(
+            EngineLaunchMode.DIRECT, "/native", base, root, workspace, binds, environment, command, listOf("192.0.2.1"))
+        val plan = direct(args)
         assertEquals(workspace, plan.directory)
-        assertEquals("/private/ubuntu/lib/ld-linux-aarch64.so.1", plan.command[1])
-        assertEquals(args, plan.command.takeLast(args.size))
-        assertEquals(mapOf("HOME" to "/home/tanuki", "DSH_HOME" to "/dsh-data", "PATH" to "/opt/node/bin:/bin"), plan.environment)
+        assertEquals("/private/direct-arm64/ld-linux-aarch64.so.1", plan.command[1])
+        assertTrue(plan.command[4].startsWith("/private/direct-arm64:"))
+        assertEquals(listOf("/private/node/bin/node", "--require", "/private/direct.cjs", "--require",
+            "/private/startup/path-cache.cjs", entry.replace("/opt/", "/private/")), plan.command.subList(5, 11))
+        assertEquals("/private/home", plan.environment["HOME"])
+        assertEquals("/private/dsh", plan.environment["DSH_HOME"])
+        assertFalse(plan.environment.containsKey("LD_PRELOAD"))
+        val config = org.json.JSONObject(plan.environment.getValue("TANUKI_DIRECT"))
+        assertEquals("/dsh-data", config.getJSONObject("guestEnv").getString("DSH_HOME"))
+        assertEquals("/native/libproot.so", config.getJSONArray("proot").getString(0))
+        assertEquals("192.0.2.1", config.getJSONArray("dns").getString(0))
+        assertEquals(listOf("-e", "probe"), direct(listOf(node, "-e", "probe")).command.takeLast(2))
+        assertThrows(IllegalArgumentException::class.java) { direct(args + "--inspect") }
+        assertThrows(IllegalArgumentException::class.java) { direct(args, mounts + listOf("-b", "/sdcard")) }
+        assertThrows(IllegalArgumentException::class.java) { direct(args, mounts + listOf("-b", "/private/../bad:/tmp")) }
+        assertThrows(IllegalArgumentException::class.java) { direct(args, mounts + listOf("-b", "/private/bad:/opt/node")) }
     }
 
     @Test fun malformedBindingsFailClosed() {
         for (invalid in listOf(listOf("-r", "/"), listOf("-b"), listOf("-b", "bad"),
-                listOf("-b", "/dev:/dev:rw"), listOf("-b", "/dev:/"), listOf("-b", "/tmp:/tmp/../dev"))) {
+                listOf("-b", "/dev:/dev:rw"), listOf("-b", "/dev:/"), listOf("-b", "/tmp:/tmp/../dev"),
+                listOf("-b", "/private/tmp:/dev"), listOf("-b", "/private/tmp\n:/tmp"), listOf("-b", "/dev", "-b", "/dev"),
+                listOf("-b", "/sdcard"), listOf("-b", "/private2/shm:/dev/shm"), listOf("-b", "/proc:/tmp"),
+                listOf("-b", "/private/" + "a".repeat(247) + ":/tmp"), listOf("-b", "/private/tmp:/" + "界".repeat(85)))) {
             assertThrows(IllegalArgumentException::class.java) { plan(EngineLaunchMode.TAWCROOT, invalid) }
         }
     }

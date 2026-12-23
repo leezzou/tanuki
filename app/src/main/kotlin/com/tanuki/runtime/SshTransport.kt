@@ -23,6 +23,7 @@ interface SshTunnel {
     /** 仅 SSH 模式没有本地监听，返回 0，控制器对外显示为 null。 */
     val localPort: Int
     val managed: ManagedDshInstance? get() = null
+    suspend fun openAgentSetup(request: AgentSetupRequest): AgentPipe = throw RemoteHostFailure("当前隧道不支持安装")
     suspend fun openAgent(program: List<String>): AgentPipe = throw RemoteHostFailure("当前隧道不支持远程 Agent")
     suspend fun stopManaged(): Unit = throw RemoteHostFailure("当前连接没有托管 DSH")
     fun isAlive(): Boolean
@@ -239,6 +240,11 @@ private class JschTunnel(
     private val supervisor: ManagedRemote?,
     override val managed: ManagedDshInstance?
 ) : SshTunnel {
+    override suspend fun openAgentSetup(request: AgentSetupRequest): AgentPipe {
+        check(isAlive())
+        return session.openRemoteSetup(request)
+    }
+
     override suspend fun openAgent(program: List<String>): AgentPipe {
         check(isAlive())
         return session.openRemoteAgent(program)

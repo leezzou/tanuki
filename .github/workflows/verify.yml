@@ -71,6 +71,12 @@ jobs:
         run: node scripts/test-phone-control.mjs
       - name: Test managed remote startup
         run: node scripts/test-managed-remote.mjs
+      - name: Test Direct Node bridge
+        run: node scripts/test-direct.mjs
+      - name: Test pinned ACP installation
+        run: node scripts/test-acp-setup.mjs
+      - name: Test Direct runtime archives
+        run: python3 scripts/test-direct-build.py
       - name: Test DSH startup path cache
         run: node scripts/test-dsh-path-cache.mjs
       - name: Test chat session opener

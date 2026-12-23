@@ -1169,6 +1169,45 @@ class SetupPresentationTest {
         }
     }
 
+    @Test fun officialPageReturnsToSameChatWithoutChangingPreference() {
+        val activity = launch()
+        cancelSourceTests()
+        try {
+            val web = browserOf(activity).view
+            val state = mutableStateOf(model(snapshot = runningSnapshot()).copy(nativeDshPreferred = true))
+            val rec = Recorder()
+            val changes = mutableListOf<Boolean>()
+            instrumentation.runOnMainSync {
+                activity.setContent {
+                    TanukiTheme {
+                        val cb = remember { callbacks(state, rec, activity).copy(toggleNativeDsh = {
+                            changes += it
+                            state.value = state.value.copy(nativeDshPreferred = it)
+                        }) }
+                        TanukiUi(state.value, cb, web, dshOpenRequest = 1,
+                            nativeDshPage = { modifier, open ->
+                                Box(modifier, contentAlignment = Alignment.Center) {
+                                    TextButton(onClick = open) { Text("原会话打开网页") }
+                                }
+                            })
+                    }
+                }
+            }
+            click("原会话打开网页")
+            find("返回豆芽对话")
+            instrumentation.runOnMainSync { activity.onBackPressedDispatcher.onBackPressed() }
+            click("原会话打开网页")
+            click("返回豆芽对话")
+            find("原会话打开网页")
+            assertTrue(changes.isEmpty())
+            // 旧版已经保存网页偏好的用户也能从工具栏直接恢复。
+            instrumentation.runOnMainSync { state.value = state.value.copy(nativeDshPreferred = false) }
+            click("返回豆芽对话")
+            find("原会话打开网页")
+            assertEquals(listOf(true), changes)
+        } finally { cleanup(activity) }
+    }
+
     @Test fun actualDshWebViewSurvivesFullscreenWithoutReload() {
         val activity = launch(); cancelSourceTests()
         var beforeShot: Bitmap? = null; var fullShot: Bitmap? = null; var afterShot: Bitmap? = null
