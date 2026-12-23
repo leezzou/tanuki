@@ -63,7 +63,7 @@ class TanukiPlatformThemeTest {
         }
     }
 
-    @Test fun `图标资源与强调及可读蓝角色一致`() {
+    @Test fun `图标资源与强调及可读主色一致`() {
         val colors = values("values", "colors.xml", "color")
         assertEquals(TanukiColorMath.fromArgb(TanukiColorTokens.Light.accent).toHex(), colors["tanuki_icon_accent"])
         assertEquals(TanukiColorMath.fromArgb(TanukiColorTokens.Light.primary).toHex(), colors["tanuki_icon_accent_text"])

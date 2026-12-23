@@ -99,7 +99,7 @@ class ChatNotifier(private val context: Context) {
         val builder = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle("DSH 会话动态")
-            .setContentText("点击返回 Tanuki 查看会话。通知不包含会话内容。")
+            .setContentText("点击返回豆芽查看会话。通知不包含会话内容。")
             .setContentIntent(summaryIntent(target))
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)

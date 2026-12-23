@@ -57,7 +57,7 @@ class DshSessionManagerActivity : ComponentActivity() {
                 val snapshot by runtime.state.collectAsState()
                 val remoteUi by runtime.remoteHost.ui.collectAsState()
                 // 远程 DSH 由 SSH 隧道提供 origin 时本地服务可以已停止，仍应可用。
-                val running = snapshot.service == ServiceState.RUNNING || remoteUi.status.connected
+                val running = runtime.origin != null && (snapshot.service == ServiceState.RUNNING || remoteUi.status.connected)
                 // 远程端点有自己的恢复状态；本地安全模式只约束本地会话。
                 val readOnly = !remoteUi.status.connected && snapshot.recovery.mode != RecoveryMode.NORMAL
                 // origin 是端点身份：远程断开回退本地时端口会变化，必须清空旧目录缓存。
@@ -88,8 +88,8 @@ class DshSessionManagerActivity : ComponentActivity() {
                     hostError = remoteUi.error,
                     onSelectHost = { id ->
                         when (id) {
-                            DshSessionHosts.LOCAL_ID -> if (remoteUi.status.connected) runtime.remoteHost.disconnect()
-                            DshSessionHosts.REMOTE_ID -> remoteUi.saved?.let(runtime.remoteHost::connect)
+                            DshSessionHosts.LOCAL_ID -> if (remoteUi.status.sshConnected) runtime.remoteHost.disconnect()
+                            DshSessionHosts.REMOTE_ID -> remoteUi.saved?.takeUnless { it.sshOnly }?.let(runtime.remoteHost::connect)
                         }
                     },
                     onBack = { finish() }

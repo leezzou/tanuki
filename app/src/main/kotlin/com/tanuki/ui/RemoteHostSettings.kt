@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -224,9 +225,7 @@ private fun RemoteHostSettingsContent(
     val saved = model.remoteHost
     val savedProfile = saved?.let { config ->
         model.remoteProfiles.firstOrNull {
-            it.config.hostIdentity() == config.hostIdentity() &&
-                it.config.user == config.user &&
-                it.config.remoteDshPort == config.remoteDshPort
+            it.config.sameServiceAs(config)
         }
     }
     val failedConfig = model.remoteAttemptConfig
@@ -234,9 +233,7 @@ private fun RemoteHostSettingsContent(
         model.remoteProfiles.firstOrNull { it.id == id }
     } ?: failedConfig?.let { config ->
         model.remoteProfiles.firstOrNull {
-            it.config.hostIdentity() == config.hostIdentity() &&
-                it.config.user == config.user &&
-                it.config.remoteDshPort == config.remoteDshPort
+            it.config.sameServiceAs(config)
         }
     }
 
@@ -300,6 +297,8 @@ private fun RemoteHostSettingsContent(
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         StatusCard(
             model = model,
+            onDisconnect = c.disconnectRemoteHost,
+            onStopManaged = c.stopManagedRemote,
             onEdit = { saved?.let { openExisting(it, savedProfile?.name.orEmpty(), savedProfile?.id) } },
             onForget = { confirmForget = true },
             onConnectSaved = { saved?.let { c.connectRemoteHost(it) } },
@@ -314,6 +313,8 @@ private fun RemoteHostSettingsContent(
         if (model.remotePendingFingerprint != null && wizard == null) {
             HostKeyConfirmationCard(model.remotePendingFingerprint, model.remotePendingHost, c)
         }
+
+        DshRemoteCard(enabled = connectionsEnabled)
 
         LanDiscoveryCard(
             state = discovery,
@@ -392,8 +393,11 @@ private fun RemoteHostSettingsContent(
             title = { Text("切换到远程连接？") },
             text = {
                 Text(
-                    "连接“${profile.name}”后会切换到远程 DSH 页面，当前本地 DSH 页面会断开；本地运行时继续在后台运行。" +
-                        "远程连接失败会自动回退本地。"
+                    when {
+                        profile.config.sshOnly -> "将通过 SSH 连接“${profile.name}”，仅使用电脑上的外部 Agent。要使用手机上的 DSH，请先断开连接。"
+                        profile.config.managed -> "将在“${profile.name}”启动或复用托管 DSH。断开后服务继续运行，可在远程主机页手动停止。"
+                        else -> "将切换到“${profile.name}”上的 DSH。本地运行时继续在后台运行，远程连接失败会自动回退本地。"
+                    }
                 )
             },
             confirmButton = {
@@ -631,6 +635,8 @@ private fun SafetyNote() {
 @Composable
 private fun StatusCard(
     model: TanukiUiModel,
+    onDisconnect: () -> Unit,
+    onStopManaged: (Int) -> Unit,
     onEdit: () -> Unit,
     onForget: () -> Unit,
     onConnectSaved: () -> Unit,
@@ -639,6 +645,21 @@ private fun StatusCard(
 ) {
     val status = model.remote
     val saved = model.remoteHost
+    var confirmStop by remember(status.managedConnectionId) { mutableStateOf(false) }
+    val managedId = status.managedConnectionId
+    if (confirmStop && managedId != null) {
+        AlertDialog(
+            onDismissRequest = { confirmStop = false },
+            title = { Text("停止电脑上的托管 DSH？") },
+            text = { Text("将中断此实例正在运行的任务，其他使用该实例的设备也会断开。仅切回手机请选“断开连接”。") },
+            confirmButton = {
+                TextButton(onClick = { confirmStop = false; onStopManaged(managedId) }, enabled = !model.remoteBusy) {
+                    Text("停止并断开", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("取消") } }
+        )
+    }
     Surface(
         shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -650,7 +671,7 @@ private fun StatusCard(
                 Text(
                     phaseLabel(status.phase),
                     style = MaterialTheme.typography.labelLarge,
-                    color = if (status.connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (status.sshConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Text(
@@ -658,19 +679,24 @@ private fun StatusCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            if (status.connected) {
+            if (status.sshConnected) {
                 RemoteFact("远程主机", status.host)
-                RemoteFact("SSH 隧道", "127.0.0.1:${status.localPort ?: "-"}")
+                status.localPort?.let { RemoteFact("SSH 隧道", "127.0.0.1:$it") }
                 RemoteFact("主机密钥", status.fingerprint)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = onDisconnect, enabled = !model.remoteBusy) { Text("断开连接") }
+                    if (managedId != null) {
+                        TextButton(onClick = { confirmStop = true }, enabled = !model.remoteBusy) { Text("停止托管 DSH") }
+                    }
+                }
             }
             if (saved != null) {
                 if (saved.relay != null) {
                     RemoteFact("当前配置", "TLS 中继 · ${saved.relay.endpointLabel()}")
-                    RemoteFact("远程 DSH", "127.0.0.1:${saved.remoteDshPort}")
                 } else {
                     RemoteFact("当前配置", "${saved.user}@${saved.host}:${saved.sshPort}")
-                    RemoteFact("远程 DSH", "127.0.0.1:${saved.remoteDshPort}")
                 }
+                RemoteFact("服务", saved.serviceLabel())
             }
 
             if (model.remoteBusy && model.remoteStage != null) {
@@ -701,10 +727,10 @@ private fun StatusCard(
             if (saved != null) {
                 OutlinedButton(
                     onClick = onConnectSaved,
-                    enabled = !model.remoteBusy && !status.connected
+                    enabled = !model.remoteBusy && !status.sshConnected
                 ) { Text("连接当前配置") }
             }
-            if (status.connected || status.phase == RemotePhase.CONNECTING) {
+            if (status.sshConnected || status.phase == RemotePhase.CONNECTING) {
                 TextButton(onClick = { onEdit() }) { Text("查看/编辑当前配置") }
             }
             if (saved != null) {
@@ -756,7 +782,7 @@ private fun SavedProfilesCard(
                             }
                             Text(endpoint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                "远程 DSH 127.0.0.1:${profile.config.remoteDshPort}",
+                                profile.config.serviceLabel(),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1057,7 +1083,11 @@ private fun RemoteWizardDialog(
                                 onClick = ::startNext,
                                 enabled = !keyLoading && canStartAttempt,
                                 modifier = Modifier.weight(1f)
-                            ) { Text(if (keyLoading) "正在读取私钥…" else "开始测试连接") }
+                            ) { Text(when {
+                                keyLoading -> "正在读取私钥…"
+                                state.draft.managed -> "启动托管服务并测试"
+                                else -> "开始测试连接"
+                            }) }
                         }
                         RemoteWizardStep.FINGERPRINT -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = ::goBack) { Text("返回修改") }
@@ -1147,7 +1177,7 @@ private fun StepMethod(session: WizardSession, selected: RemoteConnectionMethod?
         modifier = Modifier.fillMaxWidth()
     ) {
         Text(
-            "连接远程会切换到远程 DSH 页面，当前本地 DSH 页面会断开；本地运行时继续在后台运行。远程连接失败会自动回退本地。",
+            "下一步可选择连接远程 DSH 或仅用 SSH 运行外部 Agent。切换主机后，本地运行时会继续在后台运行。",
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(14.dp)
         )
@@ -1318,6 +1348,44 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 
+    Text("电脑上的服务", style = MaterialTheme.typography.titleSmall)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(
+            selected = !state.draft.managed && !state.draft.sshOnly,
+            onClick = { session.machine.updateDraft { it.copy(managed = false, sshOnly = false) } },
+            label = { Text("已有 DSH") }
+        )
+        FilterChip(
+            selected = state.draft.managed,
+            onClick = { session.machine.updateDraft { it.copy(managed = true, sshOnly = false) } },
+            label = { Text("托管 DSH") }
+        )
+        FilterChip(
+            selected = state.draft.sshOnly,
+            onClick = { session.machine.updateDraft { it.copy(managed = false, sshOnly = true) } },
+            label = { Text("仅 SSH") }
+        )
+    }
+    if (state.draft.sshOnly) {
+        Text(
+            "只运行电脑上的外部 Agent，无需安装 DSH。请先在电脑上安装并登录所选 ACP 适配器，确保 SSH 登录后可直接运行。测试只检查 SSH 认证。",
+            style = MaterialTheme.typography.bodySmall
+        )
+        return
+    }
+    if (state.draft.managed) {
+        Text(
+            "测试或连接时，豆芽会通过 SSH 在电脑上启动或复用当前用户的托管 DSH。需要 macOS 或 Linux，且 SSH 环境中可运行 node 和 dsh。",
+            style = MaterialTheme.typography.bodySmall
+        )
+        Text(
+            "服务仅监听电脑本机。断开或关闭向导后仍会继续运行，连接后可在当前主机状态中手动停止。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        return
+    }
+
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(
             value = state.draft.remoteDshPort,
@@ -1411,7 +1479,7 @@ private fun StepPairingConfirm(state: com.tanuki.runtime.RemoteWizardState) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            Text("远程 DSH", style = MaterialTheme.typography.labelMedium)
+            Text("远程服务", style = MaterialTheme.typography.labelMedium)
             Text(preview.dshHint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
 
             Text("6 位配对码", style = MaterialTheme.typography.labelMedium)
@@ -1587,7 +1655,7 @@ private fun StepTest(session: WizardSession, state: com.tanuki.runtime.RemoteWiz
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            RemoteConnectionStage.testStages.forEach { stage ->
+            RemoteConnectionStage.forMode(state.draft.sshOnly).forEach { stage ->
                 StageRow(stage, session.machine.stageStatus(stage))
             }
         }
@@ -1652,7 +1720,12 @@ private fun StepDone(
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("测试通过", style = MaterialTheme.typography.titleMedium)
-            Text("SSH 认证与远程 DSH 探测均成功。", style = MaterialTheme.typography.bodySmall)
+            Text(
+                if (state.draft.sshOnly) "SSH 认证成功。新建对话时将启动所选 Agent。"
+                else if (state.draft.managed) "托管 DSH 已就绪。关闭向导后仍会运行，连接后可手动停止。"
+                else "SSH 认证与远程 DSH 探测均成功。",
+                style = MaterialTheme.typography.bodySmall
+            )
             state.localPort?.let { RemoteFact("本机隧道", "127.0.0.1:$it") }
             state.hostKeyFingerprint?.let { RemoteFact("主机密钥", it) }
         }
@@ -1669,7 +1742,8 @@ private fun StepDone(
         modifier = Modifier.fillMaxWidth()
     )
     Text(
-        "保存并连接会切换到远程 DSH 页面，当前本地 DSH 页面会断开；本地运行时继续在后台运行。之后可在“我的连接”里随时编辑或删除。",
+        if (state.draft.sshOnly) "保存并连接后，可在聊天页使用远程 Agent。断开后恢复本地 DSH。"
+        else "保存并连接后切换到远程 DSH，本地运行时继续在后台运行。可在“我的连接”里编辑或删除。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
@@ -1739,6 +1813,7 @@ data class RemoteHostChipState(val label: String, val tone: RemoteHostChipTone)
 object RemoteHostSwitchPresentation {
     fun of(status: RemoteHostStatus, localRunning: Boolean): RemoteHostChipState = when (status.phase) {
         RemotePhase.CONNECTING -> RemoteHostChipState("切换中…", RemoteHostChipTone.BUSY)
+        RemotePhase.SSH_ONLY -> RemoteHostChipState("电脑·仅 SSH", RemoteHostChipTone.REMOTE)
         RemotePhase.REMOTE -> RemoteHostChipState("电脑·已连接", RemoteHostChipTone.REMOTE)
         RemotePhase.FALLBACK -> RemoteHostChipState("本机·已回退", RemoteHostChipTone.ERROR)
         RemotePhase.LOCAL -> if (localRunning) {
@@ -1828,16 +1903,18 @@ fun RemoteHostSwitchSheet(
             SwitchRow(
                 title = "本机",
                 subtitle = if (localRunning) "本地 DSH · 运行中" else "本地 DSH · 未运行",
-                selected = !status.connected,
+                selected = !status.sshConnected,
                 enabled = RemoteHostSwitchPresentation.canSwitch(status),
                 onClick = onSelectLocal
             )
             profiles.forEach { profile ->
                 SwitchRow(
                     title = profile.name,
-                    subtitle = profile.config.relay?.let { "TLS 中继 · ${it.endpointLabel()}" }
-                        ?: "${profile.config.user}@${profile.config.host}:${profile.config.sshPort}",
-                    selected = status.connected && status.host == profile.config.displayName(),
+                    subtitle = profile.config.serviceLabel() + " · " + (profile.config.relay?.let { "TLS 中继 · ${it.endpointLabel()}" }
+                        ?: "${profile.config.user}@${profile.config.host}:${profile.config.sshPort}"),
+                    selected = status.sshConnected && status.host == profile.config.displayName() &&
+                        profile.config.sshOnly == (status.phase == RemotePhase.SSH_ONLY) &&
+                        profile.config.managed == (status.managedConnectionId != null),
                     enabled = RemoteHostSwitchPresentation.canSwitch(status),
                     onClick = { onSelectProfile(profile) }
                 )
@@ -1888,9 +1965,16 @@ private fun SwitchRow(
     }
 }
 
+private fun RemoteHostConfig.serviceLabel() = when {
+    sshOnly -> "仅 SSH · 远程 Agent"
+    managed -> "自动托管 DSH"
+    else -> "远程 DSH 127.0.0.1:$remoteDshPort"
+}
+
 private fun phaseLabel(phase: RemotePhase): String = when (phase) {
     RemotePhase.LOCAL -> "本地运行时"
     RemotePhase.CONNECTING -> "正在连接"
+    RemotePhase.SSH_ONLY -> "已连接 · 仅 SSH"
     RemotePhase.REMOTE -> "远程已连接"
     RemotePhase.FALLBACK -> "已回退本地"
 }
@@ -1900,6 +1984,8 @@ private fun modeImpact(phase: RemotePhase): String = when (phase) {
         "当前使用手机上的 DSH。选择下面的电脑即可开始连接。"
     RemotePhase.CONNECTING ->
         "正在连接电脑，请稍候。"
+    RemotePhase.SSH_ONLY ->
+        "新建对话时请选择电脑上的外部 Agent。断开后可继续使用手机上的 DSH。"
     RemotePhase.REMOTE ->
         "当前使用电脑上的 DSH。断开后会回到手机。"
     RemotePhase.FALLBACK ->

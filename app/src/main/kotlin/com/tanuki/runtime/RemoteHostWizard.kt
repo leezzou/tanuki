@@ -121,7 +121,9 @@ data class RemoteHostDraft(
     val token: String = "",
     val relayUri: String = "",
     /** 电脑端显示的 6 位核对码；与 [relayUri] 一起使用，单独输入无法完成配对。 */
-    val pairingCode: String = ""
+    val pairingCode: String = "",
+    val managed: Boolean = false,
+    val sshOnly: Boolean = false
 ) {
     override fun toString(): String =
         "RemoteHostDraft(host=$host, sshPort=$sshPort, user=$user, auth=$auth, " +
@@ -140,6 +142,8 @@ data class RemoteHostDraft(
             passphrase = config.passphrase,
             remoteDshPort = config.remoteDshPort.toString(),
             token = config.token,
+            managed = config.managed,
+            sshOnly = config.sshOnly,
             relayUri = config.relay?.toUri().orEmpty(),
             pairingCode = config.relay?.let(RemotePairingCode::of).orEmpty()
         )
@@ -184,14 +188,16 @@ data class RemotePairingPreview(
     val pinSummary: String,
     val sshUser: String,
     val sshPort: Int,
-    val remoteDshPort: Int
+    val remoteDshPort: Int,
+    val managed: Boolean = false,
+    val sshOnly: Boolean = false
 ) {
     /** 证书指纹是否固定；没有固定时依赖系统 CA，界面必须明确说明。 */
     val pinned: Boolean get() = pin.isNotEmpty()
 
     val sshHint: String get() = "$sshUser@127.0.0.1:$sshPort（经中继转发）"
 
-    val dshHint: String get() = "127.0.0.1:$remoteDshPort"
+    val dshHint: String get() = if (sshOnly) "仅 SSH · 远程 Agent" else if (managed) "托管 DSH · 自动端口" else "127.0.0.1:$remoteDshPort"
 
     companion object {
         const val UNNAMED_SOURCE = "链接未包含电脑名，可返回上一步填写展示名"
@@ -215,6 +221,8 @@ data class RemotePairingPreview(
                 },
                 sshUser = draft.user.trim().ifBlank { "<用户名>" },
                 sshPort = draft.sshPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 22,
+                managed = draft.managed,
+                sshOnly = draft.sshOnly,
                 remoteDshPort = draft.remoteDshPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 3080
             )
         }
@@ -426,6 +434,7 @@ object RemoteWizardValidation {
         }
         port(state.draft.sshPort, "SSH 端口", "22")?.let { errors[RemoteWizardField.SSH_PORT] = it }
         user(state.draft.user)?.let { errors[RemoteWizardField.USER] = it }
+        if (state.draft.managed || state.draft.sshOnly) return
         port(state.draft.remoteDshPort, "远程 DSH 端口", "3080")
             ?.let { errors[RemoteWizardField.REMOTE_DSH_PORT] = it }
         token(state.draft.token)?.let { errors[RemoteWizardField.TOKEN] = it }
@@ -863,7 +872,7 @@ class RemoteHostWizard(
             current.copy(
                 stage = stage,
                 completedStages = current.completedStages +
-                    RemoteConnectionStage.entries.filter { it.order < stage.order }
+                    RemoteConnectionStage.forMode(current.draft.sshOnly).filter { it.order < stage.order }
             )
         }
     }
@@ -912,7 +921,7 @@ class RemoteHostWizard(
                 tested = true,
                 localPort = localPort,
                 stage = RemoteConnectionStage.COMPLETE,
-                completedStages = RemoteConnectionStage.testStages.toSet(),
+                completedStages = RemoteConnectionStage.forMode(current.draft.sshOnly).toSet(),
                 failure = null
             )
         }
@@ -995,8 +1004,10 @@ class RemoteHostWizard(
             password = draft.password,
             privateKey = draft.privateKey,
             passphrase = draft.passphrase,
-            remoteDshPort = draft.remoteDshPort.trim().toIntOrNull() ?: return null,
-            token = draft.token,
+            managed = draft.managed,
+            sshOnly = draft.sshOnly,
+            remoteDshPort = if (draft.managed || draft.sshOnly) 3080 else draft.remoteDshPort.trim().toIntOrNull() ?: return null,
+            token = if (draft.managed || draft.sshOnly) "" else draft.token,
             relay = relay
         )
     }

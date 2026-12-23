@@ -177,7 +177,7 @@ if (process.argv[1] && await realpath(process.argv[1]).catch(() => null) === fil
   } catch (error) {
     const code = error instanceof PhoneFileError ? error.code : 'invalid_request';
     process.stderr.write(JSON.stringify({ ok: false, error: code }) + '\n');
-    if (code === 'write_permission_required') process.stderr.write('请用户在 Tanuki 原生文件页单独授权手机文件写入；不要循环重试或绕过。\n');
+    if (code === 'write_permission_required') process.stderr.write('请用户在豆芽原生文件页单独授权手机文件写入；不要循环重试或绕过。\n');
     process.exitCode = 1;
   }
 }

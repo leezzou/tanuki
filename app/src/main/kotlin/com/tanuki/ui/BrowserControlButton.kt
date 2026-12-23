@@ -30,8 +30,8 @@ data class BrowserControlUiState(
 @Composable
 internal fun BrowserControlButton(state: BrowserControlUiState, onToggle: () -> Unit, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
-    FilledTonalIconButton(onClick = onToggle, enabled = state.enabled,
-        modifier = modifier.size(56.dp).shadow(4.dp, CircleShape).pointerInput(Unit) {
+    FilledTonalIconButton(onClick = onToggle, enabled = state.enabled, shape = CircleShape,
+        modifier = modifier.size(56.dp).shadow(if (state.enabled) 2.dp else 0.dp, CircleShape).pointerInput(Unit) {
             // 底栏和侧栏共用：移动超过阈值只取消点击，不在抬手时误切控制权。
             detectDragGestures { change, _ -> change.consume() }
         }.semantics {
@@ -42,6 +42,8 @@ internal fun BrowserControlButton(state: BrowserControlUiState, onToggle: () -> 
         colors = IconButtonDefaults.filledTonalIconButtonColors(
             containerColor = if (state.aiControlled) colors.primary else colors.surfaceContainerHighest,
             contentColor = if (state.aiControlled) colors.onPrimary else colors.onSurface,
+            disabledContainerColor = colors.surfaceContainerLow,
+            disabledContentColor = colors.onSurfaceVariant,
         )) {
         TanukiIconSwap(state.aiControlled, Modifier.size(26.dp)) { controlled ->
             Icon(if (controlled) Icons.Default.SmartToy else Icons.Default.Person, null, Modifier.size(26.dp))

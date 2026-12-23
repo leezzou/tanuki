@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -150,19 +151,26 @@ def inspect_archive(apk, sdk):
     return actual
 
 
-def inspect_workspace_payload(apk, sdk):
+def inspect_workspace_payload(apk, sdk, version=None, code=None):
     # 实核渠道约束，不能把无原生库的 Host CI APK 当作可运行发布包。
     analyzer = sdk / "cmdline-tools/latest/bin/apkanalyzer"
     target = run([analyzer, "manifest", "target-sdk", apk], "核对 target-sdk", capture=True).strip()
     debuggable = run([analyzer, "manifest", "debuggable", apk], "核对 debuggable", capture=True).strip()
     minimum = run([analyzer, "manifest", "min-sdk", apk], "核对 min-sdk", capture=True).strip()
     if target != "34" or minimum != "26" or debuggable != "false":
-        raise ValueError("workspacecheck 必须 min26/target34/non-debuggable")
+        raise ValueError("发布 APK 必须 min26/target34/non-debuggable")
+    # 复用离线 ZIP 布局校验，不执行任何设备探测。版本来自已核验的 APK manifest。
+    spec = importlib.util.spec_from_file_location("apk_layout", Path(__file__).with_name("device-preflight.py"))
+    layout = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(layout)
     with zipfile.ZipFile(apk) as archive:
         libs = {n for n in archive.namelist() if n.startswith("lib/") and n.endswith(".so")}
-        required = {"lib/arm64-v8a/" + n for n in ("libproot.so", "libproot-loader.so", "libsupervisor.so")}
-        if not required <= libs or any(not n.startswith("lib/arm64-v8a/") for n in libs):
-            raise ValueError("workspacecheck 必须仅 ARM64，且包含完整原生运行时")
+        try:
+            required = layout.runtime_layout(archive, version, code, release=True)
+        except layout.GateError as error:
+            raise ValueError(str(error)) from None
+        if any(not n.startswith("lib/arm64-v8a/") for n in libs):
+            raise ValueError("发布 APK 必须仅 ARM64，且包含完整原生运行时")
         for name in required:
             if not 20 <= archive.getinfo(name).file_size <= 64 * 1024 * 1024:
                 raise ValueError("原生运行时为空或过大")
@@ -234,8 +242,8 @@ def prepare(options, tested_apk, pinned):
         print("[复用已测 APK] 哈希已核对，继续验证实际身份与签名", flush=True)
     source_apk = tested_apk or build_apk_path(ROOT, options.channel, options.version)
     entry = entry_for(source_apk, options.channel, options.version, options.version_code, **inspect_archive(source_apk, sdk))
+    inspect_workspace_payload(source_apk, sdk, entry["versionName"], entry["versionCode"])
     if options.channel == "workspacecheck":
-        inspect_workspace_payload(source_apk, sdk)
         expected_certificate = "371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f"
         if entry["certificateSha256"] != expected_certificate:
             raise ValueError("workspacecheck 必须沿用既有开发证书")
@@ -278,6 +286,6 @@ def prepare(options, tested_apk, pinned):
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print(f"打包停止：{error}", file=sys.stderr)
         raise SystemExit(64)

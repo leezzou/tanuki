@@ -54,7 +54,7 @@ internal fun OnboardingScreen(
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 if (!welcome) TextButton(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) { Text("返回") }
-                Text("Tanuki", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text("豆芽", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 TextButton(onClick = onSkip, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text(if (snapshot.operationActive) "后台继续" else "稍后设置")
                 }
@@ -64,7 +64,10 @@ internal fun OnboardingScreen(
                 verticalArrangement = Arrangement.spacedBy(24.dp)) {
                 if (welcome) {
                     Spacer(Modifier.height(16.dp))
-                    TanukiIcon(TanukiGlyph.Terminal, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(48.dp))
+                    androidx.compose.foundation.Image(
+                        androidx.compose.ui.res.painterResource(com.tanuki.R.drawable.ic_tanuki),
+                        contentDescription = null, modifier = Modifier.size(48.dp)
+                    )
                     Text("把想法变成\n手机上的项目", style = MaterialTheme.typography.headlineLarge,
                         modifier = Modifier.semantics { heading() })
                     Text("在手机上运行开发助手，处理代码、文件和项目。模型通过网络提供服务。",
@@ -143,7 +146,7 @@ private fun InterfaceOptions(nativeSelected: Boolean, onSelect: (Boolean) -> Uni
     Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("选择对话界面", style = MaterialTheme.typography.titleMedium)
         InterfaceOption("网页界面", "官方完整功能。", !nativeSelected) { onSelect(false) }
-        InterfaceOption("手机界面", "适合手机的对话视图，高级功能可切回网页。", nativeSelected) { onSelect(true) }
+        InterfaceOption("手机界面", "支持多 Agent、语音通话和交互式终端。可随时切回 DSH 网页。", nativeSelected) { onSelect(true) }
         Text("可在设置 → 引擎与更新 → 网页与兼容性中随时切换。", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -169,7 +172,7 @@ internal fun OnboardingBannerCard(banner: OnboardingBanner, onOpen: () -> Unit, 
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(if (banner.kind == OnboardingBannerKind.UPGRADE) "已更新到新版本" else "继续设置 Tanuki",
+            Text(if (banner.kind == OnboardingBannerKind.UPGRADE) "已更新到新版本" else "继续设置豆芽",
                 style = MaterialTheme.typography.titleSmall)
             Text(if (banner.kind == OnboardingBannerKind.UPGRADE) "可查看当前运行方式与界面偏好。"
                 else "回到准备页面，查看当前进度或选择连接电脑。",

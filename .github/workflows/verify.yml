@@ -55,6 +55,8 @@ jobs:
         run: python3 scripts/test-release-source.py
       - name: Test native cache identity with synthetic tools
         run: python3 scripts/test-native-cache.py
+      - name: Test tawcroot source and executable validation
+        run: python3 scripts/test-tawcroot-build.py
       - name: Test publication checks
         run: python3 scripts/test-publication.py
       - name: Test development gates
@@ -65,6 +67,10 @@ jobs:
         run: node scripts/test-browser-client.mjs
       - name: Test Phone client
         run: node scripts/test-phone-client.mjs
+      - name: Test phone control client
+        run: node scripts/test-phone-control.mjs
+      - name: Test managed remote startup
+        run: node scripts/test-managed-remote.mjs
       - name: Test DSH startup path cache
         run: node scripts/test-dsh-path-cache.mjs
       - name: Test chat session opener
@@ -111,12 +117,31 @@ jobs:
     env:
       ANDROID_SDK_ROOT: /home/runner/android-sdk
       ANDROID_HOME: /home/runner/android-sdk
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+      DART_SUPPRESS_ANALYTICS: 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Flutter 3.50.4 and Dart 3.14.4
+        # 固定官方 Linux x64 归档，先校验再解包。整个作业只使用该 SDK。
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.4-stable.tar.xz \
+            -o flutter.tar.xz
+          echo '42e2c5ae1fb14b1653570b17d5f7b30d11cc3fb412d03e695ef8150bb8abf468  flutter.tar.xz' | sha256sum -c -
+          tar -xJf flutter.tar.xz
+          rm flutter.tar.xz
+          echo "FLUTTER_ROOT=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
+      - name: Verify Flutter SDK, dependencies, formatting, analysis and tests
+        run: bash scripts/verify-flutter.sh
       - name: Cache Android SDK
         uses: actions/cache@v4
         with:
@@ -136,8 +161,10 @@ jobs:
             mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
           fi
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --licenses > /dev/null
-          "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install "platforms;android-36" "build-tools;35.0.0"
+          "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+      - name: Prepare Flutter Android artifacts
+        run: '"$FLUTTER_ROOT/bin/flutter" precache --android'
       - name: Cache Gradle
         uses: actions/cache@v4
         with:

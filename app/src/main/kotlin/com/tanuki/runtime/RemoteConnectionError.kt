@@ -17,6 +17,9 @@ enum class RemoteConnectionStage(val label: String, val order: Int) {
     companion object {
         /** 测试连接需要展示的五个阶段；完成态单独展示。 */
         val testStages: List<RemoteConnectionStage> = entries.filter { it != COMPLETE }
+        private val sshStages = testStages.takeWhile { it.order <= AUTHENTICATION.order }
+
+        fun forMode(sshOnly: Boolean) = if (sshOnly) sshStages else testStages
     }
 }
 
@@ -135,6 +138,14 @@ object RemoteConnectionErrors {
         }
         if (error is RemoteHostFailure) {
             val message = error.message.orEmpty()
+            if (message.startsWith("托管 DSH")) {
+                return RemoteFailureInfo(
+                    stage = RemoteConnectionStage.DSH_PROBE,
+                    kind = RemoteFailureKind.DSH_PROBE,
+                    reason = message,
+                    suggestion = "也可选择连接已有实例，手动填写远程 DSH 端口"
+                )
+            }
             if (message.contains("DSH")) {
                 return RemoteFailureInfo(
                     stage = RemoteConnectionStage.DSH_PROBE,

@@ -39,7 +39,7 @@ internal object ApkInstallAccess {
         mutex.withLock {
             revokeLocked(app)
             val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, MIME).apply {
-                clipData = ClipData.newRawUri("Tanuki APK", uri)
+                clipData = ClipData.newRawUri("豆芽 APK", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             // 不预授予普通APK关联应用；只允许实际匹配的、可导出的系统安装处理器。

@@ -486,6 +486,23 @@ class DshNativeControllerTest {
         assertTrue(state.sessions.any { it.id == "A" })
     }
 
+    @Test fun leavingVoicePageStopsWaitingButDoesNotStrandAcceptedSend() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val controller = controller(FakeSource(listOf(session("A")), sendGate = gate))
+        controller.refresh()
+        awaitSelection(controller, "A")
+        assertFalse(controller.sendVoice("B", "已切走的语音"))
+        val page = launch { controller.sendVoice("A", "语音文字") }
+        awaitState(controller) { it.sending }
+        page.cancel()
+        page.join()
+        assertTrue(controller.state.value.sending)
+        gate.complete(Unit)
+        val sent = awaitState(controller) { !it.sending }
+        assertTrue(sent.notice.orEmpty().contains("官方"))
+        assertNull(sent.sendError)
+    }
+
     @Test fun delayedSendSuccessCannotRefreshAnotherSelectedSession() = runBlocking {
         val gate = CompletableDeferred<Unit>()
         val source = FakeSource(
@@ -499,7 +516,7 @@ class DshNativeControllerTest {
         val job = launch { controller.send("A prompt") }
         awaitState(controller) { it.sending }
         controller.select("B", force = true)
-        awaitSelection(controller, "B")
+        assertFalse(awaitSelection(controller, "B").sending)
         gate.complete(Unit)
         job.join()
 
@@ -524,7 +541,7 @@ class DshNativeControllerTest {
         val job = launch { controller.send("A prompt") }
         awaitState(controller) { it.sending }
         controller.select("B", force = true)
-        awaitSelection(controller, "B")
+        assertFalse(awaitSelection(controller, "B").sending)
         gate.complete(Unit)
         job.join()
 
@@ -561,6 +578,24 @@ class DshNativeControllerTest {
         assertEquals(listOf("A" to "新标题"), requests)
         assertEquals("官方标题", controller.state.value.selectedSession!!.displayTitle)
         assertEquals(original, controller.state.value.messages)
+    }
+
+    @Test fun sidebarCanRenameOnlyListedSessionsWithoutChangingSelection() = runBlocking {
+        val requests = mutableListOf<Pair<String, String>>()
+        val controller = DshNativeController(
+            FakeSource(listOf(session("A"), session("B"))), CoroutineScope(Dispatchers.Unconfined),
+            renameRemote = { id, title -> requests += id to title; Result.success(title) }
+        )
+        controller.refresh()
+        val original = awaitSelection(controller, "A")
+        assertFalse(controller.renameSession("B", "旧页面").isSuccess)
+        assertFalse(controller.renameSession("C", "不存在", fromList = true).isSuccess)
+        assertTrue(controller.renameSession("B", "新标题", fromList = true).isSuccess)
+        assertEquals(listOf("B" to "新标题"), requests)
+        val state = controller.state.value
+        assertEquals(original.selectedSession, state.selectedSession)
+        assertEquals(original.messages, state.messages)
+        assertEquals("新标题", state.sessions.single { it.id == "B" }.displayTitle)
     }
 
     @Test fun renameFailureKeepsOriginalTitleAndRejectsInvalidInput() = runBlocking {

@@ -1,5 +1,42 @@
 # 测试现状
 
+## 豆芽 0.1.22 候选验证（2026-12-23）
+
+本次沿用 0.1.21 的 workspacecheck 开发签名，候选版本代码 27。测试与实现边界见[交接记录](handoffs/20261223-1437-douya-workbench.md)和[工作台说明](WORKBENCH.md)。
+
+### 主机测试
+
+- Flutter 3.50.4 / Dart 3.14.4 的 `bash scripts/verify-flutter.sh` 校验工具链、锁文件、格式与静态分析，15 项测试通过。包含窄屏、平板、草稿回声、权限、终端自动回包、挂断和多选任务。
+- JDK 17、SDK 36 与 NDK 27.2.12479018。完整 `testModernDebugUnitTest` 产生 167 份 JUnit XML，1568 项通过，失败、错误和跳过均为 0。覆盖启动方式、环境进程互锁、SSH、托管协议、ACP、语音、会话切换与终端。产品与测试分批更新导致的中间构建失败不计入通过结果。
+- 最终 Gradle 集成构建成功（5 分 4 秒），包含 debug、AndroidTest、release 和 lint。Android lint 0 错误、128 警告、2 提示。
+- Node、Python 的工作流、分发、协议、远端中继与合成工具测试见交接命令表。原生组件源码包含 tawcroot 的上游许可与对应源码。第三方 POM 与 License 按原字节保留。
+- 在仅限回环网络的独立 HOME 测试真实 DSH 0.2.2-rc.5。内置托管脚本启动服务，第二次复用同一实例，随后停止。独立协议客户端创建空会话与真实 PTY，接收终端快照、调整尺寸、输入测试命令、检查回显和序号并关闭，详见[终端验证](WORKBENCH-TOOLS.md)。
+
+本机在已有开发证书和已配置的 Android、Flutter SDK 下，按下列参数生成候选。第二个安装后缀脚本只调整 debug 与 probe，release 使用原包名。构建时本地复用经过中央仓库校验的 Kotlin 编译器缓存。
+
+```sh
+./gradlew --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2200m -Dfile.encoding=UTF-8' \
+  -PtestBuildType=debug -PdevelopmentReleaseSigning=true \
+  -PtanukiVersionName=0.1.22 -PtanukiVersionCode=27 \
+  -I scripts/development-signing.init.gradle -I scripts/native-cache.init.gradle \
+  -I scripts/workspace-verification.init.gradle -I scripts/douya-preview.init.gradle \
+  :app:assembleModernDebug :app:assembleModernDebugAndroidTest \
+  :app:testModernDebugUnitTest :app:assembleModernRelease :app:lintModernDebug
+```
+
+### 模拟器与未验边界
+
+- Pixel 7 API 34 / ARM64，独立临时数据盘。原 AVD 可用空间不足，未卸载或清除应用。中间调试构建在深色模式下，通过 SSH 向回环测试主机发送合成 ACP 请求。Codex 与 OpenCode 各自协商会话，测试单次和两路并行发送。两条通道均返回分片内容。未安装或登录真实供应商适配器。
+- debug 专用包通过 `AppBrandingTest`、`RemoteHostKeystoreTest` 与 `FlutterChatIntegrationTest` 三项仪器测试。最后一项使用合成消息和 Flutter 引擎验证浏览对话、选择 Agent 和终端入口，无在线终端服务。
+- 从公开版本下载并核对 0.1.21 APK、证书与更新清单，在独立测试盘安装并选择稍后设置。对空闲安装执行 `adb install -r` 升级到 0.1.22 候选。安装前后 appId、首次安装时间及引导选择相同，页头从 Tanuki 变为豆芽。启动 AOT 对话页，核验新图标与标题。
+- 在升级后实际 APK 的「托管 DSH」中手动核对临时主机指纹并连接。测试用 SSH 服务仅监听回环，接收与 APK 内置脚本逐字节匹配的请求，在独立 HOME 启动真实 DSH，连接时复用。通过隧道新建 DSH 空会话和终端，使用手机键盘输入 `echo Douya` 与 `node --version`，分别回显 Douya 与 v26.15.1。确认结束终端，打开团队空列表与语音说明页，最后从手机停止托管实例并切回本地。未访问用户工作目录或模型凭据。
+- 本次不验收真机、已有 Ubuntu 和模型数据的迁移、真实账号、模型计费任务、跨网 DSH Remote、系统语音引擎、无障碍实控、Shizuku、ADB 协助及实验性运行方式的设备兼容性。API Key 保存问题仍暂停。旧测试报告只适用于原提交。
+
+### 签名与公开内容检查
+
+- 用 aapt、apksigner、ZIP 校验及运行时工具逐字节比较，核对 `com.tanuki.modern.workspacecheck`、显示名豆芽、0.1.22 / 27、minSdk 26、targetSdk 34、仅 arm64-v8a、不可调试，包含 Flutter AOT 和完整运行时。开发证书 SHA-256 为 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`，与公开旧包一致。APK 22,413,369 字节，SHA-256 为 `4f9c0d5b426632a2a32262e018683b922f4eb90d52e79e721d943e2c1c15fa4e`。
+- 候选源码 ZIP 经 `check-publication.py --archive` 检查，无发现。对 APK 单独运行同一检查返回两处需复核。与官方 v0.1.21 APK 对比，jBCrypt 第三方许可证的内容逐字节一致，四个 DEX 密钥格式判断字符串均止于开头标记，标记后的内容长度为零，数量和长度与旧版相同。保留原始第三方许可和格式校验，不把自动扫描记为零告警。
+
 ## PR107最新main冲突修复（仅rebase，未重验）
 
 - 按用户立即合并要求，将公开ad0916三提交rebase到实际main af416b16f6247dd709b2744095314f334ec5fd94，保留106主题和108引导；冲突仅本文插入/标题，双方验证正文保留，代码补丁未变化。未混入受控帧/cursor取证/questions/HostActions WIP。

@@ -1,0 +1,16 @@
+name: tanuki_ui
+description: 豆芽的对话工作台
+version: 1.0.0
+publish_to: none
+environment:
+  sdk: ">=3.9.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_markdown_plus: ^1.0.5
+  xterm: ^4.0.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true

@@ -495,6 +495,20 @@
   },
   {
     "group": "androidx.customview",
+    "name": "customview",
+    "version": "1.0.0",
+    "filename": "customview-1.0.0.aar",
+    "sha256": "20e5b8f6526a34595a604f56718da81167c0b40a7a94a57daa355663f2594df2",
+    "licenses": [
+      {
+        "name": "The Apache Software License, Version 2.0",
+        "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      }
+    ],
+    "noticeFiles": []
+  },
+  {
+    "group": "androidx.customview",
     "name": "customview-poolingcontainer",
     "version": "1.0.0",
     "filename": "customview-poolingcontainer-1.0.0.aar",
@@ -541,6 +555,36 @@
     "version": "1.4.0",
     "filename": "emoji2-1.4.0.aar",
     "sha256": "433febd3434a45667176c76a64f3f205ca6335a6b544c5b5d57f25a38a375242",
+    "licenses": [
+      {
+        "name": "The Apache Software License, Version 2.0",
+        "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      }
+    ],
+    "noticeFiles": []
+  },
+  {
+    "group": "androidx.exifinterface",
+    "name": "exifinterface",
+    "version": "1.4.1",
+    "filename": "exifinterface-1.4.1.aar",
+    "sha256": "17e17a6b86bb54074d3a7ecfa695ab920eaff4cf667a8371ed82e377580cfcf6",
+    "licenses": [
+      {
+        "name": "The Apache Software License, Version 2.0",
+        "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      }
+    ],
+    "noticeFiles": [
+      "META-INF_androidx_exifinterface_exifinterface_LICENSE.txt"
+    ]
+  },
+  {
+    "group": "androidx.fragment",
+    "name": "fragment",
+    "version": "1.7.1",
+    "filename": "fragment-1.7.1.aar",
+    "sha256": "7ddebe9d830a04963733dcb340cab4bac1e69dfca797a6d59aa7bc56282150af",
     "licenses": [
       {
         "name": "The Apache Software License, Version 2.0",
@@ -1066,6 +1110,20 @@
     "noticeFiles": []
   },
   {
+    "group": "androidx.viewpager",
+    "name": "viewpager",
+    "version": "1.0.0",
+    "filename": "viewpager-1.0.0.aar",
+    "sha256": "147af4e14a1984010d8f155e5e19d781f03c1d70dfed02a8e0d18428b8fc8682",
+    "licenses": [
+      {
+        "name": "The Apache Software License, Version 2.0",
+        "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      }
+    ],
+    "noticeFiles": []
+  },
+  {
     "group": "androidx.webkit",
     "name": "webkit",
     "version": "1.10.0",
@@ -1112,6 +1170,22 @@
     ]
   },
   {
+    "group": "androidx.window",
+    "name": "window-java",
+    "version": "1.5.0",
+    "filename": "window-java-1.5.0.aar",
+    "sha256": "63a1b2ba72a19547e6eb54afd88851f389386f2da7f8e9f9ce1f8c5effd81e5c",
+    "licenses": [
+      {
+        "name": "The Apache Software License, Version 2.0",
+        "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      }
+    ],
+    "noticeFiles": [
+      "META-INF_androidx_window_window-java_LICENSE.txt"
+    ]
+  },
+  {
     "group": "androidx.work",
     "name": "work-runtime",
     "version": "2.9.1",
@@ -1131,6 +1205,20 @@
     "version": "2.9.1",
     "filename": "work-runtime-ktx-2.9.1.aar",
     "sha256": "8f4cc53ac1879665b14d2f17ad4fbcb3045a4b74774250b99829b1c13f7b7728",
+    "licenses": [
+      {
+        "name": "The Apache Software License, Version 2.0",
+        "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+      }
+    ],
+    "noticeFiles": []
+  },
+  {
+    "group": "com.getkeepsafe.relinker",
+    "name": "relinker",
+    "version": "1.4.5",
+    "filename": "relinker-1.4.5.aar",
+    "sha256": "b03b4d113a9fef79400ae854c17757c2915725e6ffd1d61116eadaeb5613374a",
     "licenses": [
       {
         "name": "The Apache Software License, Version 2.0",
@@ -1220,6 +1308,24 @@
       "META-INF_LICENSE.txt",
       "META-INF_NOTICE.txt"
     ]
+  },
+  {
+    "group": "io.flutter",
+    "name": "arm64_v8a_release",
+    "version": "1.0.0-9cd60c2018612c4602571f959abc20236181c996",
+    "filename": "arm64_v8a_release-1.0.0-9cd60c2018612c4602571f959abc20236181c996.jar",
+    "sha256": "b144f38dd6f93635c90ab4ac587aa0cd35e11dab859c744a48236cf9743caf1b",
+    "licenses": [],
+    "noticeFiles": []
+  },
+  {
+    "group": "io.flutter",
+    "name": "flutter_embedding_release",
+    "version": "1.0.0-9cd60c2018612c4602571f959abc20236181c996",
+    "filename": "flutter_embedding_release-1.0.0-9cd60c2018612c4602571f959abc20236181c996.jar",
+    "sha256": "9fe04aa7a7bcb5d7650ecd902f81dfc74b6f537c55bd92f652a2bde4f9091465",
+    "licenses": [],
+    "noticeFiles": []
   },
   {
     "group": "io.github.kyant0",

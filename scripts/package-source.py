@@ -10,23 +10,25 @@ import shutil
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
-NAME = "Tanuki-0.1.7"
+# 未指定版本时只产出开发源码包。正式附件沿用更新源支持的版本命名。
+NAME = "Douya-development"
 OUTPUT = ROOT / "artifacts/sources" / f"{NAME}-source.zip"
 FILES = (
     ".gitignore", "AGENTS.md", "LICENSE", "README.md", "THIRD_PARTY_NOTICES",
     "build.gradle.kts", "settings.gradle.kts", "gradle.properties",
     "gradlew", "gradlew.bat", "app/build.gradle.kts",
+    "flutter_ui/pubspec.yaml", "flutter_ui/pubspec.lock", "flutter_ui/lib/main.dart",
 )
 # 原生对应源码附件不作为 Git 检出或可迁移源码指纹的前置条件；
 # 两个附件都已生成时才一并打包，以满足二进制分发的许可要求。
 EXTRAS = ("artifacts/sources/native/Tanuki-native-corresponding-sources.tar.gz", "artifacts/sources/native/native-source-SHA256SUMS")
-TREES = ("app/src", "gradle", "runtime", "scripts", ".github", "docs", "licenses")
-OMIT_PARTS = {"__pycache__", ".DS_Store", ".git", ".gradle", ".build", "build", "private", ".private",
+TREES = ("flutter_ui", "app/src", "gradle", "runtime", "scripts", ".github", "docs", "licenses")
+OMIT_PARTS = {".dart_tool", ".flutter-plugins", ".flutter-plugins-dependencies", ".android", ".ios", "coverage", "__pycache__", ".DS_Store", ".git", ".gradle", ".build", "build", "private", ".private",
               ".idea", ".vscode", ".ssh", ".aws", ".kotlin", ".cxx", ".externalNativeBuild", ".cache",
               "node_modules", ".npm", ".pnpm-store", ".venv", "venv", ".pytest_cache", ".mypy_cache",
               ".ruff_cache", ".pi", ".dsh", "captures", "out", "dist", "artifacts"}
 OMIT_NAMES = {"local.properties", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".envrc",
-              "keystore.properties", "signing.properties", "key.properties", "credentials.json"}
+              "keystore.properties", "signing.properties", "key.properties", "credentials.json", "pubspec_overrides.yaml"}
 OMIT_SUFFIXES = {".pyc", ".pyo", ".pyd", ".keystore", ".jks", ".p12", ".pfx", ".key", ".pem", ".iml",
                  ".log", ".har", ".hprof", ".trace", ".dmp", ".heapsnapshot", ".pcap", ".pcapng",
                  ".apk", ".aab", ".apks", ".dex", ".class", ".o", ".so", ".a", ".bak", ".orig", ".rej",

@@ -1,7 +1,7 @@
 package com.tanuki.web
 
 /**
- * DSH 主界面的用户选择。默认是官方界面；原生界面只是可切换的展示层，
+ * DSH 主界面的用户选择。新安装默认进入多 Agent 界面，保留已保存的选择，
  * 不改变 DSH 进程、数据目录或官方网页。
  */
 enum class DshUiMode(val storageValue: String) {

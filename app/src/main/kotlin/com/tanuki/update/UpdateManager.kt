@@ -87,9 +87,13 @@ class UpdateManager(
             if (!manager.awaitInitialized()) return@launch
             val retryId = manager.beginOperationRetry { install(release, reinstall) }
             try {
-                check(manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING) && !manager.hasLiveChild) { "请确认停止服务后再安装，可能中断任务" }
-                check(manager.state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复" }
                 manager.mutation.withLock {
+                    if (manager.rejectLocalAgentMutation()) {
+                        manager.completeOperationRetry(retryId)
+                        return@launch
+                    }
+                    check(manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING) && !manager.hasLiveChild) { "请确认停止服务后再安装，可能中断任务" }
+                    check(manager.state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复" }
                     manager.components.refresh(false)
                     check(manager.components.baseReady()) { "请先安装 Ubuntu 和 Node.js" }
                     manager.components.checkNodeRange(release.node)
@@ -153,8 +157,12 @@ class UpdateManager(
             if (!manager.awaitInitialized()) return@launch
             val retryId = manager.beginOperationRetry { stage(release) }
             try {
-                check(manager.state.value.service !in setOf(ServiceState.RUNNING,ServiceState.STARTING,ServiceState.STOPPING) && !manager.hasLiveChild) { "请先停止 DSH" }
                 manager.mutation.withLock {
+                    if (manager.rejectLocalAgentMutation()) {
+                        manager.completeOperationRetry(retryId)
+                        return@launch
+                    }
+                    check(manager.state.value.service !in setOf(ServiceState.RUNNING,ServiceState.STARTING,ServiceState.STOPPING) && !manager.hasLiveChild) { "请先停止 DSH" }
                     manager.components.refresh(false)
                     check(manager.components.baseReady()) { "请先安装 Ubuntu 和 Node.js" }
                     manager.components.checkNodeRange(release.node)
@@ -230,10 +238,11 @@ class UpdateManager(
         if (job?.isActive == true || !keepForeground()) return
         job = manager.scope.launch {
             if (!manager.awaitInitialized()) return@launch
-            manager.state.update { it.copy(update=UpdateState.RESTORING,failedOperation=null) }
             try {
-                check(manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING)) { "请先停止服务" }
                 manager.mutation.withLock {
+                    if (manager.rejectLocalAgentMutation()) return@launch
+                    check(!manager.hasLiveChild && manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING)) { "请先停止服务" }
+                    manager.state.update { it.copy(update=UpdateState.RESTORING,failedOperation=null) }
                     DataSnapshots.restore(manager.paths)
                     manager.state.update { it.copy(dsh = manager.paths.metadata().getString("dsh"), update = UpdateState.RESTORED_PENDING_CHECK, error = "", failure = null) }
                     manager.event("已恢复匹配程序和数据快照，项目目录未回滚；请启动服务验收")

@@ -1,0 +1,49 @@
+package com.tanuki.runtime
+
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.Session
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+
+/** 首行是电脑上的绝对工作目录，其后才是 Agent 的协议输出。 */
+interface AgentPipe : Closeable {
+    val input: InputStream
+    val output: OutputStream
+}
+
+/** 限定为程序内置的完整命令，不开放来自聊天或网页的任意参数。 */
+internal fun remoteAgentCommand(program: List<String>): String {
+    val args = AgentProcess.checked(program)
+    return "pwd -P && exec " + args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+}
+
+internal suspend fun Session.openRemoteAgent(program: List<String>): AgentPipe {
+    val command = remoteAgentCommand(program)
+    var pending: ChannelExec? = null
+    try {
+        return withContext(Dispatchers.IO) {
+            val channel = (openChannel("exec") as ChannelExec).also { pending = it }
+            channel.setPty(false)
+            channel.setCommand(command)
+            channel.setErrStream(null)
+            val pipe = object : AgentPipe {
+                override val input: InputStream = channel.inputStream
+                override val output: OutputStream = channel.outputStream
+
+                override fun close() {
+                    channel.disconnect()
+                    runCatching { input.close() }
+                    runCatching { output.close() }
+                }
+            }
+            channel.connect(15_000)
+            pipe
+        }
+    } catch (error: Throwable) {
+        pending?.disconnect()
+        throw error
+    }
+}

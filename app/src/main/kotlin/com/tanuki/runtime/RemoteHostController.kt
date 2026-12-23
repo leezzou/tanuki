@@ -61,9 +61,10 @@ class RemoteHostController(
     private val mutableUi = MutableStateFlow(RemoteHostUiState(status = machine.status))
     val ui: StateFlow<RemoteHostUiState> = mutableUi.asStateFlow()
 
-    private var tunnel: SshTunnel? = null
+    @Volatile private var tunnel: SshTunnel? = null
     private var watchJob: Job? = null
     private var pending: PendingConnection? = null
+    private var connectionSerial = 0
 
     init {
         scope.launch {
@@ -178,7 +179,7 @@ class RemoteHostController(
         }
     }
 
-    /** 用户核对指纹后继续首次连接；仅在成功认证并探测到 DSH 后写入信任。 */
+    /** 用户核对指纹后继续首次连接；完成认证和所选模式的检查后写入信任。 */
     fun confirmHostKey() {
         scope.launch { confirmHostKeyNow() }
     }
@@ -203,7 +204,7 @@ class RemoteHostController(
                 completedStages = emptySet()
             )
         }
-        if (!value.keepTunnel && machine.remoteActive) {
+        if (!value.keepTunnel && machine.status.sshConnected) {
             // 测试连接不改变活动端点；取消测试必须保留原来的远程 A。
             publish(machine.status, message = "已取消连接测试，继续使用当前远程连接", clearAttempt = true)
             return
@@ -212,14 +213,62 @@ class RemoteHostController(
         publish(machine.status, message = machine.status.message, clearAttempt = true)
     }
 
+    /** 在同一条已认证的连接上打开独立通道。排队期间即使端口被复用也不改连其他主机。 */
+    suspend fun openAgent(program: List<String>, agentConnectionId: Int): AgentPipe {
+        val args = AgentProcess.checked(program)
+        val current = tunnel ?: throw RemoteHostFailure("请先连接 SSH 主机")
+        return mutex.withLock {
+            check(tunnel === current && current.isAlive() && machine.status.sshConnected &&
+                machine.status.agentConnectionId == agentConnectionId) { "远程主机已切换，请重新选择" }
+            val pipe = current.openAgent(args)
+            if (tunnel !== current || !current.isAlive()) {
+                pipe.close()
+                throw RemoteHostFailure("远程主机已断开")
+            }
+            pipe
+        }
+    }
+
     fun disconnect() {
         scope.launch { disconnectNow() }
     }
 
+    /** 本地连接代次防止延迟的确认误停新连接。远端还会校验进程的随机代次。 */
+    fun stopManagedRemote(connectionId: Int) {
+        if (mutableUi.value.busy || mutableUi.value.pendingFingerprint != null) return
+        scope.launch { stopManagedNow(connectionId) }
+    }
+
+    internal suspend fun stopManagedNow(connectionId: Int) = mutex.withLock {
+        val active = tunnel ?: return@withLock
+        if (active.managed == null || !active.isAlive() || !machine.status.connected ||
+            machine.status.managedConnectionId != connectionId || pending != null) return@withLock
+        mutableUi.update {
+            it.copy(busy = true, stage = null, failure = null, error = "", message = "正在停止托管 DSH…")
+        }
+        val stopped = try {
+            active.stopManaged()
+            true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        // 停止响应丢失时不能继续向可能已被复用的远端端口发送认证请求。
+        disconnectLocked(
+            if (stopped) "托管 DSH 已停止，已切回本地运行时"
+            else "未确认托管 DSH 已停止，已断开。请在电脑上检查实例状态"
+        )
+    }
+
     internal suspend fun disconnectNow() = mutex.withLock {
+        disconnectLocked("已断开远程主机，WebView 已切回本地运行时")
+    }
+
+    private fun disconnectLocked(message: String) {
         closeTunnel()
         val cookieError = switchScope(DshCookieIsolation.LOCAL_SCOPE)
-        machine.remoteDisconnected("已断开远程主机，WebView 已切回本地运行时")
+        machine.remoteDisconnected(message)
         publish(
             machine.status.copy(error = cookieError.orEmpty()),
             message = machine.status.message,
@@ -318,7 +367,7 @@ class RemoteHostController(
                 return failWith(RemoteConnectionErrors.validation(cookieError), keepTunnel = false)
             }
             closeTunnel()
-            machine.remoteConnecting(host)
+            machine.remoteConnecting(host, config.sshOnly)
             onStatus(machine.status)
         }
         try {
@@ -358,7 +407,9 @@ class RemoteHostController(
     ): RemoteAttemptResult {
         mutableUi.update {
             it.copy(
-                message = if (config.relay != null) {
+                message = if (config.sshOnly) {
+                    "正在验证 SSH 连接…"
+                } else if (config.relay != null) {
                     "正在通过中继建立 SSH 通道并检测远程 DSH…"
                 } else {
                     "正在建立 SSH 隧道并检测远程 DSH…"
@@ -375,22 +426,32 @@ class RemoteHostController(
         var candidate: SshTunnel? = null
         try {
             candidate = openTunnel(config, fingerprint)
-            publishStage(RemoteConnectionStage.PORT_FORWARD)
-            publishStage(RemoteConnectionStage.DSH_PROBE)
-            if (!httpProbe(candidate.localPort)) {
-                throw RemoteHostFailure(
-                    "远程 DSH 端口未响应；请确认远程 DSH 已启动并监听 127.0.0.1:${config.remoteDshPort}"
-                )
+            val managed = candidate.managed
+            if (config.managed != (managed != null)) throw ManagedDshProtocol.failure("")
+            val stages = RemoteConnectionStage.forMode(config.sshOnly).toSet()
+            val port = candidate.localPort.takeUnless { config.sshOnly }
+            if (port != null) {
+                publishStage(RemoteConnectionStage.PORT_FORWARD)
+                publishStage(RemoteConnectionStage.DSH_PROBE)
+                if (!httpProbe(port)) {
+                    if (managed != null) throw RemoteHostFailure("托管 DSH 未响应，请检查远端实例状态")
+                    throw RemoteHostFailure(
+                        "远程 DSH 端口未响应；请确认远程 DSH 已启动并监听 127.0.0.1:${config.remoteDshPort}"
+                    )
+                }
             }
             runCatching { storage.trustFingerprint(identity, fingerprint) }.getOrElse {
                 throw RemoteHostFailure("主机密钥信任记录无法保存，已取消远程连接")
             }
             if (!keepTunnel) {
-                val port = candidate.localPort
                 candidate.close()
                 candidate = null
                 publishStage(RemoteConnectionStage.COMPLETE)
-                val message = "连接测试成功：SSH 认证通过，远程 DSH 端口可达"
+                val message = when {
+                    config.sshOnly -> "SSH 认证通过。新建对话时将启动所选 Agent。"
+                    managed != null -> "托管 DSH 已就绪。关闭向导后仍会运行，连接后可手动停止。"
+                    else -> "连接测试成功：SSH 认证通过，远程 DSH 端口可达"
+                }
                 mutableUi.update {
                     it.copy(
                         busy = false,
@@ -399,7 +460,7 @@ class RemoteHostController(
                         attemptSucceeded = true,
                         localPort = port,
                         stage = RemoteConnectionStage.COMPLETE,
-                        completedStages = RemoteConnectionStage.testStages.toSet(),
+                        completedStages = stages,
                         failure = null
                     )
                 }
@@ -408,34 +469,43 @@ class RemoteHostController(
             runCatching { storage.save(config, mutableUi.value.attemptProfileId) }.getOrElse {
                 throw RemoteHostFailure("凭据无法加密保存，已取消远程连接")
             }
-            val endpoint = config.endpointFor(candidate.localPort)
-                ?: throw RemoteHostFailure("本机 SSH 隧道端口无效")
-            if (switchScope(config.cookieScope()) != null) {
+            val endpoint = if (port == null) null else {
+                (if (managed != null) managed.endpoint(port) else config.endpointFor(port))
+                    ?: throw RemoteHostFailure("本机 SSH 隧道端口无效")
+            }
+            if (endpoint != null && switchScope(config.cookieScope()) != null) {
                 throw RemoteHostFailure("无法隔离管理网页 Cookie，已取消远程连接")
             }
             val established = candidate
             closeTunnel()
             tunnel = established
             candidate = null
-            machine.remoteConnected(
-                endpoint,
-                config.displayName(),
-                established.localPort,
-                fingerprint,
-                config.cookieScope()
-            )
+            val serial = ++connectionSerial
+            if (endpoint == null) {
+                machine.sshConnected(config.displayName(), fingerprint, serial)
+            } else {
+                machine.remoteConnected(
+                    endpoint,
+                    config.displayName(),
+                    established.localPort,
+                    fingerprint,
+                    config.cookieScope(),
+                    managedConnectionId = if (managed != null) serial else null,
+                    agentConnectionId = serial
+                )
+            }
             publishStage(RemoteConnectionStage.COMPLETE)
             publish(
                 machine.status,
                 message = machine.status.message,
                 saved = config,
                 attemptSucceeded = true,
-                localPort = established.localPort,
+                localPort = port,
                 stage = RemoteConnectionStage.COMPLETE,
-                completedStages = RemoteConnectionStage.testStages.toSet()
+                completedStages = stages
             )
             watchTunnel(established)
-            return RemoteAttemptResult.Success(machine.status.message, established.localPort)
+            return RemoteAttemptResult.Success(machine.status.message, port)
         } catch (error: Throwable) {
             candidate?.close()
             throw error
@@ -481,7 +551,7 @@ class RemoteHostController(
         cause: Throwable? = null
     ): RemoteAttemptResult {
         val message = info.message
-        val wasConnecting = machine.status.phase == RemotePhase.CONNECTING || machine.remoteActive
+        val wasConnecting = machine.status.phase == RemotePhase.CONNECTING || machine.status.sshConnected
         if (keepTunnel && wasConnecting) {
             closeTunnel()
             val cookieError = switchScope(DshCookieIsolation.LOCAL_SCOPE)
@@ -574,7 +644,7 @@ class RemoteHostController(
                 current.copy(
                     stage = stage,
                     completedStages = current.completedStages +
-                        RemoteConnectionStage.entries.filter { it.order < stage.order }
+                        RemoteConnectionStage.forMode(current.attemptConfig?.sshOnly == true).filter { it.order < stage.order }
                 )
             }
         }
@@ -598,7 +668,7 @@ class RemoteHostController(
             publishStage(RemoteConnectionStage.TCP)
             publishStage(RemoteConnectionStage.SSH_HANDSHAKE)
             publishStage(RemoteConnectionStage.AUTHENTICATION)
-            transport.open(config, fingerprint).also { publishStage(RemoteConnectionStage.PORT_FORWARD) }
+            transport.open(config, fingerprint).also { if (!config.sshOnly) publishStage(RemoteConnectionStage.PORT_FORWARD) }
         }
     }
 

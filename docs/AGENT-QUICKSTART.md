@@ -2,11 +2,11 @@
 
 目标：只拿到源码 ZIP、不访问此前聊天或 `.build`，也能定位代码、构建、选择正确的测试入口，并继续维护交接。
 
-先读根目录 [AGENTS.md](../AGENTS.md)、[当前状态](AGENT-STATE.md) 和 [交接机制](HANDOFFS.md)。每任 Agent 都要按 [交接模板](handoffs/TEMPLATE.md) 留下新记录；普通 PR 只写自己的记录，不改共享状态。完整流程在 AGENTS.md 与 HANDOFFS.md，不是可选事项。
+当前工作方式见根目录 [AGENTS.md](../AGENTS.md) 开头的说明。旧版 [当前状态](AGENT-STATE.md) 和 [交接机制](HANDOFFS.md) 可供查阅历史验证及发布流程。
 
 ## 1. 项目是什么
 
-Tanuki（命名空间为 `com.tanuki`）是 Kotlin/Jetpack Compose Android 客户端：APK 原生 supervisor/PRoot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。官方 Web UI 在管理 WebView 中显示；独立浏览器有自己的 profile、工具连接和系统悬浮窗。不是 Web 包壳外接 Mac 服务，也不是 Via 内核。
+豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 对话界面，保留 Compose 管理页面和官方 DSH Web UI。APK 原生 supervisor 默认通过 PRoot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。tawcroot 与 Direct 的适用条件、兼容性自检及回退见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
 
 数据与程序分开：`runtime`、`engines`、`userdata`、`workspaces`，模拟硬链接内容另存 `link-store`。升级/卸载组件和卸载 App 不是一回事。不要用清数据或旧快照“修复”用户问题。
 
@@ -19,7 +19,8 @@ Tanuki（命名空间为 `com.tanuki`）是 Kotlin/Jetpack Compose Android 客�
 - 完整 JDK17，含 `jlink`；Gradle8.13 Wrapper、AGP8.13.2、Kotlin2.3.10及同版Compose编译插件由项目配置。Compose BOM2026.02.00 对齐 UI1.10.3/Material3 1.4.0，液态导航使用 Backdrop1.0.6。
 - Android SDK：platform-tools、platforms/android-36、build-tools/35.0.0、cmdline-tools/latest；发布签名脚本仍需保留 build-tools/34.0.0。compileSdk36 不改变 minSdk26 或 modern/compat 的 targetSdk34/28，已有 SDK34 不必删除。
 - NDK `27.2.12479018`、Git、GNU make、patch、curl、Python3。原生脚本不需要 CMake。
-- 首次构建允许访问 Gradle/Maven、固定 GitHub PRoot提交与官方 talloc 来源；有哈希/提交校验。打包的原生对应源码不等于自动离线构建，缓存齐全后才尝试 `--offline`。
+- [Flutter SDK 归档](https://docs.flutter.dev/install/archive) 中的 **3.50.4 stable**，使用随附的 Dart 3.14.4。Android 端依赖同一引擎的 Flutter embedding 与 ARM64 运行库。不要单独升级 Dart 或替换 Gradle 中的 `engineRevision`。
+- 首次构建需要访问 Gradle/Maven、Flutter 官方存储、pub.dev、固定 GitHub PRoot 和 tawcroot 提交与官方 talloc 来源。打包的原生对应源码不等于自动离线构建，缓存齐全后才尝试 `--offline`。
 - 设备测试需要 Android ARM64；当前完整回归环境是 API34、WebView159。x86 Android模拟器不能运行本项目的ARM64 Ubuntu链；管理页至少Chromium123+并通过实际CSS能力检测。
 
 不要照搬前任绝对路径，也不要重装全局 SDK/Java 或清空 AVD。已有工具优先复用。
@@ -28,6 +29,7 @@ Tanuki（命名空间为 `com.tanuki`）是 Kotlin/Jetpack Compose Android 客�
 cd <解压后的工程目录>
 export ANDROID_SDK_ROOT="<现有 SDK 路径>"
 export TANUKI_JDK="<完整 JDK17 的 home>"  # Mac通常是 .../Contents/Home
+export FLUTTER_ROOT="<Flutter 3.50.4 SDK 目录的绝对路径>"  # 该目录下应有 bin/flutter
 printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > local.properties
 
 # 没有完整JDK、且宿主是Apple Silicon Mac，才用项目下载器：
@@ -36,7 +38,24 @@ printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > local.properties
 # 它不会覆盖已有local.properties；复用工程时要自行确认SDK路径。
 ```
 
-`local.properties`、`.build` 和 JDK缓存不进入源码包。设备/WebView、SDK不是随源码一起分发的“现成环境”。
+若未设置 `FLUTTER_ROOT`，Gradle 和工作区脚本都会使用工程下的 `.build/rewrite/flutter`。源码包包含 `flutter_ui/lib/`、`flutter_ui/test/`、`pubspec.yaml`、`pubspec.lock`，不包含 SDK、`local.properties`、`.build`、`.dart_tool` 或 `build` 目录。
+
+Apple Silicon 可按以下命令下载 [macOS 官方归档](https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json) 到新临时目录。如果已有正确版本，直接复用即可。
+
+```bash
+sdk_parent="$(mktemp -d)"
+export FLUTTER_ROOT="$sdk_parent/flutter"
+(
+  set -eu
+  cd "$sdk_parent"
+  curl --proto '=https' --proto-redir '=https' -fSL --retry 3 \
+    https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.4-stable.zip \
+    -o flutter.zip
+  echo '1a2b7f8d79929ac65234d9e779f88be6f7ef94b1244abd694637c371ed72f8ed  flutter.zip' | shasum -a 256 -c -
+  unzip -q flutter.zip
+  "$FLUTTER_ROOT/bin/flutter" precache --android
+)
+```
 
 ## 3. 第一次构建（不操作设备）
 
@@ -48,9 +67,20 @@ python3 scripts/check-handoff.py --release     # 仅集成/发布前：严格核
 bash scripts/verify-workspace.sh
 ```
 
-默认只执行独立 `.workspacecheck` 的 app/test APK构建、JVM测试和lint，不安装、不启动、不读取设备数据。脚本对当前工程路径动态定位，无个人绝对路径、固定序列号或私有日志依赖。
+默认先执行 `bash scripts/verify-flutter.sh`，再构建独立 `.workspacecheck` 的 app/test APK，运行 JVM 测试和 lint。不会安装 APK、启动应用或读取设备数据。
 
-对应Gradle命令（源码改动前先遵守交接检查）：
+只检查对话界面时可从项目根目录单独运行 `bash scripts/verify-flutter.sh`。它校验 Flutter 版本、提交、Dart 版本以及引擎与 Gradle 的一致性，随后在 `flutter_ui/` 中依次执行以下命令。依赖锁缺失、内容变化或本地存在 `pubspec_overrides.yaml` 都会使检查失败。详见 [Dart 锁文件校验](https://dart.dev/tools/pub/cmd/pub-get#enforce-lockfile)。
+
+```bash
+"$FLUTTER_ROOT/bin/flutter" pub get --enforce-lockfile
+"$FLUTTER_ROOT/bin/dart" format --output=none --set-exit-if-changed lib test
+"$FLUTTER_ROOT/bin/flutter" analyze --no-pub
+"$FLUTTER_ROOT/bin/flutter" test --no-pub
+```
+
+CI 的 Android 构建作业使用固定 SHA-256 的 [Linux x64 官方 SDK](https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json)，复用上述脚本，随后构建 APK、检查 JVM 和 lint。Linux 作业仍跳过依赖 macOS 的 `buildNativeRuntime`，无法据此验收 Ubuntu 启动和实际通话。不要同时从同一目录手动运行 Flutter 和 Gradle 的聊天模块构建。
+
+对应的 Android 构建命令如下。
 
 ```bash
 source scripts/env.sh
@@ -101,6 +131,7 @@ bash scripts/verify-workspace.sh \
 | 责任 | 主要文件（相对工程根） |
 |---|---|
 | App/页面编排 | `app/src/main/kotlin/com/tanuki/TanukiApp.kt`、`MainActivity.kt`、`ui/TanukiUi.kt` |
+| Flutter 对话、通话与测试 | `flutter_ui/lib/`、`flutter_ui/test/`、`app/src/main/kotlin/com/tanuki/chat/`、`scripts/verify-flutter.sh` |
 | 安装状态/操作互斥/恢复 | `app/src/main/kotlin/com/tanuki/runtime/RuntimeManager.kt`、`State.kt`、`RuntimeComponents.kt` |
 | Ubuntu工具 | `app/src/main/kotlin/com/tanuki/runtime/RuntimeRequirements.kt`（PROFILE变更需要使旧缓存失效） |
 | 子进程/日志 | `app/src/main/kotlin/com/tanuki/runtime/Launcher.kt`（含EventLog）、`RuntimeService.kt` |
@@ -113,8 +144,8 @@ bash scripts/verify-workspace.sh \
 | DSH手机文件工具/权限 | `app/src/main/kotlin/com/tanuki/storage/PhoneFileAccess.kt`、`PhoneFileService.kt`、`PhoneFileIntegration.kt`；客户端/Skill见 `app/src/main/assets/phone/` |
 | 视频封面/播放控制 | `app/src/main/kotlin/com/tanuki/ui/WorkspaceVideoPlayer.kt`、`VideoPlaybackPolicy.kt`；全屏外壳见 `TanukiUi.kt` |
 | 快照/安全解包/DSH 更新 | `app/src/main/kotlin/com/tanuki/storage/DataSnapshots.kt`、`SafeTar.kt`、`update/UpdateManager.kt` |
-| Tanuki APK 更新/版本打包 | `app/src/main/kotlin/com/tanuki/update/ApplicationUpdateManager.kt`、`AppReleaseManifest.kt`、`AppUpdatePolicy.kt`、`scripts/prepare-app-release.py`；见 [应用内更新](APP-UPDATES.md) / [发布](RELEASE.md) |
-| Android原生启动链 | `app/src/main/cpp/supervisor.c`、`runtime/build-native-runtime.sh`、`runtime/patches/proot-exitkill.patch` |
+| 豆芽 APK 更新/版本打包 | `app/src/main/kotlin/com/tanuki/update/ApplicationUpdateManager.kt`、`AppReleaseManifest.kt`、`AppUpdatePolicy.kt`、`scripts/prepare-app-release.py`；见 [应用内更新](APP-UPDATES.md) / [发布](RELEASE.md) |
+| Android原生启动链 | `app/src/main/cpp/supervisor.c`、`runtime/build-native-runtime.sh`、`runtime/build-tawcroot.py`、`runtime/patches/proot-exitkill.patch` |
 | AI浏览器客户端/Skill | `app/src/main/assets/browser/tanuki-browser.mjs`、`app/src/main/assets/browser/SKILL.md`；RPC/控制面契约见 [接口契约](INTERFACES.md) |
 | 测试 | `app/src/test/kotlin/com/tanuki/`、`app/src/androidTest/kotlin/com/tanuki/` |
 

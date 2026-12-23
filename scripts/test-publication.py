@@ -96,6 +96,15 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(PACKAGE.EXTRAS)
         self.assertFalse(any(name.startswith("artifacts/") for name in PACKAGE.FILES))
 
+    def test_flutter_sources_include_lockfile_and_exclude_generated_material(self):
+        self.assertIn("flutter_ui", PACKAGE.TREES)
+        for name in ("pubspec.yaml", "pubspec.lock", "lib/main.dart"):
+            self.assertIn("flutter_ui/" + name, PACKAGE.FILES)
+        self.assertTrue(PACKAGE.public_name(Path("flutter_ui/test/chat_test.dart")))
+        for name in (".android/local.properties", ".dart_tool/package_config.json", ".flutter-plugins-dependencies",
+                     "coverage/lcov.info", "build/flutter_assets/NOTICES", "pubspec_overrides.yaml"):
+            self.assertFalse(PACKAGE.public_name(Path("flutter_ui") / name))
+
     def test_nested_archive_markers_are_checked(self):
         marker = b"synthetic-private-marker"
         archive = io.BytesIO()

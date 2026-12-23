@@ -28,12 +28,12 @@ git -C "$TANUKI_STAGE/.build/sources/termux-proot" read-tree "$TANUKI_COMMIT"
 tar -xzf .build/downloads/talloc.tar.gz -C "$TANUKI_STAGE/.build/sources"
 cmp .build/sources/talloc-2.4.3/talloc.c "$TANUKI_STAGE/.build/sources/talloc-2.4.3/talloc.c"
 cmp .build/sources/talloc-2.4.3/talloc.h "$TANUKI_STAGE/.build/sources/talloc-2.4.3/talloc.h"
-cp runtime/build-native-runtime.sh "$TANUKI_STAGE/runtime/"
+cp runtime/build-native-runtime.sh runtime/build-tawcroot.py "$TANUKI_STAGE/runtime/"
 cp runtime/patches/proot-exitkill.patch "$TANUKI_STAGE/runtime/patches/"
 cp app/src/main/cpp/supervisor.c "$TANUKI_STAGE/app/src/main/cpp/"
 cp LICENSE THIRD_PARTY_NOTICES "$TANUKI_STAGE/"
 cp -R licenses/. "$TANUKI_STAGE/licenses/"
-printf '%s\n' '只解压到全新目录。在Apple Silicon macOS设置ANDROID_SDK_ROOT指向含NDK 27.2.12479018的SDK，再运行bash runtime/build-native-runtime.sh。完整对应的PRoot/talloc源码和补丁已包含；SDK/JDK需自行提供。本包不含设备数据或签名密钥。' > "$TANUKI_STAGE/NATIVE-SOURCE-README.txt"
+printf '%s\n' '只解压到全新目录。在Apple Silicon macOS设置ANDROID_SDK_ROOT指向含NDK 27.2.12479018的SDK，再运行bash runtime/build-native-runtime.sh。完整对应的PRoot/talloc源码和补丁已包含；tawcroot 为 MIT 组件，首次按构建脚本固定版本联网下载并校验；SDK/JDK需自行提供。本包不含设备数据或签名密钥。' > "$TANUKI_STAGE/NATIVE-SOURCE-README.txt"
 # 不携带打包者的登录名、数字身份、时间戳或macOS扩展属性。
 TANUKI_STAGE="$TANUKI_STAGE" python3 - <<'PY'
 import gzip

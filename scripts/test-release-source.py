@@ -45,6 +45,7 @@ class ReleaseSourceTests(unittest.TestCase):
         for name in ("package-source.py", "release-source.py", "check-handoff.py", "prepare-app-release.py", "verify-workspace.sh"):
             shutil.copyfile(ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "scripts/env.sh").write_text('#!/bin/bash\n# 合成环境，不读取宿主配置。\nTANUKI_PROJECT="$PWD"\n')
+        (self.root / "scripts/verify-flutter.sh").write_text('#!/bin/bash\n# 只检查合成源码包中的必需文件，不调用宿主 SDK。\ntest -s flutter_ui/pubspec.lock && test -s flutter_ui/lib/main.dart\n')
         (self.root / "gradlew").write_text("#!/bin/bash\nmkdir -p .build\nprintf '%s\\n' \"$@\" > .build/rebuild-arguments.txt\n")
         (self.root / "gradlew").chmod(0o755)
         (self.root / ".gitignore").write_text(".build/\nartifacts/\n")

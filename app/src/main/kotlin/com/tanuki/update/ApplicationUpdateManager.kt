@@ -83,7 +83,7 @@ class ApplicationUpdateManager(
 
     fun download() {
         val candidate = state.value.candidate ?: return
-        operation(AppUpdateState(AppUpdatePhase.DOWNLOADING, "正在下载 Tanuki 更新", candidate, total = candidate.bytes)) {
+        operation(AppUpdateState(AppUpdatePhase.DOWNLOADING, "正在下载豆芽更新", candidate, total = candidate.bytes)) {
             ApkInstallAccess.revoke(app)
             AppUpdatePolicy.requireCompatible(candidate, installedIdentity(), Build.VERSION.SDK_INT)
             check(directory.mkdirs() || directory.isDirectory) { "不能创建更新缓存目录" }
@@ -138,7 +138,7 @@ class ApplicationUpdateManager(
 
     fun installerFailed() {
         ApkInstallAccess.revokeAsync(app)
-        mutable.value = state.value.copy(message = "无法打开安装器，请在系统设置中允许 Tanuki 安装未知应用后重试")
+        mutable.value = state.value.copy(message = "无法打开安装器，请在系统设置中允许豆芽安装未知应用后重试")
     }
     fun cancel() { if (hasActiveOperation) job?.cancel() }
 

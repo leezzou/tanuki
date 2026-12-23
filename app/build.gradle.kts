@@ -9,6 +9,7 @@ require(requestedCode == null || configuredCode != null) { "发布版本代码�
 android {
     namespace = "com.tanuki"
     compileSdk = 36
+    ndkVersion = "27.2.12479018"
     defaultConfig {
         applicationId = "com.tanuki"
         minSdk = 26
@@ -42,7 +43,15 @@ android {
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/*.so" } }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // 运行时工具是独立可执行文件，保留原始字节。引擎和 Dart AOT 库按常规流程剥离调试符号。
+            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libsupervisor.so", "**/libtawcroot.so")
+            // Vulkan 校验层只供图形调试使用，不随应用分发。
+            excludes += "**/libVkLayer_khronos_validation.so"
+        }
+    }
     lint { abortOnError = true }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
@@ -51,6 +60,7 @@ val syncNotices = tasks.register<Sync>("syncNotices") {
     from(rootProject.file("THIRD_PARTY_NOTICES"))
     from(rootProject.file("LICENSE")) { into("licenses"); rename { "Tanuki-GPL-3.0.txt" } }
     from(rootProject.file("licenses/android-runtime-notices")) { into("licenses/android"); exclude("**/*.pom") }
+    from(rootProject.file("licenses/Flutter-BSD.txt")) { into("licenses") }
     from(rootProject.file("licenses/ANDROID-DEPENDENCIES.md")) { into("licenses") }
     into(noticesDirectory)
 }
@@ -58,7 +68,7 @@ android.sourceSets.getByName("main").assets.srcDir(noticesDirectory)
 val nativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
     workingDir(rootProject.projectDir)
     commandLine("bash", "runtime/build-native-runtime.sh")
-    inputs.files(rootProject.file("runtime/build-native-runtime.sh"),rootProject.file("runtime/patches/proot-exitkill.patch"),file("src/main/cpp/supervisor.c"))
+    inputs.files(rootProject.file("runtime/build-native-runtime.sh"), rootProject.file("runtime/build-tawcroot.py"),rootProject.file("runtime/patches/proot-exitkill.patch"),file("src/main/cpp/supervisor.c"))
     outputs.dir(file("src/main/jniLibs/arm64-v8a"))
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncNotices,nativeRuntime) }
@@ -89,4 +99,60 @@ dependencies {
     androidTestImplementation(platform("androidx.compose:compose-bom:2026.02.00"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+// 在现有 Android 宿主中嵌入 Flutter，不重建独立 Activity 或第二个应用。
+// 与 Flutter 3.50.4 的 engine.version 成对更新。构建前校验两端版本，防止调试内核或 AOT 快照与宿主错配。
+val engineRevision = "9cd60c2018612c4602571f959abc20236181c996"
+val flutterBin = providers.environmentVariable("FLUTTER_ROOT").orNull
+    ?.let { file("$it/bin/flutter") } ?: rootProject.file(".build/rewrite/flutter/bin/flutter")
+val chatModule = rootProject.file("flutter_ui")
+val pubGet = tasks.register<Exec>("resolveChatPackages") {
+    workingDir(chatModule)
+    inputs.files(chatModule.resolve("pubspec.yaml"), chatModule.resolve("pubspec.lock"))
+    outputs.file(chatModule.resolve(".dart_tool/package_config.json"))
+    commandLine(flutterBin, "pub", "get", "--enforce-lockfile")
+}
+for (mode in listOf("debug", "release")) {
+    val dest = layout.buildDirectory.dir("flutter/$mode")
+    val buildChat = tasks.register<Exec>("buildChat" + mode.replaceFirstChar { it.uppercase() }) {
+        workingDir(chatModule)
+        dependsOn(pubGet)
+        inputs.files(fileTree(chatModule) { include("lib/**", "pubspec.*", "assets/**") })
+        inputs.property("engine", engineRevision)
+        outputs.dir(dest)
+        doFirst {
+            check(flutterBin.parentFile.resolve("cache/engine.stamp").readText().trim() == engineRevision) {
+                "请使用 Flutter 3.50.4 构建，Dart 与 Android 引擎必须匹配"
+            }
+        }
+        commandLine(flutterBin, "assemble", "--output=${dest.get().asFile}",
+            "-dTargetFile=lib/main.dart", "-dTargetPlatform=android", "-dBuildMode=$mode",
+            "-dAndroidArchs=android-arm64", "-dMinSdkVersion=26",
+            if (mode == "debug") "debug_android_application" else "android_aot_bundle_release_android-arm64")
+    }
+    val staged = tasks.register<Sync>("packageChat" + mode.replaceFirstChar { it.uppercase() }) {
+        dependsOn(buildChat)
+        from(dest) { include("flutter_assets/**"); into("assets") }
+        if (mode == "release") from(dest) {
+            include("arm64-v8a/app.so")
+            rename("app.so", "libapp.so")
+            into("jniLibs")
+        }
+        into(layout.buildDirectory.dir("generated/chat/$mode"))
+    }
+    val types = if (mode == "debug") listOf("debug") else listOf("release", "probe")
+    for (variant in types) {
+        dependencies.add("${variant}Implementation", "io.flutter:flutter_embedding_$mode:1.0.0-$engineRevision")
+        dependencies.add("${variant}RuntimeOnly", "io.flutter:arm64_v8a_$mode:1.0.0-$engineRevision")
+        // AGP 解析 sourceSets 时会把 Provider 展开为 File，必须明确建立构建依赖。
+        val suffix = variant.replaceFirstChar { it.uppercase() } + "Build"
+        tasks.matching { it.name.startsWith("pre") && it.name.endsWith(suffix) }.configureEach {
+            dependsOn(staged)
+        }
+        android.sourceSets.getByName(variant).apply {
+            assets.srcDir(layout.buildDirectory.dir("generated/chat/$mode/assets"))
+            if (mode == "release") jniLibs.srcDir(layout.buildDirectory.dir("generated/chat/$mode/jniLibs"))
+        }
+    }
 }

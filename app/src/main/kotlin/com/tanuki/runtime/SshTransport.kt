@@ -20,7 +20,11 @@ class RemoteHostKeyChangedException(val actualFingerprint: String) : Exception("
 class RemoteHostFailure(message: String) : Exception(message)
 
 interface SshTunnel {
+    /** 仅 SSH 模式没有本地监听，返回 0，控制器对外显示为 null。 */
     val localPort: Int
+    val managed: ManagedDshInstance? get() = null
+    suspend fun openAgent(program: List<String>): AgentPipe = throw RemoteHostFailure("当前隧道不支持远程 Agent")
+    suspend fun stopManaged(): Unit = throw RemoteHostFailure("当前连接没有托管 DSH")
     fun isAlive(): Boolean
     fun close()
 }
@@ -68,12 +72,13 @@ data class SshDialTarget(val host: String, val port: Int)
 
 class JschSshTransport(
     private val timeoutMs: Int = 15_000,
+    private val script: (() -> ByteArray)? = null,
     /** 中继模式把 JSch 的 TCP 目标换成 127.0.0.1 的桥端口；主机密钥仍由指纹仓库校验。 */
     private val dialTarget: ((RemoteHostConfig) -> SshDialTarget)? = null
 ) : StagedSshTransport {
     /** 返回一个只替换 TCP 拨号目标的副本，供中继桥复用同一套 JSch 认证/转发逻辑。 */
     fun dialing(host: String, port: Int): JschSshTransport =
-        JschSshTransport(timeoutMs) { SshDialTarget(host, port) }
+        JschSshTransport(timeoutMs, script) { SshDialTarget(host, port) }
 
     override suspend fun probeHostKey(config: RemoteHostConfig): HostKeyProbe = probeHostKey(config) {}
 
@@ -134,9 +139,12 @@ class JschSshTransport(
                 session.setPassword(config.password.toByteArray(Charsets.UTF_8))
             }
             session.connect(timeoutMs)
+            if (config.sshOnly) return@withContext JschTunnel(session, 0, null, null)
             onStage(RemoteConnectionStage.PORT_FORWARD)
-            val localPort = session.setPortForwardingL(0, "127.0.0.1", config.remoteDshPort)
-            JschTunnel(session, localPort)
+            val supervisor = if (config.managed) ManagedRemote(script ?: throw ManagedDshProtocol.failure("")) else null
+            val managed = supervisor?.start(session)
+            val localPort = session.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", managed?.remotePort ?: config.remoteDshPort)
+            JschTunnel(session, localPort, supervisor, managed)
         } catch (error: JSchException) {
             runCatching { session.disconnect() }
             if (repository.changed) throw RemoteHostKeyChangedException(repository.actualFingerprint)
@@ -225,7 +233,22 @@ class JschSshTransport(
     }
 }
 
-private class JschTunnel(private val session: Session, override val localPort: Int) : SshTunnel {
+private class JschTunnel(
+    private val session: Session,
+    override val localPort: Int,
+    private val supervisor: ManagedRemote?,
+    override val managed: ManagedDshInstance?
+) : SshTunnel {
+    override suspend fun openAgent(program: List<String>): AgentPipe {
+        check(isAlive())
+        return session.openRemoteAgent(program)
+    }
+
+    override suspend fun stopManaged() {
+        check(isAlive() && supervisor != null && managed != null)
+        supervisor.stop(session, managed)
+    }
+
     @Volatile private var closed = false
 
     override fun isAlive(): Boolean = !closed && session.isConnected

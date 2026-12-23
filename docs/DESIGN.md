@@ -1,21 +1,35 @@
-# Tanuki 设计
+# 豆芽架构
 
-本项目实现 Android 封装与运行管理。Ubuntu、Node.js、PRoot、官方 DSH 使用各自上游。Mac 只编译组件、构建 APK、安装和采集证据；实际 Ubuntu 命令由 Android App 的普通 UID 创建的子进程执行。
+豆芽的对话页使用 Flutter，Android Kotlin 宿主管理连接、运行时、文件、设备权限和审批。设置、工作台、文件管理器和浏览器继续使用现有 Android 界面。技术标识 `com.tanuki` 与客体路径保持兼容。
 
 ```mermaid
 flowchart TD
-    UI[中文 Compose 外壳] --> FGS[用户启动的前台服务]
-    FGS --> RM[RuntimeManager / 互斥事务]
-    RM --> SV[APK nativeLibraryDir 中的 supervisor]
-    SV --> P[Android Bionic PRoot]
-    P --> U[Ubuntu glibc / Node.js / 官方 DSH]
+    UI[Android Compose 宿主] --> FL[Flutter 对话和协作]
+    FL -->|MethodChannel / EventChannel| BR[Kotlin ChatSurface / ToolsBridge]
+    BR --> D[DSH 会话、审批、插件、终端与团队]
+    BR --> A[独立 ACP 进程和权限请求]
+    BR --> ASR[系统语音识别和分句朗读]
+    BR --> DEV[手机协助和逐次确认]
+    DEV --> ACC[无障碍 / Shizuku rish / ADB]
+    UI --> RM[RuntimeManager]
+    RM --> SV[supervisor]
+    SV --> P[PRoot / tawcroot / Direct]
+    P --> U[Ubuntu ARM64 / Node.js / DSH]
+    D --> U
+    A -->|本机 PRoot| SV
+    D --> SSH[SSH 直连或中继]
+    A --> SSH
+    SSH --> H[电脑已有服务、托管实例或 ACP]
     UI --> WV[官方网页 WebView]
-    WV -->|127.0.0.1 动态端口 / 官方 token 与 cookie| U
+    WV -->|回环端口和独立 Cookie| U
+    UI --> R[DSH Remote 独立网页工作区]
 ```
 
-minSdk 26：使用 Android 8 的前台服务、NIO 文件操作、WebView renderer 故障回调等系统能力；并非宣称已在 Android 8 真机通过。compileSdk 34：复用已安装平台，足够声明 Android 14 specialUse 服务。标准 modern 变体 targetSdk 34；compat 的 28 变体仅用于对照实验，标准运行实验成功后不以降低 SDK 为解决方案。唯一实测系统是 API 34 ARM64 Emulator；HyperOS 未连接。
+[对话工作台](WORKBENCH.md) · [启动与回退](RUNTIME-LAUNCH.md) · [远程连接](REMOTE-CONNECT.md) · [接口](INTERFACES.md)
 
-安装、健康、DSH 进程、HTTP 服务与 WebView 认证分别建模。进程活着且网页断开是合法状态。WebView 的 CONNECTED 表示同一回环 origin 的带 cookie HTTP 请求返回 200；不会据此宣称所有 WebSocket 通道或 Agent 任务已完成。任务状态由官方网页展示。
+minSdk 26：使用 Android 8 的前台服务、NIO 文件操作、WebView renderer 故障回调等系统能力；并非宣称已在 Android 8 真机通过。编译使用 SDK 36。标准 modern 变体 targetSdk 34；compat 的 28 变体仅用于对照实验，标准运行实验成功后不以降低 SDK 为解决方案。唯一实测系统是 API 34 ARM64 Emulator；HyperOS 未连接。
+
+安装、健康、DSH 进程、HTTP 服务与 WebView 认证分别建模。进程活着且网页断开是合法状态。WebView 的 CONNECTED 表示同一回环 origin 的带 cookie HTTP 请求返回 200；不会据此宣称所有 WebSocket 通道或 Agent 任务已完成。手机界面根据实际事件与会话投影展示任务状态。
 
 WebView provider、Chromium 版本和 CSS 能力独立于运行环境状态。App 在离线页实际测量 subgrid / light-dark()，未通过 Chromium 123+ 要求时显示升级页面，保持 Linux 与后端状态。更新 AndroidX WebKit 只提供宿主 API，不能升级引擎；本工程不通过修改 CSS.supports 结果宣称支持。
 
@@ -45,7 +59,7 @@ Ubuntu 与 Node 可各自选择已验证的下载源；所有源下载同一固�
 
 DSH 全屏只改变原生工具栏、导航和系统栏，不重建 WebView；悬浮按钮与返回键可退出。Node 恢复默认四线程 I/O 池，并将 V8 编译缓存放在私有可重建目录；编译缓存不包含会话快照。
 
-宿主 /dev、/proc、/sys 绑定进客体；不启动 systemd、桌面或 VNC。不将 PRoot 当恶意代码沙箱。外壳不暴露 Shell 输入窗口、第二套聊天框或任意命令 WebView Bridge。底层 PTY 单独通过实际测试核验。
+宿主 /dev、/proc、/sys 绑定进客体；不启动 systemd、桌面或 VNC。不将 PRoot 当恶意代码沙箱。Flutter 终端由当前 DSH 的 PTY 接口提供。官方网页不接入任意命令 WebView Bridge。
 
 附加工具：apt 安装保存在 Ubuntu 系统；项目 npm 依赖保存在工作区；插件和 Skills 沿用官方机制。当前项目导出只覆盖工作区文件，不覆盖系统工具、会话和账号。私有数据快照覆盖 userdata 及匹配版本元数据，Ubuntu 与 Node 不在其中，因此不能宣称可跨任意依赖组合回退。卸载 App 会删除所有这些私有目录。
 

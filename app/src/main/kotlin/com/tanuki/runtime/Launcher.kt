@@ -4,8 +4,10 @@ import android.content.Context
 import android.os.Process as AndroidProcess
 import kotlinx.coroutines.*
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 object Redact {
@@ -61,7 +63,7 @@ class EventLog(private val paths: Paths, scope: CoroutineScope) {
     }.getOrDefault("日志暂时无法读取")
 }
 data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
-class Child(val process: java.lang.Process, private val log: EventLog, val label: String) {
+class Child(val process: java.lang.Process, private val log: EventLog, val label: String, val launchMode: EngineLaunchMode = EngineLaunchMode.PROOT) {
     @Volatile var stopping: Boolean = false
         private set
     private val pid = AtomicInteger(0)
@@ -151,7 +153,43 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             } finally { if(interrupted)Thread.currentThread().interrupt() }
         }
     }
-    fun start(root: File, args: List<String>, home: File = paths.home, dshHome: File = paths.dshData, workspace: File = paths.workspaces, engineHome: File = paths.engines, nodeHome: File? = null, phoneFiles: Boolean = false, startupTools: File? = null, startupConfig: DshStartupConfig? = null): Child {
+    /** 仅由 RuntimeManager 持有本机租约后调用。ACP 原始管道不进入 DSH 日志收集器。 */
+    internal fun spawnAgent(program: List<String>): LocalAgentChild {
+        val args = AgentProcess.checked(program)
+        val data = File(paths.runtime, "acp-data")
+        check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "Agent 数据目录被重定向" }
+        val child = startProcess(paths.root, args, paths.home, data,
+            paths.workspaces, paths.engines, null, false, null, null, EngineLaunchMode.PROOT, true)
+        return LocalAgentChild(child.process, child::stop) {
+            val registered = CountDownLatch(1)
+            Thread({
+                try {
+                    AgentProcess.drain(child.process.errorStream) {
+                        child.observe(it)
+                        registered.countDown()
+                    }
+                } catch (_: java.io.IOException) {
+                    // 进程退出会关闭流，适配器结果仅由调用方的 ACP 管道判定。
+                } finally {
+                    registered.countDown()
+                }
+            }, "tanuki-agent-stderr").apply { isDaemon = true }.start()
+            // 交给调用方前确认进程组归属，避免用户立即停止时只结束 PRoot 领头进程。
+            check(registered.await(3, TimeUnit.SECONDS) && child.identified) { "无法确认本机 Agent 进程身份" }
+        }
+    }
+
+    fun start(root: File, args: List<String>, home: File = paths.home, dshHome: File = paths.dshData,
+              workspace: File = paths.workspaces, engineHome: File = paths.engines, nodeHome: File? = null,
+              phoneFiles: Boolean = false, startupTools: File? = null, startupConfig: DshStartupConfig? = null,
+              launchMode: EngineLaunchMode = EngineLaunchMode.PROOT): Child =
+        startProcess(root, args, home, dshHome, workspace, engineHome, nodeHome, phoneFiles, startupTools,
+            startupConfig, launchMode, false)
+
+    private fun startProcess(root: File, args: List<String>, home: File, dshHome: File,
+                             workspace: File, engineHome: File, nodeHome: File?, phoneFiles: Boolean,
+                             startupTools: File?, startupConfig: DshStartupConfig?, launchMode: EngineLaunchMode,
+                             agent: Boolean): Child {
         val lib = context.applicationInfo.nativeLibraryDir
         val node = nodeHome ?: if (File(paths.node, "bin/node").isFile || !File(root, "opt/node/bin/node").isFile) paths.node else File(root, "opt/node")
         val pnpm = if (paths.pnpm.exists() || !File(root, "opt/pnpm").exists()) paths.pnpm else File(root, "opt/pnpm")
@@ -198,28 +236,79 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         val effectiveArgs = if (startupBinding.isNotEmpty() && args.firstOrNull()?.endsWith("/node") == true) {
             listOf(args.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + args.drop(1)
         } else args
-        val command = listOf("$lib/libsupervisor.so", "$lib/libproot.so", "--link2symlink", "-0", "-r", root.absolutePath) + browserBinding + phoneBinding + startupBinding + listOf(
+        val binds = browserBinding + phoneBinding + startupBinding + listOf(
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "${paths.guestTmp.absolutePath}:/tmp",
             // link2symlink writes host-absolute targets; the same guest path must resolve to this store.
             "-b", "${paths.linkStore.absolutePath}:${paths.linkStore.absolutePath}",
             "-b", "${paths.sharedMemory.absolutePath}:/dev/shm", "-b", "${home.absolutePath}:/home/tanuki",
             "-b", "${dshHome.absolutePath}:/dsh-data", "-b", "${workspace.absolutePath}:/workspaces",
             "-b", "${paths.npmArchives.absolutePath}:/opt/download-cache",
-            "-b", "${engineHome.absolutePath}:/opt/engines", "-b", "${node.absolutePath}:/opt/node", "-b", "${pnpm.absolutePath}:/opt/pnpm", "-b", "${paths.nodeCache.absolutePath}:/opt/node-cache", "-w", "/workspaces", "/usr/bin/env", "-i",
-            "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "-b", "${engineHome.absolutePath}:/opt/engines", "-b", "${node.absolutePath}:/opt/node", "-b", "${pnpm.absolutePath}:/opt/pnpm", "-b", "${paths.nodeCache.absolutePath}:/opt/node-cache")
+        val agentBin = if (agent) ":/home/tanuki/.local/bin" else ""
+        val environment = listOf(
+            "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
             "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=xterm-256color", "DEBIAN_FRONTEND=noninteractive",
             "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4", "NODE_COMPILE_CACHE=/opt/node-cache",
-            "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment + effectiveArgs
-        val pb = ProcessBuilder(command).directory(paths.base)
-        pb.environment().apply {
-            clear(); put("PATH", "/system/bin"); put("PROOT_LOADER", "$lib/libproot-loader.so")
-            // Keep loader scratch separate from the guest /tmp and component swap directories.
-            put("PROOT_TMP_DIR", paths.prootTmp.absolutePath)
-            put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
+            "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
+        if (launchMode != EngineLaunchMode.PROOT) {
+            check(root == paths.root && workspace == paths.workspaces && home == paths.home &&
+                dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty() && engineHome == paths.engines &&
+                nodeHome == null && args.firstOrNull() == "/opt/node/bin/node") { "仅正常模式的本机助手可使用加速方式" }
+            check(EngineLaunchPreferences.restriction(context, launchMode) == null) { "当前系统不支持所选启动方式" }
+            if (launchMode == EngineLaunchMode.DIRECT) checkDirectMounts(root, binds)
         }
+        val plan = EngineLaunchPlan.create(launchMode, lib, paths.base, root, workspace, binds, environment, effectiveArgs)
+        val pb = ProcessBuilder(plan.command).directory(plan.directory)
+        pb.environment().apply {
+            clear()
+            if (launchMode == EngineLaunchMode.DIRECT) putAll(plan.environment)
+            else put("PATH", "/system/bin")
+            if (launchMode == EngineLaunchMode.PROOT) {
+                put("PROOT_LOADER", "$lib/libproot-loader.so")
+                put("PROOT_TMP_DIR", paths.prootTmp.absolutePath)
+                put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
+            }
+        }
+        if (agent) return Child(spawn(pb), log, "ACP")
         log.append("launch $effectiveArgs root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
-        return Child(spawn(pb), log, effectiveArgs.firstOrNull() ?: "child")
+        return Child(spawn(pb), log, effectiveArgs.firstOrNull() ?: "child", launchMode)
     }
+    // Direct 不实施路径翻译。拒绝回落到宿主的同名目录，防止误写或丢失控制客户端。
+    private fun checkDirectMounts(root: File, binds: List<String>) {
+        val loader = File(root, "lib/ld-linux-aarch64.so.1")
+        check(loader.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()) && loader.canExecute())
+        for (spec in binds.chunked(2).map { it.last() } + listOf("${root.absolutePath}/usr/bin:/usr/bin",
+            "${root.absolutePath}/bin:/bin", "${root.absolutePath}/etc:/etc")) {
+            val host = File(spec.substringBefore(':'))
+            val guest = File(spec.substringAfter(':'))
+            check(java.nio.file.Files.isSameFile(host.toPath(), guest.toPath())) { "Direct 缺少客体目录映射" }
+        }
+    }
+
+    /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
+    internal suspend fun probeEngine(mode: EngineLaunchMode): Boolean {
+        val program = """
+            const fs = require('node:fs')
+            if (process.cwd() !== '/workspaces' || process.env.DSH_HOME !== '/dsh-data') process.exit(2)
+            for (const path of ['/home/tanuki', '/dsh-data', '/opt/engines', '/opt/tanuki-phone/tanuki-phone.mjs'])
+                fs.accessSync(path, fs.constants.R_OK)
+            const sh = require('node:child_process').spawnSync('/bin/sh', ['-c', 'test -d /workspaces'], {timeout: 3000})
+            if (sh.status !== 0) process.exit(3)
+            process.stdout.write('TANUKI_ENGINE_OK')
+        """.trimIndent()
+        val probe = start(paths.root, listOf("/opt/node/bin/node", "-e", program),
+            phoneFiles = true, launchMode = mode)
+        return try {
+            val result = withCommandDeadline(12_000) { collect(probe) }
+            result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"
+        } finally {
+            if (probe.process.isAlive) {
+                try { probe.stop() }
+                catch (error: Exception) { throw EngineProbeCleanupFailure(error) }
+            }
+        }
+    }
+
     suspend fun collect(child: Child, onLine: (String) -> Unit = {}): CommandResult = coroutineScope {
         fun reader(stream: java.io.InputStream, channel: String) = async(Dispatchers.IO) {
             val text = StringBuilder()

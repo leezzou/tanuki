@@ -155,6 +155,7 @@ if args[0] == 'sign':
 
     def runner_fixture(self):
         shutil.copy2(ROOT / "scripts/verify-workspace.sh", self.root / "scripts/verify-workspace.sh")
+        shutil.copy2(ROOT / "scripts/verify-flutter.sh", self.root / "scripts/verify-flutter.sh")
         shutil.copy2(ROOT / "scripts/device-preflight.py", self.root / "scripts/device-preflight.py")
         shutil.copy2(ROOT / "scripts/device-lock.py", self.root / "scripts/device-lock.py")
         self.put("scripts/check-handoff.py", "print('Synthetic handoff guard')\n")
@@ -173,6 +174,21 @@ args = sys.argv[1:]
 with open(os.environ['VERIFIER_EVENTS'], 'a') as f:
     f.write(json.dumps([pathlib.Path(sys.argv[0]).name, *args]) + '\\n')
 '''
+        # Flutter 只使用临时目录中的合成工具，显式覆盖调用者的 SDK 路径。
+        self.env["FLUTTER_ROOT"] = str(self.root / "flutter sdk")
+        self.put("flutter_ui/pubspec.lock", "synthetic")
+        self.put("app/build.gradle.kts", 'val engineRevision = "' + "9" * 40 + '"\n')
+        self.put("flutter sdk/bin/cache/engine.stamp", "9" * 40)
+        tool = common + '''
+if args == ['--version', '--machine']:
+    print(json.dumps(dict(frameworkVersion=os.environ.get('FAKE_FLUTTER', '3.50.4'),
+        frameworkRevision='fd84ba6db81a704a5cc59ea539c3ecc244c930b3', dartSdkVersion='3.14.4',
+        engineRevision=os.environ.get('FAKE_ENGINE', '9' * 40))))
+if args and args[0] == os.environ.get('FAKE_TOOL_FAILURE'):
+    raise SystemExit(1)
+'''
+        self.put("flutter sdk/bin/flutter", tool, True)
+        self.put("flutter sdk/bin/dart", tool, True)
         self.put("gradlew", common + "import time; time.sleep(float(os.environ.get('FAKE_BUILD_SLEEP', '0')))\nraise SystemExit(int(os.environ.get('FAKE_BUILD_EXIT', '0')))\n", True)
         self.put("sdk/cmdline-tools/latest/bin/apkanalyzer", common + f'''
 app = {APP!r}
@@ -298,9 +314,25 @@ else:
         self.runner_fixture()
         result = self.runner(TANUKI_DEVICE="configured-but-not-used")
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(["gradlew"], [event[0] for event in self.events()])
-        self.assertIn("-PtestBuildType=debug", self.events()[0])
-        self.assertIn("scripts/workspace-verification.init.gradle", self.events()[0])
+        self.assertEqual([["flutter", "--version", "--machine"], ["flutter", "pub", "get", "--enforce-lockfile"],
+                          ["dart", "format", "--output=none", "--set-exit-if-changed", "lib", "test"],
+                          ["flutter", "analyze", "--no-pub"], ["flutter", "test", "--no-pub"]], self.events()[:-1])
+        self.assertEqual("gradlew", self.events()[-1][0])
+        self.assertIn("-PtestBuildType=debug", self.events()[-1])
+        self.assertIn("scripts/workspace-verification.init.gradle", self.events()[-1])
+
+    def test_flutter_mismatch_or_failed_checks_block_gradle(self):
+        self.runner_fixture()
+        for env in ({"FAKE_FLUTTER": "3.50.3"}, {"FAKE_ENGINE": "a" * 40},
+                    *({"FAKE_TOOL_FAILURE": name} for name in ("pub", "format", "analyze", "test"))):
+            with self.subTest(env=env):
+                self.assertNotEqual(0, self.runner(**env).returncode)
+        self.put("flutter_ui/pubspec_overrides.yaml", "synthetic")
+        self.assertNotEqual(0, self.runner().returncode)
+        (self.root / "flutter_ui/pubspec_overrides.yaml").unlink()
+        (self.root / "flutter_ui/pubspec.lock").unlink()
+        self.assertNotEqual(0, self.runner().returncode)
+        self.assertFalse(any(event[0] == "gradlew" for event in self.events()))
 
     def test_package_target_and_abi_guards_block_installation(self):
         self.runner_fixture()

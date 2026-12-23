@@ -1,0 +1,4 @@
+<resources>
+    <string name="phone_control_name">豆芽 · 手机协助</string>
+    <string name="phone_control_description">在你主动选择应用并限时授权后，显示可见的读取和点击请求。每次操作均需你确认。停止后不再读取页面或接受请求。</string>
+</resources>

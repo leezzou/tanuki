@@ -243,43 +243,6 @@ fun DshComposerBar(
         }
     }
 
-    fun budgetFor(kind: DshAttachmentKind): DshAttachmentReadBudget {
-        val current = latestState
-        val usedTotal = current.attachments.sumOf { it.bytes.size.toLong() }
-        val remainingTotal = (DshComposerProtocol.MAX_TOTAL_ATTACHMENT_BYTES - usedTotal).coerceAtLeast(0)
-        return when (kind) {
-            DshAttachmentKind.IMAGE -> {
-                val imageCount = current.attachments.count { it.kind == DshAttachmentKind.IMAGE }
-                val imageBytes = current.attachments
-                    .filter { it.kind == DshAttachmentKind.IMAGE }
-                    .sumOf { it.bytes.size.toLong() }
-                val imageTotal = current.limits.effectiveMaxMessageImageBytes().toLong()
-                val remainingImage = (imageTotal - imageBytes).coerceAtLeast(0)
-                DshAttachmentReadBudget(
-                    maxItems = (DshComposerProtocol.MAX_ATTACHMENTS_PER_MESSAGE - current.attachments.size)
-                        .coerceAtLeast(0),
-                    remainingBytes = minOf(remainingTotal, remainingImage),
-                    maxItemBytes = current.limits.effectiveMaxImageBytes(),
-                    totalLabelBytes = minOf(DshComposerProtocol.MAX_TOTAL_ATTACHMENT_BYTES.toLong(), imageTotal),
-                    typeMaxItems = (current.limits.maxImagesPerMessage - imageCount).coerceAtLeast(0),
-                    typeLabel = "图片"
-                )
-            }
-            DshAttachmentKind.FILE -> {
-                val fileCount = current.attachments.count { it.kind == DshAttachmentKind.FILE }
-                DshAttachmentReadBudget(
-                    maxItems = (DshComposerProtocol.MAX_ATTACHMENTS_PER_MESSAGE - current.attachments.size)
-                        .coerceAtLeast(0),
-                    remainingBytes = remainingTotal,
-                    maxItemBytes = DshComposerProtocol.MAX_FILE_BYTES,
-                    totalLabelBytes = DshComposerProtocol.MAX_TOTAL_ATTACHMENT_BYTES.toLong(),
-                    typeMaxItems = (DshComposerProtocol.MAX_FILES_PER_MESSAGE - fileCount).coerceAtLeast(0),
-                    typeLabel = "文件"
-                )
-            }
-        }
-    }
-
     fun applyRead(result: DshAttachmentReadResult, kind: DshAttachmentKind, token: DshComposerSessionToken?) {
         if (token == null) {
             controller.showNotice("无法确认附件所属会话，已丢弃选择结果")
@@ -307,7 +270,7 @@ fun DshComposerBar(
             readingAttachments += 1
             val result = try {
                 withContext(Dispatchers.IO) {
-                    DshAttachmentReader.readUris(context, uris, DshAttachmentKind.IMAGE, budgetFor(DshAttachmentKind.IMAGE))
+                    DshAttachmentReader.readUris(context, uris, DshAttachmentKind.IMAGE, latestState.readBudget(DshAttachmentKind.IMAGE))
                 }
             } finally {
                 readingAttachments = (readingAttachments - 1).coerceAtLeast(0)
@@ -326,7 +289,7 @@ fun DshComposerBar(
             readingAttachments += 1
             val result = try {
                 withContext(Dispatchers.IO) {
-                    DshAttachmentReader.readUris(context, uris, DshAttachmentKind.FILE, budgetFor(DshAttachmentKind.FILE))
+                    DshAttachmentReader.readUris(context, uris, DshAttachmentKind.FILE, latestState.readBudget(DshAttachmentKind.FILE))
                 }
             } finally {
                 readingAttachments = (readingAttachments - 1).coerceAtLeast(0)
@@ -341,7 +304,7 @@ fun DshComposerBar(
             readingAttachments += 1
             val result = try {
                 withContext(Dispatchers.IO) {
-                    DshAttachmentReader.readClipboard(context, budgetFor(DshAttachmentKind.IMAGE))
+                    DshAttachmentReader.readClipboard(context, latestState.readBudget(DshAttachmentKind.IMAGE))
                 }
             } finally {
                 readingAttachments = (readingAttachments - 1).coerceAtLeast(0)
@@ -375,8 +338,8 @@ fun DshComposerBar(
                     return false
                 }
                 val token = controller.captureSessionToken()
-                val imageBudget = budgetFor(DshAttachmentKind.IMAGE)
-                val fileBudget = budgetFor(DshAttachmentKind.FILE)
+                val imageBudget = latestState.readBudget(DshAttachmentKind.IMAGE)
+                val fileBudget = latestState.readBudget(DshAttachmentKind.FILE)
                 scope.launch {
                     try {
                         readingAttachments += 1
@@ -1069,4 +1032,41 @@ private fun decodeSampled(bytes: ByteArray, width: Int?, height: Int?, target: I
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
     }.getOrNull()
+}
+
+internal fun DshComposerState.readBudget(kind: DshAttachmentKind): DshAttachmentReadBudget {
+    val current = this
+    val usedTotal = current.attachments.sumOf { it.bytes.size.toLong() }
+    val remainingTotal = (DshComposerProtocol.MAX_TOTAL_ATTACHMENT_BYTES - usedTotal).coerceAtLeast(0)
+    return when (kind) {
+        DshAttachmentKind.IMAGE -> {
+            val imageCount = current.attachments.count { it.kind == DshAttachmentKind.IMAGE }
+            val imageBytes = current.attachments
+                .filter { it.kind == DshAttachmentKind.IMAGE }
+                .sumOf { it.bytes.size.toLong() }
+            val imageTotal = current.limits.effectiveMaxMessageImageBytes().toLong()
+            val remainingImage = (imageTotal - imageBytes).coerceAtLeast(0)
+            DshAttachmentReadBudget(
+                maxItems = (DshComposerProtocol.MAX_ATTACHMENTS_PER_MESSAGE - current.attachments.size)
+                    .coerceAtLeast(0),
+                remainingBytes = minOf(remainingTotal, remainingImage),
+                maxItemBytes = current.limits.effectiveMaxImageBytes(),
+                totalLabelBytes = minOf(DshComposerProtocol.MAX_TOTAL_ATTACHMENT_BYTES.toLong(), imageTotal),
+                typeMaxItems = (current.limits.maxImagesPerMessage - imageCount).coerceAtLeast(0),
+                typeLabel = "图片"
+            )
+        }
+        DshAttachmentKind.FILE -> {
+            val fileCount = current.attachments.count { it.kind == DshAttachmentKind.FILE }
+            DshAttachmentReadBudget(
+                maxItems = (DshComposerProtocol.MAX_ATTACHMENTS_PER_MESSAGE - current.attachments.size)
+                    .coerceAtLeast(0),
+                remainingBytes = remainingTotal,
+                maxItemBytes = DshComposerProtocol.MAX_FILE_BYTES,
+                totalLabelBytes = DshComposerProtocol.MAX_TOTAL_ATTACHMENT_BYTES.toLong(),
+                typeMaxItems = (DshComposerProtocol.MAX_FILES_PER_MESSAGE - fileCount).coerceAtLeast(0),
+                typeLabel = "文件"
+            )
+        }
+    }
 }

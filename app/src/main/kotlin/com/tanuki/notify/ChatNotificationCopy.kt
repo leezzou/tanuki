@@ -15,9 +15,9 @@ object ChatNotificationCopy {
     }
 
     fun text(type: ChatEventType): String = when (type) {
-        ChatEventType.TURN_COMPLETED -> "有会话已结束当前回合。点击返回 Tanuki 查看。"
+        ChatEventType.TURN_COMPLETED -> "有会话已结束当前回合。点击返回豆芽查看。"
         ChatEventType.WAITING_CONFIRMATION -> "有工具调用或问题在等待处理。点击返回对应会话。"
-        ChatEventType.ERROR -> "会话报告了错误。点击返回 Tanuki 查看状态。"
+        ChatEventType.ERROR -> "会话报告了错误。点击返回豆芽查看状态。"
         ChatEventType.PERMISSION_REQUEST -> "有工具调用在等待你的授权决定。点击返回对应会话。"
     }
 }

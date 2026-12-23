@@ -5,6 +5,15 @@ SPDX-License-Identifier: GPL-3.0-or-later
 This project is independent of DeepSeek AI and Canonical. Names identify the
 upstream software; no endorsement is implied.
 
+Douya (豆芽) chat and terminal:
+  Flutter 3.50.4, engine 9cd60c2018612c4602571f959abc20236181c996.
+  BSD-3-Clause. See licenses/Flutter-BSD.txt and https://github.com/flutter/flutter.
+  Dart dependencies include flutter_markdown_plus and xterm. Versions and
+  hashes are locked in flutter_ui/pubspec.lock. See the Flutter license page
+  in the chat menu or the bundled flutter_assets/NOTICES.Z for full notices.
+  The DSH Remote browser entry loads the upstream website. The APK does not
+  redistribute a third-party DSH Go app or embed third-party agent binaries.
+
 Bundled native components:
 
 * PRoot, Android-maintained fork https://github.com/termux/proot
@@ -16,6 +25,19 @@ Bundled native components:
   ARM64, external static ELF loader in the APK's nativeLibraryDir.
   This uses a foundational Android PRoot component only; no Termux application,
   DSH Android wrapper, wrapper scripts, runtime distribution, or UI was copied.
+
+* tawcroot https://github.com/wmww/tawc/tree/dbbb0028b95c229b61c32f65f5d3138e68b210e1/tawcroot
+  MIT (tawcroot/src and tawcroot/include only, no deps/ code).
+  Local changes: deny simulated guest seccomp success and avoid incompatible
+  hardlink emulation. Source pin and build: runtime/build-tawcroot.py.
+
+Copyright (c) 2026 Sophie Winter
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 * talloc 2.4.3 https://download.samba.org/pub/talloc/talloc-2.4.3.tar.gz
   SHA-256 dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd

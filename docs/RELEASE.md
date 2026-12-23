@@ -1,5 +1,13 @@
 # 签名、打包与 GitHub Release
 
+## 从 Tanuki 0.1.21 升级到豆芽
+
+Tanuki 0.1.21 的开发验证渠道使用 `com.tanuki.modern.workspacecheck` 和 versionCode 26。豆芽延续该包名、证书、更新仓库、清单格式与六个附件的命名。应用名称和新发布的标题改为「豆芽」。发布前需核对实际公开版本、已保留身份及同包安装下限，选择更高的 versionCode。
+
+请先结束运行中的任务，再在旧客户端手动检查应用更新，或下载该版本的 `Tanuki-<版本>-workspacecheck-arm64-release.apk` 覆盖安装。无需卸载或清理数据。旧客户端手动检查会读取包含预发布的 `releases.atom`，后台检查只查询稳定版 `latest`，因此不应只等后台通知。使用 `.rewrite.workspacecheck` 的独立预览包不能覆盖原应用。已保存的聊天界面选择仍会保留。
+
+发布 APK 应由 `modernRelease` 构建，包含 ARM64 的 PRoot、加载器、supervisor、tawcroot、Flutter 引擎、Dart AOT 库及 Flutter 资源清单。设备验收时调试版使用 Dart 调试内核和 isolate 快照，发布版与 probe 使用 AOT。0.1.21/code26 及更早的旧三库制品仍可核验。带新模块的开发包即使用旧的默认版本号也要核对完整布局。
+
 ## 当前发布策略
 
 用户要求 main 每次合并自动发一个新版本，直接程序化上传，不需要 Agent 执行上传。patch 按整数递增：`0.1.9 → 0.1.10`、`0.1.99 → 0.1.100 → 0.1.101`，不会自动跳到 0.2，也不再逐次询问版本。版本依据实际已发布 Release、已有 tag 与持久队列保留身份；同一合并失败重试仍使用同一版本/code。构建后、远端写入前重新读取公开版本/code上限；排除本候选数值但仍核其tag与已有附件字节，发现其他版本越界则保留reservation停止。
@@ -10,7 +18,7 @@
 
 ## 本机执行器与持久边界
 
-入口为 [`merge-release.py`](../scripts/merge-release.py)，只用 Python 标准库、Git、现有 gh、JDK/Android SDK/NDK。没有 LLM、上传 Agent、GitHub 签名 secret 或自托管 runner 的依赖。不读取 gh 凭据或密钥内容；gh 自行使用已有认证。服务配置只保存工具、已有证书路径与公开身份，不能放 token/password。
+入口为 [`merge-release.py`](../scripts/merge-release.py)，使用 Python 标准库、Git、现有 gh、JDK、Android SDK/NDK 和目标源码所需的 Flutter SDK。没有 LLM、上传 Agent、GitHub 签名 secret 或自托管 runner 的依赖。不读取 gh 凭据或密钥内容；gh 自行使用已有认证。服务配置只保存工具、已有证书路径与公开身份，不能放 token/password。
 
 专用稳定服务目录（示例 `$SERVICE_HOME`）位于源码/AO 工作树之外，权限700，包含：
 
@@ -35,7 +43,7 @@ export GATE_RECEIPTS="$HOME/Library/Application Support/TanukiReleaseGates"
 export EXISTING_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
 # BUILD_SLOT 必须由所有重构建共同采用，不因配置了发布服务就假定已迁移。
 python3 scripts/merge-release-service.py prepare --home "$SERVICE_HOME" \
-  --jdk "$TANUKI_JDK" --sdk "$ANDROID_SDK_ROOT" \
+  --jdk "$TANUKI_JDK" --sdk "$ANDROID_SDK_ROOT" --flutter "$FLUTTER_ROOT" \
   --keystore "$EXISTING_DEBUG_KEYSTORE" --build-slot "$BUILD_SLOT" \
   --gate-receipts "$GATE_RECEIPTS" --installed-code-floor <当次已核同包安装code>
 
@@ -60,6 +68,8 @@ python3 "$SERVICE_HOME/bin/merge-release-service.py" start --home "$SERVICE_HOME
 pause 写独立控制文件，监视器持 writer 锁时也能暂停；正在运行的构建/单个上传允许完成，下一阶段检查停止状态。SIGTERM/SIGINT 也在阶段边界停止，不为停止而杀其他任务。launchd 使用较长退出宽限，后台 I/O 优先级；停止不会撤回已公开 Release。恢复通过远端实际状态继续，不能假定上次报错就没有完成上传/发布。
 
 服务 prepare 拒绝覆盖已有目录；升级须先停止服务、保留状态/候选，再审核并替换代码快照和配置。服务不自行从 main 升级执行器代码。
+
+豆芽的聊天模块依赖 [Flutter 3.50.4](AGENT-QUICKSTART.md)。请为 `FLUTTER_ROOT` 提供持久 SDK 的绝对路径。新建服务时 `--flutter` 将该路径写入服务配置。已有服务迁移时，需同步更新稳定目录内的执行器脚本并在 `config.json` 的 `environment` 中加入 `FLUTTER_ROOT`。未设置时仅尝试独立检出目录中的 `.build/rewrite/flutter`。旧源码及复用固定 APK 的重试无需 Flutter。服务准备及构建前只检查启动器可执行性，具体引擎版本由目标工程核验。
 
 ## 合并门禁回执与共享印章
 
@@ -97,7 +107,7 @@ python3 "$SERVICE_HOME/bin/merge-release.py" --home "$SERVICE_HOME" set-floor \
 
 专用 checkout 逐次检出完整 SHA 并检查 HEAD/干净状态/源码 tree，绝不从较新 main 构建较早版本。不自动改产品版本文件、commit、push 或创建 release PR，因此没有自动版本提交触发循环。Gradle 参数传入 versionName/code，每次版本不同都生成对应新 APK；只对完全匹配的本候选复用已固定字节。Native/下载/Gradle 缓存按可核输入复用，不用旧 APK 假装新版本。
 
-原生缓存由 `native-cache-identity.py` 记录真实内容身份：runtime/补丁/锁、C源码与构建/Gradle配置、固定 NDK 完整文件内容和权限、PRoot实际源码及当前 talloc 源码/归档，以及三份原生输出散列；不靠 mtime 判断。构建后再次核对源码/工具链，APK内三份库字节必须等于对应构建输出，才固定缓存回执。首次取齐上游依赖后刷新身份，避免第二次发布因初始空缓存无谓重编。NDK核验显示实际条目/字节/耗时，未做真实工具链耗时评估。
+原生缓存由 `native-cache-identity.py` 记录 runtime、补丁、锁、C 源码、构建配置、固定 NDK 完整文件内容和权限、PRoot 实际源码及当前 talloc 源码与归档。豆芽会检查 PRoot、加载器、supervisor、tawcroot 四个原生输出的散列。APK 内这四个库的字节必须等于构建输出，才固定缓存回执。首次取齐上游依赖后刷新身份，避免第二次发布因初始空缓存无谓重编。NDK 核验显示实际条目、字节和耗时。
 
 输入/输出匹配时允许专用构建树增量；不匹配时 `--force-native` 通过 init script 仅强制 `buildNativeRuntime`，不用 `--rerun-tasks` 重做无关任务。固定候选重试核对来源/code/版本/证书/哈希及 native 输入身份；工具链改变时拒绝重签同一候选，不与强制 native 混用。新源码/锁/ABI/工具链变动不能悄悄复用旧库；未知协议或上游版本不匹配需明确处理，不能绕过校验。
 

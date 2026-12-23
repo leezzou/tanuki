@@ -1,0 +1,190 @@
+package com.tanuki.chat
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.tanuki.tools.ToolsBridge
+import com.tanuki.ui.*
+import com.tanuki.web.DshAttachmentKind
+import com.tanuki.web.DshTransport
+import io.flutter.embedding.android.FlutterTextureView
+import io.flutter.embedding.android.FlutterView
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.platform.PlatformPlugin
+import kotlinx.coroutines.*
+
+/** Flutter 仅挂在对话页。主机变化时销毁旧通道，附件与录音不能跨越该边界。 */
+@Composable
+internal fun ChatSurface(
+    activity: ComponentActivity, transport: DshTransport, controller: DshNativeController,
+    composer: DshComposerController, approval: DshApprovalController, agents: AgentPool,
+    modifier: Modifier, host: String, online: Boolean, sshOnly: Boolean, installed: Boolean, busy: Boolean,
+    onBrowser: () -> Unit, onLink: (String) -> Unit, onHosts: () -> Unit,
+    onOfficial: () -> Unit, onStart: () -> Unit
+) = key(transport, agents) {
+    val engine = remember { FlutterEngine(activity, null, false) }
+    val view = remember { FlutterView(activity, FlutterTextureView(activity)) }
+    val channel = remember { MethodChannel(engine.dartExecutor.binaryMessenger, "tanuki/chat") }
+    val scope = rememberCoroutineScope()
+    val s by controller.state.collectAsState()
+    val c by composer.state.collectAsState()
+    val approvals by approval.state.collectAsState()
+    val version by agents.changes.collectAsState()
+    val thread = remember(version) { agents.current }
+    val id = thread?.id ?: s.selectedId.orEmpty()
+    var ready by remember { mutableStateOf(false) }
+    var edit by remember(s.selectedId) { mutableIntStateOf(0) }
+    var showApproval by remember(id) { mutableStateOf(false) }
+    var voiceState by remember { mutableStateOf<Frame>(emptyMap()) }
+    val voice = remember { VoiceBinding(activity, scope, controller, agents) { voiceState = it } }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
+    DisposableEffect(id) { onDispose { voice.hangup() } }
+
+    var pending by remember { mutableStateOf<Pair<DshComposerSessionToken, DshAttachmentKind>?>(null) }
+    fun read(uris: List<Uri>?) {
+        val (token, kind) = pending ?: return
+        pending = null
+        if (uris?.isEmpty() == true || !composer.isCurrentSession(token)) return
+        val budget = composer.state.value.readBudget(kind)
+        scope.launch {
+            try {
+                val input = withContext(Dispatchers.IO) {
+                    if (uris == null) DshAttachmentReader.readClipboard(activity, budget)
+                    else DshAttachmentReader.readUris(activity, uris, kind, budget)
+                }
+                if (!composer.isCurrentSession(token) || agents.current != null) return@launch
+                if (input.items.isNotEmpty()) {
+                    if (kind == DshAttachmentKind.IMAGE) composer.addImages(input.items, token)
+                    else composer.addFiles(input.items, token)
+                }
+                if (input.errors.isNotEmpty()) composer.showError(input.errors.joinToString("；"))
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (composer.isCurrentSession(token)) composer.showError("无法读取所选附件")
+            }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { read(it) }
+    val actions by rememberUpdatedState(ChatActions(
+        activity, controller, composer, agents, voice, online, sshOnly, { edit = it }, { showApproval = true },
+        attach = { kind, clipboard ->
+            val token = composer.captureSessionToken()
+            require(token.sessionId == controller.state.value.selectedId && token.sessionId != null)
+            pending = token to kind
+            if (clipboard) read(null) else picker.launch(arrayOf(if (kind == DshAttachmentKind.IMAGE) "image/*" else "*/*"))
+        },
+        requestVoice = {
+            if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                voice.grant(true)
+            } else permission.launch(Manifest.permission.RECORD_AUDIO)
+        },
+        onBrowser, onLink, onHosts, onOfficial, onStart
+    ))
+
+    val delta = remember { ChatDeltas() }
+    val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
+    val history = remember(s.messages, s.tools) { chatHistory(s) }
+    val sessions = remember(s.sessions, version) {
+        agents.threads.map {
+            mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title,
+                "external" to true, "live" to it.live, "preview" to it.latest.take(180).ifBlank { null },
+                "running" to it.running, "pending" to it.permissions.isNotEmpty())
+        } + s.sessions.map {
+            mapOf("id" to it.id, "title" to it.displayTitle, "cwd" to it.cwd, "running" to it.running)
+        }
+    }
+    val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + mapOf(
+        "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
+        "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
+    )
+    // 在组合阶段订阅握手状态。仅在 SideEffect 中读取会漏发静止会话的第一帧。
+    if (ready) SideEffect {
+        val changes = delta.next(frame)
+        if (changes.isNotEmpty()) channel.invokeMethod("state", changes)
+    }
+    AndroidView(factory = { view }, modifier = modifier)
+    DisposableEffect(engine) {
+        val platform = PlatformPlugin(activity, engine.platformChannel)
+        val tools = ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
+        channel.setMethodCallHandler { call, result ->
+            if (call.method == "ready") {
+                ready = true
+                result.success(null)
+            } else scope.launch {
+                try {
+                    actions.dispatch(call)
+                    result.success(null)
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) {
+                    val message = when (call.method) {
+                        "send" -> "消息未发出，请检查连接和输入长度"
+                        "agent", "create" -> "无法新建，请检查环境或关闭闲置的 Agent 会话"
+                        "link" -> "无法在浏览器中打开这个链接"
+                        "permission" -> "本次授权已失效"
+                        else -> "操作未完成，请检查当前会话与连接"
+                    }
+                    result.error("chat", message, null)
+                }
+            }
+        }
+        view.attachToFlutterEngine(engine)
+        engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> engine.lifecycleChannel.appIsResumed()
+                Lifecycle.Event.ON_PAUSE -> engine.lifecycleChannel.appIsInactive()
+                Lifecycle.Event.ON_STOP -> {
+                    voice.hangup()
+                    engine.lifecycleChannel.appIsPaused()
+                }
+                else -> Unit
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        val back = object : OnBackPressedCallback(true) {
+            private var disposed = false
+            fun release() { disposed = true; remove() }
+            private fun parent() {
+                if (disposed) return
+                isEnabled = false
+                try { activity.onBackPressedDispatcher.onBackPressed() } finally { isEnabled = true }
+            }
+            override fun handleOnBackPressed() {
+                if (!ready) return parent()
+                channel.invokeMethod("back", null, object : MethodChannel.Result {
+                    override fun success(result: Any?) { if (result != true) parent() }
+                    override fun error(code: String, message: String?, details: Any?) = parent()
+                    override fun notImplemented() = parent()
+                })
+            }
+        }
+        activity.onBackPressedDispatcher.addCallback(activity, back)
+        onDispose {
+            back.release()
+            activity.lifecycle.removeObserver(observer)
+            channel.setMethodCallHandler(null)
+            tools.close()
+            platform.destroy()
+            view.detachFromFlutterEngine()
+            engine.lifecycleChannel.appIsDetached()
+            engine.destroy()
+        }
+    }
+    if (showApproval) DshApprovalSheet(
+        true, { showApproval = false }, approvals, s.selectedId, approval::answer, approval::retry,
+        approval::clearRemembered, s.selectedSession?.displayTitle, approval::forgetRemembered, approval::dismissNotice
+    )
+}
