@@ -52,8 +52,8 @@ internal fun EngineLaunchSettings() {
                         Text(mode.title, style = MaterialTheme.typography.bodyLarge)
                         Text(blocked ?: when (mode) {
                             EngineLaunchMode.PROOT -> "默认方式，安装组件和安全模式也会使用它。"
-                            EngineLaunchMode.TAWCROOT -> "实验性加速。部分设备或依赖硬链接的工具可能不兼容。"
-                            EngineLaunchMode.DIRECT -> "实验性直启，需要系统提供相同的 Linux 目录映射。"
+                            EngineLaunchMode.TAWCROOT -> "通过系统调用转换运行 Ubuntu 和子进程。需要 Android 10 或以上。"
+                            EngineLaunchMode.DIRECT -> "直接启动 Node.js，终端和外部命令由 PRoot 运行。"
                         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }

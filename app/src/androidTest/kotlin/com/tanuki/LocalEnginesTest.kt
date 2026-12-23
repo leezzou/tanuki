@@ -1,0 +1,149 @@
+package com.tanuki
+
+import androidx.test.platform.app.InstrumentationRegistry
+import com.tanuki.runtime.*
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** 仅在已准备好 Ubuntu、Node、合成手机工具和无账号 DSH 的独立测试安装中运行。直接调用指定后端，禁止回退。 */
+class LocalEnginesTest {
+    @Test fun tawcrootProbe() = probe(EngineLaunchMode.TAWCROOT)
+    @Test fun directProbe() = probe(EngineLaunchMode.DIRECT)
+    @Test fun prootProbe() = probe(EngineLaunchMode.PROOT)
+    @Test fun tawcrootWeb() = web(EngineLaunchMode.TAWCROOT)
+    @Test fun tawcrootPty() = terminal(EngineLaunchMode.TAWCROOT)
+    @Test fun directPty() = terminal(EngineLaunchMode.DIRECT)
+    @Test fun directWeb() = web(EngineLaunchMode.DIRECT)
+
+    @Test fun agentSetupPipe(): Unit = runBlocking {
+        requireFixture()
+        val request = AgentSetupRequest.load(context, AgentProgram.CODEX, false)
+        val leases = LocalAgentLeases(kotlinx.coroutines.sync.Mutex(), this) {}
+        withTimeout(20_000) {
+            leases.open({}, { runtime.launcher.spawnAgent(request.program.argv, request) }).use { pipe ->
+                val result = com.tanuki.chat.readSetup(pipe.input) { fail() }
+                assertTrue(result in listOf("INSTALLED", "MISSING", "AVAILABLE"))
+            }
+            while (leases.count > 0) delay(50)
+        }
+    }
+
+    /** 单独准备四个官方适配器后，验证 APK 入口、受管 PATH 和真实握手，不登录、不新建模型任务。 */
+    @Test fun installedAgentHandshake(): Unit = runBlocking {
+        requireFixture()
+        assumeTrue(InstrumentationRegistry.getArguments().getString("douyaAgents") == "prepared")
+        val leases = LocalAgentLeases(kotlinx.coroutines.sync.Mutex(), this) {}
+        for (program in AgentProgram.entries.filterNot { it == AgentProgram.CUSTOM }) {
+            withTimeout(60_000) {
+                val request = AgentSetupRequest.load(context, program, false)
+                leases.open({}, { runtime.launcher.spawnAgent(program.argv, request) }).use { pipe ->
+                    assertEquals(program.name, "INSTALLED", com.tanuki.chat.readSetup(pipe.input) { fail() })
+                }
+                leases.open({}, { runtime.launcher.spawnAgent(program.argv) }).use { pipe ->
+                    val timeout = launch(Dispatchers.IO) { delay(40_000); pipe.close() }
+                    try {
+                        val hello = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"""
+                        pipe.output.write((hello + "\n").toByteArray())
+                        pipe.output.flush()
+                        val reply = pipe.input.bufferedReader().readLine() ?: error("未收到 ${program.title} 初始化结果")
+                        assertEquals(program.name, 1, org.json.JSONObject(reply).getJSONObject("result").getInt("protocolVersion"))
+                    } finally { timeout.cancel() }
+                }
+                while (leases.count > 0) delay(50)
+            }
+        }
+    }
+
+    @Test fun directSynchronousShell(): Unit = runBlocking {
+        requireFixture()
+        val script = """
+            const cp = require('node:child_process')
+            if (cp.execSync('pwd', { encoding: 'utf8' }).trim() !== '/workspaces') process.exit(7)
+            if (cp.execFileSync('/bin/pwd', { encoding: 'utf8' }).trim() !== '/workspaces') process.exit(8)
+        """.trimIndent()
+        val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node", "-e", script),
+            phoneFiles = true, launchMode = EngineLaunchMode.DIRECT)
+        assertEquals(0, withTimeout(20_000) { runtime.launcher.collect(child) }.exitCode)
+    }
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val runtime get() = (context.applicationContext as TanukiApp).runtime
+
+    private fun requireFixture() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("douyaFixture") == "isolated")
+        check(context.packageName.endsWith(".rewrite.workspacecheck"))
+        assertEquals(28, context.applicationInfo.targetSdkVersion)
+    }
+
+    private fun probe(mode: EngineLaunchMode): Unit = runBlocking {
+        requireFixture()
+        assertTrue(mode.title, runtime.launcher.probeEngine(mode))
+    }
+
+    /** 真实 node-pty 在两个后端都要保留终端输入、客体工作目录与窗口大小。 */
+    private fun terminal(mode: EngineLaunchMode): Unit = runBlocking {
+        requireFixture()
+        val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: "0.2.1-rc.5"
+        val entry = RuntimeFailurePolicy().startArguments(version, false, false).first()
+        val program = """
+            const load = require('node:module').createRequire('$entry')
+            const pty = load('node-pty')
+            const command = 'read word; printf "result-%s\\n" "${'$'}word"; pwd; stty size'
+            const term = pty.spawn('/bin/sh', ['-c', command], {
+                cols: 78, rows: 19, cwd: '/workspaces', env: process.env
+            })
+            let output = ''
+            const kill = setTimeout(() => { term.kill(); process.exit(9) }, 8000)
+            term.onData(chunk => output += chunk)
+            term.onExit(({exitCode}) => {
+              clearTimeout(kill)
+              if (exitCode !== 0 || !output.includes('result-douya') ||
+                  !output.includes('/workspaces') || !output.includes('19 78')) process.exit(8)
+              console.log('PTY_OK')
+            })
+            term.write('douya\r')
+        """.trimIndent()
+        val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node", "-e", program),
+            phoneFiles = true, launchMode = mode)
+        val result = withTimeout(20_000) { runtime.launcher.collect(child) }
+        assertEquals(0, result.exitCode)
+        assertEquals("PTY_OK", result.stdout.trim())
+    }
+
+    private fun web(mode: EngineLaunchMode): Unit = runBlocking {
+        requireFixture()
+        val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: "0.2.1-rc.5"
+        val args = RuntimeFailurePolicy().startArguments(version, false, false)
+        val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node") + args,
+            phoneFiles = true, startupTools = DshStartup.prepare(context, runtime.paths),
+            startupConfig = DshStartupConfig(), launchMode = mode)
+        val endpoint = CompletableDeferred<String>()
+        val collect = async(Dispatchers.IO) {
+            val result = runtime.launcher.collect(child) { line ->
+                if ("dsh web:" in line) Regex("""http://127\.0\.0\.1:\d+/""").find(line)?.let {
+                    endpoint.complete(it.value)
+                }
+            }
+            endpoint.completeExceptionally(IllegalStateException("DSH 启动提前退出，代码 ${result.exitCode}"))
+        }
+        try {
+            assertEquals(mode, child.launchMode)
+            val url = withTimeout(90_000) { endpoint.await() }
+            val connection = URL(url).openConnection() as HttpURLConnection
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.instanceFollowRedirects = false
+            try { assertTrue(connection.responseCode in 200..399 || connection.responseCode == 401) }
+            finally { connection.disconnect() }
+            assertTrue(child.process.isAlive)
+        } finally {
+            child.stop()
+            collect.await()
+            assertFalse(child.process.isAlive)
+        }
+    }
+}

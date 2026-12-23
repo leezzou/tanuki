@@ -1,10 +1,10 @@
 # 豆芽构建产物
 
-## 豆芽 0.1.22
+## 豆芽 0.1.23
 
-0.1.22 / code 27，Android ARM64，最低 Android 8.0。开发签名 Pre-release 使用旧版相同的 `com.tanuki.modern.workspacecheck` 包名。应用名称已更换，原更新器需要的文件名和仓库地址继续保留。可在旧版中手动检查更新或下载 APK 覆盖安装。
+0.1.23 / code 28，targetSdk 28，Android ARM64，最低 Android 8.0。开发签名 Pre-release 使用旧版相同的 `com.tanuki.modern.workspacecheck` 包名。应用名称已更换，原更新器需要的文件名和仓库地址继续保留。可在旧版中手动检查更新或下载 APK 覆盖安装。
 
-- 安装包为 `artifacts/releases/0.1.22/Tanuki-0.1.22-workspacecheck-arm64-release.apk`。
+- 安装包为 `artifacts/releases/0.1.23/Tanuki-0.1.23-workspacecheck-arm64-release.apk`。
 - 同一目录包含 `app-update.json`、完整源码 ZIP、原生对应源码 TAR 和两份 SHA-256 清单。对外发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
 - 仅用于调试的 `com.tanuki.modern.rewrite.workspacecheck` 是独立测试身份，不能覆盖旧渠道，不能发布。
 
@@ -22,7 +22,7 @@
 - **0.1.11/code13 已发布（Pre-release，tag `v0.1.11`）**：`artifacts/releases/0.1.11/Tanuki-0.1.11-workspacecheck-arm64-release.apk`，SHA-256 `192f73f2e07782c63a9b8defc5294153987fd03285181a5c12960531231a976d`、11,890,210 字节、证书 `371dc301...`；同目录含 `app-update.json`、完整源码 ZIP、原生对应源码 TAR 与校验。
 - **0.1.10/code12 历史本地候选（未发布）**：`artifacts/releases/0.1.10/Tanuki-0.1.10-workspacecheck-arm64-release.apk`，SHA-256 `66cacc393fe5e7633df2079dd278ef21dd2f7731eb6f977f30a97f2638e1563d`、`11,485,978` 字节；仅作历史核对，不是当前发布附件。
 - GitHub 发布：`v0.1.11` **Pre-release** 已发布，含 `artifacts/releases/0.1.11/` 全部 **6 个附件**（`app-update.json`、完整源码、原生对应源码及散列）；0.1.14 已上传全部六附件，未覆盖 0.1.11/更早附件。
-- 当前是同一开发证书的 `com.tanuki.modern.workspacecheck` 包，ARM64、non-debuggable、minSdk26/targetSdk34；不是正式签名。后续发布由持久队列自动递增整数版本/code，通过 gh 上传，无需 Agent 执行上传。
+- 历史 0.1.14 使用同一开发证书的 `com.tanuki.modern.workspacecheck` 包，ARM64、non-debuggable、minSdk26/targetSdk34；不是正式签名。后续发布由持久队列自动递增整数版本/code，通过 gh 上传，无需 Agent 执行上传。
 - 根目录不再放 APK/ZIP。`archive/` 中的旧 0.1.0 和已撤回、未发布的旧候选 0.1.2/code3 **不要拿来安装或发布**；0.1.9 取 `releases/0.1.9/`，0.1.11 取 `releases/0.1.11/`，0.1.14 候选取 `releases/0.1.14/`，不能只按版本名称猜测当前附件。
 
 

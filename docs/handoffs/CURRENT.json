@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261223-1437-douya-workbench.md",
-  "recordSha256": "6e736f330bb56e6f6ba86248f36188bd11cf4ff2d45a6cdd6f87c944fe10c687",
-  "sourceFingerprint": "9800e3faadbd57a0aa8f66800742bf9141cba517cead74f707742512e0ffc980",
-  "evidenceFingerprint": "79dae1f841f455d0ce4f42418f104734082db79b33ceb19e11155c206d3a6700",
-  "fileCount": 974
+  "record": "docs/handoffs/20261223-1615-duplex-runtime.md",
+  "recordSha256": "4b891b6b452c3e925638a10af9709b426a789de44a96511e8e6fa54777097027",
+  "sourceFingerprint": "5934feee12dff0598b2d31749918fcaa4de094cee78d8116c859d43bb0864e50",
+  "evidenceFingerprint": "96e4eca1ad0d1c27adc8c1c7247ec973707b662b95c851de790b983c5fe99a89",
+  "fileCount": 1009
 }

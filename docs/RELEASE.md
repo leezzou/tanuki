@@ -161,7 +161,7 @@ python3 scripts/release-source.py rebuild --version <版本> --version-code <cod
 
 ## 签名与手工封装
 
-workspacecheck 为 `com.tanuki.modern.workspacecheck`、ARM64、minSdk26/targetSdk34、non-debuggable 的 native-inclusive release；开发证书 SHA-256 固定 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。[`development-signing.init.gradle`](../scripts/development-signing.init.gradle) 只通过 `TANUKI_WORKSPACECHECK_KEYSTORE` 引用仓库外已有 debug.keystore，保留 AGP debug 默认字段，不读取/导出密码、不生成新证书。实际签名由 APK 检查确认，不能相信路径或文件名。
+workspacecheck 为 `com.tanuki.modern.workspacecheck`、ARM64、minSdk26/targetSdk28、non-debuggable 的 native-inclusive release；开发证书 SHA-256 固定 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。[`development-signing.init.gradle`](../scripts/development-signing.init.gradle) 只通过 `TANUKI_WORKSPACECHECK_KEYSTORE` 引用仓库外已有 debug.keystore，保留 AGP debug 默认字段，不读取/导出密码、不生成新证书。实际签名由 APK 检查确认，不能相信路径或文件名。
 
 手工明确版本与适用门禁完成后可用原入口，不自动上传：
 

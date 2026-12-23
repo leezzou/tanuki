@@ -416,7 +416,8 @@ class MainActivity : ComponentActivity() {
                 var nativeChatRequest by remember { mutableStateOf<String?>(null) }
                 val connectionId = s.remote.agentConnectionId
                 val sshOnly = connectionId != null && !s.remote.connected
-                val agents = remember(connectionId, s.remote.cookieScope, s.environment == EnvironmentState.READY) {
+                val agentReady = connectionId != null || (components.ubuntuInstalled && components.nodeInstalled)
+                val agents = remember(connectionId, s.remote.cookieScope, agentReady) {
                     AgentPool(manager, connectionId)
                 }
                 DisposableEffect(agents) { onDispose { agents.close() } }
@@ -726,7 +727,7 @@ class MainActivity : ComponentActivity() {
                                     android.content.pm.PackageManager.PERMISSION_GRANTED,
                                 storageGranted = PhoneStorageAccess.isGranted(this@MainActivity),
                             )
-                            if (need == OnboardingPermissionNeed.NOTIFICATIONS) {
+                            if (need == OnboardingPermissionNeed.NOTIFICATIONS && applicationInfo.targetSdkVersion >= 33) {
                                 notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                             }
                             action(command, requestNotifications = false)
@@ -753,13 +754,13 @@ class MainActivity : ComponentActivity() {
                         onboardingDismissUpgrade = onboarding::dismissUpgradeNotice
                     ),
                     browserView = browser.view,
-                    nativeDshPage = { modifier ->
+                    nativeDshPage = { modifier, openOfficial ->
                         ChatSurface(
                             this@MainActivity, nativeClient, nativeController, nativeComposer,
                             approvalController, agents, modifier,
                             host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
                             online = endpointReady, sshOnly = sshOnly,
-                            installed = s.environment == EnvironmentState.READY, busy = s.operationActive,
+                            installed = s.environment == EnvironmentState.READY, busy = s.operationActive, agentReady = agentReady,
                             onBrowser = ::requestBrowserOverlay,
                             onLink = { url ->
                                 require(OriginPolicy.browserPage(url, manager.origin))
@@ -771,7 +772,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onHosts = { remoteOpenRequest++ },
-                            onOfficial = { setNativePreference(false) },
+                            onOfficial = openOfficial,
                             onStart = {
                                 if (!s.operationActive && !sshOnly && !s.remote.connected) {
                                     if (s.environment == EnvironmentState.READY) action("START") else confirmation = "INIT"

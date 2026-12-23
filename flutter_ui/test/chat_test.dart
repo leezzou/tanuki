@@ -125,6 +125,42 @@ void main() {
     expect(chat.id, 'one');
   });
 
+  testWidgets('播报中能同时显示真实收音状态和临时字幕，静音与回退不谎报双工', (tester) async {
+    final chat = ChatModel(dispatch: (_, _) async {});
+    chat.apply({
+      ...sample,
+      'running': false,
+      'voice': 'speaking',
+      'hearing': true,
+      'duplex': true,
+      'caption': '正在播报的回答',
+      'micLevel': 65,
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.tap(find.byTooltip('语音通话'));
+    await tester.pumpAndSettle();
+    expect(find.text('全双工 · 正在收音'), findsOneWidget);
+    expect(find.text('可以直接开口打断'), findsOneWidget);
+    chat.apply({'id': 'one', 'partial': '先等一下'});
+    await tester.pump();
+    expect(find.text('正在播报的回答'), findsOneWidget);
+    expect(find.text('先等一下'), findsOneWidget);
+    chat.apply({'id': 'one', 'muted': true});
+    await tester.pumpAndSettle();
+    expect(find.text('已静音'), findsOneWidget);
+    expect(find.text('全双工 · 正在收音'), findsNothing);
+    expect(find.text('先等一下'), findsNothing);
+    chat.apply({
+      'id': 'one',
+      'muted': false,
+      'duplex': false,
+      'hearing': false,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('兼容模式 · 交替收音'), findsOneWidget);
+    expect(find.byTooltip('打断'), findsOneWidget);
+  });
+
   for (final exit in ['挂断按钮', '系统返回', '切换会话']) {
     testWidgets('$exit 在退场动画前立即挂断，页面销毁不会再次挂断', (tester) async {
       final ended = <String>[];

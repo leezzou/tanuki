@@ -29,6 +29,8 @@ internal class AgentThread(val program: AgentProgram) {
     @Volatile var session: AcpSession? = null
     var job: Job? = null
 
+    fun emptyFailure() = !loading && !live && history.isEmpty() && draft.isEmpty() && error.isNotEmpty()
+
     private fun append(fields: Frame) {
         history += fields + ("seq" to ++seq)
         if (history.size > 250) history.removeAt(0)
@@ -93,12 +95,17 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
     val changes = MutableStateFlow(0L)
     var current: AgentThread? = null
         private set
+    val remote get() = connectionId != null
     val threads get() = all.values
     fun changed() { changes.value++ }
 
-    private suspend fun launch(program: AgentProgram): AgentPipe {
-        if (connectionId != null) return runtime.remoteHost.openAgent(program.argv, connectionId)
-        return runtime.openLocalAgent(program.argv)
+    val setup = AgentSetup(scope, ::changed) { program, install ->
+        runtime.openAgentSetup(program, install, connectionId)
+    }
+
+    fun prepare(program: AgentProgram, install: Boolean) {
+        if (install) check(all.values.none { it.program == program && (it.live || it.loading) })
+        setup.begin(program, install)
     }
 
     fun select(id: String?) {
@@ -107,13 +114,16 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
     }
 
     fun start(program: AgentProgram, initialDraft: String = "") {
+        check(setup.active != program)
+        all.values.filter { it.emptyFailure() }.forEach(::remove)
         check(all.size < 5) { "请先关闭一个外部会话" }
         val thread = AgentThread(program).apply { draft = initialDraft }
         all[thread.id] = thread
         select(thread.id)
         thread.job = scope.launch(Dispatchers.IO) {
+            var failure: String? = null
             try {
-                launch(program).use { pipe ->
+                runtime.openProgram(program, connectionId).use { pipe ->
                     ensureActive()
                     AcpSession(program, pipe, connectionId != null) { event ->
                         scope.launch { thread.update(event); changed() }
@@ -124,6 +134,10 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: AgentBusy) {
+                failure = e.message
+            } catch (e: AcpSession.Failure) {
+                failure = e.message
             } catch (_: Exception) {
                 // 外部程序报错可能包含环境变量、登录链接或主机路径，只展示固定提示。
             } finally {
@@ -133,7 +147,7 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                     thread.running = false
                     thread.permissions.clear()
                     thread.error = if (thread.live) "Agent 进程已断开，可新建对话重新连接"
-                        else "无法启动 ${program.title}。请检查目标主机上的 ${program.argv.joinToString(" ")} 是否可用并已登录。"
+                        else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在目标主机完成登录。"
                     thread.live = false
                     changed()
                 }
@@ -141,14 +155,14 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
         }
     }
 
-    fun send(thread: AgentThread, message: String, clearDraft: Boolean = true) {
+    fun send(thread: AgentThread, message: String, clearDraft: Boolean = true): Job {
         val text = message.trim()
         val session = checkNotNull(thread.session) { "Agent 未连接" }
         check(thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
         thread.begin(text)
         if (clearDraft && thread.draft == message) thread.draft = ""
         changed()
-        scope.launch {
+        return scope.launch {
             try {
                 withContext(Dispatchers.IO) { session.prompt(text) }
             } catch (e: CancellationException) { throw e }

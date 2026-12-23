@@ -17,11 +17,18 @@ interface AgentPipe : Closeable {
 /** 限定为程序内置的完整命令，不开放来自聊天或网页的任意参数。 */
 internal fun remoteAgentCommand(program: List<String>): String {
     val args = AgentProcess.checked(program)
-    return "pwd -P && exec " + args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+    val target = AgentProgram.entries.single { it.argv == args }
+    val prefix = target.bin("\$HOME")?.let { "$it:" }.orEmpty()
+    return "export PATH=\"${prefix}\$HOME/.local/bin:\$PATH\" && pwd -P && exec " + args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
 }
 
-internal suspend fun Session.openRemoteAgent(program: List<String>): AgentPipe {
-    val command = remoteAgentCommand(program)
+internal suspend fun Session.openRemoteAgent(program: List<String>): AgentPipe =
+    openAgentChannel(remoteAgentCommand(program))
+
+internal suspend fun Session.openRemoteSetup(request: AgentSetupRequest): AgentPipe =
+    openAgentChannel(request.remoteCommand())
+
+private suspend fun Session.openAgentChannel(command: String): AgentPipe {
     var pending: ChannelExec? = null
     try {
         return withContext(Dispatchers.IO) {

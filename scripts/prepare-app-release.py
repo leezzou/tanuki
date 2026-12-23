@@ -157,8 +157,10 @@ def inspect_workspace_payload(apk, sdk, version=None, code=None):
     target = run([analyzer, "manifest", "target-sdk", apk], "核对 target-sdk", capture=True).strip()
     debuggable = run([analyzer, "manifest", "debuggable", apk], "核对 debuggable", capture=True).strip()
     minimum = run([analyzer, "manifest", "min-sdk", apk], "核对 min-sdk", capture=True).strip()
-    if target != "34" or minimum != "26" or debuggable != "false":
-        raise ValueError("发布 APK 必须 min26/target34/non-debuggable")
+    # 历史附件仍按当时的目标版本检查。新候选必须启用 Direct 所需的 SDK 28。
+    expected_target = "34" if code is not None and int(code) <= 27 else "28"
+    if target != expected_target or minimum != "26" or debuggable != "false":
+        raise ValueError(f"发布 APK 必须 min26/target{expected_target}/non-debuggable")
     # 复用离线 ZIP 布局校验，不执行任何设备探测。版本来自已核验的 APK manifest。
     spec = importlib.util.spec_from_file_location("apk_layout", Path(__file__).with_name("device-preflight.py"))
     layout = importlib.util.module_from_spec(spec)

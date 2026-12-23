@@ -60,7 +60,11 @@ class Composer extends StatelessWidget {
     final notice = chat.text('notice');
     final hints = chat.rows('hints');
     final todo = chat.text('todo');
-    final tiny = MediaQuery.sizeOf(context).height < 390;
+    // 键盘动画中可用空间逐帧改变。预留操作栏和内边距，输入框按剩余高度连续收缩。
+    final fieldHeight = math.max(
+      44.0,
+      MediaQuery.sizeOf(context).height * .56 - 66,
+    );
     void send([bool steer = false]) {
       if (hasText && !locked && !(acp && busy))
         chat.action('send', {'text': chat.input.text, 'steer': steer});
@@ -79,7 +83,7 @@ class Composer extends StatelessWidget {
               label: '查看',
               onTap: () => open('approval'),
             ),
-          if (todo.isNotEmpty && !tiny)
+          if (todo.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Text(
@@ -116,18 +120,6 @@ class Composer extends StatelessWidget {
                           chat.insert(hint['value'], hint['from'], hint['to']),
                     ),
                 ],
-              ),
-            ),
-          if (busy && hasText && !acp)
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                icon: const Icon(
-                  Icons.subdirectory_arrow_left_rounded,
-                  size: 17,
-                ),
-                label: const Text('插话 · 下一步处理'),
-                onPressed: locked ? null : () => send(true),
               ),
             ),
           Container(
@@ -198,11 +190,14 @@ class Composer extends StatelessWidget {
                   child: TextField(
                     controller: chat.input,
                     minLines: 1,
-                    maxLines: tiny ? 1 : 5,
+                    maxLines: 5,
                     onChanged: chat.edit,
                     textCapitalization: TextCapitalization.sentences,
                     textInputAction: TextInputAction.newline,
                     decoration: InputDecoration(
+                      constraints: chat.tooLong
+                          ? null
+                          : BoxConstraints(maxHeight: fieldHeight),
                       border: InputBorder.none,
                       isDense: true,
                       contentPadding: const EdgeInsets.fromLTRB(13, 14, 13, 6),
@@ -217,79 +212,86 @@ class Composer extends StatelessWidget {
                     ),
                   ),
                 ),
-                Row(
-                  children: [
-                    if (!acp)
-                      IconButton(
-                        tooltip: '附件与工具',
-                        icon: const Icon(Icons.add_rounded),
-                        onPressed: () => _add(context),
-                      ),
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextButton(
-                          onPressed: () => open('agents'),
-                          style: TextButton.styleFrom(
-                            foregroundColor: colors.onSurface,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  chat.text('agent').isEmpty
-                                      ? 'DSH'
-                                      : chat.text('agent'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
+                _actionBar(
+                  Row(
+                    children: [
+                      if (!acp)
+                        IconButton(
+                          tooltip: '附件与工具',
+                          icon: const Icon(Icons.add_rounded),
+                          onPressed: () => _add(context),
+                        ),
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton(
+                            onPressed: () => open('agents'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: colors.onSurface,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
                               ),
-                              const Icon(Icons.expand_more_rounded, size: 18),
-                            ],
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    chat.text('agent').isEmpty
+                                        ? 'DSH'
+                                        : chat.text('agent'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const Icon(Icons.expand_more_rounded, size: 18),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                    if (busy && !acp && hasText)
-                      IconButton(
-                        tooltip: '立即插话',
-                        onPressed: locked ? null : () => send(true),
-                        icon: const Icon(Icons.subdirectory_arrow_left),
-                      ),
-                    if (busy)
-                      IconButton(
-                        tooltip: '停止回复',
-                        icon: const Icon(Icons.stop_circle_outlined, size: 26),
-                        onPressed: chat.has('stopping')
-                            ? null
-                            : () => open('stop'),
-                      ),
-                    if (hasText || sending)
-                      IconButton.filled(
-                        tooltip: busy && !acp ? '排队发送' : '发送',
-                        onPressed: locked || (acp && busy) ? null : send,
-                        icon: sending
-                            ? const SizedBox.square(
-                                dimension: 17,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                      if (busy && !acp && hasText)
+                        IconButton(
+                          tooltip: '立即插话',
+                          onPressed: locked ? null : () => send(true),
+                          icon: const Icon(Icons.subdirectory_arrow_left),
+                        ),
+                      if (busy)
+                        IconButton(
+                          tooltip: '停止回复',
+                          icon: const Icon(
+                            Icons.stop_circle_outlined,
+                            size: 26,
+                          ),
+                          onPressed: chat.has('stopping')
+                              ? null
+                              : () => open('stop'),
+                        ),
+                      if (hasText || sending)
+                        IconButton.filled(
+                          tooltip: busy && !acp ? '排队发送' : '发送',
+                          onPressed: locked || (acp && busy) ? null : send,
+                          icon: sending
+                              ? const SizedBox.square(
+                                  dimension: 17,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : Icon(
+                                  busy && !acp
+                                      ? Icons.playlist_add_rounded
+                                      : Icons.arrow_upward_rounded,
                                 ),
-                              )
-                            : Icon(
-                                busy && !acp
-                                    ? Icons.playlist_add_rounded
-                                    : Icons.arrow_upward_rounded,
-                              ),
-                      )
-                    else if (!busy)
-                      IconButton.filled(
-                        tooltip: '语音通话',
-                        onPressed: () => open('voice'),
-                        icon: const Icon(Icons.graphic_eq_rounded),
-                      ),
-                  ],
+                        )
+                      else if (!busy)
+                        IconButton.filled(
+                          tooltip: '语音通话',
+                          onPressed: () => open('voice'),
+                          icon: const Icon(Icons.graphic_eq_rounded),
+                        ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -298,6 +300,18 @@ class Composer extends StatelessWidget {
       ),
     );
   }
+
+  // 极窄分屏优先保留发送、插话和停止按钮，其他操作可横向滑动查看。
+  Widget _actionBar(Widget row) => LayoutBuilder(
+    builder: (context, bounds) {
+      if (bounds.maxWidth >= 260) return row;
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        reverse: true,
+        child: SizedBox(width: 260, child: row),
+      );
+    },
+  );
 }
 
 class _Notice extends StatelessWidget {

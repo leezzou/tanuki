@@ -5,15 +5,63 @@ import com.tanuki.web.DshEndpoint
 import com.tanuki.web.DshMuxDownlink
 import com.tanuki.web.DshMuxProtocol
 import com.tanuki.web.DshMuxSocket
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+
+/** 序号逐帧核对后才合并纯输出。单个定时器从首段计时，大量连续输出也不会推迟首屏。 */
+private class TerminalOutput(
+    private val scope: CoroutineScope,
+    private val publish: suspend (Map<String, Any?>) -> Unit,
+) {
+    private val lock = Mutex()
+    private val text = StringBuilder()
+    private var timer: Job? = null
+
+    suspend fun append(data: String) = lock.withLock {
+        var offset = 0
+        while (offset < data.length) {
+            var end = minOf(data.length, offset + LIMIT - text.length)
+            // Flutter 通道逐包编码为 UTF-8，不能把一个字符的代理对拆到不同的包。
+            if (end < data.length && data[end - 1].isHighSurrogate()) end--
+            text.append(data, offset, end)
+            offset = end
+            if (offset < data.length || text.length == LIMIT) flushLocked()
+        }
+        if (text.isNotEmpty() && timer == null) timer = scope.launch {
+            delay(12)
+            lock.withLock {
+                timer = null
+                flushLocked()
+            }
+        }
+    }
+
+    suspend fun flush() = lock.withLock { flushLocked() }
+
+    private suspend fun flushLocked() {
+        timer?.cancel()
+        timer = null
+        if (text.isEmpty()) return
+        val data = text.toString()
+        text.clear()
+        // 保留发送背压，状态变更和断线消息必须排在已经收到的文字之后。
+        publish(mapOf("type" to "output", "data" to data))
+    }
+
+    private companion object { const val LIMIT = 16 * 1024 }
+}
 
 /** 一次连接对应唯一的输入序列和有限队列。切换终端、控制转移、断线时不重发未确认的按键。 */
 internal class TerminalConnection(
@@ -65,15 +113,16 @@ internal class TerminalConnection(
                 }
             }
             val deadline = launch {
-                kotlinx.coroutines.delay(15000)
+                delay(15000)
                 if (outputSequence == null) throw IOException("终端没有返回初始画面")
             }
+            val output = TerminalOutput(this, publish)
             try {
                 socket.incoming().collect { data ->
                     check(valid())
                     when (val event = DshMuxProtocol.parseDownlink(data)) {
                         is DshMuxDownlink.Item -> if (event.streamId == stream) {
-                            accept(event.value)
+                            accept(event.value, output)
                             deadline.cancel()
                         }
                         is DshMuxDownlink.Failure -> throw IOException("终端请求失败")
@@ -84,6 +133,7 @@ internal class TerminalConnection(
             } finally {
                 writer.cancel()
                 deadline.cancel()
+                output.flush()
             }
         } finally {
             writable = false
@@ -93,11 +143,12 @@ internal class TerminalConnection(
         }
     }
 
-    private suspend fun accept(frame: JSONObject) {
+    private suspend fun accept(frame: JSONObject, output: TerminalOutput) {
         val type = frame.getString("type")
         check((outputSequence == null) == (type == "snapshot"))
         when (type) {
             "snapshot", "state" -> {
+                output.flush()
                 val rawInfo = frame.getJSONObject("info")
                 val info = terminalInfo(rawInfo)
                 check(info["id"] == id)
@@ -114,10 +165,11 @@ internal class TerminalConnection(
                 val next = frame.getLong("sequence")
                 check(next == checkNotNull(outputSequence) + 1)
                 outputSequence = next
-                publish(mapOf("type" to type, "data" to frame.getString("data")))
+                output.append(frame.getString("data"))
             }
             "ack" -> {
                 if (frame.has("refusal")) {
+                    output.flush()
                     writable = false
                     publish(mapOf("type" to "refused"))
                 }

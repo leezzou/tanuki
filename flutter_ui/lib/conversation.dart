@@ -13,6 +13,35 @@ class _ConversationState extends State<Conversation> {
   final _scroll = ScrollController();
   bool _away = false;
   int _attempt = 0;
+  int _revision = -1;
+  final _indices = <Key, int>{};
+  final _rendered = <int, Widget>{};
+
+  Key _key(Wire row) => ValueKey((row['seq'], row.containsKey('steps')));
+
+  // 第 0 行显示流式回复。新消息插入时，展开的工具详情和选区跟随原行移动。
+  void _indexHistory(List<Wire> rows) {
+    if (_revision == chat.revision) return;
+    _revision = chat.revision;
+    _indices.clear();
+    _rendered.clear();
+    for (var i = 0; i < rows.length; i++) {
+      _indices[_key(rows[i])] = rows.length - i;
+    }
+  }
+
+  // 仅复用按需渲染的近期行。输入草稿或更新流式内容时不重复构建历史 Markdown。
+  Widget _historyRow(int index, Wire row) {
+    final cached = _rendered[index];
+    if (cached != null) return cached;
+    if (_rendered.length >= 64) _rendered.remove(_rendered.keys.first);
+    return _rendered[index] = KeyedSubtree(
+      key: _key(row),
+      child: row.containsKey('steps')
+          ? _Steps(steps: records(row['steps']))
+          : _Message(text: row['text'], user: row['user'] == true, chat: chat),
+    );
+  }
 
   @override
   void initState() {
@@ -62,6 +91,7 @@ class _ConversationState extends State<Conversation> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final rows = chat.history;
+    _indexHistory(rows);
     final stream = chat.text('stream');
     final busy = chat.has('running') || chat.has('sending');
     final problem = chat.text('error');
@@ -171,10 +201,11 @@ class _ConversationState extends State<Conversation> {
         Align(
           alignment: Alignment.topCenter,
           child: ListView.builder(
-            // 内容少时让对话从标题下方开始，长会话继续按需构建最新消息。
-            shrinkWrap: rows.length < 10,
+            // 父级限定了可见高度。短列表从顶部开始，长列表仍按视口构建，不按条数切换布局。
+            shrinkWrap: true,
             controller: _scroll,
             reverse: true,
+            findChildIndexCallback: (key) => _indices[key],
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
             itemCount: rows.length + 2,
@@ -233,17 +264,7 @@ class _ConversationState extends State<Conversation> {
                   ],
                 );
               }
-              final row = rows[rows.length - i];
-              return KeyedSubtree(
-                key: ValueKey(row['seq']),
-                child: row.containsKey('steps')
-                    ? _Steps(steps: records(row['steps']))
-                    : _Message(
-                        text: row['text'],
-                        user: row['user'] == true,
-                        chat: chat,
-                      ),
-              );
+              return _historyRow(i, rows[rows.length - i]);
             },
           ),
         ),
@@ -285,8 +306,8 @@ class _Message extends StatelessWidget {
       height: 1.58,
       color: colors.onSurface,
     );
-    final width = MediaQuery.sizeOf(context).width;
     if (user) {
+      final width = MediaQuery.sizeOf(context).width;
       return Align(
         alignment: Alignment.centerRight,
         child: Container(

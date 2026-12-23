@@ -67,7 +67,7 @@ internal class LocalAgentLeases(
         }
     }
 
-    private inner class Pipe(private val child: LocalAgentChild) : AgentPipe {
+    private inner class Pipe(private val child: LocalAgentChild) : TrackedLocalPipe {
         override val input get() = child.process.inputStream
         override val output get() = child.process.outputStream
         private val closed = AtomicBoolean()
@@ -94,6 +94,10 @@ internal class LocalAgentLeases(
                     leases.decrementAndGet()
                 }
             }
+        }
+
+        override fun onStopped(callback: () -> Unit) {
+            watcher.invokeOnCompletion { callback() }
         }
 
         override fun close() {

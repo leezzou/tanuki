@@ -34,26 +34,31 @@ internal data class EngineLaunchPlan(
     companion object {
         private val readOnly = setOf("/opt/tanuki", "/opt/tanuki-phone", "/opt/tanuki-startup", "/opt/node", "/opt/pnpm", "/opt/engines", "/opt/download-cache")
 
-        private fun tawcMounts(binds: List<String>): List<String> = buildList {
+        private fun tawcMounts(base: File, binds: List<String>): List<String> = buildList {
             require(binds.size % 2 == 0 && binds.size <= 64)
+            val targets = mutableSetOf<String>()
             for (i in binds.indices step 2) {
                 require(binds[i] == "-b")
                 val spec = binds[i + 1]
-                val source = spec.substringBefore(':')
-                val guest = spec.substringAfter(':', source)
+                val host = spec.substringBefore(':')
+                val guest = spec.substringAfter(':', host)
+                require(targets.add(guest))
+                // 仅系统入口可以来自应用目录之外，不能把共享存储重映射为工作区或设备。
+                if (guest == "/dev" || guest == "/proc" || guest == "/sys") require(guest == host)
+                else require(host.startsWith("${base.absolutePath}/"))
+                val source = if (guest == "/dev") TawcDevices.directory(base).absolutePath else host
+                // 启动解析器容量为 1024，子进程重新执行时保存的绑定表仅有 256 字节。
                 require(listOf(source, guest).all { path ->
-                    path.startsWith("/") && !path.contains(':') && path.length < 1024 &&
+                    path.startsWith("/") && path.none { it == ':' || it.isISOControl() } && path.toByteArray().size < 256 &&
                         path.drop(1).split('/').none { it.isEmpty() || it == "." || it == ".." }
                 })
-                // tawcroot 用自己的 IPC 代理处理共享内存名，不能叠加 PRoot 的 /dev/shm 目录。
-                if (guest == "/dev/shm") continue
                 add("-b")
                 add("$source:$guest" + if (guest in readOnly) ":ro" else "")
             }
         }
 
         fun create(mode: EngineLaunchMode, lib: String, base: File, root: File, workspace: File,
-                   binds: List<String>, env: List<String>, args: List<String>): EngineLaunchPlan {
+                   binds: List<String>, env: List<String>, args: List<String>, dns: List<String> = emptyList()): EngineLaunchPlan {
             val session = "$lib/libsupervisor.so"
             val guest = listOf("/usr/bin/env", "-i") + env + args
             return when (mode) {
@@ -63,14 +68,8 @@ internal data class EngineLaunchPlan(
                 // supervisor 已调用 setsid，tawcroot 不再重复创建会话。工作目录通过绑定反向映射。
                 EngineLaunchMode.TAWCROOT -> EngineLaunchPlan(
                     listOf(session, "$lib/libtawcroot.so", "-r", root.absolutePath) +
-                        tawcMounts(binds) + "--" + guest, workspace)
-                EngineLaunchMode.DIRECT -> {
-                    require(args.firstOrNull() == "/opt/node/bin/node")
-                    val libraries = listOf("lib/aarch64-linux-gnu", "usr/lib/aarch64-linux-gnu").joinToString(":") { File(root, it).absolutePath }
-                    EngineLaunchPlan(listOf(session, File(root, "lib/ld-linux-aarch64.so.1").absolutePath,
-                        "--inhibit-cache", "--library-path", libraries) + args, workspace,
-                        env.associate { it.substringBefore('=') to it.substringAfter('=') })
-                }
+                        tawcMounts(base, binds) + "--" + guest, workspace)
+                EngineLaunchMode.DIRECT -> DirectEngine.plan(lib, base, root, workspace, binds, env, args, dns)
             }
         }
     }

@@ -108,6 +108,9 @@ class DshNativeController(
     /** 终止性错误即使尚在任务收尾，也不能再被受理回调视为健康连接。 */
     private var liveInvalidated = false
     private var generation = 0
+    /** 切走再打开同一会话也属于新一代，旧语音回合不能再停止它。 */
+    internal val selectionGeneration get() = generation
+    private var stopAttempt = 0L
     private var pendingSeq = 0
     /** 通知点击目标；会话列表尚未加载时先保存，加载完成后选中。 */
     private var pendingSelection: String? = null
@@ -424,26 +427,34 @@ class DshNativeController(
         val current = _state.value
         val sessionId = current.selectedId ?: return false
         if (current.stopping) return false
+        val token = generation
+        val attempt = ++stopAttempt
+        val prompt = pendingSeq
+        fun ownAttempt() = token == generation && attempt == stopAttempt && _state.value.selectedId == sessionId
         _state.update { it.copy(stopping = true, actionError = null, notice = null) }
-        val ok = client.cancel(sessionId).fold(
-            onSuccess = {
-                _state.update { it.copy(stopping = false, notice = "正在结束本次回复") }
-                scope.launch {
-                    delay(4_000)
-                    _state.update { state ->
-                        if (state.running && state.selectedId == sessionId) {
-                            state.copy(notice = "本次回复仍在收尾，可再次点击停止")
-                        } else state
-                    }
-                }
-                true
-            },
-            onFailure = { error ->
-                _state.update { it.copy(stopping = false, actionError = messageOf(error)) }
-                false
+        try {
+            val result = client.cancel(sessionId)
+            // 官方空闲事件可能比取消回执先到。旧回执不能清掉新一轮的停止状态或提示。
+            if (!ownAttempt() || !_state.value.stopping || prompt != pendingSeq) return result.isSuccess
+            result.exceptionOrNull()?.let { error ->
+                _state.update { it.copy(actionError = messageOf(error)) }
+                return false
             }
-        )
-        return ok
+            _state.update { it.copy(notice = "正在结束本次回复") }
+            val confirmation = _state.value.runningConfirmationVersion
+            scope.launch {
+                delay(4_000)
+                if (ownAttempt() && prompt == pendingSeq) _state.update { state ->
+                    if (state.running && state.runningConfirmationVersion == confirmation) {
+                        state.copy(notice = "本次回复仍在收尾，可再次点击停止")
+                    } else state
+                }
+            }
+            return true
+        } finally {
+            // 插话的等待有时限，取消 IO 协程时拿不到 Result，也必须允许手动重试。
+            if (ownAttempt()) _state.update { it.copy(stopping = false) }
+        }
     }
 
     fun clear() {

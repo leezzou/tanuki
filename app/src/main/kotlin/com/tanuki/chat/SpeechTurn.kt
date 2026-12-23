@@ -1,7 +1,8 @@
 package com.tanuki.chat
 
-/** 每次识别使用独立代次。字幕不能直接发送，只有当前代次的首个完整结果才会转到等待。 */
+/** 输出轮次只管理等待与朗读，收音可以跨越多段输出，独立校验识别服务的回调。 */
 internal class SpeechTurn {
+    val input = SpeechCapture(this)
     enum class Phase(val key: String) {
         IDLE(""), CONNECTING("starting"), PREPARING("starting"), LISTENING("listening"),
         WAITING("waiting"), SPEAKING("speaking"), MUTED("muted"), ERROR("error")
@@ -15,7 +16,6 @@ internal class SpeechTurn {
         private set
     var caption = ""
         private set
-    private var retries = 0
     private var response: SpeechReply? = null
     val responseId: Long? get() = response?.id
     val active get() = phase != Phase.IDLE && phase != Phase.ERROR
@@ -27,19 +27,24 @@ internal class SpeechTurn {
     }
 
     fun start() {
+        input.reset()
         response = null
         muted = false
-        retries = 0
         next(Phase.CONNECTING)
     }
 
     fun end(error: String? = null) {
+        input.reset()
         response = null
         muted = false
         next(if (error == null) Phase.IDLE else Phase.ERROR, error.orEmpty())
     }
 
-    private fun prepare() = next(if (muted) Phase.MUTED else Phase.PREPARING)
+    private fun prepare() = next(when {
+        muted -> Phase.MUTED
+        input.hearing -> Phase.LISTENING
+        else -> Phase.PREPARING
+    })
 
     fun ready(id: Long): Boolean {
         if (token != id || phase != Phase.CONNECTING) return false
@@ -50,10 +55,11 @@ internal class SpeechTurn {
     fun mute() {
         if (!active) return
         muted = !muted
+        if (muted) input.close()
         // 静音不丢弃待处理的回复，也不取消正在朗读的文字。
         when (phase) {
             Phase.PREPARING, Phase.LISTENING -> next(Phase.MUTED)
-            Phase.MUTED -> { retries = 0; prepare() }
+            Phase.MUTED -> prepare()
             else -> Unit
         }
     }
@@ -69,18 +75,10 @@ internal class SpeechTurn {
 
     fun finish(id: Long, text: String): String? {
         if (!accepts(id) || text.isBlank()) return null
-        retries = 0
         val sentence = text.trim()
         next(Phase.WAITING, sentence)
         response = SpeechReply(token)
         return sentence
-    }
-
-    fun retry(id: Long): Boolean {
-        if (!accepts(id) || retries >= 2) return false
-        retries++
-        prepare()
-        return true
     }
 
     fun speak(text: String): Boolean {
@@ -94,7 +92,7 @@ internal class SpeechTurn {
         return current.id == id && current.update(text, final)
     }
 
-    /** 只在朗读引擎空闲时调用。上一句读完、模型还没结束时，保持麦克风关闭。 */
+    /** 只在朗读引擎空闲时调用。分句切换和等待下一段期间不改变收音代次。 */
     fun advance(limit: Int): SpeechStep {
         val current = response ?: return SpeechStep.Inactive
         val text = current.take(limit)

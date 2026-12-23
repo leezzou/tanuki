@@ -1,5 +1,44 @@
 part of 'tools.dart';
 
+/// xterm 会在每次布局时同步重排两个缓冲区。先等键盘或分屏动画稳定，
+/// 再将相同的行列数交给本地缓冲区和主机，避免折返时反复改变滚动位置。
+class _TerminalScreen extends Terminal {
+  _TerminalScreen(int cols, int rows, String screen) : super(maxLines: 3000) {
+    super.resize(cols, rows);
+    write(screen);
+  }
+
+  Timer? _delay;
+  (int, int)? _pending;
+
+  @override
+  void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
+    // 转义序列的尺寸请求没有像素信息，必须与前后控制字符按原顺序处理。
+    if (pixelWidth == null || pixelHeight == null) {
+      super.resize(width, height, pixelWidth, pixelHeight);
+      return;
+    }
+    final size = (width.clamp(2, 500), height.clamp(1, 200));
+    if (_pending == size) return;
+    _delay?.cancel();
+    _pending = null;
+    if (size == (viewWidth, viewHeight) || width < 2 || height < 1) return;
+    _pending = size;
+    _delay = Timer(const Duration(milliseconds: 96), () {
+      _pending = null;
+      super.resize(size.$1, size.$2, pixelWidth, pixelHeight);
+      // 延后执行时已经离开布局阶段，需要通知视图刷新可见行和光标。
+      notifyListeners();
+    });
+  }
+
+  void detach() {
+    _delay?.cancel();
+    onOutput = null;
+    onResize = null;
+  }
+}
+
 /// 每次点选才申请终端控制权。退出页面仅分离，明确「结束」才请求 Host 收回进程。
 class TerminalPage extends StatefulWidget {
   const TerminalPage({
@@ -19,7 +58,7 @@ class _TerminalPageState extends State<TerminalPage> {
   final focus = FocusNode();
   final controller = TerminalController();
   final Map<String, _Row> items = {};
-  Terminal? emulator;
+  _TerminalScreen? emulator;
   String? selected;
   String? ticket;
   int epoch = 0;
@@ -28,7 +67,7 @@ class _TerminalPageState extends State<TerminalPage> {
   bool connecting = false;
   bool busy = false;
   String? error;
-  Timer? resizeDelay;
+  (int, int)? remoteSize;
   _Row? get info => items[selected];
 
   @override
@@ -49,7 +88,7 @@ class _TerminalPageState extends State<TerminalPage> {
 
   @override
   void dispose() {
-    resizeDelay?.cancel();
+    emulator?.detach();
     unawaited(subscription.cancel());
     api.close();
     controller.dispose();
@@ -86,7 +125,8 @@ class _TerminalPageState extends State<TerminalPage> {
   });
 
   void clearScreen() {
-    resizeDelay?.cancel();
+    emulator?.detach();
+    remoteSize = null;
     controller.clearSelection();
     writable = connecting = false;
     emulator = null;
@@ -122,7 +162,11 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   void event(dynamic value) {
-    if (!mounted || value is! _Row || value['attachment'] != ticket) return;
+    if (!mounted ||
+        ticket == null ||
+        value is! _Row ||
+        value['attachment'] != ticket)
+      return;
     if (value['type'] == 'output') {
       // xterm 解析终端状态查询时会同步回写。回包不能代替用户接管 Agent 的终端。
       responding = true;
@@ -133,31 +177,40 @@ class _TerminalPageState extends State<TerminalPage> {
       }
       return;
     }
+    if (value['type'] == 'state' &&
+        writable == value['writable'] &&
+        mapEquals(info, value['info'] as _Row))
+      return;
     setState(() {
       switch (value['type']) {
         case 'snapshot':
         case 'state':
           final row = value['info'] as _Row;
           items[row['id'] as String] = row;
+          final wasWritable = writable;
+          writable = value['writable'] == true;
           if (value['type'] == 'snapshot') {
-            final newTerminal = Terminal(maxLines: 3000)
-              ..resize(row['cols'] as int, row['rows'] as int)
-              ..write(value['screen'] as String);
+            emulator?.detach();
+            final cols = row['cols'] as int;
+            final rows = row['rows'] as int;
+            remoteSize = (cols, rows);
+            final newTerminal = _TerminalScreen(
+              cols,
+              rows,
+              value['screen'] as String,
+            );
             newTerminal.onOutput = (data) {
               if (emulator == newTerminal && writable) write(data);
             };
             newTerminal.onResize = (cols, rows, _, _) {
-              resizeDelay?.cancel();
-              resizeDelay = Timer(const Duration(milliseconds: 80), () {
-                if (mounted && emulator == newTerminal && writable) {
-                  send('resize', {'cols': cols, 'rows': rows});
-                }
-              });
+              if (mounted && emulator == newTerminal) resizeHost(cols, rows);
             };
             emulator = newTerminal;
             connecting = false;
+          } else if (!wasWritable && writable && emulator != null) {
+            remoteSize = (row['cols'] as int, row['rows'] as int);
+            resizeHost(emulator!.viewWidth, emulator!.viewHeight);
           }
-          writable = value['writable'] == true;
         case 'refused':
           writable = false;
         case 'disconnected':
@@ -165,6 +218,12 @@ class _TerminalPageState extends State<TerminalPage> {
           if (info?['state'] == 'running') error = '终端连接已断开。重连不会重发之前的输入。';
       }
     });
+  }
+
+  void resizeHost(int cols, int rows) {
+    if (!writable || remoteSize == (cols, rows)) return;
+    remoteSize = (cols, rows);
+    send('resize', {'cols': cols, 'rows': rows});
   }
 
   Future<void> send(String method, _Row fields) async {
@@ -278,9 +337,50 @@ class _TerminalPageState extends State<TerminalPage> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final disabled = busy || widget.sessionId.isEmpty;
+    final media = MediaQuery.of(context);
+    final height =
+        media.size.height - media.padding.vertical - media.viewInsets.vertical;
+    final toolbar = (height * .27).clamp(0.0, kToolbarHeight);
+    final keys = emulator == null ? 0.0 : (height * .27).clamp(0.0, 50.0);
+    // 键盘逐步挤压上方的标签和状态栏，优先为终端保留可见行。
+    // 标签不能完整显示时，标题栏提供同一份终端列表，切换不会依赖被裁掉的控件。
+    final heading = (height - toolbar - keys - 2 - (emulator == null ? 0 : 88))
+        .clamp(0.0, double.infinity);
+    final compact = heading < 54 && items.isNotEmpty;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('会话终端'),
+        toolbarHeight: toolbar,
+        title: compact
+            ? PopupMenuButton<String>(
+                tooltip: '切换终端',
+                enabled: !disabled,
+                onSelected: (id) => request(() => attach(id)),
+                itemBuilder: (_) => [
+                  for (final entry in items.entries)
+                    CheckedPopupMenuItem(
+                      value: entry.key,
+                      checked: selected == entry.key,
+                      child: Text(
+                        entry.value['title'] as String,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        error ?? '${info?['title'] ?? '终端'} · $status',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const Icon(Icons.expand_more),
+                  ],
+                ),
+              )
+            : const Text('会话终端'),
         actions: [
           IconButton(
             tooltip: '刷新列表',
@@ -316,92 +416,121 @@ class _TerminalPageState extends State<TerminalPage> {
       body: SafeArea(
         child: Column(
           children: [
-            if (busy || connecting) const LinearProgressIndicator(minHeight: 2),
-            if (items.isNotEmpty)
-              SizedBox(
-                height: 54,
-                child: ListView.separated(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: items.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 8),
-                  itemBuilder: (_, i) {
-                    final id = items.keys.elementAt(i);
-                    final row = items[id]!;
-                    return ChoiceChip(
-                      selected: id == selected,
-                      showCheckmark: false,
-                      avatar: Icon(
-                        row['state'] == 'running'
-                            ? Icons.terminal
-                            : Icons.stop_circle_outlined,
-                        size: 17,
-                      ),
-                      label: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 180),
-                        child: Text(
-                          row['title'] as String,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+            SizedBox(
+              height: 2,
+              child: busy || connecting
+                  ? const LinearProgressIndicator()
+                  : null,
+            ),
+            if (heading > 0)
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: heading),
+                child: SingleChildScrollView(
+                  primary: false,
+                  child: Column(
+                    children: [
+                      if (items.isNotEmpty)
+                        SizedBox(
+                          height: 54,
+                          child: ListView.separated(
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            scrollDirection: Axis.horizontal,
+                            itemCount: items.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(width: 8),
+                            itemBuilder: (_, i) {
+                              final id = items.keys.elementAt(i);
+                              final row = items[id]!;
+                              return ChoiceChip(
+                                selected: id == selected,
+                                showCheckmark: false,
+                                avatar: Icon(
+                                  row['state'] == 'running'
+                                      ? Icons.terminal
+                                      : Icons.stop_circle_outlined,
+                                  size: 17,
+                                ),
+                                label: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 180,
+                                  ),
+                                  child: Text(
+                                    row['title'] as String,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                onSelected: disabled
+                                    ? null
+                                    : (_) => request(() => attach(id)),
+                              );
+                            },
+                          ),
                         ),
-                      ),
-                      onSelected: disabled
-                          ? null
-                          : (_) => request(() => attach(id)),
-                    );
-                  },
-                ),
-              ),
-            if (error != null)
-              _Notice(
-                error!,
-                retry: selected == null
-                    ? refresh
-                    : () => request(() => attach(selected!)),
-              ),
-            if (info != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 10, 6),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        info!['cwd'] as String,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 13,
+                      if (error != null)
+                        _Notice(
+                          error!,
+                          retry: selected == null
+                              ? refresh
+                              : () => request(() => attach(selected!)),
                         ),
-                      ),
-                    ),
-                    if (writable)
-                      Icon(Icons.circle, color: colors.primary, size: 8),
-                    const SizedBox(width: 6),
-                    Text(status),
-                    if (!writable && !connecting && info!['state'] == 'running')
-                      TextButton(
-                        onPressed: disabled
-                            ? null
-                            : () => request(() => attach(selected!)),
-                        child: const Text('重连'),
-                      ),
-                  ],
+                      if (info != null)
+                        Container(
+                          constraints: const BoxConstraints(minHeight: 48),
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  info!['cwd'] as String,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              if (writable)
+                                Icon(
+                                  Icons.circle,
+                                  color: colors.primary,
+                                  size: 8,
+                                ),
+                              const SizedBox(width: 6),
+                              Text(status),
+                              if (!writable &&
+                                  !connecting &&
+                                  info!['state'] == 'running')
+                                TextButton(
+                                  onPressed: disabled
+                                      ? null
+                                      : () => request(() => attach(selected!)),
+                                  child: const Text('重连'),
+                                ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             Expanded(
+              key: const ValueKey('terminal-screen'),
               child: emulator != null
-                  ? TerminalView(
-                      emulator!,
-                      key: ObjectKey(emulator),
-                      controller: controller,
-                      focusNode: focus,
-                      readOnly: !writable,
-                      padding: const EdgeInsets.all(8),
-                      keyboardType: TextInputType.visiblePassword,
-                      textStyle: const TerminalStyle(
-                        fontSize: 13,
-                        height: 1.24,
+                  ? RepaintBoundary(
+                      child: TerminalView(
+                        emulator!,
+                        key: ObjectKey(emulator),
+                        controller: controller,
+                        focusNode: focus,
+                        readOnly: !writable,
+                        padding: const EdgeInsets.all(8),
+                        keyboardType: TextInputType.visiblePassword,
+                        textStyle: const TerminalStyle(
+                          fontSize: 13,
+                          height: 1.24,
+                        ),
                       ),
                     )
                   : Center(
@@ -448,7 +577,7 @@ class _TerminalPageState extends State<TerminalPage> {
             ),
             if (emulator != null)
               SizedBox(
-                height: 50,
+                height: keys,
                 child: ListView(
                   padding: const EdgeInsets.symmetric(horizontal: 6),
                   scrollDirection: Axis.horizontal,

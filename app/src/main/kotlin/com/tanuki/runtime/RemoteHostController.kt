@@ -216,11 +216,18 @@ class RemoteHostController(
     /** 在同一条已认证的连接上打开独立通道。排队期间即使端口被复用也不改连其他主机。 */
     suspend fun openAgent(program: List<String>, agentConnectionId: Int): AgentPipe {
         val args = AgentProcess.checked(program)
+        return withAgentPipe(agentConnectionId) { it.openAgent(args) }
+    }
+
+    internal suspend fun openAgentSetup(request: AgentSetupRequest, agentConnectionId: Int): AgentPipe =
+        withAgentPipe(agentConnectionId) { it.openAgentSetup(request) }
+
+    private suspend fun withAgentPipe(agentConnectionId: Int, open: suspend (SshTunnel) -> AgentPipe): AgentPipe {
         val current = tunnel ?: throw RemoteHostFailure("请先连接 SSH 主机")
         return mutex.withLock {
             check(tunnel === current && current.isAlive() && machine.status.sshConnected &&
                 machine.status.agentConnectionId == agentConnectionId) { "远程主机已切换，请重新选择" }
-            val pipe = current.openAgent(args)
+            val pipe = open(current)
             if (tunnel !== current || !current.isAlive()) {
                 pipe.close()
                 throw RemoteHostFailure("远程主机已断开")

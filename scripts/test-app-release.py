@@ -285,7 +285,7 @@ class AppReleaseTests(unittest.TestCase):
         required = {"lib/arm64-v8a/" + n: elf for n in ("libproot.so", "libproot-loader.so", "libsupervisor.so")}
         archive(required)
         def inspect(command, label, **kwargs):
-            return {"target-sdk": "34", "min-sdk": "26", "debuggable": "false"}[command[2]]
+            return {"target-sdk": "28", "min-sdk": "26", "debuggable": "false"}[command[2]]
         with mock.patch.object(release, "run", side_effect=inspect):
             release.inspect_workspace_payload(self.apk, Path("/synthetic-sdk"))
             for changes in ({}, {"lib/arm64-v8a/libproot.so": b""}, {"lib/x86/libother.so": b"synthetic"}):
@@ -293,7 +293,7 @@ class AppReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.inspect_workspace_payload(self.apk, Path("/synthetic-sdk"))
         archive(required)
-        for values in (("35", "26", "false"), ("34", "27", "false"), ("34", "26", "true")):
+        for values in (("34", "false", "26"), ("28", "false", "27"), ("28", "true", "26")):
             with mock.patch.object(release, "run", side_effect=values), self.assertRaises(ValueError):
                 release.inspect_workspace_payload(self.apk, Path("/synthetic-sdk"))
 
@@ -303,15 +303,26 @@ class AppReleaseTests(unittest.TestCase):
         extra = {f"lib/arm64-v8a/{n}.so": elf for n in ("libflutter", "libapp", "libtawcroot")}
         extra["assets/flutter_assets/AssetManifest.bin"] = b"{}"
 
-        def check(contents, version="0.1.22", code=27):
+        def check(contents, version="0.1.22", code=27, target="34"):
             with zipfile.ZipFile(self.apk, "w") as archive:
                 for name, data in contents.items():
                     archive.writestr(name, data)
-            with mock.patch.object(release, "run", side_effect=["34", "false", "26"]):
+            with mock.patch.object(release, "run", side_effect=[target, "false", "26"]):
                 release.inspect_workspace_payload(self.apk, Path("/synthetic-sdk"), version, code)
 
         check(base, "0.1.21", 26)
         check(base | extra)
+        direct = {"assets/direct-arm64/" + name: elf for name in (
+            "ld-linux-aarch64.so.1", "libc.so.6", "libdl.so.2", "libm.so.6", "libpthread.so.0",
+            "libresolv.so.2", "librt.so.1", "libutil.so.1")}
+        direct["assets/direct.cjs"] = b"preload"
+        direct["assets/acp/setup.cjs"] = b"installer"
+        check(base | extra | direct, "0.1.23", 28, "28")
+        for absent in direct:
+            with self.assertRaises(ValueError):
+                check(base | extra | {k:v for k,v in direct.items() if k != absent}, "0.1.23", 28, "28")
+        with self.assertRaises(ValueError):
+            check(base | extra | direct, "0.1.23", 28, "34")
         for name in extra:
             with self.subTest(missing=name), self.assertRaises(ValueError):
                 check({k: v for k, v in (base | extra).items() if k != name})

@@ -39,9 +39,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -224,7 +224,7 @@ internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File
 fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: WebView,
              filesPage: @Composable (Modifier, Dp) -> Unit = { _, _ -> },
              agentBrowserPage: @Composable (Modifier, Boolean, (Boolean) -> Unit, (() -> Unit)?, Dp) -> Unit = { _, _, _, _, _ -> },
-             nativeDshPage: @Composable (Modifier) -> Unit = {},
+             nativeDshPage: @Composable (Modifier, () -> Unit) -> Unit = { _, _ -> },
              browserOpenRequest: Int = 0, dshOpenRequest: Int = 0, filesOpenRequest: Int = 0,
              browserControl: BrowserControlUiState = BrowserControlUiState(),
              remoteOpenRequest: Int = 0) {
@@ -255,7 +255,6 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
     val pageStates = rememberSaveableStateHolder()
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var browserFullscreen by rememberSaveable { mutableStateOf(false) }
-    val activeFullscreen = (fullscreen && tab == 1) || (browserFullscreen && tab == 3) || (model.fileFullscreen && tab == 2)
     var floatingBrowser by rememberSaveable { mutableStateOf(false) }
     fun navigate(index: Int) {
         if (index == 3) { callbacks.openBrowser(); floatingBrowser = false }
@@ -269,10 +268,22 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
     LaunchedEffect(tab) { callbacks.dshVisible(tab == 1) }
     DisposableEffect(Unit) { onDispose { callbacks.dshVisible(false) } }
     val s = model.snapshot
-    // 远程主机只有官方 Web UI，远程连接期间强制走 WebView，不能进入本地原生 DSH。
-    // 独立 Agent 和纯 SSH 连接不依赖本机 DSH 服务。
+    // 聊天里的网页是临时页面。离开对话或换主机即失效，不切换用户的默认界面，也不释放会话控制器。
+    var officialPreview by remember(tab, s.remote.cookieScope, s.remote.agentConnectionId,
+        model.nativeDshPreferred, model.nativeDshFallback) { mutableStateOf(false) }
     val nativeActive = s.remote.phase == com.tanuki.runtime.RemotePhase.SSH_ONLY ||
-        (model.nativeDshPreferred && model.nativeDshFallback == null)
+        (model.nativeDshPreferred && model.nativeDshFallback == null && !officialPreview)
+    val activeFullscreen = (fullscreen && tab == 1 && !nativeActive) ||
+        (browserFullscreen && tab == 3) || (model.fileFullscreen && tab == 2)
+    LaunchedEffect(nativeActive) { if (nativeActive) fullscreen = false }
+    fun returnToChat() {
+        fullscreen = false
+        when {
+            officialPreview -> officialPreview = false
+            model.nativeDshFallback != null -> callbacks.retryNativeDsh()
+            else -> callbacks.toggleNativeDsh(true)
+        }
+    }
     LaunchedEffect(tab, s.service, s.remote.phase, s.remote.localPort, model.cookieReady, nativeActive) {
         if (tab == 1 && (s.service == ServiceState.RUNNING || s.remote.connected) && model.cookieReady && !nativeActive) callbacks.connectDsh()
     }
@@ -281,6 +292,8 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
     BackHandler(tab == 1) {
         if (activeFullscreen) {
             fullscreen = false
+        } else if (officialPreview) {
+            returnToChat()
         } else if (nativeActive) {
             tab = 0
         } else if ((s.service == ServiceState.RUNNING || s.remote.connected) && model.support.state == WebViewSupportState.SUPPORTED &&
@@ -345,7 +358,6 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
     BackHandler(tab == 4) { settingsBack() }
     val destinations = TanukiDestination.entries.take(4)
     val navigationBackdrop = rememberLayerBackdrop()
-    val layoutDirection = LocalLayoutDirection.current
     val hasRuntimeProgress = fileProgressHost(s, false) == FileProgressHost.RUNTIME
     val progressEntry: @Composable (Modifier) -> Unit = { modifier ->
         OperationProgressEntry(snapshot = s, transfers = model.transfers,
@@ -358,7 +370,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 840.dp
-        val floatingNavigation = !wide && !activeFullscreen && WindowInsets.ime.getBottom(LocalDensity.current) == 0
+        val floatingNavigation = !wide && !activeFullscreen
         // 各页共用浮动布局；只录制原生内容，网页维持原生绘制。
         val nativeGlass = floatingNavigation && tab in setOf(0, 2, 4) && Build.VERSION.SDK_INT >= 33
         Row(Modifier.fillMaxSize()) {
@@ -416,7 +428,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                     }
                 }, bottomBar = {
                     if (floatingNavigation) Column(
-                        Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)
+                        Modifier.fillMaxWidth().stableNavigation(WindowInsets.ime).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)
                             .semantics { contentDescription = "主导航栏" }
                     ) {
                         GlassNavigationBar(
@@ -437,9 +449,9 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                 val pageModifier = Modifier.fillMaxSize()
                     .then(if (nativeGlass) Modifier.layerBackdrop(navigationBackdrop) else Modifier)
                     .background(MaterialTheme.colorScheme.background)
-                    .padding(start = padding.calculateStartPadding(layoutDirection), top = padding.calculateTopPadding(),
-                        end = padding.calculateEndPadding(layoutDirection), bottom = padding.calculateBottomPadding())
+                    .padding(padding)
                     .consumeWindowInsets(padding)
+                    .imePadding()
                 Box(Modifier.fillMaxSize()) {
                 TanukiPageTransitionHost(
                     target = TanukiPageRoute(tab, settingsSection.takeIf { tab == 4 }),
@@ -448,10 +460,12 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                     webView = tab == 3 || (tab == 1 && !nativeActive),
                 ) { pageContentModifier ->
                 when (tab) {
-                    1 -> DshPage(model, callbacks, browserView, pageContentModifier, home = { tab = 0 },
+                    1 -> DshPage(model, callbacks, browserView, pageContentModifier, returnToChat = ::returnToChat,
                         fullscreen = activeFullscreen, onFullscreen = { fullscreen = it }, settings = ::openSettings, bottomInset = bottomInset,
                         onOpenStorage = ::openStorageSettings,
-                        native = nativeActive, nativePage = nativeDshPage, fallback = model.nativeDshFallback,
+                        native = nativeActive, nativePage = { content ->
+                            nativeDshPage(content) { officialPreview = true }
+                        }, fallback = model.nativeDshFallback,
                         openBrowserWindow = {
                             if (callbacks.openBrowserOverlay != null) callbacks.openBrowserOverlay.invoke()
                             else { if (!floatingBrowser) callbacks.openBrowser(); floatingBrowser = !floatingBrowser }
@@ -495,9 +509,10 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks, browserView: We
                 }
                 }
                     // 文件页的唯一宿主按查看器高度定位；其他页面由外壳统一定位。
-                    if (tab != 2) progressEntry(Modifier.align(Alignment.BottomCenter).imePadding()
+                    if (tab != 2) progressEntry(Modifier.align(Alignment.BottomCenter)
+                        .padding(padding).consumeWindowInsets(padding).imePadding()
                         .padding(horizontal = 24.dp)
-                        .padding(bottom = padding.calculateBottomPadding() + FileViewerLayout.FloatingGap))
+                        .padding(bottom = FileViewerLayout.FloatingGap))
                 }
             }
         }
@@ -1059,9 +1074,18 @@ private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> 
     }
 }
 
+/** 键盘只改变导航的放置，保留已测高度。页面消费底栏后仅避让键盘超出的部分。 */
+internal fun Modifier.stableNavigation(ime: WindowInsets): Modifier = layout { measurable, constraints ->
+    val bar = measurable.measure(constraints)
+    val density = this
+    layout(bar.width, bar.height) {
+        if (ime.getBottom(density) == 0) bar.placeRelative(0, 0)
+    }
+}
+
 @Composable
 private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView, modifier: Modifier,
-                    home: () -> Unit, fullscreen: Boolean, onFullscreen: (Boolean) -> Unit, settings: () -> Unit, bottomInset: Dp,
+                    returnToChat: () -> Unit, fullscreen: Boolean, onFullscreen: (Boolean) -> Unit, settings: () -> Unit, bottomInset: Dp,
                     onOpenStorage: () -> Unit,
                     native: Boolean, nativePage: @Composable (Modifier) -> Unit, fallback: String?,
                     openBrowserWindow: () -> Unit) {
@@ -1157,17 +1181,20 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
         if (!fullscreen && !native) Surface(color = MaterialTheme.colorScheme.surface,
             modifier = Modifier.align(Alignment.TopCenter).zIndex(1f).onSizeChanged { headerPixels = it.height }) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = home) { TanukiIcon(TanukiGlyph.Back, "返回概览") }
-                Column(Modifier.weight(1f)) {
-                    Text("DSH", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        when {
-                            remoteActive -> "远程 · ${s.remote.host}"
-                            else -> s.web.label
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClick = returnToChat),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TanukiIcon(TanukiGlyph.Back, "返回豆芽对话")
+                    Column(Modifier.weight(1f)) {
+                        Text("豆芽对话", style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                        Text(
+                            when {
+                                remoteActive -> "远程 · ${s.remote.host}"
+                                else -> s.web.label
+                            },
+                            style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 IconButton(onClick = openBrowserWindow) { TanukiIcon(TanukiGlyph.Browser, "浏览器小窗") }
                 IconButton(onClick = { onFullscreen(true) }) { TanukiIcon(TanukiGlyph.Expand, "进入全屏") }
@@ -1188,6 +1215,7 @@ private fun DshPage(model: TanukiUiModel, c: TanukiUiCallbacks, browser: WebView
             modifier = Modifier.align(Alignment.TopEnd).zIndex(1f).statusBarsPadding().padding(end = 12.dp, top = 8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = returnToChat) { TanukiIcon(TanukiGlyph.Back, "返回豆芽对话") }
                 IconButton(onClick = openBrowserWindow, modifier = Modifier.size(48.dp)) { TanukiIcon(TanukiGlyph.Browser, "浏览器小窗") }
                 IconButton(onClick = { onFullscreen(false) }, modifier = Modifier.size(48.dp)) {
                     TanukiIcon(TanukiGlyph.Contract, "退出全屏")

@@ -1,5 +1,33 @@
 # 测试现状
 
+## 豆芽 0.1.23 验证（2026-12-23）
+
+本轮基线为 0.1.22 的 `fde5226`。安装身份沿用 `com.tanuki.modern.workspacecheck`，验证包使用独立的 `com.tanuki.modern.rewrite.workspacecheck`，最低 SDK 26，目标 SDK 28。构建与限制见[交接](handoffs/20261223-1615-duplex-runtime.md)。
+
+### 主机回归
+
+- JDK 17、SDK 36、NDK 27.2，执行 `./gradlew -I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.23 -PtanukiVersionCode=28 :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug`。离线复用已核对依赖。173 份 XML 共 1,602 项，0 失败、0 错误、0 跳过。Lint 为 0 错误、129 警告、2 提示。针对侧载把 Google Play 的过期目标版本检查保留为警告。
+- `bash scripts/verify-flutter.sh` 运行格式、分析和 33 项控件测试。覆盖键盘五帧尺寸变化只同步一次、尺寸折返与退出、横屏 700×180、长列表按需渲染、9→10 条位置、工具展开、分屏、确认安装、切换主机失效和进度。JVM `TerminalOutputTest` 验证合并输出、状态切换顺序和 Unicode 分包。没有在真机测量帧率或输入延迟。
+- 分别运行 `python3 -B scripts/test-<名称>.py`，direct-build 5、tawcroot-build 4、app-release 27、merge-release 46、agent-workflow 20、publication 22、release-source 14、development-gates 28、check-handoff 11、native-cache 9，共 186 项通过。RPC 与原生对照检查通过。`node scripts/test-direct.mjs` 6 项、`test-acp-setup.mjs` 10 项、`test-managed-remote.mjs` 最终 4 项通过。
+- 本机临时 HOME 与真实 npm 验证四款适配器。原生附件检查覆盖上游归档、许可证、源码恢复和八个 ARM64 文件的字节核对。Direct 使用固定预构建库，未从 GNU 源码自行重编 glibc。
+
+- JSch 2.28.8 实际连接本机回环 Paramiko 临时 SSH 服务，固定合成主机指纹，核对安装命令逐字节一致。测试无 Node 时的其他 ACP、缺 Node、命令缺失、真实 npm 安装 Codex 和复查。未测试公网或用户主机。
+
+### 远程托管修复后的复验
+
+PR #114 首次远程检查在异常启动用例中超时。新增测试先向已接入客户端送入半条查询，令进程退出再交付剩余请求，复现未应答。在监督进程标记退出后，晚到查询立即收到失败应答。四项托管测试连续 10 轮通过。重跑 Android 构建、JVM 与 lint 任务，未变化的 JVM 任务复用 Gradle 结果。最终 release APK 与首轮逐项解包比对，除托管脚本和构建时的版本控制元数据外内容一致。重新从 0.1.22 覆盖升级并冷启动，以下 APK 字节数与散列为最终结果。17 项设备仪器与 Flutter 控件测试为前一次构建结果，没有在仅更改托管脚本后重复。
+
+### 隔离模拟器
+
+沿用 Pixel_7_API_34_arm64，临时数据目录，emulator-5582。使用预置 Ubuntu 24.04.5 ARM64、Node.js 24.22.2、官方 DSH 0.2.1-rc.5、无账号 HOME 和合成工具。没有清除、卸载或改写个人设备数据。临时解包的 Ubuntu 最初缺 DNS，写入模拟器提供的 DNS 后 HTTPS 正常。正式安装流程已有网络配置。
+
+- 在 PRoot 内运行 APK 同源安装脚本，从 npm 官方源下载 Codex ACP、Claude Agent ACP、Gemini CLI、OpenCode。Gemini 首次下载失败，重试成功。手动逐个发送 ACP initialize，四者均返回协议版本 1。没有登录真实账号、发送任务或发生模型费用。
+- Android 仪器按类或方法指定 `-e douyaFixture isolated` 与 `-e douyaAgents prepared`。17 项通过。StableNavigationTest 验证逐帧导航避让，SetupPresentationTest 验证官网返回，FlutterChatIntegrationTest 验证真实 Flutter 纹理和合成聊天页、选择器、无服务终端页。LocalEnginesTest 验证 Direct 和 tawcroot 无回退启动、DSH HTTP 就绪、node-pty 输入和窗口大小、Direct 同步子命令、PRoot、自带安装器与四个适配器的真实初始化。SpeechCallTest 和 SpeechAudioPipeTest 通过。
+- 语音使用合成的识别与朗读事件和实际 PCM 管道。未验证真机的系统语音服务、硬件回声消除、扬声器环境插话、蓝牙音频或真实模型。Direct 与 tawcroot 的 DSH 就绪及终端结果只适用于本轮环境，未全量验证其他设备和插件。
+- 开发签名 APK 24,178,060 字节，SHA-256 `413e760007bf37938370256d8b54df40a6a21e4d08e32e7a7318bfbad89a7f9f`。核对 ARM64、不可调试、证书、八个 Direct 文件、预加载脚本及 ACP 安装器。用 adb install -r 从 0.1.22 / 27 原渠道覆盖升级到 0.1.23 / 28，包名、证书和首次安装时间一致，启动成功。旧版是干净的隔离安装，未验证真实老工作区。
+
+- APK 单独扫描有两条需复核，与 0.1.22 对比，jBCrypt 许可逐字节相同，DEX 四个格式标记后内容长度均为 0。调试 APK 额外超过扫描归档上限，未用于分发。
+
 ## 豆芽 0.1.22 候选验证（2026-12-23）
 
 首轮候选对应 `ba529c83`。之后的授权链接修复单独复测，首轮 APK 的散列不作为发布依据。本次沿用 0.1.21 的 workspacecheck 开发签名，候选版本代码 27。测试与实现边界见[交接记录](handoffs/20261223-1437-douya-workbench.md)和[工作台说明](WORKBENCH.md)。

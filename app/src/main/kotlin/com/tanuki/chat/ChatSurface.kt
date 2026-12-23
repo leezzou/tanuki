@@ -31,7 +31,7 @@ import kotlinx.coroutines.*
 internal fun ChatSurface(
     activity: ComponentActivity, transport: DshTransport, controller: DshNativeController,
     composer: DshComposerController, approval: DshApprovalController, agents: AgentPool,
-    modifier: Modifier, host: String, online: Boolean, sshOnly: Boolean, installed: Boolean, busy: Boolean,
+    modifier: Modifier, host: String, online: Boolean, sshOnly: Boolean, installed: Boolean, busy: Boolean, agentReady: Boolean,
     onBrowser: () -> Unit, onLink: (String) -> Unit, onHosts: () -> Unit,
     onOfficial: () -> Unit, onStart: () -> Unit
 ) = key(transport, agents) {
@@ -108,6 +108,7 @@ internal fun ChatSurface(
     }
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + mapOf(
         "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
+        "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
     // 在组合阶段订阅握手状态。仅在 SideEffect 中读取会漏发静止会话的第一帧。
@@ -131,6 +132,7 @@ internal fun ChatSurface(
                 catch (_: Exception) {
                     val message = when (call.method) {
                         "send" -> "消息未发出，请检查连接和输入长度"
+                        "checkAgent", "installAgent" -> "请等待其他操作完成，并关闭要安装的 Agent 会话"
                         "agent", "create" -> "无法新建，请检查环境或关闭闲置的 Agent 会话"
                         "link" -> "无法在浏览器中打开这个链接"
                         "permission" -> "本次授权已失效"

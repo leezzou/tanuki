@@ -630,7 +630,7 @@ def run_once(state, save, executor, provider, home, stopped=lambda: False):
                            "无需卸载。安装后应用显示为「豆芽」。\n" % job["version"])
             notes.write_text("豆芽 v%s · workspacecheck 开发签名 Pre-release\n\n"
                              "Source commit: `%s`\nSource tree: `%s`\nPR: #%d\n\n"
-                             "ARM64 · minSdk26 / targetSdk34 · non-debuggable\nCertificate SHA-256: `%s`\n\n%s\n\n"
+                             "ARM64 · minSdk26 / targetSdk28 · non-debuggable\nCertificate SHA-256: `%s`\n\n%s\n\n"
                              "完整源码、原生对应源码、更新清单和实际 APK 散列见六附件。\n%s" %
                              (job["version"], job["sha"], job["tree"], job["pr"], CERTIFICATE, job["validation"], upgrade))
             require(not stopped(), "执行器停止，候选保留")

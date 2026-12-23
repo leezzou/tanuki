@@ -37,7 +37,8 @@ class AcpSession(
     private val approvals = mutableMapOf<String, Approval>()
     private val names = linkedMapOf<String, String>()
 
-    private class Failure(message: String) : IllegalStateException(message)
+    // 仅允许本类生成的本地化错误传给界面，外部响应的 message 不得拼入。
+    internal class Failure(message: String) : IllegalStateException(message)
     private class Approval(val wireId: Any, val options: Set<String>)
 
     suspend fun run() = withContext(Dispatchers.IO) {

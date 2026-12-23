@@ -17,7 +17,7 @@
 需要：
 
 - 完整 JDK17，含 `jlink`；Gradle8.13 Wrapper、AGP8.13.2、Kotlin2.3.10及同版Compose编译插件由项目配置。Compose BOM2026.02.00 对齐 UI1.10.3/Material3 1.4.0，液态导航使用 Backdrop1.0.6。
-- Android SDK：platform-tools、platforms/android-36、build-tools/35.0.0、cmdline-tools/latest；发布签名脚本仍需保留 build-tools/34.0.0。compileSdk36 不改变 minSdk26 或 modern/compat 的 targetSdk34/28，已有 SDK34 不必删除。
+- Android SDK：platform-tools、platforms/android-36、build-tools/35.0.0、cmdline-tools/latest；发布签名脚本仍需保留 build-tools/34.0.0。compileSdk36、minSdk26，modern 与 compat 两种包均使用 targetSdk28，已有 SDK34 不必删除。
 - NDK `27.2.12479018`、Git、GNU make、patch、curl、Python3。原生脚本不需要 CMake。
 - [Flutter SDK 归档](https://docs.flutter.dev/install/archive) 中的 **3.50.4 stable**，使用随附的 Dart 3.14.4。Android 端依赖同一引擎的 Flutter embedding 与 ARM64 运行库。不要单独升级 Dart 或替换 Gradle 中的 `engineRevision`。
 - 首次构建需要访问 Gradle/Maven、Flutter 官方存储、pub.dev、固定 GitHub PRoot 和 tawcroot 提交与官方 talloc 来源。打包的原生对应源码不等于自动离线构建，缓存齐全后才尝试 `--offline`。

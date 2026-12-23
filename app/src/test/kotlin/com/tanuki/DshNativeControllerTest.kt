@@ -325,6 +325,55 @@ class DshNativeControllerTest {
         assertFalse(state.stopping)
     }
 
+    @Test fun cancelledStopReleasesTheButtonForRetry() = runBlocking {
+        val blocked = CompletableDeferred<Unit>()
+        var calls = 0
+        val source = object : DshChatSource by FakeSource(listOf(session("A"))) {
+            override suspend fun cancel(sessionId: String): Result<Unit> {
+                if (++calls == 1) blocked.await()
+                return Result.success(Unit)
+            }
+        }
+        val controller = controller(source)
+        controller.refresh()
+        awaitSelection(controller, "A")
+        val request = launch { controller.stop() }
+        awaitState(controller) { it.stopping }
+        request.cancel()
+        request.join()
+        assertFalse(controller.state.value.stopping)
+        assertTrue(controller.stop())
+        assertEquals(2, calls)
+        controller.close()
+    }
+
+    @Test fun oldStopFailureCannotFinishNewStopAfterReopeningSameSession() = runBlocking {
+        val old = CompletableDeferred<Result<Unit>>()
+        val next = CompletableDeferred<Result<Unit>>()
+        var calls = 0
+        val source = object : DshChatSource by FakeSource(listOf(session("A"))) {
+            override suspend fun cancel(sessionId: String) = if (++calls == 1) old.await() else next.await()
+        }
+        val controller = controller(source)
+        controller.refresh()
+        awaitSelection(controller, "A")
+        val first = launch { controller.stop() }
+        awaitState(controller) { it.stopping }
+        controller.openSession("A")
+        awaitSelection(controller, "A")
+        val second = launch { controller.stop() }
+        awaitState(controller) { it.stopping }
+        old.complete(Result.failure(IOException("第一轮已经结束")))
+        first.join()
+        assertTrue(controller.state.value.stopping)
+        assertNull(controller.state.value.actionError)
+        next.complete(Result.success(Unit))
+        second.join()
+        assertFalse(controller.state.value.stopping)
+        assertEquals("正在结束本次回复", controller.state.value.notice)
+        controller.close()
+    }
+
     @Test fun liveSnapshotAndStreamingTextAreVisible() = runBlocking {
         val source = FakeSource(
             listOf(session("A")),

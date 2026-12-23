@@ -190,6 +190,17 @@ class PublicationTests(unittest.TestCase):
                             for name, _, rule in findings))
         self.assertFalse(any("public.c" in name for name, _, _ in findings))
 
+    def test_direct_attribution_is_limited_to_dependency_trees_in_native_source(self):
+        prefix = "Tanuki-native-corresponding-sources.tar.gz!./direct/"
+        mail = b"contributor@" + b"upstream.org"
+        for name in ("glibc-packages/gpkg/glibc/sdt.h", "termux-packages/scripts/config.sub"):
+            member = prefix + name
+            self.assertFalse(SCAN.scan_blob(member, mail, ()))
+            self.assertIn((member, 1, "local-identity"), SCAN.scan_blob(member, mail, (b"contributor",)))
+            self.assertIn((name, 1, "review-email"), SCAN.scan_blob(name, mail, ()))
+        other = prefix + "glibc-packages-backup/gpkg/glibc/sdt.h"
+        self.assertIn((other, 1, "review-email"), SCAN.scan_blob(other, mail, ()))
+
     def test_archive_budget_is_shared_with_nested_archives(self):
         inner = io.BytesIO()
         with zipfile.ZipFile(inner, "w", compression=zipfile.ZIP_DEFLATED) as output:

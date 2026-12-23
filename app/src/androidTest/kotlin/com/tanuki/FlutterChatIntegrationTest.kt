@@ -129,7 +129,7 @@ class FlutterChatIntegrationTest {
                 ChatSurface(
                     activity, sample, controller, composer, approval, agents,
                     Modifier.fillMaxSize().systemBarsPadding(), host = "本机", online = true,
-                    sshOnly = false, installed = true, busy = false,
+                    sshOnly = false, installed = true, busy = false, agentReady = true,
                     onBrowser = { sample.forbidden() }, onLink = { sample.forbidden() },
                     onHosts = { sample.forbidden() }, onOfficial = { sample.forbidden() },
                     onStart = { sample.forbidden() }
