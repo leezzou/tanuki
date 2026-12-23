@@ -1,5 +1,148 @@
 part of 'main.dart';
 
+/// 登录与切换模型是两个独立操作。已选会话显示实际模型，首次配置保留操作名。
+class _ModelActions extends StatelessWidget {
+  const _ModelActions({
+    required this.chat,
+    this.height = 44,
+    this.issueHeight = 0,
+    this.guide = false,
+  });
+  final ChatModel chat;
+  final double height;
+  final double issueHeight;
+  final bool guide;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final model = guide ? '' : chat.text('currentModel').trim();
+    final issue = guide ? '' : chat.text('modelIssue').trim();
+    final style = theme.textTheme.labelLarge?.copyWith(
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    );
+    void account() {
+      FocusManager.instance.primaryFocus?.unfocus();
+      showAccounts(context, chat);
+    }
+
+    void choose() {
+      FocusManager.instance.primaryFocus?.unfocus();
+      showModelPicker(context, chat);
+    }
+
+    final showIssue = issue.isNotEmpty && issueHeight >= 18;
+    final modelLabel = Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (issue.isNotEmpty && !showIssue) ...[
+          Tooltip(
+            message: issue,
+            child: Icon(
+              Icons.info_outline_rounded,
+              color: colors.error,
+              size: 16,
+            ),
+          ),
+          const SizedBox(width: 4),
+        ],
+        Flexible(
+          child: model.isEmpty
+              ? const FittedBox(fit: BoxFit.scaleDown, child: Text('切换模型'))
+              : Text(model, maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+        const SizedBox(width: 3),
+        const Icon(Icons.expand_more_rounded, size: 18),
+      ],
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: height,
+          child: LayoutBuilder(
+            builder: (context, bounds) {
+              final compact = bounds.maxWidth < 270;
+              return Row(
+                children: [
+                  SizedBox(
+                    width: math.min(160.0, bounds.maxWidth * .51),
+                    height: height,
+                    child: TextButton(
+                      onPressed: account,
+                      style: TextButton.styleFrom(
+                        backgroundColor: colors.primaryContainer,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        textStyle: style,
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!compact) ...[
+                              const Icon(Icons.key_rounded, size: 18),
+                              const SizedBox(width: 6),
+                            ],
+                            const Text('登录 / API Key'),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Tooltip(
+                      message: '切换模型',
+                      child: SizedBox(
+                        height: height,
+                        width: 310,
+                        child: OutlinedButton(
+                          onPressed: choose,
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            backgroundColor: colors.surface,
+                            foregroundColor: colors.onSurface,
+                            textStyle: style,
+                          ),
+                          child: modelLabel,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+        if (showIssue)
+          SizedBox(
+            height: issueHeight,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Tooltip(
+                message: issue,
+                child: Text(
+                  issue,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          )
+        else if (issueHeight > 0)
+          SizedBox(height: issueHeight),
+      ],
+    );
+  }
+}
+
 class Composer extends StatelessWidget {
   const Composer({super.key, required this.chat, required this.open});
   final ChatModel chat;
@@ -25,7 +168,7 @@ class Composer extends StatelessWidget {
             ('clipboard', Icons.content_paste_outlined, '粘贴剪贴板图片'),
             ('@', Icons.alternate_email_rounded, '引用文件或对话'),
             ('/', Icons.bolt_outlined, '快捷命令'),
-            ('manage', Icons.tune, '模型、插件与会话'),
+            ('manage', Icons.tune, '模型与会话'),
           ])
             ListTile(
               leading: Icon(icon),
@@ -53,9 +196,9 @@ class Composer extends StatelessWidget {
         chat.tooLong ||
         chat.has('sending') ||
         chat.has('uploading') ||
-        (chat.has('acp') && !chat.has('live'));
+        (chat.has('cli') && !chat.has('live'));
     final sending = chat.has('sending');
-    final acp = chat.has('acp');
+    final cli = chat.has('cli');
     final approval = chat.text('approval');
     final error = chat.text('composeError');
     final notice = chat.text('notice');
@@ -71,7 +214,7 @@ class Composer extends StatelessWidget {
       MediaQuery.sizeOf(context).height * .56 - 24,
     );
     void send([bool steer = false]) {
-      if (hasText && !locked && !(acp && busy))
+      if (hasText && !locked && !(cli && busy))
         chat.action('send', {'text': chat.input.text, 'steer': steer});
     }
 
@@ -82,7 +225,7 @@ class Composer extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (approval.isNotEmpty)
+          if (!cli && approval.isNotEmpty)
             _Notice(
               message: approval,
               label: '查看',
@@ -186,7 +329,7 @@ class Composer extends StatelessWidget {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    if (!acp)
+                    if (!cli)
                       SizedBox(
                         width: actionWidth,
                         height: 48,
@@ -223,7 +366,7 @@ class Composer extends StatelessWidget {
                             border: InputBorder.none,
                             isDense: true,
                             contentPadding: EdgeInsets.fromLTRB(
-                              acp ? 12 : 2,
+                              cli ? 12 : 2,
                               12,
                               4,
                               12,
@@ -236,12 +379,12 @@ class Composer extends StatelessWidget {
                                 ? '最多 64000 字，请分段。超长草稿仅在当前页面保留。'
                                 : null,
                             hintMaxLines: 1,
-                            hintText: busy && !acp ? '补充要求…' : '发送消息…',
+                            hintText: busy && !cli ? '补充要求…' : '发送消息…',
                           ),
                         ),
                       ),
                     ),
-                    if (busy && !acp && hasText)
+                    if (busy && !cli && hasText)
                       SizedBox(
                         width: actionWidth,
                         height: 48,
@@ -276,11 +419,11 @@ class Composer extends StatelessWidget {
                         height: 48,
                         child: IconButton.filled(
                           tooltip: hasText || sending
-                              ? (busy && !acp ? '排队发送' : '发送')
+                              ? (busy && !cli ? '排队发送' : '发送')
                               : '语音通话',
                           padding: EdgeInsets.zero,
                           onPressed: hasText || sending
-                              ? (locked || (acp && busy) ? null : send)
+                              ? (locked || (cli && busy) ? null : send)
                               : () => open('voice'),
                           icon: sending
                               ? const SizedBox.square(
@@ -297,7 +440,7 @@ class Composer extends StatelessWidget {
                                   child: Icon(
                                     !hasText
                                         ? Icons.graphic_eq_rounded
-                                        : busy && !acp
+                                        : busy && !cli
                                         ? Icons.playlist_add_rounded
                                         : Icons.arrow_upward_rounded,
                                     key: ValueKey((hasText, busy)),

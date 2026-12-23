@@ -16,7 +16,9 @@ object RuntimeCatalog {
         RuntimeArtifact("22.04.4","ubuntu-base-22.04.4-base-arm64.tar.gz","e48adafaa53f19f648da1894afe02b8347b4f8d821747ae3eae5181be96476c9",27669857,"22.04"),
         RuntimeArtifact("26.04","ubuntu-base-26.04-base-arm64.tar.gz","b2b46a37324ea1954e93f293fe6d7c2241daf2fc298c4022e6e4caceeed74cab",35094845,"26.04"))
     val node=listOf(
-        RuntimeArtifact("24.22.2","node-v24.22.2-linux-arm64.tar.gz",RuntimeManager.NODE_SHA,58030966),
+        RuntimeArtifact(RuntimeManager.NODE,"node-v${RuntimeManager.NODE}-linux-arm64.tar.gz",RuntimeManager.NODE_SHA,58151492),
+        RuntimeArtifact("26.15.1","node-v26.15.1-linux-arm64.tar.gz","445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5",63387939),
+        RuntimeArtifact("24.22.2","node-v24.22.2-linux-arm64.tar.gz","95c264150aceb7f3437a29fd6984924f5f8d1511ea3cbd6c508b83f6c555dae2",58030966),
         RuntimeArtifact("26.13.0","node-v26.13.0-linux-arm64.tar.gz","439e9c438acdf6a6ffe47418da709153d66c4bed812e30a473faacb107dd2791",62611009),
         RuntimeArtifact("24.10.0","node-v24.10.0-linux-arm64.tar.gz","42776dfc722991b1ac9f302f3d7b5cf989cf7aca519b479c50e59f0663803b73",58570022,lts=false),
         RuntimeArtifact("22.23.4","node-v22.23.4-linux-arm64.tar.gz","f7a1e486dbc8b286847815b477d4fb5e9fb963ed4489c3e1588853d685f589f9",56697252),

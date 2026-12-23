@@ -318,6 +318,14 @@ class AppReleaseTests(unittest.TestCase):
         direct["assets/direct.cjs"] = b"preload"
         direct["assets/acp/setup.cjs"] = b"installer"
         check(base | extra | direct, "0.1.23", 28, "28")
+        cli = {k: v for k, v in direct.items() if "acp/" not in k}
+        cli.update({"assets/cli/" + name: b"cli" for name in ("setup.cjs", "bridge.cjs", "codex-login.cjs", "interactive.cjs")})
+        check(base | extra | cli, "0.1.25", 30, "28")
+        with self.assertRaises(ValueError):
+            check(base | extra | cli | direct, "0.1.25", 30, "28")
+        for absent in cli:
+            with self.assertRaises(ValueError):
+                check(base | extra | {k:v for k,v in cli.items() if k != absent}, "0.1.25", 30, "28")
         for absent in direct:
             with self.assertRaises(ValueError):
                 check(base | extra | {k:v for k,v in direct.items() if k != absent}, "0.1.23", 28, "28")

@@ -9,11 +9,11 @@ import java.io.ByteArrayInputStream
 class AgentProcessTest {
     @Test fun acceptsOnlyAnExactPresetAndSnapshotsArguments() {
         for (entry in AgentProgram.entries) assertEquals(entry.argv, AgentProcess.checked(entry.argv))
-        val mutable = mutableListOf("gemini", "--acp")
+        val mutable = mutableListOf("gemini")
         val safe = AgentProcess.checked(mutable)
         mutable[0] = "sh"
-        assertEquals(listOf("gemini", "--acp"), safe)
-        for (input in listOf(emptyList(), listOf("gemini"), listOf("sh", "-c", "echo x"),
+        assertEquals(listOf("gemini"), safe)
+        for (input in listOf(emptyList(), listOf("gemini", "--acp"), listOf("sh", "-c", "echo x"),
             listOf("opencode", "acp", "--extra"), listOf("/tmp/claude-agent-acp"), listOf("codex-acp\n"))) {
             assertThrows(IllegalArgumentException::class.java) { AgentProcess.checked(input) }
         }

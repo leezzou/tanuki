@@ -50,7 +50,7 @@ internal fun dshFrame(s: DshNativeState, composer: DshComposerState, approval: D
     val c = composer.takeIf { it.sessionId == s.selectedId } ?: DshComposerState()
     return mapOf(
         "id" to s.selectedId.orEmpty(), "title" to s.selectedSession?.displayTitle,
-        "cwd" to s.selectedSession?.cwd, "agent" to "DSH", "acp" to false,
+        "cwd" to s.selectedSession?.cwd, "agent" to "DSH", "cli" to false,
         "loading" to s.loading, "live" to s.live, "creating" to s.creating,
         "error" to (s.unavailableReason ?: s.error ?: s.liveError ?: s.olderError),
         "older" to s.hasMore, "loadingOlder" to s.loadingOlder,

@@ -14,7 +14,7 @@ object EngineLaunchPreferences {
 
     fun read(context: Context): EngineLaunchMode = runCatching {
         EngineLaunchMode.restore(context.getSharedPreferences(NAME, Context.MODE_PRIVATE).getString(KEY, null))
-    }.getOrDefault(EngineLaunchMode.PROOT)
+    }.getOrDefault(EngineLaunchMode.default)
 
     fun select(context: Context, mode: EngineLaunchMode) {
         context.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putString(KEY, mode.name).apply()

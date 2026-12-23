@@ -50,6 +50,7 @@ import com.tanuki.ui.DshComposerController
 import com.tanuki.ui.DshComposerSendRecorder
 import com.tanuki.ui.DshNativeController
 import com.tanuki.chat.AgentPool
+import com.tanuki.chat.WorkspaceHub
 import com.tanuki.chat.ChatSurface
 import com.tanuki.ui.DshSessionManagerActivity
 import com.tanuki.ui.SharedPreferencesDshDraftStore
@@ -179,6 +180,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
+        (application as TanukiApp).updates.onForeground()
         activityResumed = true
         applyChatForeground()
         (application as TanukiApp).chatNotifications.refresh()
@@ -345,6 +347,32 @@ class MainActivity : ComponentActivity() {
                     provider
                 }
                 val nativeClient = remember(nativeEndpointProvider, agents) { DshNativeClient(endpointProvider = nativeEndpointProvider) }
+                var confirmation by remember { mutableStateOf<String?>(null) }
+                val prepareLocal: () -> Unit = prepare@ {
+                    if (manager.hasActiveOperation || updates.hasActiveOperation || appUpdates.hasActiveOperation) return@prepare
+                    val command = when (localPreparationAction(manager.state.value, manager.components.state.value, manager.requiredTools.value)) {
+                        LocalPreparationAction.BUSY -> return@prepare
+                        LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
+                        LocalPreparationAction.RECOVERY -> { confirmation = "RESUME_UPDATE"; return@prepare }
+                        LocalPreparationAction.INITIALIZE -> "INIT"
+                        LocalPreparationAction.TOOLS -> "TOOLS"
+                        LocalPreparationAction.START -> "START"
+                        LocalPreparationAction.HEALTH -> "HEALTH"
+                    }
+                    // 只有真正开始准备时才申请通知权限，用于前台安装进度；拒绝不阻止安装。
+                    val need = OnboardingPermissions.needed(
+                        action = OnboardingPermissionAction.PREPARE_ENVIRONMENT,
+                        sdkInt = android.os.Build.VERSION.SDK_INT,
+                        notificationsGranted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED,
+                        storageGranted = PhoneStorageAccess.isGranted(this@MainActivity),
+                    )
+                    if (need == OnboardingPermissionNeed.NOTIFICATIONS && applicationInfo.targetSdkVersion >= 33) {
+                        notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    action(command, requestNotifications = false)
+                }
+                val hub = remember(nativeClient, agents) { WorkspaceHub(manager, agents, nativeClient) }
                 val nativeController = remember(nativeClient) {
                     val admin = DshSessionAdminClient(DshAdminTransportAdapter(nativeClient::call))
                     DshNativeController(
@@ -422,7 +450,6 @@ class MainActivity : ComponentActivity() {
                 }
                 var storageUsage by remember { mutableStateOf("点击统计各目录的实际占用") }
                 var notices by remember { mutableStateOf<String?>(null) }
-                var confirmation by remember { mutableStateOf<String?>(null) }
                 var pendingFailureRetry by remember { mutableStateOf<FailureRetry?>(null) }
                 var chatNotifyDialog by remember { mutableStateOf(false) }
                 var selected by remember { mutableStateOf<Release?>(null) }
@@ -491,7 +518,7 @@ class MainActivity : ComponentActivity() {
                         cookieReady=manager.cookieReady(),
                         chatNotifications=chatStatus,
                         deviceCondition=deviceCondition,
-                        onboarding=onboardingPresentation),
+                        onboarding=null),
                     callbacks = TanukiUiCallbacks(
                         command = { command ->
                             pendingFailureRetry = null
@@ -513,7 +540,7 @@ class MainActivity : ComponentActivity() {
                         },
                         install = { release -> selected = release; confirmation = "UPDATE" },
                         checkUpdates = updates::check,
-                        checkDshUpdate = { requestUpdateNotifications(); dshUpdateChecks.startCheck(force = true) },
+                        checkDshUpdate = { requestUpdateNotifications(); dshUpdateChecks.startCheck(force = true); updates.onForeground() },
                         importFiles = { importFiles.launch(arrayOf("*/*")) },
                         measureStorage = {
                             storageUsage = "正在统计实际分配空间…"
@@ -591,30 +618,7 @@ class MainActivity : ComponentActivity() {
                         onboardingContinue = onboarding::advance,
                         onboardingBack = onboarding::back,
                         onboardingSkip = onboarding::skip,
-                        onboardingPrepare = prepare@ {
-                            if (manager.hasActiveOperation || updates.hasActiveOperation || appUpdates.hasActiveOperation) return@prepare
-                            val command = when (localPreparationAction(manager.state.value, manager.components.state.value, manager.requiredTools.value)) {
-                                LocalPreparationAction.BUSY -> return@prepare
-                                LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
-                                LocalPreparationAction.RECOVERY -> { confirmation = "RESUME_UPDATE"; return@prepare }
-                                LocalPreparationAction.INITIALIZE -> "INIT"
-                                LocalPreparationAction.TOOLS -> "TOOLS"
-                                LocalPreparationAction.START -> "START"
-                                LocalPreparationAction.HEALTH -> "HEALTH"
-                            }
-                            // 只有真正开始准备时才申请通知权限，用于前台安装进度；拒绝不阻止安装。
-                            val need = OnboardingPermissions.needed(
-                                action = OnboardingPermissionAction.PREPARE_ENVIRONMENT,
-                                sdkInt = android.os.Build.VERSION.SDK_INT,
-                                notificationsGranted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-                                    android.content.pm.PackageManager.PERMISSION_GRANTED,
-                                storageGranted = PhoneStorageAccess.isGranted(this@MainActivity),
-                            )
-                            if (need == OnboardingPermissionNeed.NOTIFICATIONS && applicationInfo.targetSdkVersion >= 33) {
-                                notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                            }
-                            action(command, requestNotifications = false)
-                        },
+                        onboardingPrepare = prepareLocal,
                         onboardingCancelPrepare = { manager.cancel(); updates.cancel() },
                         onboardingRefreshDevice = onboarding::refreshDevice,
                         onboardingComplete = { finish ->
@@ -631,7 +635,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             } else manager.event("助手连接尚未就绪，请先完成当前准备或启动，再进入对话")
                         },
-                        onboardingOpen = { onboarding.open() },
+                        onboardingOpen = { onboarding.open(); pendingPage = PageDestination.CHAT },
                         onboardingDismissBanner = onboarding::dismissBanner
                     ),
                     nativeDshPage = { modifier, navigate ->
@@ -642,6 +646,24 @@ class MainActivity : ComponentActivity() {
                             online = endpointReady, sshOnly = sshOnly,
                             installed = s.environment == EnvironmentState.READY, busy = s.operationActive, agentReady = agentReady,
                             onNavigate = navigate, onBrowser = ::requestBrowserOverlay,
+                            hub = hub,
+                            overview = hub.frame(s, onboardingPresentation.open, onboardingPresentation.device.usableStorageBytes,
+                                localPreparationAction(s, components, tools).name) +
+                                ("guideStep" to onboardingPresentation.step.name),
+                            onHubCommand = { method ->
+                                when (method) {
+                                    "hubGuide" -> onboarding.open()
+                                    "hubNext" -> onboarding.advance()
+                                    "hubBack" -> onboarding.back()
+                                    "hubSkip" -> onboarding.skip()
+                                    "hubDone" -> onboarding.complete()
+                                    "hubRemote" -> { onboarding.complete(); pendingPage = PageDestination.REMOTE }
+                                    "hubPrepare" -> prepareLocal()
+                                    "hubCancel" -> { manager.cancel(); updates.cancel() }
+                                    "hubCheck" -> updates.onForeground()
+                                    "hubStop" -> confirmation = "STOP"
+                                }
+                            },
                             onLink = { url ->
                                 // 聊天中的链接来自模型或工具，不能据此签发第三方授权上下文。
                                 require(OriginPolicy.browserPage(url, manager.origin))
@@ -891,7 +913,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun confirmationMessage(command: String, release: Release?, targetVersion: String? = null): String = when (command) {
-        "INIT", "BASE" -> "下载所选 Ubuntu Base ${manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64 精简镜像，不含桌面。${if(command=="INIT") "随后安装所选 Node.js ${manager.components.selected(RuntimeComponent.NODE).version} 与官方 DSH ${RuntimeManager.DSH}，仅添加必要工具。" else "本次只验证 App 内 Linux 启动。"}\n\nUbuntu 下载源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}；Node.js 下载源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。每个版本使用对应官方 SHA-256 校验。建议预留 4 GB 空间；模型上下文会发送至你选择的服务商。"
+        "INIT", "BASE" -> "下载所选 Ubuntu Base ${manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64 精简镜像，不含桌面。${if(command=="INIT") "随后安装兼容的 Node.js 与官方 npm 最新版 DSH，仅添加必要工具。" else "本次只验证 App 内 Linux 启动。"}\n\nUbuntu 下载源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}；Node.js 下载源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。每个版本使用对应官方 SHA-256 校验。建议预留 4 GB 空间；模型上下文会发送至你选择的服务商。"
         "UBUNTU_INSTALL", "UBUNTU_REINSTALL" -> "下载 Ubuntu Base ${targetVersion ?: manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}。验证该镜像对应的官方 SHA-256 后安装基础工具。${if(command=="UBUNTU_REINSTALL") "Ubuntu 内自行安装的软件与系统修改会被替换。" else ""}\n\n独立 Node.js、DSH 引擎、配置、会话与项目保留；失败时恢复原 Ubuntu。请先停止 DSH。"
         "UBUNTU_UNINSTALL" -> "移除 Ubuntu 镜像及其中安装的软件。Node.js 将迁移并保留在独立目录；DSH 程序、配置、会话、快照和项目保留。重新安装 Ubuntu 后才能再次运行 DSH。请先停止服务。"
         "NODE_INSTALL", "NODE_REINSTALL" -> "下载 Node.js ${targetVersion ?: manager.components.selected(RuntimeComponent.NODE).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。验证该版本压缩包、pnpm 和 DSH 的兼容性后再替换；失败时保留当前 Node。Ubuntu、DSH 程序、配置、会话与项目保留。请先停止服务。"
@@ -1172,6 +1194,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onPause() {
+        (application as TanukiApp).updates.onBackground()
         activityResumed = false
         applyChatForeground()
         agentBrowser?.setVisible(false)

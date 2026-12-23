@@ -2,7 +2,11 @@
 
 豆芽是一个 Android AI 编程工作台。可以在手机上运行 Ubuntu ARM64、Node.js 和 DSH，也可以连接自己的电脑。无需 Root 或单独安装 Termux。
 
-首次打开时，选择在这台手机上准备环境，或连接远程主机。点左上角打开会话抽屉，进入工作台、文件、浏览器或设置。对话支持语音、交互式终端和 Agent 团队。在「选择 Agent」里可检测和安装 Codex、Claude Code、Gemini CLI 或 OpenCode 的 ACP 适配器。完成各自的登录后即可分别对话或并行处理任务，也能接入自定义 Agent。
+首次打开可选择在手机上准备环境或连接远程主机。点左上角切换对话、打开文件管理器或浏览器。「工作台」提供交互式终端、语音通话、多 Agent 协作、MCP 与技能管理。
+
+在欢迎页或对话页点「登录 / API Key」即可登录、添加渠道或给多个 Agent 分配同一个 Key。点「切换模型」或输入框上方的模型名称可更换模型。
+
+豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。
 
 下载 Android ARM64 开发签名预发布版，请前往 [Releases](https://github.com/leezzou/tanuki/releases)。
 

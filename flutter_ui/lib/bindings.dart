@@ -1,0 +1,328 @@
+// 移植自 Magpie 的分段选择、渠道列表和按 Agent 分配模型的交互。
+// Copyright (c) 2026 yetone. MIT，许可全文见 APK 的 assets/licenses/Magpie-MIT.txt。
+part of 'main.dart';
+
+/// 切换的是同一份渠道配置的展示方式。只有保存过渠道时才出现。
+class _BindingViews extends StatelessWidget {
+  const _BindingViews(this.selected, this.onChange);
+  final int selected;
+  final ValueChanged<int> onChange;
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final muted = Color(dark ? 0xffa1a1aa : 0xff63636b);
+    final motion = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
+    const labels = ['按渠道', '按 Agent', '关联图'];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: dark ? const Color(0x0fffffff) : const Color(0xffe6e6eb),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(2),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: AnimatedAlign(
+                  duration: motion,
+                  curve: const Cubic(.2, .8, .2, 1),
+                  alignment: AlignmentDirectional(selected.toDouble() - 1, 0),
+                  child: FractionallySizedBox(
+                    widthFactor: 1 / 3,
+                    heightFactor: 1,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: dark ? const Color(0x26ffffff) : Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Color(dark ? 0x44000000 : 0x22000000),
+                            offset: const Offset(0, 1),
+                            blurRadius: 2,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  for (final (index, label) in labels.indexed)
+                    Expanded(
+                      child: Semantics(
+                        selected: index == selected,
+                        child: TextButton(
+                          onPressed: () => onChange(index),
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(0, 44),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            foregroundColor: index == selected
+                                ? Theme.of(context).colorScheme.onSurface
+                                : muted,
+                          ),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(label),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AgentBindings extends StatelessWidget {
+  const _AgentBindings(this.chat, this.data, this.reload, this.add);
+  final ChatModel chat;
+  final Wire data;
+  final Future<void> Function() reload;
+  final VoidCallback add;
+
+  List<Wire> _options(String program) => records(data['profiles']).where((p) {
+    final kind = p['provider'];
+    if (!(((data['compatible'] as Map? ?? {})[kind] as List?)?.contains(
+          program,
+        ) ??
+        false))
+      return false;
+    if ((p['baseUrl'] as String? ?? '').isEmpty) return true;
+    return program != 'PI' &&
+        (program != 'GOOSE' ||
+            {'openai', 'anthropic', 'magpie'}.contains(kind));
+  }).toList();
+
+  Future<void> _choose(
+    BuildContext context,
+    String id,
+    String name,
+    Wire? current, {
+    bool clear = false,
+  }) async {
+    final options = _options(id);
+    final source = chat.id;
+    final pick = await showModalBottomSheet<(String, String?)>(
+      context: context,
+      showDragHandle: true,
+      sheetAnimationStyle: panelMotion(context),
+      isScrollControlled: true,
+      builder: (ctx) => ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(ctx).height * .75,
+        ),
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+          children: [
+            Text(name, style: Theme.of(ctx).textTheme.titleLarge),
+            const SizedBox(height: 6),
+            Text(
+              '下次新建对话时生效。当前对话继续使用原配置。',
+              style: Theme.of(ctx).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            if (!clear) ...[
+              for (final row in options)
+                ListTile(
+                  leading: const Icon(Icons.dns_outlined),
+                  title: Text(row['name'] as String),
+                  subtitle: Text(row['model'] as String),
+                  trailing: TextButton(
+                    onPressed: () =>
+                        Navigator.pop(ctx, (row['id'] as String, 'more')),
+                    child: const Text('选模型'),
+                  ),
+                  selected: current?['id'] == row['id'],
+                  onTap: () => Navigator.pop(ctx, (row['id'] as String, null)),
+                ),
+              ListTile(
+                leading: const Icon(Icons.add_rounded),
+                title: const Text('添加渠道'),
+                onTap: () => Navigator.pop(ctx, ('add', null)),
+              ),
+            ],
+            if (current != null)
+              ListTile(
+                leading: const Icon(Icons.link_off_rounded),
+                title: const Text('恢复 CLI 自带设置'),
+                onTap: () => Navigator.pop(ctx, ('', null)),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (pick == null ||
+        !context.mounted ||
+        chat.id != source ||
+        chat.has('remote'))
+      return;
+    if (pick.$1 == 'add') {
+      add();
+      return;
+    }
+    String? model;
+    if (pick.$2 == 'more') {
+      final channel = options.firstWhere((row) => row['id'] == pick.$1);
+      try {
+        chat.message('正在获取模型…');
+        final result = await chat.query('hubSavedModels', {
+          'profileId': pick.$1,
+        });
+        if (!context.mounted || chat.id != source || chat.has('remote')) return;
+        chat.scaffold.currentState?.clearSnackBars();
+        final models = (result as List).cast<String>();
+        if (models.isEmpty) {
+          chat.message('此渠道没有返回模型');
+          return;
+        }
+        model = await _selectSavedModel(context, models, channel, name);
+        if (model == null ||
+            !context.mounted ||
+            chat.id != source ||
+            chat.has('remote'))
+          return;
+      } on PlatformException catch (e) {
+        chat.message(e.message ?? '读取模型失败');
+        return;
+      }
+    }
+    final ok = await chat.tryAction('hubBindAgent', {
+      if (model != null) 'model': model,
+      'program': id,
+      'profileId': pick.$1,
+    });
+    if (ok && context.mounted) {
+      await reload();
+      if (context.mounted) chat.message('$name 已更新，新对话生效');
+    }
+  }
+
+  Widget _row(BuildContext context, String id, String name) {
+    final theme = Theme.of(context);
+    final profile = _options(
+      id,
+    ).where((p) => (p['agents'] as List?)?.contains(id) ?? false).firstOrNull;
+    final assigned = profile != null;
+    final model = (profile?['choices'] as Map?)?[id] ?? profile?['model'];
+    final isRemote = chat.has('remote');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              onTap: isRemote
+                  ? null
+                  : () => _choose(context, id, name, profile),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Row(
+                    children: [
+                      if (assigned) ...[
+                        _StatusDot(true),
+                        const SizedBox(width: 6),
+                      ],
+                      Flexible(
+                        child: Text(
+                          profile?['name'] as String? ?? '使用自带设置',
+                          style: theme.textTheme.bodySmall,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: TextButton(
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                foregroundColor: theme.colorScheme.onSurface,
+                backgroundColor: theme.colorScheme.surfaceContainer,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(7),
+                ),
+              ),
+              onPressed: isRemote
+                  ? null
+                  : () => _choose(context, id, name, profile),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      model as String? ?? '选择渠道',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const Icon(Icons.expand_more_rounded, size: 16),
+                ],
+              ),
+            ),
+          ),
+          Semantics(
+            label: '$name 渠道',
+            child: Switch.adaptive(
+              value: assigned,
+              onChanged: isRemote
+                  ? null
+                  : (enable) =>
+                        _choose(context, id, name, profile, clear: !enable),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => _HubGroup('', [
+    for (final (id, name, _, _) in _agentPrograms)
+      if (id != 'ANTIGRAVITY') _row(context, id, name),
+    _HubRow(
+      Icons.manage_accounts_outlined,
+      '安装与登录',
+      () => chooseAgent(context, chat),
+    ),
+  ]);
+}
+
+class _StatusDot extends StatelessWidget {
+  const _StatusDot(this.configured);
+  final bool configured;
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: configured
+            ? Color(dark ? 0xff6fd99b : 0xff189a58)
+            : Theme.of(context).colorScheme.outline,
+      ),
+      child: const SizedBox.square(dimension: 7),
+    );
+  }
+}

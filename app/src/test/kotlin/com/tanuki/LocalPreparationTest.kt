@@ -6,20 +6,20 @@ import org.junit.Assert.*
 import org.json.JSONObject
 
 class LocalPreparationTest {
-    private fun metadata(version: String) = JSONObject().put("ready", true).put("ubuntu", "24.04.5").put("node", "24.22.2").put("dsh", version)
+    private fun metadata(version: String) = JSONObject().put("ready", true).put("ubuntu", "24.04.5").put("node", RuntimeManager.NODE).put("dsh", version)
 
-    @Test fun newInstallUsesPinnedDefaultAndCanRepairMissingDefaultProgram() {
-        assertEquals("0.2.1-rc.5", initializationDshVersion(null, emptySet(), "0.2.1-rc.5"))
-        assertEquals("0.2.1-rc.5", initializationDshVersion(metadata("0.2.1-rc.5"), emptySet(), "0.2.1-rc.5"))
+    @Test fun newInstallRequiresOfficialLatestAndCanRepairMissingBundledProgram() {
+        assertNull(initializationDshVersion(null, emptySet(), RuntimeManager.DSH))
+        assertEquals(RuntimeManager.DSH, initializationDshVersion(metadata(RuntimeManager.DSH), emptySet(), RuntimeManager.DSH))
     }
 
     @Test fun existingNonDefaultVersionIsPreservedWhenOnlyOtherComponentsNeedPreparation() {
-        assertEquals("0.3.0", initializationDshVersion(metadata("0.3.0"), setOf("0.3.0", "0.2.1-rc.5"), "0.2.1-rc.5"))
+        assertEquals("0.3.0", initializationDshVersion(metadata("0.3.0"), setOf("0.3.0", RuntimeManager.DSH), RuntimeManager.DSH))
     }
 
     @Test fun missingSelectedProgramCannotFallBackToAnotherInstalledVersion() {
         try {
-            initializationDshVersion(metadata("0.3.0"), setOf("0.2.1-rc.5"), "0.2.1-rc.5")
+            initializationDshVersion(metadata("0.3.0"), setOf(RuntimeManager.DSH), RuntimeManager.DSH)
             fail("missing selected version silently replaced")
         } catch (error: IllegalStateException) {
             assertTrue(error.message.orEmpty().contains("0.3.0"))
@@ -29,7 +29,7 @@ class LocalPreparationTest {
 
     @Test fun incompleteMetadataAndInvalidVersionRemainRejected() {
         for (invalid in listOf(metadata("0.3.0").put("ready", false), metadata("0.3.0").apply { remove("node") }, metadata("../outside"))) {
-            try { initializationDshVersion(invalid, setOf("0.3.0"), "0.2.1-rc.5"); fail("invalid metadata accepted") }
+            try { initializationDshVersion(invalid, setOf("0.3.0"), RuntimeManager.DSH); fail("invalid metadata accepted") }
             catch (_: IllegalStateException) { }
         }
     }

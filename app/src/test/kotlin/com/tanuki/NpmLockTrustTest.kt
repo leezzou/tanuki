@@ -16,7 +16,7 @@ class NpmLockTrustTest {
     private val entrySri = sri(1)
     private val dependencySri = sri(2)
     private val alteredSri = sri(3)
-    private val entryPath = "/@deepseek-ai/dsh/-/dsh-0.2.1-rc.5.tgz"
+    private val entryPath = "/@deepseek-ai/dsh/-/dsh-0.3.0-rc.4.tgz"
     private val depPath = "/dep/-/dep-1.0.0.tgz"
 
     private fun lock(
@@ -30,9 +30,9 @@ class NpmLockTrustTest {
     ): ByteArray {
         val packages = JSONObject()
             .put("", JSONObject().put("dependencies", JSONObject()
-                .put("@deepseek-ai/dsh", "0.2.1-rc.5")))
+                .put("@deepseek-ai/dsh", "0.3.0-rc.4")))
             .put("node_modules/@deepseek-ai/dsh", JSONObject()
-                .put("version", "0.2.1-rc.5")
+                .put("version", "0.3.0-rc.4")
                 .put("resolved", registry + entryPath)
                 .put("integrity", entryIntegrity))
         if (includeDependency) {

@@ -45,24 +45,19 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
         val values = snapshot.getJSONObject("values")
         val board = values.optJSONObject("agentTeam")
         val catalog = values.optJSONArray("subagentCatalog").objects().associateBy { it.getString("id") }
-        val members = board?.optJSONArray("members").objects()
-            .filter { it.optString("role") == "teammate" }.associateBy { it.getString("id") }
-        val ids = members.keys + catalog.keys
+        val ids = catalog.keys
         val sessions = if (ids.isEmpty()) emptyMap() else {
             val response = call("session/list", JSONObject().put("_request", JSONObject())) as JSONObject
             response.optJSONArray("items").objects().filter { it.optString("parentSessionId") == session }
                 .associateBy { it.getString("sessionId") }
         }
         val children = ids.filter { it != session && DshComposerProtocol.validSessionId(it) }.map { id ->
-            val member = members[id]
-            val child = catalog[id]
+            val child = catalog.getValue(id)
             val info = sessions[id]
             mapOf(
                 "id" to id,
-                "name" to (member?.optString("name")?.ifBlank { null }
-                    ?: child?.optString("label")?.ifBlank { null } ?: id.take(12)).take(200),
-                "mode" to (child?.optString("mode") ?: "unknown"),
-                "phase" to member?.optString("phase"),
+                "name" to child.optString("name").ifBlank { child.optString("label").ifBlank { id.take(12) } }.take(200),
+                "mode" to child.optString("mode", "unknown"),
                 "running" to info?.optBoolean("running"),
             )
         }
@@ -78,7 +73,7 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
             )
         }
         return mapOf(
-            "members" to children, "tasks" to tasks, "teamEnabled" to (board != null),
+            "members" to children, "tasks" to tasks, "teamEnabled" to (board?.optBoolean("enabled") == true),
             "incomplete" to (board?.has("failure") == true),
         )
     }
@@ -86,11 +81,13 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
     /** 子代理的历史必须带上父子地址；不能用普通 session 地址冒充。 */
     suspend fun history(session: String, child: String, mode: String): List<Map<String, String>> {
         require(mode in setOf("continuable", "one-shot", "unknown"))
+        require(DshComposerProtocol.validSessionId(child) && child != session)
         val cut = projections(child)
         check(cut.optString("kind") == "sequenced")
         val latest = cut.getLong("asOfSeq")
         if (latest < 0) return emptyList()
-        val address = childAddress(session, child).put("mode", mode).put("kind", "subagent")
+        val address = JSONObject().put("parentSessionId", session).put("childSessionId", child)
+            .put("mode", mode).put("kind", "subagent")
         val request = JSONObject().put("address", address).put("throughSeq", latest).put("maxMessages", 30)
         val page = call("session/page", JSONObject().put("request", request)) as JSONObject
         return DshApiProtocol.parseRecords(page.getJSONArray("records")).map {
@@ -98,14 +95,20 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
         }
     }
 
-    private fun childAddress(session: String, child: String): JSONObject {
+    /** 新版写接口仅收子会话 ID，操作前必须先用当前父会话的投影核对归属和模式。 */
+    private suspend fun childTarget(session: String, child: String): JSONObject {
         require(DshComposerProtocol.validSessionId(child) && child != session)
-        return JSONObject().put("parentSessionId", session).put("childSessionId", child)
-            .put("mode", "continuable")
+        val current = projections(session)
+        check(current.optString("kind") == "sequenced")
+        val catalog = current.getJSONObject("values").optJSONArray("subagentCatalog").objects()
+        check(catalog.any { it.optString("id") == child && it.optString("mode") == "continuable" }) {
+            "当前会话没有这个可继续对话的子代理"
+        }
+        return JSONObject().put("childSessionId", child)
     }
 
     suspend fun interrupt(session: String, child: String) {
-        val receipt = call("subagents/interruptByParent", childAddress(session, child)) as JSONObject
+        val receipt = call("subagents/interruptByUser", childTarget(session, child)) as JSONObject
         check(receipt.optBoolean("accepted"))
     }
 
@@ -119,7 +122,7 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
             val receipt = call("session/prompt", args) as JSONObject
             check(receipt.optBoolean("accepted"))
         } else {
-            val request = childAddress(session, child).put("delivery", delivery)
+            val request = childTarget(session, child).put("delivery", delivery)
                 .put("requestId", requestId).put("content", JSONArray().put(part.toJson()))
             val receipt = call("subagents/prompt", JSONObject().put("request", request)) as JSONObject
             check(receipt.getString("messageId").isNotBlank())

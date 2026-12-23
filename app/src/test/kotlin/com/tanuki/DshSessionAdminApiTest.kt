@@ -144,7 +144,7 @@ class DshSessionAdminApiTest {
                 request.path == "/api/session/search" -> TestResponse(200, emptyList(), okFor(request, JSONObject()
                     .put("items", JSONArray().put(JSONObject().put("sessionId", "s1").put("snippet", "片段")))
                     .put("hasMore", false)))
-                request.path == "/api/session/modelCatalog" -> TestResponse(200, emptyList(), okFor(request, JSONObject()
+                request.path == "/api/models/catalog" -> TestResponse(200, emptyList(), okFor(request, JSONObject()
                     .put("default", JSONObject().put("provider", "deepseek").put("model", "chat"))
                     .put("groups", JSONArray())))
                 request.path == "/api/session/selectModel" -> TestResponse(200, emptyList(), okFor(request, JSONObject()

@@ -70,8 +70,8 @@ class DshInstallationRegressionTest {
         var collector: Deferred<CommandResult>? = null
         try {
             copyPublicArchives(File(context.filesDir, "downloads"), manager.paths.downloads)
-            assertEquals("0.2.1-rc.5", RuntimeManager.DSH)
-            assertFalse(File(manager.paths.engines, RuntimeManager.DSH).exists())
+            val latest = com.tanuki.update.OfficialDsh.latest()
+            assertFalse(File(manager.paths.engines, latest.version).exists())
 
             val samples = CopyOnWriteArrayList<RuntimeDownloadProgress>()
             val watcher = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
@@ -85,13 +85,14 @@ class DshInstallationRegressionTest {
                     manager.components.ensureNode()
                     manager.ensureUbuntuTools()
                     manager.ensurePnpm()
-                    manager.installEngine(RuntimeManager.DSH)
+                    manager.components.ensureDshNode(latest.node)
+                    manager.installEngine(latest.version, latest.integrity)
                 }
             } finally {
                 watcher.cancelAndJoin()
             }
 
-            val engine = File(manager.paths.engines, RuntimeManager.DSH)
+            val engine = File(manager.paths.engines, latest.version)
             assertTrue(File(engine, ".installed").isFile)
             assertTrue(File(engine, "node_modules/@deepseek-ai/dsh/lib/bin.js").isFile)
             val archivePlan=JSONObject(File(engine,".dsh-downloaded.json").readText()).getJSONArray("archives")
@@ -106,7 +107,7 @@ class DshInstallationRegressionTest {
             Downloader { _,_ -> error("verified retained archive unexpectedly used the network") }
                 .fetchIntegrity(sample.getString("url"),retained,sample.getString("integrity"),sample.getLong("bytes"))
             Log.i("TANUKI_PROBE","DSH_CACHE retained=true verified_reuse=true archives=${archivePlan.length()}")
-            assertEquals(RuntimeManager.DSH,
+            assertEquals(latest.version,
                 JSONObject(File(engine, "node_modules/@deepseek-ai/dsh/package.json").readText()).getString("version"))
             val dshSamples = samples.toList()
             val progressSamples = dshSamples.map { "${it.received}/${it.total}" }.distinct().take(20).joinToString(",")
@@ -135,7 +136,7 @@ class DshInstallationRegressionTest {
 
             val guarded = """
                 import {createRequire} from 'node:module';
-                const req=createRequire('/opt/engines/${RuntimeManager.DSH}/node_modules/@deepseek-ai/dsh/lib/bin.js');
+                const req=createRequire('/opt/engines/${latest.version}/node_modules/@deepseek-ai/dsh/lib/bin.js');
                 const fsMod=await import(req.resolve('@deepseek-ai/dsh-fs-local'));
                 const cordis=await import(req.resolve('@deepseek-ai/cordis'));
                 const LocalFileSystem=fsMod.LocalFileSystem??fsMod.default?.LocalFileSystem??fsMod.default?.default??fsMod.default;
@@ -169,7 +170,7 @@ class DshInstallationRegressionTest {
 
             val overwrite = """
                 import {createRequire} from 'node:module';
-                const req=createRequire('/opt/engines/${RuntimeManager.DSH}/node_modules/@deepseek-ai/dsh/lib/bin.js');
+                const req=createRequire('/opt/engines/${latest.version}/node_modules/@deepseek-ai/dsh/lib/bin.js');
                 const fsMod=await import(req.resolve('@deepseek-ai/dsh-fs-local'));
                 const cordis=await import(req.resolve('@deepseek-ai/cordis'));
                 const LocalFileSystem=fsMod.LocalFileSystem??fsMod.default?.LocalFileSystem??fsMod.default?.default??fsMod.default;
@@ -193,7 +194,7 @@ class DshInstallationRegressionTest {
             val web = manager.launcher.start(
                 root = manager.paths.root,
                 args = listOf("/opt/node/bin/node",
-                    "/opt/engines/${RuntimeManager.DSH}/node_modules/@deepseek-ai/dsh/lib/bin.js",
+                    "/opt/engines/${latest.version}/node_modules/@deepseek-ai/dsh/lib/bin.js",
                     "web", "--no-open", "--host", "127.0.0.1", "--port", "0"),
                 home = manager.paths.home,
                 dshHome = manager.paths.dshData,
@@ -264,7 +265,7 @@ class DshInstallationRegressionTest {
                 runCatching { collector?.cancel() }
             }
 
-            Log.i("TANUKI_PROBE", "DSH_INSTALL_OK version=${RuntimeManager.DSH} guarded_create=true guarded_reject=true " +
+            Log.i("TANUKI_PROBE", "DSH_INSTALL_OK version=${latest.version} guarded_create=true guarded_reject=true " +
                 "overwrite=true durable=true l2s=true archive=true web_auth=true progress_samples=$progressSamples")
         } catch (failure: Throwable) {
             throw evidence(context, manager, failure)

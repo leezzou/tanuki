@@ -6,7 +6,7 @@
 
 ## 1. 结论
 
-官方 DSH `0.2.1-rc.5` 没有 REST 会话列表端点，也没有 SSE。会话、消息、发送与审批都通过 **Typert Remote** 暴露：
+当前官方 DSH 的原生接入使用 Typert Remote。会话、消息、发送与审批都通过 **Typert Remote** 暴露：
 
 - 一元调用：`POST /api/<method>`，JSON 信封，需签名 Cookie。
 - 实时流：`/api/remote.mux` WebSocket。

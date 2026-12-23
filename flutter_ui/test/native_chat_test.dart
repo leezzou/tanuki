@@ -46,7 +46,7 @@ void main() {
     expect(calls, ['refresh', 'hosts']);
   });
 
-  testWidgets('首次准备可选手机或远程主机，安装中进入工作台看进度', (tester) async {
+  testWidgets('首次准备可选手机或远程主机，安装中直接进入本机引擎看进度', (tester) async {
     final chat = await open(tester, {'id': '', 'online': false});
     expect(find.text('在哪里运行？'), findsOneWidget);
     await tester.tap(find.text('准备本机环境'));
@@ -54,7 +54,10 @@ void main() {
     chat.apply({'busy': true});
     await tester.pump();
     await tester.tap(find.text('查看准备进度'));
-    expect(calls, ['start', 'hosts', 'workspace']);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('本机引擎'), findsOneWidget);
+    expect(calls, ['start', 'hosts']);
   });
 
   testWidgets('小窗无会话也可直接打开抽屉四个入口，选择后自动收起', (tester) async {
@@ -68,10 +71,15 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text(label).hitTestable());
       await tester.pumpAndSettle();
-      expect(find.text(label).hitTestable(), findsNothing);
+      if (label == '设置' || label == '工作台') {
+        expect(find.text(label).hitTestable(), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
+      expect(find.byType(Drawer), findsNothing);
       expect(tester.takeException(), isNull);
     }
-    expect(calls, ['workspace', 'files', 'openBrowser', 'settings']);
+    expect(calls, ['files', 'openBrowser']);
   });
 
   testWidgets('仅 SSH 首次新建先收起抽屉，取消和选择 Agent 均回到聊天', (tester) async {
@@ -108,7 +116,7 @@ void main() {
     chat.apply({
       'id': 'first',
       'title': '首个远程对话',
-      'acp': true,
+      'cli': true,
       'sshOnly': true,
       'remote': true,
     });
@@ -120,7 +128,7 @@ void main() {
 
   testWidgets('横屏侧栏保留导航，长会话列表按需构建', (tester) async {
     await open(tester, {
-      'acp': true,
+      'cli': true,
       'sshOnly': true,
       'sessions': List.generate(500, (i) => {'id': 's$i', 'title': '对话$i'}),
     });
@@ -128,8 +136,14 @@ void main() {
     await tester.pumpAndSettle();
     for (final label in ['工作台', '文件', '浏览器', '设置']) {
       await tester.tap(find.text(label).hitTestable());
+      await tester.pumpAndSettle();
+      if (label == '设置' || label == '工作台') {
+        expect(find.byType(AppBar), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
     }
-    expect(calls, ['workspace', 'files', 'openBrowser', 'settings']);
+    expect(calls, ['files', 'openBrowser']);
     expect(find.text('对话499'), findsNothing);
     await tester.drag(
       find.byType(CustomScrollView).first,
@@ -223,7 +237,7 @@ void main() {
     ]) {
       expect(find.text(name), findsOneWidget);
     }
-    await tester.tap(find.text('模型、插件与会话'));
+    await tester.tap(find.text('模型与会话'));
     await tester.pumpAndSettle();
     expect(calls, ['manage']);
     for (final label in ['文件', '浏览器', '浏览器小窗']) {
@@ -236,12 +250,12 @@ void main() {
   });
 
   testWidgets('外部 Agent 仅展示可用工具，同时保留主机和设备入口', (tester) async {
-    await open(tester, {'acp': true, 'agent': 'Codex', 'sshOnly': true});
+    await open(tester, {'cli': true, 'agent': 'Codex', 'sshOnly': true});
     await tester.tap(find.byTooltip('更多功能'));
     await tester.pumpAndSettle();
     expect(find.text('终端'), findsNothing);
     expect(find.text('Agent 团队'), findsNothing);
-    expect(find.text('模型、插件与会话'), findsNothing);
+    expect(find.text('模型与会话'), findsNothing);
     expect(find.text('远程主机'), findsOneWidget);
     await tester.tap(find.text('手机协助'));
     await tester.pumpAndSettle();
@@ -262,16 +276,26 @@ void main() {
         )
         .value;
     expect(overlay().statusBarIconBrightness, Brightness.dark);
-    expect(theme().scaffoldBackgroundColor, const Color(0xfff7f8fa));
+    expect(theme().scaffoldBackgroundColor, const Color(0xfff4f4f6));
     expect(theme().colorScheme.surface, Colors.white);
-    expect(theme().colorScheme.onSurface, const Color(0xff171c22));
+    expect(theme().colorScheme.onSurface, const Color(0xff1c1c21));
+    expect(theme().colorScheme.onSurfaceVariant, const Color(0xff4b4b53));
+    expect(theme().textTheme.bodySmall?.color, const Color(0xff68686f));
+    expect(theme().colorScheme.outlineVariant, const Color(0xffe3e3e8));
+    expect(theme().dividerTheme.color, const Color(0xffececf0));
+    expect(theme().colorScheme.primary, const Color(0xff09654e));
     expect(theme().textTheme.titleLarge?.fontSize, 20);
     expect(theme().textTheme.titleLarge?.fontWeight, FontWeight.w600);
     chat.apply({'dark': true});
     await tester.pumpAndSettle();
     expect(overlay().statusBarIconBrightness, Brightness.light);
-    expect(theme().scaffoldBackgroundColor, const Color(0xff111416));
-    expect(theme().colorScheme.surface, const Color(0xff1b2023));
+    expect(theme().scaffoldBackgroundColor, const Color(0xff1a1a1e));
+    expect(theme().colorScheme.surface, const Color(0xff232327));
+    expect(theme().colorScheme.onSurface, const Color(0xffededf1));
+    expect(theme().colorScheme.onSurfaceVariant, const Color(0xffb9b9c1));
+    expect(theme().textTheme.bodySmall?.color, const Color(0xff9c9ca6));
+    expect(theme().colorScheme.outlineVariant, const Color(0xff333339));
+    expect(theme().dividerTheme.color, const Color(0xff2c2c32));
     expect(theme().colorScheme.primary, const Color(0xff79ddbb));
     expect(chat.input.text, '保留草稿');
   });

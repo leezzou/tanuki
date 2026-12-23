@@ -145,23 +145,27 @@ class TanukiDesignTokensTest {
     fun `浅深主题与统一豆芽色板一致`() {
         val light = TanukiColorTokens.Light
         val dark = TanukiColorTokens.Dark
-        assertEquals(0xFFF7F8FAL, light.canvas)
-        assertEquals(0xFFEFF2F5L, light.surfaceMuted)
+        assertEquals(0xFFF4F4F6L, light.canvas)
+        assertEquals(0xFFF9F9FBL, light.surfaceSunken)
+        assertEquals(0xFFF1F1F4L, light.surfaceMuted)
+        assertEquals(0xFFECECF0L, light.hairline)
         assertEquals(0xFFFFFFFFL, light.surface)
-        assertEquals(0xFFE2E6EAL, light.outline)
-        assertEquals(0xFF171C22L, light.textPrimary)
-        assertEquals(0xFF636C77L, light.textSecondary)
-        assertEquals(0xFF6B7280L, light.textTertiary)
+        assertEquals(0xFFE3E3E8L, light.outline)
+        assertEquals(0xFF1C1C21L, light.textPrimary)
+        assertEquals(0xFF4B4B53L, light.textSecondary)
+        assertEquals(0xFF68686FL, light.textTertiary)
         assertEquals(0xFF8C929AL, light.textDisabled)
         assertEquals(0xFF18896CL, light.accent)
         assertEquals(0xFFE3F5EDL, light.primaryContainer)
-        assertEquals(0xFF111416L, dark.canvas)
-        assertEquals(0xFF242B2FL, dark.surfaceMuted)
-        assertEquals(0xFF1B2023L, dark.surface)
-        assertEquals(0xFF333B40L, dark.outline)
-        assertEquals(0xFFEEF2F4L, dark.textPrimary)
-        assertEquals(0xFFA9B3BAL, dark.textSecondary)
-        assertEquals(0xFF9AA1AAL, dark.textTertiary)
+        assertEquals(0xFF1A1A1EL, dark.canvas)
+        assertEquals(0xFF1F1F23L, dark.surfaceSunken)
+        assertEquals(0xFF2D2D33L, dark.surfaceMuted)
+        assertEquals(0xFF2C2C32L, dark.hairline)
+        assertEquals(0xFF232327L, dark.surface)
+        assertEquals(0xFF333339L, dark.outline)
+        assertEquals(0xFFEDEDF1L, dark.textPrimary)
+        assertEquals(0xFFB9B9C1L, dark.textSecondary)
+        assertEquals(0xFF9C9CA6L, dark.textTertiary)
         assertEquals(0xFF6F767FL, dark.textDisabled)
         assertEquals(0xFF6CD4A8L, dark.accent)
         assertEquals(0xFF133D31L, dark.primaryContainer)
@@ -203,13 +207,15 @@ class TanukiDesignTokensTest {
     }
 
     @Test
-    fun `白底说明与分组说明按实际背景选择合格颜色`() {
+    fun `说明文字按分组和选中背景选择合格颜色`() {
         val light = TanukiColorTokens.Light
+        val dark = TanukiColorTokens.Dark
         assertEquals(light.textTertiary, light.descriptionOn(light.surface))
-        assertTrue(TanukiColorMath.contrastRatio(light.textTertiary, light.surfaceMuted) < 4.5)
-        assertEquals(light.textSecondary, light.descriptionOn(light.surfaceMuted))
-        assertEquals(light.textSecondary, light.descriptionOn(light.primaryContainer))
-        for (tokens in listOf(light, TanukiColorTokens.Dark)) {
+        assertEquals(light.textTertiary, light.descriptionOn(light.surfaceMuted))
+        assertEquals(light.textTertiary, light.descriptionOn(light.primaryContainer))
+        assertTrue(TanukiColorMath.contrastRatio(dark.textTertiary, dark.primaryContainer) < 4.5)
+        assertEquals(dark.textSecondary, dark.descriptionOn(dark.primaryContainer))
+        for (tokens in listOf(light, dark)) {
             for (bg in listOf(tokens.canvas, tokens.surface, tokens.surfaceMuted, tokens.primaryContainer, tokens.sheet)) {
                 assertTrue(TanukiColorMath.contrastRatio(tokens.descriptionOn(bg), bg) >= 4.5)
                 assertTrue(TanukiColorMath.contrastRatio(tokens.accentIcon, bg) >= 3.0)

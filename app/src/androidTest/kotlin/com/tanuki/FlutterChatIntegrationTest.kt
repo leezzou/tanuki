@@ -240,12 +240,16 @@ class FlutterChatIntegrationTest {
             scenario.onActivity { mount(it, sample) }
             await(TITLE)
             await(QUESTION)
+            await("登录 / API Key", action = true)
+            await("切换模型", action = true)
             capture(scenario, "chat", ANSWER)
             tap("切换 Agent")
             await("Claude Code")
             capture(scenario, "agents", "Codex")
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             await(QUESTION)
+            // 精简模式和窄屏把终端收在对话工具里。
+            if (find("终端", action = true) == null) tap("更多功能")
             tap("终端")
             await("新建终端")
             capture(scenario, "terminal", "会话终端")

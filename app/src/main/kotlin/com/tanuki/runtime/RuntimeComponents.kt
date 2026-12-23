@@ -354,7 +354,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     suspend fun checkNodeRange(range:String?,nodeHome:File?=null,targetVersion:String?=null,label:String="DSH") {
         if(range.isNullOrBlank() || range=="未声明")return
         val script="const{createRequire}=require('node:module');const req=createRequire('/opt/node/lib/node_modules/npm/package.json');const semver=req('semver');const actual=process.argv[2]||process.versions.node;if(!semver.satisfies(actual,process.argv[1])){console.error('Node.js '+actual+' does not satisfy '+process.argv[1]);process.exit(42)}"
-        val result=manager.launcher.run(paths.root,listOf("/opt/node/bin/node","-e",script,range,targetVersion ?: ""),nodeHome=nodeHome)
+        val result=manager.launcher.run(paths.root,listOf("/opt/node/bin/node","-e",script,"--",range,targetVersion ?: ""),nodeHome=nodeHome)
         check(result.exitCode==0) { "$label 要求 Node.js $range；所选版本不兼容，当前组件保留。${result.stderr.takeLast(800)}" }
     }
     fun dshNodeRequirement(version:String=paths.metadata().optString("dsh")):String? {
@@ -378,12 +378,39 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             check(result.exitCode==0) { "DSH 与候选组件启动检查失败，当前组件保留：${result.stderr.takeLast(1500)}" }
         } finally { withContext(NonCancellable) { remove(isolated) } }
     }
-    suspend fun ensureNode(force: Boolean = false, preparedTools: RequiredToolsStatus? = null) {
+    /** 只在当前 Node 不符合新发布要求时升级。旧引擎须在候选 Node 上仍能通过原有探测。 */
+    internal suspend fun ensureDshNode(range: String?) {
+        if (range.isNullOrBlank() || range == "未声明") return
+        val current = installedNodeVersion() ?: error("请先安装 Node.js")
+        val choices = RuntimeCatalog.node.filter {
+            com.tanuki.update.VersionOrder.compare(it.version, current) > 0
+        }.sortedByDescending { it.version.substringBefore('.') == current.substringBefore('.') }
+        val script = """
+            const semver = require('node:module').createRequire('/opt/node/lib/node_modules/npm/package.json')('semver');
+            const range = process.argv[1];
+            if (!semver.validRange(range)) process.exit(42);
+            console.log([process.versions.node, ...process.argv.slice(2)].find(v => semver.satisfies(v, range)) || '');
+        """.trimIndent()
+        val result = manager.launcher.run(paths.root, listOf("/opt/node/bin/node", "-e", script, "--", range) +
+            choices.map { it.version })
+        check(result.exitCode == 0) { "无法核对 DSH 所需的 Node.js 版本，当前组件保留" }
+        val compatible = result.stdout.trim()
+        if (compatible == current) return
+        val candidate = choices.firstOrNull { it.version == compatible }
+            ?: error("最新版 DSH 要求 Node.js $range，目前没有兼容的升级包，当前组件保留")
+        manager.event("最新版 DSH 需要兼容的 Node.js，准备校验并升级到 ${candidate.version}")
+        installNode(candidate, force = true)
+        checkNodeRange(range)
+    }
+
+    suspend fun ensureNode(force: Boolean = false, preparedTools: RequiredToolsStatus? = null) =
+        installNode(selected(RuntimeComponent.NODE), force, preparedTools)
+
+    private suspend fun installNode(artifact: RuntimeArtifact, force: Boolean, preparedTools: RequiredToolsStatus? = null) {
         checkToolPaths()
         // 只有一键准备在持有同一 mutation 时传入刚完成的检查，Ubuntu 更换后标记不匹配则重检。
         val reuseTools = preparedTools?.passedFor(File(paths.root, ".base-verified").takeIf { it.isFile }?.readText().orEmpty()) == true
         if(!force && File(paths.node,"bin/node").isFile)return
-        val artifact=selected(RuntimeComponent.NODE)
         check(paths.base.usableSpace >= artifact.size*6 + DOWNLOAD_DISK_RESERVE) {
             "Node.js 下载和解压空间不足，请先清理存储；当前组件保留"
         }

@@ -74,19 +74,23 @@ process.report.getReport = () => ({header:{glibcVersionRuntime:'2.39'}});
         plan.write_text(shim + script)
         environment = {"PATH": os.environ.get("PATH", ""), "HOME": temporary, "LANG": "C"}
 
-        def run(data, version="24.22.2"):
+        def run(data, version="24.24.0"):
             (stage / "package-lock.json").write_text(json.dumps(data))
             environment["TANUKI_TEST_NODE"] = "v" + version
             return subprocess.run([node, str(plan), temporary, constants["VERSION"], constants["INTEGRITY"]],
                                   env=environment, text=True, capture_output=True, timeout=30)
 
-        for version in ("24.22.2", "26.13.0", "22.23.4"):
+        for version in ("24.24.0", "26.15.1"):
             result = run(lock, version)
             check(result.returncode == 0, f"模拟 Node {version} 的产品检查失败：{result.stderr}")
             selected = json.loads((stage / ".dsh-plan.json").read_text())["archives"]
             check(bool(selected), "目标平台归档清单为空")
             check(json.loads((stage / "package-lock.json").read_text()) == lock, "平台检查修改了锁")
             print(f"PASS simulated_linux_arm64_glibc node={version} archives={len(selected)} lock_unchanged=true")
+        for version in ("24.22.2", "26.13.0", "22.23.4"):
+            result = run(lock, version)
+            check(result.returncode != 0, f"未拒绝不兼容的 Node {version}")
+            print(f"PASS rejected_incompatible_node={version}")
         altered = copy.deepcopy(lock)
         altered["packages"]["node_modules/@deepseek-ai/dsh"]["integrity"] = "sha512-" + base64.b64encode(bytes(64)).decode()
         result = run(altered)

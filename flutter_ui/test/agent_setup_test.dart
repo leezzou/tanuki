@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
 
@@ -43,11 +44,11 @@ void main() {
     await open(tester);
     await tap(tester, find.byTooltip('安装 Codex'));
     expect(find.textContaining('将在「远程主机 开发机」上'), findsOneWidget);
-    expect(find.textContaining('@zed-industries/codex-acp'), findsOneWidget);
+    expect(find.textContaining('@openai/codex'), findsOneWidget);
     expect(find.textContaining('https://registry.npmjs.org'), findsOneWidget);
     expect(
       find.textContaining(
-        '~/.local/share/douya-agents/CODEX/current/node_modules/.bin',
+        '~/.local/share/douya-cli/CODEX/current/node_modules/.bin',
       ),
       findsOneWidget,
     );
@@ -66,9 +67,17 @@ void main() {
   testWidgets('本机确认的软件包与发给宿主的枚举一致', (tester) async {
     await open(tester, {'id': 'one', 'online': true, 'host': '本机'});
     for (final (title, program, package) in [
-      ('Claude Code', 'CLAUDE', '@zed-industries/claude-agent-acp'),
+      ('Claude Code', 'CLAUDE', '@anthropic-ai/claude-code'),
       ('Gemini CLI', 'GEMINI', '@google/gemini-cli'),
       ('OpenCode', 'OPENCODE', 'opencode-ai'),
+      ('Qwen Code', 'QWEN', '@qwen-code/qwen-code'),
+      ('Pi', 'PI', 'https://github.com/earendil-works/pi/releases'),
+      ('Goose', 'GOOSE', 'https://github.com/aaif-goose/goose/releases'),
+      (
+        'Antigravity',
+        'ANTIGRAVITY',
+        'https://storage.googleapis.com/antigravity-public/antigravity-cli/',
+      ),
     ]) {
       await tap(tester, find.byTooltip('安装 $title'));
       expect(find.textContaining('将在「这台手机」上'), findsOneWidget);
@@ -78,22 +87,24 @@ void main() {
       expect(calls.last.$1, 'installAgent');
       expect(calls.last.$2, {'id': 'one', 'program': program});
     }
-    expect(calls, hasLength(3));
+    expect(calls, hasLength(7));
   });
 
-  testWidgets('无 DSH 的本机也能管理 Agent，其他 ACP 只检测', (tester) async {
+  testWidgets('无 DSH 的本机也能管理 Agent，自定义 CLI 只检测', (tester) async {
     await open(tester, {'id': '', 'agentReady': true, 'host': '本机'});
-    await tap(tester, find.byTooltip('检测 其他 ACP'));
+    await tap(tester, find.byTooltip('检测 自定义 CLI'));
     expect(calls.single.$1, 'checkAgent');
     expect(calls.single.$2, {'id': '', 'program': 'CUSTOM'});
-    expect(find.byTooltip('安装 其他 ACP'), findsNothing);
+    expect(find.byTooltip('安装 自定义 CLI'), findsNothing);
     chat.apply({
       'agentSetup': [
         {'program': 'CUSTOM', 'state': 'MISSING', 'elapsed': 1},
       ],
     });
     await tester.pumpAndSettle();
-    expect(find.textContaining('tanuki-acp'), findsOneWidget);
+    expect(find.textContaining('douya-agent'), findsOneWidget);
+    await tap(tester, find.byTooltip('检测 Antigravity'));
+    expect(calls.last.$2['program'], 'ANTIGRAVITY');
     await tap(tester, find.text('Gemini CLI'));
     expect(calls.last.$1, 'agent');
     expect(calls.last.$2['program'], 'GEMINI');
@@ -190,12 +201,34 @@ void main() {
     expect(calls.single.$2, {'id': 'one'});
     chat.apply({'codexLogin': 'pending'});
     await tester.pumpAndSettle();
+    expect(find.text('正在获取设备码'), findsOneWidget);
+    expect(find.text('打开登录页'), findsNothing);
+    final copied = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData')
+        copied.add(call.arguments['text']);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    chat.apply({'codexDeviceCode': 'DEMO-1234'});
+    await tester.pumpAndSettle();
     expect(find.text('等待浏览器登录'), findsOneWidget);
     expect(find.text('用 ChatGPT 登录'), findsNothing);
+    expect(find.text('DEMO-1234'), findsOneWidget);
+    expect(copied, isEmpty);
+    await tap(tester, find.byTooltip('复制设备码'));
+    expect(copied, ['DEMO-1234']);
+    await tap(tester, find.text('打开登录页'));
+    expect(calls.last.$1, 'openCodexDevice');
+    expect(calls.last.$2, {'id': 'one'});
     await tap(tester, find.text('取消登录'));
     expect(calls.last.$1, 'cancelCodexLogin');
     chat.apply({'codexLogin': 'failed'});
     await tester.pumpAndSettle();
+    expect(find.text('DEMO-1234'), findsNothing);
     await tap(tester, find.text('重试登录'));
     expect(calls.last.$1, 'loginCodex');
     chat.apply({'codexLogin': 'success'});
@@ -230,6 +263,7 @@ void main() {
         'remote': true,
         'sshOnly': ssh,
         'codexLogin': 'pending',
+        'codexDeviceCode': 'DEMO-1234',
         'agentSetup': [
           {'program': 'CODEX', 'state': 'INSTALLED'},
         ],
@@ -237,6 +271,7 @@ void main() {
       expect(find.text('远程主机 开发机'), findsOneWidget);
       expect(find.text('用 ChatGPT 登录'), findsNothing);
       expect(find.text('取消登录'), findsNothing);
+      expect(find.text('DEMO-1234'), findsNothing);
       expect(calls, isEmpty);
     });
   }

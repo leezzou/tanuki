@@ -22,9 +22,9 @@ fun localPreparationAction(snapshot: Snapshot, components: ComponentInventory, t
     return LocalPreparationAction.START
 }
 
-/** 沿用完整元数据选定的程序；其他版本缺少程序时不能用默认版接管现有会话。 */
-internal fun initializationDshVersion(metadata: JSONObject?, installedVersions: Set<String>, defaultVersion: String): String {
-    if (metadata == null) return defaultVersion
+/** 首次安装返回空值以查询官方 latest。已有会话必须先修复其匹配的程序。 */
+internal fun initializationDshVersion(metadata: JSONObject?, installedVersions: Set<String>, defaultVersion: String): String? {
+    if (metadata == null) return null
     check(metadata.optBoolean("ready") && listOf("dsh", "node", "ubuntu").all(metadata::has)) {
         "安装元数据损坏，已保留所有数据；请恢复匹配快照，不能自动选择旧程序读取现有会话"
     }

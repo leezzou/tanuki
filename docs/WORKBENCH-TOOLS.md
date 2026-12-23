@@ -17,11 +17,11 @@
 
 在 DSH 主会话的对话菜单打开「Agent 团队」。点「委派任务」后，先编辑会发给主助手的完整消息，再点「发送」。主助手根据模型、可用工具和审批决定如何执行。这会发起真实模型任务，可能产生费用。消息被接收只说明进入了收件箱。只有引擎实际发布成员或任务，列表才会显示。
 
-- 本页读取主会话的直接子代理目录 `subagentCatalog` 与可选的 `agentTeam` 成员和任务投影。页面可下拉刷新，前台可见时每 8 秒检查一次。插件未启用时仍可查看已发布的子代理。
-- 点击成员可查看最近一页可显示的文字消息，最多 30 条。可续聊成员支持排队、下一步插话和请求中断当前回合。单次任务只读，外部执行没有本机子会话入口。历史缺失时不会尝试将子代理冒充为普通主会话。
-- 任务板显示 Host 返回的任务、状态、负责人、依赖数量和说明。需要改变分工时，可通过「委派任务」向主助手说明。成员创建和任务修改由官方工具完成。独立 ACP 连接不自动变为 DSH 子代理。
+- 本页读取主会话的直接子代理目录 `subagentCatalog` 与可选的 `agentTeam` 开启状态和任务投影。页面可下拉刷新，前台可见时每 8 秒检查一次。插件未启用时仍可查看已发布的子代理。
+- 点击成员可查看最近一页可显示的文字消息，最多 30 条。可续聊成员支持排队、下一步插话和请求中断当前回合。操作前核对父会话目录中的子代理 ID 和模式，再发送 `subagents/prompt` 或 `subagents/interruptByUser`。单次任务只读，外部执行没有本机子会话入口。历史缺失时不会尝试将子代理冒充为普通主会话。
+- 任务板显示 Host 返回的任务、状态、负责人、依赖数量和说明。需要改变分工时，可通过「委派任务」向主助手说明。成员创建和任务修改由官方工具完成。独立 CLI 连接不自动变为 DSH 子代理。
 
-实现见 [Flutter 协作](../flutter_ui/lib/tools/team.dart) 和 [ToolsApi](../app/src/main/kotlin/com/tanuki/tools/ToolsApi.kt)。对照项目[默认依赖锁](../app/src/main/assets/dsh-locks/0.2.1-rc.5.json)核验了官方 [终端接口](https://unpkg.com/@deepseek-ai/dsh-api-terminal-controller@0.2.1-rc.5/lib/typert.remote-client.d.ts)、[子代理接口](https://unpkg.com/@deepseek-ai/dsh-subagent@0.2.1-rc.5/lib/typert.remote-client.d.ts)与[实验性团队投影](https://unpkg.com/@deepseek-ai/dsh-experimental-agent-team@0.2.1-rc.5/lib/types/types.d.ts)。其他版本或远端部署的实际能力以调用结果为准。
+实现见 [Flutter 协作](../flutter_ui/lib/tools/team.dart) 和 [ToolsApi](../app/src/main/kotlin/com/tanuki/tools/ToolsApi.kt)。对照项目[预置依赖锁](../app/src/main/assets/dsh-locks/0.3.0-rc.4.json)核验了官方 [终端接口](https://unpkg.com/@deepseek-ai/dsh-api-terminal-controller@0.3.0-rc.4/lib/typert.remote-client.d.ts)、[子代理接口](https://unpkg.com/@deepseek-ai/dsh-subagent@0.3.0-rc.4/lib/typert.remote-client.d.ts)与[团队投影](https://unpkg.com/@deepseek-ai/dsh-agent-team@0.3.0-rc.4/lib/types/types.d.ts)。其他版本或远端部署的实际能力以调用结果为准。
 
 ## 手机协助
 

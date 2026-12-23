@@ -152,7 +152,9 @@ data class RemoteHostStatus(
     val error: String = "",
     val cookieScope: String = DshCookieIsolation.LOCAL_SCOPE,
     val managedConnectionId: Int? = null,
-    val agentConnectionId: Int? = null
+    val agentConnectionId: Int? = null,
+    // 仅 SSH 不切换网页 Cookie，但聊天记录必须按主机和登录用户名隔离。
+    val agentScope: String = cookieScope
 ) {
     val connected: Boolean get() = phase == RemotePhase.REMOTE
     val sshConnected: Boolean get() = connected || phase == RemotePhase.SSH_ONLY
@@ -266,13 +268,14 @@ class RemoteHostMachine {
 
     /** 仅 SSH 没有 DSH 转发。断开前隐藏本地端点，防止误把手机上的任务当作远程任务。 */
     @Synchronized
-    fun sshConnected(host: String, fingerprint: String, connectionId: Int) {
+    fun sshConnected(host: String, fingerprint: String, connectionId: Int, identity: String) {
         remoteEndpoint = null
         current = RemoteHostStatus(
             phase = RemotePhase.SSH_ONLY,
             host = host,
             fingerprint = fingerprint,
             agentConnectionId = connectionId,
+            agentScope = identity,
             message = "已连接 $host，可新建远程 Agent 对话"
         )
     }

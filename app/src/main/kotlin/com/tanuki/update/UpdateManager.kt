@@ -18,14 +18,135 @@ class UpdateManager(
     private val onCheckCompleted: suspend (String, Long) -> Unit = { _, _ -> }
 ) {
     val releases = MutableStateFlow<List<Release>>(emptyList())
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
+    @Volatile private var foreground = false
+    private var latestCheck: Job? = null
     val hasActiveOperation: Boolean get() = job?.isActive == true
     fun cancel() { job?.cancel() }
     private fun keepForeground():Boolean = try {
         manager.context.startForegroundService(android.content.Intent(manager.context,RuntimeService::class.java).setAction("KEEPALIVE"));true
     }catch(t:Throwable){manager.fail(t);manager.state.update { it.copy(update=UpdateState.FAILED) };false}
     suspend fun awaitIdle() { job?.join() }
-    fun check() {
+    /** 前台查询不抢启动锁。已有会话继续使用原引擎，服务停止并释放环境后才会切换。 */
+    @Synchronized fun onForeground() {
+        foreground = true
+        if (job?.isActive == true) return
+        latestCheck?.cancel()
+        latestCheck = manager.scope.launch {
+            if (!manager.awaitInitialized()) return@launch
+            val current = manager.state.value.dsh
+            if (!current.matches(DshVersions.VERSION)) return@launch
+            val checkedAt = System.currentTimeMillis()
+            val release = try {
+                OfficialDsh.latest()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                manager.state.update { OfficialDsh.publish(it, current, null) }
+                manager.event("官方 DSH 最新版检查失败，保留当前版本：" + Redact.text(error.message.orEmpty()).take(160))
+                return@launch
+            }
+            ensureActive()
+            try { onCheckCompleted(release.version, checkedAt) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { manager.event("DSH 更新检查记录未能保存") }
+            ensureActive()
+            manager.state.update { OfficialDsh.publish(it, current, release) }
+            if (!OfficialDsh.newer(release, current)) return@launch
+            manager.event("发现官方 DSH ${release.version}，将在本机服务停止且环境空闲时自动更新")
+            while (isActive && foreground && manager.state.value.dsh == current) {
+                if (idle() && !manager.hasActiveOperation && beginAutomaticUpdate(release, current, checkedAt)) break
+                delay(2_000)
+            }
+        }
+    }
+
+    @Synchronized fun onBackground() {
+        foreground = false
+        latestCheck?.cancel()
+    }
+
+    private fun idle() = OfficialDsh.idle(manager.state.value, manager.hasLiveChild,
+        manager.hasPendingAutoRestart, manager.fileTransfers.state.value.isNotEmpty())
+
+    /** 与手动安装、恢复共用任务和取消入口；后台只取消等待，不中断已开始的事务。 */
+    @Synchronized private fun beginAutomaticUpdate(release: Release, current: String, checkedAt: Long): Boolean {
+        if (!foreground || job?.isActive == true || !idle()) return false
+        job = manager.scope.launch {
+            if (!manager.mutation.tryLock()) return@launch
+            try {
+                if (!manager.versionGate.tryEnter()) return@launch
+                try {
+                    if (!foreground || !idle() || manager.state.value.dsh != current) return@launch
+                    if (!OfficialDsh.canUseJournals(manager.paths.read("update-transaction"),
+                            manager.paths.read("restore-transaction"))) return@launch
+                    if (!keepForeground()) return@launch
+                    installLatestWhenIdle(release, current, checkedAt)
+                } finally { manager.versionGate.exit() }
+            } finally { manager.mutation.unlock() }
+        }
+        return true
+    }
+
+    private suspend fun installLatestWhenIdle(release: Release, current: String, checkedAt: Long) {
+        manager.state.update { it.copy(update = UpdateState.STAGING, stage = "校验官方 DSH 最新版",
+            failedOperation = null, error = "", failure = null, download = null, bytes = 0, total = -1) }
+        try {
+            // 长时间等待用户停止服务后重新取标签，不把旧检查结果当作最新发布。
+            val target = if (System.currentTimeMillis() - checkedAt in 0..60_000L) release else OfficialDsh.latest()
+            if (!OfficialDsh.newer(target, current)) {
+                manager.state.update { it.copy(update = UpdateState.CURRENT, candidate = target.version, stage = "无需升级 DSH") }
+                return
+            }
+            val paths = manager.paths
+            val components = manager.components
+            check(paths.metadata().optString("dsh") == current && DshVersions.isLockVerified(paths.engines, current)) {
+                "当前 DSH 依赖锁异常，请先修复原版本"
+            }
+            components.refresh(false)
+            check(components.baseReady() && components.state.value.dshInstalled) { "运行环境尚未准备完成" }
+            manager.state.update { it.copy(candidate = target.version, stage = "准备官方 DSH ${target.version}") }
+            components.ensureDshNode(target.node)
+            manager.ensurePnpm()
+            manager.installEngine(target.version, target.integrity) { candidate ->
+                manager.state.update { it.copy(update = UpdateState.TESTING, stage = "检查 DSH ${target.version} 隔离启动") }
+                test(target.version, candidate)
+            }
+            val previous = paths.metadata()
+            check(previous.optBoolean("ready") && previous.optString("dsh") == current) { "当前版本已更改，未切换 DSH" }
+            check(DshVersions.isLockVerified(paths.engines, target.version)) { "新版 DSH 依赖锁校验失败" }
+            currentCoroutineContext().ensureActive()
+            // 沿用手动切换的原子元数据与私有快照机制，保留旧程序，绝不为更新主动启动或停止服务。
+            DshSwitch.apply(previous, target.version,
+                compatible = { components.checkDshNodeCompatibility(target.version) },
+                snapshot = {
+                    manager.state.update { it.copy(update = UpdateState.BACKUP, stage = "保存升级前的数据快照") }
+                    val snapshot = DataSnapshots.create(paths)
+                    currentCoroutineContext().ensureActive()
+                    snapshot.name
+                },
+                write = {
+                    manager.state.update { state -> state.copy(update = UpdateState.SWITCHING, stage = "切换 DSH 版本") }
+                    paths.atomic("installed.json", it.toString())
+                })
+            manager.state.update { it.copy(update = UpdateState.SUCCESS, dsh = target.version,
+                stage = "DSH 已更新到 ${target.version}，已保留旧程序和数据快照") }
+            manager.event("DSH 已更新到 ${target.version}，下次启动生效")
+        } catch (cancelled: CancellationException) {
+            manager.state.update { it.copy(update = UpdateState.AVAILABLE, stage = "DSH 自动更新已取消") }
+            throw cancelled
+        } catch (error: Exception) {
+            manager.fail(error, "dsh-update")
+            manager.state.update { it.copy(update = UpdateState.FAILED, stage = "DSH 自动更新未完成，保留原版") }
+            manager.event("DSH 自动更新未完成，保留原版")
+        } finally {
+            manager.components.refresh()
+            manager.state.update { it.copy(download = null, phasePercent = null, bytes = 0, total = -1) }
+        }
+    }
+
+    @Synchronized fun check() {
         if (job?.isActive == true) return
         job = manager.scope.launch {
             if (!manager.awaitInitialized()) return@launch
@@ -80,7 +201,7 @@ class UpdateManager(
         require(URL(source).protocol=="https" && URL(source).host=="registry.npmjs.org")
         return Release(version,dist.getString("integrity"),source,item.optJSONObject("engines")?.optString("node") ?: "未声明","官方 npm 发行版",false)
     }
-    fun install(release: Release, reinstall: Boolean = false) {
+    @Synchronized fun install(release: Release, reinstall: Boolean = false) {
         val expectedGeneration = manager.startRequestGeneration()
         if (job?.isActive == true || !keepForeground()) return
         job = manager.scope.launch {
@@ -96,7 +217,6 @@ class UpdateManager(
                     check(manager.state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复" }
                     manager.components.refresh(false)
                     check(manager.components.baseReady()) { "请先安装 Ubuntu 和 Node.js" }
-                    manager.components.checkNodeRange(release.node)
                     val old=manager.paths.metadata()
                     val hasMetadata=File(manager.paths.state,"installed.json").exists()
                     check(!hasMetadata || old.optBoolean("ready") && old.has("ubuntu") && old.has("node") && old.has("dsh")) { "安装元数据不完整，已保留会话；请恢复匹配元数据" }
@@ -107,6 +227,7 @@ class UpdateManager(
                     check(!reinstall || previous==release.version) { "重新安装仅用于当前版本；其他版本请使用版本安装入口" }
                     manager.paths.atomic("update-transaction", JSONObject().put("candidate", release.version).put("phase", "staging").toString())
                     manager.state.update { it.copy(update = UpdateState.STAGING,stage="准备 DSH ${release.version}",error="",failure=null,download=null,bytes=0,total=-1) }
+                    manager.components.ensureDshNode(release.node)
                     manager.ensurePnpm()
                     // Keep the exact old program available to the data snapshot's restore path.
                     if(hasMetadata && previous!=release.version && !manager.components.state.value.dshInstalled) {
@@ -150,7 +271,7 @@ class UpdateManager(
         }
     }
     /** Install a program without opening current userdata; also makes old snapshot engines available. */
-    fun stage(release: Release) {
+    @Synchronized fun stage(release: Release) {
         if(job?.isActive==true || !keepForeground())return
         val previousUpdate=manager.state.value.update
         job=manager.scope.launch {
@@ -213,7 +334,7 @@ class UpdateManager(
         RuntimeManager.deleteTree(isolated)
         manager.probeSandbox(version,engineHome)
     }
-    fun resumeInterrupted() {
+    @Synchronized fun resumeInterrupted() {
         val expectedGeneration = manager.startRequestGeneration()
         if(job?.isActive==true || !keepForeground())return
         job=manager.scope.launch {
@@ -234,7 +355,7 @@ class UpdateManager(
             }catch(t:Throwable){manager.fail(t);manager.state.update { it.copy(update=UpdateState.RECOVERY_REQUIRED) }}
         }
     }
-    fun restore() {
+    @Synchronized fun restore() {
         if (job?.isActive == true || !keepForeground()) return
         job = manager.scope.launch {
             if (!manager.awaitInitialized()) return@launch

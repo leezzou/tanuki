@@ -6,7 +6,7 @@
 
 ## 1. 项目是什么
 
-豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 对话界面，使用 Compose 管理工作台、设置、文件和浏览器。APK 原生 supervisor 默认通过 PRoot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。tawcroot 与 Direct 的适用条件、兼容性自检及回退见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
+豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 工作台、引导、设置、账号、扩展和对话，使用 Compose 承载高级配置、文件和浏览器。APK 原生 supervisor 默认通过 tawcroot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。Direct 可选，PRoot 负责兼容回退。各方式的适用条件和兼容性自检见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
 
 数据与程序分开：`runtime`、`engines`、`userdata`、`workspaces`，模拟硬链接内容另存 `link-store`。升级/卸载组件和卸载 App 不是一回事。不要用清数据或旧快照“修复”用户问题。
 

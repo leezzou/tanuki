@@ -1,0 +1,117 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tanuki_ui/chat.dart';
+import 'package:tanuki_ui/main.dart';
+
+void main() {
+  late ChatModel chat;
+  late List<(String, Wire)> calls;
+  setUp(() {
+    calls = [];
+    chat = ChatModel(
+      dispatch: (method, args) async {
+        calls.add((method, args));
+        if (method == 'hubProfiles')
+          return {
+            'profiles': [],
+            'defaults': {'openai': 'https://api.openai.com/v1'},
+            'compatible': {
+              'openai': ['CODEX', 'QWEN', 'CUSTOM'],
+            },
+          };
+        if (method == 'hubModels') return ['local/test'];
+        return null;
+      },
+    );
+    chat.apply({
+      'id': 'demo',
+      'agent': 'DSH',
+      'online': true,
+      'needsGuide': false,
+    });
+  });
+  Future<void> open(
+    WidgetTester tester,
+    Future<void> Function(BuildContext, ChatModel) page,
+  ) async {
+    tester.view.physicalSize = const Size(340, 660);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: chat.navigator,
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => page(context, chat),
+              child: const Text('打开'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tap(WidgetTester tester, String label) async {
+    final control = find.text(label).last;
+    await tester.ensureVisible(control);
+    await tester.pumpAndSettle();
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('引导先选择位置，本机准备独立于远程', (tester) async {
+    chat.apply({'needsGuide': true, 'online': false});
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tap(tester, '使用本机');
+    expect(calls.single.$1, 'hubNext');
+    chat.apply({'guideStep': 'ENVIRONMENT', 'prepare': 'INITIALIZE'});
+    await tester.pumpAndSettle();
+    await tap(tester, '下载并安装');
+    expect(calls.last.$1, 'hubPrepare');
+    chat.apply({'online': true});
+    await tester.pumpAndSettle();
+    await tap(tester, '开始对话');
+    expect(calls.last.$1, 'hubDone');
+  });
+  testWidgets('设置搜索直达偏好，工作台保留浏览器和文件', (tester) async {
+    await open(tester, showDouyaSettings);
+    await tester.enterText(find.byType(TextField), '精简');
+    await tester.pumpAndSettle();
+    await tap(tester, '精简模式');
+    expect(calls.single.$2['enabled'], false);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await open(tester, showDouyaWorkspace);
+    await tap(tester, '浏览器');
+    expect(calls.last.$1, 'openBrowser');
+    await tap(tester, '文件管理器');
+    expect(calls.last.$1, 'files');
+  });
+  testWidgets('自定义渠道仅在主动请求时发现模型，分配给选中的 CLI', (tester) async {
+    await open(tester, showAccounts);
+    await tap(tester, '填写 API Key');
+    expect(calls.map((e) => e.$1), ['hubProfiles', 'hubAccountState']);
+    await tester.enterText(
+      find.byType(TextField).at(1),
+      'http://127.0.0.1:3425/v1',
+    );
+    await tester.pumpAndSettle();
+    await tap(tester, '无鉴权网关');
+    await tap(tester, '获取模型');
+    await tap(tester, 'local/test');
+    await tap(tester, 'Qwen Code');
+    await tap(tester, '保存并使用');
+    final profile =
+        calls.singleWhere((entry) => entry.$1 == 'hubSave').$2['profile']
+            as Map;
+    expect(profile['model'], 'local/test');
+    expect(profile['agents'], ['QWEN']);
+    expect(profile['noAuth'], true);
+    expect(profile['apiKey'], '');
+  });
+}

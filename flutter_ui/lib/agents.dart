@@ -1,16 +1,21 @@
 part of 'main.dart';
 
+// 仅列出宿主能够启动的原生命令，空下载源表示使用主机 PATH 中的程序。
 const _agentPrograms = [
-  ('CODEX', 'Codex', 'codex-acp', '@zed-industries/codex-acp'),
+  ('CODEX', 'Codex', 'codex', '@openai/codex'),
+  ('CLAUDE', 'Claude Code', 'claude', '@anthropic-ai/claude-code'),
+  ('GEMINI', 'Gemini CLI', 'gemini', '@google/gemini-cli'),
+  ('OPENCODE', 'OpenCode', 'opencode', 'opencode-ai'),
+  ('QWEN', 'Qwen Code', 'qwen', '@qwen-code/qwen-code'),
+  ('GOOSE', 'Goose', 'goose', 'https://github.com/aaif-goose/goose/releases'),
+  ('PI', 'Pi', 'pi', 'https://github.com/earendil-works/pi/releases'),
   (
-    'CLAUDE',
-    'Claude Code',
-    'claude-agent-acp',
-    '@zed-industries/claude-agent-acp',
+    'ANTIGRAVITY',
+    'Antigravity',
+    'agy',
+    'https://storage.googleapis.com/antigravity-public/antigravity-cli/',
   ),
-  ('GEMINI', 'Gemini CLI', 'gemini --acp', '@google/gemini-cli'),
-  ('OPENCODE', 'OpenCode', 'opencode acp', 'opencode-ai'),
-  ('CUSTOM', '其他 ACP', 'tanuki-acp', null),
+  ('CUSTOM', '自定义 CLI', 'douya-agent', null),
 ];
 
 bool _agentReady(ChatModel chat) =>
@@ -29,7 +34,7 @@ String _setupLabel(Wire row, String command) {
     'VERIFY' => '正在校验',
     'INSTALLED' => '已安装',
     'AVAILABLE' => '已找到命令',
-    'MISSING' => row['program'] == 'CUSTOM' ? '请先在主机上配置 tanuki-acp' : '未找到命令',
+    'MISSING' => '未找到 $command',
     'NO_NODE' || 'OLD_NODE' => '需要 Node.js 20 或更高版本',
     'NO_NPM' => '请在主机上安装 npm',
     'UNSUPPORTED' => '当前系统或架构不支持安装',
@@ -43,7 +48,14 @@ String _setupLabel(Wire row, String command) {
   return elapsed is int && elapsed >= 0 ? '$label · $elapsed 秒' : label;
 }
 
-Future<void> chooseAgent(BuildContext context, ChatModel chat) async {
+Future<void> showCodexLogin(BuildContext context, ChatModel chat) =>
+    chooseAgent(context, chat, codexOnly: true);
+
+Future<void> chooseAgent(
+  BuildContext context,
+  ChatModel chat, {
+  bool codexOnly = false,
+}) async {
   (String, String, bool, bool) currentTarget() =>
       (chat.id, chat.text('host'), chat.has('sshOnly'), chat.has('remote'));
   final target = currentTarget();
@@ -63,13 +75,22 @@ Future<void> chooseAgent(BuildContext context, ChatModel chat) async {
       constraints: BoxConstraints(
         maxHeight: MediaQuery.sizeOf(context).height * .9,
       ),
-      builder: (ctx) => _AgentPicker(chat: chat, current: () => !changed),
+      builder: (ctx) => _AgentPicker(
+        chat: chat,
+        current: () => !changed,
+        codexOnly: codexOnly,
+      ),
     );
     if (!context.mounted || result == null || changed) return;
-    if (result == 'hosts' || result == 'start') {
+    if (result == 'accounts') {
+      await showAccounts(context, chat);
+    } else if (result == 'hosts' || result == 'start') {
       await chat.action(result);
     } else if (result == 'DSH' || _agentReady(chat)) {
-      await chat.action('agent', {'program': result});
+      final launched = await chat.tryAction('agent', {'program': result});
+      if (launched && context.mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
     }
   } finally {
     chat.removeListener(observe);
@@ -77,7 +98,12 @@ Future<void> chooseAgent(BuildContext context, ChatModel chat) async {
 }
 
 class _AgentPicker extends StatefulWidget {
-  const _AgentPicker({required this.chat, required this.current});
+  const _AgentPicker({
+    required this.chat,
+    required this.current,
+    required this.codexOnly,
+  });
+  final bool codexOnly;
   final ChatModel chat;
   final bool Function() current;
   @override
@@ -93,6 +119,24 @@ class _AgentPickerState extends State<_AgentPicker> {
       chat.rows('agentSetup').any(_inProgress);
   bool get remote => chat.has('remote') || chat.has('sshOnly');
   String get host => _hostLabel(chat);
+
+  @override
+  void initState() {
+    super.initState();
+    // 从账号页登录时先检测本机，避免已安装的用户再次手动寻找检测按钮。
+    if (widget.codexOnly && !remote && _agentReady(chat)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || busy || remote || !widget.current()) return;
+        if (!chat
+            .rows('agentSetup')
+            .any(
+              (row) => row['program'] == 'CODEX' && row['state'] == 'INSTALLED',
+            )) {
+          setup('CODEX', 'Codex');
+        }
+      });
+    }
+  }
 
   // 仅请求宿主打开系统浏览器。登录结果、取消确认都由宿主回传。
   Future<void> login({bool cancel = false}) async {
@@ -130,12 +174,14 @@ class _AgentPickerState extends State<_AgentPicker> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '将在「$name」上通过 npm 从 https://registry.npmjs.org 下载 $package 及其依赖。',
+                package.startsWith('https://')
+                    ? '将在「$name」上下载官方发布包。\n$package'
+                    : '将在「$name」上通过 npm 从 https://registry.npmjs.org 下载 $package 及其依赖。',
               ),
               const SizedBox(height: 12),
               const Text('独立命令目录'),
               SelectableText(
-                '~/.local/share/douya-agents/$program/current/node_modules/.bin',
+                '~/.local/share/douya-cli/$program/current/node_modules/.bin',
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
               ),
               const SizedBox(height: 12),
@@ -187,69 +233,94 @@ class _AgentPickerState extends State<_AgentPicker> {
         for (final row in chat.rows('agentSetup')) row['program']: row,
       };
       final locked = busy;
-      return ListView(
-        shrinkWrap: true,
+      return SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-        children: [
-          Text('选择 Agent', style: Theme.of(ctx).textTheme.titleLarge),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              Icon(
-                remote ? Icons.dns_outlined : Icons.phone_android_rounded,
-                size: 16,
-                color: colors.onSurfaceVariant,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  host,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(ctx).textTheme.bodySmall,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.codexOnly ? 'Codex 登录' : '选择 Agent',
+                    style: Theme.of(ctx).textTheme.titleLarge,
+                  ),
                 ),
+                if (!widget.codexOnly)
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, 'accounts'),
+                    child: const Text('账号与模型'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Icon(
+                  remote ? Icons.dns_outlined : Icons.phone_android_rounded,
+                  size: 16,
+                  color: colors.onSurfaceVariant,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    host,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ),
+                if (chat.has('agentBusy')) const Text('维护中'),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (widget.codexOnly && remote)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 14),
+                child: Text('请切换到这台手机后登录 Codex。'),
               ),
-              if (chat.has('agentBusy')) const Text('维护中'),
+            if (!ssh && (!widget.codexOnly || (!ready && !remote)))
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const _Sprout(size: 26),
+                title: Text(ready ? 'DSH' : '准备本机环境'),
+                subtitle: ready
+                    ? Text(chat.has('online') ? '返回已有对话' : '启动本机服务')
+                    : null,
+                onTap: !ready && chat.has('busy')
+                    ? null
+                    : () => Navigator.pop(ctx, ready ? 'DSH' : 'start'),
+              ),
+            if (ready)
+              for (final (program, label, command, package) in _agentPrograms)
+                if (!widget.codexOnly || (program == 'CODEX' && !remote))
+                  _option(
+                    ctx,
+                    program,
+                    label,
+                    command,
+                    package,
+                    states[program] ?? const {},
+                    locked,
+                  ),
+            if (!widget.codexOnly || remote) ...[
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.devices),
+                title: const Text('远程主机'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.pop(ctx, 'hosts'),
+              ),
             ],
-          ),
-          const SizedBox(height: 8),
-          if (!ssh)
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const _Sprout(size: 26),
-              title: Text(ready ? 'DSH' : '准备本机环境'),
-              subtitle: ready
-                  ? Text(chat.has('online') ? '返回已有对话' : '启动本机服务')
-                  : null,
-              onTap: !ready && chat.has('busy')
-                  ? null
-                  : () => Navigator.pop(ctx, ready ? 'DSH' : 'start'),
-            ),
-          if (ready)
-            for (final (program, label, command, package) in _agentPrograms)
-              _option(
-                ctx,
-                program,
-                label,
-                command,
-                package,
-                states[program] ?? const {},
-                locked,
+            if (ready && !widget.codexOnly)
+              Text(
+                'CLI 使用当前主机的权限。已归档的会话可在对话列表继续。',
+                style: Theme.of(ctx).textTheme.bodySmall,
               ),
-          const Divider(),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.devices),
-            title: const Text('远程主机'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.pop(ctx, 'hosts'),
-          ),
-          if (ready)
-            Text(
-              'Agent 使用所在设备的权限。切换主机或退出后，临时会话断开。',
-              style: Theme.of(ctx).textTheme.bodySmall,
-            ),
-        ],
+          ],
+        ),
       );
     },
   );
@@ -270,7 +341,11 @@ class _AgentPickerState extends State<_AgentPicker> {
     final localCodex = program == 'CODEX' && !remote;
     final auth = chat.text('codexLogin');
     final waiting = localCodex && installed && auth == 'pending';
-    final launch = locked || waiting || state['state'] == 'MISSING'
+    final launch =
+        locked ||
+            waiting ||
+            (widget.codexOnly && auth != 'success') ||
+            state['state'] == 'MISSING'
         ? null
         : () => Navigator.pop(ctx, program);
     return Column(
@@ -319,7 +394,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                   child: const Text('安装'),
                 ),
               )
-            else
+            else if (!widget.codexOnly || auth == 'success')
               TextButton(onPressed: launch, child: const Text('启动')),
           ],
         ),
@@ -327,7 +402,7 @@ class _AgentPickerState extends State<_AgentPicker> {
           height: 2,
           child: active ? const LinearProgressIndicator() : null,
         ),
-        if (localCodex && installed)
+        if (localCodex && installed) ...[
           Container(
             decoration: BoxDecoration(
               color: colors.primaryContainer,
@@ -350,7 +425,10 @@ class _AgentPickerState extends State<_AgentPicker> {
                   child: Text(
                     switch (auth) {
                       'success' => '已登录',
-                      'pending' => '等待浏览器登录',
+                      'pending' =>
+                        chat.text('codexDeviceCode').isEmpty
+                            ? '正在获取设备码'
+                            : '等待浏览器登录',
                       'failed' => '登录未完成',
                       _ => '账号',
                     },
@@ -372,62 +450,95 @@ class _AgentPickerState extends State<_AgentPicker> {
               ],
             ),
           ),
+          if (waiting && chat.text('codexDeviceCode').isNotEmpty)
+            CodexDeviceCode(chat: chat, current: widget.current),
+        ],
       ],
     );
   }
 }
 
-Future<void> reviewPermission(BuildContext context, ChatModel chat) async {
-  if (!chat.has('acp')) {
-    await chat.action('approval');
-    return;
-  }
-  final request = chat.permission;
-  final id = chat.id;
-  if (request == null) return;
-  final choice = await showDialog<Wire>(
-    context: context,
-    animationStyle: panelMotion(context),
-    builder: (ctx) => AlertDialog(
-      title: Text('${chat.text('agent')} 请求授权'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SelectableText(request['title']),
-            const SizedBox(height: 16),
-            for (final option in records(request['options']))
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(switch (option['kind']) {
-                  'allow_once' => '仅允许这一次',
-                  'allow_always' => '始终允许',
-                  'reject_once' => '拒绝这一次',
-                  _ => '始终拒绝',
-                }),
-                subtitle: Text(option['name']),
-                onTap: () => Navigator.pop(ctx, option),
+/// 设备码只展示在登录面板。用户点击后才复制，不写入会话或日志。
+class CodexDeviceCode extends StatelessWidget {
+  const CodexDeviceCode({super.key, required this.chat, this.current});
+  final ChatModel chat;
+  final bool Function()? current;
+
+  bool get _valid =>
+      (current?.call() ?? true) &&
+      !chat.has('remote') &&
+      !chat.has('sshOnly') &&
+      chat.text('codexLogin') == 'pending' &&
+      chat
+          .rows('agentSetup')
+          .any(
+            (row) => row['program'] == 'CODEX' && row['state'] == 'INSTALLED',
+          );
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: chat,
+    builder: (context, _) {
+      final code = chat.text('codexDeviceCode');
+      if (!_valid || code.isEmpty) return const SizedBox.shrink();
+      final theme = Theme.of(context);
+      bool valid() => _valid && chat.text('codexDeviceCode') == code;
+      return Card(
+        margin: const EdgeInsets.only(bottom: 12),
+        color: theme.colorScheme.surfaceContainerLow,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '仅在 auth.openai.com 输入此设备码',
+                style: theme.textTheme.bodySmall,
               ),
-          ],
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      code,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontFamily: 'monospace',
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '复制设备码',
+                    icon: const Icon(Icons.copy_rounded, size: 19),
+                    onPressed: () async {
+                      if (!valid()) return;
+                      try {
+                        await Clipboard.setData(ClipboardData(text: code));
+                        if (context.mounted && valid()) chat.message('已复制设备码');
+                      } on PlatformException {
+                        if (context.mounted && valid())
+                          chat.message('无法复制，请手动输入设备码');
+                      }
+                    },
+                  ),
+                ],
+              ),
+              FilledButton.icon(
+                onPressed: () {
+                  if (valid()) chat.action('openCodexDevice');
+                },
+                icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                label: const Text('打开登录页'),
+              ),
+            ],
+          ),
         ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, <String, dynamic>{}),
-          child: const Text('取消请求'),
-        ),
-      ],
-    ),
+      );
+    },
   );
-  if (choice == null ||
-      chat.id != id ||
-      request['request'] != chat.permission?['request'])
-    return;
-  await chat.action('permission', {
-    'request': request['request'],
-    'option': choice['id'],
-  });
+}
+
+Future<void> reviewPermission(BuildContext context, ChatModel chat) async {
+  if (!chat.has('cli')) await chat.action('approval');
 }
 
 Future<void> closeExternal(
@@ -435,26 +546,47 @@ Future<void> closeExternal(
   ChatModel chat,
   Wire item,
 ) async {
-  final yes = await showDialog<bool>(
+  final archived = item['archived'] == true;
+  final origin = chat.id;
+  final action = await showDialog<String>(
     context: context,
     animationStyle: panelMotion(context),
     builder: (ctx) => AlertDialog(
-      title: const Text('关闭 Agent 会话？'),
-      content: Text('将停止「${item['title']}」的进程，并清除本页的临时对话。主机上的文件会保留。'),
+      scrollable: true,
+      title: Text(archived ? '删除归档？' : '结束会话？'),
+      content: Text(
+        archived
+            ? '彻底删除「${item['title']}」的对话记录后无法恢复。主机上的文件会保留。'
+            : '「${item['title']}」的进程将停止。保留历史后可以从对话列表继续，彻底删除后无法恢复。',
+      ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
+          onPressed: () => Navigator.pop(ctx),
           child: const Text('取消'),
         ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('关闭会话'),
+        TextButton(
+          style: TextButton.styleFrom(
+            foregroundColor: Theme.of(ctx).colorScheme.error,
+          ),
+          onPressed: () => Navigator.pop(ctx, 'closeAgent'),
+          child: const Text('彻底删除'),
         ),
+        if (!archived)
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'archiveAgent'),
+            child: const Text('结束并保留历史'),
+          ),
       ],
     ),
   );
-  if (yes == true && context.mounted)
-    await chat.action('closeAgent', {'target': item['id']});
+  if (action != null &&
+      context.mounted &&
+      chat.id == origin &&
+      chat.sessions.any(
+        (row) => row['id'] == item['id'] && row['archived'] == item['archived'],
+      )) {
+    await chat.action(action, {'target': item['id']});
+  }
 }
 
 /// 只把本次填写的任务发给勾选的 Agent，不共享历史或工具输出。
@@ -467,6 +599,7 @@ class PeerPage extends StatefulWidget {
 
 class _PeerPageState extends State<PeerPage> {
   final chosen = <String>{};
+  bool submitting = false;
   final prompt = TextEditingController();
 
   String preview(Map session) {
@@ -501,17 +634,20 @@ class _PeerPageState extends State<PeerPage> {
         listenable: chat,
         builder: (context, _) {
           final active = chat.sessions
-              .where((s) => s['external'] == true)
+              .where((s) => s['external'] == true && s['archived'] != true)
               .toList();
-          final valid = active
+          final ready = active
               .where(
                 (s) =>
                     s['live'] == true &&
                     s['running'] != true &&
-                    chosen.contains(s['id']),
+                    s['pending'] != true,
               )
               .map((s) => s['id'] as String)
-              .toList();
+              .toSet();
+          final valid = ready.where(chosen.contains).toList();
+          final all = valid.length == ready.length;
+          final running = active.where((s) => s['running'] == true).length;
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
@@ -521,18 +657,38 @@ class _PeerPageState extends State<PeerPage> {
                   icon: const Icon(Icons.add),
                   label: const Text('启动 Agent'),
                 )
-              else
+              else ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${ready.length} 个空闲 · $running 个执行中',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: ready.isEmpty || submitting
+                          ? null
+                          : () => setState(() {
+                              chosen.clear();
+                              if (!all) chosen.addAll(ready);
+                            }),
+                      child: Text(all && ready.isNotEmpty ? '取消全选' : '全选空闲'),
+                    ),
+                  ],
+                ),
                 Text(
                   '仅发送本次任务，历史对话互不共享。',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
+                const SizedBox(height: 8),
+              ],
               for (final session in active)
                 Row(
                   children: [
                     Checkbox(
-                      value: chosen.contains(session['id']),
-                      onChanged:
-                          session['live'] != true || session['running'] == true
+                      value: valid.contains(session['id']),
+                      onChanged: submitting || !ready.contains(session['id'])
                           ? null
                           : (on) => setState(() {
                               if (on == true) {
@@ -586,20 +742,29 @@ class _PeerPageState extends State<PeerPage> {
                 ),
                 const SizedBox(height: 16),
                 FilledButton(
-                  onPressed: valid.isEmpty || prompt.text.trim().isEmpty
+                  onPressed:
+                      submitting || valid.isEmpty || prompt.text.trim().isEmpty
                       ? null
                       : () async {
+                          if (submitting) return;
                           final value = prompt.text;
-                          final sent = await chat.tryAction('parallel', {
-                            'targets': valid,
-                            'text': value,
-                          });
-                          if (mounted && sent && prompt.text == value) {
-                            prompt.clear();
-                            setState(chosen.clear);
+                          setState(() => submitting = true);
+                          try {
+                            final sent = await chat.tryAction('parallel', {
+                              'targets': valid,
+                              'text': value,
+                            });
+                            if (mounted && sent && prompt.text == value) {
+                              prompt.clear();
+                              chosen.clear();
+                            }
+                          } finally {
+                            if (mounted) setState(() => submitting = false);
                           }
                         },
-                  child: Text('发送给 ${valid.length} 个 Agent'),
+                  child: Text(
+                    submitting ? '正在分发…' : '发送给 ${valid.length} 个 Agent',
+                  ),
                 ),
               ],
             ],

@@ -1,13 +1,13 @@
 # 豆芽架构
 
-豆芽的对话页使用 Flutter，Android Kotlin 宿主管理连接、运行时、文件、设备权限和审批。设置、工作台、文件管理器和浏览器继续使用现有 Android 界面。Android 源码命名空间为 `com.tanuki`。
+豆芽的主要导航、引导、账号、设置、工作台与对话页使用 Flutter，Android Kotlin 宿主管理连接、运行时、文件、设备权限和审批。高级系统设置、远程主机、文件管理器和浏览器仍使用 Android 宿主界面。Android 源码命名空间为 `com.tanuki`。
 
 ```mermaid
 flowchart TD
     UI[Android Compose 宿主] --> FL[Flutter 对话和协作]
     FL -->|MethodChannel / EventChannel| BR[Kotlin ChatSurface / ToolsBridge]
     BR --> D[DSH 会话、审批、插件、终端与团队]
-    BR --> A[独立 ACP 进程和权限请求]
+    BR --> A[独立官方 CLI 进程和加密会话归档]
     BR --> ASR[系统语音识别和分句朗读]
     BR --> DEV[手机协助和逐次确认]
     DEV --> ACC[无障碍 / Shizuku rish / ADB]
@@ -19,7 +19,7 @@ flowchart TD
     A -->|本机 PRoot| SV
     D --> SSH[SSH 直连或中继]
     A --> SSH
-    SSH --> H[电脑已有服务、托管实例或 ACP]
+    SSH --> H[电脑已有服务、托管实例或 CLI]
     UI --> FILE[文件管理器]
     UI --> BROWSER[独立浏览器和小窗]
 ```
@@ -33,6 +33,20 @@ flowchart TD
 Flutter 的 `style.dart` 和 Compose 的 `ui/design` 共用浅深色基准、绿色强调、边距和控件层级。设置页由搜索、分组列表和二级页面组成。选项点击时即时反馈，页面轻移渐显，弹层按系统减少动效设置处理。聊天和终端只消费一次键盘避让，工具进度覆盖在内容上方。
 
 引导进度由 `OnboardingStore` 保存，只记录当前步骤和进行、稍后、隐藏提示或完成状态。首次安装不依赖安装时间或应用版本，不读取旧引导记录。下载源读取带模式的当前配置。切换 DSH 引擎版本的快照和兼容检查仍然有效。
+
+### 0.1.25 实机对照与取舍
+
+在独立 ARM64 Android 14 模拟器 emulator-5590 实装 [DSH Go 2.3.3](https://dl.chimneys.ai/update.json)，核对官方清单与签名。源码参考先前检出的 3ceb5a92500a3d6f7888b100c023e9b7eacccabf，源码版本字段为 2.3.2+1，未确认与 APK 同一提交。
+
+| 用户操作 | 参考应用中的体验 | 豆芽的处理 |
+|---|---|---|
+| 首次进入 | 欢迎和官方渠道后选择本机，解包与后续外观、精简模式、授权、登录并行。见 ui/onboarding/connect_page.dart、onboarding_flow.dart | 保留本机和远程两条入口。准备前就能填 Key，不需要先进入设置 |
+| 添加模型 | 其他渠道选择协议，获取模型并保存，实测还需要在聊天中选择渠道才能使用。见 ui/providers/provider_form_page.dart、ui/chat/model_sheet.dart | 提供「保存并使用」和常驻模型入口，显示当前模型。未就绪时保存待应用的渠道 |
+| 对话 | 合成请求得到 GO_LOCAL_OK，轨迹可展开，引用可移除，重新回答和分叉分开。通话缺少识别组件时退出 | 对话卡片、语音入口、引用和工具消息留在对话页，未声称完整移植所有轨迹与分叉 |
+| 工作台 | 抽屉可筛选，终端运行 echo GO_OK 并创建第二标签。技能页列出命令和来源，蜂巢逐成员配权限和目录。MCP 在插件子页，SSH 有多种托管方式 | 抽屉和设置搜索直接提供常用功能，终端、MCP、技能单独可达。未对外新建 SSH 或完成真实多人协作 |
+| 跨 Agent | 引导保存的 DSH 渠道没有自动出现在外部 Agent 共享列表 | 同一条渠道按助手分别选模型，明确哪些程序可用，允许恢复 CLI 自带设置 |
+
+参考 [Magpie v0.1.7100](https://github.com/yetone/magpie/tree/v0.1.7100)，移植 internal/gui/assets/app.css 的中性色、圆角、分段控件与曲线，按 app.js、plugins/routing/client.js 和 routing.css 实现按 Agent 分配和关联图。保留豆芽绿与手机单列导航。未添加桌面主导航。图示来自用户配置，不代表实时路由。未访问用户的订阅和凭据。完整 MIT 许可随包分发。
 
 ## 服务边界
 

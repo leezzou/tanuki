@@ -90,7 +90,7 @@ class AesGcmSecretVault(private val key: SecretKey, private val backing: KeyValu
  * 凭据只以 Android Keystore 中的 AES-256-GCM 密钥加密后落盘。
  * Keystore 不可用时直接失败，绝不降级为明文或普通 SharedPreferences。
  */
-class AndroidKeystoreVault(private val backing: KeyValueStore) : SecretVault {
+class AndroidKeystoreVault(private val backing: KeyValueStore, private val alias: String = KEY_ALIAS) : SecretVault {
     private val key: SecretKey by lazy { loadOrCreateKey() }
 
     override fun put(name: String, value: String) = backing.putString(name, SecretCipher.encrypt(key, value))
@@ -104,12 +104,12 @@ class AndroidKeystoreVault(private val backing: KeyValueStore) : SecretVault {
     @Synchronized
     private fun loadOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null)
+        val existing = keyStore.getKey(alias, null)
         if (existing is SecretKey) return existing
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

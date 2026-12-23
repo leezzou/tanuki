@@ -1,5 +1,17 @@
 # 测试现状
 
+## 豆芽 0.1.25 预览（2026-12-23）
+
+基线 ca3aadb，详细范围见[交接](handoffs/20261223-1919-official-cli.md)。用户要求先发预发布，剩余测试后置。
+
+- Flutter 3.50.4，bash scripts/verify-flutter.sh 格式与分析通过，75 项测试通过。覆盖账号、设备码面板、渠道保存开关、选模、分配、关联图和窄屏。JDK 17、SDK 36 下分阶段跑通调试 APK、AndroidTest 编译、JVM 与 lint。最后一次加入 Magpie 交互后的调试构建已生成 APK，剩余测试为提前发布中止，不计作全套通过。
+- Pixel_7_API_34_arm64，Android 14 隔离数据，emulator-5582。调试包 com.tanuki.modern.rewrite.workspacecheck。Ubuntu 24.04.5 镜像和 Node 24.24.0 校验后分步准备，真实设备侧安装管线加载缓存 npm 归档，DSH 0.3.0-rc.4 安装与锁检查通过。非完整在线安装。PRoot、Direct、tawcroot 启动，Direct 和 tawcroot 下 PTY 与 DSH，Direct 同步进程通过。
+- 本轮不同调试构建分次通过 OfficialCliTest、LocalEnginesTest 选定用例、FlutterChatIntegrationTest、ExtensionFilesDeviceTest、RuntimeProbeTest、ModelChannelDeviceTest。合成账号目录内，从同一 DSH 渠道切换 OpenAI 和 Anthropic 并回读模型与清理凭据通过。Codex 和 Qwen Code 对用户指定接口实际收到固定回复，另从界面填测试 Key、选取 3 个模型中的一个、绑定 Qwen Code、发出消息、收到 DOUYA_OK 并归档。未使用真实用户资料。曾因缺 CA、终端入口折叠、命令超时异常类型、测试持锁自检和构建时改动触发失败，分别补公共 CA、走菜单、修正断言与持锁顺序，固定源码后复验。
+- 本机独立安装 8 个官方 CLI。6 个对本机模拟服务完成多轮交互，Pi 和 Antigravity 仅验证安装、入口与合成协议。本机 DSH 真实 RPC 搭配合成授权平台验证登录初始化、等待和取消。没有完成真实 DeepSeek、ChatGPT 或其他厂商授权。
+- Python direct-build、tawcroot-build、app-release、merge-release、agent-workflow、publication、release-source、development-gates、check-handoff、native-cache 共 186 项，中继相关 49 项。RPC、原生对照、DSH 锁测试通过。Node CLI 安装与桥接 29 项，Direct 6、托管远程 4、浏览器 7、手机客户端 18、手机协助 9、路径缓存 10 项通过。
+- 未跑全套仪器测试、真实订阅、真机音频、完整远程网络、8 种 CLI 真机对接与所有系统页回归。DSH 首次连接后尚无会话时先新建对话再点选模型。
+
+
 ## 豆芽 0.1.24 原生导航（2026-12-23）
 
 以合并 0.1.23 的 `f3081e7` 为基线。使用 JDK 17、SDK 36、NDK 27.2、Flutter 3.50.4，验证过程见[交接](handoffs/20261223-1708-native-only.md)。

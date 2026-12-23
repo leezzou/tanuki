@@ -501,7 +501,7 @@ class RemoteHostController(
             candidate = null
             val serial = ++connectionSerial
             if (endpoint == null) {
-                machine.sshConnected(config.displayName(), fingerprint, serial)
+                machine.sshConnected(config.displayName(), fingerprint, serial, config.cookieScope())
             } else {
                 machine.remoteConnected(
                     endpoint,

@@ -8,7 +8,8 @@ enum class EngineLaunchMode(val title: String) {
     PROOT("PRoot"), TAWCROOT("tawcroot"), DIRECT("Direct");
 
     companion object {
-        fun restore(value: String?) = entries.firstOrNull { it.name == value } ?: PROOT
+        val default = TAWCROOT
+        fun restore(value: String?) = entries.firstOrNull { it.name == value } ?: default
     }
 }
 
