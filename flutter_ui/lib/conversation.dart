@@ -136,7 +136,7 @@ class _ConversationState extends State<Conversation> {
                     Icons.phone_android_rounded,
                     '这台手机',
                     preparing ? '查看准备进度' : '准备本机环境',
-                    preparing ? 'workspace' : 'start',
+                    preparing ? 'runtime' : 'start',
                   ),
                   (Icons.dns_outlined, '远程主机', '连接电脑或服务器', 'hosts'),
                 ])
@@ -302,7 +302,7 @@ class _ConversationState extends State<Conversation> {
                     if (problem.isNotEmpty)
                       _Notice(
                         message: problem,
-                        label: chat.has('acp')
+                        label: chat.has('cli')
                             ? (chat.has('live') ? '关闭' : '另开会话')
                             : '重连',
                         onTap: () => chat.action('refresh'),
@@ -377,12 +377,16 @@ class _Message extends StatelessWidget {
             children: [
               const _Sprout(size: 24),
               const SizedBox(width: 8),
-              Text(
-                chat.has('acp') ? chat.text('agent') : '豆芽',
-                style: TextStyle(
-                  color: colors.onSurface,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
+              Expanded(
+                child: Text(
+                  chat.has('cli') ? chat.text('agent') : '豆芽',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.onSurface,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -396,6 +400,7 @@ class _Message extends StatelessWidget {
               selectable: true,
               data: text,
               shrinkWrap: true,
+              builders: {'pre': _CodeBuilder(chat)},
               styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
                   .copyWith(
                     p: style,
@@ -449,6 +454,113 @@ class _Message extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// 使用已解析的 Markdown 代码节点。远程内容只能复制或加入草稿，不执行。
+class _CodeBuilder extends MarkdownElementBuilder {
+  _CodeBuilder(this.chat);
+  final ChatModel chat;
+
+  @override
+  Widget visitElementAfterWithContext(
+    BuildContext context,
+    element,
+    TextStyle? preferredStyle,
+    TextStyle? parentStyle,
+  ) {
+    final String text = element.textContent;
+    return _CodeCard(
+      chat: chat,
+      text: text.endsWith('\n') ? text.substring(0, text.length - 1) : text,
+    );
+  }
+}
+
+class _CodeCard extends StatefulWidget {
+  const _CodeCard({required this.chat, required this.text});
+  final ChatModel chat;
+  final String text;
+
+  @override
+  State<_CodeCard> createState() => _CodeCardState();
+}
+
+class _CodeCardState extends State<_CodeCard> {
+  bool expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final lines = '\n'.allMatches(widget.text).length + 1;
+    final long = lines > 10 || widget.text.length > 500;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 12, right: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '代码 · $lines 行',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
+              IconButton(
+                tooltip: '插入草稿',
+                icon: const Icon(Icons.edit_note_rounded, size: 20),
+                onPressed: () {
+                  widget.chat.insert(widget.text);
+                  widget.chat.message('已插入草稿');
+                },
+              ),
+              IconButton(
+                tooltip: '复制代码',
+                icon: const Icon(Icons.copy_rounded, size: 17),
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: widget.text));
+                  if (mounted) widget.chat.message('已复制代码');
+                },
+              ),
+            ],
+          ),
+        ),
+        const Divider(),
+        AnimatedSize(
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 160),
+          alignment: Alignment.topCenter,
+          curve: Curves.easeOutCubic,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: expanded ? 480 : 220),
+            child: SingleChildScrollView(
+              primary: false,
+              padding: const EdgeInsets.all(12),
+              child: SelectableText(
+                widget.text,
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                  height: 1.5,
+                  color: theme.colorScheme.onSurface,
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (long)
+          TextButton.icon(
+            icon: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+            label: Text(expanded ? '收起代码' : '展开代码'),
+            onPressed: () => setState(() => expanded = !expanded),
+          ),
+      ],
     );
   }
 }

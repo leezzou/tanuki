@@ -68,34 +68,63 @@ void main() {
     expect(sent.single['program'], 'CODEX');
   });
 
-  testWidgets('外部 Agent 的审批选项按实际授权范围展示并绑定请求', (tester) async {
-    final sent = <Wire>[];
-    final chat = ChatModel(
-      dispatch: (name, args) async {
-        if (name == 'permission') sent.add(args);
-      },
-    );
-    chat.apply({
-      'id': 'peer',
-      'acp': true,
-      'agent': 'Codex',
-      'approval': '待确认',
-      'permission': {
-        'request': 'r1',
-        'title': '保存一行',
-        'options': [
-          {'id': 'always', 'name': '允许', 'kind': 'allow_always'},
-          {'id': 'no', 'name': '拒绝', 'kind': 'reject_once'},
-        ],
-      },
-    });
+  testWidgets('审批仅转交 DSH，CLI 会话不显示旧审批', (tester) async {
+    final sent = <String>[];
+    final chat = ChatModel(dispatch: (name, args) async => sent.add(name));
+    chat.apply({'id': 'one', 'approval': '待确认'});
     await tester.pumpWidget(DouyaApp(chat: chat));
     await tester.tap(find.text('查看'));
     await tester.pumpAndSettle();
-    expect(find.text('始终允许'), findsOneWidget);
-    await tester.tap(find.text('拒绝这一次'));
+    expect(sent, ['approval']);
+    chat.apply({'id': 'peer', 'cli': true, 'approval': '待确认'});
     await tester.pumpAndSettle();
-    expect(sent.single, {'id': 'peer', 'request': 'r1', 'option': 'no'});
+    expect(find.text('查看'), findsNothing);
+    expect(find.text('待确认'), findsNothing);
+  });
+
+  testWidgets('CLI 进程可结束保留历史，归档可继续或彻底删除', (tester) async {
+    tester.view.physicalSize = const Size(920, 680);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final sent = <(String, Wire)>[];
+    final chat = ChatModel(
+      dispatch: (name, args) async => sent.add((name, args)),
+    );
+    const item = {
+      'id': 'agent',
+      'title': '代码任务',
+      'external': true,
+      'cwd': 'Codex',
+    };
+    chat.apply({
+      'id': 'dsh',
+      'sessions': [item],
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.tap(find.byTooltip('结束会话'));
+    await tester.pumpAndSettle();
+    expect(find.text('彻底删除'), findsOneWidget);
+    await tester.tap(find.text('结束并保留历史'));
+    await tester.pumpAndSettle();
+    expect(sent.single.$1, 'archiveAgent');
+    chat.apply({
+      'sessions': [
+        {...item, 'archived': true, 'live': false},
+      ],
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('代码任务'));
+    expect(sent.last.$1, 'resumeAgent');
+    await tester.tap(find.byTooltip('删除归档'));
+    await tester.pumpAndSettle();
+    expect(find.text('结束并保留历史'), findsNothing);
+    await tester.tap(find.text('彻底删除'));
+    await tester.pumpAndSettle();
+    expect(sent.last.$1, 'closeAgent');
+    expect(sent.length, 3);
+    for (final request in sent) {
+      expect(request.$2, {'id': 'dsh', 'target': 'agent'});
+    }
   });
 
   testWidgets('侧栏重命名保留当前会话，提交明确指定的其他会话', (tester) async {
@@ -159,6 +188,52 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('兼容模式 · 交替收音'), findsOneWidget);
     expect(find.byTooltip('打断'), findsOneWidget);
+  });
+
+  testWidgets('横屏小窗长字幕也能打断和挂断', (tester) async {
+    final calls = <String>[];
+    final chat = ChatModel(dispatch: (method, _) async => calls.add(method));
+    chat.apply({
+      ...sample,
+      'running': false,
+      'voice': 'speaking',
+      'caption': '长字幕' * 100,
+      'partial': '我也在说话',
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.tap(find.byTooltip('语音通话'));
+    await tester.pumpAndSettle();
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(240, 180);
+    addTearDown(tester.view.reset);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('打断').hitTestable());
+    await tester.tap(find.byTooltip('挂断').hitTestable());
+    await tester.pumpAndSettle();
+    expect(calls, containsAllInOrder(['interrupt', 'hangup']));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('代码卡片允许写入草稿，不自动发送或执行', (tester) async {
+    final calls = <String>[];
+    final chat = ChatModel(dispatch: (method, _) async => calls.add(method));
+    const fence = '\x60\x60\x60';
+    chat.apply({
+      'id': 'cli',
+      'cli': true,
+      'live': true,
+      'agent': 'Codex',
+      'history': [
+        {'seq': 1, 'text': '示例\n\n${fence}sh\necho hello\n$fence'},
+      ],
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('复制代码'), findsOneWidget);
+    await tester.tap(find.byTooltip('插入草稿'));
+    await tester.pumpAndSettle();
+    expect(chat.input.text, 'echo hello');
+    expect(calls, ['edit']);
   });
 
   for (final exit in ['挂断按钮', '系统返回', '切换会话']) {

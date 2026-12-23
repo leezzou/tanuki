@@ -42,7 +42,7 @@ class AgentSetupTest {
         assertTrue(runCatching { manager.begin(AgentProgram.CUSTOM, true) }.isFailure)
         assertNull(manager.active)
         assertNull(AgentProgram.CUSTOM.bin("/home/test"))
-        assertEquals("/home/test/.local/share/douya-agents/CODEX/current/node_modules/.bin",
+        assertEquals("/home/test/.local/share/douya-cli/CODEX/current/node_modules/.bin",
             AgentProgram.CODEX.bin("/home/test"))
     }
 }

@@ -11,8 +11,14 @@ Douya (豆芽) chat and terminal:
   Dart dependencies include flutter_markdown_plus and xterm. Versions and
   hashes are locked in flutter_ui/pubspec.lock. See the Flutter license page
   in the chat menu or the bundled flutter_assets/NOTICES.Z for full notices.
-  The DSH Remote browser entry loads the upstream website. The APK does not
-  redistribute a third-party DSH Go app or embed third-party agent binaries.
+  The APK does not redistribute DSH Go or embed external agent binaries.
+
+Magpie v0.1.7100 (https://github.com/yetone/magpie/tree/v0.1.7100)
+  Copyright (c) 2026 yetone. MIT.
+  Mobile adaptations of internal/gui/assets/app.css, app.js and
+  plugins/routing/{client.js,routing.css} for Flutter and Android.
+  See app/src/main/assets/licenses/Magpie-MIT.txt in the source and
+  assets/licenses/Magpie-MIT.txt in the APK for the complete license.
 
 Bundled native components:
 
@@ -114,6 +120,15 @@ Downloaded by the application, not embedded Linux distributions in the APK:
   the Ubuntu security repository. Record dpkg-query output for each installation.
   Source packages: https://ports.ubuntu.com/ and the corresponding Ubuntu source archives.
 
+* Node.js 24.24.0 (default) and 26.15.1, Linux ARM64:
+  https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz
+  SHA-256 b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8
+  https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.gz
+  SHA-256 445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5
+  Node.js MIT and included third-party notices. Preserve /opt/node/LICENSE.
+  Source https://nodejs.org/dist/v24.24.0/node-v24.24.0.tar.gz
+  Source https://nodejs.org/dist/v26.15.1/node-v26.15.1.tar.gz
+
 * Node.js 24.22.2, Linux ARM64:
   https://nodejs.org/dist/v24.22.2/node-v24.22.2-linux-arm64.tar.gz
   SHA-256 95c264150aceb7f3437a29fd6984924f5f8d1511ea3cbd6c508b83f6c555dae2
@@ -127,17 +142,19 @@ Downloaded by the application, not embedded Linux distributions in the APK:
   used by the official DSH plugin manager without replacing that manager.
   Source https://github.com/pnpm/pnpm
 
-* Official @deepseek-ai/dsh 0.2.1-rc.5:
-  https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.1-rc.5.tgz
+* Official @deepseek-ai/dsh, selected from the npm latest tag:
+  https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest
+  APK dependency lock for 0.3.0-rc.4:
+  https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.3.0-rc.4.tgz
   SHA-512 integrity:
-  sha512-WkyJZv4zl9sCAxSzRctGm58m0rilGqwR6pniBiLOz5CPDfHfDuAUicg0AAazXI7oj/Cph6/cjNTncA/rpLTXpw==
+  sha512-oFCpk2UMNSwwVECCq7HIbOD7zwg7z9CXkaDKXhUd00AdsE7fG6WFd4P32AN+qmO+uwvloK5QqHMReu1823p37Q==
   Source https://github.com/deepseek-ai/deepseek-harness
   MIT; bundled dependency components have their own licenses, including BSD.
   Preserve npm package license files, package-lock.json, upstream notices, and
   plugin licenses. See licenses/DSH-MIT.txt. The Android project does not copy
   or modify the official frontend.
 
-APK 另含 app/src/main/assets/dsh-locks/0.2.1-rc.5.json：从官方 npm HTTPS
+APK 另含 app/src/main/assets/dsh-locks/0.3.0-rc.4.json：从官方 npm HTTPS
 生成的公开依赖锁元数据，保留上游 license 字段，用于避免重复联网解析；
 不包含 DSH 或依赖包实现。锁的 SHA-256、生成和校验方法见 docs/COMPONENTS.md。
 实际下载的包仍须保留其许可与署名；预置锁不是发布者签名。

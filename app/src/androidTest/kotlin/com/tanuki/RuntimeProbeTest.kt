@@ -4,6 +4,7 @@ import android.content.pm.ApplicationInfo
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.runtime.RuntimeManager
+import com.tanuki.runtime.CommandTimeoutException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -20,7 +21,12 @@ class RuntimeProbeTest {
         assertTrue(result.stdout.contains("probe-data"))
         assertEquals(17, result.exitCode)
         val before = System.currentTimeMillis()
-        try { m.launcher.run(m.paths.root, listOf("/bin/sleep", "120"), 1500); fail("Expected timeout") } catch (_: kotlinx.coroutines.TimeoutCancellationException) { }
+        try {
+            m.launcher.run(m.paths.root, listOf("/bin/sleep", "120"), 1500)
+            fail("命令应当超时")
+        } catch (timeout: CommandTimeoutException) {
+            assertEquals(1500L, timeout.timeoutMs)
+        }
         assertTrue(System.currentTimeMillis() - before < 15000)
         Log.i("TANUKI_PROBE", "PASS hostUid=${android.os.Process.myUid()} debuggable=${c.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0}")
     }

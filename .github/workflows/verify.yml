@@ -73,8 +73,8 @@ jobs:
         run: node scripts/test-managed-remote.mjs
       - name: Test Direct Node bridge
         run: node scripts/test-direct.mjs
-      - name: Test pinned ACP installation
-        run: node scripts/test-acp-setup.mjs
+      - name: Test pinned CLI installation and chat bridge
+        run: node --test scripts/test-cli-setup.mjs
       - name: Test Direct runtime archives
         run: python3 scripts/test-direct-build.py
       - name: Test DSH startup path cache

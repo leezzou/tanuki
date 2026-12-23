@@ -155,9 +155,9 @@ internal class NpmDependencyLocks(private val cache: NpmLockCache) {
 
 /** 预置锁来自官方 HTTPS registry，完整内容由 APK 中的摘要绑定，不向镜像索取校验值。 */
 internal object BundledDshLock {
-    const val VERSION = "0.2.1-rc.5"
-    const val INTEGRITY = "sha512-WkyJZv4zl9sCAxSzRctGm58m0rilGqwR6pniBiLOz5CPDfHfDuAUicg0AAazXI7oj/Cph6/cjNTncA/rpLTXpw=="
-    const val SHA256 = "f1167bea5a45cbd179edb630ef58f2b7aa8c9512b1aaab8268fbd180bc7c6bcb"
+    const val VERSION = "0.3.0-rc.4"
+    const val INTEGRITY = "sha512-oFCpk2UMNSwwVECCq7HIbOD7zwg7z9CXkaDKXhUd00AdsE7fG6WFd4P32AN+qmO+uwvloK5QqHMReu1823p37Q=="
+    const val SHA256 = "8291f5434f22499c29498e28645591f0709be737915ff1de1d1f4c33a294d595"
     const val ASSET = "dsh-locks/$VERSION.json"
 
     fun load(version: String, integrity: String, read: () -> ByteArray): ByteArray? {

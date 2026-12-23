@@ -2,7 +2,7 @@
 
 ## 运行路线
 
-普通 Android App 通过参数数组启动 APK `nativeLibraryDir` 中的 supervisor → Bionic PRoot → 静态 ELF loader → Ubuntu ARM64/glibc → Node.js/官方 DSH。不是把下载文件 chmod 后直接交给 Android `execve`，也不依赖 Mac 服务、Root、Termux App 或修改系统镜像。
+Android 宿主通过参数数组启动 APK `nativeLibraryDir` 中的 supervisor。正常本机 DSH 默认走 tawcroot，可选 Direct，兼容性检查失败自动回退到 PRoot。三种方式共用 Ubuntu ARM64、Node.js 和官方 DSH，详见[本机启动方式](RUNTIME-LAUNCH.md)。
 
 | 项目 | 当前实现/边界 |
 |---|---|
@@ -10,7 +10,7 @@
 | 历史运行环境 | Android14/API34 ARM64模拟器、SELinux Enforcing；未覆盖全部内核/真机 |
 | 原生构建 | NDK `27.2.12479018`、Android26 Bionic工具链；源码与补丁固定来源 |
 | 初始客体 | Ubuntu Base24.04.5 ARM64、glibc2.39；不启动客体内核/systemd/桌面 |
-| 初始工具 | Node24.22.2、pnpm11.28.5、官方 `@deepseek-ai/dsh@0.2.1-rc.5`，可选清单见组件指南 |
+| 初始工具 | Node 24.24.0、pnpm 11.28.5、官方 `@deepseek-ai/dsh@latest`，可选清单见组件指南 |
 | DSH | 正常 `web --no-open --host 127.0.0.1 --port 0`；安全模式 `rescue [--from-default-profile web]` + 独立最小 HOME/DSH_HOME；只采信官方就绪日志中的精确origin |
 | 认证 | 官方启动token→HTTP重定向→签名Cookie，不禁用认证或复制给独立浏览器 |
 

@@ -330,18 +330,18 @@ class RuntimeFailurePolicyTest {
     }
 
     @Test fun startArgumentsKeepOfficialWebAndUseRescueOnlyInSafeMode() {
-        val normal = policy.startArguments("0.2.1-rc.5", safe = false, rescueProfileExists = false)
+        val normal = policy.startArguments("0.3.0-rc.4", safe = false, rescueProfileExists = false)
         assertTrue(normal.contains("web"))
         assertFalse(normal.contains("rescue"))
         assertTrue(normal.contains("--host"))
         assertTrue(normal.contains("127.0.0.1"))
 
-        val firstSafe = policy.startArguments("0.2.1-rc.5", safe = true, rescueProfileExists = false)
+        val firstSafe = policy.startArguments("0.3.0-rc.4", safe = true, rescueProfileExists = false)
         assertTrue(firstSafe.contains("rescue"))
         assertTrue(firstSafe.contains("--from-default-profile"))
         assertTrue(firstSafe.contains("web"))
 
-        val existingSafe = policy.startArguments("0.2.1-rc.5", safe = true, rescueProfileExists = true)
+        val existingSafe = policy.startArguments("0.3.0-rc.4", safe = true, rescueProfileExists = true)
         assertTrue(existingSafe.contains("rescue"))
         assertFalse(existingSafe.contains("--from-default-profile"))
     }

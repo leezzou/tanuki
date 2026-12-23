@@ -44,30 +44,30 @@ class _PageMotion extends PageTransitionsBuilder {
 }
 
 ThemeData douyaTheme(Brightness brightness) {
+  // 中性色取自 Magpie v0.1.7100 的 app.css（MIT，Copyright (c) 2026 yetone）。
+  // 保留豆芽的操作色和选中语义，区分卡片外框与组内分隔线。
   final dark = brightness == Brightness.dark;
-  final canvas = dark ? const Color(0xff111416) : const Color(0xfff7f8fa);
-  final surface = dark ? const Color(0xff1b2023) : Colors.white;
-  final ink = dark ? const Color(0xffeef2f4) : const Color(0xff171c22);
-  final muted = dark ? const Color(0xffa9b3ba) : const Color(0xff636c77);
+  final canvas = dark ? const Color(0xff1a1a1e) : const Color(0xfff4f4f6);
+  final surface = dark ? const Color(0xff232327) : Colors.white;
+  final inset = dark ? const Color(0xff1f1f23) : const Color(0xfff9f9fb);
+  final pill = dark ? const Color(0xff2d2d33) : const Color(0xfff1f1f4);
+  final ink = dark ? const Color(0xffededf1) : const Color(0xff1c1c21);
+  final secondary = dark ? const Color(0xffb9b9c1) : const Color(0xff4b4b53);
+  final muted = dark ? const Color(0xff9c9ca6) : const Color(0xff68686f);
   final green = dark ? const Color(0xff79ddbb) : const Color(0xff09654e);
-  final line = dark ? const Color(0xff333b40) : const Color(0xffe2e6ea);
-  final tint = Color.alphaBlend(
-    green.withValues(alpha: dark ? .13 : .08),
-    surface,
-  );
+  final line = dark ? const Color(0xff333339) : const Color(0xffe3e3e8);
+  final hairline = dark ? const Color(0xff2c2c32) : const Color(0xffececf0);
+  final tint = dark ? const Color(0xff133d31) : const Color(0xffe3f5ed);
   final colors = ColorScheme.fromSeed(seedColor: green, brightness: brightness)
       .copyWith(
         surface: surface,
-        surfaceContainerLowest: canvas,
-        surfaceContainerLow: canvas,
-        surfaceContainer: Color.alphaBlend(
-          ink.withValues(alpha: .055),
-          surface,
-        ),
-        surfaceContainerHigh: surface,
-        surfaceContainerHighest: line,
+        surfaceContainerLowest: inset,
+        surfaceContainerLow: inset,
+        surfaceContainer: pill,
+        surfaceContainerHigh: pill,
+        surfaceContainerHighest: pill,
         onSurface: ink,
-        onSurfaceVariant: muted,
+        onSurfaceVariant: secondary,
         primary: green,
         onPrimary: dark ? const Color(0xff08372b) : Colors.white,
         primaryContainer: tint,
@@ -116,7 +116,8 @@ ThemeData douyaTheme(Brightness brightness) {
     ),
     listTileTheme: ListTileThemeData(
       titleTextStyle: body,
-      subtitleTextStyle: detail,
+      // 深色选中底上的辅助文字需用更亮的次级色。
+      subtitleTextStyle: dark ? detail.copyWith(color: secondary) : detail,
       shape: control,
       selectedTileColor: tint,
       selectedColor: green,
@@ -166,7 +167,7 @@ ThemeData douyaTheme(Brightness brightness) {
         borderRadius: control.borderRadius.resolve(TextDirection.ltr),
       ),
     ),
-    dividerTheme: DividerThemeData(color: line, thickness: 1, space: 1),
+    dividerTheme: DividerThemeData(color: hairline, thickness: 1, space: 1),
     snackBarTheme: const SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       shape: control,

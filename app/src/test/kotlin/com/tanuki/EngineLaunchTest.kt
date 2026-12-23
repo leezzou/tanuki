@@ -42,7 +42,7 @@ class EngineLaunchTest {
     @Test fun directPreservesGuestIdentityAndDoesNotInheritHostEnvironment() {
         val mounts = bindings + listOf("-b", "/private/home:/home/tanuki", "-b", "/private/dsh:/dsh-data",
             "-b", "/private/engines:/opt/engines", "-b", "/private/startup:/opt/tanuki-startup")
-        val entry = "/opt/engines/0.2.1-rc.5/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        val entry = "/opt/engines/0.3.0-rc.4/node_modules/@deepseek-ai/dsh/lib/bin.js"
         val args = listOf(node, "--require", "/opt/tanuki-startup/path-cache.cjs", entry,
             "web", "--no-open", "--host", "127.0.0.1", "--port", "0")
         fun direct(command: List<String>, binds: List<String> = mounts) = EngineLaunchPlan.create(
@@ -85,8 +85,9 @@ class EngineLaunchTest {
         assertNull(LaunchEnvironment(28, 34).restriction(EngineLaunchMode.DIRECT))
         assertNull(LaunchEnvironment(34, 28).restriction(EngineLaunchMode.DIRECT))
         assertNotNull(LaunchEnvironment(28, 28).restriction(EngineLaunchMode.TAWCROOT))
-        assertEquals(EngineLaunchMode.PROOT, EngineLaunchMode.restore("unknown"))
-        assertEquals(EngineLaunchMode.PROOT, EngineLaunchMode.restore(null))
+        assertEquals(EngineLaunchMode.TAWCROOT, EngineLaunchMode.restore("unknown"))
+        assertEquals(EngineLaunchMode.TAWCROOT, EngineLaunchMode.restore(null))
+        for (mode in EngineLaunchMode.entries) assertEquals(mode, EngineLaunchMode.restore(mode.name))
     }
 
     @Test fun onlyPreEndpointFailuresCanRestartAndNeverReplayCancelledWork() {

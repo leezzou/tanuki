@@ -1309,7 +1309,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
     }
     if (state.draft.sshOnly) {
         Text(
-            "只运行电脑上的外部 Agent，无需安装 DSH。请先在电脑上安装并登录所选 ACP 适配器，确保 SSH 登录后可直接运行。测试只检查 SSH 认证。",
+            "只运行电脑上的外部 Agent，无需安装 DSH。请先在电脑上安装并登录所选 官方 CLI，确保 SSH 登录后可直接运行。测试只检查 SSH 认证。",
             style = MaterialTheme.typography.bodySmall
         )
         return

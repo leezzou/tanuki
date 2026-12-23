@@ -192,7 +192,7 @@ internal class NpmPackageDownloads(private val manager: RuntimeManager) {
                 run("依赖缓存写入失败", listOf("/opt/node/bin/node", "$guest/.dsh-seed.cjs", "$guest/.dsh-plan.json", "$guest/.dsh-downloaded.json"), "seed")
                 check(Downloader.hash(lock) == lockHash) { "依赖锁在下载期间发生变化" }
                 manager.phase("离线安装 DSH 依赖", EnvironmentState.INSTALLING)
-                run("依赖离线安装失败", listOf("/opt/node/bin/npm", "ci", "--offline") + npmFlags())
+                run("依赖离线安装失败", listOf("/opt/node/bin/npm", "ci", "--offline", "--ignore-scripts") + npmFlags())
                 check(Downloader.hash(lock) == lockHash) { "离线安装修改了依赖锁" }
                 verifyTop(lock, version, expectedIntegrity)
                 // npm may silently omit failing optional packages; verify the selected graph too.

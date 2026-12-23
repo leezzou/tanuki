@@ -144,7 +144,13 @@ def runtime_layout(archive: zipfile.ZipFile, version: str | None, code: int | No
         else:
             libraries += (AOT_LIB,)
     if code is not None and code >= 28:
-        assets += ("assets/direct.cjs", "assets/acp/setup.cjs")
+        assets += ("assets/direct.cjs",)
+        if code >= 30:
+            assets += tuple("assets/cli/" + name for name in ("setup.cjs", "bridge.cjs", "codex-login.cjs", "interactive.cjs"))
+            if any(name.startswith("assets/acp/") for name in entries):
+                fail("新版安装包不能包含已移除的 ACP 适配器")
+        else:
+            assets += ("assets/acp/setup.cjs",)
         assets += tuple("assets/direct-arm64/" + name for name in (
             "ld-linux-aarch64.so.1", "libc.so.6", "libdl.so.2", "libm.so.6", "libpthread.so.0",
             "libresolv.so.2", "librt.so.1", "libutil.so.1"))

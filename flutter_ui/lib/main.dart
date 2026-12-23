@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 // Markdown 和终端依赖 SDK 版 Material 的主题与本地化类型。
 // ignore: deprecated_member_use
@@ -13,6 +14,12 @@ part 'conversation.dart';
 part 'composer.dart';
 part 'call.dart';
 part 'agents.dart';
+part 'hub.dart';
+part 'account.dart';
+part 'bindings.dart';
+part 'routes.dart';
+part 'extensions.dart';
+part 'setup.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,6 +49,9 @@ class DouyaApp extends StatelessWidget {
       child: child,
       builder: (context, content) => MediaQuery(
         data: MediaQuery.of(context).copyWith(
+          disableAnimations:
+              MediaQuery.disableAnimationsOf(context) ||
+              chat.flag('reduceMotion'),
           padding: EdgeInsets.zero,
           viewInsets: EdgeInsets.zero,
           viewPadding: EdgeInsets.zero,
@@ -49,7 +59,11 @@ class DouyaApp extends StatelessWidget {
         child: Theme(
           data: chat.has('customTheme')
               ? (chat.has('dark') ? _dark : _light)
-              : Theme.of(context),
+              : switch (chat.text('theme')) {
+                  'dark' => _dark,
+                  'light' => _light,
+                  _ => Theme.of(context),
+                },
           child: Builder(
             builder: (context) {
               final theme = Theme.of(context);
@@ -139,14 +153,24 @@ class Workbench extends StatefulWidget {
 }
 
 class _WorkbenchState extends State<Workbench> {
-  final _scaffold = GlobalKey<ScaffoldState>();
+  GlobalKey<ScaffoldState> get _scaffold => chat.home;
   ChatModel get chat => widget.chat;
 
   void _open(String method) {
     FocusManager.instance.primaryFocus?.unfocus();
     if (method == 'agents' ||
-        (method == 'create' && chat.has('sshOnly') && !chat.has('acp'))) {
+        (method == 'create' && chat.has('sshOnly') && !chat.has('cli'))) {
       chooseAgent(context, chat);
+    } else if (method == 'settings') {
+      showDouyaSettings(context, chat);
+    } else if (method == 'workspace') {
+      showDouyaWorkspace(context, chat);
+    } else if (method == 'runtime') {
+      _pushHub(context, _RuntimePage(chat));
+    } else if (method == 'accounts') {
+      showAccounts(context, chat);
+    } else if (method == 'extensions') {
+      showExtensions(context, chat);
     } else if (method == 'licenses') {
       showLicensePage(
         context: context,
@@ -184,9 +208,10 @@ class _WorkbenchState extends State<Workbench> {
   Future<void> _menu() async {
     final source = chat.id;
     final available = source.isNotEmpty;
-    final nativeDsh = chat.has('online') && !chat.has('acp');
+    final nativeDsh = chat.has('online') && !chat.has('cli');
     final quick = [
       ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
+      ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
       ('hosts', Icons.dns_outlined, '远程主机'),
       ('peers', Icons.groups_outlined, '并行协作'),
       if (available && nativeDsh) ('terminal', Icons.terminal_rounded, '终端'),
@@ -196,7 +221,7 @@ class _WorkbenchState extends State<Workbench> {
       _browser,
       ('phone', Icons.phone_android_rounded, '手机协助'),
       ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
-      if (!chat.has('sshOnly') || chat.has('acp'))
+      if (!chat.has('sshOnly') || chat.has('cli'))
         ('refresh', Icons.refresh_rounded, '重新连接'),
     ];
     final result = await showModalBottomSheet<String>(
@@ -216,6 +241,8 @@ class _WorkbenchState extends State<Workbench> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text('对话工具', style: theme.textTheme.titleLarge),
+                if (!chat.flag('simple'))
+                  Text(_hostLabel(chat), style: theme.textTheme.bodySmall),
                 const SizedBox(height: 16),
                 LayoutBuilder(
                   builder: (context, bounds) {
@@ -239,7 +266,9 @@ class _WorkbenchState extends State<Workbench> {
                 ),
                 const SizedBox(height: 12),
                 for (final (id, icon, label) in [
-                  if (nativeDsh) ('manage', Icons.tune_rounded, '模型、插件与会话'),
+                  if (nativeDsh) ('manage', Icons.tune_rounded, '模型与会话'),
+                  ('extensions', Icons.extension_outlined, 'MCP 与技能'),
+                  ('settings', Icons.settings_outlined, '设置'),
                   ('licenses', Icons.description_outlined, '开源许可'),
                 ])
                   ListTile(
@@ -263,7 +292,7 @@ class _WorkbenchState extends State<Workbench> {
     final viewport = MediaQuery.sizeOf(context);
     // 侧栏只占用宽屏空间，手机上通过左上角或从屏幕边缘滑动打开。
     final wide = viewport.width >= 840;
-    final headerHeight = math.min(56.0, viewport.height * .35);
+    final headerHeight = math.min(56.0, viewport.height * .30);
     return ListenableBuilder(
       listenable: chat,
       builder: (context, _) {
@@ -271,14 +300,42 @@ class _WorkbenchState extends State<Workbench> {
         if (!chat.hasFrame) {
           return const Scaffold(body: Center(child: _Sprout(size: 52)));
         }
+        if (chat.flag('needsGuide')) return DouyaSetup(chat: chat);
         final id = chat.id;
+        // 模型入口独立于输入区滚动和消息列表。键盘压缩窗口时连续收紧间距，
+        // 避免换行草稿、补全列表把账号与模型选择挤出视口。
+        final issue = chat.text('modelIssue').trim();
+        final toolsHeight = math.min(44.0, viewport.height * .22);
+        final issueHeight = issue.isEmpty
+            ? 0.0
+            : (viewport.height - 200).clamp(0.0, 24.0);
+        final progressHeight = math.min(2.0, viewport.height * .05);
+        final remaining =
+            viewport.height -
+            headerHeight -
+            progressHeight -
+            toolsHeight -
+            issueHeight;
+        final access = ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 820),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: viewport.width < 300 ? 8 : 16,
+            ),
+            child: _ModelActions(
+              chat: chat,
+              height: toolsHeight,
+              issueHeight: issueHeight,
+            ),
+          ),
+        );
         final drawer = _Sessions(
           chat: chat,
           wide: wide,
-          onCreate: () {
-            // 选择器的回调依赖主页，不能依赖收起后就销毁的抽屉。
+          onOpen: (method) {
+            // 新页面由主页打开，避免回调依赖已收起的抽屉。
             if (!wide) _scaffold.currentState?.closeDrawer();
-            _open('create');
+            _open(method);
           },
         );
         final agent = chat.text('agent');
@@ -334,17 +391,19 @@ class _WorkbenchState extends State<Workbench> {
                                 ),
                               ),
                             ),
-                            if (id.isNotEmpty && viewport.width >= 365)
+                            if (!chat.flag('simple') &&
+                                id.isNotEmpty &&
+                                viewport.width >= 365)
                               IconButton(
-                                tooltip: chat.has('acp') ? '并行协作' : '终端',
+                                tooltip: chat.has('cli') ? '并行协作' : '终端',
                                 icon: Icon(
-                                  chat.has('acp')
+                                  chat.has('cli')
                                       ? Icons.groups_outlined
                                       : Icons.terminal_rounded,
                                   size: 21,
                                 ),
                                 onPressed: () => _open(
-                                  chat.has('acp') ? 'peers' : 'terminal',
+                                  chat.has('cli') ? 'peers' : 'terminal',
                                 ),
                               ),
                             if (viewport.width >= 280)
@@ -365,11 +424,12 @@ class _WorkbenchState extends State<Workbench> {
                       ),
                     ),
                     SizedBox(
-                      height: math.min(2.0, viewport.height * .05),
+                      height: progressHeight,
                       child: chat.has('loading') || chat.has('creating')
                           ? const LinearProgressIndicator()
                           : null,
                     ),
+                    if (id.isEmpty) access,
                     Expanded(
                       child: Center(
                         child: ConstrainedBox(
@@ -385,14 +445,16 @@ class _WorkbenchState extends State<Workbench> {
                         ),
                       ),
                     ),
-                    if (id.isNotEmpty)
+                    if (id.isNotEmpty) ...[
+                      access,
                       ConstrainedBox(
                         constraints: BoxConstraints(
                           maxWidth: 820,
-                          maxHeight: viewport.height * .56,
+                          maxHeight: math.min(viewport.height * .56, remaining),
                         ),
                         child: Composer(chat: chat, open: _open),
                       ),
+                    ],
                   ],
                 ),
               ),
@@ -543,11 +605,11 @@ class _SessionSelector extends StatelessWidget {
 class _Sessions extends StatefulWidget {
   final ChatModel chat;
   final bool wide;
-  final VoidCallback onCreate;
+  final ValueChanged<String> onOpen;
   const _Sessions({
     required this.chat,
     required this.wide,
-    required this.onCreate,
+    required this.onOpen,
   });
   @override
   State<_Sessions> createState() => _SessionsState();
@@ -657,7 +719,9 @@ class _SessionsState extends State<_Sessions> {
               ),
               IconButton.filled(
                 tooltip: '新对话',
-                onPressed: chat.has('creating') ? null : widget.onCreate,
+                onPressed: chat.has('creating')
+                    ? null
+                    : () => widget.onOpen('create'),
                 icon: const Icon(Icons.edit_square, size: 20),
               ),
             ],
@@ -671,7 +735,7 @@ class _SessionsState extends State<_Sessions> {
                   child: _Shortcut(
                     icon,
                     label,
-                    () => pick(method),
+                    () => widget.onOpen(method),
                     compact: true,
                   ),
                 ),
@@ -737,6 +801,19 @@ class _SessionsState extends State<_Sessions> {
                       itemCount: list.length,
                       itemBuilder: (context, i) {
                         final item = list[i];
+                        final archived = item['archived'] == true;
+                        final external = archived || item['external'] == true;
+                        final detail = [
+                          if (item['loading'] == true)
+                            '正在启动'
+                          else if (archived)
+                            '已归档 · 点按继续'
+                          else if (item['pending'] == true)
+                            '待授权'
+                          else if (item['running'] == true)
+                            '运行中',
+                          if (item['cwd'] != null) item['cwd'],
+                        ].join(' · ');
                         return ListTile(
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
@@ -748,30 +825,33 @@ class _SessionsState extends State<_Sessions> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          subtitle: item['cwd'] == null
+                          subtitle: detail.isEmpty
                               ? null
                               : Text(
-                                  (item['pending'] == true
-                                          ? '待授权 · '
-                                          : item['running'] == true
-                                          ? '运行中 · '
-                                          : '') +
-                                      item['cwd'],
+                                  detail,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
-                          trailing: item['external'] == true
+                          trailing: external
                               ? IconButton(
-                                  tooltip: '关闭会话',
-                                  icon: const Icon(Icons.close, size: 18),
+                                  tooltip: archived ? '删除归档' : '结束会话',
+                                  icon: Icon(
+                                    archived
+                                        ? Icons.delete_outline_rounded
+                                        : Icons.close,
+                                    size: 20,
+                                  ),
                                   onPressed: () =>
                                       closeExternal(context, chat, item),
                                 )
                               : item['running'] == true
                               ? Icon(Icons.graphic_eq, color: colors.primary)
                               : null,
-                          onTap: () => pick('select', {'target': item['id']}),
-                          onLongPress: () => rename(item),
+                          onTap: () => pick(
+                            archived ? 'resumeAgent' : 'select',
+                            {'target': item['id']},
+                          ),
+                          onLongPress: archived ? null : () => rename(item),
                         );
                       },
                     ),

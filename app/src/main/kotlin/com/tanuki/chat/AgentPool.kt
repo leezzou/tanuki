@@ -1,18 +1,30 @@
 package com.tanuki.chat
 
-import com.tanuki.agents.AcpSession
+import com.tanuki.agents.CliSession
 import com.tanuki.runtime.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import java.io.Closeable
 import java.util.UUID
+import org.json.JSONObject
 
 internal typealias Frame = Map<String, Any?>
 
-/** 每个适配器独享进程、对话、通知与授权请求。只在主线程修改界面投影。 */
-internal class AgentThread(val program: AgentProgram) {
-    val id = "acp-" + UUID.randomUUID()
+internal fun RuntimeManager.rotateLogin(program: AgentProgram) {
+    context.getSharedPreferences("douya-login", 0).edit().putString(program.name, UUID.randomUUID().toString()).apply()
+}
+
+// 自定义地址使用独立 HOME，不依赖默认 CLI 登录。凭据变化仍由配置自身的版本隔离。
+internal fun cliRoute(binding: String, config: JSONObject, login: String?) =
+    if (config.optString("baseUrl").isNotEmpty()) binding else "$binding|${login.orEmpty()}"
+
+/** 每个 CLI 独享进程、对话和通知。只在主线程修改界面投影。 */
+internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + UUID.randomUUID()) {
+    var continuation = ""
+    var route = ""
+    var activeModel = ""
+    val archived get() = !live && !loading && !emptyFailure()
     var title = program.title
     var live = false
     var loading = true
@@ -26,8 +38,7 @@ internal class AgentThread(val program: AgentProgram) {
     private var seq = 0
     val history = ArrayList<Frame>()
     val stream = StringBuilder()
-    val permissions = linkedMapOf<String, Frame>()
-    @Volatile var session: AcpSession? = null
+    @Volatile var session: CliSession? = null
     var job: Job? = null
 
     fun emptyFailure() = !loading && !live && history.isEmpty() && draft.isEmpty() && error.isNotEmpty()
@@ -71,22 +82,21 @@ internal class AgentThread(val program: AgentProgram) {
                     append(mapOf("call" to call, "steps" to listOf(step)))
                 }
             }
-            "permission" -> permissions[event["request"] as String] = event
+            "session" -> continuation = event["id"] as String
             "done", "error" -> {
                 commit()
                 running = false
-                permissions.clear()
                 if (event["type"] == "error") error = event["message"] as? String ?: "Agent 未完成本轮"
                 if (event["reason"] != "cancelled") response++
             }
         }
     }
     fun frame() = mapOf(
-        "id" to id, "title" to title, "agent" to program.title, "acp" to true,
+        "id" to id, "title" to title, "agent" to program.title, "cli" to true, "archived" to archived,
+        "program" to program.name, "currentModel" to activeModel,
         "live" to live, "loading" to loading, "running" to running, "attempt" to attempt,
         "draft" to draft, "edit" to edit, "stream" to stream.toString(), "history" to history.toList(),
-        "approval" to if (permissions.isEmpty()) "" else "待确认 · ${permissions.size} 项",
-        "permission" to permissions.values.firstOrNull(), "error" to error
+        "approval" to "", "error" to error
     )
 }
 
@@ -100,11 +110,38 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
     val threads get() = all.values
     fun changed() { changes.value++ }
 
+    private val files = AgentFiles(runtime.context)
+    private val vault = AndroidKeystoreVault(files, "douya.cli.v1")
+    val accounts = AccountProfiles(vault)
+    private val archive = AgentArchive(files, vault, if (remote) runtime.state.value.remote.let {
+        "ssh:${it.agentScope}:${it.fingerprint}"
+    } else "phone")
+    init {
+        scope.launch {
+            val saved = withContext(agentStorageIo) { archive.load() }
+            saved.forEach { all.putIfAbsent(it.id, it) }
+            changed()
+        }
+    }
+
+    fun save(thread: AgentThread) {
+        if (all[thread.id] !== thread) return
+        val write = if (thread.history.isEmpty() && thread.draft.isBlank()) {
+            { archive.delete(thread.id) }
+        } else archive.snapshot(thread)
+        runtime.scope.launch(agentStorageIo) {
+            try { write() } catch (_: Exception) {
+                withContext(Dispatchers.Main) { thread.error = "未能保存本次历史"; changed() }
+            }
+        }
+    }
+    var codexDeviceCode = ""
+        private set
     var codexLogin = "idle"
         private set
     private var loginJob: Job? = null
 
-    fun loginCodex(activity: androidx.activity.ComponentActivity) {
+    fun loginCodex() {
         check(runtime.state.value.remote.usingPhone)
         check(!remote && loginJob == null && setup.active == null)
         check(all.values.none { it.program == AgentProgram.CODEX && (it.loading || it.live) })
@@ -118,12 +155,17 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 login.cancel()
             }
             try {
-                withTimeout(300_000) {
-                    authenticateCodex(runtime::openCodexLogin) { url ->
-                        check(!activity.isFinishing && !activity.isDestroyed && runtime.state.value.remote.usingPhone)
-                        activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                            .addCategory(android.content.Intent.CATEGORY_BROWSABLE))
+                withTimeout(900_000) {
+                    var rotated = false
+                    authenticateCodex(runtime::openCodexLogin) { code ->
+                        check(runtime.state.value.remote.usingPhone)
+                        // 拿到租约并确认已安装后才可能展示设备码。展示前隔离归档，覆盖授权期间应用退出的情况。
+                        runtime.rotateLogin(AgentProgram.CODEX)
+                        rotated = true
+                        codexDeviceCode = code
+                        changed()
                     }
+                    if (!rotated) runtime.rotateLogin(AgentProgram.CODEX)
                 }
                 codexLogin = "success"
             } catch (_: TimeoutCancellationException) {
@@ -135,6 +177,7 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 codexLogin = "failed"
             } finally {
                 watchHost.cancel()
+                codexDeviceCode = ""
                 loginJob = null
                 changed()
             }
@@ -161,27 +204,58 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
     fun start(program: AgentProgram, initialDraft: String = "") {
         check(setup.active != program)
         all.values.filter { it.emptyFailure() }.forEach(::remove)
-        check(all.size < 5) { "请先关闭一个外部会话" }
+        check(all.values.count { it.live || it.loading } < 5) { "请先关闭一个外部会话" }
         val thread = AgentThread(program).apply { draft = initialDraft }
         all[thread.id] = thread
+        connect(thread)
+    }
+
+    fun connect(thread: AgentThread) {
+        val program = thread.program
+        check(all[thread.id] === thread && !thread.live && thread.job?.isActive != true && setup.active != program)
+        check(all.values.count { it !== thread && (it.live || it.loading) } < 5)
+        thread.loading = true
+        thread.error = ""
         select(thread.id)
+        val history = thread.history.toList()
+        val previous = thread.route
+        val sessionId = thread.continuation
         thread.job = scope.launch(Dispatchers.IO) {
             var failure: String? = null
             try {
+                val (route, config) = if (remote) "ssh" to JSONObject() else withContext(agentStorageIo) {
+                    val (binding, settings) = accounts.connection(program)
+                    val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
+                    cliRoute(binding, settings, login) to settings
+                }
+                if (previous.isNotEmpty() && previous != route) {
+                    failure = "登录或渠道已变更，历史仅供查看。请新建对话"
+                    return@launch
+                }
+                if (sessionId.isNotBlank()) config.put("sessionId", sessionId)
+                if (history.isNotEmpty()) config.put("history", AgentArchive.transcript(history, 30000))
+                withContext(Dispatchers.Main) {
+                    thread.route = route
+                    thread.activeModel = config.optString("model")
+                }
                 runtime.openProgram(program, connectionId).use { pipe ->
                     ensureActive()
-                    AcpSession(program, pipe, connectionId != null) { event ->
-                        scope.launch { thread.update(event); changed() }
+                    CliSession(program, pipe, connectionId != null) { event ->
+                        withContext(Dispatchers.Main) {
+                            thread.update(event)
+                            if (event["type"] in setOf("done", "error")) save(thread)
+                            changed()
+                        }
                     }.use { session ->
                         thread.session = session
-                        session.run()
+                        session.run(config)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AgentBusy) {
                 failure = e.message
-            } catch (e: AcpSession.Failure) {
+            } catch (e: CliSession.Failure) {
                 failure = e.message
             } catch (_: Exception) {
                 // 外部程序报错可能包含环境变量、登录链接或主机路径，只展示固定提示。
@@ -189,9 +263,10 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     thread.loading = false
                     thread.session = null
+                    thread.stream.clear()
                     thread.running = false
-                    thread.permissions.clear()
-                    thread.error = if (thread.live) "Agent 进程已断开，可新建对话重新连接"
+                    thread.error = if (thread.job?.isCancelled == true) ""
+                        else if (thread.live) "进程已断开，可点按继续对话"
                         else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
                     thread.live = false
                     changed()
@@ -206,10 +281,10 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
         check(thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
         thread.begin(text)
         if (clearDraft && thread.draft == message) thread.draft = ""
-        changed()
-        return scope.launch {
+        save(thread)
+        val sending = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                withContext(Dispatchers.IO) { session.prompt(text) }
+                session.prompt(text)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 thread.running = false
@@ -218,25 +293,32 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 changed()
             }
         }
+        changed()
+        return sending
     }
     suspend fun cancel(thread: AgentThread) {
-        withContext(Dispatchers.IO) { thread.session?.cancel() }
+        thread.session?.cancel()
     }
-    suspend fun answer(thread: AgentThread, request: String, option: String?) {
-        check(thread.permissions.containsKey(request)) { "授权已过期" }
-        withContext(Dispatchers.IO) { thread.session?.permission(request, option) }
-        thread.permissions.remove(request)
+    fun archive(thread: AgentThread) {
+        check(!thread.running)
+        save(thread)
+        thread.job?.cancel()
+        // 关闭后立即腾出会话名额，避免满五个会话时切换模型被旧进程阻挡。
+        thread.live = false
+        thread.loading = false
+        if (current === thread) select(null)
+        if (thread.history.isEmpty() && thread.draft.isEmpty()) remove(thread)
         changed()
     }
     fun remove(thread: AgentThread) {
         if (current === thread) current = null
         all.remove(thread.id)
         thread.job?.cancel()
-        runtime.scope.launch(Dispatchers.IO) { thread.session?.close() }
+        runtime.scope.launch(agentStorageIo) { archive.delete(thread.id) }
         changed()
     }
     override fun close() {
-        all.values.toList().forEach(::remove)
+        all.values.filter { it.live || it.running || it.draft.isNotEmpty() || it.history.isEmpty() }.forEach(::save)
         scope.cancel()
     }
 }

@@ -378,6 +378,13 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                             "files" -> navigate(2)
                             "openBrowser" -> navigate(3)
                             "settings" -> openSettings()
+                            "storage" -> openStorageSettings()
+                            "maintenance" -> openSection("组件维护与诊断")
+                            "notifications" -> openSection("通知与后台")
+                            "appearance" -> openSection("外观与语言")
+                            "appUpdate" -> openSection("应用更新")
+                            "browserPrefs" -> openSection("浏览器设置")
+                            "diagnostics" -> openSection("关于与诊断")
                         }
                     }
                     2 -> pageStates.SaveableStateProvider("files") {
@@ -595,6 +602,10 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             Caption("解析、校验与安装无法准确估算总量；上方显示耗时和当前进展。")
         }
         DshUpdateStatus(model.dshUpdateCheck, c.checkDshUpdate)
+        if (s.update == UpdateState.AVAILABLE && s.service == ServiceState.RUNNING && s.candidate.isNotBlank()) {
+            Caption("DSH ${s.candidate} 已发布。本机停止且没有任务后自动升级。")
+            TextButton(onClick = { c.command("STOP") }) { Text("确认任务已完成并停止服务") }
+        }
         SourceSpeedControls("DSH 依赖",model.npmSources.map { ComponentSourceOption(it.id,it.title,it.detail) },model.npmSelection.id,
             model.npmSpeed,actionsEnabled,!s.tanukiBusy && !model.ubuntuSpeed.running && !model.nodeSpeed.running,
             {c.testNpmSources(selected?.version ?: RuntimeManager.DSH)},c.cancelNpmSourceTests,c.selectNpmSource,

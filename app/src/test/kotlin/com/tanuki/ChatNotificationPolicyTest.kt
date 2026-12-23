@@ -27,7 +27,7 @@ class ChatNotificationPolicyTest {
         type: ChatEventType = ChatEventType.TURN_COMPLETED,
         session: String = "session-1",
         eventId: String = "turn-1",
-        version: String = "0.2.1-rc.5",
+        version: String = "0.3.0-rc.4",
     ) = ChatEvent(type, session, eventId, version)
 
     @Test fun invalidSessionNeverReachesAndroidAndDeduplicationIsPerHost() {

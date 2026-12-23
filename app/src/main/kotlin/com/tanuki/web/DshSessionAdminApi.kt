@@ -91,7 +91,7 @@ data class DshCommand(
 )
 
 /**
- * 官方 DSH `0.2.1-rc.5` 非聊天一元 Remote 的纯协议解析。
+ * 官方 DSH `0.3.0-rc.4` 非聊天一元 Remote 的纯协议解析。
  *
  * 只接受官方信封 `server-response`，业务错误只保留短错误码；会话标题、片段、
  * 模型与技能字段都来自响应本身，不生成占位会话或本地索引。
@@ -438,7 +438,7 @@ class DshSessionAdminClient(private val transport: DshAdminTransport) : DshSessi
     }
 
     override suspend fun models(): Result<DshModelCatalog> = withContext(Dispatchers.IO) {
-        runCatching { DshSessionAdminProtocol.parseModelCatalog(call("session/modelCatalog", JSONObject())) }
+        runCatching { DshSessionAdminProtocol.parseModelCatalog(call("models/catalog", JSONObject())) }
     }
 
     override suspend fun selectModel(sessionId: String, selection: DshModelSelection): Result<DshModelSelection> =

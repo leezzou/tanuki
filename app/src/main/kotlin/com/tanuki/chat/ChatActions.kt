@@ -124,7 +124,8 @@ internal class ChatActions(
         require(str("id") == id)
         when (call.method) {
             "phone" -> activity.startActivity(Intent(activity, PhoneControlActivity::class.java))
-            "workspace", "files", "openBrowser", "settings" -> navigate(call.method)
+            "workspace", "files", "openBrowser", "settings", "storage", "maintenance", "notifications",
+            "appearance", "appUpdate", "browserPrefs", "diagnostics" -> navigate(call.method)
             "hosts" -> hosts()
             "browser" -> browser()
             "link" -> {
@@ -133,7 +134,12 @@ internal class ChatActions(
                 require(uri.scheme in setOf("https", "http") && uri.host != null && uri.userInfo == null)
                 link(url)
             }
-            "loginCodex" -> agents.loginCodex(activity)
+            "loginCodex" -> agents.loginCodex()
+            "openCodexDevice" -> {
+                check(!agents.remote && agents.codexLogin == "pending" && agents.codexDeviceCode.isNotEmpty())
+                activity.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(CODEX_DEVICE_URL))
+                    .addCategory(Intent.CATEGORY_BROWSABLE))
+            }
             "cancelCodexLogin" -> agents.cancelCodexLogin()
             "start" -> if (!online && !sshOnly) start()
             "call" -> { require(id.isNotBlank()); voice.request(); requestVoice() }
@@ -158,7 +164,8 @@ internal class ChatActions(
                 threads.forEach { agents.send(it, prompt, clearDraft = false) }
             }
             "closeAgent" -> agents.remove(agents.threads.single { it.id == str("target") })
-            "permission" -> agents.answer(requireNotNull(agent), str("request"), call.argument<String>("option"))
+            "resumeAgent" -> agents.connect(agents.threads.single { it.id == str("target") })
+            "archiveAgent" -> agents.archive(agents.threads.single { it.id == str("target") })
             "select" -> {
                 val target = str("target")
                 if (agents.threads.any { it.id == target }) agents.select(target)
@@ -174,7 +181,7 @@ internal class ChatActions(
                 val title = str("title").trim()
                 require(title.length in 1..100)
                 val thread = agents.threads.find { it.id == target }
-                if (thread != null) { thread.title = title; agents.changed() }
+                if (thread != null) { thread.title = title; agents.save(thread); agents.changed() }
                 else {
                     require(online && s.sessions.any { it.id == target })
                     dsh.renameSession(target, title, fromList = true).getOrThrow()
@@ -206,11 +213,7 @@ internal class ChatActions(
             }
             "stop" -> if (agent != null) agents.cancel(agent) else composer.requestStop()
             "refresh" -> when {
-                agent != null && !agent.live && !agent.loading -> {
-                    // 重新连接会创建新的 ACP 上下文。仅清除从未建立、无消息也无草稿的占位。
-                    if (agent.history.isEmpty() && agent.draft.isEmpty()) agents.remove(agent)
-                    agents.start(agent.program, agent.draft)
-                }
+                agent != null && !agent.live && !agent.loading -> agents.connect(agent)
                 agent != null -> { agent.error = ""; agents.changed() }
                 !online -> start()
                 id.isEmpty() -> dsh.refresh()

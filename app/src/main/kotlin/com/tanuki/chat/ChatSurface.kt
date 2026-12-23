@@ -33,7 +33,8 @@ internal fun ChatSurface(
     composer: DshComposerController, approval: DshApprovalController, agents: AgentPool,
     modifier: Modifier, host: String, online: Boolean, sshOnly: Boolean, installed: Boolean, busy: Boolean, agentReady: Boolean,
     onBrowser: () -> Unit, onLink: (String) -> Unit, onHosts: () -> Unit,
-    onStart: () -> Unit, onNavigate: (String) -> Unit = {}
+    onStart: () -> Unit, onNavigate: (String) -> Unit = {},
+    hub: WorkspaceHub? = null, overview: Frame = emptyMap(), onHubCommand: (String) -> Unit = {}
 ) = key(transport, agents) {
     val engine = remember { FlutterEngine(activity, null, false) }
     val view = remember { FlutterView(activity, FlutterTextureView(activity)) }
@@ -45,6 +46,9 @@ internal fun ChatSurface(
     val version by agents.changes.collectAsState()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
+    LaunchedEffect(hub, s.selectedId, online, thread == null) {
+        if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online })
+    }
     var ready by remember { mutableStateOf(false) }
     var edit by remember(s.selectedId) { mutableIntStateOf(0) }
     var showApproval by remember(id) { mutableStateOf(false) }
@@ -94,6 +98,8 @@ internal fun ChatSurface(
         onBrowser, onLink, onHosts, onStart, onNavigate
     ))
 
+    val hubCommand by rememberUpdatedState(onHubCommand)
+    val connected by rememberUpdatedState(online)
     val delta = remember { ChatDeltas() }
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
     val history = remember(s.messages, s.tools) { chatHistory(s) }
@@ -101,14 +107,15 @@ internal fun ChatSurface(
         agents.threads.map {
             mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title,
                 "external" to true, "live" to it.live, "preview" to it.latest.take(180).ifBlank { null },
-                "running" to it.running, "pending" to it.permissions.isNotEmpty())
+                "running" to it.running, "pending" to false, "archived" to it.archived, "loading" to it.loading)
         } + s.sessions.map {
             mapOf("id" to it.id, "title" to it.displayTitle, "cwd" to it.cwd, "running" to it.running)
         }
     }
-    val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + mapOf(
+    val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + overview +
+        (if (thread == null) hub?.modelFrame().orEmpty() else emptyMap()) + mapOf(
         "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
-        "remote" to agents.remote, "codexLogin" to agents.codexLogin,
+        "remote" to agents.remote, "codexDeviceCode" to agents.codexDeviceCode, "codexLogin" to agents.codexLogin,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
@@ -121,14 +128,22 @@ internal fun ChatSurface(
     DisposableEffect(engine) {
         val platform = PlatformPlugin(activity, engine.platformChannel)
         val tools = ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
+        val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
+            engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
             if (call.method == "ready") {
                 ready = true
                 result.success(null)
             } else scope.launch {
                 try {
-                    actions.dispatch(call)
-                    result.success(null)
+                    if (call.method.startsWith("hub")) {
+                        val selected = controller.state.value.selectedId
+                        require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
+                        result.success(checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand))
+                    } else {
+                        actions.dispatch(call)
+                        result.success(null)
+                    }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
                     val message = when (call.method) {
@@ -136,7 +151,9 @@ internal fun ChatSurface(
                         "checkAgent", "installAgent" -> "请等待其他操作完成，并关闭要安装的 Agent 会话"
                         "agent", "create" -> "无法新建，请检查环境或关闭闲置的 Agent 会话"
                         "link" -> "无法在浏览器中打开这个链接"
-                        "permission" -> "本次授权已失效"
+                        "hubModels", "hubSavedModels" -> "无法获取模型，请检查地址、协议和密钥"
+                        "hubSave" -> "保存失败，请检查名称和模型 ID。更换地址或供应商需重新输入密钥"
+                        "hubApplyDsh", "hubRemoveDsh" -> "未能同步，请打开本机 DSH 对话并检查渠道设置"
                         else -> "操作未完成，请检查当前会话与连接"
                     }
                     result.error("chat", message, null)
@@ -179,6 +196,7 @@ internal fun ChatSurface(
             back.release()
             activity.lifecycle.removeObserver(observer)
             channel.setMethodCallHandler(null)
+            login?.close()
             tools.close()
             platform.destroy()
             view.detachFromFlutterEngine()

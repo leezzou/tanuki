@@ -63,6 +63,7 @@ class _TerminalPageState extends State<TerminalPage> {
   String? ticket;
   int epoch = 0;
   bool writable = false;
+  double fontSize = 13;
   bool responding = false;
   bool connecting = false;
   bool busy = false;
@@ -398,6 +399,10 @@ class _TerminalPageState extends State<TerminalPage> {
               enabled: !disabled,
               onSelected: (action) {
                 switch (action) {
+                  case 'larger':
+                    setState(() => fontSize++);
+                  case 'smaller':
+                    setState(() => fontSize--);
                   case 'rename':
                     rename();
                   case 'attach':
@@ -406,10 +411,21 @@ class _TerminalPageState extends State<TerminalPage> {
                     closeTerminal();
                 }
               },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'attach', child: Text('重新连接')),
-                PopupMenuItem(value: 'rename', child: Text('重命名')),
-                PopupMenuItem(value: 'close', child: Text('结束终端')),
+              tooltip: '终端选项',
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'attach', child: Text('重新连接')),
+                const PopupMenuItem(value: 'rename', child: Text('重命名')),
+                PopupMenuItem(
+                  value: 'larger',
+                  enabled: fontSize < 22,
+                  child: const Text('放大字号'),
+                ),
+                PopupMenuItem(
+                  value: 'smaller',
+                  enabled: fontSize > 10,
+                  child: const Text('缩小字号'),
+                ),
+                const PopupMenuItem(value: 'close', child: Text('结束终端')),
               ],
             ),
         ],
@@ -528,8 +544,8 @@ class _TerminalPageState extends State<TerminalPage> {
                         readOnly: !writable,
                         padding: const EdgeInsets.all(8),
                         keyboardType: TextInputType.visiblePassword,
-                        textStyle: const TerminalStyle(
-                          fontSize: 13,
+                        textStyle: TerminalStyle(
+                          fontSize: fontSize,
                           height: 1.24,
                         ),
                       ),
@@ -604,6 +620,10 @@ class _TerminalPageState extends State<TerminalPage> {
                       '↓': '\x1b[B',
                       '→': '\x1b[C',
                       'Enter': '\r',
+                      'Home': '\x1b[H',
+                      'End': '\x1b[F',
+                      'PgUp': '\x1b[5~',
+                      'PgDn': '\x1b[6~',
                     }.entries)
                       TextButton(
                         style: TextButton.styleFrom(

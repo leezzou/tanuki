@@ -153,10 +153,10 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             } finally { if(interrupted)Thread.currentThread().interrupt() }
         }
     }
-    /** 仅由 RuntimeManager 持有本机租约后调用。ACP 原始管道不进入 DSH 日志收集器。 */
+    /** 仅由 RuntimeManager 持有本机租约后调用。CLI 原始管道不进入 DSH 日志收集器。 */
     internal fun spawnAgent(program: List<String>, setup: AgentSetupRequest? = null): LocalAgentChild {
         val args = AgentProcess.checked(program)
-        val data = File(paths.runtime, "acp-data")
+        val data = File(paths.runtime, "cli-data")
         check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "Agent 数据目录被重定向" }
         val target = AgentProgram.entries.single { it.argv == args }
         require(setup == null || setup.program == target)
@@ -172,7 +172,7 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                         registered.countDown()
                     }
                 } catch (_: java.io.IOException) {
-                    // 进程退出会关闭流，适配器结果仅由调用方的 ACP 管道判定。
+                    // 进程退出会关闭流，适配器结果仅由调用方的 CLI 管道判定。
                 } finally {
                     registered.countDown()
                 }
@@ -277,7 +277,7 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                 put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
             }
         }
-        if (agent) return Child(spawn(pb), log, "ACP")
+        if (agent) return Child(spawn(pb), log, "CLI")
         log.append("launch $effectiveArgs root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
         return Child(spawn(pb), log, effectiveArgs.firstOrNull() ?: "child", launchMode)
     }

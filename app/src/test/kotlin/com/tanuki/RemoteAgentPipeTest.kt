@@ -10,8 +10,8 @@ import javax.crypto.KeyGenerator
 
 class RemoteAgentPipeTest {
     @Test fun onlyKnownProgramsMayReachSsh() {
-        assertEquals("export PATH=\"\$HOME/.local/share/douya-agents/GEMINI/current/node_modules/.bin:\$HOME/.local/bin:\$PATH\" && pwd -P && exec 'gemini' '--acp'", remoteAgentCommand(listOf("gemini","--acp")))
-        for (argv in listOf(listOf("sh"), listOf("gemini","--acp","; id"), listOf("codex-acp'"), emptyList())) {
+        assertEquals("export PATH=\"\$HOME/.local/share/douya-cli/GEMINI/current/node_modules/.bin:\$HOME/.local/bin:\$PATH\" && pwd -P && exec 'gemini'", remoteAgentCommand(listOf("gemini")))
+        for (argv in listOf(listOf("sh"), listOf("gemini","; id"), listOf("codex-acp'"), emptyList())) {
             assertTrue(runCatching { remoteAgentCommand(argv) }.isFailure)
         }
     }
@@ -43,7 +43,7 @@ class RemoteAgentPipeTest {
             val machine = RemoteHostMachine()
             var probes = 0
             val controller = RemoteHostController(store, transport, scope, machine, httpProbe = { probes++; true })
-            val argv = listOf("codex-acp")
+            val argv = listOf("codex")
             assertTrue(runCatching { controller.openAgent(argv, 17611) }.isFailure)
             controller.attempt(cfg, true)
             controller.confirmHostKeyNow()

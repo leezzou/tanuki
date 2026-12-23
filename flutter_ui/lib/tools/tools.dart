@@ -10,6 +10,7 @@ import 'package:xterm/xterm.dart';
 import '../style.dart';
 
 part 'terminal.dart';
+part 'login.dart';
 part 'team.dart';
 
 typedef _Row = Map<Object?, Object?>;

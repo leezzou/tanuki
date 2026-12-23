@@ -74,6 +74,22 @@ void main() {
     messenger.setMockMethodCallHandler(events, null);
   });
 
+  testWidgets('字号调整保留原终端和控制权，避免重复建立连接', (tester) async {
+    final terminal = await attach(tester);
+    final state = tester.state(find.byType(TerminalView));
+    final before = terminal.viewWidth;
+    calls.clear();
+    await tester.tap(find.byTooltip('终端选项'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('放大字号'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.state(find.byType(TerminalView)), same(state));
+    expect(terminal.viewWidth, lessThan(before));
+    expect(calls.where((c) => c.method == 'attach'), isEmpty);
+    expect(sizes, hasLength(1));
+  });
+
   testWidgets('键盘动画期间保持缓冲区尺寸，稳定后只重排、上报一次', (tester) async {
     final terminal = await attach(tester);
     final initial = terminal.viewHeight;

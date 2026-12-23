@@ -4,10 +4,27 @@ import com.tanuki.web.DshMessage
 import com.tanuki.web.DshMessageRole
 import com.tanuki.ui.DshNativeState
 import com.tanuki.runtime.AgentProgram
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class WorkbenchTest {
+    @Test fun loginChangeDoesNotInvalidateAnIsolatedCustomProvider() {
+        val isolated = JSONObject().put("baseUrl", "https://example.org/v1")
+        assertEquals(cliRoute("account", isolated, "login-a"), cliRoute("account", isolated, "login-b"))
+        assertNotEquals(cliRoute("account", isolated, "login-a"), cliRoute("other", isolated, "login-a"))
+        assertNotEquals(cliRoute("default", JSONObject(), "login-a"), cliRoute("default", JSONObject(), "login-b"))
+    }
+
+    @Test fun cliFrameReflectsOnlyItsActiveModel() {
+        val thread = AgentThread(AgentProgram.CODEX)
+        assertEquals("", thread.frame()["currentModel"])
+        thread.activeModel = "test/model"
+        assertEquals("test/model", thread.frame()["currentModel"])
+        assertEquals("CODEX", thread.frame()["program"])
+        assertEquals("", AgentThread(AgentProgram.CLAUDE).frame()["currentModel"])
+    }
+
     @Test fun assistantOutputStaysInItsOwnAgent() {
         val first = AgentThread(AgentProgram.CODEX)
         val second = AgentThread(AgentProgram.CLAUDE)
@@ -19,14 +36,12 @@ class WorkbenchTest {
         assertTrue(first.stream.isEmpty())
     }
 
-    @Test fun denialIsNeverSynthesizedAsAcceptance() {
-        val agent = AgentThread(AgentProgram.GEMINI)
-        agent.update(mapOf("type" to "permission", "request" to "7", "title" to "write",
-            "options" to listOf(mapOf("id" to "once", "kind" to "allow_once"))))
-        assertEquals("7", agent.permissions.keys.single())
-        agent.update(mapOf("type" to "done", "reason" to "cancelled"))
-        assertTrue(agent.permissions.isEmpty())
-        assertFalse(agent.running)
+    @Test fun archivesOnlyBoundedTextAndNoTools() {
+        val rows = AgentArchive.transcript(listOf(mapOf("text" to "older"), mapOf("call" to "sensitive"),
+            mapOf("user" to true, "text" to "new")), 3)
+        assertEquals(1, rows.length())
+        assertEquals("user", rows.getJSONObject(0).getString("role"))
+        assertEquals("new", rows.getJSONObject(0).getString("text"))
     }
 
     @Test fun pendingMessagesStayBelowHistory() {

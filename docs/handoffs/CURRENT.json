@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261223-1708-native-only.md",
-  "recordSha256": "e509b52fa41de7813ed8c4818ac6eb46ccff9429a172fcf56a538365b5e7d4e7",
-  "sourceFingerprint": "cf2f1c2a4b271b3e9d2d859302dde8e7a89e77da31ae5f76623258728b34673e",
-  "evidenceFingerprint": "2b7c5500a8532171d06c7c15a68a4e7b0e1d762c1eb607b89115c8c88551a190",
-  "fileCount": 990
+  "record": "docs/handoffs/20261223-1919-official-cli.md",
+  "recordSha256": "2bdf199231fd7ab120a0f57316c702fb484da007f1b32c09c6d9927f684c98f0",
+  "sourceFingerprint": "859bf9d27cbc9eff8805311399a61b91daeff42fe2305838335816ab2879c4c5",
+  "evidenceFingerprint": "f3d354d8bf9c7a952c9eb9c967ebf2bb491298c60d3d714549d5aa6ecac0faf9",
+  "fileCount": 1022
 }

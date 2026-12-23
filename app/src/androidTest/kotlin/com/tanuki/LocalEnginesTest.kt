@@ -32,25 +32,27 @@ class LocalEnginesTest {
         }
     }
 
-    /** 单独准备四个官方适配器后，验证 APK 入口、受管 PATH 和真实握手，不登录、不新建模型任务。 */
+    /** 单独准备官方 CLI后，验证 APK 入口、受管 PATH 和真实握手，不登录、不新建模型任务。 */
     @Test fun installedAgentHandshake(): Unit = runBlocking {
         requireFixture()
         assumeTrue(InstrumentationRegistry.getArguments().getString("douyaAgents") == "prepared")
         val leases = LocalAgentLeases(kotlinx.coroutines.sync.Mutex(), this) {}
-        for (program in AgentProgram.entries.filterNot { it == AgentProgram.CUSTOM }) {
+        val names = InstrumentationRegistry.getArguments().getString("programs")?.split(",")
+        val programs = names?.map { AgentProgram.valueOf(it) } ?: AgentProgram.entries.filterNot { it == AgentProgram.CUSTOM }
+        for (program in programs) {
             withTimeout(60_000) {
                 val request = AgentSetupRequest.load(context, program, false)
                 leases.open({}, { runtime.launcher.spawnAgent(program.argv, request) }).use { pipe ->
                     assertEquals(program.name, "INSTALLED", com.tanuki.chat.readSetup(pipe.input) { fail() })
                 }
-                leases.open({}, { runtime.launcher.spawnAgent(program.argv) }).use { pipe ->
+                leases.open({}, { runtime.launcher.spawnAgent(program.argv, AgentSetupRequest.launch(context, program)) }).use { pipe ->
                     val timeout = launch(Dispatchers.IO) { delay(40_000); pipe.close() }
                     try {
-                        val hello = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"""
+                        val hello = """{"type":"init"}"""
                         pipe.output.write((hello + "\n").toByteArray())
                         pipe.output.flush()
                         val reply = pipe.input.bufferedReader().readLine() ?: error("未收到 ${program.title} 初始化结果")
-                        assertEquals(program.name, 1, org.json.JSONObject(reply).getJSONObject("result").getInt("protocolVersion"))
+                        assertEquals(program.name, "ready", org.json.JSONObject(reply).getString("type"))
                     } finally { timeout.cancel() }
                 }
                 while (leases.count > 0) delay(50)
@@ -58,7 +60,7 @@ class LocalEnginesTest {
         }
     }
 
-    /** 隔离测试环境无账号。仅验证受管适配器能请求合法的系统浏览器登录，绝不打开或保存地址。 */
+    /** 隔离测试环境无账号。仅验证受管官方 CLI 能请求设备码登录，绝不打开或保存地址。 */
     @Test fun codexRequestsLocalBrowser(): Unit = runBlocking {
         requireFixture()
         assumeTrue(InstrumentationRegistry.getArguments().getString("douyaAgents") == "prepared")
@@ -115,7 +117,7 @@ class LocalEnginesTest {
     /** 真实 node-pty 在两个后端都要保留终端输入、客体工作目录与窗口大小。 */
     private fun terminal(mode: EngineLaunchMode): Unit = runBlocking {
         requireFixture()
-        val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: "0.2.1-rc.5"
+        val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: RuntimeManager.DSH
         val entry = RuntimeFailurePolicy().startArguments(version, false, false).first()
         val program = """
             const load = require('node:module').createRequire('$entry')
@@ -144,7 +146,7 @@ class LocalEnginesTest {
 
     private fun web(mode: EngineLaunchMode): Unit = runBlocking {
         requireFixture()
-        val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: "0.2.1-rc.5"
+        val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: RuntimeManager.DSH
         val args = RuntimeFailurePolicy().startArguments(version, false, false)
         val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node") + args,
             phoneFiles = true, startupTools = DshStartup.prepare(context, runtime.paths),

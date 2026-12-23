@@ -9,7 +9,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class NpmArchiveMappingTest {
-    private val path = "/@deepseek-ai/dsh/-/dsh-0.2.1-rc.5.tgz"
+    private val path = "/@deepseek-ai/dsh/-/dsh-0.3.0-rc.4.tgz"
     private val official = "https://registry.npmjs.org$path"
 
     @Test fun officialTarballMapsOnlyItsPathToWhitelistedMirrors() {

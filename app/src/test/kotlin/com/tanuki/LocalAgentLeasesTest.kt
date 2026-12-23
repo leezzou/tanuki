@@ -65,7 +65,7 @@ class LocalAgentLeasesTest {
             a.close()
             a.close()
             withTimeout(3000) { entered.await() }
-            assertTrue("停止中的 ACP 不应阻塞 DSH 取得运行锁", f.mutation.tryLock())
+            assertTrue("停止中的 CLI 不应阻塞 DSH 取得运行锁", f.mutation.tryLock())
             try {
                 assertEquals(2, f.registry.count)
                 assertThrows(IllegalStateException::class.java) { f.registry.requireIdle() }

@@ -51,8 +51,8 @@ internal fun EngineLaunchSettings() {
                     Column(Modifier.weight(1f)) {
                         Text(mode.title, style = MaterialTheme.typography.bodyLarge)
                         Text(blocked ?: when (mode) {
-                            EngineLaunchMode.PROOT -> "默认方式，安装组件和安全模式也会使用它。"
-                            EngineLaunchMode.TAWCROOT -> "通过系统调用转换运行 Ubuntu 和子进程。需要 Android 10 或以上。"
+                            EngineLaunchMode.PROOT -> "用于组件安装、安全模式和兼容回退。"
+                            EngineLaunchMode.TAWCROOT -> "Android 10 起默认使用，启动失败时自动回退到 PRoot。"
                             EngineLaunchMode.DIRECT -> "直接启动 Node.js，终端和外部命令由 PRoot 运行。"
                         }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

@@ -1,10 +1,16 @@
 package com.tanuki.runtime
 
-/** 启动程序由原生宿主固定。自选适配器在目标主机提前安装为 tanuki-acp。 */
-enum class AgentProgram(val title: String, val argv: List<String>) {
-    CODEX("Codex", listOf("codex-acp")),
-    CLAUDE("Claude Code", listOf("claude-agent-acp")),
-    GEMINI("Gemini CLI", listOf("gemini", "--acp")),
-    OPENCODE("OpenCode", listOf("opencode", "acp")),
-    CUSTOM("其他 ACP", listOf("tanuki-acp"))
+/** 入口只能来自枚举。自选程序由用户在目标主机安装为 douya-agent。 */
+enum class AgentProgram(val title: String, executable: String) {
+    CODEX("Codex", "codex"),
+    CLAUDE("Claude Code", "claude"),
+    GEMINI("Gemini CLI", "gemini"),
+    OPENCODE("OpenCode", "opencode"),
+    ANTIGRAVITY("Antigravity", "agy"),
+    QWEN("Qwen Code", "qwen"),
+    GOOSE("Goose", "goose"),
+    PI("Pi", "pi"),
+    CUSTOM("自定义 CLI", "douya-agent");
+
+    val argv = listOf(executable)
 }

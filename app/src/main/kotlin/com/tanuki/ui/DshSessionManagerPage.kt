@@ -1598,7 +1598,7 @@ private fun ModelsPane(
             Text("当前选择", style = MaterialTheme.typography.labelSmall)
             Text(currentLabel, style = MaterialTheme.typography.titleSmall)
             Text(
-                "切换会写回当前官方会话；目录来自 session/modelCatalog。",
+                "切换会写回当前官方会话；目录来自 models/catalog。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

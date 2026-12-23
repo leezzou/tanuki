@@ -1,0 +1,132 @@
+package com.tanuki.agents
+
+import com.tanuki.runtime.AgentPipe
+import com.tanuki.runtime.AgentProgram
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 每个 CLI 有独立的标准管道，密钥只在本机首帧发送，禁止作为进程参数或错误内容回传。 */
+internal class CliSession(
+    private val program: AgentProgram, private val pipe: AgentPipe,
+    private val remote: Boolean, private val emit: suspend (Map<String, Any?>) -> Unit
+) : Closeable {
+    internal class Failure(message: String) : IllegalStateException(message)
+    private val closed = AtomicBoolean()
+    private val waiting = AtomicBoolean()
+    private val commands = Mutex()
+    @Volatile private var ready = false
+
+    @Synchronized private fun write(data: JSONObject) {
+        check(!closed.get())
+        pipe.output.write((data.toString() + "\n").toByteArray())
+        pipe.output.flush()
+    }
+    // 先在调用方排队，再切 IO 写管道。紧随发送的停止不能越过发送，也不能被当作空闲操作。
+    suspend fun prompt(text: String) = commands.withLock {
+        require(text.isNotBlank() && text.length <= 64000)
+        check(ready && waiting.compareAndSet(false, true))
+        try {
+            withContext(Dispatchers.IO) { write(JSONObject().put("type", "prompt").put("text", text)) }
+        } catch (e: Exception) {
+            withContext(NonCancellable + Dispatchers.IO) { close() }
+            throw e
+        }
+    }
+
+    suspend fun cancel() = commands.withLock {
+        if (waiting.get()) withContext(Dispatchers.IO) { write(JSONObject().put("type", "cancel")) }
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) pipe.close()
+    }
+
+    suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
+        require(!remote || config.keys().asSequence().all { it == "history" || it == "sessionId" })
+        val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { close() }
+        }
+        val timer = launch { delay(45_000); if (!ready) close() }
+        try {
+            write(config.put("type", "init"))
+            val stream = pipe.input.buffered()
+            while (isActive && !closed.get()) {
+                val line = stream.readLineBounded(1024 * 1024)
+                if (!ready && line == "START") throw Failure("请在主机上安装 Node.js")
+                val frame = parse(line)
+                val kind = frame.getString("type")
+                if (!ready) {
+                    if (kind != "ready") throw Failure("无法启动 ${program.title}，请先检测或安装官方 CLI")
+                    ready = true
+                    timer.cancel()
+                    emit(mapOf("type" to "ready"))
+                    continue
+                }
+                check(waiting.get())
+                when (kind) {
+                    "text" -> emit(mapOf("type" to "chunk", "text" to frame.getString("text")))
+                    "session" -> {
+                        val id = frame.getString("id")
+                        require(id.matches(Regex("[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}")))
+                        emit(mapOf("type" to kind, "id" to id))
+                    }
+                    "tool" -> emit(mapOf("type" to kind, "callId" to frame.getString("callId").take(100),
+                        "name" to frame.optString("name").take(80), "status" to frame.optString("status").take(24)))
+                    "error", "done" -> {
+                        waiting.set(false)
+                        emit(mapOf("type" to kind, "reason" to frame.optString("reason").take(24),
+                            "message" to "本轮未完成，请检查 ${program.title} 的登录、模型或网络"))
+                    }
+                    else -> throw Failure("CLI 消息格式无效")
+                }
+            }
+        } catch (error: Exception) {
+            // 主动停止时 close 会唤醒阻塞读取。保留原取消原因，不能把 EOF 当成新故障。
+            currentCoroutineContext().ensureActive()
+            throw error
+        } finally {
+            timer.cancel()
+            closer.cancel()
+        }
+    }
+    private fun InputStream.readLineBounded(limit: Int): String {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val byte = read()
+            if (byte < 0) throw Failure("${program.title} 已断开，请检查官方 CLI 是否已安装并登录")
+            if (byte == '\n'.code) break
+            if (out.size() >= limit) throw Failure("CLI 行长度超限")
+            out.write(byte)
+        }
+        return Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(out.toByteArray())).toString().removeSuffix("\r")
+    }
+
+    private fun parse(line: String): JSONObject {
+        // Android JSONTokener 递归解析；在进入解析器前限制嵌套深度。
+        var depth = 0
+        var quote = false
+        var escaped = false
+        for (c in line) when {
+            escaped -> escaped = false
+            quote && c == '\\' -> escaped = true
+            c == '"' -> quote = !quote
+            quote -> Unit
+            c == '[' || c == '{' -> if (++depth > 64) throw Failure("CLI 消息嵌套过深")
+            c == ']' || c == '}' -> if (--depth < 0) throw Failure("CLI 消息格式无效")
+            c == '\'' || c == '/' || c == '#' || c == '\u0000' -> throw Failure("CLI 消息格式无效")
+        }
+        val tokener = JSONTokener(line)
+        val frame = tokener.nextValue()
+        if (frame !is JSONObject || tokener.nextClean() != '\u0000') throw Failure("CLI 消息格式无效")
+        return frame
+    }
+
+}

@@ -1,6 +1,6 @@
 <resources>
     <!-- 启动窗口与 TanukiColorTokens.Light 保持一致。 -->
-    <color name="tanuki_canvas">#F7F8FA</color>
+    <color name="tanuki_canvas">#F4F4F6</color>
     <color name="tanuki_icon_accent">#18896C</color>
     <color name="tanuki_icon_accent_text">#09654E</color>
     <color name="tanuki_link">#09654E</color>

@@ -18,7 +18,7 @@ class RestoreJournalTest {
         val root=File(context.cacheDir,"restore-fixture-${System.nanoTime()}").apply{mkdirs()}
         val wrapper=object:ContextWrapper(context){override fun getFilesDir():File=root}
         val p=Paths(wrapper)
-        val version="0.2.1-rc.5"
+        val version=RuntimeManager.DSH
         File(p.engines,"$version/.installed").apply{parentFile!!.mkdirs();writeText("file-transaction fixture only")}
         p.atomic("installed.json",JSONObject().put("ready",true).put("dsh",version).put("node",RuntimeManager.NODE).put("ubuntu",RuntimeManager.UBUNTU).toString())
         val source=File(p.home,"session-fixture.txt").apply{writeText("snapshot-data")}

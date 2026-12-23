@@ -1,0 +1,83 @@
+package com.tanuki.chat
+
+import com.tanuki.runtime.AgentProgram
+import com.tanuki.runtime.SecretVault
+import org.junit.Assert.*
+import org.junit.Test
+
+class AccountProfilesTest {
+    private val vault = object : SecretVault {
+        val entries = mutableMapOf<String, String>()
+        override fun get(name: String) = entries[name]
+        override fun put(name: String, value: String) { entries[name] = value }
+        override fun remove(name: String) { entries.remove(name) }
+    }
+    private val store = AccountProfiles(vault)
+    private val profile = mapOf("name" to "测试", "baseUrl" to "http://127.0.0.1:3425/v1", "provider" to "openai",
+        "model" to "test/model", "apiKey" to "hidden-example", "agents" to listOf("CODEX", "QWEN"))
+
+    @Test fun explicitGatewaySharesOneCredentialAcrossProtocols() {
+        val agents = listOf("CODEX", "QWEN", "GEMINI", "CLAUDE", "GOOSE")
+        val config = profile + mapOf("provider" to "magpie", "agents" to agents, "baseUrl" to "https://example.test/proxy")
+        assertTrue(runCatching { store.save(config + ("baseUrl" to "")) }.isFailure)
+        assertTrue(runCatching { store.save(config + ("apiKey" to "")) }.isFailure)
+        val id = store.save(config)
+        assertEquals("https://example.test/proxy/v1", store.get(id).getString("baseUrl"))
+        for (agent in agents) {
+            val request = store.connection(AgentProgram.valueOf(agent)).second
+            val protocol = when (agent) { "CLAUDE" -> "anthropic"; "GEMINI" -> "google"; else -> "openai" }
+            assertEquals(protocol, request.getString("provider"))
+            assertEquals("https://example.test/proxy" + (if (protocol == "openai") "/v1" else ""), request.getString("baseUrl"))
+            assertEquals("hidden-example", request.getString("apiKey"))
+        }
+        assertFalse(store.list().toString().contains("hidden-example"))
+        assertTrue(store.connection(AgentProgram.PI).second.length() == 0)
+    }
+
+    @Test fun oneCredentialSupportsIndependentModels() {
+        val id = store.save(profile)
+        val original = store.connection(AgentProgram.CODEX).first
+        store.assign(AgentProgram.QWEN, id, "test/fast")
+        store.chooseDsh(id, "test/deep")
+        assertEquals("test/fast", store.connection(AgentProgram.QWEN).second.getString("model"))
+        assertEquals("test/deep", store.selected(id, "DSH").getString("model"))
+        assertEquals("test/model", store.connection(AgentProgram.CODEX).second.getString("model"))
+        assertEquals(original, store.connection(AgentProgram.CODEX).first)
+        assertEquals("hidden-example", store.connection(AgentProgram.QWEN).second.getString("apiKey"))
+        assertFalse(store.list().toString().contains("hidden-example"))
+        assertTrue(runCatching { store.assign(AgentProgram.QWEN, id, "--invalid") }.isFailure)
+        store.assign(AgentProgram.QWEN, "")
+        assertFalse(store.connection(AgentProgram.QWEN).second.has("apiKey"))
+        assertEquals("test/deep", store.selected(id, "DSH").getString("model"))
+    }
+
+    @Test fun sharesAcrossAssignedClientsButDoesNotExposeKeys() {
+        val id = store.save(profile)
+        assertFalse(store.list().toString().contains("hidden-example"))
+        assertEquals("hidden-example", store.connection(AgentProgram.QWEN).second.getString("apiKey"))
+        assertEquals("test/model", store.connection(AgentProgram.CODEX).second.getString("model"))
+        assertFalse(store.connection(AgentProgram.GEMINI).second.has("apiKey"))
+        assertTrue(runCatching { store.save(profile + mapOf("id" to id, "baseUrl" to "https://different.example", "apiKey" to "")) }.isFailure)
+        store.save(profile + mapOf("id" to id, "apiKey" to "", "name" to "重命名"))
+        assertEquals("hidden-example", store.connection(AgentProgram.CODEX).second.getString("apiKey"))
+        store.remove(id)
+        assertTrue(store.list().isEmpty())
+    }
+
+    @Test fun credentialRotationStartsWithAnIndependentContext() {
+        val id = store.save(profile)
+        val old = store.connection(AgentProgram.CODEX).first
+        store.save(profile + mapOf("id" to id, "apiKey" to "", "name" to "新展示名"))
+        assertEquals(old, store.connection(AgentProgram.CODEX).first)
+        store.save(profile + mapOf("id" to id, "apiKey" to "rotated-fixture"))
+        assertNotEquals(old, store.connection(AgentProgram.CODEX).first)
+    }
+
+    @Test fun rejectsInvalidOriginsAndIncompatibleBindings() {
+        for (url in listOf("http://example.org", "https://bad@host", "https://host/?key=value", "file:///secret", "http://127.0.0.1.example")) {
+            assertTrue(runCatching { store.save(profile + ("baseUrl" to url)) }.isFailure)
+        }
+        assertTrue(runCatching { store.save(profile + ("agents" to listOf("CLAUDE"))) }.isFailure)
+        assertTrue(store.list().isEmpty())
+    }
+}

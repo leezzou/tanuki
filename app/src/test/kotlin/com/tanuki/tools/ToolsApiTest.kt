@@ -16,8 +16,8 @@ class ToolsApiTest {
         val api = ToolsApi { method, _ ->
             when (method) {
                 "session/projections" -> JSONObject("""{"kind":"sequenced","values":{
-                    "subagentCatalog":[{"id":"a","mode":"continuable","label":"reader"},{"id":"b","mode":"one-shot"}],
-                    "agentTeam":{"members":[{"name":"lead","role":"lead","id":"parent"},{"name":"reviewer","id":"a","role":"teammate","phase":"active"}],
+                    "subagentCatalog":[{"id":"a","mode":"continuable","label":"reader","name":"reviewer"},{"id":"b","mode":"one-shot"}],
+                    "agentTeam":{"enabled":true,
                     "tasks":[{"id":"T1","subject":"检查","status":"pending","ownerName":"reviewer","blockedBy":["T0"]}]}
                 }}""")
                 "session/list" -> JSONObject("""{"items":[{"sessionId":"a","parentSessionId":"parent","running":true},{"sessionId":"b","parentSessionId":"other","running":true}]}""")
@@ -26,6 +26,7 @@ class ToolsApiTest {
         }
         val team = api.team("parent")
         val members = (team["members"] as List<*>).map { it as Map<*, *> }
+        assertEquals(true, team["teamEnabled"])
         assertEquals(2, members.size)
         assertEquals("reviewer", members[0]["name"])
         assertEquals("continuable", members[0]["mode"])
@@ -37,6 +38,11 @@ class ToolsApiTest {
     @Test fun promptsUseTheRightAddressAndRequireAReceipt() = runBlocking {
         val calls = mutableListOf<Pair<String, JSONObject>>()
         val api = ToolsApi { method, args ->
+            if (method == "session/projections") {
+                assertEquals("parent", args.getJSONObject("request").getString("sessionId"))
+                return@ToolsApi JSONObject("""{"kind":"sequenced","values":{"subagentCatalog":[
+                  {"id":"child","mode":"continuable"},{"id":"once","mode":"one-shot"}]}}""")
+            }
             calls.add(method to args)
             if (method == "subagents/prompt") JSONObject().put("messageId", "m1")
             else JSONObject().put("accepted", true)
@@ -44,14 +50,17 @@ class ToolsApiTest {
         api.prompt("parent", null, "queue", "分工")
         api.prompt("parent", "child", "steer", "检查")
         api.interrupt("parent", "child")
-        assertEquals(listOf("session/prompt", "subagents/prompt", "subagents/interruptByParent"), calls.map { it.first })
+        assertEquals(listOf("session/prompt", "subagents/prompt", "subagents/interruptByUser"), calls.map { it.first })
         val args = calls[1].second.getJSONObject("request")
         assertEquals("child", args.getString("childSessionId"))
-        assertEquals("parent", args.getString("parentSessionId"))
-        assertEquals("continuable", args.getString("mode"))
+        assertEquals(setOf("requestId", "childSessionId", "delivery", "content"), args.keys().asSequence().toSet())
         assertEquals("steer", args.getString("delivery"))
         assertEquals("检查", args.getJSONArray("content").getJSONObject(0).getString("text"))
-        assertFalse(calls.last().second.has("request"))
+        assertEquals(setOf("childSessionId"), calls.last().second.keys().asSequence().toSet())
+        assertEquals("child", calls.last().second.getString("childSessionId"))
+        assertTrue(runCatching { api.interrupt("parent", "unknown") }.isFailure)
+        assertTrue(runCatching { api.prompt("parent", "once", "queue", "abc") }.isFailure)
+        assertEquals(3, calls.size)
         assertTrue(runCatching { api.prompt("parent", "parent", "queue", "abc") }.isFailure)
         val refused = ToolsApi { _, _ -> JSONObject().put("accepted", false) }
         assertTrue(runCatching { refused.prompt("parent", null, "queue", "abc") }.isFailure)

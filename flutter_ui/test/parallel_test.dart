@@ -15,6 +15,13 @@ void main() {
     chat.apply({
       'id': 'c',
       'sessions': [
+        {
+          'id': 'old',
+          'title': '归档测试',
+          'external': true,
+          'archived': true,
+          'live': false,
+        },
         for (final id in ['Codex', 'OpenCode', 'Gemini CLI'])
           {
             'id': id,
@@ -28,6 +35,12 @@ void main() {
     });
     await tester.pumpWidget(MaterialApp(home: PeerPage(chat: chat)));
     expect(find.text('Codex'), findsOneWidget);
+    expect(find.text('归档测试'), findsNothing);
+    await tester.tap(find.text('全选空闲'));
+    await tester.pump();
+    expect(find.text('发送给 3 个 Agent'), findsOneWidget);
+    await tester.tap(find.text('取消全选'));
+    await tester.pump();
     expect(find.text('检查完成 请看结果'), findsOneWidget);
     await tester.tap(find.byType(Checkbox).at(0));
     await tester.tap(find.byType(Checkbox).at(1));

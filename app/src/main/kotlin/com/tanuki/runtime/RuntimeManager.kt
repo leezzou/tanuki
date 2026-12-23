@@ -12,6 +12,7 @@ import com.tanuki.download.Downloader
 import com.tanuki.storage.SafeTar
 import com.tanuki.storage.WorkspaceStorage
 import com.tanuki.storage.WorkspaceCapacity
+import com.tanuki.update.OfficialDsh
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -218,13 +219,15 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
 
     private val agentAccess = AgentAccess()
 
-    internal suspend fun openProgram(program: AgentProgram, connectionId: Int?): AgentPipe =
-        agentAccess.open(connectionId, program, null) {
-            if (connectionId == null) localAgentPipe(program.argv, null)
-            else remoteHost.openAgent(program.argv, connectionId)
+    internal suspend fun openProgram(program: AgentProgram, connectionId: Int?): AgentPipe {
+        val request = withContext(Dispatchers.IO) { AgentSetupRequest.launch(context, program) }
+        return agentAccess.open(connectionId, program, null) {
+            if (connectionId == null) localAgentPipe(program.argv, request)
+            else remoteHost.openAgentSetup(request, connectionId)
         }
+    }
 
-    /** 本机 ACP 共用 Ubuntu、Node、工作区和 HOME。租约覆盖创建进程到实际退出。 */
+    /** 本机 CLI 共用 Ubuntu、Node、工作区和 HOME。租约覆盖创建进程到实际退出。 */
     suspend fun openLocalAgent(program: List<String>): AgentPipe {
         val args = AgentProcess.checked(program)
         return openProgram(AgentProgram.entries.single { it.argv == args }, null)
@@ -238,7 +241,14 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
 
-    /** 登录与安装互斥，只使用本机受管适配器，不向 SSH 通道传递授权。 */
+    /** 登录与安装互斥，只使用本机受管 CLI，不向 SSH 通道传递授权。 */
+    internal suspend fun openCliLogin(program: AgentProgram): AgentPipe {
+        val request = withContext(Dispatchers.IO) { AgentSetupRequest.login(context, program) }
+        return agentAccess.open(null, program, true) {
+            localAgentPipe(program.argv, request)
+        }
+    }
+
     internal suspend fun openCodexLogin(): AgentPipe {
         val request = AgentSetupRequest.codexLogin(context)
         return agentAccess.open(null, AgentProgram.CODEX, true) {
@@ -361,9 +371,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
     fun initialize(baseOnly: Boolean = false) = launchExclusive("initialize") {
-        val selectedDsh = initializationDshVersion(
-            if (File(paths.state,"installed.json").exists()) paths.metadata() else null,
-            DshVersions.installedVersions(paths.engines), DSH)
+        val existing = if (File(paths.state, "installed.json").exists()) paths.metadata() else null
+        // 重新准备现有会话先修复原版，后续升级走单独的快照、隔离启动与切换流程。
+        val selected = initializationDshVersion(existing, DshVersions.installedVersions(paths.engines), DSH)
         ensureBase()
         configureMinimalUbuntu()
         val probe = launcher.run(paths.root, listOf("/bin/bash", "-c", "cat /etc/os-release; uname -m; printf 'LINUX_APP_OK\\n'"))
@@ -371,16 +381,22 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         if (baseOnly) { state.update { it.copy(stage = "Ubuntu 基础启动实验通过；尚未安装 Node.js 和 DSH", environment = EnvironmentState.ABSENT) }; return@launchExclusive }
         ensureUbuntuTools()
         installNode()
+        val latest = if (selected == null) {
+            phase("获取官方 npm 最新版 DSH", EnvironmentState.CHECKING)
+            OfficialDsh.latest()
+        } else null
+        val selectedDsh = selected ?: requireNotNull(latest).version
+        components.ensureDshNode(latest?.node ?: components.dshNodeRequirement(selectedDsh))
         ensurePnpm()
-        phase("准备官方 DSH $selectedDsh（保留选定版本，校验依赖锁）", EnvironmentState.INSTALLING)
-        installEngine(selectedDsh)
+        phase("准备官方 DSH $selectedDsh，校验依赖锁", EnvironmentState.INSTALLING)
+        if (latest != null) installEngine(selectedDsh, latest.integrity) else installEngine(selectedDsh)
         phase("运行检查", EnvironmentState.VERIFYING)
-        val result = diagnostics()
+        val result = diagnostics(engineVersion = selectedDsh)
         check(result.exitCode == 0) { "健康检查失败: ${result.stderr}" }
         val ubuntuVersion=components.installedUbuntuVersion() ?: error("Ubuntu 镜像版本信息缺失")
         val nodeVersion=components.installedNodeVersion() ?: error("Node.js 版本信息缺失")
         paths.atomic("installed.json", JSONObject().put("ready", true).put("ubuntu", ubuntuVersion).put("node", nodeVersion).put("dsh", selectedDsh).toString())
-        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = ubuntuVersion, node = nodeVersion, dsh = selectedDsh, stage = "初始化完成，启动后可在官方设置中配置 API Key", error = "", failure = null) }
+        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = ubuntuVersion, node = nodeVersion, dsh = selectedDsh, stage = "初始化完成，可在「账号与模型」中配置渠道", error = "", failure = null) }
         start()
     }
     internal fun publishRequiredTools(missing: List<String>) {
@@ -623,6 +639,12 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         if (!replaceExisting && File(final, ".installed").exists()) {
             val lock = File(final, "package-lock.json")
             require(lock.exists() && Downloader.hash(lock) == File(final, ".installed").readText()) { "已安装 DSH 的依赖锁不一致，请保留用户数据后修复此版本" }
+            if (expectedIntegrity != null) {
+                val entry = JSONObject(lock.readText()).getJSONObject("packages").getJSONObject("node_modules/@deepseek-ai/dsh")
+                require(entry.getString("version") == version && entry.getString("integrity") == expectedIntegrity) {
+                    "已安装 DSH 的版本或完整性与官方发布不一致"
+                }
+            }
             validate?.invoke(final)
             return
         }
@@ -726,7 +748,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             Confinement.UNKNOWN -> "命令沙箱能力尚未确认，可在运行检查中重试"
         })
     }
-    suspend fun diagnostics(checkNetwork: Boolean = false): CommandResult {
+    suspend fun diagnostics(checkNetwork: Boolean = false, engineVersion: String? = null): CommandResult {
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
         val script = """
             set -e
@@ -740,7 +762,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             node -e 'console.log(JSON.stringify({platform:process.platform,arch:process.arch,execPath:process.execPath,cwd:process.cwd()}));const fs=require("fs");fs.writeFileSync(".tanuki-probe","persistent-file");if(fs.readFileSync(".tanuki-probe","utf8")!=="persistent-file")process.exit(2);const r=require("child_process").spawnSync("/bin/sh",["-c","exit 17"]);console.log("child_exit="+r.status);if(r.status!==17)process.exit(3)'
             node --input-type=module -e "${'$'}2" "${'$'}1"
         """.trimIndent()
-        val engine = paths.metadata().optString("dsh", DSH)
+        val engine = engineVersion ?: paths.metadata().optString("dsh", DSH)
         require(engine.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))
         val isolated=File(paths.runtime,"diagnostics-data")
         val result = runRuntimeDiagnostics(
@@ -1361,12 +1383,13 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         const val UBUNTU = "24.04.5"
         const val UBUNTU_URL = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
         const val UBUNTU_SHA = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
-        const val NODE = "24.22.2"
-        const val NODE_SHA = "95c264150aceb7f3437a29fd6984924f5f8d1511ea3cbd6c508b83f6c555dae2"
+        const val NODE = "24.24.0"
+        const val NODE_SHA = "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"
         const val PNPM = "11.28.5"
         const val PNPM_SHA = "1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee"
-        const val DSH = "0.2.1-rc.5"
-        const val DSH_INTEGRITY = "sha512-WkyJZv4zl9sCAxSzRctGm58m0rilGqwR6pniBiLOz5CPDfHfDuAUicg0AAazXI7oj/Cph6/cjNTncA/rpLTXpw=="
+        // 预置依赖锁的版本；首次安装和自动升级都从官方 latest 获取目标。
+        const val DSH = BundledDshLock.VERSION
+        const val DSH_INTEGRITY = BundledDshLock.INTEGRITY
         /** Only for an app-owned tree whose guest processes have been stopped; never follows links. */
         fun deleteTree(file: File) {
             val root = file.toPath()

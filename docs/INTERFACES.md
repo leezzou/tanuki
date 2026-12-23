@@ -187,7 +187,7 @@ SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择�
 | SSH 实现 | `com.github.mwiede:jsch:2.28.8`，使用公钥/密码认证、`direct-tcpip` 本地转发及限定的 `exec` 通道；本切片支持 RSA/ECDSA，Ed25519 需后续引入 BouncyCastle |
 | 模式 | 旧配置默认为已有 DSH。`managed=true` 和 `sshOnly=true` 互斥，均不接收已有实例 token。托管模式固定命令经 stdin 载入 `assets/remote/managed-dsh.cjs`，回包为 `READY <32 位小写十六进制代次> <port> <token>` 或固定错误码。停止仅接受匹配的代次 |
 | 仅 SSH | `RemotePhase.SSH_ONLY` 跳过端口转发和 HTTP 探测。此时 `sshConnected=true`，`connected=false`，`localPort`、`origin` 与 `authenticatedUrl` 为 null。断开后恢复本地端点 |
-| 外部 Agent | 每次建立 SSH 时重新分配 `agentConnectionId`，`openAgent(program, agentConnectionId)` 只在当前已确认连接启动白名单命令。首行为远程绝对 cwd，之后按 ACP v1 使用 UTF-8 单行 JSON-RPC 2.0，单帧最多 1 MiB。每进程只创建一个会话，一次只接受一轮请求。权限选项按对端提供的 ID 校验，取消时回答 `cancelled` |
+| 外部 Agent | SSH 每次分配独立 agentConnectionId，经 openAgentSetup 校验连接，程序和脚本由宿主内置，账号和密钥不通过远程通道传递。 |
 | DSH Remote | 选定服务的 `/app` 由隔离 WebView 或外部浏览器打开。登录快捷入口只接受 `/api/v1/auth/oauth/providers` 返回的同站相对登录路径。此入口不创建 SSH、DSH 聊天端点或原生设备配对 |
 | 监听 | 本地转发绑定 `127.0.0.1` 的系统分配端口；不绑定 `0.0.0.0`，不开放局域网 |
 | 主机密钥 | 首次连接先读取主机公钥并展示 `SHA256:` 指纹，用户确认后才发送认证信息；之后按 `host:sshPort` 比对，不一致返回 `CHANGED` 并拒绝连接 |
@@ -689,5 +689,9 @@ TANUKI_IDENTITY pid=<pid> ppid=<parent> uid=<uid> euid=<euid> gid=<gid> pgid=<pg
 
 - `tanuki/chat` 是当前页面引擎私有的方法通道。Flutter 先发 `ready`，宿主推送 `state`。同一会话发送字段增量，切换 `id` 时发送完整快照。所有写请求带当前 `id`，外部审批另带该连接随机生成的 `request` 和原始 `option`。草稿使用 `edit` 序号拒绝迟到回声。
 - `tanuki/tools` 和 `tanuki/tools/events` 按页面代号、端点和 DSH 会话绑定。终端只能显式创建或附加。窗口大小、输入与回执走原生连接。页面退出时解除附加。
-- ACP v1 在本机或 SSH 上使用独立进程的标准输入输出，逐行 JSON-RPC。程序表见 `AgentProgram.kt`。握手、会话和权限解析见 `agents/AcpSession.kt`。客户端没有声明文件读写或代执行终端能力。无法使用模拟能力绕过登录或授权。
-- `VoiceBinding` 捕获会话与语音轮次，`SpeechCall` 只接收当前回复累计文本和最终结果，不将工具输出送入朗读服务。协议测试见 `WorkbenchTest`、`SpeechStreamTest` 和 `AcpSessionTest`。
+- 外部 CLI 通过 AgentProgram、AgentSetupRequest 和 agents/CliSession.kt 启动。每个进程通过 UTF-8 逐行 JSON 交换 init、prompt、cancel 与 ready、chunk、tool、session、done、error。认证与安装另用独立管道。
+- `VoiceBinding` 捕获会话与语音轮次，`SpeechCall` 只接收当前回复累计文本和最终结果，不将工具输出送入朗读服务。协议测试见 `WorkbenchTest`、`SpeechStreamTest` 和 `CliSessionTest`。
+
+### 账号和模型通道
+
+Flutter 的 hubProfiles 返回渠道、兼容列表和无密钥的状态投影。hubModels 使用编辑草稿，hubSavedModels 以当前主机的本地渠道 ID 提取模型。hubSave 的 useDsh 决定本次是否同步，未就绪时只保存待应用的渠道 ID。hubBindAgent 仅修改下一次启动的绑定，hubSelectCli 还会归档当前会话并新建。hubSelectModel 发送当前会话、供应商、模型和可选推理强度。hubAccountState、hubAccountStart 和 hubAccountCancel 只提供本机 DSH 的官方账号状态。
