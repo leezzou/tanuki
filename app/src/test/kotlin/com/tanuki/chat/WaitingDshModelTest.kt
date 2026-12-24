@@ -79,6 +79,18 @@ class WaitingDshModelTest {
         }
     }
 
+    @Test fun checkingNewSessionDoesNotExposeOrApplyThePreviousSelection() {
+        for (old in DshModelStatus.entries) {
+            val frame = old.frame("old/model", "douya-old", checking = true)
+            assertEquals(true, frame["checkingModel"])
+            assertEquals("", frame["currentProvider"])
+            assertEquals("", frame["currentModel"])
+            assertEquals("", frame["modelStatus"])
+            assertEquals(false, frame["modelBlocked"])
+            assertEquals(false, old.frame("now/model", "douya-now")["checkingModel"])
+        }
+    }
+
     @Test fun earlierInstallNeverReplacesAMoreRecentSelection() {
         profiles.waiting.importIfEmpty(id, "demo/second")
         profiles.waiting.importIfEmpty("other", "demo/first")

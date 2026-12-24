@@ -1,5 +1,26 @@
 # 测试现状
 
+## 豆芽 0.1.36 发送首帧与启动状态（2026-12-25）
+
+基线为 main f1df981b11ea406a1f364bf2bd6d1eca8e77d957，详见[交接](handoffs/20261225-0652-first-frame.md)。
+
+### 0.1.35 上传后验证
+
+- [v0.1.35](https://github.com/leezzou/tanuki/releases/tag/v0.1.35) 对应 af0ab92c40905068c827f16a1aee178246df0435。GitHub 六个附件的大小和摘要核对通过。从 GitHub 下载 APK 与候选包逐字节一致。PR #126 三项检查与合并后主分支检查均通过。
+- 两个 Android 14 ARM64 测试实例均覆盖同签名 0.1.34，安装路径内 APK 与下载文件一致。emulator-5582 保留 Codex、Qwen 不同的模型范围。emulator-5590 由桌面打开后自动连接 DSH，未见底部错误。暂停渠道后重开应用，未发出的草稿仍在，选模、账号登录与填写 Key 入口均可以原路返回。恢复渠道后手动发送，收到 RESUMED。选择同一渠道的 Pro 收到 PRO READY。将 DSH 限定为 Flash，保持 Gemini 不可见。模拟 USB 键盘的 Ctrl + Enter 进入选模页只见 Flash，选中后再次按键收到 FLASH READY。普通 adb input keycombination 没有硬件扫描码，不作为快捷键通过依据。
+- 用在 DSH Go 测过的同一问题请求在茶和咖啡中选择，选茶后回执原位出现，并收到中文标题、两条要点及 JavaScript 代码。录屏按原始时间戳解码至 216 × 480 灰度帧，抽取消息区域与草稿区域。45.084 秒起连续 9 帧两处都没有灰度低于 147 的文字，45.593 秒才见完整气泡。该次观测间隔约 0.51 秒，包含模拟器负载与录屏开销。另一次暂停渠道冷启动时，已恢复草稿的发送键先于模型状态短暂可用。实际点击仍由宿主阻断并保留原稿。
+- 对应源码 Android 仪器测试 98 项通过。包括 13 项方案与问答、21 项核心回归、14 项七个 CLI 实际模型与协议转换、5 项设置搜索、14 项浏览器操作、6 项输入、3 项收藏历史和 22 项安装界面测试。
+
+### 0.1.36 候选验证
+
+- 将新测试放在旧实现上，61 项定向测试有 3 项失败。首条和再次发送时首帧文字区域深色像素为 0。草稿恢复早于模型确认时提前显示发送键。修复后覆盖多行首尾、首帧与确认帧像素、键盘逐步收起、消息元素复用、减少动效、等待期间禁发、受限后选模、CLI 和远程隔离。
+- Flutter 3.50.4 / Dart 3.14.4，格式和分析通过，241 项测试通过。Node 9 组，计数 112 项通过。Python 15 组含 235 项单元测试、RPC 契约和 166 行功能对照表检查。依赖锁模拟检查 737 项 HTTPS/SHA-512、658 个目标归档和 3 个负例通过，未执行额外下载。
+- assembleModernDebug 与 assembleModernDebugAndroidTest 成功，JVM 1,753 项通过，0 失败、0 错误、0 跳过。lint 0 错误、115 警告、2 提示。调试包 com.tanuki.modern.rewrite.workspacecheck / 41 的 SHA-256 为 f1332d679b9949298665cd3b5755cc7d8a5cd962946b5b5bbb30588ab9b178c2。
+- Android 14，Pixel_7_API_34_arm64，emulator-5582，用户 0，合成测试数据。AndroidJUnitRunner 的 ModelChannelDeviceTest#localPlanRoundTrip 和 localQuestionRoundTrip 在 tawcroot、Direct 和 PRoot 下分别通过。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi 和 Goose 分别运行 OfficialCliTest#localGatewayTurn，使用模拟方案授权和上游通过，共 13 项。
+- assembleModernRelease 成功。检查签名、包名、启动 Activity、原生运行文件、脚本及许可。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.36 / 41，minSdk 26、targetSdk 28，ARM64。APK 28,653,863 字节，SHA-256 为 dd1fc6d8cd4ffe74dca39db7de0d4f2560d1e9bf07dcb0168c7cd3ec750d8437，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。
+
+本文记录到上传前。上传后的公开包下载升级、草稿恢复、补充设备测试和 CI 结果见[0.1.36 预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.36)。尚未验证真机、真实个人授权和方案额度、公网与弱网、实际通话与 Antigravity 厂商会话。
+
 ## 豆芽 0.1.35 渠道恢复与发送前选模（2026-12-25）
 
 基线为 main 7b9d29e01a328ae222e76ad18fa7d9a4eacb9db0，详见[交接](handoffs/20261225-0617-channel-entry.md)。
@@ -94,7 +115,7 @@
 
 ## 豆芽 0.1.31 首次启动修复（2026-12-24）
 
-基线为合并 0.1.30 的 main e0e2f453c81505ed7e7426f701b68052516af717。前一版的合并后 verify 已通过。详见[本次交接](handoffs/20261224-1823-first-launch.md)。
+基线为合并 0.1.30 的 main e0e2f453c81505ed7e7426f701b68052516af717。前一版的合并后 verify 已通过。详见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-首次安装与工作台生命周期)。
 
 ### 复现与修复
 

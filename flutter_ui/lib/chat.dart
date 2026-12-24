@@ -70,6 +70,23 @@ class ChatModel extends ChangeNotifier {
           id.isEmpty &&
               (has('serviceStarting') ||
                   (has('installed') && has('online') && has('loading'))));
+  bool get checkingModel =>
+      has('checkingModel') &&
+      !has('remote') &&
+      !has('cli') &&
+      !has('relayOnly');
+  // 已有会话也可能仍在恢复草稿或确认渠道。此时保留编辑，暂缓提交。
+  bool get waitingToSend =>
+      preparingDraft ||
+      (id.isNotEmpty &&
+          !has('remote') &&
+          !has('cli') &&
+          !has('relayOnly') &&
+          (has('serviceStarting') ||
+              (has('online') &&
+                  (has('loading') ||
+                      checkingModel ||
+                      _state['draftReady'] == false))));
   bool get needsModel =>
       has('modelBlocked') &&
       id.isNotEmpty &&
@@ -77,8 +94,7 @@ class ChatModel extends ChangeNotifier {
       !has('cli') &&
       !has('remote') &&
       !has('relayOnly') &&
-      !has('serviceStarting') &&
-      !preparingDraft;
+      !waitingToSend;
   final _longDrafts = <String, String>{};
   // 只保存本页最后一条尚未写入历史的普通提问。队列、插话、附件与命令由宿主管理。
   ({String prompt, int after})? _unconfirmed;
@@ -328,7 +344,7 @@ class ChatModel extends ChangeNotifier {
     try {
       if (method == 'send') {
         if (tooLong ||
-            preparingDraft ||
+            waitingToSend ||
             needsModel ||
             (_preview != null && !has('running')))
           return false;

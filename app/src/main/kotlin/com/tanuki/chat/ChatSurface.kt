@@ -52,8 +52,17 @@ internal fun ChatSurface(
     val version by agents.changes.collectAsState()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
-    LaunchedEffect(hub, s.selectedId, online, thread == null) {
-        if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online }, online)
+    // 首帧可能先收到历史和草稿。每次切换会话独立等待模型，旧请求完成不解锁新会话。
+    val localSession = thread == null && hub != null && online && id.isNotEmpty() && !agents.remote && !agents.relayOnly
+    var checkingModel by remember(hub, s.selectedId, online, thread == null, localSession) {
+        mutableStateOf(localSession)
+    }
+    LaunchedEffect(hub, s.selectedId, online, thread == null, localSession) {
+        try {
+            if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online }, online)
+        } finally {
+            checkingModel = false
+        }
     }
     // 初次进入、重连或前台等待结束时补读仍可回答的问题。不开第二条事件流。
     LaunchedEffect(online, s.selectedId, s.running, thread == null, approvals.ready, questions.revision) {
@@ -157,7 +166,7 @@ internal fun ChatSurface(
                 "pending" to (requiresPermission || requests.isNotEmpty()))
         }
     }
-    val model = if (thread == null) hub?.modelFrame(s.selectedId).orEmpty() else emptyMap()
+    val model = if (thread == null) hub?.modelFrame(s.selectedId, checkingModel).orEmpty() else emptyMap()
     val limits by (activity.application as com.tanuki.TanukiApp).planAccounts.broker.limits.collectAsState()
     val planId = thread?.channel?.takeIf { it.plan }?.id
         ?: (model["currentProvider"] as? String)?.removePrefix("douya-")

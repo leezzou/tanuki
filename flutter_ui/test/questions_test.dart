@@ -1,10 +1,10 @@
-import 'dart:ui' as ui;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
+
+import 'frame_pixels.dart';
 
 void main() {
   const single = {
@@ -38,31 +38,6 @@ void main() {
   };
   final writes = <Wire>[];
   final screen = GlobalKey();
-
-  // 读实际首帧。保留了元素但整块变成透明或没有绘制也必须失败。
-  Future<int> ink(WidgetTester tester, Rect rect) async {
-    final boundary =
-        screen.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-    return (await tester.runAsync(() async {
-      final image = await boundary.toImage(pixelRatio: 1);
-      try {
-        final bytes = await image.toByteData(
-          format: ui.ImageByteFormat.rawRgba,
-        );
-        var count = 0;
-        for (var y = rect.top.ceil(); y < rect.bottom.floor(); y++) {
-          for (var x = rect.left.ceil(); x < rect.right.floor(); x++) {
-            final i = (y * image.width + x) * 4;
-            if (bytes!.getUint8(i + 3) > 200 && bytes.getUint8(i + 1) < 130)
-              count++;
-          }
-        }
-        return count;
-      } finally {
-        image.dispose();
-      }
-    }))!;
-  }
 
   late ChatModel chat;
   Wire request(List<Wire> items, {String key = 'first', bool late = false}) => {
@@ -172,14 +147,14 @@ void main() {
     expect(old.hitTestable(), findsOneWidget);
     final before = t.getTopLeft(old);
     final bounds = t.getRect(old);
-    final pixels = await ink(t, bounds);
+    final pixels = await textInk(t, screen, bounds);
     expect(pixels, greaterThan(10));
     await t.tap(find.text('提交'));
     await t.pump();
     expect(writes, hasLength(1));
     expect(old, findsOneWidget);
     expect(t.getTopLeft(old).dy, closeTo(before.dy, 1));
-    expect(await ink(t, bounds), greaterThan(pixels * .8));
+    expect(await textInk(t, screen, bounds), greaterThan(pixels * .8));
     expect(old.hitTestable(), findsNothing);
     await t.pump(const Duration(milliseconds: 65));
     expect(old, findsOneWidget);
