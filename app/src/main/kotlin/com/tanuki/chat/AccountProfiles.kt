@@ -105,16 +105,21 @@ internal class AccountProfiles(private val vault: SecretVault) {
         require(provider != "magpie" || noAuth || key.isNotEmpty())
         require(url == null || noAuth || key.isNotEmpty() || agents.all { it == "CUSTOM" } && persist)
         require(key.length <= 4096 && key.all { it.code in 33..126 })
-        val next = id.ifEmpty { UUID.randomUUID().toString().replace("-", "") }
+        val sameEndpoint = old != null && old.optString("provider") == provider && old.optString("baseUrl") == url.orEmpty()
+        // DSH 的路由由所有历史会话共享。先撤销旧路由，换地址后再分配新身份，防止旧会话改投新服务。
+        require(!persist || sameEndpoint || old?.optBoolean("linked") != true) { "更换地址或协议前，请先从 DSH 移除该渠道" }
+        val usedByDsh = old?.let { it.optBoolean("linked") || it.optBoolean("usedByDsh") } == true
+        val next = if (id.isNotEmpty() && (!usedByDsh || sameEndpoint)) id else UUID.randomUUID().toString().replace("-", "")
         val record = JSONObject().put("id", next).put("name", name).put("model", model)
             .put("provider", provider).put("baseUrl", url).put("noAuth", noAuth).put("linked", old?.optBoolean("linked") == true).put("apiKey", key.ifEmpty { null }).put("agents", JSONArray(agents))
         // 凭据更换后，即使模型和 URL 一致，也要隔离原生会话标识和历史。
         val same = old != null && listOf("provider", "model", "baseUrl", "apiKey", "noAuth")
             .all { old.opt(it) == record.opt(it) }
-        val revision = if (same) old?.optString("revision") else null
+        val revision = if (same) old.optString("revision") else null
         record.put("revision", revision?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString())
         if (!persist) return record
-        if (old?.optString("provider") == provider && old.optString("baseUrl") == url.orEmpty()) {
+        if (sameEndpoint) {
+            if (usedByDsh) record.put("usedByDsh", true)
             val choices = old.optJSONObject("choices") ?: JSONObject()
             if (old.optString("model") != model) choices.remove("DSH")
             for (agent in old.getJSONArray("agents").strings() - agents.toSet()) choices.remove(agent)
@@ -168,7 +173,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
     fun linked(id: String, linked: Boolean) {
         val all = records()
-        all.single { it.getString("id") == id }.put("linked", linked)
+        all.single { it.getString("id") == id }.put("linked", linked).put("usedByDsh", true)
         write(all)
     }
     fun remove(id: String) {

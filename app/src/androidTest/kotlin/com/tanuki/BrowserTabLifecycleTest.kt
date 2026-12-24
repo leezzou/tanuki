@@ -56,7 +56,8 @@ class BrowserTabLifecycleTest {
                 val browser = AgentBrowserController(context)
                 try {
                     val before = browser.state.value
-                    for (url in listOf("https://platform.deepseek.com/dsh/authorize?synthetic=1",
+                    for (url in listOf("https://auth.openai.com/codex/device", "https://auth.openai.com/codex/%64evice",
+                        "https://platform.deepseek.com/dsh/authorize?synthetic=1",
                         "https://platform.deepseek.com/dsh/%61uthorized?login_source=web")) {
                         assertNull(browser.newTab(url))
                     }

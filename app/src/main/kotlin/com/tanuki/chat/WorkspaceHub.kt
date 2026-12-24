@@ -18,12 +18,16 @@ import kotlinx.coroutines.sync.withLock
 
 /** Flutter 只传固定操作名。宿主保存设备配置、进程权限和实际主机身份。 */
 internal class WorkspaceHub(
-    private val runtime: RuntimeManager, private val agents: AgentPool, private val transport: DshTransport
+    private val runtime: RuntimeManager, private val agents: AgentPool, private val transport: DshTransport,
+    activity: androidx.activity.ComponentActivity
 ) {
     private val prefs = runtime.context.getSharedPreferences("douya-ui", Context.MODE_PRIVATE)
     private val extensions = ExtensionManager(runtime, transport, agents.remote)
-    private val mutations = Mutex()
-    private val account = DshAccount(transport, runtime)
+    private companion object {
+        // 同一进程的多个窗口共用渠道和本机 DSH，关联标记和主机变更按同一顺序完成。
+        val mutations = Mutex()
+    }
+    private val account = DshAccount(transport, runtime, activity)
     private var revision by mutableIntStateOf(0)
     private val admin = DshSessionAdminClient(DshAdminTransportAdapter(transport::call))
     private var currentModel by mutableStateOf("")

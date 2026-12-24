@@ -100,7 +100,11 @@ class ModelChannelDeviceTest {
 
     private suspend fun roundTrip(client: DshTransport) {
         val admin = DshSessionAdminClient(DshAdminTransportAdapter(client::call, client::reset))
-        val session = admin.createSession().getOrThrow()
+        for (provider in listOf("openai", "anthropic")) testChannel(client, admin, provider)
+    }
+
+    private suspend fun testChannel(client: DshTransport, admin: DshSessionAdminClient, provider: String) {
+        val sessions = List(2) { admin.createSession().getOrThrow() }
         val id = UUID.randomUUID().toString().replace("-", "")
         val route = "douya-$id"
         val ref = route.uppercase().replace('-', '_') + "_API_KEY"
@@ -113,12 +117,14 @@ class ModelChannelDeviceTest {
         suspend fun models() = admin.models().getOrThrow().groups.singleOrNull { it.id == route }?.models
         assertTrue("合成渠道已存在", !configured() && models() == null)
         try {
-            for (provider in listOf("openai", "anthropic")) {
-                val model = "synthetic-$provider"
+            val choices = sessions.mapIndexed { index, session -> session to "synthetic-$provider-$index" }
+            for ((session, model) in choices) {
                 profile.put("provider", provider).put("model", model)
                 ModelChannel.applyDsh(client, profile, session, remove = false)
                 assertTrue("合成凭据未生效", configured())
-                assertTrue("模型目录未更新", models()?.any { it.id == model } == true)
+            }
+            assertTrue("模型目录未保留全部选择", models()?.map { it.id }?.toSet() == choices.map { it.second }.toSet())
+            for ((session, model) in choices) {
                 val request = JSONObject().put("request", JSONObject().put("sessionId", session))
                 val snapshot = client.call("session/projections", request) as JSONObject
                 val next = snapshot.getJSONObject("values").getJSONObject("modelSelection").getJSONObject("next")
@@ -126,7 +132,7 @@ class ModelChannelDeviceTest {
             }
         } finally {
             withContext(NonCancellable) {
-                ModelChannel.applyDsh(client, profile, session, remove = true)
+                ModelChannel.applyDsh(client, profile, null, remove = true)
                 assertTrue("合成渠道或凭据未移除", !configured() && models() == null)
             }
         }

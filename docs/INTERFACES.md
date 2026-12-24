@@ -695,3 +695,14 @@ TANUKI_IDENTITY pid=<pid> ppid=<parent> uid=<uid> euid=<euid> gid=<gid> pgid=<pg
 ### 账号和模型通道
 
 Flutter 的 hubProfiles 返回渠道、兼容列表和无密钥的状态投影。hubModels 使用编辑草稿，hubSavedModels 以当前主机的本地渠道 ID 提取模型。hubSave 的 useDsh 决定本次是否同步，未就绪时只保存待应用的渠道 ID。hubBindAgent 仅修改下一次启动的绑定，hubSelectCli 还会归档当前会话并新建。hubSelectModel 发送当前会话、供应商、模型和可选推理强度。hubAccountState、hubAccountStart 和 hubAccountCancel 只提供本机 DSH 的官方账号状态。
+
+
+## 账号与选模通道（0.1.26）
+
+Flutter 通过 ChatSurface 请求 WorkspaceHub。本机的 hubAccountState、hubAccountStart 和 hubAccountCancel 仅返回状态。pending 的 canCancel 为 true 时，当前窗口可以取消授权。宿主重新核对本机进程代次、授权尝试和阶段。授权地址、设备凭据和进程令牌不随这些响应发回。
+
+已连接 DSH 时 hubCatalog 可在无会话时读取。选定模型后，Flutter 通过 create 请求首次对话，并等待宿主投影给出当前会话 ID，之后才发送 hubSelectModel、hubApplyDsh 或带同步标记的 hubSave。切换主机、进入 CLI、创建失败或等待超过 20 秒时放弃选模。未启动时仍可仅保存本机渠道。修改已同步渠道的协议或地址前需要先解除关联。
+
+readAloud 接收当前会话 id 和历史消息 seq。宿主只从前台对应会话取回非用户回复，使用系统 TTS 分段朗读。Flutter 通过 readingSeq 跟踪正在朗读的消息，stopReading 立即结束。切页、切换对话和进入通话时，旧回调不能修改下一轮状态。
+
+codexInUse 表示本机 Codex 会话正在启动或运行。此时登录面板提示先结束会话并保留历史。openCodexDevice 的 external 参数仅由明确的外部登录按钮使用。默认优先当前任务中的系统授权标签页。

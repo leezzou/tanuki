@@ -372,7 +372,7 @@ class MainActivity : ComponentActivity() {
                     }
                     action(command, requestNotifications = false)
                 }
-                val hub = remember(nativeClient, agents) { WorkspaceHub(manager, agents, nativeClient) }
+                val hub = remember(nativeClient, agents) { WorkspaceHub(manager, agents, nativeClient, this@MainActivity) }
                 val nativeController = remember(nativeClient) {
                     val admin = DshSessionAdminClient(DshAdminTransportAdapter(nativeClient::call))
                     DshNativeController(

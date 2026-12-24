@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'chat.dart';
 import 'style.dart';
+import 'go_motion.dart';
+import 'chat_details.dart';
 import 'tools/tools.dart';
 
 part 'conversation.dart';
@@ -20,6 +22,7 @@ part 'bindings.dart';
 part 'routes.dart';
 part 'extensions.dart';
 part 'setup.dart';
+part 'studio.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -107,37 +110,39 @@ class _Shortcut extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Material(
-      color: theme.scaffoldBackgroundColor,
-      borderRadius: BorderRadius.circular(12),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            vertical: compact ? 9 : 12,
-            horizontal: 3,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                icon,
-                color: theme.colorScheme.primary,
-                size: compact ? 21 : 23,
-              ),
-              SizedBox(height: compact ? 4 : 7),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  label,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurface,
-                    fontWeight: FontWeight.w500,
+    return Pressable(
+      child: Material(
+        color: theme.scaffoldBackgroundColor,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              vertical: compact ? 9 : 12,
+              horizontal: 3,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  color: theme.colorScheme.primary,
+                  size: compact ? 21 : 23,
+                ),
+                SizedBox(height: compact ? 4 : 7),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -359,106 +364,137 @@ class _WorkbenchState extends State<Workbench> {
                   width: (viewport.width - 24).clamp(0.0, 320.0),
                   child: drawer,
                 ),
-          body: Row(
-            children: [
-              if (wide) SizedBox(width: 296, child: drawer),
-              Expanded(
-                child: Column(
-                  children: [
-                    SizedBox(
-                      height: headerHeight,
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: viewport.width < 320 ? 2 : 8,
-                        ),
-                        child: Row(
-                          children: [
-                            if (!wide)
-                              IconButton(
-                                tooltip: '对话列表',
-                                icon: const Icon(Icons.menu_rounded),
-                                onPressed: () =>
-                                    _scaffold.currentState?.openDrawer(),
-                              ),
-                            Expanded(
-                              child: Align(
-                                alignment: Alignment.centerLeft,
-                                child: _SessionSelector(
-                                  title: name.isNotEmpty ? name : '豆芽',
-                                  detail: detail,
-                                  live: chat.has('live'),
-                                  onTap: () => _open('agents'),
-                                ),
+          body: _StudioBackdrop(
+            child: Row(
+              children: [
+                if (wide) SizedBox(width: 296, child: drawer),
+                Expanded(
+                  child: Column(
+                    children: [
+                      SizedBox(
+                        height: headerHeight,
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: viewport.width < 320 ? 2 : 8,
+                          ),
+                          child: IconButtonTheme(
+                            data: IconButtonThemeData(
+                              style: IconButton.styleFrom(
+                                shape: const CircleBorder(),
+                                iconSize: 21,
+                                backgroundColor: Theme.of(
+                                  context,
+                                ).colorScheme.surface.withValues(alpha: .88),
+                                elevation: 2,
+                                shadowColor: const Color(0x35305f55),
+                                minimumSize: const Size.square(40),
+                                tapTargetSize: MaterialTapTargetSize.padded,
                               ),
                             ),
-                            if (!chat.flag('simple') &&
-                                id.isNotEmpty &&
-                                viewport.width >= 365)
-                              IconButton(
-                                tooltip: chat.has('cli') ? '并行协作' : '终端',
-                                icon: Icon(
-                                  chat.has('cli')
-                                      ? Icons.groups_outlined
-                                      : Icons.terminal_rounded,
-                                  size: 21,
+                            child: Row(
+                              children: [
+                                if (!wide)
+                                  IconButton(
+                                    tooltip: '对话列表',
+                                    icon: const Icon(Icons.menu_rounded),
+                                    onPressed: () =>
+                                        _scaffold.currentState?.openDrawer(),
+                                  ),
+                                Expanded(
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: _SessionSelector(
+                                      title: name.isNotEmpty ? name : '新对话',
+                                      detail: detail,
+                                      live: chat.has('live'),
+                                      onTap: () => _open('agents'),
+                                    ),
+                                  ),
                                 ),
-                                onPressed: () => _open(
-                                  chat.has('cli') ? 'peers' : 'terminal',
+                                if (!chat.flag('simple') &&
+                                    id.isNotEmpty &&
+                                    viewport.width >= 365)
+                                  IconButton(
+                                    tooltip: chat.has('cli') ? '并行协作' : '终端',
+                                    icon: Icon(
+                                      chat.has('cli')
+                                          ? Icons.groups_outlined
+                                          : Icons.terminal_rounded,
+                                      size: 21,
+                                    ),
+                                    onPressed: () => _open(
+                                      chat.has('cli') ? 'peers' : 'terminal',
+                                    ),
+                                  ),
+                                if (viewport.width >= 358 &&
+                                    id.isNotEmpty &&
+                                    chat.flag('simple'))
+                                  IconButton(
+                                    tooltip: '打开通话',
+                                    icon: const Icon(Icons.call_outlined),
+                                    onPressed: () => _open('voice'),
+                                  ),
+                                if (viewport.width >= 280)
+                                  IconButton(
+                                    tooltip: '新对话',
+                                    icon: const Icon(
+                                      Icons.edit_square,
+                                      size: 21,
+                                    ),
+                                    onPressed: chat.has('creating')
+                                        ? null
+                                        : () => _open('create'),
+                                  ),
+                                IconButton(
+                                  tooltip: '更多功能',
+                                  icon: const Icon(Icons.more_horiz_rounded),
+                                  onPressed: _menu,
                                 ),
-                              ),
-                            if (viewport.width >= 280)
-                              IconButton(
-                                tooltip: '新对话',
-                                icon: const Icon(Icons.edit_square, size: 21),
-                                onPressed: chat.has('creating')
-                                    ? null
-                                    : () => _open('create'),
-                              ),
-                            IconButton(
-                              tooltip: '更多功能',
-                              icon: const Icon(Icons.more_horiz_rounded),
-                              onPressed: _menu,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    SizedBox(
-                      height: progressHeight,
-                      child: chat.has('loading') || chat.has('creating')
-                          ? const LinearProgressIndicator()
-                          : null,
-                    ),
-                    if (id.isEmpty) access,
-                    Expanded(
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 820),
-                          child: _SessionView(
-                            id: id,
-                            child: Conversation(
-                              key: ValueKey(id),
-                              chat: chat,
-                              open: _open,
+                              ],
                             ),
                           ),
                         ),
                       ),
-                    ),
-                    if (id.isNotEmpty) ...[
-                      access,
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: 820,
-                          maxHeight: math.min(viewport.height * .56, remaining),
-                        ),
-                        child: Composer(chat: chat, open: _open),
+                      SizedBox(
+                        height: progressHeight,
+                        child: chat.has('loading') || chat.has('creating')
+                            ? const LinearProgressIndicator()
+                            : null,
                       ),
+                      if (id.isEmpty) access,
+                      Expanded(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 820),
+                            child: _SessionView(
+                              id: id,
+                              child: Conversation(
+                                key: ValueKey(id),
+                                chat: chat,
+                                open: _open,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (id.isNotEmpty) ...[
+                        access,
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: 820,
+                            maxHeight: math.min(
+                              viewport.height * .56,
+                              remaining,
+                            ),
+                          ),
+                          child: Composer(chat: chat, open: _open),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
@@ -537,7 +573,9 @@ class _SessionSelector extends StatelessWidget {
       message: '切换 Agent',
       child: Material(
         color: colors.surface,
-        shape: StadiumBorder(side: BorderSide(color: colors.outlineVariant)),
+        shape: const StadiumBorder(),
+        elevation: 3,
+        shadowColor: const Color(0x35305f55),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
@@ -556,7 +594,8 @@ class _SessionSelector extends StatelessWidget {
                           title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleLarge?.copyWith(
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontSize: 15,
                             height: 1.15,
                           ),
                         ),

@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** 渠道只按预设协议探测，拒绝重定向，返回值仅保留模型标识。 */
 internal object ModelChannel {
@@ -82,35 +84,68 @@ internal object ModelChannel {
         }
         require(depth == 0 && !quoted)
     }
-    /** 每个豆芽渠道独享配置项，避免覆盖用户手工添加的同名供应商。 */
-    suspend fun applyDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean) {
-        val route = "douya-" + profile.getString("id")
-        val ref = route.uppercase().replace('-', '_') + "_API_KEY"
-        val provider = profile.getString("provider")
-        val model = profile.getString("model")
-        val action = JSONObject().put("path", JSONArray(listOf("providers", route)))
-        if (remove) action.put("op", "unset") else {
-            require(provider != "google" && !session.isNullOrBlank())
-            require(profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
-            val api = if (provider == "anthropic") "anthropic-messages" else "openai-completions"
-            val settings = JSONObject().put("api", api).put("apiKeyEnv", ref)
-                .put("displayName", profile.getString("name"))
-                .put("baseURL", serviceRoot(profile))
-                .put("models", JSONArray().put(JSONObject().put("id", model)))
-            action.put("op", "set").put("value", settings)
+    private val channelWrites = Mutex()
+
+    /** 所有会话共享同一个供应商目录。只改豆芽创建的条目，保留其他会话选择过的模型。 */
+    suspend fun applyDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean): Unit =
+        channelWrites.withLock {
+            val route = "douya-" + profile.getString("id")
+            val ref = route.uppercase().replace('-', '_') + "_API_KEY"
+            val provider = profile.getString("provider")
+            val model = profile.getString("model")
+            if (!remove) {
+                require(provider != "google" && !session.isNullOrBlank())
+                require(profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
+            }
+            val ns = "llm-pi-ai"
+            val settings = transport.call("settings/describe", JSONObject()) as JSONObject
+            check(settings.getBoolean("writable"))
+            val view = settings.getJSONArray("namespaces").objects().single { it.optString("ns") == ns }
+            fun providers(layer: String) = view.optJSONObject(layer)?.optJSONObject("providers")
+            val existing = providers("user")?.optJSONObject(route)
+            check(providers("base")?.has(route) != true)
+            check(existing != null || providers("value")?.has(route) != true)
+            if (existing != null) check(existing.getString("apiKeyEnv") == ref)
+
+            val ops = JSONArray()
+            fun edit(field: String? = null, value: Any? = null) {
+                val path = JSONArray(listOf("providers", route))
+                if (field != null) path.put(field)
+                ops.put(JSONObject().put("path", path).put("op", if (value == null) "unset" else "set").put("value", value))
+            }
+            if (remove) {
+                if (existing != null) edit()
+            } else {
+                val api = if (provider == "anthropic") "anthropic-messages" else "openai-completions"
+                val base = serviceRoot(profile)
+                val name = profile.getString("name")
+                val addition = JSONObject().put("id", model)
+                if (existing == null) {
+                    edit(value = JSONObject().put("api", api).put("apiKeyEnv", ref).put("displayName", name)
+                        .put("baseURL", base).put("models", JSONArray().put(addition)))
+                } else {
+                    // 若地址或协议在 DSH 侧另被修改，不能向它写入本机凭据。
+                    check(existing.getString("api") == api && existing.getString("baseURL") == base)
+                    val models = existing.getJSONArray("models")
+                    if (models.objects().none { it.getString("id") == model }) models.put(addition)
+                    edit("models", models)
+                    if (existing.optString("displayName") != name) edit("displayName", name)
+                }
+            }
+            // 跨窗口串行化并校验宿主版本。更新冲突时保留旧凭据，禁止先置空再改写。
+            if (ops.length() > 0) {
+                transport.call("settings/mutate", JSONObject().put("ns", ns)
+                    .put("expectedRevision", view.getLong("revision")).put("ops", ops))
+            }
+            val reference = JSONObject().put("ref", ref)
+            if (remove) {
+                val refs = transport.call("credentials/describe", JSONObject().put("refs", JSONArray().put(ref))) as JSONObject
+                if (refs.getJSONObject(ref).getBoolean("configured")) transport.call("credentials/unset", reference)
+            } else {
+                val key = if (profile.optBoolean("noAuth")) "douya-local" else profile.getString("apiKey")
+                transport.call("credentials/set", reference.put("value", key))
+                transport.call("session/selectModel", JSONObject().put("request", JSONObject()
+                    .put("sessionId", session).put("provider", route).put("model", model)))
+            }
         }
-        // 先解除旧凭据再变更地址，禁止把旧 Key 发送到修改后的地址。
-        val reference = JSONObject().put("ref", ref)
-        val refs = transport.call("credentials/describe", JSONObject().put("refs", JSONArray().put(ref))) as JSONObject
-        if (refs.optJSONObject(ref)?.optBoolean("configured") == true || refs.optJSONObject(ref)?.optBoolean("set") == true) {
-            transport.call("credentials/unset", reference)
-        }
-        transport.call("settings/mutate", JSONObject().put("ns", "llm-pi-ai").put("ops", JSONArray().put(action)))
-        if (!remove) {
-            val key = if (profile.optBoolean("noAuth")) "douya-local" else profile.getString("apiKey")
-            transport.call("credentials/set", reference.put("value", key))
-            transport.call("session/selectModel", JSONObject().put("request", JSONObject()
-                .put("sessionId", session).put("provider", route).put("model", model)))
-        }
-    }
 }

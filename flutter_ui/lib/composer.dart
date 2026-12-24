@@ -51,7 +51,12 @@ class _ModelActions extends StatelessWidget {
         Flexible(
           child: model.isEmpty
               ? const FittedBox(fit: BoxFit.scaleDown, child: Text('切换模型'))
-              : Text(model, maxLines: 1, overflow: TextOverflow.ellipsis),
+              : Text(
+                  _modelLabel(model),
+                  semanticsLabel: model,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
         ),
         const SizedBox(width: 3),
         const Icon(Icons.expand_more_rounded, size: 18),
@@ -69,12 +74,13 @@ class _ModelActions extends StatelessWidget {
               return Row(
                 children: [
                   SizedBox(
-                    width: math.min(160.0, bounds.maxWidth * .51),
+                    width: math.min(142.0, bounds.maxWidth * .47),
                     height: height,
                     child: TextButton(
                       onPressed: account,
                       style: TextButton.styleFrom(
-                        backgroundColor: colors.primaryContainer,
+                        shape: const StadiumBorder(),
+                        backgroundColor: colors.surface.withValues(alpha: .72),
                         padding: const EdgeInsets.symmetric(horizontal: 6),
                         textStyle: style,
                       ),
@@ -104,7 +110,11 @@ class _ModelActions extends StatelessWidget {
                           onPressed: choose,
                           style: OutlinedButton.styleFrom(
                             padding: const EdgeInsets.symmetric(horizontal: 6),
-                            backgroundColor: colors.surface,
+                            shape: const StadiumBorder(),
+                            side: BorderSide.none,
+                            backgroundColor: colors.surface.withValues(
+                              alpha: .83,
+                            ),
                             foregroundColor: colors.onSurface,
                             textStyle: style,
                           ),
@@ -274,10 +284,10 @@ class Composer extends StatelessWidget {
             decoration: BoxDecoration(
               color: colors.surface,
               borderRadius: BorderRadius.circular(26),
-              border: Border.all(color: colors.outlineVariant),
+              border: Border.all(color: colors.surface),
               boxShadow: [
                 BoxShadow(
-                  color: colors.shadow.withValues(alpha: .055),
+                  color: colors.shadow.withValues(alpha: .085),
                   blurRadius: 15,
                   offset: const Offset(0, 3),
                 ),
@@ -439,7 +449,7 @@ class Composer extends StatelessWidget {
                                       : const Duration(milliseconds: 140),
                                   child: Icon(
                                     !hasText
-                                        ? Icons.graphic_eq_rounded
+                                        ? Icons.mic_none_rounded
                                         : busy && !cli
                                         ? Icons.playlist_add_rounded
                                         : Icons.arrow_upward_rounded,

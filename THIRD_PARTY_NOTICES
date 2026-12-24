@@ -165,3 +165,9 @@ npm registry signatures, or publisher provenance. See docs/SECURITY.md.
 Release checklist must include a full dependency/license inventory generated
 from the actual APK and installed DSH lockfile; this summary is not a substitute
 for shipping all required corresponding sources and notices.
+
+
+PiPilot — Copyright (c) 2026 CikeSeven
+https://github.com/CikeSeven/pi_pilot
+MIT-licensed shortModelName and StreamingCursor adapted for the Flutter chat
+layer. See app/src/main/assets/licenses/PiPilot-MIT.txt for the full license.

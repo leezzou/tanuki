@@ -1,0 +1,127 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tanuki_ui/chat.dart';
+import 'package:tanuki_ui/main.dart';
+
+void main() {
+  late ChatModel chat;
+  late List<String> calls;
+  Finder input(String label) => find.byWidgetPredicate(
+    (w) => w is TextField && w.decoration?.labelText == label,
+  );
+  Future<void> tap(WidgetTester tester, Finder target) async {
+    await tester.ensureVisible(target);
+    await tester.pumpAndSettle();
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> open(WidgetTester tester, {bool offline = false}) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(350, 690);
+    addTearDown(tester.view.reset);
+    calls = [];
+    chat = ChatModel(
+      dispatch: (method, args) async {
+        calls.add(method);
+        if (method == 'hubProfiles')
+          return {
+            'profiles': [],
+            'compatible': {
+              'openai': ['QWEN', 'CODEX'],
+              'magpie': ['QWEN', 'CODEX'],
+            },
+            'defaults': {'openai': 'https://example.invalid/v1'},
+          };
+        if (method == 'hubModels' && offline)
+          throw PlatformException(code: 'offline');
+        if (method == 'hubModels')
+          return List.generate(9, (i) => 'demo/model-$i');
+        return null;
+      },
+    );
+    chat.apply({'id': 's', 'online': true});
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tap(tester, find.text('登录 / API Key'));
+    await tap(tester, find.text('填写 API Key'));
+  }
+
+  testWidgets('密钥只在点按后粘贴，修改地址时清空，切到后台重新隐藏', (tester) async {
+    var reads = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.getData') {
+          reads++;
+          return {'text': 'fake-ui-demo'};
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    await open(tester);
+    TextField key() => tester.widget<TextField>(input('API Key'));
+    expect(reads, 0);
+    expect(key().obscureText, isTrue);
+    await tap(tester, find.text('粘贴'));
+    expect(reads, 1);
+    expect(key().controller!.text, 'fake-ui-demo');
+    await tap(tester, find.byTooltip('显示密钥'));
+    expect(key().obscureText, isFalse);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(key().obscureText, isTrue);
+    await tester.enterText(input('自定义 API 地址'), 'https://example.invalid');
+    await tester.pumpAndSettle();
+    expect(key().controller!.text, isEmpty);
+    expect(calls, isNot(contains('hubModels')));
+    expect(calls, isNot(contains('hubSave')));
+  });
+
+  testWidgets('获取后可搜索并选模型，窄屏和键盘压缩后保存保持可点', (tester) async {
+    await open(tester);
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tap(tester, find.text('获取模型'));
+    final search = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.hintText == '搜索模型',
+    );
+    await tester.enterText(search, 'model-8');
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('demo/model-8'));
+    expect(
+      tester.widget<TextField>(input('模型 ID')).controller!.text,
+      'demo/model-8',
+    );
+    for (final size in [
+      const Size(320, 290),
+      const Size(240, 180),
+      const Size(680, 360),
+    ]) {
+      tester.view.physicalSize = size;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('保存并使用').hitTestable(), findsOneWidget);
+    }
+  });
+
+  testWidgets('模型发现失败可以手填继续，首次保存只有一个提交入口', (tester) async {
+    await open(tester, offline: true);
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tap(tester, find.text('获取模型'));
+    expect(find.textContaining('获取失败'), findsOneWidget);
+    expect(find.text('保存并使用'), findsOneWidget);
+    await tester.enterText(input('模型 ID'), 'demo/offline');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('获取失败'), findsNothing);
+    await tap(tester, find.text('保存并使用'));
+    expect(calls.where((m) => m == 'hubSave').length, 1);
+  });
+}

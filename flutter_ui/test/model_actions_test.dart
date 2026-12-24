@@ -24,6 +24,9 @@ void main() {
     WidgetTester tester,
     Wire values, {
     bool hasProfiles = false,
+    bool foreignAuthorization = false,
+    bool switchToCli = false,
+    bool signedIn = false,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = sizes.first;
@@ -33,10 +36,32 @@ void main() {
     chat = ChatModel(
       dispatch: (method, args) async {
         calls.add(method);
+        if (method == 'create') {
+          Future<void>.delayed(const Duration(milliseconds: 50), () {
+            chat.apply({'creating': true});
+          });
+          Future<void>.delayed(const Duration(milliseconds: 100), () {
+            chat.apply({
+              'id': 's-first',
+              'creating': false,
+              'online': true,
+              'cli': switchToCli,
+            });
+          });
+          return null;
+        }
+        if (method == 'hubAccountState' && signedIn) {
+          return {'status': 'signedIn'};
+        }
+        if (method == 'agent') writes.add(args);
+        if (method == 'hubAccountState' && foreignAuthorization) {
+          return {'status': 'pending', 'canCancel': false};
+        }
         if (method == 'hubAccountState' || method == 'hubAccountCancel') {
           return {'status': 'ready'};
         }
-        if (method == 'hubAccountStart') return {'status': 'pending'};
+        if (method == 'hubAccountStart')
+          return {'status': 'pending', 'canCancel': true};
         if (method == 'hubSavedModels') return ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
           return {
@@ -136,10 +161,89 @@ void main() {
     expect(calls, isNot(contains('hubAccountStart')));
     await tap(tester, '登录 DeepSeek');
     expect(calls.last, 'hubAccountStart');
-    expect(find.text('等待浏览器授权，点此取消'), findsOneWidget);
+    expect(find.text('等待授权，点此取消'), findsOneWidget);
     await tap(tester, '登录 DeepSeek');
     expect(calls.last, 'hubAccountCancel');
-    expect(find.text('等待浏览器授权，点此取消'), findsNothing);
+    expect(find.text('等待授权，点此取消'), findsNothing);
+  });
+
+  testWidgets('其他窗口发起的浏览器登录只显示等待状态', (tester) async {
+    await mount(tester, {
+      'id': 'demo',
+      'online': true,
+    }, foreignAuthorization: true);
+    await tap(tester, account);
+    expect(find.text('请在原窗口中完成授权'), findsOneWidget);
+    await tap(tester, '登录 DeepSeek');
+    expect(calls, isNot(contains('hubAccountCancel')));
+    expect(calls, isNot(contains('hubAccountStart')));
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('其他 CLI 对话中点击已登录的 DeepSeek 会回到 DSH', (tester) async {
+    await mount(tester, {
+      'id': 'q',
+      'online': true,
+      'cli': true,
+      'program': 'QWEN',
+    }, signedIn: true);
+    await tap(tester, account);
+    expect(find.text('切换到 DSH'), findsOneWidget);
+    await tap(tester, '已登录 DeepSeek');
+    expect(calls.last, 'agent');
+    expect(writes.single['program'], 'DSH');
+  });
+
+  testWidgets('空主机先浏览目录，仅在选模型时新建会话并写入新会话', (tester) async {
+    await mount(tester, {'id': '', 'online': true, 'composeError': '上次失败'});
+    await tap(tester, picker);
+    expect(find.text('启动 DSH'), findsNothing);
+    expect(calls, ['hubProfiles', 'hubCatalog']);
+    await tap(tester, '快速模型');
+    expect(calls, ['hubProfiles', 'hubCatalog', 'create', 'hubSelectModel']);
+    expect(writes.single['id'], 's-first');
+  });
+
+  testWidgets('空主机也可从渠道操作直接应用模型', (tester) async {
+    await mount(tester, {'id': '', 'online': true}, hasProfiles: true);
+    await tap(tester, account);
+    final entry = find.byTooltip('渠道操作').first;
+    await tester.ensureVisible(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tap(tester, '应用到本机 DSH');
+    expect(calls, isNot(contains('create')));
+    await tap(tester, '应用');
+    expect(calls, containsAllInOrder(['create', 'hubApplyDsh']));
+    expect(writes.single['profileId'], 'channel-one');
+    expect(writes.single['id'], 's-first');
+  });
+
+  testWidgets('从账号页选模返回时刷新关联状态', (tester) async {
+    await mount(tester, {'id': 's1', 'online': true}, hasProfiles: true);
+    await tap(tester, account);
+    await tap(tester, picker);
+    final option = find.descendant(
+      of: find.byType(BottomSheet),
+      matching: find.text('local/demo'),
+    );
+    await tester.ensureVisible(option);
+    await tester.pumpAndSettle();
+    await tester.tap(option);
+    await tester.pumpAndSettle();
+    await tap(tester, '确认切换');
+    expect(calls, containsAllInOrder(['hubApplyDsh', 'hubProfiles']));
+    expect(find.text('账号与模型'), findsOneWidget);
+  });
+
+  testWidgets('新建会话中切到 CLI 时放弃切换 DSH 模型', (tester) async {
+    await mount(tester, {'id': '', 'online': true}, switchToCli: true);
+    await tap(tester, picker);
+    await tap(tester, '快速模型');
+    expect(calls, contains('create'));
+    expect(writes, isEmpty);
   });
 
   testWidgets('Codex 登录先检测内置命令，明确点击后才进行授权', (tester) async {
@@ -271,6 +375,8 @@ void main() {
     await tap(tester, 'local/second');
     expect(writes, isEmpty);
     await tap(tester, '确认切换');
+    expect(find.text('已切换模型'), findsOneWidget);
+    expect(find.text('已选择，连接本机 DSH 后自动应用'), findsNothing);
     expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli']);
     expect(writes.single, {
       'id': 'cli1',

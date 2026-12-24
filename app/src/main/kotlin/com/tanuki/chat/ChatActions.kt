@@ -137,8 +137,10 @@ internal class ChatActions(
             "loginCodex" -> agents.loginCodex()
             "openCodexDevice" -> {
                 check(!agents.remote && agents.codexLogin == "pending" && agents.codexDeviceCode.isNotEmpty())
-                activity.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(CODEX_DEVICE_URL))
-                    .addCategory(Intent.CATEGORY_BROWSABLE))
+                val code = agents.codexDeviceCode
+                AccountBrowser.open(activity, CODEX_DEVICE_URL, call.argument<Boolean>("external") == true) {
+                    !agents.remote && agents.codexLogin == "pending" && agents.codexDeviceCode == code
+                }
             }
             "cancelCodexLogin" -> agents.cancelCodexLogin()
             "start" -> if (!online && !sshOnly) start()

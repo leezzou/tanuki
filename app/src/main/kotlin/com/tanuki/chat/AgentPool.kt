@@ -91,6 +91,20 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             }
         }
     }
+    // 旧连接取消和管道退出是异步的，不能把旧连接的清理结果写到刚刚恢复的会话里。
+    fun finishConnection(owner: Job, failure: String?, remote: Boolean = false): Boolean {
+        if (job !== owner) return false
+        loading = false
+        session = null
+        stream.clear()
+        running = false
+        error = if (owner.isCancelled) ""
+            else if (live) "进程已断开，可点按继续对话"
+            else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
+        live = false
+        return true
+    }
+
     fun frame() = mapOf(
         "id" to id, "title" to title, "agent" to program.title, "cli" to true, "archived" to archived,
         "program" to program.name, "currentModel" to activeModel,
@@ -141,10 +155,12 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
         private set
     private var loginJob: Job? = null
 
+    val codexInUse get() = all.values.any { it.program == AgentProgram.CODEX && (it.loading || it.live) }
+
     fun loginCodex() {
         check(runtime.state.value.remote.usingPhone)
         check(!remote && loginJob == null && setup.active == null)
-        check(all.values.none { it.program == AgentProgram.CODEX && (it.loading || it.live) })
+        check(!codexInUse)
         codexLogin = "pending"
         changed()
         loginJob = scope.launch(start = CoroutineStart.LAZY) {
@@ -220,9 +236,13 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
         val history = thread.history.toList()
         val previous = thread.route
         val sessionId = thread.continuation
-        thread.job = scope.launch(Dispatchers.IO) {
+        val closing = thread.job
+        val next = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val owner = coroutineContext.job
             var failure: String? = null
             try {
+                closing?.join()
+                ensureActive()
                 val (route, config) = if (remote) "ssh" to JSONObject() else withContext(agentStorageIo) {
                     val (binding, settings) = accounts.connection(program)
                     val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
@@ -235,6 +255,7 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 if (sessionId.isNotBlank()) config.put("sessionId", sessionId)
                 if (history.isNotEmpty()) config.put("history", AgentArchive.transcript(history, 30000))
                 withContext(Dispatchers.Main) {
+                    if (thread.job !== owner) throw CancellationException()
                     thread.route = route
                     thread.activeModel = config.optString("model")
                 }
@@ -242,12 +263,16 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                     ensureActive()
                     CliSession(program, pipe, connectionId != null) { event ->
                         withContext(Dispatchers.Main) {
+                            if (thread.job !== owner) throw CancellationException()
                             thread.update(event)
                             if (event["type"] in setOf("done", "error")) save(thread)
                             changed()
                         }
                     }.use { session ->
-                        thread.session = session
+                        withContext(Dispatchers.Main) {
+                            if (thread.job !== owner) throw CancellationException()
+                            thread.session = session
+                        }
                         session.run(config)
                     }
                 }
@@ -261,18 +286,12 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 // 外部程序报错可能包含环境变量、登录链接或主机路径，只展示固定提示。
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    thread.loading = false
-                    thread.session = null
-                    thread.stream.clear()
-                    thread.running = false
-                    thread.error = if (thread.job?.isCancelled == true) ""
-                        else if (thread.live) "进程已断开，可点按继续对话"
-                        else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
-                    thread.live = false
-                    changed()
+                    if (thread.finishConnection(owner, failure, remote)) changed()
                 }
             }
         }
+        thread.job = next
+        next.start()
     }
 
     fun send(thread: AgentThread, message: String, clearDraft: Boolean = true): Job {
@@ -287,6 +306,7 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
                 session.prompt(text)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
+                if (thread.session !== session) return@launch
                 thread.running = false
                 thread.error = "未能发送，请检查 Agent 连接"
                 if (clearDraft && thread.draft.isBlank()) thread.draft = text
@@ -306,6 +326,8 @@ internal class AgentPool(private val runtime: RuntimeManager, private val connec
         // 关闭后立即腾出会话名额，避免满五个会话时切换模型被旧进程阻挡。
         thread.live = false
         thread.loading = false
+        thread.session = null
+        thread.stream.clear()
         if (current === thread) select(null)
         if (thread.history.isEmpty() && thread.draft.isEmpty()) remove(thread)
         changed()

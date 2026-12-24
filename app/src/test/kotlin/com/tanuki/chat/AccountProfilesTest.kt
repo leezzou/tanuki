@@ -73,6 +73,27 @@ class AccountProfilesTest {
         assertNotEquals(old, store.connection(AgentProgram.CODEX).first)
     }
 
+    @Test fun linkedProviderCannotBeRedirectedAndDetachedAddressGetsNewRoute() {
+        val id = store.save(profile)
+        store.linked(id, true)
+        val moved = profile + mapOf("id" to id, "baseUrl" to "https://new.example/v1", "apiKey" to "different-key")
+        assertTrue(runCatching { store.save(moved) }.isFailure)
+        assertTrue(runCatching { store.save(profile + mapOf("id" to id, "provider" to "magpie")) }.isFailure)
+        assertEquals(profile["baseUrl"], store.get(id).getString("baseUrl"))
+        assertEquals(id, store.save(profile + mapOf("id" to id, "model" to "updated")))
+        store.linked(id, false)
+        val next = store.save(moved)
+        assertNotEquals(id, next)
+        assertTrue(runCatching { store.get(id) }.isFailure)
+        assertEquals(false, store.get(next).getBoolean("linked"))
+    }
+
+    @Test fun unsyncedProfileKeepsPendingIdentityWhenEdited() {
+        val id = store.save(profile)
+        val changed = profile + mapOf("id" to id, "baseUrl" to "https://new.example/v1", "apiKey" to "different-key")
+        assertEquals(id, store.save(changed))
+    }
+
     @Test fun rejectsInvalidOriginsAndIncompatibleBindings() {
         for (url in listOf("http://example.org", "https://bad@host", "https://host/?key=value", "file:///secret", "http://127.0.0.1.example")) {
             assertTrue(runCatching { store.save(profile + ("baseUrl" to url)) }.isFailure)

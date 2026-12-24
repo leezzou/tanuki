@@ -21,7 +21,8 @@ object DshOAuth {
 
     /** 普通标签拦截授权和完成页的等价路径。只有官方精确入口能单独签发登录上下文。 */
     fun requiresPrivateTab(uri: URI): Boolean {
-        if (!uri.host?.trimEnd('.').equals(PLATFORM, ignoreCase = true)) return false
+        val domain = uri.host?.trimEnd('.')?.lowercase() ?: return false
+        if (domain != PLATFORM && domain != "auth.openai.com") return false
         val segments = mutableListOf<String>()
         for (part in uri.path.orEmpty().split('/', '\\')) {
             when (val segment = part.substringBefore(';')) {
@@ -30,7 +31,11 @@ object DshOAuth {
                 else -> segments += segment
             }
         }
-        return segments.size >= 2 && segments[0].equals("dsh", true) &&
+        if (segments.size < 2) return false
+        if (domain == "auth.openai.com") {
+            return segments[0].equals("codex", true) && segments[1].equals("device", true)
+        }
+        return segments[0].equals("dsh", true) &&
             (segments[1].equals("authorize", true) || segments[1].equals("authorized", true))
     }
 

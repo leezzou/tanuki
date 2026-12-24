@@ -55,7 +55,8 @@ internal fun ChatSurface(
     var voiceState by remember { mutableStateOf<Frame>(emptyMap()) }
     val voice = remember { VoiceBinding(activity, scope, controller, agents) { voiceState = it } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
-    DisposableEffect(id) { onDispose { voice.hangup() } }
+    val reader = remember { MessageReader(activity) }
+    DisposableEffect(id) { onDispose { reader.stop(); voice.hangup() } }
 
     var pending by remember { mutableStateOf<Pair<DshComposerSessionToken, DshAttachmentKind>?>(null) }
     fun read(uris: List<Uri>?) {
@@ -114,8 +115,9 @@ internal fun ChatSurface(
     }
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + overview +
         (if (thread == null) hub?.modelFrame().orEmpty() else emptyMap()) + mapOf(
-        "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
+        "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
         "remote" to agents.remote, "codexDeviceCode" to agents.codexDeviceCode, "codexLogin" to agents.codexLogin,
+        "codexInUse" to agents.codexInUse,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
@@ -136,17 +138,34 @@ internal fun ChatSurface(
                 result.success(null)
             } else scope.launch {
                 try {
-                    if (call.method.startsWith("hub")) {
+                    if (call.method == "readAloud" || call.method == "stopReading") {
+                        val current = agents.current
+                        val snapshot = controller.state.value
+                        require(call.argument<String>("id") == (current?.id ?: snapshot.selectedId))
+                        if (call.method == "stopReading") reader.stop() else {
+                            check(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                            val seq = requireNotNull(call.argument<Int>("seq"))
+                            // 从当前会话回读回复，避免朗读已切换窗口或旧会话的内容。
+                            val message = (current?.history ?: chatHistory(snapshot)).first {
+                                it["seq"] == seq && it["user"] != true && it["text"] is String
+                            }
+                            voice.hangup()
+                            reader.start(seq, message["text"] as String)
+                        }
+                        result.success(null)
+                    } else if (call.method.startsWith("hub")) {
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
                         result.success(checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand))
                     } else {
+                        if (call.method == "call") reader.stop()
                         actions.dispatch(call)
                         result.success(null)
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
                     val message = when (call.method) {
+                        "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
                         "checkAgent", "installAgent" -> "请等待其他操作完成，并关闭要安装的 Agent 会话"
                         "agent", "create" -> "无法新建，请检查环境或关闭闲置的 Agent 会话"
@@ -167,6 +186,7 @@ internal fun ChatSurface(
                 Lifecycle.Event.ON_RESUME -> engine.lifecycleChannel.appIsResumed()
                 Lifecycle.Event.ON_PAUSE -> engine.lifecycleChannel.appIsInactive()
                 Lifecycle.Event.ON_STOP -> {
+                    reader.stop()
                     voice.hangup()
                     engine.lifecycleChannel.appIsPaused()
                 }

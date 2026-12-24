@@ -29,6 +29,19 @@ class DshOAuthPolicyTest {
         }
     }
 
+    @Test fun codexDevicePageCannotEscapeToOrdinaryChatLinks() {
+        listOf("https://auth.openai.com/codex/device",
+            "https://AUTH.openai.com.:443/codex/%64evice?source=fixture",
+            "https://auth.openai.com/a/../codex//device/").forEach {
+            assertTrue(DshOAuth.requiresPrivateTab(URI(it)))
+            assertFalse(DshOAuth.isAuthorization(it))
+        }
+        listOf("https://platform.deepseek.com/codex/device", "https://auth.openai.com/codex/device-help",
+            "https://openai.com/codex/device").forEach {
+            assertFalse(DshOAuth.requiresPrivateTab(URI(it)))
+        }
+    }
+
     @Test fun officialAuthorizationRequiresExactOriginAndAllowsOpaqueQuery() {
         assertTrue(DshOAuth.isAuthorization(authorization))
         assertTrue(DshOAuth.isAuthorization("https://platform.deepseek.com/dsh/authorize?opaque=fixture"))
