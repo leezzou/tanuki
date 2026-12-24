@@ -136,6 +136,24 @@ void main() {
     expect(saved['model'], 'demo/model-7');
     expect(saved['apiKey'], 'demo-fake');
   });
+  testWidgets('选模和取消都不会重新唤起密钥键盘', (tester) async {
+    await open(tester);
+    final key = input('API Key');
+    await tester.enterText(key, 'demo-fixture');
+    expect(tester.widget<TextField>(key).focusNode!.hasFocus, isTrue);
+    await tap(tester, find.text('获取模型'));
+    await tap(tester, find.text('demo/model-0'));
+    await tap(tester, find.text('确定（1）'));
+    expect(tester.widget<TextField>(key).focusNode!.hasFocus, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.enterText(key, 'new-demo');
+    await tap(tester, find.text('获取模型'));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(key).focusNode!.hasFocus, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+  });
+
   testWidgets('模型发现失败可以手填继续，首次保存只有一个提交入口', (tester) async {
     await open(tester, offline: true);
     await tester.enterText(input('API Key'), 'fake-key');

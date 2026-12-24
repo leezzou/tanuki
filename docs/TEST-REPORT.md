@@ -1,5 +1,26 @@
 # 测试现状
 
+## 豆芽 0.1.31 首次启动修复（2026-12-24）
+
+基线为合并 0.1.30 的 main e0e2f453c81505ed7e7426f701b68052516af717。前一版的合并后 verify 已通过。详见[本次交接](handoffs/20261224-1823-first-launch.md)。
+
+### 复现与修复
+
+在 Pixel_7_API_34_arm64 的空白临时实例上安装 GitHub 下载的 0.1.30，首次准备完成时出现 FlutterJNI 未连接的异常。FlutterView 解绑前工作台已释放引擎。重开后识别已装环境和选中的模型，没有重新下载。另复现勾选完多个模型返回时键盘自动弹出，先补 Flutter 回归并确认原实现失败。
+
+0.1.31 在环境就绪时保留同一连接的工作台。必须更换时，视图和消息通道都释放后才销毁引擎。账户编辑器在弹出选择前移开输入焦点。首次准备页上的「开始对话」可以在空主机直接创建会话。
+
+### 构建和测试
+
+- Android ARM64，开发签名 com.tanuki.modern.workspacecheck，versionCode 36，minSdk 26，targetSdk 28。assembleModernRelease 通过，APK 为 28,554,532 字节。SHA-256 为 678208992abb38730ab8700e8a4d684ecbee3b74c5bfa9c0cf34f6295cc43edf。签名 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。核对实际包名、版本、证书、APK 压缩内容、原生库、脚本和许可。
+- assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest 通过。JVM 1,717 项通过，无跳过，包含工作台释放顺序的三个新增用例。Lint 为 0 错误、117 警告、2 条提示。
+- Flutter 3.50.4 与 Dart 3.14.4。选模焦点和引导的两个测试文件共 13 项通过。格式检查与静态分析通过，完整测试 205 项通过。
+- Android 14 ARM64 模拟器 emulator-5582，调试包 com.tanuki.modern.rewrite.workspacecheck 和 instrumentation APK 均覆盖安装成功。21 项通过，包含 FlutterChatIntegrationTest 的同连接换通道、先释放父级两次再换引擎、PixelCopy 画面检查、Agent 与终端打开，另含本机账号网页、合成渠道、Codex 和 Qwen 真实模型请求、扩展文件、Ubuntu、tawcroot、Direct 和 PRoot、终端、WebView 与合成配对。测试后移除了本次端口转发。
+- Android 14 ARM64 的同一测试 AVD 在 emulator-5590 无快照临时环境中首次安装候选包。本机准备期间，用一条 Magpie 测试 Key 获取 3 个模型，勾选 Flash 和 Pro，键盘保持收起。Ubuntu 24.04.5、Node.js 24.24.0、DSH 0.3.0-rc.4 准备完成后进程未变，无崩溃。点「开始对话」直接进入新会话，已选的 DeepSeek Flash 返回 FIRST OK。
+- 用应用开关停止 DSH 后，当前前台保持停止。按 Home 后从桌面重新打开，DSH 自动启动，顶部显示状态，无底部错误。在启动中输入的草稿和键盘均保留到连接恢复，手动发送后得到 AUTO OK。再次停止服务并在空闲时仅结束临时实例上的本测试应用，冷启动也自动恢复了模型和两条问答。
+
+以上是在模拟器测试专用数据上验证。使用本地 3425 网关、合成凭据及无隐私的测试提问。未使用真机、真实第三方账号登录、生产签名、公网中继或真实语音服务。0.1.30 的 7 个 CLI × 2 种协议实测矩阵在该版上传后补跑通过，本次只重测了其中 Codex 和 Qwen。未将旧版矩阵或主机脚本测试算作本轮通过项。
+
 ## 豆芽 0.1.30 自动启动、对话与模型渠道（2026-12-24）
 
 基线为合并 0.1.29 的 main bb7dab3f9efa66440be8fe02e217f7a40da5d9d5，详见[交接](handoffs/20261224-1619-interactive-questions.md)。0.1.29 的 GitHub 附件中，APK 已下载核对并覆盖安装，两个助手的配置仍各自保留。下列结果仅代表本次所列构建。
@@ -97,7 +118,7 @@ Android 14、ARM64 隔离模拟器 Pixel_7_API_34_arm64，emulator-5582、用户
 
 ## 豆芽 0.1.26 修订（2026-12-23 至 24）
 
-基线 a5b6130495879b1c038012f3b07e93dd7650e0ab，见[交接](handoffs/20261223-2011-first-model.md)。此前 0.1.25 的发布后补测已完成，发布 APK 覆盖旧版，在模拟器上实测引导、选择 Magpie 网关、分配给 Codex 和 Qwen Code、为两个 Agent 选择不同模型并从关联图读回。0.1.25 的开发验证包 18 项设备测试、1,594 项 JVM 测试、lint 与三组 GitHub 检查均通过。
+基线 a5b6130495879b1c038012f3b07e93dd7650e0ab，见[交接](DEVELOPMENT-HISTORY.md#2026-12-23-首次选模与导航)。此前 0.1.25 的发布后补测已完成，发布 APK 覆盖旧版，在模拟器上实测引导、选择 Magpie 网关、分配给 Codex 和 Qwen Code、为两个 Agent 选择不同模型并从关联图读回。0.1.25 的开发验证包 18 项设备测试、1,594 项 JVM 测试、lint 与三组 GitHub 检查均通过。
 
 - Flutter 3.50.4 的格式、分析和 98 项测试通过。覆盖安装中配置、账号登录、首个会话选模、按 Agent 分配、跨页搜索、窄屏、引用撤销、朗读按钮、长回复与减少动画。使用合成输入和渠道。初次合入后修正了按键遮挡测试、重复的登录状态请求，以及动态光标无法等待静止的问题。
 - Gradle 8.13、JDK 17 离线运行 assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest、lintModernDebug，1,602 项 JVM 测试通过，无跳过。新增回归覆盖多会话选模、配置冲突、授权取消、朗读分段、旧进程收尾与新连接。

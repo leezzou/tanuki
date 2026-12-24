@@ -23,6 +23,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.chat.AgentPool
 import com.tanuki.chat.ChatSurface
+import com.tanuki.chat.WorkbenchEngine
 import com.tanuki.runtime.ServiceState
 import com.tanuki.runtime.operationActive
 import com.tanuki.ui.DshApprovalController
@@ -114,7 +115,7 @@ class FlutterChatIntegrationTest {
         }
     }
 
-    private fun mount(activity: MainActivity, sample: Sample, connection: State<DshTransport>) {
+    private fun mount(activity: MainActivity, sample: Sample, connection: State<DshTransport>, engine:State<WorkbenchEngine>) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val controller = DshNativeController(sample, scope)
         val composer = DshComposerController(DshComposerClient(DshNativeComposerRemote(sample)), MemoryDshDraftStore(), scope)
@@ -123,6 +124,8 @@ class FlutterChatIntegrationTest {
         composer.setSession(SESSION)
         controller.refresh()
         activity.setContent {
+            val retained=engine.value
+            DisposableEffect(retained) { onDispose { retained.close() } }
             DisposableEffect(Unit) {
                 onDispose {
                     approval.close()
@@ -139,7 +142,7 @@ class FlutterChatIntegrationTest {
                     sshOnly = false, installed = true, busy = false, agentReady = true,
                     onBrowser = { sample.forbidden() }, onLink = { sample.forbidden() },
                     onHosts = { sample.forbidden() },
-                    onStart = { sample.forbidden() }
+                    onStart = { sample.forbidden() }, retained=retained
                 )
             }
         }
@@ -254,7 +257,11 @@ class FlutterChatIntegrationTest {
         val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
             val connection = mutableStateOf<DshTransport>(sample)
-            scenario.onActivity { mount(it, sample, connection) }
+            lateinit var engine:androidx.compose.runtime.MutableState<WorkbenchEngine>
+            scenario.onActivity {
+                engine=mutableStateOf(WorkbenchEngine(it))
+                mount(it, sample, connection,engine)
+            }
             await(TITLE)
             await(QUESTION)
             await("登录 / API Key", action = true)
@@ -271,6 +278,18 @@ class FlutterChatIntegrationTest {
             scenario.onActivity {
                 assertSame(original, flutterSurface(it.window.decorView))
                 assertTrue(original.holder.surface.isValid)
+            }
+            // 重现首次安装完成和切换主机时，外层先于子页面释放的顺序。
+            scenario.onActivity {
+                val old=engine.value
+                old.close()
+                old.close()
+                assertTrue(original.holder.surface.isValid)
+                engine.value=WorkbenchEngine(it)
+            }
+            capture(scenario,"replaced",ANSWER)
+            scenario.onActivity {
+                assertTrue(original!==flutterSurface(it.window.decorView))
             }
             tap("切换 Agent")
             await("Claude Code")

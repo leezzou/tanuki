@@ -336,7 +336,8 @@ class MainActivity : ComponentActivity() {
                 val connectionId = s.remote.agentConnectionId
                 val sshOnly = connectionId != null && !s.remote.connected
                 val agentReady = connectionId != null || (components.ubuntuInstalled && components.nodeInstalled)
-                val agents = remember(connectionId, s.remote.cookieScope, agentReady) {
+                // 本机安装完成只改变可用性。保留同一主机的会话、首启引导与 Flutter 画面。
+                val agents = remember(connectionId, s.remote.cookieScope) {
                     AgentPool(manager, connectionId)
                 }
                 DisposableEffect(agents) { onDispose { agents.close() } }
