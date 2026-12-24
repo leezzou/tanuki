@@ -138,7 +138,7 @@ class _AgentPickerState extends State<_AgentPicker> {
     }
   }
 
-  // 仅请求宿主打开系统浏览器。登录结果、取消确认都由宿主回传。
+  // 仅请求宿主打开独立授权页。登录结果、取消确认都由宿主回传。
   Future<void> login({bool cancel = false}) async {
     if (remote ||
         !widget.current() ||
@@ -402,7 +402,12 @@ class _AgentPickerState extends State<_AgentPicker> {
           height: 2,
           child: active ? const LinearProgressIndicator() : null,
         ),
-        if (localCodex && installed) ...[
+        if (localCodex && installed && chat.has('codexInUse') && !waiting)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 12),
+            child: Text('登录前，请先到对话列表为本机 Codex 选择「结束并保留历史」。'),
+          )
+        else if (localCodex && installed) ...[
           Container(
             decoration: BoxDecoration(
               color: colors.primaryContainer,
@@ -428,7 +433,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                       'pending' =>
                         chat.text('codexDeviceCode').isEmpty
                             ? '正在获取设备码'
-                            : '等待浏览器登录',
+                            : '等待授权',
                       'failed' => '登录未完成',
                       _ => '账号',
                     },
@@ -528,6 +533,13 @@ class CodexDeviceCode extends StatelessWidget {
                 },
                 icon: const Icon(Icons.open_in_new_rounded, size: 17),
                 label: const Text('打开登录页'),
+              ),
+              TextButton(
+                onPressed: () {
+                  if (valid())
+                    chat.action('openCodexDevice', {'external': true});
+                },
+                child: const Text('改用外部浏览器'),
               ),
             ],
           ),

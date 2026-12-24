@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261223-1919-official-cli.md",
-  "recordSha256": "2bdf199231fd7ab120a0f57316c702fb484da007f1b32c09c6d9927f684c98f0",
-  "sourceFingerprint": "859bf9d27cbc9eff8805311399a61b91daeff42fe2305838335816ab2879c4c5",
-  "evidenceFingerprint": "f3d354d8bf9c7a952c9eb9c967ebf2bb491298c60d3d714549d5aa6ecac0faf9",
-  "fileCount": 1022
+  "record": "docs/handoffs/20261223-2011-first-model.md",
+  "recordSha256": "16a3d6a31f957661448a917d870d33faafd850f154772fc93fac4dc99ca86ac5",
+  "sourceFingerprint": "7f276c35036a52a3f6b35d6d103eb1a87bfaabe5eccea40bae8659ca4c2b2af3",
+  "evidenceFingerprint": "7803fc2c7b9cb93973fd0cce56d050f640d88676178e8d8d7390d1c02fb353f8",
+  "fileCount": 1038
 }

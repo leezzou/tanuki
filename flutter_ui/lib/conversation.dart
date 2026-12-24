@@ -39,7 +39,12 @@ class _ConversationState extends State<Conversation> {
       key: _key(row),
       child: row.containsKey('steps')
           ? _Steps(steps: records(row['steps']))
-          : _Message(text: row['text'], user: row['user'] == true, chat: chat),
+          : _Message(
+              text: row['text'],
+              user: row['user'] == true,
+              chat: chat,
+              seq: row['seq'] as int?,
+            ),
     );
   }
 
@@ -104,6 +109,14 @@ class _ConversationState extends State<Conversation> {
       final preparing = chat.has('busy') && !online && !ssh;
       final setup =
           !failed && needsSession && !chat.has('remote') && !_agentReady(chat);
+      if (!failed && !needsSession) {
+        return Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(14),
+            child: _QuickTasks(chat, widget.open),
+          ),
+        );
+      }
       return Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
@@ -217,26 +230,7 @@ class _ConversationState extends State<Conversation> {
                     ),
                   ],
                 ),
-              ] else
-                Wrap(
-                  alignment: WrapAlignment.center,
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    ActionChip(
-                      avatar: const Icon(Icons.folder_open_rounded, size: 18),
-                      label: const Text('梳理项目'),
-                      onPressed: () =>
-                          chat.insert('帮我阅读当前项目，梳理目录结构、运行方式和主要模块。'),
-                    ),
-                    ActionChip(
-                      avatar: const Icon(Icons.difference_outlined, size: 18),
-                      label: const Text('检查改动'),
-                      onPressed: () =>
-                          chat.insert('检查工作区里尚未提交的改动，按风险列出问题和验证建议。'),
-                    ),
-                  ],
-                ),
+              ],
             ],
           ),
         ),
@@ -336,12 +330,14 @@ class _Message extends StatelessWidget {
   final String text;
   final bool user;
   final bool streaming;
+  final int? seq;
   final ChatModel chat;
   const _Message({
     required this.text,
     required this.user,
     required this.chat,
     this.streaming = false,
+    this.seq,
   });
 
   @override
@@ -353,48 +349,44 @@ class _Message extends StatelessWidget {
       color: colors.onSurface,
     );
     if (user) {
-      final width = MediaQuery.sizeOf(context).width;
       return Align(
         alignment: Alignment.centerRight,
         child: Container(
-          constraints: BoxConstraints(maxWidth: math.min(width * .79, 610)),
-          margin: const EdgeInsets.only(top: 12, bottom: 20),
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
+          constraints: BoxConstraints(
+            maxWidth: math.min(MediaQuery.sizeOf(context).width * .78, 580),
+          ),
+          margin: const EdgeInsets.only(top: 12, bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
           decoration: BoxDecoration(
-            color: colors.surfaceContainer,
-            borderRadius: BorderRadius.circular(16),
+            color: Color.alphaBlend(
+              colors.primary.withValues(alpha: .085),
+              colors.surfaceContainer,
+            ),
+            borderRadius: BorderRadius.circular(19),
           ),
           child: SelectableText(text, style: style),
         ),
       );
     }
     return Padding(
-      padding: const EdgeInsets.only(top: 8, bottom: 8),
+      padding: const EdgeInsets.only(top: 4, bottom: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              const _Sprout(size: 24),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  chat.has('cli') ? chat.text('agent') : '豆芽',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: colors.onSurface,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
           // 流式文本用轻量渲染，落盘后解析 Markdown。远端图片必须由用户明确打开。
           if (streaming)
-            Text(text, style: style)
+            Text.rich(
+              TextSpan(
+                style: style,
+                children: [
+                  TextSpan(text: text),
+                  const WidgetSpan(
+                    alignment: PlaceholderAlignment.middle,
+                    child: StreamingCursor(),
+                  ),
+                ],
+              ),
+            )
           else
             MarkdownBody(
               selectable: true,
@@ -430,28 +422,221 @@ class _Message extends StatelessWidget {
                 if (href != null) chat.action('link', {'url': href});
               },
             ),
-          if (!streaming)
-            Row(
-              children: [
-                IconButton(
-                  tooltip: '复制回答',
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: text));
-                    chat.message('已复制回答');
-                  },
-                  color: colors.onSurfaceVariant,
-                  icon: const Icon(Icons.copy_rounded, size: 17),
-                ),
-                IconButton(
-                  tooltip: '引用回答',
-                  onPressed: () => chat.insert(
-                    '${text.split('\n').map((s) => '> $s').join('\n')}\n\n',
-                  ),
-                  color: colors.onSurfaceVariant,
-                  icon: const Icon(Icons.format_quote_rounded, size: 21),
-                ),
-              ],
+          if (!streaming && text.isNotEmpty)
+            _ReplyActions(chat: chat, text: text, seq: seq),
+        ],
+      ),
+    );
+  }
+}
+
+class _ReplyActions extends StatefulWidget {
+  const _ReplyActions({
+    required this.chat,
+    required this.text,
+    required this.seq,
+  });
+  final ChatModel chat;
+  final String text;
+  final int? seq;
+  @override
+  State<_ReplyActions> createState() => _ReplyActionsState();
+}
+
+class _ReplyActionsState extends State<_ReplyActions> {
+  Timer? _timer;
+  bool _copied = false;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _copy() async {
+    try {
+      await Clipboard.setData(ClipboardData(text: widget.text));
+    } on PlatformException {
+      if (mounted) widget.chat.message('无法访问剪贴板，请选择文字后复制');
+      return;
+    }
+    if (!mounted) return;
+    _timer?.cancel();
+    setState(() => _copied = true);
+    _timer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  void _quote(String body) {
+    final chat = widget.chat;
+    final session = chat.id;
+    final before = chat.input.value;
+    final quote = body.split('\n').map((s) => '> $s').join('\n');
+    final draft = '$quote\n\n${before.text}';
+    if (draft.length > ChatModel.maxLength) {
+      chat.message('引用过长，请点「选择文字」引用一部分');
+      return;
+    }
+    // 引用固定放在草稿顶部。输入框已有选区时也不会替换用户原文。
+    chat.edit(draft);
+    var edited = false;
+    void guard() {
+      if (chat.id != session || chat.input.text != draft) edited = true;
+    }
+
+    final messenger = chat.scaffold.currentState;
+    if (messenger == null) return;
+    chat.input.addListener(guard);
+    messenger.removeCurrentSnackBar();
+    messenger
+        .showSnackBar(
+          SnackBar(
+            content: const Text('已加入草稿'),
+            action: SnackBarAction(
+              label: '撤销引用',
+              onPressed: () {
+                if (edited || chat.id != session || chat.input.text != draft) {
+                  chat.message('草稿已变更，已保留当前内容');
+                  return;
+                }
+                chat.input.value = before.copyWith(composing: TextRange.empty);
+                chat.edit(before.text);
+              },
             ),
+          ),
+        )
+        .closed
+        .whenComplete(() => chat.input.removeListener(guard));
+  }
+
+  Future<void> _select() async {
+    final session = widget.chat.id;
+    final text = widget.text;
+    var selection = const TextSelection.collapsed(offset: 0);
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      sheetAnimationStyle: panelMotion(context),
+      builder: (sheet) => StatefulBuilder(
+        builder: (context, refresh) {
+          final part = !selection.isCollapsed && selection.isValid;
+          return SafeArea(
+            top: false,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * .72,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '回答原文',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => Navigator.pop(
+                            sheet,
+                            part ? selection.textInside(text) : text,
+                          ),
+                          icon: const Icon(
+                            Icons.format_quote_rounded,
+                            size: 18,
+                          ),
+                          label: Text(part ? '引用选段' : '引用全文'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: SelectableText(
+                          text,
+                          onSelectionChanged: (value, _) {
+                            final changed =
+                                selection.isCollapsed != value.isCollapsed;
+                            selection = value;
+                            if (changed && context.mounted) refresh(() {});
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (!mounted || result == null || widget.chat.id != session) return;
+    _quote(result);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final chat = widget.chat;
+    final seq = widget.seq;
+    Widget button(
+      String label,
+      IconData icon,
+      VoidCallback tap, {
+      bool active = false,
+    }) => IconButton(
+      tooltip: label,
+      onPressed: tap,
+      style: IconButton.styleFrom(
+        minimumSize: const Size.square(40),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        foregroundColor: active ? colors.primary : colors.onSurfaceVariant,
+      ),
+      icon: AnimatedSwitcher(
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 140),
+        child: Icon(icon, key: ValueKey(icon), size: 19),
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 3),
+      child: Wrap(
+        children: [
+          button(
+            '复制回答',
+            _copied ? Icons.check_rounded : Icons.copy_rounded,
+            _copy,
+            active: _copied,
+          ),
+          button('引用回答', Icons.format_quote_rounded, () => _quote(widget.text)),
+          if (seq != null && seq > 0)
+            ListenableBuilder(
+              listenable: chat,
+              builder: (context, _) => chat.number('readingSeq') == seq
+                  ? button(
+                      '停止朗读',
+                      Icons.stop_circle_outlined,
+                      () => chat.action('stopReading'),
+                      active: true,
+                    )
+                  : button(
+                      '朗读回答',
+                      Icons.volume_up_outlined,
+                      () => chat.action('readAloud', {'seq': seq}),
+                    ),
+            ),
+          button('选择文字', Icons.text_fields_rounded, _select),
         ],
       ),
     );

@@ -1,5 +1,19 @@
 # 测试现状
 
+## 豆芽 0.1.26 修订（2026-12-23 至 24）
+
+基线 a5b6130495879b1c038012f3b07e93dd7650e0ab，见[交接](handoffs/20261223-2011-first-model.md)。此前 0.1.25 的发布后补测已完成，发布 APK 覆盖旧版，在模拟器上实测引导、选择 Magpie 网关、分配给 Codex 和 Qwen Code、为两个 Agent 选择不同模型并从关联图读回。0.1.25 的开发验证包 18 项设备测试、1,594 项 JVM 测试、lint 与三组 GitHub 检查均通过。
+
+- Flutter 3.50.4 的格式、分析和 98 项测试通过。覆盖安装中配置、账号登录、首个会话选模、按 Agent 分配、跨页搜索、窄屏、引用撤销、朗读按钮、长回复与减少动画。使用合成输入和渠道。初次合入后修正了按键遮挡测试、重复的登录状态请求，以及动态光标无法等待静止的问题。
+- Gradle 8.13、JDK 17 离线运行 assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest、lintModernDebug，1,602 项 JVM 测试通过，无跳过。新增回归覆盖多会话选模、配置冲突、授权取消、朗读分段、旧进程收尾与新连接。
+- Pixel_7_API_34_arm64 模板，Android 14，独立调试包 com.tanuki.modern.rewrite.workspacecheck。emulator-5582 的 19 项通过。包括设备码获取、登录 Intent、归档、扩展、三种引擎、PTY、Flutter 聊天、真实 DSH 多会话与渠道清理。Codex 和 Qwen Code 使用本机授权网关与合成消息。
+- 浏览器隔离回归首次在 WebView 113 上失败，控制器缺少 MULTI_PROFILE。产品会提示更新系统内核。没有把普通浏览器切到共享 Cookie。使用同一模板的另一只读副本 emulator-5584、WebView 159，BrowserTabLifecycleTest 的普通授权链接拦截、AccountBrowserTest 的合成授权 Intent 和 BrowserWorkspacePresentationTest 的控制权与返回共 3 项通过。授权 Intent 在两台设备各测一次。
+- 没有验证真实第三方登录、真机播音和回声消除、全量公网连接、所有 CLI 或旧内核浏览器。完整功能边界见[功能对照](FEATURE-STATUS.md)。本轮没有把早期版本测试合计为当前通过数。
+
+WebView 159 的控制权切换用例前两次未通过。第一次在 BrowserWorkspacePresentationTest.kt 第 174 行读取 snapshot 断言失败，原因未定。第二次遇到系统界面占焦点，抽屉未展开。唤醒回桌面后同一 APK 独跑通过。时钟跨越休眠，不能据此评估性能。
+
+调试包实测可接续已归档的 Qwen Code 对话，不重填密钥即可获取模型，从 DeepSeek Flash 切到 V4 Pro 并保留原对话。切换成功时曾误报等待 DSH 启动，随后只调整 Flutter 提示及回归测试，重跑 98 项通过并重建签名包。Android 仪器测试早于此提示改动。
+
 ## 豆芽 0.1.25 预览（2026-12-23）
 
 基线 ca3aadb，详细范围见[交接](handoffs/20261223-1919-official-cli.md)。用户要求先发预发布，剩余测试后置。

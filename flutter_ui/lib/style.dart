@@ -78,10 +78,10 @@ ThemeData douyaTheme(Brightness brightness) {
         outline: muted,
       );
   const control = RoundedRectangleBorder(
-    borderRadius: BorderRadius.all(Radius.circular(12)),
+    borderRadius: BorderRadius.all(Radius.circular(15)),
   );
   const card = RoundedRectangleBorder(
-    borderRadius: BorderRadius.all(Radius.circular(16)),
+    borderRadius: BorderRadius.all(Radius.circular(20)),
   );
   final title = TextStyle(
     color: ink,
@@ -158,7 +158,7 @@ ThemeData douyaTheme(Brightness brightness) {
       backgroundColor: surface,
       dragHandleColor: line,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
     ),
     inputDecorationTheme: InputDecorationThemeData(

@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接：[0.1.25 官方 CLI 与统一模型渠道](handoffs/20261223-1919-official-cli.md)。基线为合并 0.1.24 的 ca3aadbc7ee59e7a4937774b295772598e528f7d。0.1.25 / code 30 使用 com.tanuki.modern.workspacecheck、开发证书和 targetSdk 28。首选 tawcroot，DSH 按 npm latest 解析。发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
+当前交接：[0.1.26 首次选模与导航](handoffs/20261223-2011-first-model.md)。基线为合并 0.1.25 的 a5b6130495879b1c038012f3b07e93dd7650e0ab。0.1.26 / code 31 使用 com.tanuki.modern.workspacecheck、开发证书和 targetSdk 28。首选 tawcroot，DSH 按 npm latest 解析。范围见[交付对照](FEATURE-STATUS.md)。发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-23 | [首次选模与导航](handoffs/20261223-2011-first-model.md) | 引导、工作台、账号、选模、语音朗读、重连和授权 |
 | 2026-12-23 | [官方 CLI 和统一模型渠道](handoffs/20261223-1919-official-cli.md) | 本机登录、密钥、按 Agent 选模、历史、MCP 和技能 |
 | 2026-12-23 | [原生导航与手机登录](handoffs/20261223-1708-native-only.md) | 移除 DSH 网页和底栏、两步引导、Codex 手机登录 |
 | 2026-12-23 | [本机启动与窗口稳定性](handoffs/20261223-1615-duplex-runtime.md) | target 28、语音、Agent 安装、终端与键盘 |
 | 2026-12-23 | [豆芽对话工作台](handoffs/20261223-1437-douya-workbench.md) | 新版开发、测试与发布依据 |
-| 2026-12-23 | [DSH Go 对比](handoffs/20261223-1420-dsh-go-comparison.md) | 对照版本与改造前基线 |
 
 ## 全局未验证与暂停项
 

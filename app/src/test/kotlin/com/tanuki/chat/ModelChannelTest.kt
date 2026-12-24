@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.InetAddress
@@ -59,6 +60,80 @@ class ModelChannelTest {
         }
     }
 
+    private fun describe(setting: JSONObject? = null): JSONObject {
+        val values = JSONObject().put("providers", JSONObject().put("douya-demo", setting))
+        return JSONObject().put("writable", true).put("namespaces", JSONArray().put(JSONObject()
+            .put("ns", "llm-pi-ai").put("revision", 7).put("user", values).put("value", values)))
+    }
+
+    @Test fun existingModelsAreMergedWithoutRedirectingEarlierConversations() = runBlocking {
+        val base = "https://example.org/v1"
+        val profile = profile("openai", base)
+        val entry = JSONObject().put("baseURL", base).put("api", "openai-completions")
+            .put("apiKeyEnv", "DOUYA_DEMO_API_KEY").put("models", JSONArray().put(
+                JSONObject().put("id", "model-b").put("name", "已有模型")))
+        val calls = mutableListOf<String>()
+        val transport = object : DshTransport {
+            override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
+            override suspend fun call(method: String, args: JSONObject): Any? {
+                calls += method
+                when (method) {
+                    "settings/describe" -> return describe(entry)
+                    "settings/mutate" -> {
+                        assertEquals(7, args.getInt("expectedRevision"))
+                        val change = args.getJSONArray("ops").getJSONObject(0)
+                        assertEquals("models", change.getJSONArray("path").getString(2))
+                        val models = change.getJSONArray("value")
+                        assertEquals(2, models.length())
+                        assertEquals("已有模型", models.getJSONObject(0).getString("name"))
+                        assertEquals("model-a", models.getJSONObject(1).getString("id"))
+                        assertFalse(args.toString().contains("fixture-key"))
+                        entry.put("models", models)
+                    }
+                    "credentials/set", "session/selectModel" -> Unit
+                    else -> fail("不应先删除在用凭据")
+                }
+                return null
+            }
+            override fun live(sessionId: String) = emptyFlow<DshLiveEvent>()
+            override fun reset() = Unit
+        }
+        repeat(2) { ModelChannel.applyDsh(transport, profile, "session", false) }
+        for ((field, different) in listOf("baseURL" to "https://new.example/v1", "api" to "anthropic-messages",
+            "apiKeyEnv" to "UNRELATED_KEY")) {
+            calls.clear()
+            val original = entry.getString(field)
+            entry.put(field, different)
+            assertTrue(runCatching { ModelChannel.applyDsh(transport, profile, "session", false) }.isFailure)
+            assertEquals(listOf("settings/describe"), calls)
+            entry.put(field, original)
+        }
+    }
+
+    @Test fun staleRevisionDoesNotOverwriteOrClearCredentials() = runBlocking {
+        val calls = mutableListOf<String>()
+        val transport = object : DshTransport {
+            override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
+            override suspend fun call(method: String, args: JSONObject): Any? {
+                calls += method
+                when (method) {
+                    "settings/describe" -> return describe()
+                    "settings/mutate" -> {
+                        assertEquals(7, args.getInt("expectedRevision"))
+                        error("设置版本已变化")
+                    }
+                    else -> error("冲突期间不得写凭据")
+                }
+            }
+            override fun live(sessionId: String) = emptyFlow<DshLiveEvent>()
+            override fun reset() = Unit
+        }
+        assertTrue(runCatching {
+            ModelChannel.applyDsh(transport, profile("openai", null), "session", false)
+        }.isFailure)
+        assertEquals(listOf("settings/describe", "settings/mutate"), calls)
+    }
+
     @Test fun dshAnthropicAddsVersionInSdkAndOpenAiKeepsTheConfiguredPrefix() = runBlocking {
         for ((provider, base, expected) in listOf(
             Triple("anthropic", null, "https://api.anthropic.com"),
@@ -74,8 +149,7 @@ class ModelChannelTest {
                 override suspend fun call(method: String, args: JSONObject): Any? {
                     calls += method
                     when (method) {
-                        "credentials/describe" -> return JSONObject().put("DOUYA_DEMO_API_KEY",
-                            JSONObject().put("configured", true))
+                        "settings/describe" -> return describe()
                         "settings/mutate" -> {
                             val value = args.getJSONArray("ops").getJSONObject(0).getJSONObject("value")
                             assertEquals(expected, value.getString("baseURL"))
@@ -91,7 +165,7 @@ class ModelChannelTest {
                 override fun reset() = Unit
             }
             ModelChannel.applyDsh(transport, profile(provider, base), "local-session", false)
-            assertEquals(listOf("credentials/describe", "credentials/unset", "settings/mutate",
+            assertEquals(listOf("settings/describe", "settings/mutate",
                 "credentials/set", "session/selectModel"), calls)
         }
     }

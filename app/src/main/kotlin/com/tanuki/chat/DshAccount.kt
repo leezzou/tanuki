@@ -1,7 +1,6 @@
 package com.tanuki.chat
 
-import android.content.Intent
-import android.net.Uri
+import androidx.activity.ComponentActivity
 import com.tanuki.BuildConfig
 import com.tanuki.runtime.*
 import com.tanuki.web.DshOAuth
@@ -16,22 +15,20 @@ import java.net.URLDecoder
 import java.util.Locale
 import java.util.TimeZone
 
-/** 授权和回调由本机 DSH 持有。Flutter 只收到状态，授权地址仅交给系统浏览器。 */
-internal class DshAccount(private val transport: DshTransport, private val runtime: RuntimeManager) {
-    private val login = LocalDshSignIn(transport::call, {
+/** 授权和回调由本机 DSH 持有。Flutter 只收到状态，授权地址只交给应用内系统授权页。 */
+internal class DshAccount(private val transport: DshTransport, private val runtime: RuntimeManager, activity: ComponentActivity) {
+    private fun current(): Pair<String, Long>? {
         val generation = runtime.startRequestGeneration()
         val origin = runtime.origin
         val state = runtime.state.value
-        if (!state.remote.usingPhone || state.service != ServiceState.RUNNING || state.recovery.mode != RecoveryMode.NORMAL ||
+        return if (!state.remote.usingPhone || state.service != ServiceState.RUNNING || state.recovery.mode != RecoveryMode.NORMAL ||
             !runtime.cookieReady() || origin == null || generation != runtime.startRequestGeneration()) null
         else origin to generation
-    }) { url ->
-        // 仅允许浏览器接收。选择器不携带授权地址，不经过内置网页、普通标签或其它应用的深链接。
-        runtime.context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            addCategory(Intent.CATEGORY_BROWSABLE)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
-            selector = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)
-        })
+    }
+
+    private val login = LocalDshSignIn(transport::call, ::current) { url ->
+        val target = checkNotNull(current())
+        AccountBrowser.open(activity, url) { current() == target }
     }
 
     suspend fun state(): Frame = login.state()
@@ -42,7 +39,7 @@ internal class DshAccount(private val transport: DshTransport, private val runti
 internal class LocalDshSignIn(
     private val call: suspend (String, JSONObject) -> Any?,
     private val local: () -> Pair<String, Long>?,
-    private val openBrowser: (String) -> Unit
+    private val openBrowser: suspend (String) -> Unit
 ) {
     private companion object {
         // 多窗口共享同一个 DSH 进程。预读和发起必须成对执行，避免加入别的窗口已发起的授权。
@@ -84,7 +81,7 @@ internal class LocalDshSignIn(
                 }.also { check(it.optString("status") in setOf("signed-out", "credential-stored")) }
             }
             fun status(name: String): Frame {
-                if (name != "pending") mine = null
+                mine = null
                 return mapOf("status" to name)
             }
             var view = request("getState")
@@ -106,14 +103,18 @@ internal class LocalDshSignIn(
                     require(id.isNotBlank() && id.length <= 128 && id != previous?.optString("id"))
                     mine = Attempt(target, id)
                 }
-            } else if (action == Action.CANCEL && phase in active && mine != null) {
+            } else if (action == Action.CANCEL && phase in active && phase != "committing" && mine != null) {
                 view = request("cancelSignIn", JSONObject().put("attemptId", mine!!.id))
             }
             if (view.getString("status") == "credential-stored") return@withLock status("signedIn")
             val attempt = view.optJSONObject("attempt") ?: return@withLock status("ready")
-            when (attempt.getString("phase")) {
+            // 只允许当前窗口取消自己创建、仍在相同本机进程中且尚未提交的尝试。
+            if (attempt.optString("id") != mine?.id) mine = null
+            val current = attempt.getString("phase")
+            fun pending(): Frame = mapOf("status" to "pending", "canCancel" to (mine != null && current != "committing"))
+            when (current) {
                 "cancelled" -> status("ready")
-                "initializing", "exchanging", "committing" -> status("pending")
+                "initializing", "exchanging", "committing" -> pending()
                 "waiting-browser" -> {
                     val owned = mine
                     if (action != Action.CANCEL && owned != null && owned.id == attempt.getString("id") && !owned.opened) {
@@ -130,7 +131,7 @@ internal class LocalDshSignIn(
                             return@withLock status("failed")
                         }
                     }
-                    status("pending")
+                    pending()
                 }
                 else -> status("failed")
             }

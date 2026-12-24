@@ -14,13 +14,13 @@ class _BindingViews extends StatelessWidget {
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 220);
-    const labels = ['按渠道', '按 Agent', '关联图'];
+    const labels = ['按渠道', '按 Agent'];
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: dark ? const Color(0x0fffffff) : const Color(0xffe6e6eb),
-          borderRadius: BorderRadius.circular(8),
+          color: dark ? const Color(0x0fffffff) : const Color(0x1008352e),
+          borderRadius: BorderRadius.circular(16),
         ),
         child: Padding(
           padding: const EdgeInsets.all(2),
@@ -30,14 +30,14 @@ class _BindingViews extends StatelessWidget {
                 child: AnimatedAlign(
                   duration: motion,
                   curve: const Cubic(.2, .8, .2, 1),
-                  alignment: AlignmentDirectional(selected.toDouble() - 1, 0),
+                  alignment: AlignmentDirectional(selected * 2.0 - 1, 0),
                   child: FractionallySizedBox(
-                    widthFactor: 1 / 3,
+                    widthFactor: .5,
                     heightFactor: 1,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         color: dark ? const Color(0x26ffffff) : Colors.white,
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(14),
                         boxShadow: [
                           BoxShadow(
                             color: Color(dark ? 0x44000000 : 0x22000000),
@@ -273,7 +273,10 @@ class _AgentBindings extends StatelessWidget {
                 children: [
                   Flexible(
                     child: Text(
-                      model as String? ?? '选择渠道',
+                      _modelLabel(model as String? ?? '选择渠道'),
+                      maxLines: 2,
+                      textAlign: TextAlign.center,
+                      semanticsLabel: model,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),

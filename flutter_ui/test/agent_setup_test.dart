@@ -191,10 +191,15 @@ void main() {
     expect(find.text('用 ChatGPT 登录'), findsNothing);
     chat.apply({
       'codexLogin': 'idle',
+      'codexInUse': true,
       'agentSetup': [
         {'program': 'CODEX', 'state': 'INSTALLED'},
       ],
     });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('结束并保留历史'), findsOneWidget);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    chat.apply({'codexInUse': false});
     await tester.pumpAndSettle();
     await tap(tester, find.text('用 ChatGPT 登录'));
     expect(calls.single.$1, 'loginCodex');
@@ -215,7 +220,7 @@ void main() {
     );
     chat.apply({'codexDeviceCode': 'DEMO-1234'});
     await tester.pumpAndSettle();
-    expect(find.text('等待浏览器登录'), findsOneWidget);
+    expect(find.text('等待授权'), findsOneWidget);
     expect(find.text('用 ChatGPT 登录'), findsNothing);
     expect(find.text('DEMO-1234'), findsOneWidget);
     expect(copied, isEmpty);

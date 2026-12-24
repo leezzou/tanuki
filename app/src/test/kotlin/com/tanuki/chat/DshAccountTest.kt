@@ -57,9 +57,9 @@ class DshAccountTest {
         val login = host.account()
         assertEquals(mapOf("status" to "ready"), login.state())
         host.url += "&redirect_uri=http%3A%2F%2F127.0.0.1%3A45921%2Foauth%2Fcallback"
-        assertEquals(mapOf("status" to "pending"), login.start())
-        assertEquals(mapOf("status" to "pending"), login.state())
-        assertEquals(mapOf("status" to "pending"), login.start())
+        assertEquals(mapOf("status" to "pending", "canCancel" to true), login.start())
+        assertEquals(mapOf("status" to "pending", "canCancel" to true), login.state())
+        assertEquals(mapOf("status" to "pending", "canCancel" to true), login.start())
         assertEquals(1, host.opens)
         assertEquals(1, host.starts)
         host.stored = true
@@ -74,8 +74,10 @@ class DshAccountTest {
         val owner = host.account()
         val guest = host.account()
         assertEquals("pending", owner.start()["status"])
-        assertEquals("pending", guest.start()["status"])
-        guest.cancel()
+        val waiting = mapOf("status" to "pending", "canCancel" to false)
+        assertEquals(waiting, guest.state())
+        assertEquals(waiting, guest.start())
+        assertEquals(waiting, guest.cancel())
         assertEquals(0, host.cancels)
         assertEquals(1, host.opens)
         assertEquals("ready", owner.cancel()["status"])
@@ -84,8 +86,22 @@ class DshAccountTest {
         host.phase = ""
         owner.start()
         host.id = "replacement"
-        owner.cancel()
+        assertEquals(waiting, owner.cancel())
         assertEquals(1, host.cancels)
+    }
+
+    @Test fun committingAndChangedHostsCannotCancelEvenWithMatchingId() = runBlocking {
+        val host = Host()
+        val login = host.account()
+        assertEquals(true, login.start()["canCancel"])
+        host.phase = "committing"
+        assertEquals(false, login.state()["canCancel"])
+        assertEquals(false, login.cancel()["canCancel"])
+        host.phase = "waiting-browser"
+        host.target = host.origin to 2L
+        assertEquals(false, login.cancel()["canCancel"])
+        assertEquals(0, host.cancels)
+        assertEquals(1, host.opens)
     }
 
     @Test fun remoteAndMalformedOriginsAreNeverContacted() = runBlocking {
