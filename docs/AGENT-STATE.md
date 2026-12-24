@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接：[0.1.33 渠道恢复与对话动效](handoffs/20261224-2000-channel-resume.md)。基线为合并 0.1.32 的 234d270c1fc7f32f5bcba5f88fd78cb912640d00。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 38，targetSdk 28。
+当前交接：[0.1.34 提问卡片与启动验收](handoffs/20261225-0540-answer-transition.md)。基线为合并 0.1.33 的 489cc56e810fd5be5b5687cf6a4e3a65a16df73f。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 39，targetSdk 28。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-25 | [提问卡片与启动验收](handoffs/20261225-0540-answer-transition.md) | 提交首帧、连续切题、减少动效、全新安装并自动应用预选模型 |
 | 2026-12-24 | [渠道恢复与对话动效](handoffs/20261224-2000-channel-resume.md) | 记住预选模型、离线暂停、自动重连、当前渠道、答题和首段回复的过渡 |
 | 2026-12-24 | [账号渠道与对话](handoffs/20261224-1906-plan-channels.md) | 独立 ChatGPT 方案授权、可见模型、消息就地确认、答题回执和离线解包进度 |
 | 2026-12-24 | [首次启动修复](handoffs/20261224-1823-first-launch.md) | 首次安装时的界面切换、引擎生命周期、选模焦点和首个会话 |
 | 2026-12-24 | [自动启动与对话](handoffs/20261224-1619-interactive-questions.md) | 本机自动启动、启动草稿、原生提问、流式显示、多模型渠道和授权 |
-| 2026-12-24 | [工作台与外观](handoffs/20261224-1401-workbench-design.md) | 外观、登录、选模、跨页搜索、连接、草稿、终端与团队任务板 |
 
 ## 全局未验证与暂停项
 

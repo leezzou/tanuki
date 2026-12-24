@@ -518,30 +518,29 @@ class _ConversationState extends State<Conversation> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     // 问题始终位于列表尾部，晚到的工具行不能重建已经编辑的答案。
-                    _AnswerSpace(
-                      children: [
-                        if (inline != null)
-                          _InlineAnswer(
-                            key: ValueKey(inline['key']),
-                            chat: chat,
-                            request: inline,
-                            onAccepted: (answer) {
-                              if (!mounted || anchor == null) return;
-                              setState(() {
-                                (_answered[anchor] ??= []).add((
-                                  step: inline['step'] as int?,
-                                  after: anchorSeq,
-                                  view: _AnswerReceipt(
-                                    _questionTitle(inline),
-                                    answer,
-                                  ),
-                                ));
-                                _adoptAnswers(chat.history);
-                                _rendered.clear();
-                              });
-                            },
-                          ),
-                      ],
+                    _QuestionSpace(
+                      question: inline == null
+                          ? null
+                          : _InlineAnswer(
+                              key: ValueKey(inline['key']),
+                              chat: chat,
+                              request: inline,
+                              onAccepted: (answer) {
+                                if (!mounted || anchor == null) return;
+                                setState(() {
+                                  (_answered[anchor] ??= []).add((
+                                    step: inline['step'] as int?,
+                                    after: anchorSeq,
+                                    view: _AnswerReceipt(
+                                      _questionTitle(inline),
+                                      answer,
+                                    ),
+                                  ));
+                                  _adoptAnswers(chat.history);
+                                  _rendered.clear();
+                                });
+                              },
+                            ),
                     ),
                     if (busy &&
                         stream.isEmpty &&

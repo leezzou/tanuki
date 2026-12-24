@@ -132,24 +132,66 @@ class _SourceListing extends StatelessWidget {
   }
 }
 
-// 选项收起和回执展开使用相同的时长和曲线，避免贴底的列表瞬间跳动。
+// 旧卡在回执展开期间继续绘制，提交后第一帧即退出触摸、焦点和读屏。
+class _QuestionSpace extends StatelessWidget {
+  const _QuestionSpace({required this.question});
+  final Widget? question;
+
+  static Widget _reveal(Widget child, Animation<double> animation) =>
+      SizeTransition(
+        alignment: Alignment.topCenter,
+        sizeFactor: animation,
+        child: FadeTransition(opacity: animation, child: child),
+      );
+
+  static Widget _entry(Widget child, {required bool leaving}) => IgnorePointer(
+    key: child.key,
+    ignoring: leaving,
+    child: ExcludeFocus(
+      excluding: leaving,
+      child: ExcludeSemantics(excluding: leaving, child: child),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    return AnimatedSwitcher(
+      duration: reduce ? Duration.zero : _answerDuration,
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeOutCubic.flipped,
+      transitionBuilder: _reveal,
+      layoutBuilder: (current, old) {
+        if (current != null) return _entry(current, leaving: false);
+        if (reduce || old.isEmpty) return const SizedBox.shrink();
+        return _entry(old.last, leaving: true);
+      },
+      // 两个问题直接交替时复用展开位置，内部问题仍按各自的标识重置。
+      child: question == null ? null : KeyedSubtree(child: question!),
+    );
+  }
+}
+
+const _answerDuration = Duration(milliseconds: 230);
+
 class _AnswerSpace extends StatelessWidget {
   const _AnswerSpace({required this.children});
   final List<Widget> children;
-
   @override
-  Widget build(BuildContext context) => AnimatedSize(
-    alignment: Alignment.topCenter,
-    duration: MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 230),
-    curve: Curves.easeOutCubic,
-    child: Column(
+  Widget build(BuildContext context) {
+    final body = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: children,
-    ),
-  );
+    );
+    if (MediaQuery.disableAnimationsOf(context)) return body;
+    return AnimatedSize(
+      alignment: Alignment.topCenter,
+      duration: _answerDuration,
+      curve: Curves.easeOutCubic,
+      child: body,
+    );
+  }
 }
 
 /// 只有到达时就在视口内的行才有入场效果。滚回历史和重复投递不再次播放。
