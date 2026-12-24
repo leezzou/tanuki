@@ -11,12 +11,16 @@ import com.tanuki.ui.design.TanukiDesign
 /** 各Activity共用有效主题的系统栏策略；不改变全屏显隐和刘海布局。 */
 @Suppress("DEPRECATION")
 @Composable
-internal fun TanukiSystemBars(window: Window) {
-    val dark = TanukiDesign.tokens.isDark
+internal fun TanukiSystemBars(window: Window, workbench: Boolean = false) {
+    val tokens = TanukiDesign.tokens
+    val dark = tokens.isDark
     val background = MaterialTheme.colorScheme.background.toArgb()
-    LaunchedEffect(window, dark, background) {
-        window.statusBarColor = background
-        window.navigationBarColor = background
+    val tone = if (workbench) tokens.accent.tone(dark) else null
+    val status = tone?.start?.toInt() ?: background
+    val navigation = tone?.end?.toInt() ?: background
+    LaunchedEffect(window, dark, status, navigation) {
+        window.statusBarColor = status
+        window.navigationBarColor = navigation
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = !dark
             isAppearanceLightNavigationBars = !dark

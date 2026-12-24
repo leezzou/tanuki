@@ -274,22 +274,20 @@ class _ExtensionsState extends State<_Extensions> {
   @override
   Widget build(BuildContext context) => DefaultTabController(
     length: 2,
-    child: Scaffold(
-      appBar: AppBar(
-        title: const Text('MCP 与技能'),
-        actions: [
-          IconButton(
-            tooltip: '刷新扩展',
-            onPressed: busy || stale ? null : () => _load(),
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
-        bottom: const TabBar(
-          tabs: [
-            Tab(text: 'MCP'),
-            Tab(text: '技能'),
-          ],
+    child: StudioToolPage(
+      title: const Text('MCP 与技能'),
+      actions: [
+        IconButton(
+          tooltip: '刷新扩展',
+          onPressed: busy || stale ? null : () => _load(),
+          icon: const Icon(Icons.refresh_rounded),
         ),
+      ],
+      bottom: const TabBar(
+        tabs: [
+          Tab(text: 'MCP'),
+          Tab(text: '技能'),
+        ],
       ),
       body: stale
           ? const Center(child: Text('主机或会话已切换，请重新进入。'))

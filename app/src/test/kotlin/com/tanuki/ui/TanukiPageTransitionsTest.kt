@@ -101,9 +101,9 @@ class TanukiPageTransitionsTest {
         assertEquals(TanukiPageNavigation.Instant, tanukiPageNavigation(remote, remote))
     }
 
-    @Test fun webViewNeverReceivesHierarchyDisplacement() {
+    @Test fun webViewAndFlutterSurfaceNeverReceiveHierarchyDisplacement() {
         for (kind in TanukiPageNavigation.entries) for (direction in LayoutDirection.entries) {
-            val policy = tanukiPageMotion(kind, false, direction, webView = true)
+            val policy = tanukiPageMotion(kind, false, direction, fixedSurface = true)
             for (step in 0..10) assertEquals(0f, policy.offsetDp(step / 10f), 0f)
         }
     }

@@ -87,6 +87,8 @@ class _TerminalPaneState extends State<_TerminalPane> {
   final focus = FocusNode();
   final controller = TerminalController();
   final Map<String, _Row> items = {};
+  // 只记录本页收到过可写快照的终端。关闭时不抢占从未选择过的窗口。
+  final recent = <String>[];
   _SessionTerminal? emulator;
   final scroll = _HistoryScroll();
   final reviewing = ValueNotifier(false);
@@ -194,6 +196,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
     items
       ..clear()
       ..addEntries(rows.map((row) => MapEntry(row['id'] as String, row)));
+    recent.removeWhere((id) => items[id]?['state'] != 'running');
     if (!items.containsKey(selected)) clearScreen();
   });
 
@@ -278,6 +281,13 @@ class _TerminalPaneState extends State<_TerminalPane> {
           final wasWritable = writable;
           writable = value['writable'] == true && row['state'] == 'running';
           if (!writable && wasWritable) revoke();
+          if (writable && selected != null) {
+            recent
+              ..remove(selected)
+              ..add(selected!);
+          } else {
+            recent.remove(selected);
+          }
           if (value['type'] == 'snapshot') {
             emulator?.detach();
             final cols = row['cols'] as int;
@@ -404,18 +414,44 @@ class _TerminalPaneState extends State<_TerminalPane> {
     if (mounted) _toast(context, '已复制');
   }
 
+  String labelFor(String id) {
+    final title = items[id]!['title'] as String;
+    final same = items.keys
+        .where((key) => items[key]?['title'] == title)
+        .toList();
+    if (same.length == 1) return title;
+    return '$title ${same.indexOf(id) + 1}';
+  }
+
   Future<void> closeTerminal() async {
     final id = selected;
-    if (id == null ||
-        !await _confirm(context, '结束终端？', '这会终止这个终端及其运行的进程。', '结束') ||
-        !mounted)
+    if (id == null) return;
+    final back = recent.reversed
+        .where(
+          (previous) =>
+              previous != id && items[previous]?['state'] == 'running',
+        )
+        .firstOrNull;
+    final message = '将终止「${labelFor(id)}」及其运行的进程。';
+    if (!await _confirm(
+          context,
+          '结束终端？',
+          back == null ? message : '${message}随后重新连接「${labelFor(back)}」并取得输入权。',
+          back == null ? '结束' : '结束并返回',
+        ) ||
+        !mounted ||
+        id != selected)
       return;
     await request(() async {
       await api.call<void>('close', {'id': id});
       if (!mounted) return;
       items.remove(id);
+      recent.remove(id);
       clearScreen();
       error = null;
+      if (back != null && items[back]?['state'] == 'running') {
+        await attach(back);
+      }
     });
   }
 
@@ -485,100 +521,99 @@ class _TerminalPaneState extends State<_TerminalPane> {
     final heading = (height - toolbar - keys - 2 - (selected == null ? 0 : 88))
         .clamp(0.0, double.infinity);
     final compact = heading < 54 && items.isNotEmpty;
-    return Scaffold(
-      appBar: AppBar(
-        toolbarHeight: toolbar,
-        title: compact
-            ? PopupMenuButton<String>(
-                tooltip: '切换终端',
-                enabled: !disabled,
-                onSelected: select,
-                itemBuilder: (_) => [
-                  for (final entry in items.entries)
-                    CheckedPopupMenuItem(
-                      value: entry.key,
-                      checked: selected == entry.key,
-                      child: Text(
-                        entry.value['title'] as String,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                ],
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        error ?? '${info?['title'] ?? '终端'} · $status',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    const Icon(Icons.expand_more),
-                  ],
-                ),
-              )
-            : const Text('会话终端'),
-        actions: [
-          if (selected == null || media.size.width >= 340)
-            IconButton(
-              tooltip: '刷新列表',
-              icon: const Icon(Icons.refresh),
-              onPressed: disabled ? null : refresh,
-            ),
-          IconButton(
-            tooltip: '新建终端',
-            icon: const Icon(Icons.add_box_outlined),
-            onPressed: disabled ? null : create,
-          ),
-          if (selected != null)
-            PopupMenuButton<String>(
+    return StudioToolPage(
+      toolbarHeight: toolbar,
+      title: compact
+          ? PopupMenuButton<String>(
+              tooltip: '切换终端',
               enabled: !disabled,
-              onSelected: (action) {
-                switch (action) {
-                  case 'larger':
-                    setState(() => fontSize++);
-                  case 'smaller':
-                    setState(() => fontSize--);
-                  case 'refresh':
-                    refresh();
-                  case 'paste':
-                    paste();
-                  case 'keyboard':
-                    emulator?.view.currentState?.requestKeyboard();
-                  case 'rename':
-                    rename();
-                  case 'attach':
-                    request(() => attach(selected!));
-                  case 'close':
-                    closeTerminal();
-                }
-              },
-              tooltip: '终端选项',
+              onSelected: select,
               itemBuilder: (_) => [
-                if (writable) ...[
-                  const PopupMenuItem(value: 'keyboard', child: Text('唤起键盘')),
-                  const PopupMenuItem(value: 'paste', child: Text('粘贴')),
-                ],
-                if (media.size.width < 340)
-                  const PopupMenuItem(value: 'refresh', child: Text('刷新列表')),
-                const PopupMenuItem(value: 'attach', child: Text('重新连接')),
-                const PopupMenuItem(value: 'rename', child: Text('重命名')),
-                PopupMenuItem(
-                  value: 'larger',
-                  enabled: fontSize < 22,
-                  child: const Text('放大字号'),
-                ),
-                PopupMenuItem(
-                  value: 'smaller',
-                  enabled: fontSize > 10,
-                  child: const Text('缩小字号'),
-                ),
-                const PopupMenuItem(value: 'close', child: Text('结束终端')),
+                for (final entry in items.entries)
+                  CheckedPopupMenuItem(
+                    value: entry.key,
+                    checked: selected == entry.key,
+                    child: Text(
+                      labelFor(entry.key),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
               ],
-            ),
-        ],
-      ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      error ??
+                          '${info == null ? '终端' : labelFor(selected!)} · $status',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const Icon(Icons.expand_more),
+                ],
+              ),
+            )
+          : const Text('会话终端'),
+      actions: [
+        if (selected == null)
+          IconButton(
+            tooltip: '刷新列表',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: disabled ? null : refresh,
+          ),
+        IconButton(
+          tooltip: '新建终端',
+          icon: const Icon(Icons.add_rounded),
+          onPressed: disabled ? null : create,
+        ),
+        if (selected != null)
+          PopupMenuButton<String>(
+            enabled: !disabled,
+            onSelected: (action) {
+              switch (action) {
+                case 'larger':
+                  setState(() => fontSize++);
+                case 'smaller':
+                  setState(() => fontSize--);
+                case 'refresh':
+                  refresh();
+                case 'paste':
+                  paste();
+                case 'keyboard':
+                  emulator?.view.currentState?.requestKeyboard();
+                case 'rename':
+                  rename();
+                case 'attach':
+                  request(() => attach(selected!));
+                case 'close':
+                  closeTerminal();
+              }
+            },
+            tooltip: '终端选项',
+            itemBuilder: (_) => [
+              if (writable) ...[
+                const PopupMenuItem(value: 'keyboard', child: Text('唤起键盘')),
+                const PopupMenuItem(value: 'paste', child: Text('粘贴')),
+              ],
+              const PopupMenuItem(value: 'refresh', child: Text('刷新列表')),
+              const PopupMenuItem(value: 'attach', child: Text('重新连接')),
+              const PopupMenuItem(value: 'rename', child: Text('重命名')),
+              PopupMenuItem(
+                value: 'larger',
+                enabled: fontSize < 22,
+                child: const Text('放大字号'),
+              ),
+              PopupMenuItem(
+                value: 'smaller',
+                enabled: fontSize > 10,
+                child: const Text('缩小字号'),
+              ),
+              const PopupMenuItem(value: 'close', child: Text('结束终端')),
+            ],
+          ),
+      ],
       body: SafeArea(
         child: Column(
           children: [
@@ -616,19 +651,31 @@ class _TerminalPaneState extends State<_TerminalPane> {
                                       child: ChoiceChip(
                                         selected: entry.key == selected,
                                         showCheckmark: false,
-                                        selectedColor: colors.primaryContainer,
+                                        selectedColor: colors.primary,
+                                        backgroundColor: colors.surface,
+                                        labelStyle: TextStyle(
+                                          color: entry.key == selected
+                                              ? colors.onPrimary
+                                              : colors.onSurface,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                        shape: const StadiumBorder(),
+                                        side: BorderSide.none,
                                         avatar: Icon(
                                           entry.value['state'] == 'running'
                                               ? Icons.terminal
                                               : Icons.stop_circle_outlined,
                                           size: 17,
+                                          color: entry.key == selected
+                                              ? colors.onPrimary
+                                              : colors.primary,
                                         ),
                                         label: ConstrainedBox(
                                           constraints: const BoxConstraints(
                                             maxWidth: 180,
                                           ),
                                           child: Text(
-                                            entry.value['title'] as String,
+                                            labelFor(entry.key),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                           ),

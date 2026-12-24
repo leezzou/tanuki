@@ -92,7 +92,14 @@ internal fun AppearanceSettingsContent(
         }
         SettingsSearchAnchor(SettingsTarget.FONT_SIZE, requestedTarget) {
             Text("字体大小", style = MaterialTheme.typography.titleMedium)
-            Text("跟随系统", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                if (state.text == WorkbenchText.SYSTEM) "跟随系统" else "系统字号的 ${state.text.percent}%",
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        Column {
+            Text("主题色", style = MaterialTheme.typography.titleMedium)
+            Text(state.accent.title, style = MaterialTheme.typography.bodyLarge)
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Column {

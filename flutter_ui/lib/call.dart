@@ -449,7 +449,7 @@ class _CallPageState extends State<CallPage> {
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) _hangup();
       },
-      child: _StudioBackdrop(child: content),
+      child: StudioBackdrop(child: content),
     );
   }
 }

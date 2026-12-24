@@ -20,9 +20,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.tanuki.tools.ToolsBridge
 import com.tanuki.ui.*
+import com.tanuki.ui.design.TanukiDesign
 import com.tanuki.web.DshAttachmentKind
 import com.tanuki.web.DshTransport
-import io.flutter.embedding.android.FlutterTextureView
+import io.flutter.embedding.android.FlutterSurfaceView
 import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
@@ -40,10 +41,8 @@ internal fun ChatSurface(
     hub: WorkspaceHub? = null, overview: Frame = emptyMap(), forwardIme: Boolean = false,
     retained: WorkbenchEngine? = null,
     onHubCommand: (String) -> Unit = {}
-) = key(transport, agents) {
-    val holder = retained ?: rememberWorkbenchEngine(activity, agents, transport)
+) = WorkbenchViewport(activity, agents, transport, retained, modifier) { holder ->
     val engine = holder.engine
-    val view = remember { FlutterView(activity, FlutterTextureView(activity)) }
     val channel = holder.channel
     val scope = rememberCoroutineScope()
     val s by controller.state.collectAsState()
@@ -56,7 +55,6 @@ internal fun ChatSurface(
         if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online })
     }
     val ready = holder.ready
-    var edit by remember(s.selectedId) { mutableIntStateOf(0) }
     var showApproval by remember(id) { mutableStateOf(false) }
     var voiceState by remember { mutableStateOf<Frame>(emptyMap()) }
     val voice = remember { VoiceBinding(activity, scope, controller, agents) { voiceState = it } }
@@ -91,7 +89,7 @@ internal fun ChatSurface(
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { read(it) }
     val actions by rememberUpdatedState(ChatActions(
-        activity, controller, composer, agents, voice, online, sshOnly, { edit = it }, { showApproval = true },
+        activity, controller, composer, agents, voice, online, sshOnly, { showApproval = true },
         attach = { kind, clipboard ->
             val token = composer.captureSessionToken()
             require(token.sessionId == controller.state.value.selectedId && token.sessionId != null)
@@ -110,6 +108,8 @@ internal fun ChatSurface(
     val connected by rememberUpdatedState(online)
     val delta = remember { ChatDeltas() }
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
+    val appearance by rememberAppearancePreferenceStore().state.collectAsState()
+    val appearanceFrame = remember(appearance) { appearance.frame() }
     val history = remember(s.messages, s.tools) { chatHistory(s) }
     val awaiting = remember(approvals.pending) { approvals.pending.map { it.request.sessionId }.toSet() }
     LaunchedEffect(composer, c.sessionId, awaiting) {
@@ -126,8 +126,9 @@ internal fun ChatSurface(
                 "pending" to (it.id in awaiting))
         }
     }
-    val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + overview +
+    val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
         (if (thread == null) hub?.modelFrame(s.selectedId).orEmpty() else emptyMap()) + mapOf(
+        "effectiveReduceMotion" to TanukiDesign.tokens.reducedMotion,
         "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
         "remote" to agents.remote, "relayOnly" to agents.relayOnly, "codexDeviceCode" to agents.codexDeviceCode, "codexLogin" to agents.codexLogin,
         "codexInUse" to agents.codexInUse,
@@ -142,7 +143,7 @@ internal fun ChatSurface(
         val changes = delta.next(frame)
         if (changes.isNotEmpty()) channel.invokeMethod(if (first) "snapshot" else "state", changes)
     }
-    // 输入法动画只改变 Flutter 内部可用高度。逐帧缩放 TextureView 会拉伸上一帧的文字和按钮。
+    // 输入法动画只改变 Flutter 内部可用高度。原生表面不随输入法逐帧申请新的缓冲区。
     // 单独传像素，不重新投影历史、草稿或协作状态。系统已负责缩窗的独立 Activity 不重复扣减。
     if (ready && forwardIme) {
         val keyboard = WindowInsets.ime
@@ -153,9 +154,7 @@ internal fun ChatSurface(
                 .collect { channel.invokeMethod("keyboardPixels", it) }
         }
     }
-    AndroidView(factory = { view }, modifier = modifier)
     DisposableEffect(engine) {
-        val platform = PlatformPlugin(activity, engine.platformChannel)
         val tools = if (agents.relayOnly) null else ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
@@ -221,7 +220,6 @@ internal fun ChatSurface(
                 }
             }
         }
-        view.attachToFlutterEngine(engine)
         if (!engine.dartExecutor.isExecutingDart) {
             engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         } else if (!holder.ready) {
@@ -267,18 +265,45 @@ internal fun ChatSurface(
         onDispose {
             back.release()
             activity.lifecycle.removeObserver(observer)
-            if (holder.ready) channel.invokeMethod("covered", null)
             channel.setMethodCallHandler(null)
             login?.close()
             tools?.close()
-            platform.destroy()
-            engine.lifecycleChannel.appIsInactive()
-            engine.lifecycleChannel.appIsPaused()
-            view.detachFromFlutterEngine()
         }
     }
     if (showApproval) DshApprovalSheet(
         true, { showApproval = false }, approvals, s.selectedId, approval::answer, approval::retry,
         approval::clearRemembered, s.selectedSession?.displayTitle, approval::forgetRemembered, approval::dismissNotice
     )
+}
+
+/**
+ * 工作台的画面绑定 Flutter 引擎，工具、语音和消息绑定到具体连接。
+ * 本机服务就绪时仅更换连接，保持 SurfaceView 与输入法窗口不变。
+ * 切换主机仍换用独立引擎，离开原生聊天页时立即分离视图。
+ */
+@Composable
+private fun WorkbenchViewport(
+    activity: ComponentActivity,
+    agents: AgentPool,
+    transport: DshTransport,
+    retained: WorkbenchEngine?,
+    modifier: Modifier,
+    bind: @Composable (WorkbenchEngine) -> Unit,
+) {
+    val holder = retained ?: rememberWorkbenchEngine(activity, agents, transport)
+    val engine = holder.engine
+    val view = remember(activity) { FlutterView(activity, FlutterSurfaceView(activity)) }
+    AndroidView(factory = { view }, modifier = modifier)
+    DisposableEffect(engine, view) {
+        val platform = PlatformPlugin(activity, engine.platformChannel)
+        view.attachToFlutterEngine(engine)
+        onDispose {
+            if (holder.ready) holder.channel.invokeMethod("covered", null)
+            platform.destroy()
+            engine.lifecycleChannel.appIsInactive()
+            engine.lifecycleChannel.appIsPaused()
+            view.detachFromFlutterEngine()
+        }
+    }
+    key(holder, transport, agents) { bind(holder) }
 }

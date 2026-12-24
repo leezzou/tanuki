@@ -617,7 +617,7 @@ class _PeerPageState extends State<PeerPage> {
   Widget build(BuildContext context) {
     final round = history.where((r) => r['id'] == roundId).firstOrNull;
     final active = history.where((r) => r['active'] == true).firstOrNull;
-    return _StudioBackdrop(
+    return StudioBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(

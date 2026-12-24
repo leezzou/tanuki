@@ -21,6 +21,8 @@ part 'call.dart';
 part 'agents.dart';
 part 'parallel.dart';
 part 'hub.dart';
+part 'hub_chrome.dart';
+part 'appearance.dart';
 part 'account.dart';
 part 'bindings.dart';
 part 'routes.dart';
@@ -42,6 +44,24 @@ class DouyaApp extends StatelessWidget {
   static final _light = douyaTheme(Brightness.light);
   static final _dark = douyaTheme(Brightness.dark);
 
+  // 宿主只下发固定的六套配色，连续消息不重新计算 Material 主题。
+  static final _themes = <(Brightness, StudioTone), ThemeData>{};
+  ThemeData _theme(BuildContext context) {
+    final brightness = chat.has('customTheme')
+        ? (chat.has('dark') ? Brightness.dark : Brightness.light)
+        : switch (chat.text('theme')) {
+            'dark' => Brightness.dark,
+            'light' => Brightness.light,
+            _ => Theme.of(context).brightness,
+          };
+    final tone = _activeTone(chat, brightness);
+    if (tone == null) return brightness == Brightness.dark ? _dark : _light;
+    return _themes.putIfAbsent((
+      brightness,
+      tone,
+    ), () => douyaTheme(brightness, tone: tone));
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
@@ -56,21 +76,20 @@ class DouyaApp extends StatelessWidget {
       child: _KeyboardViewport(chat, child!),
       builder: (context, content) => MediaQuery(
         data: MediaQuery.of(context).copyWith(
+          textScaler: _scaledText(
+            MediaQuery.textScalerOf(context),
+            chat.number('textPercent'),
+          ),
           disableAnimations:
               MediaQuery.disableAnimationsOf(context) ||
+              chat.flag('effectiveReduceMotion') ||
               chat.flag('reduceMotion'),
           padding: EdgeInsets.zero,
           viewInsets: EdgeInsets.zero,
           viewPadding: EdgeInsets.zero,
         ),
         child: Theme(
-          data: chat.has('customTheme')
-              ? (chat.has('dark') ? _dark : _light)
-              : switch (chat.text('theme')) {
-                  'dark' => _dark,
-                  'light' => _light,
-                  _ => Theme.of(context),
-                },
+          data: _theme(context),
           child: Builder(
             builder: (context) {
               final theme = Theme.of(context);
@@ -79,7 +98,13 @@ class DouyaApp extends StatelessWidget {
                   theme.brightness,
                   theme.scaffoldBackgroundColor,
                 ),
-                child: content!,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    content!,
+                    _ConfirmationLayer(chat: chat, key: ObjectKey(chat)),
+                  ],
+                ),
               );
             },
           ),
@@ -428,7 +453,7 @@ class _WorkbenchState extends State<Workbench> {
                   width: (viewport.width - 24).clamp(0.0, 320.0),
                   child: drawer,
                 ),
-          body: _StudioBackdrop(
+          body: StudioBackdrop(
             child: Row(
               children: [
                 if (wide) SizedBox(width: 296, child: drawer),

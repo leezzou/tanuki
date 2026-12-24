@@ -47,7 +47,12 @@ class SettingsSearchInteractionTest {
         compose.onNodeWithText("没有找到对应设置").assertIsDisplayed()
         compose.onNodeWithText("清除").performClick()
         compose.onNodeWithText("没有找到对应设置").assertDoesNotExist()
-        compose.onNodeWithText("输入设置名称或用途，例如“夜间”“自动启动”。").assertIsDisplayed()
+        compose.runOnIdle { assertEquals("", query) }
+        compose.onNodeWithText("清除").assertDoesNotExist()
+        compose.onNodeWithText("搜索设置").performClick()
+        compose.onNodeWithText("主题、通知、备份…").assertIsDisplayed()
+        compose.onNodeWithText("搜索设置").performTextInput("夜间")
+        compose.onNodeWithText("主题模式").assertIsDisplayed()
     }
 
     @Test fun restoreResultOnlyReportsTypedNavigation() {

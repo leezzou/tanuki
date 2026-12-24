@@ -21,6 +21,43 @@ void main() {
     expect(chat.text('stream'), isEmpty);
   });
 
+  test('连续输入和回声保留输入法组合区，只在操作状态改变时刷新工作台', () async {
+    final saved = <int>[];
+    final chat = ChatModel(
+      dispatch: (name, data) async {
+        if (name == 'edit') saved.add(data['edit'] as int);
+      },
+    );
+    chat.apply({'id': 'a', 'draft': '', 'edit': 0});
+    var changes = 0;
+    chat.addListener(() => changes++);
+    for (var i = 1; i <= 80; i++) {
+      final value = '字' * i;
+      chat.input.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: i),
+        composing: TextRange(start: i - 1, end: i),
+      );
+      chat.edit(value);
+      chat.apply({'draft': '字' * (i - 1), 'edit': i - 1});
+      chat.apply({'draft': value, 'edit': i});
+      expect(chat.input.text, value);
+      expect(chat.input.value.composing, TextRange(start: i - 1, end: i));
+    }
+    expect(changes, 1);
+    expect(saved, List.generate(80, (i) => i + 1));
+    chat.apply({
+      'hints': [
+        {'label': '合成候选'},
+      ],
+    });
+    expect(changes, 2);
+    chat.apply({'draft': '', 'edit': 80});
+    expect(chat.input.text, isEmpty);
+    expect(changes, 3);
+    chat.dispose();
+  });
+
   test('迟到草稿回声不能覆盖仍在编辑的内容', () {
     final chat = ChatModel();
     chat.apply({'id': 'one', 'draft': '已存'});

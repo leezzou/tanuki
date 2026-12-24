@@ -104,6 +104,30 @@ class DshComposerControllerTest {
         runningStaleTimeoutMillis = runningStaleTimeoutMillis
     )
 
+    @Test fun flutterDraftAndRevisionAdvanceAsOneValueAndResetOnSwitch() {
+        val controller = controller(FakeRemote())
+        try {
+            controller.setSession("s1")
+            repeat(80) { position ->
+                val revision = position + 1
+                controller.updateText("字".repeat(revision), inputRevision = revision)
+                val state = controller.state.value
+                assertEquals(revision, state.inputRevision)
+                assertEquals("字".repeat(revision), state.text)
+            }
+            controller.updateText("补全后的文本")
+            assertEquals(80, controller.state.value.inputRevision)
+            controller.setSession("s2")
+            assertEquals(0, controller.state.value.inputRevision)
+            assertTrue(controller.state.value.text.isEmpty())
+            controller.setSession("s1")
+            assertEquals(0, controller.state.value.inputRevision)
+            assertEquals("补全后的文本", controller.state.value.text)
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun draftIsKeptPerSessionAndFlushedOnSwitch() {
         val store = MemoryDshDraftStore()
         val controller = controller(FakeRemote(), store)

@@ -1,5 +1,7 @@
 # 原生界面设计令牌与基础组件
 
+0.1.29 的工作台主色默认豆芽绿。Flutter、Android 宿主与配对页使用 [WorkbenchAccent](../app/src/main/kotlin/com/tanuki/ui/design/WorkbenchAccent.kt) 定义的 6 组亮暗色。Flutter 的背景和工具标题栏在 [style.dart](../flutter_ui/lib/style.dart)，系统字号、主题偏好和减少动效见[设置](SETTINGS.md)。下文的配色测试和代码位置记录原生组件开发时的状态，历史测试结果不能直接用于新工作台。
+
 本文件记录设计令牌、基础组件以及页面接入结果。令牌与组件由 android_agent-59 建立（PR #59）；android_agent-64 在 `origin/main=62e4c30b` 上把令牌接入根主题、文件页、会话管理页和设置页，并补齐可 JVM 回归的视觉映射。聊天页（`DshNativePage`/`DshNativeController`）与目标/待办停靠条不在本次接入范围，只通过根主题继承新调色板，未改其源码。
 
 - 基线：任务起始 `origin/main=62e4c30b`（2026-11-11）。
@@ -7,7 +9,7 @@
 - JVM 回归：`app/src/test/kotlin/com/tanuki/ui/design/TanukiDesignTokensTest.kt`、`app/src/test/kotlin/com/tanuki/TanukiPageVisualsTest.kt`。
 - 相关文档：[原生界面实现边界](NATIVE-UI.md)、[原生界面行为规格](NATIVE-UI-BEHAVIOR-SPEC.md)、[代码规范](code-standards.md)。
 
-当前配色由 android_agent-101 基于 `main=3c56167b94efeff47a20bd609b389708ba080ce5` 调整为饱和靛蓝，白灰基底保留，取代旧天蓝方案。角色以第2节为准，实际验证及待验范围见[本轮交接](handoffs/20261112-0015-indigo-theme.md)。旧主题落库事实保留在[历史记录](DEVELOPMENT-HISTORY.md#20261111-1819-sky-theme-landing)，不能作为本轮验收。圆角、卡片、导航与动效章节描述现存实现，后续可按真实体验调整，并非不可推翻的设计目标。
+历史靛蓝配色由 android_agent-101 基于 `main=3c56167b94efeff47a20bd609b389708ba080ce5` 调整为饱和靛蓝，白灰基底保留，取代旧天蓝方案。角色以第2节为准，实际验证及待验范围见[本轮交接](handoffs/20261112-0015-indigo-theme.md)。旧主题落库事实保留在[历史记录](DEVELOPMENT-HISTORY.md#20261111-1819-sky-theme-landing)，不能作为本轮验收。圆角、卡片、导航与动效章节描述现存实现，后续可按真实体验调整，并非不可推翻的设计目标。
 
 ## 1. 设计原则
 

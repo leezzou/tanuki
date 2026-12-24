@@ -115,7 +115,7 @@ class DouyaSetup extends StatelessWidget {
       onPopInvokedWithResult: (popped, _) {
         if (!popped && second) chat.action('hubBack');
       },
-      child: _StudioBackdrop(
+      child: StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
           body: Center(
@@ -203,7 +203,16 @@ class DouyaSetup extends StatelessWidget {
                       onPressed: () => chat.action('hubBack'),
                     ),
                   )
-                : null,
+                : Center(
+                    child: IconButton(
+                      tooltip: '调整外观',
+                      icon: const Icon(Icons.palette_outlined),
+                      style: IconButton.styleFrom(
+                        backgroundColor: colors.surface.withValues(alpha: .82),
+                      ),
+                      onPressed: () => showDouyaAppearance(context, chat),
+                    ),
+                  ),
           ),
           Expanded(
             child: Semantics(

@@ -1,24 +1,95 @@
 part of 'main.dart';
 
-/// 把引导、对话和账户页面放在同一背景上。背景只画一次，不随消息逐字重绘。
-class _StudioBackdrop extends StatelessWidget {
-  const _StudioBackdrop({required this.child});
-  final Widget child;
+/// 提示在当前页面上方短暂显示，点击、拖动和输入都交给下层页面。
+class _ConfirmationLayer extends StatefulWidget {
+  const _ConfirmationLayer({super.key, required this.chat});
+  final ChatModel chat;
+
+  @override
+  State<_ConfirmationLayer> createState() => _ConfirmationLayerState();
+}
+
+class _ConfirmationLayerState extends State<_ConfirmationLayer> {
+  late final StreamSubscription<String> subscription;
+  Timer? hide;
+  String? text;
+
+  @override
+  void initState() {
+    super.initState();
+    subscription = widget.chat.confirmations.listen((value) {
+      hide?.cancel();
+      setState(() => text = value);
+      hide = Timer(
+        const Duration(milliseconds: 2200),
+        () => setState(() => text = null),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    hide?.cancel();
+    unawaited(subscription.cancel());
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: const Alignment(.7, -1),
-          end: const Alignment(-.55, 1),
-          stops: const [0, .56, 1],
-          colors: dark
-              ? const [Color(0xff112f29), Color(0xff151e20), Color(0xff19252b)]
-              : const [Color(0xffd3ede4), Color(0xfff0f7f5), Color(0xffe1eff4)],
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final tiny = MediaQuery.sizeOf(context).height < 200;
+    return IgnorePointer(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(14, tiny ? 4 : 61, 14, 0),
+          child: AnimatedSwitcher(
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 150),
+            child: text == null
+                ? null
+                : Semantics(
+                    key: ValueKey(text),
+                    liveRegion: true,
+                    child: Material(
+                      elevation: 4,
+                      shadowColor: colors.shadow.withValues(alpha: .23),
+                      color: colors.inverseSurface,
+                      borderRadius: BorderRadius.circular(21),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 15,
+                          vertical: 9,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.check_circle_rounded,
+                              size: 18,
+                              color: colors.inversePrimary,
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                text!,
+                                maxLines: tiny ? 1 : 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  color: colors.onInverseSurface,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
         ),
       ),
-      child: child,
     );
   }
 }
@@ -33,7 +104,14 @@ String _modelLabel(String value) {
 }
 
 class _QuickTasks extends StatelessWidget {
-  const _QuickTasks(this.chat, this.open);
+  const _QuickTasks(
+    this.chat,
+    this.open, {
+    required this.compact,
+    required this.height,
+  });
+  final bool compact;
+  final double height;
   final ChatModel chat;
   final ValueChanged<String> open;
 
@@ -85,122 +163,156 @@ class _QuickTasks extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const _Sprout(size: 46),
-          const SizedBox(height: 14),
-          Text(
-            greeting,
-            style: theme.textTheme.headlineSmall?.copyWith(
-              fontWeight: FontWeight.w600,
+          if (!compact) ...[
+            const _Sprout(size: 46),
+            const SizedBox(height: 14),
+            Text(
+              greeting,
+              style: theme.textTheme.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '今天想做点什么？',
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: colors.onSurfaceVariant,
+            const SizedBox(height: 6),
+            Text(
+              '今天想做点什么？',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
             ),
-          ),
-          Wrap(
-            alignment: WrapAlignment.center,
-            children: [
-              if (!chat.has('relayOnly'))
+          ],
+          if (!compact || height >= 262)
+            Wrap(
+              alignment: WrapAlignment.center,
+              children: [
+                if (!chat.has('relayOnly'))
+                  TextButton.icon(
+                    onPressed: () => open('agents'),
+                    icon: const Icon(Icons.memory_rounded, size: 16),
+                    label: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(agent.isEmpty ? 'DSH' : agent),
+                        const Icon(Icons.expand_more_rounded, size: 16),
+                      ],
+                    ),
+                  ),
+                if (_canChoosePermission(chat)) _PermissionButton(chat),
                 TextButton.icon(
-                  onPressed: () => open('agents'),
-                  icon: const Icon(Icons.memory_rounded, size: 16),
-                  label: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(agent.isEmpty ? 'DSH' : agent),
-                      const Icon(Icons.expand_more_rounded, size: 16),
-                    ],
+                  onPressed: () => open('hosts'),
+                  icon: const Icon(Icons.dns_outlined, size: 16),
+                  label: Text(
+                    _hostLabel(chat) == '远程主机' ? '切换主机' : _hostLabel(chat),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
-              if (_canChoosePermission(chat)) _PermissionButton(chat),
-              TextButton.icon(
-                onPressed: () => open('hosts'),
-                icon: const Icon(Icons.dns_outlined, size: 16),
-                label: Text(
-                  _hostLabel(chat) == '远程主机' ? '切换主机' : _hostLabel(chat),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          LayoutBuilder(
-            builder: (context, bounds) {
-              final small =
-                  bounds.maxWidth < 280 ||
-                  MediaQuery.textScalerOf(context).scale(14) > 19;
-              final width = small
-                  ? bounds.maxWidth
-                  : (bounds.maxWidth - 10) / 2;
-              return Wrap(
-                spacing: 10,
-                runSpacing: 10,
+              ],
+            ),
+          if (!compact || height >= 262) SizedBox(height: compact ? 6 : 16),
+          if (height < 152)
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
                 children: [
-                  for (final (icon, title, subtitle, prompt, tint) in actions)
-                    SizedBox(
-                      width: width,
-                      child: Material(
-                        color: colors.onSurface.withValues(alpha: .045),
-                        borderRadius: BorderRadius.circular(17),
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          onTap: () => chat.insert(prompt),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 12,
-                            ),
-                            child: Row(
-                              children: [
-                                DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    color: tint.withValues(alpha: .13),
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(8),
-                                    child: Icon(icon, size: 18, color: tint),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.titleSmall
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w600,
-                                            ),
+                  for (final (icon, title, _, prompt, _) in actions)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(end: 8),
+                      child: ActionChip(
+                        avatar: Icon(icon, size: 17),
+                        label: Text(title),
+                        onPressed: () => chat.insert(prompt),
+                      ),
+                    ),
+                ],
+              ),
+            )
+          else
+            LayoutBuilder(
+              builder: (context, bounds) {
+                final small =
+                    bounds.maxWidth < 260 ||
+                    !compact &&
+                        (bounds.maxWidth < 280 ||
+                            MediaQuery.textScalerOf(context).scale(14) > 19);
+                final hideIcon =
+                    compact &&
+                    bounds.maxWidth <
+                        10 * MediaQuery.textScalerOf(context).scale(14) + 136;
+                final width = small
+                    ? bounds.maxWidth
+                    : (bounds.maxWidth - 10) / 2;
+                return Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final (icon, title, subtitle, prompt, tint) in actions)
+                      SizedBox(
+                        width: width,
+                        child: Material(
+                          color: colors.onSurface.withValues(alpha: .045),
+                          borderRadius: BorderRadius.circular(17),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => chat.insert(prompt),
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: compact ? 8 : 12,
+                              ),
+                              child: Row(
+                                children: [
+                                  if (!hideIcon) ...[
+                                    DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: tint.withValues(alpha: .13),
+                                        borderRadius: BorderRadius.circular(10),
                                       ),
-                                      Text(
-                                        subtitle,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.bodySmall
-                                            ?.copyWith(fontSize: 12),
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(8),
+                                        child: Icon(
+                                          icon,
+                                          size: 18,
+                                          color: tint,
+                                        ),
                                       ),
-                                    ],
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.titleSmall
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                        if (!compact)
+                                          Text(
+                                            subtitle,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: theme.textTheme.bodySmall
+                                                ?.copyWith(fontSize: 12),
+                                          ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                ],
-              );
-            },
-          ),
+                  ],
+                );
+              },
+            ),
         ],
       ),
     );

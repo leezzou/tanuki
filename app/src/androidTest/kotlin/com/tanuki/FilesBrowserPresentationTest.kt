@@ -181,11 +181,17 @@ class FilesBrowserPresentationTest {
         } finally { image.recycle() }
     }
     private fun input(value: String) {
-        val field = nodes().first { it.isEditable && it.isVisibleToUser }
+        // 菜单收起和输入框获取焦点分属两个窗口，等待编辑节点真正可见。
+        var target: AccessibilityNodeInfo? = null
+        await {
+            target = nodes().firstOrNull { it.isEditable && it.isVisibleToUser && it.isEnabled }
+            target != null
+        }
+        val field = requireNotNull(target)
         assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         }))
-        SystemClock.sleep(120)
+        await { nodes().any { it.isEditable && it.isVisibleToUser && it.text?.toString() == value } }
     }
     private fun await(condition: () -> Boolean) {
         repeat(100) { if (condition()) return; SystemClock.sleep(50) }
@@ -382,7 +388,7 @@ class FilesBrowserPresentationTest {
                 }
             }
             click(folder.name); click("hello.txt")
-            find("original text"); find("查找文本"); find("增大字号")
+            find("1  original text"); find("查找文本"); find("增大字号")
             click("增大字号"); click("关闭文件")
             click("文件操作")
             var createControl: AccessibilityNodeInfo? = find("新建文件夹")
@@ -436,7 +442,7 @@ class FilesBrowserPresentationTest {
                 }
             }
             click(folder.name); click("hello.txt")
-            find("original text")
+            find("1  original text")
             // 从查看器发起一个仍在复制中的长任务；浮层必须留在查看器上而不是被早返回吞掉。
             click("导出此文件")
             find("文件传输25%，共 1 项，点击查看详情")
@@ -485,7 +491,7 @@ class FilesBrowserPresentationTest {
             openFromChatDrawer("文件", ::nodes); click(folder.name); click("large.txt")
             find("下一段"); find("文本编码"); find("使用其他应用打开")
             click("下一段"); find("上一段"); click("关闭文件")
-            click("document.pdf"); find("application/pdf"); find("使用其他应用打开")
+            click("document.pdf"); find("28 B · application/pdf"); find("使用其他应用打开")
             click("关闭文件"); find("large.txt")
         } finally { ui { activity.finish() }; folder.deleteRecursively() }
     }
@@ -506,7 +512,7 @@ class FilesBrowserPresentationTest {
             click("工作区"); click("手机存储 · 只读")
             find("浏览手机文件"); click("允许访问文件")
             find("内部共享存储"); click("内部共享存储"); click("hello.txt")
-            find("original text"); find("导出此文件"); click("关闭文件")
+            find("1  original text"); find("导出此文件"); click("关闭文件")
             click("文件操作"); find("导入为新项目")
         } finally { ui { activity.finish() }; folder.deleteRecursively() }
     }

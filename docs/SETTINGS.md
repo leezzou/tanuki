@@ -1,17 +1,29 @@
-# 设置搜索与外观
+# 设置与外观
 
-设置搜索按标题、同义词和路径匹配固定目录。例如“夜间”定位主题模式，“存储与空间 恢复”定位应用数据恢复入口。多个词共同筛选，支持英文大小写与全角输入；无结果时可清除查询后按分类查找。
+在聊天页点左上角，打开「设置」或「工作台」。两页都能搜索对方的功能。搜索支持全角字母、大小写、常用别名和空格分开的多个关键词。搜索和打开配置页不会发起登录、授权、安装或清理。输入内容只在手机上匹配，不作为执行指令。
 
-结果只负责导航：展开相应折叠区、滚动到控件并显示定位文字。清理缓存、恢复备份、导出等操作仍需用户点击原有控件，搜索不会代为执行。工作区容量、温控与省电策略定位到完整设置组件，其内部子控件不单独索引。返回结果页保留查询；根搜索页返回先清除查询，再次返回退出设置。
+| 要做的事 | 可以搜索 | 在哪里完成 |
+|---|---|---|
+| 用 ChatGPT 账号登录 | Codex 登录、设备码 | 账号与模型 → 账号登录 → 登录 ChatGPT / Codex |
+| 保存渠道并分给助手 | API Key、共享、Magpie | 账号与模型 → 填写 API Key，或切到「按 Agent」 |
+| 切换模型 | 选模、切换模型 | 聊天页模型名，或账号与模型 → 切换模型 |
+| 连接电脑 | SSH、DSH Remote | 远程主机 |
+| 调整界面 | 深色 主题、字号 | 外观与字号 |
+| 调整手机能力 | 无障碍、Shizuku | 手机控制 |
 
-外观提供三种持久模式：跟随系统（默认）、浅色、深色。后台原子保存成功后更新应用内主题；失败时保留原生效模式并提示重新选择。读取失败时阻止覆盖旧设置，提供重新读取。离开页面不会中断已经开始的保存。偏好独立存放，不读取账号、密钥或工作区数据。
+## 外观与字号
 
-手动模式作用于应用内界面。接入有效主题策略的 Activity 同步系统栏背景和图标；网页内容与独立系统浮窗保留各自主题。语言仍为简体中文，字号跟随系统，不提供不可用的切换控件。
+首次使用时，点欢迎页左上角的调色盘。日常使用时，点「设置 → 外观与字号」。更改后立即预览。右上角的重置按钮只恢复显示模式、主题色和字号。
 
-## 实现与集成
+- 支持浅色、深色、跟随系统。默认跟随系统。预览气泡是绘制的示意图，不读取聊天内容。
+- 主题色可选豆芽绿、海蓝、鸢尾紫、蔷薇粉、琥珀橙、石墨灰。危险提示、成功状态及部分程序的品牌色各自保留。
+- 界面文字可以跟随系统，或在系统缩放基础上再放大到 110% 和 120%。语言为简体中文。网页内容、终端字符大小、授权标签页和系统浮窗各有显示设置。
+- 「设置 → 减少动效」同时作用于 Flutter 和 Android 宿主使用的动效。系统关闭动画时优先遵循系统偏好。
 
-- [白名单目录与匹配](../app/src/main/kotlin/com/tanuki/ui/SettingsCatalog.kt)、[搜索与控件定位](../app/src/main/kotlin/com/tanuki/ui/SettingsSearch.kt)。
-- [偏好状态](../app/src/main/kotlin/com/tanuki/ui/AppearancePreferences.kt)、[独立原子存储](../app/src/main/kotlin/com/tanuki/ui/AppearancePreferenceStore.kt)、[外观页](../app/src/main/kotlin/com/tanuki/ui/AppearanceSettingsPage.kt)。
-- [根主题消费](../app/src/main/kotlin/com/tanuki/ui/TanukiDesign.kt)、[有效主题系统栏策略](../app/src/main/kotlin/com/tanuki/ui/TanukiSystemBars.kt)。
+## 保存与实现
 
-模块与设置入口、独立会话 Activity 接线分别交付；不能把模块编译和单元测试当成完整入口已合入或设备验收。实际依赖、命令、通过范围和未验证项见[本轮交接](handoffs/20261112-0053-settings-appearance.md)。
+[Flutter 外观页](../flutter_ui/lib/appearance.dart)和[工作台搜索](../flutter_ui/lib/hub.dart)通过固定操作连接 [Android 宿主](../app/src/main/kotlin/com/tanuki/chat/WorkspaceHub.kt)。[配色](../app/src/main/kotlin/com/tanuki/ui/design/WorkbenchAccent.kt)供预览、Flutter 主题和 [Compose 根主题](../app/src/main/kotlin/com/tanuki/ui/TanukiDesign.kt)使用。
+
+[偏好控制器](../app/src/main/kotlin/com/tanuki/ui/AppearancePreferences.kt)按操作顺序应用选择。模式、主题色和字号在后台写入[独立原子文件](../app/src/main/kotlin/com/tanuki/ui/AppearancePreferenceStore.kt)，成功后生效，离开页面不中断提交。保存失败保留原选择。读取失败时先点「重新读取」，避免覆盖原值。上述文件不包含账号、密钥或工作区数据。
+
+原生管理页保留[固定目录](../app/src/main/kotlin/com/tanuki/ui/SettingsCatalog.kt)和[控件定位](../app/src/main/kotlin/com/tanuki/ui/SettingsSearch.kt)，用于宿主内部导航。此目录只允许选择已知页面和控件。发布验证范围见[测试记录](TEST-REPORT.md)。

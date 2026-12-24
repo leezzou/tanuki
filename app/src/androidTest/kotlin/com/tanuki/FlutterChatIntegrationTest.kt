@@ -4,16 +4,19 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
-import android.view.TextureView
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -26,6 +29,9 @@ import com.tanuki.ui.DshApprovalController
 import com.tanuki.ui.DshComposerController
 import com.tanuki.ui.DshNativeController
 import com.tanuki.ui.MemoryDshDraftStore
+import com.tanuki.ui.design.TanukiDesignTheme
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import com.tanuki.web.DshChatSource
 import com.tanuki.web.DshComposerClient
 import com.tanuki.web.DshConnectionState
@@ -52,6 +58,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -107,7 +114,7 @@ class FlutterChatIntegrationTest {
         }
     }
 
-    private fun mount(activity: MainActivity, sample: Sample) {
+    private fun mount(activity: MainActivity, sample: Sample, connection: State<DshTransport>) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val controller = DshNativeController(sample, scope)
         val composer = DshComposerController(DshComposerClient(DshNativeComposerRemote(sample)), MemoryDshDraftStore(), scope)
@@ -125,9 +132,9 @@ class FlutterChatIntegrationTest {
                     scope.cancel()
                 }
             }
-            MaterialTheme(colorScheme = lightColorScheme()) {
+            TanukiDesignTheme(dark = false) {
                 ChatSurface(
-                    activity, sample, controller, composer, approval, agents,
+                    activity, connection.value, controller, composer, approval, agents,
                     Modifier.fillMaxSize().systemBarsPadding(), host = "本机", online = true,
                     sshOnly = false, installed = true, busy = false, agentReady = true,
                     onBrowser = { sample.forbidden() }, onLink = { sample.forbidden() },
@@ -177,11 +184,11 @@ class FlutterChatIntegrationTest {
         assertTrue("点击失败：$label", await(label, action = true).performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
-    private fun texture(view: View): TextureView? {
-        if (view is TextureView && view.javaClass.simpleName == "FlutterTextureView") return view
+    private fun flutterSurface(view: View): SurfaceView? {
+        if (view is SurfaceView && view.javaClass.simpleName == "FlutterSurfaceView") return view
         if (view is ViewGroup) {
             for (index in 0 until view.childCount) {
-                val surface = texture(view.getChildAt(index))
+                val surface = flutterSurface(view.getChildAt(index))
                 if (surface != null) return surface
             }
         }
@@ -190,24 +197,33 @@ class FlutterChatIntegrationTest {
 
     private fun capture(scenario: ActivityScenario<MainActivity>, name: String, marker: String) {
         await(marker)
-        // 语义树可先于弹层动画完成更新。只读取 Flutter 自身纹理，避开通知、状态栏和其他窗口。
+        // 语义树可先于弹层动画完成更新。只读取 Flutter 自身的绘制表面，避开通知、状态栏和其他窗口。
         SystemClock.sleep(1500)
         await(marker)
+        val copied = CountDownLatch(1)
+        var result = PixelCopy.ERROR_UNKNOWN
         var frame: Bitmap? = null
         scenario.onActivity { activity ->
-            val surface = requireNotNull(texture(activity.window.decorView))
-            check(surface.isShown && surface.isAvailable && surface.hasWindowFocus())
-            frame = surface.bitmap
+            val surface = requireNotNull(flutterSurface(activity.window.decorView))
+            check(surface.isShown && surface.holder.surface.isValid && surface.hasWindowFocus())
+            val snapshot = Bitmap.createBitmap(surface.width, surface.height, Bitmap.Config.ARGB_8888)
+            frame = snapshot
+            PixelCopy.request(surface, snapshot, { code ->
+                result = code
+                copied.countDown()
+            }, Handler(Looper.getMainLooper()))
         }
+        check(copied.await(8, TimeUnit.SECONDS)) { "Flutter 画面复制超时" }
         val image = requireNotNull(frame)
         try {
-            assertTrue("Flutter 纹理面积异常", image.width >= 240 && image.height >= 240)
+            check(result == PixelCopy.SUCCESS) { "Flutter 画面复制失败 ($result)" }
+            assertTrue("Flutter 绘制表面面积异常", image.width >= 240 && image.height >= 240)
             val colors = HashSet<Int>()
             for (y in 0 until image.height step 5) {
                 for (x in 0 until image.width step 5) colors += image.getPixel(x, y)
                 if (colors.size >= 16) break
             }
-            assertTrue("Flutter 纹理没有可见内容", colors.size >= 16)
+            assertTrue("Flutter 绘制表面没有可见内容", colors.size >= 16)
             val directory = File(context.filesDir, "flutter-ui-test")
             check(!Files.isSymbolicLink(directory.toPath()))
             Files.createDirectories(directory.toPath())
@@ -237,12 +253,25 @@ class FlutterChatIntegrationTest {
         // 显式 Intent 不含 MAIN 和 LAUNCHER，防止触发冷启动自动运行。
         val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
-            scenario.onActivity { mount(it, sample) }
+            val connection = mutableStateOf<DshTransport>(sample)
+            scenario.onActivity { mount(it, sample, connection) }
             await(TITLE)
             await(QUESTION)
             await("登录 / API Key", action = true)
             await("切换模型", action = true)
             capture(scenario, "chat", ANSWER)
+            // 模拟同一主机服务重启。通道需要换新，但不能把正在显示的绘制表面一起拆掉。
+            val replacement = Sample()
+            lateinit var original: SurfaceView
+            scenario.onActivity {
+                original = checkNotNull(flutterSurface(it.window.decorView))
+                connection.value = replacement
+            }
+            capture(scenario, "reconnected", ANSWER)
+            scenario.onActivity {
+                assertSame(original, flutterSurface(it.window.decorView))
+                assertTrue(original.holder.surface.isValid)
+            }
             tap("切换 Agent")
             await("Claude Code")
             capture(scenario, "agents", "Codex")
@@ -253,7 +282,7 @@ class FlutterChatIntegrationTest {
             tap("终端")
             await("新建终端")
             capture(scenario, "terminal", "会话终端")
-            assertFalse("出现非预期调用", sample.unexpected.get())
+            assertFalse("出现非预期调用", sample.unexpected.get() || replacement.unexpected.get())
             requireIdle()
         }
     }

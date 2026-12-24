@@ -15,6 +15,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -159,6 +160,8 @@ internal fun WorkspaceFilesPage(
         mutableStateOf(ReaderViewState())
     }
     var readerRestored by rememberSaveable { mutableStateOf(false) }
+    // 不能把已经检查过的结论存进 Bundle，文件和权限在离开页面后都可能变化。
+    var readerChecked by remember { mutableStateOf(false) }
     // 异步恢复上次阅读不算用户主动导航；这里只记动效身份，不参与阅读状态保存。
     var restoredDetailKey by remember { mutableStateOf<String?>(null) }
     var action by remember { mutableStateOf<String?>(null) }
@@ -273,6 +276,8 @@ internal fun WorkspaceFilesPage(
     fun copyPath(path: String) { clipboard.setText(AnnotatedString(files.guestPath(path))); feedback = if (location == FileLocation.PHONE) "已复制手机工具路径" else "已复制 Agent 可用的路径" }
     fun toggle(path: String) { selected = if (path in selected) selected - path else selected + path }
     fun openReader(entry: WorkspaceFileManager.Entry) {
+        readerChecked = true
+        readerRestored = true
         restoredDetailKey = null
         // 重新打开同一路径才恢复旧偏移；打开新文件从默认位置开始。
         val saved = readerStore.load()?.takeIf { it.location == location && it.path == entry.path }
@@ -285,30 +290,38 @@ internal fun WorkspaceFilesPage(
         openedEntry = null
         readerStore.clear()
     }
-    // Bundle 恢复优先；进程被回收后从偏好存储恢复上次文件与位置。
-    LaunchedEffect(Unit) {
-        if (!readerRestored) {
-            readerRestored = true
-            if (openedEntry == null) {
-                readerStore.load()?.takeIf { saved ->
-                    saved.location == location && (saved.location != FileLocation.PHONE || phoneStorageGranted)
-                }?.let { saved ->
-                    restoredDetailKey = "workspace:${saved.location.name}:${saved.path}"
-                    readerView = saved.view
-                    openedEntry = WorkspaceFileManager.Entry(
-                        path = saved.path,
-                        name = saved.name,
-                        directory = false,
-                        bytes = 0L,
-                        linked = saved.linked,
-                    )
-                }
+    // Bundle 优先。进程重启后才按保存位置查找，文件不可用时直接展示目录。
+    suspend fun restoreReader() {
+        if (readerChecked) return
+        val current = openedEntry
+        val saved = if (current != null) {
+            ReaderSessionState(current.path, current.name, current.linked, location, readerView)
+        } else if (!readerRestored && externalDocument == null) {
+            readerStore.load()?.takeIf { it.location == location }
+        } else null
+        if (saved != null) {
+            val restored = files.readerEntry(saved.path, saved.linked)
+            if (readerChecked || openedEntry != current || saved.location != location) return
+            if (restored == null) {
+                if (readerStore.load()?.let { it.path == saved.path && it.location == saved.location } == true)
+                    readerStore.clear()
+                openedEntry = null
+                if (externalDocument == null) onFullscreen(false)
+                feedback = "上次打开的文件已不可用"
+            } else {
+                restoredDetailKey = "workspace:${location.name}:${restored.path}"
+                readerView = saved.view
+                openedEntry = restored
+                directory = restored.path.substringBeforeLast('/', "")
             }
         }
+        readerRestored = true
+        readerChecked = true
     }
+    val visibleEntry = openedEntry.takeIf { readerChecked && canBrowse }
     // 刚打开文件时先落一次路径，之后滚动/编码/行号变化再更新偏移。
-    LaunchedEffect(openedEntry?.path, readerView) {
-        openedEntry?.let { entry ->
+    LaunchedEffect(visibleEntry?.path, location, readerView) {
+        visibleEntry?.let { entry ->
             readerStore.save(ReaderSessionState(entry.path, entry.name, entry.linked, location, readerView))
         }
     }
@@ -379,9 +392,32 @@ internal fun WorkspaceFilesPage(
     LaunchedEffect(files, runtimeRunning, phoneStorageGranted, phoneMoveGranted, phoneTransferActive) {
         if (phoneTransferActive) return@LaunchedEffect
         selected = emptySet()
-        if (!canBrowse) { entries = emptyList(); busy = false; return@LaunchedEffect }
+        if (!canBrowse) {
+            entries = emptyList()
+            if (openedEntry != null) {
+                openedEntry = null
+                if (externalDocument == null) onFullscreen(false)
+            }
+            busy = false
+            return@LaunchedEffect
+        }
         busy = true
-        try { entries = files.list(directory) }
+        try {
+            restoreReader()
+            try {
+                entries = files.list(directory)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (directory.isEmpty()) throw e
+                // 配置重建或后台返回时，原文件夹也可能已经被删除。
+                entries = files.list("")
+                directory = ""
+                query = ""
+                searching = false
+                feedback = "原文件夹不可用，已返回根目录"
+            }
+        }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { report(e) }
         finally { busy = false }
@@ -451,7 +487,7 @@ internal fun WorkspaceFilesPage(
         dismissButton = { TextButton(onClick = { writePermissionDialog = false }) { Text("保持只读") } },
         confirmButton = { TextButton(onClick = { writePermissionDialog = false; onRequestPhoneWrite() }, enabled = phoneWritingAvailable) { Text("允许本次写入") } })
     // 页面状态与副作用仍在宿主之外；稳定详情 key 仅驱动单次页面过渡。
-    val detailKey = externalDocument?.key ?: openedEntry?.let { "workspace:${location.name}:${it.path}" }
+    val detailKey = externalDocument?.key ?: visibleEntry?.let { "workspace:${location.name}:${it.path}" }
     TanukiPageTransitionHost(
         target = detailKey,
         navigation = { from, to -> tanukiDetailNavigation(from, to, restoring = to != null && to == restoredDetailKey) },
@@ -475,7 +511,7 @@ internal fun WorkspaceFilesPage(
         }
         return@TanukiPageTransitionHost
     }
-    openedEntry?.let { entry ->
+    visibleEntry?.let { entry ->
         val document = remember(files, entry.path) { WorkspaceDocument(files, entry.path, entry.name) }
         Box(pageModifier.fillMaxSize()) {
             WorkspaceFileViewer(document = document, modifier = Modifier.fillMaxSize(), bottomInset = bottomInset,
@@ -506,7 +542,7 @@ internal fun WorkspaceFilesPage(
         }
         return@TanukiPageTransitionHost
     }
-    Surface(pageModifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Surface(pageModifier.fillMaxSize(), color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground) {
         Box(Modifier.fillMaxSize().imePadding()) {
             Column(Modifier.fillMaxSize()) {
                 // 位置选择器兼作标题。权限与路径同行，避免在小屏上挤掉导入操作。

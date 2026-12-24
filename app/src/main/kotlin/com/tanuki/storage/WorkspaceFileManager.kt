@@ -153,6 +153,24 @@ class WorkspaceFileManager(
         }
     }
 
+    /** 恢复时重新校验路径及链接身份，不靠旧名称推断文件类型，也不读取文件正文。 */
+    internal suspend fun readerEntry(relative: String, wasLinked: Boolean): Entry? = io(writing = false) {
+        try {
+            val path = resolve(relative, true)
+            val stat = Files.readAttributes(path, BasicFileAttributes::class.java, noFollow)
+            if (stat.isSymbolicLink != wasLinked || stat.isDirectory) return@io null
+            val bytes = Files.size(payload(path))
+            Entry(relative, path.fileName.toString(), false, bytes, stat.isSymbolicLink,
+                stat.lastModifiedTime().toMillis())
+        } catch (_: IOException) { null }
+        catch (_: IllegalArgumentException) { null }
+        catch (_: SecurityException) { null }
+        catch (e: IllegalStateException) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            null
+        }
+    }
+
     suspend fun list(directory: String = ""): List<Entry> = io(writing = false) {
         if (location == FileLocation.PHONE && directory.isEmpty()) {
             return@io phoneRoots().map { (key, _) ->

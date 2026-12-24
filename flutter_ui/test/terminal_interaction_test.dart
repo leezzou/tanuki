@@ -75,6 +75,71 @@ void main() {
     messenger.setMockMethodCallHandler(events, null);
     messenger.setMockMethodCallHandler(SystemChannels.platform, null);
   });
+  testWidgets('同名终端分开编号，关闭后仅按确认返回本页连接过的窗口', (tester) async {
+    final twin = {...row, 'id': 'c'};
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      calls.add(call);
+      if (call.method == 'attach') ticket = call.arguments['attachment'];
+      return call.method == 'terminals' ? [row, logs, twin] : null;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(sessionId: 's', onSession: (_) {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('shell 1'), findsOneWidget);
+    expect(find.text('shell 2'), findsOneWidget);
+    expect(calls.map((call) => call.method), ['terminals']);
+    await tester.tap(find.text('shell 1'));
+    await tester.pump();
+    await emit('snapshot');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('logs'));
+    await tester.pump();
+    await emit('snapshot', other: true);
+    await tester.pumpAndSettle();
+    final old = ticket;
+    calls.clear();
+    Future<void> confirm() async {
+      await tester.tap(find.byTooltip('终端选项'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('结束终端'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('shell 1'), findsWidgets);
+    }
+
+    await confirm();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await confirm();
+    await tester.tap(find.text('结束并返回'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+    expect(calls.map((call) => call.method), ['close', 'attach']);
+    expect(calls.first.arguments['id'], 'b');
+    expect(calls.last.arguments['id'], 'a');
+    expect(ticket, isNot(old));
+    await emit('snapshot');
+    await emit('output', old: old, data: 'stale');
+    await tester.pumpAndSettle();
+    final term = tester
+        .widget<TerminalView>(find.byType(TerminalView))
+        .terminal;
+    expect(term.buffer.getText(), isNot(contains('stale')));
+    await tester.tap(find.byTooltip('终端选项'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('结束终端'));
+    await tester.pumpAndSettle();
+    expect(find.text('结束并返回'), findsNothing);
+    await tester.tap(find.text('结束'));
+    await tester.pumpAndSettle();
+    expect(calls.last.method, 'close');
+    expect(find.text('shell'), findsOneWidget);
+    expect(find.byType(TerminalView), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets('重选当前终端不重连，长按另一标签重命名不会改变控制权', (tester) async {
     final active = await start(tester);
     await tester.tap(find.text('shell'));

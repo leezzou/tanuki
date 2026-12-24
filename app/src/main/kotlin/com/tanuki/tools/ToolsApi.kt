@@ -38,6 +38,23 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
         return call("session/projections", args) as JSONObject
     }
 
+    private fun teamMode(board: JSONObject?): Boolean? {
+        if (board == null || board.has("failure")) return null
+        return board.opt("enabled") as? Boolean
+    }
+
+    /** 仅在主对话的任务板状态没有变化时提交。断线或缺少回执时不自行重发。 */
+    suspend fun setTeamMode(session: String, previous: Boolean): Map<String, Any> {
+        require(DshComposerProtocol.validSessionId(session))
+        val before = projections(session)
+        check(before.optString("kind") == "sequenced")
+        check(teamMode(before.getJSONObject("values").optJSONObject("agentTeam")) == previous)
+        call("agentTeams/setEnabled", agent(session).put("enabled", !previous))
+        val updated = team(session)
+        check(updated["teamAvailable"] == true && updated["teamEnabled"] == !previous)
+        return updated
+    }
+
     /** 以父会话的直接子项为权威；不同插件、历史版本可能只有成员或只有子代理目录。 */
     suspend fun team(session: String): Map<String, Any> {
         val snapshot = projections(session)
@@ -73,7 +90,8 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
             )
         }
         return mapOf(
-            "members" to children, "tasks" to tasks, "teamEnabled" to (board?.optBoolean("enabled") == true),
+            "members" to children, "tasks" to tasks,
+            "teamAvailable" to (teamMode(board) != null), "teamEnabled" to (board?.opt("enabled") == true),
             "incomplete" to (board?.has("failure") == true),
         )
     }

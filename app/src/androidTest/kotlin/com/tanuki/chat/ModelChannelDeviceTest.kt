@@ -18,6 +18,7 @@ import java.util.UUID
 
 /** 仅限隔离模拟器。默认只检查合成配置。需显式指定单独的回环测试才发出一次模型请求。 */
 class ModelChannelDeviceTest {
+    @Test fun localTeamModeRoundTrip() = isolated("team")
     @Test fun localModelChannelRoundTrip() = isolated("synthetic")
     @Test fun localDshGatewayTurn() = isolated("gateway")
 
@@ -69,6 +70,25 @@ class ModelChannelDeviceTest {
                     // 关闭原服务后再读，防止只验证了进程内的缓存。
                     val next = args.getString("readMode")?.let(EngineLaunchMode::valueOf) ?: selected
                     withEngine(next) { client -> sessions.forEach { verifyMessages(client, it) } }
+                } else if (mode == "team") {
+                    lateinit var first: String
+                    lateinit var second: String
+                    withEngine(selected) { client ->
+                        val admin = DshSessionAdminClient(DshAdminTransportAdapter(client::call, client::reset))
+                        first = admin.createSession().getOrThrow()
+                        second = admin.createSession().getOrThrow()
+                        val tools = com.tanuki.tools.ToolsApi(client::call)
+                        check(tools.team(first)["teamAvailable"] == true) { "主机未返回团队投影" }
+                        check(tools.team(first)["teamEnabled"] == false)
+                        check(tools.setTeamMode(first, previous = false)["teamEnabled"] == true)
+                        check(tools.team(second)["teamEnabled"] == false)
+                    }
+                    // 重启后读取两份隔离会话，不能把上次进程的内存值当成保存成功。
+                    withEngine(selected) { client ->
+                        val tools = com.tanuki.tools.ToolsApi(client::call)
+                        check(tools.team(first)["teamEnabled"] == true)
+                        check(tools.team(second)["teamEnabled"] == false)
+                    }
                 } else withEngine(selected) { roundTrip(it) }
             } finally {
                 process?.takeIf { it.process.isAlive }?.stop()

@@ -21,7 +21,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
@@ -466,7 +465,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val dark = com.tanuki.ui.design.TanukiDesign.tokens.isDark
-                val colors = MaterialTheme.colorScheme
                 // Pointer/scroll/progress updates in the browser must not recompose DSH.
                 val browserAttention = remember(agentBrowser) {
                     agentBrowser?.state?.map { state ->
@@ -486,9 +484,10 @@ class MainActivity : ComponentActivity() {
                     }?.distinctUntilChanged()
                 }
                 val browserControl = browserAttention?.collectAsState(initial = BrowserControlUiState())?.value ?: BrowserControlUiState()
-                LaunchedEffect(dark, colors.background, colors.surface) {
-                    window.statusBarColor = colors.background.toArgb()
-                    window.navigationBarColor = colors.background.toArgb()
+                // 由页面背景画到系统栏下方，宿主仍统一保留刘海、手势区与键盘的边距。
+                LaunchedEffect(dark) {
+                    window.statusBarColor = android.graphics.Color.TRANSPARENT
+                    window.navigationBarColor = android.graphics.Color.TRANSPARENT
                     WindowCompat.getInsetsController(window, window.decorView).apply {
                         isAppearanceLightStatusBars = !dark
                         isAppearanceLightNavigationBars = !dark

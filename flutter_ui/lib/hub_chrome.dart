@@ -1,0 +1,309 @@
+part of 'main.dart';
+
+/// 顶部标题随滚动收起，始终保留返回操作，不改变内容区的宽度。
+class _HubBar extends StatelessWidget {
+  const _HubBar(this.title, {this.settings});
+  final String title;
+  final VoidCallback? settings;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final compact =
+        MediaQuery.sizeOf(context).height < 420 ||
+        MediaQuery.textScalerOf(context).scale(18) > 26;
+    final controls = IconButton.styleFrom(
+      backgroundColor: colors.surface.withValues(alpha: .86),
+      foregroundColor: colors.onSurface,
+    );
+    const collapsed = 56.0;
+    final open = compact ? collapsed : 108.0;
+    return SliverAppBar(
+      pinned: true,
+      primary: false,
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      scrolledUnderElevation: 0,
+      elevation: 0,
+      expandedHeight: open,
+      toolbarHeight: collapsed,
+      leadingWidth: 68,
+      leading: Center(child: BackButton(style: controls)),
+      actions: [
+        if (settings != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 10),
+            child: IconButton(
+              style: controls,
+              tooltip: '设置',
+              onPressed: settings,
+              icon: const Icon(Icons.settings_outlined),
+            ),
+          ),
+      ],
+      flexibleSpace: LayoutBuilder(
+        builder: (context, bounds) {
+          final fraction = compact
+              ? 0.0
+              : ((bounds.maxHeight - collapsed) / (open - collapsed)).clamp(
+                  0.0,
+                  1.0,
+                );
+          final x = 68 - 46 * fraction;
+          return ColoredBox(
+            color: colors.surface.withValues(
+              alpha: compact ? 0 : .97 * (1 - fraction),
+            ),
+            child: Padding(
+              padding: EdgeInsetsDirectional.only(
+                start: x,
+                end: 64,
+                bottom: 11 + fraction * 2,
+              ),
+              child: Align(
+                alignment: AlignmentDirectional.bottomStart,
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontSize: 20 + 6 * fraction,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// 只为跨页常用动作分配固定图标色，相同入口在搜索和工具格中保持一致。
+class _HubIcon extends StatelessWidget {
+  const _HubIcon(this.icon, {this.size = 33});
+  final IconData icon;
+  final double size;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final accent = theme.colorScheme.primary;
+    final ink = switch (icon) {
+      Icons.folder_open_rounded ||
+      Icons.storage_outlined ||
+      Icons.phone_android_outlined ||
+      Icons.notifications_none_rounded =>
+        dark ? const Color(0xffffc587) : const Color(0xff945013),
+      Icons.language_rounded ||
+      Icons.route_outlined ||
+      Icons.dns_outlined ||
+      Icons.manage_accounts_outlined ||
+      Icons.tune_rounded =>
+        dark ? const Color(0xffaaccff) : const Color(0xff2b5f9e),
+      Icons.groups_outlined ||
+      Icons.hub_outlined ||
+      Icons.extension_outlined ||
+      Icons.smart_toy_outlined =>
+        dark ? const Color(0xffd5bbff) : const Color(0xff6a469f),
+      _ => accent,
+    };
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: ink.withValues(alpha: dark ? .17 : .105),
+      ),
+      alignment: Alignment.center,
+      child: Icon(icon, size: size * .58, color: ink),
+    );
+  }
+}
+
+String _toolTitle(String tool) => switch (tool) {
+  'team' => 'DSH 团队',
+  'terminal' => '交互式终端',
+  _ => '语音通话',
+};
+
+/// 终端、团队与通话需要先绑定一个对话。让用户明确选择，不自动安装、建会话或切换主机。
+Future<void> _prepareTool(
+  BuildContext context,
+  ChatModel chat,
+  String tool,
+) async {
+  final voice = tool == 'voice';
+  final name = _toolTitle(tool);
+  (String, bool, bool) host() =>
+      (chat.text('host'), chat.has('remote'), chat.has('sshOnly'));
+  (String, bool) session() => (chat.id, chat.has('cli'));
+  final origin = host();
+  var target = session();
+  var starting = false;
+  bool canStart() =>
+      !chat.has('busy') &&
+      !chat.has('online') &&
+      chat.has('installed') &&
+      !chat.has('remote') &&
+      !chat.has('sshOnly') &&
+      const {'START', ''}.contains(chat.text('prepare'));
+  bool ready() =>
+      chat.id.isNotEmpty &&
+      (voice || chat.has('online') && !chat.has('sshOnly') && !chat.has('cli'));
+  final action = await showModalBottomSheet<String>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    sheetAnimationStyle: panelMotion(context),
+    builder: (ctx) => StatefulBuilder(
+      builder: (context, refresh) => ListenableBuilder(
+        listenable: chat,
+        builder: (context, _) {
+          if (host() != origin) {
+            return ListTile(
+              title: const Text('主机已切换，请重新打开'),
+              onTap: () => Navigator.pop(ctx),
+            );
+          }
+          final remote = chat.has('remote') || chat.has('sshOnly');
+          final online = chat.has('online') && !chat.has('sshOnly');
+          final busy = chat.has('busy') || starting;
+          final available = ready();
+          final selected = session();
+          void choose(String value) {
+            if (selected != session() || origin != host() || !ctx.mounted)
+              return;
+            target = selected;
+            Navigator.pop(ctx, value);
+          }
+
+          Future<void> start() async {
+            if (starting ||
+                !canStart() ||
+                selected != session() ||
+                origin != host())
+              return;
+            refresh(() => starting = true);
+            try {
+              await chat.action('start');
+            } finally {
+              if (context.mounted) refresh(() => starting = false);
+            }
+          }
+
+          return SingleChildScrollView(
+            // 启动或安装时，给宿主的进度条留出可操作空间。
+            padding: EdgeInsets.fromLTRB(16, 0, 16, busy ? 80 : 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsetsDirectional.fromSTEB(12, 0, 12, 14),
+                  child: Text(
+                    available ? name : '${name}需要${voice ? '一个' : ' DSH '}对话',
+                    style: Theme.of(ctx).textTheme.titleLarge,
+                  ),
+                ),
+                if (available)
+                  _HubRow(
+                    Icons.arrow_forward_rounded,
+                    '打开$name',
+                    () => choose('open'),
+                    detail: _hostLabel(chat),
+                  )
+                else if (online)
+                  if (chat.has('cli'))
+                    _HubRow(
+                      Icons.eco_outlined,
+                      '切换到 DSH',
+                      () => choose('dsh'),
+                      detail: '保留 ${chat.text('agent')} 对话',
+                    )
+                  else
+                    _HubRow(
+                      Icons.add_comment_outlined,
+                      '新建 DSH 对话',
+                      () => choose('create'),
+                      detail: '${_hostLabel(chat)} · 创建后打开$name',
+                    )
+                else if (!remote)
+                  _HubRow(
+                    Icons.memory_outlined,
+                    busy
+                        ? '查看准备进度'
+                        : canStart()
+                        ? '启动本机引擎'
+                        : '准备本机环境',
+                    !busy && canStart() ? start : () => choose('local'),
+                  ),
+                _HubRow(
+                  Icons.dns_outlined,
+                  remote ? '管理远程主机' : '选择远程主机',
+                  () => choose('remote'),
+                  detail: chat.has('sshOnly') ? '当前仅连接 SSH，可选择托管 DSH' : null,
+                ),
+                if (voice && !chat.has('relayOnly'))
+                  _HubRow(
+                    Icons.smart_toy_outlined,
+                    '选择 Agent',
+                    () => choose('agent'),
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
+    ),
+  );
+  if (!context.mounted ||
+      action == null ||
+      origin != host() ||
+      target != session())
+    return;
+  switch (action) {
+    case 'open':
+      if (ready()) _openTool(context, chat, tool);
+    case 'remote':
+      await chat.action('hosts');
+    case 'local':
+      await _pushHub(context, _RuntimePage(chat));
+    case 'agent':
+      await chooseAgent(context, chat);
+    case 'dsh':
+      if (!chat.has('online')) return;
+      if (await chat.tryAction('agent', {'program': 'DSH'}) &&
+          context.mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+    case 'create':
+      if (!chat.has('online') ||
+          !await _openFirstSession(chat) ||
+          !context.mounted)
+        return;
+      if (ModalRoute.of(context)?.isCurrent == true &&
+          origin == host() &&
+          ready()) {
+        _openTool(context, chat, tool);
+      }
+  }
+}
+
+void _openTool(BuildContext context, ChatModel chat, String tool) {
+  void select(String id) {
+    chat.navigator.currentState?.popUntil((r) => r.isFirst);
+    chat.action('select', {'target': id});
+  }
+
+  _pushHub(context, switch (tool) {
+    'terminal' => TerminalPage(sessionId: chat.id, onSession: select),
+    'team' => TeamPage(sessionId: chat.id, onSession: select),
+    _ => CallPage(chat: chat),
+  });
+}

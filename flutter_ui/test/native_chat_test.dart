@@ -47,6 +47,24 @@ void main() {
     }
   });
 
+  testWidgets('大字模式打开输入法时四个常用任务均可点击，关闭键盘恢复问候', (tester) async {
+    final chat = await open(tester, {'textPercent': 120, 'agent': 'DSH'});
+    expect(find.text('今天想做点什么？'), findsOneWidget);
+    chat.keyboardPixels.value = 302;
+    await tester.pumpAndSettle();
+    for (final label in ['梳理项目', '检查改动', '分析报错', '写个脚本']) {
+      expect(find.text(label).hitTestable(), findsOneWidget);
+    }
+    expect(find.text('今天想做点什么？'), findsNothing);
+    await tester.tap(find.text('写个脚本'));
+    await tester.pump();
+    expect(chat.input.text, contains('帮我写一个脚本'));
+    chat.keyboardPixels.value = 0;
+    await tester.pumpAndSettle();
+    expect(find.text('今天想做点什么？'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Gemini 只确认本机当前连接这一轮，取消和过期确认不触发重试', (tester) async {
     final chat = await open(tester, {
       'agent': 'Gemini CLI',

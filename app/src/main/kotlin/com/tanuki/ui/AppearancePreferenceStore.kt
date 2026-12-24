@@ -5,6 +5,7 @@ import android.util.AtomicFile
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
+import com.tanuki.ui.design.WorkbenchAccent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -59,6 +60,11 @@ internal class AppearancePreferenceStore private constructor(context: Context) {
     init { reload() }
     fun reload() { scope.launch { controller.load() } }
     fun select(mode: AppearanceMode) { scope.launch { controller.select(mode) } }
+    fun selectAccent(accent: WorkbenchAccent) { scope.launch { controller.select(accent = accent) } }
+    fun selectText(text: WorkbenchText) { scope.launch { controller.select(text = text) } }
+    fun reset() { scope.launch {
+        controller.select(AppearanceMode.SYSTEM, WorkbenchAccent.SPROUT, WorkbenchText.SYSTEM)
+    } }
 
     companion object {
         @Volatile private var instance: AppearancePreferenceStore? = null
