@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261224-2000-channel-resume.md",
-  "recordSha256": "f4789eef5d6e2c249258dcea0c6ffffb304883e67aacb0a5175e589ba2b40ae8",
-  "sourceFingerprint": "125b9019f9681fe67097a70505cd3389ed168d46a736a2537b2f4da6837330d3",
-  "evidenceFingerprint": "298b7a86edfaabb34a9fa7c8d7487fb409e362a90e8a8a1ad9328152032f6479",
+  "record": "docs/handoffs/20261225-0540-answer-transition.md",
+  "recordSha256": "122020145559d5678bc65f4d5ad417bf325ad7bb91e61969538bfe25fb53decb",
+  "sourceFingerprint": "793d817ae30afec67ab2fa0051591ca090801220d793cb891b35d07555f8e218",
+  "evidenceFingerprint": "02b42bbb44ce1fa0cd5a10d60cade58f1cd548af99c7a0f6f0b2431605fb41af",
   "fileCount": 1178
 }

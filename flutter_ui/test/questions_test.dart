@@ -1,5 +1,7 @@
+import 'dart:ui' as ui;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
@@ -35,6 +37,33 @@ void main() {
     ],
   };
   final writes = <Wire>[];
+  final screen = GlobalKey();
+
+  // 读实际首帧。保留了元素但整块变成透明或没有绘制也必须失败。
+  Future<int> ink(WidgetTester tester, Rect rect) async {
+    final boundary =
+        screen.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    return (await tester.runAsync(() async {
+      final image = await boundary.toImage(pixelRatio: 1);
+      try {
+        final bytes = await image.toByteData(
+          format: ui.ImageByteFormat.rawRgba,
+        );
+        var count = 0;
+        for (var y = rect.top.ceil(); y < rect.bottom.floor(); y++) {
+          for (var x = rect.left.ceil(); x < rect.right.floor(); x++) {
+            final i = (y * image.width + x) * 4;
+            if (bytes!.getUint8(i + 3) > 200 && bytes.getUint8(i + 1) < 130)
+              count++;
+          }
+        }
+        return count;
+      } finally {
+        image.dispose();
+      }
+    }))!;
+  }
+
   late ChatModel chat;
   Wire request(List<Wire> items, {String key = 'first', bool late = false}) => {
     'key': key,
@@ -72,7 +101,12 @@ void main() {
       ],
       'questions': rows,
     });
-    await t.pumpWidget(DouyaApp(chat: chat));
+    await t.pumpWidget(
+      RepaintBoundary(
+        key: screen,
+        child: DouyaApp(chat: chat),
+      ),
+    );
     await t.pumpAndSettle();
   }
 
@@ -121,6 +155,77 @@ void main() {
     expect(first, closeTo(start, 1));
     expect(middle, greaterThan(first));
     expect(middle, lessThan(end));
+  });
+
+  testWidgets('第一帧保留已提交的卡片画面，退出时立刻停止接收点击', (t) async {
+    await mount(t, [
+      {
+        ...request([single]),
+        'step': 19,
+      },
+    ]);
+    chat.apply({'history': fullHistory()});
+    await t.pumpAndSettle();
+    await t.tap(find.text('深色'));
+    await t.pumpAndSettle();
+    final old = find.text('浅色');
+    expect(old.hitTestable(), findsOneWidget);
+    final before = t.getTopLeft(old);
+    final bounds = t.getRect(old);
+    final pixels = await ink(t, bounds);
+    expect(pixels, greaterThan(10));
+    await t.tap(find.text('提交'));
+    await t.pump();
+    expect(writes, hasLength(1));
+    expect(old, findsOneWidget);
+    expect(t.getTopLeft(old).dy, closeTo(before.dy, 1));
+    expect(await ink(t, bounds), greaterThan(pixels * .8));
+    expect(old.hitTestable(), findsNothing);
+    await t.pump(const Duration(milliseconds: 65));
+    expect(old, findsOneWidget);
+    expect(find.text('已回答'), findsOneWidget);
+    await t.pumpAndSettle();
+    expect(old, findsNothing);
+    expect(find.text('深色'), findsOneWidget);
+    expect(writes, hasLength(1));
+  });
+
+  testWidgets('下一张提问紧接着到达时，不叠加已选的上一张卡', (t) async {
+    await mount(t, [
+      request([single]),
+    ]);
+    await tap(t, '深色');
+    final before = t.getTopLeft(find.text('深色'));
+    chat.apply({
+      'questions': [
+        request([
+          {...single, 'title': '下一道题'},
+        ], key: 'next'),
+      ],
+    });
+    await t.pump();
+    expect(find.text('深色').hitTestable(), findsOneWidget);
+    expect(t.getTopLeft(find.text('深色')).dy, closeTo(before.dy, 1));
+    await t.pump(const Duration(milliseconds: 50));
+    expect(find.text('请选择主题'), findsNothing);
+    expect(find.text('下一道题'), findsOneWidget);
+    expect(find.text('深色'), findsOneWidget);
+    await t.pumpAndSettle();
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('减少动效时立即用答案替换选项，不留可操作的旧按钮', (t) async {
+    await mount(t, [
+      request([single]),
+    ]);
+    chat.apply({'reduceMotion': true});
+    await t.pumpAndSettle();
+    await tap(t, '深色');
+    await t.tap(find.text('提交'));
+    await t.pump();
+    expect(find.text('浅色'), findsNothing);
+    expect(find.text('已回答'), findsOneWidget);
+    expect(writes, hasLength(1));
   });
 
   testWidgets('提问先到、工具行稍后补齐，选中项不会被重置', (t) async {

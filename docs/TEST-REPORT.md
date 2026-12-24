@@ -1,5 +1,28 @@
 # 测试现状
 
+## 豆芽 0.1.34 提问卡片与启动验收（2026-12-25）
+
+基线为 main 489cc56e810fd5be5b5687cf6a4e3a65a16df73f，详见[交接](handoffs/20261225-0540-answer-transition.md)。
+
+### 0.1.33 公开包复测
+
+- [v0.1.33](https://github.com/leezzou/tanuki/releases/tag/v0.1.33) 对应 6135f6119d842caac8defd7e9967a09a17dbdbe5。标签、六个附件与本地校验一致。下载的 APK 与已验证候选逐字节相同。三个合入前工作流通过，PR #124 已合并。
+- Android 14 ARM64 测试 AVD 为 Pixel_7_API_34_arm64。此前遇到系统看门狗的临时测试实例重启后核对安装状态，停止未完成的测试安装，使用 adb install --no-streaming -r 正常覆盖。没有清理用户数据、卸载或恢复快照。桌面冷启动时进度在顶部，输入框未出现连接错误。连接后草稿与键盘仍在，用户操作发送以后，测试模型实际回复 READY OK。
+- 手动停止 DSH 后暂停 Magpie 测试渠道。保留账号页切到桌面，重新打开豆芽后自动启动 DSH。无需离开当前页面，待同步标记消失，已暂停状态保留，选模器中没有该渠道。恢复后保留原渠道和模型。新建会话后同 DSH Go 实测题目，选茶并提交，收到中文标题、列表和代码。重开后回执可见。
+- 另用同一机型的全新临时数据盘，emulator-5590。从 GitHub 下载安装上述 APK，使用默认 tawcroot，下载组件、离线解包、启动和首次选择助手均完成，应用进程未变。安装期间保存一个多模型测试 Key，选 Pro，暂停后两项都隐藏，恢复后 Pro 仍为预选。限制 Codex 仅可用 Flash，Gemini CLI 不可见。首次 DSH 就绪后未手动重选，当前渠道为 Magpie，Pro 有勾选标记，Flash 也可用。按 Agent 页显示 DSH Pro、Codex Flash。实际首条回复 RESTORE OK。
+- 该版提交时虽然布局高度在变化，录屏在 13.316 秒至下一帧 13.412 秒显示空白，问题已消失而回执尚未出现。时间来自这一次模拟器录像，不能外推成所有设备的固定耗时。原本只测坐标，没有检查实际绘制内容。
+
+### 0.1.34 验证
+
+- 在原实现复现首帧旧选项丢失和关闭动效时的 RenderAnimatedSize 布局断言。第一版修复在下一题随即到达时仍会叠放两张卡，新增用例先失败再通过。最终测试检查提交首帧相同位置文字像素、触摸命中、答案提交次数、中间帧、连续切题、减少动效和稳定位置。
+- Flutter 3.50.4，格式、分析及 230 项测试通过。首次分析因增加 dart:ui 导入改变原有注解位置而发现一处过时依赖提示，恢复注解到原导入并重跑。Node 9 组通过，测试计数 112。Python 15 组通过，unittest 计数 235，另含 RPC 契约和 166 行功能对照表。依赖校验为 737 条 HTTPS/SHA-512、658 个目标归档和 3 个不兼容 Node 版本，模拟校验不下载或安装。
+- Debug 与 androidTest 构建成功。JVM 1,752 项，失败、错误、跳过均为 0。lint 0 错误、115 警告、2 提示。调试包 com.tanuki.modern.rewrite.workspacecheck / 39，SHA-256 为 e748dd272587bf950791bd13ac58c35f17768a1c5610b4bea422a1c9a439a4a6。
+- 测试 AVD emulator-5582 上首次推送和流式安装均被 PackageManager 以空间不足拒绝。确认没有安装、实际任务或正在运行的引擎，只清理该调试包生成的 Node 24.24.0 编译缓存。未更改系统阈值和安装位置，未删除配置、CLI、应用数据目录或会话。按原身份流式覆盖调试包和仪器包成功，重新核对摘要、包名、版本和测试目标后开始设备回归。
+- AndroidJUnitRunner 在 Pixel_7_API_34_arm64、Android 14、emulator-5582 上验证 tawcroot、Direct、PRoot 三种方式下的 DSH。每种分别运行 ModelChannelDeviceTest 的 localPlanRoundTrip 和 localQuestionRoundTrip，共 6 项。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi、Goose 实际启动官方 CLI，接入模拟的 ChatGPT 方案上游，7 项通过。这些测试不消耗真实个人账号额度。
+- :app:assembleModernRelease 成功，签名、包名、启动 Activity、原生运行文件、远程脚本与许可通过校验。开发签名预发布 com.tanuki.modern.workspacecheck，0.1.34 / 39，ARM64，minSdk 26、targetSdk 28。APK 为 28,653,431 字节，SHA-256 为 e3591cfc3121a05e6d18e052cc2b04366ccaa3504f7798745b16d202f6992c68，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。
+
+本记录截止到上传前。用户要求优先交付安装包，公开下载覆盖、选择题录屏及后续设备组另行核对，结果见[预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.34)。未进行真机测试、个人账号授权、真实 ChatGPT 额度、公网远程、Antigravity 厂商账号、真实听筒和麦克风通话验证。
+
 ## 豆芽 0.1.33 渠道恢复与对话动效（2026-12-24 至 25）
 
 基线 234d270c1fc7f32f5bcba5f88fd78cb912640d00。见[交接](handoffs/20261224-2000-channel-resume.md)。
@@ -98,7 +121,7 @@ Android 14、ARM64 隔离模拟器 Pixel_7_API_34_arm64，emulator-5582、用户
 
 ## 豆芽 0.1.29 工作台、外观与连接体验（2026-12-24）
 
-基线为 0.1.28 的 main a3d9979b5f5aaafbbac89ad2ac706d06ad3b6753，详见[交接](handoffs/20261224-1401-workbench-design.md)。从 GitHub 下载 0.1.28，APK 与本地校验一致，覆盖前一版后两个助手的测试渠道和模型选择仍在。以下为本轮验证。
+基线为 0.1.28 的 main a3d9979b5f5aaafbbac89ad2ac706d06ad3b6753，详见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-工作台外观与连接体验)。从 GitHub 下载 0.1.28，APK 与本地校验一致，覆盖前一版后两个助手的测试渠道和模型选择仍在。以下为本轮验证。
 
 ### 构建和主机回归
 
