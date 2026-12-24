@@ -10,6 +10,31 @@ import androidx.compose.runtime.setValue
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
+/** Compose 可先释放外层持有者。等画面和平台通道都解绑后再销毁 FlutterJNI。仅主线程使用。 */
+internal class WorkbenchLifetime(private val destroy: () -> Unit) : AutoCloseable {
+    private var closing = false
+    private var bindings = 0
+
+    fun acquire(): AutoCloseable {
+        check(!closing)
+        bindings++
+        var released = false
+        return AutoCloseable {
+            if (!released) {
+                released = true
+                bindings--
+                if (closing && bindings == 0) destroy()
+            }
+        }
+    }
+
+    override fun close() {
+        if (closing) return
+        closing = true
+        if (bindings == 0) destroy()
+    }
+}
+
 /**
  * 仅保留同一主机的 Flutter 导航栈。离开聊天页时视图、权限、工具通道和返回处理器仍由页面释放。
  * 不在 Application 缓存引擎，SSH 连接变化、切换主机、关闭窗口时都销毁旧实例。
@@ -22,11 +47,14 @@ internal class WorkbenchEngine(activity: ComponentActivity) {
         MethodChannel(engine.dartExecutor.binaryMessenger, "tanuki/chat")
     }
 
-    fun close() {
-        if (!instance.isInitialized()) return
-        engine.lifecycleChannel.appIsDetached()
-        engine.destroy()
+    private val lifetime = WorkbenchLifetime {
+        if (instance.isInitialized()) {
+            engine.lifecycleChannel.appIsDetached()
+            engine.destroy()
+        }
     }
+    fun acquire() = lifetime.acquire()
+    fun close() = lifetime.close()
 }
 
 @Composable

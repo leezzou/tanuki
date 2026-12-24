@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接：[0.1.30 自动启动与对话](handoffs/20261224-1619-interactive-questions.md)。基线为合并 0.1.29 的 bb7dab3f9efa66440be8fe02e217f7a40da5d9d5。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 35，targetSdk 28。
+当前交接：[0.1.31 首次启动修复](handoffs/20261224-1823-first-launch.md)。基线为合并 0.1.30 的 e0e2f453c81505ed7e7426f701b68052516af717。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 36，targetSdk 28。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-24 | [首次启动修复](handoffs/20261224-1823-first-launch.md) | 首次安装时的界面切换、引擎生命周期、选模焦点和首个会话 |
 | 2026-12-24 | [自动启动与对话](handoffs/20261224-1619-interactive-questions.md) | 本机自动启动、启动草稿、原生提问、流式显示、多模型渠道和授权 |
 | 2026-12-24 | [工作台与外观](handoffs/20261224-1401-workbench-design.md) | 外观、登录、选模、跨页搜索、连接、草稿、终端与团队任务板 |
 | 2026-12-24 | [返回导航与官方 CLI](handoffs/20261224-1227-navigation-and-agents.md) | 首次按 Agent 填 Key、保留返回位置、审批、自动检测与 Gemini 信任 |
 | 2026-12-24 | [原生对话与远程协作](handoffs/20261224-1020-native-workflows.md) | 会话详情、原生配对、SSH 托管、双向音频、终端、CLI 与并行协作 |
-| 2026-12-23 | [首次选模与导航](handoffs/20261223-2011-first-model.md) | 引导、工作台、账号、选模、语音朗读、重连和授权 |
 
 ## 全局未验证与暂停项
 

@@ -180,7 +180,7 @@ internal class WorkspaceHub(
                 prefs.edit().putString("pendingModel", id).apply()
                 currentModel = profile.getString("model")
                 currentProvider = route
-                modelIssue = "新建本机 DSH 对话后自动应用"
+                // 已选模型等待首个会话绑定，属于正常状态。\n                modelIssue = ""
                 return
             }
             // 标记已开始同步，中途失败也保留清理凭据的入口。

@@ -118,6 +118,37 @@ void main() {
     await tap(tester, '开始对话');
     expect(calls.last.$1, 'hubDone');
   });
+  testWidgets('本机准备好后点击开始对话直接进入首个 DSH 会话，不代发消息', (tester) async {
+    late final ChatModel first;
+    first = ChatModel(
+      dispatch: (action, args) async {
+        calls.add((action, args));
+        if (action == 'create') {
+          first.apply({
+            'id': 'first-session',
+            'online': true,
+            'needsGuide': true,
+            'guideStep': 'ENVIRONMENT',
+            'agent': 'DSH',
+            'draftReady': true,
+          });
+        }
+        if (action == 'hubDone') first.apply({'needsGuide': false});
+      },
+    );
+    first.apply({
+      'id': '',
+      'online': true,
+      'needsGuide': true,
+      'guideStep': 'ENVIRONMENT',
+    });
+    await tester.pumpWidget(DouyaApp(chat: first));
+    await tap(tester, '开始对话');
+    expect(calls.map((e) => e.$1), ['create', 'hubDone']);
+    expect(calls.last.$2['id'], 'first-session');
+    expect(find.byKey(first.composerField), findsOneWidget);
+  });
+
   testWidgets('启动期间原位显示状态，下面的启动方式不移位也不重复提交', (tester) async {
     chat.apply({
       'online': false,

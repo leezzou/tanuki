@@ -84,6 +84,22 @@ class _PreparationStatusState extends State<_PreparationStatus> {
   }
 }
 
+// 用户明确选择 DSH 时直接进入会话，已有会话沿用原来的选择。
+Future<void> _startDshConversation(ChatModel chat) async {
+  if (!chat.has('online') ||
+      chat.has('remote') ||
+      chat.has('cli') ||
+      chat.has('creating'))
+    return;
+  if (chat.id.isEmpty && !await _openFirstSession(chat)) return;
+  if (chat.has('online') &&
+      !chat.has('remote') &&
+      !chat.has('cli') &&
+      chat.has('needsGuide')) {
+    await chat.action('hubDone');
+  }
+}
+
 /// 首屏直接选择运行位置，准备期间允许同时配置模型。
 class DouyaSetup extends StatelessWidget {
   const DouyaSetup({super.key, required this.chat});
@@ -272,7 +288,7 @@ class DouyaSetup extends StatelessWidget {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
       onPressed: step == 2
-          ? () => chat.action('hubDone')
+          ? () => _startDshConversation(chat)
           : chat.text('prepare') == 'BUSY'
           ? null
           : () => chat.action('hubPrepare'),
@@ -417,7 +433,7 @@ class _SetupContents extends StatelessWidget {
             chat.text('currentModel').isEmpty
                 ? '本机助手'
                 : chat.text('currentModel'),
-            () => chat.action('hubDone'),
+            () => _startDshConversation(chat),
           ),
           const SizedBox(height: 12),
           _SetupTile(

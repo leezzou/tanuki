@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261224-1619-interactive-questions.md",
-  "recordSha256": "8922ac154544759250a7c145aec3483f9ebe3131d5f34f5446b7cd70b9a941d1",
-  "sourceFingerprint": "7e7a4b612c4fc674c49c620f5ede0bfd4bb47ffe0cdeecfd22664eefc6467d6e",
-  "evidenceFingerprint": "8d3e3a727f7c35b91fdaa75df6e094b45c9e8cc165781110c7c764f8d4934633",
-  "fileCount": 1148
+  "record": "docs/handoffs/20261224-1823-first-launch.md",
+  "recordSha256": "4858c84169da79297ea444eed6fef3ef8c7331f0a8d545a453248ad54b012f33",
+  "sourceFingerprint": "3cc3bd8736bd8de5fe1cd0601097cccbad074d0b9230cbf5aaedacd6fa8134af",
+  "evidenceFingerprint": "127bd339cf5b46273582138f0f8dba6e082c8d1c993ed2162171171d72d09274",
+  "fileCount": 1149
 }

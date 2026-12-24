@@ -180,6 +180,7 @@ internal fun ChatSurface(
         }
     }
     DisposableEffect(engine) {
+        val connection = holder.acquire()
         val tools = if (agents.relayOnly) null else ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
@@ -308,6 +309,7 @@ internal fun ChatSurface(
             channel.setMethodCallHandler(null)
             login?.close()
             tools?.close()
+            connection.close()
         }
     }
     if (showApproval) DshApprovalSheet(
@@ -332,17 +334,22 @@ private fun WorkbenchViewport(
 ) {
     val holder = retained ?: rememberWorkbenchEngine(activity, agents, transport)
     val engine = holder.engine
-    val view = remember(activity) { FlutterView(activity, FlutterSurfaceView(activity)) }
-    AndroidView(factory = { view }, modifier = modifier)
-    DisposableEffect(engine, view) {
-        val platform = PlatformPlugin(activity, engine.platformChannel)
-        view.attachToFlutterEngine(engine)
-        onDispose {
-            if (holder.ready) holder.channel.invokeMethod("covered", null)
-            platform.destroy()
-            engine.lifecycleChannel.appIsInactive()
-            engine.lifecycleChannel.appIsPaused()
-            view.detachFromFlutterEngine()
+    // 主机切换使用独立的绘制表面，同一主机的本机服务重连仍复用原视图。
+    key(holder) {
+        val view = remember(activity) { FlutterView(activity, FlutterSurfaceView(activity)) }
+        AndroidView(factory = { view }, modifier = modifier)
+        DisposableEffect(engine, view) {
+            val binding = holder.acquire()
+            val platform = PlatformPlugin(activity, engine.platformChannel)
+            view.attachToFlutterEngine(engine)
+            onDispose {
+                if (holder.ready) holder.channel.invokeMethod("covered", null)
+                platform.destroy()
+                engine.lifecycleChannel.appIsInactive()
+                engine.lifecycleChannel.appIsPaused()
+                view.detachFromFlutterEngine()
+                binding.close()
+            }
         }
     }
     key(holder, transport, agents) { bind(holder) }

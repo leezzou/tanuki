@@ -778,7 +778,8 @@ class _ProfileEditorState extends State<_ProfileEditor>
             .toList(),
       },
     };
-    FocusScope.of(context).unfocus();
+    // 清除当前输入框的焦点记录，避免选模弹层收起后又恢复密钥键盘。
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
       reveal = false;
       working = true;
