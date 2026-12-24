@@ -80,6 +80,7 @@ internal object ChannelAccess {
     }
 
     fun projection(row: JSONObject): Frame {
+        val names = row.optJSONObject("modelNames") ?: JSONObject()
         val choices = row.optJSONObject("choices") ?: JSONObject()
         val access = row.optJSONObject("modelAccess") ?: JSONObject()
         val models = catalog(row)
@@ -91,7 +92,9 @@ internal object ChannelAccess {
             "choices" to choices.keys().asSequence().associateWith { choices.getString(it) },
             "modelAccess" to access.keys().asSequence().associateWith { access.getJSONArray(it).strings().filter(models::contains) },
             "visible" to visible(row), "enabled" to enabled(row), "available" to available(row),
-            "issue" to row.optString("issue"), "shared" to row.has("models")
+            "issue" to row.optString("issue"), "shared" to row.has("models"),
+            "signedIn" to row.optBoolean("signedIn",available(row)),
+            "modelNames" to names.keys().asSequence().filter(models::contains).associateWith { names.getString(it) }
         )
     }
 

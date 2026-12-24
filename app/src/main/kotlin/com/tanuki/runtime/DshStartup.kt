@@ -49,7 +49,7 @@ object DshStartup {
     const val SCRIPT_NAME = "path-cache.cjs"
     const val OVERLAY = "douya.patch.yml"
     internal val components = listOf(SCRIPT_NAME, "session-publish.cjs", "session-publish.node",
-        OVERLAY, "douya-mcp.mjs", "douya-account.mjs")
+        OVERLAY, "douya-mcp.mjs", "douya-account.mjs", "douya-plan.mjs", "model-gateway.cjs")
 
     // 保持安全模式独立；不改已安装的官方包和用户 profile。
     internal fun overlay(arguments: List<String>, normal: Boolean): List<String> {
@@ -72,7 +72,8 @@ object DshStartup {
             val path = script.toPath()
             check(Files.notExists(path, LinkOption.NOFOLLOW_LINKS) ||
                 Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) { "DSH 启动组件被重定向" }
-            val bytes = context.assets.open("dsh-startup/$name").use { it.readBytes() }
+            val folder = if (name=="model-gateway.cjs") "cli" else "dsh-startup"
+            val bytes = context.assets.open("$folder/$name").use { it.readBytes() }
             check(bytes.isNotEmpty()) { "DSH 启动组件为空" }
             if (!script.isFile || script.length() != bytes.size.toLong() || !script.readBytes().contentEquals(bytes)) {
                 atomicWrite(script, bytes)

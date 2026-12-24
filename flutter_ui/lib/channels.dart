@@ -36,8 +36,14 @@ String _choiceFor(Wire row, String program) {
   return ids.contains(fallback) ? fallback : ids.firstOrNull ?? '';
 }
 
-String _channelRoute(Wire row) =>
-    row['account'] == true ? row['provider'] as String : 'douya-${row['id']}';
+String _channelRoute(Wire row) => row['account'] == true && !_isPlan(row)
+    ? row['provider'] as String
+    : 'douya-${row['id']}';
+
+String _channelLabel(Wire? row, String id) {
+  final name = (row?['modelNames'] as Map?)?[id];
+  return name is String && name.trim().isNotEmpty ? name : _modelLabel(id);
+}
 
 Future<List<String>?> _pickModels(
   BuildContext context, {
@@ -45,12 +51,14 @@ Future<List<String>?> _pickModels(
   required List<String> catalog,
   required Iterable<String> initial,
   bool allowEmpty = false,
+  Wire? channel,
 }) => showModalBottomSheet<List<String>>(
   context: context,
   sheetAnimationStyle: panelMotion(context),
   useSafeArea: true,
   isScrollControlled: true,
-  builder: (context) => _MultiModelList(title, catalog, initial, allowEmpty),
+  builder: (context) =>
+      _MultiModelList(title, catalog, initial, allowEmpty, channel),
 );
 
 class _MultiModelList extends StatefulWidget {
@@ -59,11 +67,13 @@ class _MultiModelList extends StatefulWidget {
     this.catalog,
     this.initial,
     this.allowEmpty,
+    this.channel,
   );
   final String title;
   final List<String> catalog;
   final Iterable<String> initial;
   final bool allowEmpty;
+  final Wire? channel;
   @override
   State<_MultiModelList> createState() => _MultiModelListState();
 }
@@ -74,7 +84,13 @@ class _MultiModelListState extends State<_MultiModelList> {
   String query = '';
   @override
   Widget build(BuildContext context) {
-    final shown = models.where((id) => _modelMatches(id, query)).toList();
+    final shown = models
+        .where(
+          (id) =>
+              _modelMatches(id, query) ||
+              _modelMatches(_channelLabel(widget.channel, id), query),
+        )
+        .toList();
     final all = shown.isNotEmpty && shown.every(selected.contains);
     final theme = Theme.of(context);
     final inset = MediaQuery.viewInsetsOf(context).bottom;
@@ -137,7 +153,7 @@ class _MultiModelListState extends State<_MultiModelList> {
                             itemBuilder: (context, index) {
                               final id = shown[index];
                               final added = selected.contains(id);
-                              final known = _modelLabel(id);
+                              final known = _channelLabel(widget.channel, id);
                               return CheckboxListTile(
                                 controlAffinity:
                                     ListTileControlAffinity.leading,
@@ -244,6 +260,7 @@ class _ChannelScopeState extends State<_ChannelScope> {
       catalog: catalog,
       initial: limits[id] ?? catalog,
       allowEmpty: true,
+      channel: widget.row,
     );
     if (result == null || !mounted) return;
     setState(() {

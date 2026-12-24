@@ -37,7 +37,9 @@ internal class NpmPackageDownloads(private val manager: RuntimeManager) {
                 File(isolated, "home/.tanuki-global-npmrc").writeText("")
                 val guest = "/opt/engines/$version"
                 suspend fun run(label: String, args: List<String>, progressKind: String? = null,
-                                resolving: Boolean = false, timeoutMs: Long = 1200000L) {
+                                resolving: Boolean = false, timeoutMs: Long = 1200000L,
+                                extraction: NpmExtractionProgress? = null) {
+                    var lastNotice = 0L
                     var responses = 0
                     val result = try { manager.launcher.run(
                         root = manager.paths.root,
@@ -54,6 +56,16 @@ internal class NpmPackageDownloads(private val manager: RuntimeManager) {
                         workspace = File(isolated, "workspace"),
                         engineHome = container,
                         onLine = { line ->
+                            extraction?.read(line)?.let { (done, total) ->
+                                // 按本轮安装清单记录位置数，快速解包时不为每个包都刷新一次页面。
+                                val now = System.nanoTime()
+                                if (done == 1 || done == total || now - lastNotice >= 200_000_000L) {
+                                    lastNotice = now
+                                    manager.state.update {
+                                        it.copy(stage = "离线解包 DSH（$done/$total）", phasePercent = done * 100 / total)
+                                    }
+                                }
+                            }
                             if (resolving && METADATA_RESPONSE.containsMatchIn(line)) {
                                 responses++
                                 manager.state.update { it.copy(stage = "解析 DSH 依赖（元数据响应 $responses 次，缓存优先）") }
@@ -141,7 +153,8 @@ internal class NpmPackageDownloads(private val manager: RuntimeManager) {
                         manager.event("$title 未通过当前环境校验，尝试下一份锁：" + Redact.text(error.message ?: "未知错误").take(160))
                     })
                 val lockHash = Downloader.hash(lock)
-                val planned = readJson(File(stage, ".dsh-plan.json")).getJSONArray("archives")
+                val plan = readJson(File(stage, ".dsh-plan.json"))
+                val planned = plan.getJSONArray("archives")
                 check(planned.length() in 1..MAX_ARCHIVES) { "依赖下载清单不完整" }
                 // Do not gate installation on official-only HEAD/Range requests. Some mobile
                 // networks and mirrors omit lengths or reject probes despite serving valid GETs.
@@ -192,7 +205,12 @@ internal class NpmPackageDownloads(private val manager: RuntimeManager) {
                 run("依赖缓存写入失败", listOf("/opt/node/bin/node", "$guest/.dsh-seed.cjs", "$guest/.dsh-plan.json", "$guest/.dsh-downloaded.json"), "seed")
                 check(Downloader.hash(lock) == lockHash) { "依赖锁在下载期间发生变化" }
                 manager.phase("离线安装 DSH 依赖", EnvironmentState.INSTALLING)
-                run("依赖离线安装失败", listOf("/opt/node/bin/npm", "ci", "--offline", "--ignore-scripts") + npmFlags())
+                val packages = plan.getJSONArray("packages")
+                val locations = List(packages.length()) { packages.getJSONObject(it).getString("location") }
+                run("依赖离线安装失败",
+                    listOf("/opt/node/bin/npm", "ci", "--offline", "--ignore-scripts", "--timing") + npmFlags(),
+                    extraction = NpmExtractionProgress(locations))
+                manager.phase("核对 DSH 安装结果", EnvironmentState.VERIFYING)
                 check(Downloader.hash(lock) == lockHash) { "离线安装修改了依赖锁" }
                 verifyTop(lock, version, expectedIntegrity)
                 // npm may silently omit failing optional packages; verify the selected graph too.

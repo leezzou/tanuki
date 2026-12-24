@@ -264,7 +264,7 @@ void main() {
   testWidgets('Codex 登录先检测内置命令，明确点击后才进行授权', (tester) async {
     await mount(tester, {'id': 'demo', 'agentReady': true});
     await tap(tester, account);
-    await tap(tester, '登录 ChatGPT / Codex');
+    await tap(tester, '仅登录 Codex');
     expect(calls.last, 'checkAgent');
     expect(calls, isNot(contains('loginCodex')));
     chat.apply({
@@ -772,7 +772,7 @@ void main() {
     await tap(tester, '按 Agent');
     expect(find.text('账号登录').hitTestable(), findsOneWidget);
     await tap(tester, '账号登录');
-    expect(find.text('登录 ChatGPT / Codex'), findsOneWidget);
+    expect(find.text('仅登录 Codex'), findsOneWidget);
     expect(find.text('登录 DeepSeek'), findsOneWidget);
     expect(calls, isNot(contains('hubAccountStart')));
     expect(calls, isNot(contains('loginCodex')));
@@ -851,7 +851,7 @@ void main() {
     await tester.enterText(find.byType(TextField), 'Codex login');
     await tester.pumpAndSettle();
     await tap(tester, '账号与模型');
-    expect(find.text('登录 ChatGPT / Codex'), findsOneWidget);
+    expect(find.text('仅登录 Codex'), findsOneWidget);
     expect(calls, isNot(contains('loginCodex')));
     expect(writes, isEmpty);
   });
@@ -868,7 +868,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls, isEmpty);
     await tap(tester, '账号与模型');
-    expect(find.text('登录 ChatGPT / Codex'), findsOneWidget);
+    expect(find.text('仅登录 Codex'), findsOneWidget);
     await tap(tester, '其他 CLI 登录');
     expect(find.text('本机引擎'), findsOneWidget);
     expect(calls, isNot(contains('start')));

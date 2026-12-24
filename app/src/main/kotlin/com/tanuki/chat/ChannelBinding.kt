@@ -9,7 +9,7 @@ import org.json.JSONObject
 
 /** 会话固定记录渠道、版本、模型和消费方。下次修改默认值不改变旧会话的路由。 */
 internal data class ChannelBinding(
-    val id: String, val revision: String, val model: String, val agent: AgentProgram, val account: Boolean
+    val id: String, val revision: String, val model: String, val agent: AgentProgram, val account: Boolean, val plan: Boolean=false
 ) {
     fun config(): JSONObject = JSONObject().put("model",model).put("managed",true)
         .put("profileRevision","$revision|$model")
@@ -24,7 +24,8 @@ internal data class ChannelBinding(
     suspend fun authorize(store: AccountProfiles): JSONObject = withContext(agentStorageIo) {
         val row = requireAvailable(store)
         val provider = row.getString("provider")
-        if (account) ChannelHost.grant(provider,model)
+        if (plan) { check(row.isPlan()); PlanPort.grant(this@ChannelBinding,ChannelHost.address) }
+        else if (account) ChannelHost.grant(provider,model)
         else {
             val baseUrl = row.optString("baseUrl").ifEmpty { ModelChannel.defaults.getValue(provider) }
             val noAuth = row.optBoolean("noAuth")
@@ -36,6 +37,7 @@ internal data class ChannelBinding(
     }
 
     suspend fun ensureEngine(runtime: RuntimeManager): Boolean {
+        if (plan) return runtime.state.value.remote.usingPhone
         if (!account) return true
         if (!runtime.state.value.remote.usingPhone) return false
         when (runtime.state.value.service) {

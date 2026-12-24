@@ -21,6 +21,33 @@ void main() {
     return chat;
   }
 
+  testWidgets('代码区可关闭自动换行横向阅读，切换不会改写原文和草稿', (t) async {
+    final chat = await mount(t);
+    final line = 'echo ' + ('sample text ' * 20).trim();
+    chat.apply({
+      'history': [
+        first,
+        {'seq': 3, 'text': '~~~sh\n$line\n~~~'},
+      ],
+    });
+    await t.pumpAndSettle();
+    final toggle = find.byTooltip('关闭自动换行');
+    await t.tap(toggle);
+    await t.pumpAndSettle();
+    expect(find.byTooltip('开启自动换行'), findsOneWidget);
+    final horizontal = find.byWidgetPredicate(
+      (w) => w is SingleChildScrollView && w.scrollDirection == Axis.horizontal,
+    );
+    expect(horizontal, findsWidgets);
+    expect(chat.input.text, isEmpty);
+    await t.tap(find.byTooltip('开启自动换行'));
+    await t.pumpAndSettle();
+    expect(toggle, findsOneWidget);
+    await t.tap(find.byTooltip('插入草稿'));
+    expect(chat.input.text.trim(), line);
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('首段立即进入富文本，逐步显现，完成后保留同一个正文和操作区', (t) async {
     final chat = await mount(t);
     chat.apply({'running': true, 'stream': caption});
@@ -246,6 +273,41 @@ void main() {
       GptMarkdownAnimation.none,
     );
     expect(find.byTooltip('复制代码'), findsOneWidget);
+  });
+
+  testWidgets('工具回填新的展示序号，不会收起用户正在阅读的步骤', (t) async {
+    final chat = await mount(t);
+    Wire row(int seq) => {
+      'seq': seq,
+      'stepKey': 2,
+      'steps': [
+        {
+          'name': 'bash',
+          'command': 'pwd',
+          'status': seq == 2 ? 'RUNNING' : 'SUCCESS',
+          if (seq > 2) 'output': '/workspaces',
+        },
+      ],
+    };
+    chat.apply({
+      'running': true,
+      'history': [first, row(2)],
+    });
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 430));
+    await t.tap(find.textContaining('pwd').first);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 340));
+    chat.apply({
+      'running': false,
+      'history': [
+        first,
+        row(6),
+        {'seq': 7, 'text': '已完成'},
+      ],
+    });
+    await t.pumpAndSettle();
+    expect(find.textContaining('/workspaces'), findsWidgets);
   });
 
   testWidgets('实时步骤显示正在执行的动作，结束后归入步骤，保留展开能力', (t) async {

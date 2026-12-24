@@ -27,7 +27,7 @@ internal fun currentLocalStage(snapshot: Snapshot): String =
 /** Flutter 只传固定操作名。宿主保存设备配置、进程权限和实际主机身份。 */
 internal class WorkspaceHub(
     private val runtime: RuntimeManager, private val agents: AgentPool, private val transport: DshTransport,
-    activity: androidx.activity.ComponentActivity
+    private val activity: androidx.activity.ComponentActivity
 ) {
     private val prefs = runtime.context.getSharedPreferences("douya-ui", Context.MODE_PRIVATE)
     private val extensions = ExtensionManager(runtime, transport, agents.remote)
@@ -89,7 +89,10 @@ internal class WorkspaceHub(
         }
         return withContext(agentStorageIo) {
             mapOf("profiles" to profiles.list(), "compatible" to AccountProfiles.shared, "defaults" to ModelChannel.defaults,
-                "accessClients" to ChannelAccess.all)
+                "accessClients" to ChannelAccess.all,
+                "planState" to if (!agents.remote && runtime.state.value.remote.usingPhone)
+                    (runtime.context.applicationContext as com.tanuki.TanukiApp).planAccounts.frame()
+                    else emptyMap<String,Any>())
         }
     }
 
@@ -98,7 +101,7 @@ internal class WorkspaceHub(
         return withContext(agentStorageIo) {
             val profile = when {
                 provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(provider) ?: return@withContext true
-                provider.startsWith("douya-") -> runCatching { profiles.get(provider.removePrefix("douya-")) }.getOrNull()?.takeIf { it.optBoolean("linked") }
+                provider.startsWith("douya-") -> runCatching { profiles.get(provider.removePrefix("douya-")) }.getOrNull()?.takeIf { it.optBoolean("linked") || it.isPlan() }
                     ?: return@withContext false
                 else -> return@withContext true
             }
@@ -145,7 +148,7 @@ internal class WorkspaceHub(
         }
         val filtered = if (agents.remote) emptyMap() else withContext(agentStorageIo) {
             profiles.list().associate { row ->
-                val key = if (row["account"]==true) row["provider"] else "douya-${row["id"]}"
+                val key = if (row["account"]==true && row["provider"]==ChannelAccess.DEEPSEEK) row["provider"] else "douya-${row["id"]}"
                 key to row
             }
         }
@@ -172,8 +175,8 @@ internal class WorkspaceHub(
         check(!agents.remote && runtime.state.value.remote.usingPhone)
         val profile = withContext(agentStorageIo) { if (remove) profiles.get(id) else profiles.selected(id, "DSH") }
         val official=profile.optBoolean("account")
-        val route=if (official) profile.getString("provider") else "douya-$id"
-        if (official) require(!remove && route == ChannelAccess.DEEPSEEK)
+        val route=when { profile.isPlan() -> planProviderId(id); official -> profile.getString("provider"); else -> "douya-$id" }
+        if (official) require(!remove && (route == ChannelAccess.DEEPSEEK || profile.isPlan()))
         if (!remove) {
             require(official || profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
             if (session.isNullOrBlank()) {
@@ -187,6 +190,16 @@ internal class WorkspaceHub(
             if (!official) withContext(agentStorageIo) { profiles.linked(id, true) }
         }
         if (official) {
+            if (profile.isPlan()) {
+                // 登录刚结束时先同步宿主可见模型，再切换该对话的模型。
+                ChannelHost.refreshPlans()
+                check(kotlinx.coroutines.withTimeoutOrNull(6000) {
+                    while (admin.models().getOrThrow().groups.none { group ->
+                        group.id==route && group.models.any { it.id==profile.getString("model") }
+                    }) kotlinx.coroutines.delay(150)
+                    true
+                }==true)
+            }
             admin.selectModel(requireNotNull(session),DshModelSelection(route,profile.getString("model"),null)).getOrThrow()
         } else ModelChannel.applyDsh(transport, profile, session, remove)
         if (remove) withContext(agentStorageIo) { profiles.linked(id, false) }
@@ -251,6 +264,21 @@ internal class WorkspaceHub(
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
                        permissionAvailable: () -> Boolean): Any? {
+        if (call.method.startsWith("hubPlan")) {
+            check(!agents.remote && runtime.state.value.remote.usingPhone)
+            val plans = (runtime.context.applicationContext as com.tanuki.TanukiApp).planAccounts
+            if (call.method == "hubPlanCatalog") {
+                val thread = agents.current
+                val program = thread?.program?.name ?: ChannelAccess.DSH
+                require(program == call.argument<String>("program"))
+                val rows = plans.broker.picker(program, call.argument<String>("profileId")) {
+                    runtime.state.value.remote.usingPhone
+                }
+                check(!agents.remote && agents.current === thread && runtime.state.value.remote.usingPhone)
+                return mapOf("profiles" to rows)
+            }
+            return plans.perform(activity,call)
+        }
         if (call.method.startsWith("hubExt")) return extensions.handle(call, selected)
         fun arg(key: String) = requireNotNull(call.argument<String>(key))
         return when (call.method) {
@@ -351,6 +379,7 @@ internal class WorkspaceHub(
                 val affectingDsh = ChannelAccess.dshScopeChanged(before,preview)
                 if (affectingDsh) ModelChannel.syncScope(transport, preview)
                 withContext(agentStorageIo) { profiles.changeAccess(id,patch) }
+                if (preview.isPlan()) ChannelHost.refreshPlans()
                 if (!ChannelAccess.allowed(preview,"DSH") && prefs.getString("pendingModel","")==id) {
                     prefs.edit().remove("pendingModel").apply()
                 }

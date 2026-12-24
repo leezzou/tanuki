@@ -4,16 +4,21 @@ import com.tanuki.ui.*
 import com.tanuki.web.*
 
 /** 投影仅包含展示字段，不序列化附件原文、连接信息或 RPC 对象。 */
-internal fun chatHistory(state: DshNativeState): List<Frame> {
+internal fun chatHistory(
+    state: DshNativeState, settled: SettledQuestions = SettledQuestions(),
+): List<Frame> {
     val tools = state.tools.sortedBy { it.seq }.iterator()
     var step = if (tools.hasNext()) tools.next() else null
     val rows = ArrayList<Frame>()
     fun steps(until: Int?) {
-        val first = step?.seq ?: return
+        val initial = step ?: return
+        val first = initial.seq
         val group = ArrayList<Frame>()
+        val receipts = ArrayList<Frame>()
         while (true) {
             val t = step ?: break
             if (until != null && t.seq > until) break
+            receipts.addAll(t.questionReceipts(state.selectedId, settled))
             group += mapOf(
                 "name" to t.name, "status" to t.status.name, "command" to t.command,
                 "args" to t.arguments, "error" to t.error, "output" to t.output,
@@ -22,7 +27,12 @@ internal fun chatHistory(state: DshNativeState): List<Frame> {
             )
             step = if (tools.hasNext()) tools.next() else null
         }
-        if (group.isNotEmpty()) rows += mapOf("seq" to first, "steps" to group)
+        if (group.isNotEmpty()) rows += buildMap<String, Any?> {
+            put("seq", first)
+            put("steps", group)
+            put("stepKey", initial.callSeq)
+            if (receipts.isNotEmpty()) put("receipts", receipts)
+        }
     }
     state.messages.sortedBy { if (it.pending) Int.MAX_VALUE else it.seq }.forEach {
         steps(if (it.pending) null else it.seq)
@@ -63,7 +73,7 @@ internal fun dshFrame(s: DshNativeState, composer: DshComposerState, approval: D
         "error" to (s.unavailableReason ?: s.error ?: s.liveError ?: s.olderError),
         "older" to s.hasMore, "loadingOlder" to s.loadingOlder,
         "running" to (s.running || c.generationRunning), "sending" to (s.sending || c.sending),
-        "stopping" to (s.stopping || c.stopping), "attempt" to c.sendAttempt,
+        "stopping" to (s.stopping || c.stopping), "attempt" to c.sendAttempt, "sendFailed" to c.sendFailed,
         "stream" to s.streamingText, "thinking" to s.thinking, "history" to history,
         "draftReady" to (s.selectedId != null && composer.sessionId == s.selectedId),
         "draft" to c.text, "edit" to c.inputRevision, "hints" to c.hints(),

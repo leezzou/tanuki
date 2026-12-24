@@ -267,8 +267,10 @@ internal class ChatActions(
                 if (agent != null) agents.send(agent, text)
                 else {
                     require(online && id.isNotEmpty() && composer.state.value.sessionId == id)
-                    if (text != composer.state.value.text) composer.updateText(text)
-                    composer.send(if (call.argument<Boolean>("steer") == true) DshSendMode.STEER else DshSendMode.QUEUE)
+                    val ids = requireNotNull(call.argument<List<*>>("attachmentIds"))
+                    check(ids == composer.state.value.attachments.map { it.id })
+                    val mode = if (call.argument<Boolean>("steer") == true) DshSendMode.STEER else DshSendMode.QUEUE
+                    composer.submitText(text, requireNotNull(call.argument<Int>("edit")), mode)
                 }
             }
             "trustGemini" -> agents.trustGemini(requireNotNull(agent), str("marker"))

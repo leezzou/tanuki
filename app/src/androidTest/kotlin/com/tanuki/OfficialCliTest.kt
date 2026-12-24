@@ -129,81 +129,90 @@ class OfficialCliTest {
         val sharing = args.getString("sharedGateway")
         var authorize: (suspend () -> JSONObject)? = null
         var granted = false
-        val config = if (sharing in setOf("magpie","translate")) {
-            // 独立的内存后端只保留本次合成记录。复用真实 Keystore、协议选择和凭据投影路径。
-            val encrypted = mutableMapOf<String, String>()
-            val backing = object : KeyValueStore {
-                override fun getString(key: String) = encrypted[key]
-                override fun putString(key: String, value: String) { encrypted[key] = value }
-                override fun remove(key: String) { encrypted.remove(key) }
-                override fun clear() = encrypted.clear()
-            }
-            val vault = AndroidKeystoreVault(backing, "douya.instrumentation.magpie")
-            val profiles = AccountProfiles(vault)
-            val programs = listOf("CODEX", "CLAUDE", "GEMINI", "QWEN", "OPENCODE", "PI", "GOOSE")
-            val model = "deepseek/deepseek-flash"
-            val source = if(sharing=="magpie") "magpie" else "openai"
-            profiles.save(mapOf("name" to "合成共享网关", "provider" to source, "model" to model,
-                "models" to listOf(model,"fixture-other"),
-                "baseUrl" to "http://127.0.0.1:3425/v1", "noAuth" to true, "agents" to programs))
-            assertFalse(encrypted.values.single().contains(model))
-            val restored = AccountProfiles(vault)
-            assertEquals(programs.toSet(), (restored.list().single()["agents"] as List<*>).toSet())
-            val binding=requireNotNull(restored.binding(agent))
-            assertEquals(model,binding.model)
-            assertTrue(model in ModelChannel.models(binding.requireAvailable(restored)))
-            authorize = { binding.authorize(restored).also { granted=true } }
-            binding.config().also {
-                assertFalse(it.has("apiKey"))
-                assertFalse(it.has("baseUrl"))
-            }
-        } else JSONObject().put("provider", provider).put("baseUrl", "http://127.0.0.1:3425$suffix")
-            .put("noAuth", true).put("model", "deepseek/deepseek-flash")
-        measure("config")
-        if (authorize==null) assertTrue(config.getString("model") in ModelChannel.models(config))
-        measure("catalog")
-        val request = AgentSetupRequest.launch(context, agent)
-        val leases = LocalAgentLeases(Mutex(), this) {}
-        withTimeout(150000L) {
-            val mode = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.PROOT
-            var selected = EngineLaunchMode.PROOT
-            leases.open({}, { runtime.launcher.spawnSelectedAgent(agent.argv, request, mode) { selected = it } }).use { pipe ->
-                assertEquals(mode, selected)
-                measure("launch")
-                var text = ""
-                val done = CompletableDeferred<Boolean>()
-                val prompt = "Reply with DOUYA_OK only. Do not use any tools."
-                val trustFixture = agent == AgentProgram.GEMINI && args.getString("trustTestWorkspace") == "true"
-                var approved = false
-                lateinit var session: CliSession
-                session = CliSession(agent, pipe, false, authorize) { event ->
-                    when (event["type"]) {
-                        "ready" -> {
-                            measure("ready")
-                            session.prompt(prompt)
-                        }
-                        "chunk" -> {
-                            if (text.isEmpty()) measure("firstReply")
-                            text += event["text"]
-                        }
-                        "error" -> if (trustFixture && !approved && event["reason"] == "workspaceTrust") {
-                            approved = true
-                            session.prompt(prompt, trustWorkspace = true)
-                        } else done.complete(false)
-                        "done" -> done.complete(true)
-                    }
+        val plan = if (sharing == "plan") PlanFixture(context.applicationContext as TanukiApp) else null
+        try {
+            val config = if (plan != null) {
+                plan.connect()
+                val binding = plan.binding(agent)
+                authorize = { binding.authorize(plan.profiles).also { granted = true } }
+                binding.config().also { check(!it.has("apiKey") && !it.has("baseUrl")) }
+            } else if (sharing in setOf("magpie","translate")) {
+                // 独立的内存后端只保留本次合成记录。复用真实 Keystore、协议选择和凭据投影路径。
+                val encrypted = mutableMapOf<String, String>()
+                val backing = object : KeyValueStore {
+                    override fun getString(key: String) = encrypted[key]
+                    override fun putString(key: String, value: String) { encrypted[key] = value }
+                    override fun remove(key: String) { encrypted.remove(key) }
+                    override fun clear() = encrypted.clear()
                 }
-                val reader = launch { session.run(config) }
-                try {
-                    assertTrue("CLI 未成功结束", done.await())
-                    measure("completed")
-                    if(authorize!=null)assertTrue("未实际调用渠道",granted)
-                    assertTrue("未收到合成回复", text.contains("DOUYA_OK"))
-                    if (trustFixture) assertTrue("未验证首次拒绝及明确重试", approved)
-                } finally { reader.cancelAndJoin() }
+                val vault = AndroidKeystoreVault(backing, "douya.instrumentation.magpie")
+                val profiles = AccountProfiles(vault)
+                val programs = listOf("CODEX", "CLAUDE", "GEMINI", "QWEN", "OPENCODE", "PI", "GOOSE")
+                val model = "deepseek/deepseek-flash"
+                val source = if(sharing=="magpie") "magpie" else "openai"
+                profiles.save(mapOf("name" to "合成共享网关", "provider" to source, "model" to model,
+                    "models" to listOf(model,"fixture-other"),
+                    "baseUrl" to "http://127.0.0.1:3425/v1", "noAuth" to true, "agents" to programs))
+                assertFalse(encrypted.values.single().contains(model))
+                val restored = AccountProfiles(vault)
+                assertEquals(programs.toSet(), (restored.list().single()["agents"] as List<*>).toSet())
+                val binding=requireNotNull(restored.binding(agent))
+                assertEquals(model,binding.model)
+                assertTrue(model in ModelChannel.models(binding.requireAvailable(restored)))
+                authorize = { binding.authorize(restored).also { granted=true } }
+                binding.config().also {
+                    assertFalse(it.has("apiKey"))
+                    assertFalse(it.has("baseUrl"))
+                }
+            } else JSONObject().put("provider", provider).put("baseUrl", "http://127.0.0.1:3425$suffix")
+                .put("noAuth", true).put("model", "deepseek/deepseek-flash")
+            measure("config")
+            if (authorize==null) assertTrue(config.getString("model") in ModelChannel.models(config))
+            measure("catalog")
+            val request = AgentSetupRequest.launch(context, agent)
+            val leases = LocalAgentLeases(Mutex(), this) {}
+            withTimeout(150000L) {
+                val mode = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.PROOT
+                var selected = EngineLaunchMode.PROOT
+                leases.open({}, { runtime.launcher.spawnSelectedAgent(agent.argv, request, mode) { selected = it } }).use { pipe ->
+                    assertEquals(mode, selected)
+                    measure("launch")
+                    var text = ""
+                    val done = CompletableDeferred<Boolean>()
+                    val prompt = "Reply with DOUYA_OK only. Do not use any tools."
+                    val trustFixture = agent == AgentProgram.GEMINI && args.getString("trustTestWorkspace") == "true"
+                    var approved = false
+                    lateinit var session: CliSession
+                    session = CliSession(agent, pipe, false, authorize) { event ->
+                        when (event["type"]) {
+                            "ready" -> {
+                                measure("ready")
+                                session.prompt(prompt)
+                            }
+                            "chunk" -> {
+                                if (text.isEmpty()) measure("firstReply")
+                                text += event["text"]
+                            }
+                            "error" -> if (trustFixture && !approved && event["reason"] == "workspaceTrust") {
+                                approved = true
+                                session.prompt(prompt, trustWorkspace = true)
+                            } else done.complete(false)
+                            "done" -> done.complete(true)
+                        }
+                    }
+                    val reader = launch { session.run(config) }
+                    try {
+                        assertTrue("CLI 未成功结束", done.await())
+                        measure("completed")
+                        if(authorize!=null)assertTrue("未实际调用渠道",granted)
+                        assertTrue("未收到合成回复", text.contains("DOUYA_OK"))
+                        if (trustFixture) assertTrue("未验证首次拒绝及明确重试", approved)
+                    } finally { reader.cancelAndJoin() }
+                }
+                while (leases.count > 0) delay(100)
+                measure("released")
             }
-            while (leases.count > 0) delay(100)
-            measure("released")
-        }
+            plan?.checkRequests()
+        } finally { plan?.close() }
     }
 }

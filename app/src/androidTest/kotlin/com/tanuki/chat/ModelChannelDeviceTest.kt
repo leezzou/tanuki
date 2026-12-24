@@ -18,6 +18,7 @@ import java.util.UUID
 
 /** 仅限隔离模拟器。默认只检查合成配置。需显式指定单独的回环测试才发出一次模型请求。 */
 class ModelChannelDeviceTest {
+    @Test fun localPlanRoundTrip() = isolated("plan")
     @Test fun localQuestionRoundTrip() = isolated("questions")
     @Test fun localTeamModeRoundTrip() = isolated("team")
     @Test fun localModelChannelRoundTrip() = isolated("synthetic")
@@ -72,6 +73,11 @@ class ModelChannelDeviceTest {
                     // 关闭原服务后再读，防止只验证了进程内的缓存。
                     val next = args.getString("readMode")?.let(EngineLaunchMode::valueOf) ?: selected
                     withEngine(next) { client -> sessions.forEach { verifyMessages(client, it) } }
+                } else if (mode == "plan") {
+                    PlanFixture(context.applicationContext as TanukiApp).use { fixture ->
+                        fixture.connect()
+                        withEngine(selected) { client -> fixture.exercise(client) }
+                    }
                 } else if (mode == "questions") {
                     withEngine(selected) { client -> exerciseQuestion(client, requireNotNull(runningEndpoint)) }
                 } else if (mode == "team") {
@@ -135,8 +141,11 @@ class ModelChannelDeviceTest {
             try {
                 block(client)
             } catch (error: Exception) {
-                // 解析或网络异常可能携带响应正文。只保留错误类型，禁止把认证参数或会话交给测试报告。
-                throw AssertionError("合成渠道协议验证失败（${error.javaClass.simpleName}）")
+                // 响应正文可能携带认证参数。仅报告错误类型与测试源码中的调用位置。
+                val location = error.stackTrace.firstOrNull {
+                    it.fileName in setOf("PlanFixture.kt", "ModelChannelDeviceTest.kt", "QuestionFixture.kt")
+                }?.let { " ${it.fileName}:${it.lineNumber}" }.orEmpty()
+                throw AssertionError("合成渠道协议验证失败（${error.javaClass.simpleName}$location）")
             } finally { client.reset() }
         } finally {
             // 先关服务才能唤醒两个阻塞读取线程。

@@ -134,7 +134,154 @@ const managedGateway = (() => {
     return out;
   }
 
+  function responseRequest(request) {
+    const {system,model,messages,tools,maxTokens}=request;
+    const input=[];
+    for (const m of messages) {
+      if (m.role==='tool') {
+        ensure(typeof m.toolCallId==='string' && m.toolCallId);
+        input.push({type:'function_call_output',call_id:m.toolCallId,output:plain(m.content)});
+        continue;
+      }
+      // DSH 将系统指令和开发者更新作为独立消息发送，按原顺序交给 Responses。
+      ensure(['user','assistant','system','developer'].includes(m.role));
+      let parts=[];
+      const flush=()=>{ if (parts.length) input.push({role:m.role,content:parts}); parts=[]; };
+      for (const b of m.content) {
+        if (b.type==='tool-call') {
+          ensure(m.role==='assistant' && b.id && b.name && typeof b.arguments==='string');
+          flush();
+          input.push({type:'function_call',call_id:b.id,name:b.name,arguments:b.arguments});
+        } else if (b.type==='image') {
+          ensure(m.role==='user' && b.mime && b.data);
+          parts.push({type:'input_image',image_url:'data:'+b.mime+';base64,'+b.data});
+        } else {
+          ensure(b.type==='text' && typeof b.text==='string');
+          parts.push({type:'input_text',text:b.text});
+        }
+      }
+      flush();
+    }
+    ensure(input.length);
+    return {model,input,stream:true,store:false,instructions:system||undefined,
+      tools:tools?.length ? tools.map(item=>({type:'function',name:item.name,
+        description:item.description,parameters:item.parameters,strict:false})) : undefined,
+      max_output_tokens:maxTokens};
+  }
+
+  // 账号调用只发给本机抽象套接字。参数里没有可替换的 HTTP 上游、凭据或额外请求头。
+  async function planStream(route,body,signal) {
+    const {createConnection}=require('node:net');
+    const {PassThrough}=require('node:stream');
+    const uuid=/^[a-f0-9-]{36}$/;
+    ensure(/^douya-host-[a-f0-9-]{36}$/.test(route.address));
+    let request;
+    if (route.provider==='plan' && uuid.test(route.ticket)) {
+      request='plan cli '+route.ticket;
+    } else {
+      ensure(route.provider==='plan-dsh' && /^douya-llm-[a-f0-9-]{36}$/.test(route.host) &&
+        /^plan-[a-f0-9]{32}$/.test(route.id) && uuid.test(route.revision));
+      request=['plan','dsh',route.host,route.id,route.revision].join(' ');
+    }
+    const payload=Buffer.from(JSON.stringify(body));
+    ensure(payload.length<=8*1024*1024 && !signal?.aborted);
+    return new Promise((resolve,reject)=>{
+      const socket=createConnection({path:'\0'+route.address,signal});
+      let result,header='';
+      const fail=()=>{
+        if (result) result.destroy(Error('channel'));
+        else reject(Error('channel'));
+        socket.destroy();
+      };
+      socket.setTimeout(210000,fail);
+      socket.once('error',fail);
+      socket.once('close',()=>{ if (!result) reject(Error('channel')); });
+      socket.once('connect',()=>{
+        socket.write(request+' '+payload.length+'\n');
+        socket.write(payload);
+      });
+      function read(bytes) {
+        const index=bytes.indexOf(10);
+        if (index<0) {
+          header+=bytes.toString('ascii');
+          if (header.length>3) fail();
+          return;
+        }
+        header+=bytes.subarray(0,index).toString('ascii');
+        if (!/^[1-5][0-9]{2}$/.test(header)) return fail();
+        socket.off('data',read);
+        result=new PassThrough();
+        result.statusCode=Number(header);
+        result.headers={'content-type':'text/event-stream'};
+        result.once('close',()=>socket.destroy());
+        result.on('error',()=>{});
+        if (index+1<bytes.length) result.write(bytes.subarray(index+1));
+        socket.pipe(result);
+        resolve(result);
+      }
+      socket.on('data',read);
+    });
+  }
+
+  async function* responseEvents(response) {
+    let output=false,terminal=false;
+    const calls=new Map(), delivered=new Set();
+    const key=(index)=>String(index ?? 0);
+    for await (const event of packets(response,'responses')) {
+      ensure(!event.error && !['error','response.failed','response.cancelled'].includes(event.type));
+      const id=key(event.output_index);
+      const item=event.item;
+      if (event.type==='response.output_text.delta' || event.type==='response.refusal.delta') {
+        if (typeof event.delta==='string' && event.delta) {
+          output=true;
+          delivered.add(id);
+          yield {text:event.delta};
+        }
+      }
+      if (event.type==='response.output_item.added' && item?.type==='function_call') {
+        calls.set(id,{id:item.call_id,name:item.name,arguments:item.arguments || ''});
+      }
+      if (event.type==='response.function_call_arguments.delta') {
+        const entry=calls.get(id);
+        ensure(entry && typeof event.delta==='string');
+        entry.arguments+=event.delta;
+      }
+      if (event.type==='response.function_call_arguments.done' && calls.has(id)) {
+        calls.get(id).arguments=event.arguments;
+      }
+      if (event.type==='response.output_item.done' && item?.type==='function_call') {
+        calls.set(id,call(item.call_id,item.name,item.arguments));
+      }
+      if (event.type==='response.completed' || event.type==='response.incomplete') {
+        const final=event.response;
+        const cut=event.type==='response.incomplete';
+        ensure(final && !final.error && (!cut || final.incomplete_details?.reason==='max_output_tokens'));
+        for (const [i,b] of array(final.output).entries()) {
+          const name=key(i);
+          if (b.type==='function_call') calls.set(name,call(b.call_id,b.name,b.arguments));
+          if (b.type==='message' && !delivered.has(name)) {
+            for (const part of array(b.content)) {
+              const text=part.type==='output_text'?part.text:part.type==='refusal'?part.refusal:null;
+              if (text) { output=true;yield {text}; }
+            }
+          }
+        }
+        ensure(output || calls.size);
+        for (const c of calls.values()) {
+          ensure(c.id && c.name && typeof c.arguments==='string');
+          yield {call:call(c.id,c.name,c.arguments)};
+        }
+        if (final.usage) yield {usage:{input:final.usage.input_tokens||0,output:final.usage.output_tokens||0}};
+        terminal=true;
+        yield {finish:cut?'length':'stop'};
+        break;
+      }
+    }
+    ensure(terminal);
+  }
+
   function outgoing(protocol,request) {
+    if (protocol==='responses') return responseRequest(request);
     const {system,model,messages,tools,temperature,maxTokens,stop}=request;
     if (protocol==='dsh') return request;
     const modelTools = tools.length ? tools : undefined;
@@ -208,6 +355,7 @@ const managedGateway = (() => {
 
   // 只在上游确认完成后发送结束帧。工具名和参数可能分散在任意多个 TCP 包里。
   async function* translated(response,protocol) {
+    if (protocol==='responses') {yield* responseEvents(response);return;}
     const pending=new Map();
     let finish='',hasOutput=false,input=0,output=0;
     for await(const p of packets(response,protocol)) {
@@ -410,6 +558,7 @@ const managedGateway = (() => {
   function sourceFor(route,protocol) {
     const name=route.provider;
     if (name==='dsh') return 'dsh';
+    if (name==='plan') return 'responses';
     if (name==='magpie') return protocol;
     if (name==='anthropic') return 'messages';
     if (name==='google') return 'gemini';
@@ -497,12 +646,18 @@ const managedGateway = (() => {
       if (!route) {onDenied();throw Error('denied');}
       ensure(live() && !controller.signal.aborted);
       const source=sourceFor(route,protocol);
-      const pass=source===protocol;
+      const plan=route.provider==='plan';
+      const pass=source===protocol && (!plan || stream);
       const value=pass?body:outgoing(source,requestOf(protocol,body,model));
-      const target=destination(route,source,model,!pass || stream);
-      const headers=headersFor(route,source);
-      if (pass && source==='messages' && req.headers['anthropic-beta']) headers['anthropic-beta']=req.headers['anthropic-beta'];
-      const response=await post(target,headers,value,controller.signal);
+      let response;
+      if (plan) {
+        response=await planStream(route,value,controller.signal);
+      } else {
+        const target=destination(route,source,model,!pass || stream);
+        const headers=headersFor(route,source);
+        if (pass && source==='messages' && req.headers['anthropic-beta']) headers['anthropic-beta']=req.headers['anthropic-beta'];
+        response=await post(target,headers,value,controller.signal);
+      }
       if (response.statusCode!==200) {
         response.destroy();
         if ([400,401,402,403,404,409,413,422,429].includes(response.statusCode)) {
@@ -525,6 +680,6 @@ const managedGateway = (() => {
       res.writeHead(400,{'content-type':'application/json'}).end('{"error":{"message":"Channel unavailable"}}');
     }
   }
-  return {handle,requestOf,outgoing,translated,sourceFor,destination,incoming,sendReply};
+  return {handle,requestOf,outgoing,translated,sourceFor,destination,incoming,sendReply,responseRequest,planStream,responseEvents};
 })();
 if (typeof module !== 'undefined') module.exports=managedGateway;

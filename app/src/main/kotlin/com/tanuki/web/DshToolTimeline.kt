@@ -55,7 +55,9 @@ data class DshToolItem(
     /** 官方 tool/call 事件时间；孤儿结果没有起点时保持 0，不伪造耗时。 */
     val startedAt: Long = time,
     /** 官方 tool/result 事件时间；进行中为 null。 */
-    val finishedAt: Long? = null
+    val finishedAt: Long? = null,
+    /** 结果回填会更新展示顺序 seq，原始调用序号仍用于识别同一张卡片。 */
+    val callSeq: Int = seq,
 ) {
     val key: String get() = "tool:$callId"
     val hasDetails: Boolean
@@ -216,6 +218,7 @@ object DshToolTimeline {
         DshToolArguments.paths(arguments).forEach { files += it }
         return DshToolItem(
             seq = result?.seq ?: seq,
+            callSeq = seq,
             time = time,
             callId = callId,
             name = name,

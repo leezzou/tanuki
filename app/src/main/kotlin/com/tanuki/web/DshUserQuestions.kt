@@ -107,6 +107,18 @@ internal object DshUserQuestions {
         return results
     }
 
+    /** 工具调用使用下划线字段，在线问答事件使用驼峰字段。历史只展示普通问题。 */
+    internal fun history(args: JSONObject): List<DshUserItem>? {
+        val questions = args.optJSONArray("questions") ?: return null
+        if (questions.length() !in 1..16) return null
+        for (index in 0 until questions.length()) {
+            val row = questions.optJSONObject(index) ?: return null
+            if (row.has("intent") || row.has("multiSelect")) return null
+            if (row.has("multi_select")) row.put("multiSelect", row.opt("multi_select") as? Boolean ?: return null)
+        }
+        return parse("", null, null, args)?.items
+    }
+
     private fun parse(session: String, event: String?, call: String?, request: JSONObject): DshUserRequest? {
         val array = request.optJSONArray("questions") ?: return null
         if (array.length() !in 1..16) return null

@@ -17,18 +17,54 @@ class _ConversationState extends State<Conversation> {
   final _indices = <Key, int>{};
   final _rendered = <int, Widget>{};
 
-  final _answered = <Key, List<_AnswerReceipt>>{};
+  final _answered =
+      <Key, List<({int? step, int after, _AnswerReceipt view})>>{};
+
+  // 交互成功后先显示回执，历史到达时按工具序号移交。旧主机没有序号时只匹配本轮相同题目和答案。
+  void _adoptAnswers(List<Wire> rows) {
+    if (_answered.isEmpty) return;
+    final stored = [
+      for (final row in rows)
+        if (row.containsKey('steps')) ...records(row['receipts']),
+    ];
+    if (stored.isEmpty) return;
+    _answered.removeWhere((key, items) {
+      items.removeWhere(
+        (item) => stored.any((entry) {
+          final seq = entry['step'];
+          if (seq is! int) return false;
+          if (item.step != null) return item.step == seq;
+          return (seq >= item.after || _keyForAnswer(rows, seq) == key) &&
+              entry['title'] == item.view.title &&
+              entry['answer'] == item.view.answer;
+        }),
+      );
+      return items.isEmpty;
+    });
+  }
+
+  Key? _keyForAnswer(List<Wire> rows, int step) {
+    for (final row in rows.reversed) {
+      if (records(row['receipts']).any((entry) => entry['step'] == step))
+        return _key(row);
+    }
+    return null;
+  }
+
   final _adopted = <Key, Key>{};
   final _arriving = <Key>{};
   Key? _live;
+  Wire? _shownPrompt;
   String _lastText = '';
   bool _busy = false;
   bool _newStream = false;
   int _tail = -1;
   DateTime? _anchoring;
 
-  Key _identity(Wire row) => ValueKey((row['seq'], row.containsKey('steps')));
+  Key _identity(Wire row) =>
+      ValueKey((row['stepKey'] ?? row['seq'], row.containsKey('steps')));
   Key _key(Wire row) {
+    if (row['key'] case final Key key) return key;
     final original = _identity(row);
     return _adopted[original] ?? original;
   }
@@ -43,6 +79,19 @@ class _ConversationState extends State<Conversation> {
     }
     final initial = _revision < 0;
     final shouldAnimate = !initial && !chat.has('loading') && !_away;
+    final previousPrompt = _shownPrompt;
+    final submitted = chat.preview;
+    if (changed && previousPrompt != null && submitted == null) {
+      for (final row in rows.reversed) {
+        final seq = row['seq'];
+        if (seq is! int || seq <= (previousPrompt['after'] as int)) continue;
+        if (row['user'] == true && row['text'] == previousPrompt['text']) {
+          _adopted[_identity(row)] = previousPrompt['key'] as Key;
+          break;
+        }
+      }
+    }
+    _shownPrompt = submitted;
     if (changed && hadLive) {
       for (final row in rows.reversed) {
         final seq = row['seq'];
@@ -72,6 +121,11 @@ class _ConversationState extends State<Conversation> {
     _indices.clear();
     _rendered.clear();
     _arriving.clear();
+    if (shouldAnimate &&
+        submitted != null &&
+        !identical(previousPrompt, submitted)) {
+      _arriving.add(_key(submitted));
+    }
     final extra = _live == null ? 0 : 1;
     if (_live != null) _indices[_live!] = 1;
     int maxSeq = -1;
@@ -92,6 +146,8 @@ class _ConversationState extends State<Conversation> {
     }
     _tail = maxSeq;
     _adopted.removeWhere((_, key) => !_indices.containsKey(key));
+    _adoptAnswers(rows);
+    _answered.removeWhere((key, _) => !_indices.containsKey(key));
   }
 
   void _preserveStep() {
@@ -108,9 +164,18 @@ class _ConversationState extends State<Conversation> {
     if (_rendered.length >= 64) _rendered.remove(_rendered.keys.first);
     final key = _key(row);
     final animate = _arriving.remove(key);
-    final receipts = _answered[key];
+    final receipts = <_AnswerReceipt>[
+      if (row.containsKey('steps') && !chat.has('cli'))
+        for (final item in records(row['receipts']))
+          if (item case {
+            'title': final String title,
+            'answer': final String answer,
+          })
+            _AnswerReceipt(title, answer),
+      for (final pending in _answered[key] ?? const []) pending.view,
+    ];
     return _rendered[index] = _Arrival(
-      receipts: receipts,
+      receipts: receipts.isEmpty ? null : receipts,
       key: key,
       animate: animate,
       outgoing: row['user'] == true,
@@ -242,9 +307,13 @@ class _ConversationState extends State<Conversation> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final rows = chat.history;
+    final preview = chat.preview;
+    final rows = preview == null
+        ? chat.history
+        : <Wire>[...chat.history, preview];
     final inline = _inlineRequest(chat);
     final anchor = rows.isEmpty ? null : _key(rows.last);
+    final anchorSeq = rows.lastOrNull?['seq'] as int? ?? -1;
     final stream = chat.text('stream');
     final busy = chat.has('running') || chat.has('sending');
     _indexHistory(rows, stream, busy);
@@ -456,9 +525,15 @@ class _ConversationState extends State<Conversation> {
                         onAccepted: (answer) {
                           if (!mounted || anchor == null) return;
                           setState(() {
-                            (_answered[anchor] ??= []).add(
-                              _AnswerReceipt(_questionTitle(inline), answer),
-                            );
+                            (_answered[anchor] ??= []).add((
+                              step: inline['step'] as int?,
+                              after: anchorSeq,
+                              view: _AnswerReceipt(
+                                _questionTitle(inline),
+                                answer,
+                              ),
+                            ));
+                            _adoptAnswers(chat.history);
                             _rendered.clear();
                           });
                         },
@@ -817,6 +892,13 @@ class _ReplyActionsState extends State<_ReplyActions> {
             ),
           button('选择文字', Icons.text_fields_rounded, _select),
           if (seq != null && seq > 0 && facts != null) ...[
+            if (MediaQuery.sizeOf(context).width >= 350 &&
+                MediaQuery.textScalerOf(context).scale(14) <= 17)
+              button(
+                '分享回答',
+                Icons.ios_share_rounded,
+                () => _performReply(context, chat, seq, 'shareReply'),
+              ),
             button(
               '回答操作',
               Icons.more_horiz_rounded,
@@ -859,6 +941,7 @@ class _CodeCard extends StatefulWidget {
 
 class _CodeCardState extends State<_CodeCard> {
   bool expanded = false;
+  bool wrap = true;
 
   @override
   Widget build(BuildContext context) {
@@ -880,6 +963,21 @@ class _CodeCardState extends State<_CodeCard> {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall,
                 ),
+              ),
+              IconButton(
+                tooltip: wrap ? '关闭自动换行' : '开启自动换行',
+                icon: Icon(
+                  wrap
+                      ? Icons.wrap_text_rounded
+                      : Icons.arrow_right_alt_rounded,
+                  size: 18,
+                ),
+                style: IconButton.styleFrom(
+                  minimumSize: const Size.square(40),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => setState(() => wrap = !wrap),
               ),
               IconButton(
                 tooltip: '插入草稿',
@@ -922,6 +1020,7 @@ class _CodeCardState extends State<_CodeCard> {
                 text: widget.text,
                 language: widget.language,
                 ready: widget.closed,
+                wrap: wrap,
               ),
             ),
           ),

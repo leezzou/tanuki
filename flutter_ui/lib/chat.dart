@@ -73,6 +73,26 @@ class ChatModel extends ChangeNotifier {
   final _longDrafts = <String, String>{};
   // 只保存本页最后一条尚未写入历史的普通提问。队列、插话、附件与命令由宿主管理。
   ({String prompt, int after})? _unconfirmed;
+  // 临时消息只用于本页绘制。工具、会话统计和保存流程始终读宿主返回的 history。
+  Wire? _preview;
+  Wire? get preview => _preview;
+  void _clearPreview({bool restore = false}) {
+    final old = _preview;
+    if (old == null) return;
+    _preview = null;
+    revision++;
+    if (restore &&
+        old['edit'] == _edit &&
+        input.text.isEmpty &&
+        old['cleared'] == true) {
+      final prompt = old['original'] as String;
+      input.value = TextEditingValue(
+        text: prompt,
+        selection: TextSelection.collapsed(offset: prompt.length),
+      );
+    }
+  }
+
   int get _latestMessage => history.fold<int>(-1, (latest, row) {
     final seq = row['seq'];
     return row['user'] is bool && seq is int && seq > latest ? seq : latest;
@@ -94,6 +114,7 @@ class ChatModel extends ChangeNotifier {
       return;
     }
     _unconfirmed = null;
+    _clearPreview();
     edit(draft);
   }
 
@@ -121,6 +142,7 @@ class ChatModel extends ChangeNotifier {
 
   void apply(Wire delta, {bool replace = false}) {
     if (_disposed) return;
+    final wasActive = has('running') || has('sending');
     final changedHost =
         delta.containsKey('host') &&
             text('host').isNotEmpty &&
@@ -136,6 +158,7 @@ class ChatModel extends ChangeNotifier {
       if (_startupDraft != null) input.clear();
       _startupDraft = null;
       _unconfirmed = null;
+      _clearPreview();
     }
     if (delta.containsKey('id') && id != (delta['id'] ?? '')) {
       if (id.isNotEmpty || changedHost) {
@@ -152,6 +175,7 @@ class ChatModel extends ChangeNotifier {
         );
       }
       _unconfirmed = null;
+      _clearPreview();
       _state.clear();
       history = const [];
       _edit = 0;
@@ -168,8 +192,23 @@ class ChatModel extends ChangeNotifier {
       history = records(delta['history']);
       if (_unconfirmed != null && _latestMessage > _unconfirmed!.after) {
         _unconfirmed = null;
+        _clearPreview();
       }
       revision++;
+    }
+    if (_preview != null && !has('sending')) {
+      if (delta.containsKey('composeError') &&
+          text('composeError').isNotEmpty) {
+        _clearPreview(restore: true);
+      } else if (delta.containsKey('error') && text('error').isNotEmpty ||
+          delta['online'] == false ||
+          delta['sendFailed'] == true) {
+        _clearPreview();
+      } else if (!has('running') &&
+          (wasActive || number('attempt') > (_preview!['attempt'] as int))) {
+        // 取消或早于历史确认的空闲帧也要解锁发送。迟来的历史只绘制宿主那一份。
+        _clearPreview();
+      }
     }
     if (_startupDraft != null) {
       if (id.isNotEmpty && has('online') && has('draftReady')) {
@@ -193,7 +232,13 @@ class ChatModel extends ChangeNotifier {
     } else if (delta.containsKey('draft') && number('edit') >= _edit) {
       _edit = number('edit');
       final draft = _longDrafts[id] ?? text('draft');
-      if (draft != input.text) {
+      final submitted = _preview;
+      final echoed =
+          submitted != null &&
+          submitted['edit'] == _edit &&
+          submitted['original'] == draft &&
+          submitted['cleared'] == true;
+      if (!echoed && draft != input.text) {
         input.value = TextEditingValue(
           text: draft,
           selection: TextSelection.collapsed(offset: draft.length),
@@ -263,22 +308,48 @@ class ChatModel extends ChangeNotifier {
   }
 
   Future<bool> tryAction(String method, Wire args) async {
+    Wire? sent;
     try {
       if (method == 'send') {
-        if (tooLong || preparingDraft) return false;
+        if (tooLong || preparingDraft || (_preview != null && !has('running')))
+          return false;
+        if (!has('cli')) {
+          args = {
+            ...args,
+            'edit': _edit,
+            'attachmentIds': [
+              for (final item in rows('attachments')) item['id'],
+            ],
+          };
+        }
         final prompt = args['text'];
-        _unconfirmed =
-            !has('cli') &&
-                id.isNotEmpty &&
-                prompt is String &&
-                prompt.trim().isNotEmpty &&
-                !prompt.trimLeft().startsWith('/') &&
-                args['steer'] != true &&
-                !has('sending') &&
-                !has('running') &&
-                rows('attachments').isEmpty
-            ? (prompt: prompt, after: _latestMessage)
-            : null;
+        if (!has('cli') &&
+            !has('remote') &&
+            id.isNotEmpty &&
+            prompt is String &&
+            prompt.trim().isNotEmpty &&
+            !prompt.trimLeft().startsWith('/') &&
+            args['steer'] != true &&
+            !has('sending') &&
+            !has('running') &&
+            rows('attachments').isEmpty) {
+          final after = _latestMessage;
+          _unconfirmed = (prompt: prompt, after: after);
+          final cleared = input.text == prompt;
+          _preview = sent = {
+            'text': prompt.trim(),
+            'user': true,
+            'after': after,
+            'attempt': number('attempt'),
+            'edit': _edit,
+            'original': prompt,
+            'cleared': cleared,
+            'key': UniqueKey(),
+          };
+          if (cleared) input.clear();
+          revision++;
+          _publish(editOnly: false);
+        }
       }
       await query(method, args);
       if (method == 'closeAgent') _longDrafts.remove(args['target']);
@@ -287,6 +358,11 @@ class ChatModel extends ChangeNotifier {
       if (!_disposed) message(e.message ?? '操作失败，请重试');
     } on MissingPluginException {
       if (!_disposed) message('没有连接 Android 宿主');
+    }
+    if (!_disposed && sent != null && identical(_preview, sent)) {
+      _unconfirmed = null;
+      _clearPreview(restore: true);
+      _publish(editOnly: false);
     }
     return false;
   }
@@ -298,6 +374,7 @@ class ChatModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _preview = null;
     _unconfirmed = null;
     unawaited(_confirmations.close());
     input.dispose();

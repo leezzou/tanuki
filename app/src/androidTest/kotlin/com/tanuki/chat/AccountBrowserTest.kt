@@ -8,7 +8,7 @@ import org.junit.Test
 class AccountBrowserTest {
     @Test fun authorizationStaysInTaskAndHasNoDeviceCode() {
         val provider = "example.browser"
-        for (url in listOf(CODEX_DEVICE_URL, "https://platform.deepseek.com/dsh/authorize?authorize_id=synthetic")) {
+        for (url in listOf(CODEX_DEVICE_URL, PLAN_USAGE, "https://platform.deepseek.com/dsh/authorize?authorize_id=synthetic")) {
             val embedded = AccountBrowser.intent(url, provider)
             assertEquals(Intent.ACTION_VIEW, embedded.action)
             assertEquals(provider, embedded.`package`)
@@ -23,6 +23,10 @@ class AccountBrowserTest {
             assertNull(external.selector?.data)
             assertEquals(0, external.flags and Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        val attempt=PlanAuthorization("urn:uuid:8273c575-599c-4477-a938-a59280ced1af",17452)
+        assertTrue(AccountBrowser.intent(attempt.url,provider,attempt).hasExtra(AccountBrowser.SESSION))
+        assertTrue(runCatching { AccountBrowser.intent(attempt.url,provider) }.isFailure)
+        assertTrue(runCatching { AccountBrowser.intent(attempt.url+"&unexpected=1",provider,attempt) }.isFailure)
         for (bad in listOf("http://auth.openai.com/codex/device", "https://example.org/", "$CODEX_DEVICE_URL?code=synthetic")) {
             assertTrue(runCatching { AccountBrowser.intent(bad, provider) }.isFailure)
         }

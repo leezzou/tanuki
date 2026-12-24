@@ -473,6 +473,7 @@ class Composer extends StatelessWidget {
                   ),
                 if (chat.has('uploading'))
                   const LinearProgressIndicator(minHeight: 2),
+                if (_usingPlan(chat)) _PlanUsage(chat),
                 field,
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
