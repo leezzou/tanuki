@@ -34,6 +34,57 @@ class AccountProfilesTest {
         assertTrue(store.connection(AgentProgram.PI).second.length() == 0)
     }
 
+    @Test fun gatewayRoutesPiAndOpenCodeWithoutCrossingAccountsOrChoices() {
+        val id = store.save(profile + mapOf("provider" to "magpie", "agents" to listOf("PI", "OPENCODE")))
+        val pi = AgentProgram.PI
+        val oc = AgentProgram.OPENCODE
+        val previous = store.connection(pi).first
+        val other = store.connection(oc).first
+        store.assign(pi, id, "openai/vendor/pro:fast")
+        val (changed, config) = store.connection(pi)
+        assertNotEquals(previous, changed)
+        assertEquals("openai/vendor/pro:fast", config.getString("model"))
+        assertEquals("openai", config.getString("provider"))
+        assertEquals("hidden-example", config.getString("apiKey"))
+        assertEquals(profile["baseUrl"], config.getString("baseUrl"))
+        assertEquals(other, store.connection(oc).first)
+        assertEquals("test/model", store.connection(oc).second.getString("model"))
+        store.assign(oc, id, "vendor/a/b")
+        assertEquals("vendor/a/b", store.connection(oc).second.getString("model"))
+        assertEquals(changed, store.connection(pi).first)
+        val newId = store.save(profile + mapOf("provider" to "google", "baseUrl" to "https://other.example/proxy/v1beta",
+            "apiKey" to "second-example", "agents" to listOf("PI")))
+        assertNotEquals(id, newId)
+        assertEquals("second-example", store.connection(pi).second.getString("apiKey"))
+        assertEquals("hidden-example", store.connection(oc).second.getString("apiKey"))
+        assertFalse(store.get(id).getJSONObject("choices").has("PI"))
+        assertFalse(store.list().toString().contains("-example"))
+        assertTrue(runCatching { store.assign(AgentProgram.ANTIGRAVITY, id) }.isFailure)
+        assertTrue(runCatching { store.assign(AgentProgram.GOOSE, newId) }.isFailure)
+        store.assign(pi, "")
+        assertEquals(0, store.connection(pi).second.length())
+    }
+
+    @Test fun explicitChannelsAreBoundOnlyToTheirOwnRevisionAndProtocol() {
+        for (agent in listOf(AgentProgram.OPENCODE, AgentProgram.PI)) {
+            for (provider in listOf("openai", "anthropic", "google", "deepseek", "groq", "openrouter", "mistral")) {
+                val record = profile + mapOf("provider" to provider, "agents" to listOf(agent.name))
+                val id = store.save(record)
+                val (revision, init) = store.connection(agent)
+                assertEquals(provider, init.getString("provider"))
+                assertEquals(revision, init.getString("profileRevision"))
+                val rotate = record + mapOf("id" to id, "apiKey" to "", "noAuth" to true)
+                store.save(rotate)
+                val config = store.connection(agent).second
+                assertNotEquals(revision, config.getString("profileRevision"))
+                assertTrue(config.getBoolean("noAuth"))
+                assertFalse(config.has("apiKey"))
+                assertTrue(runCatching { store.assign(agent, id, "vendor/../model") }.isFailure)
+                assertEquals("test/model", store.connection(agent).second.getString("model"))
+            }
+        }
+    }
+
     @Test fun oneCredentialSupportsIndependentModels() {
         val id = store.save(profile)
         val original = store.connection(AgentProgram.CODEX).first

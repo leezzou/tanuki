@@ -112,4 +112,95 @@ void main() {
     expect(chat.input.text, '> 第二行\n\n我自己的问题');
     expect(tester.takeException(), isNull);
   });
+  testWidgets('中间输出仅可分享，不作为已完成回答创建分支', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'history': [
+        {'seq': 3, 'user': true, 'text': '问题'},
+        {'seq': 4, 'text': '工具执行前的说明', 'partial': true},
+      ],
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('回答操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('分享文字'), findsOneWidget);
+    expect(find.text('从这里继续'), findsNothing);
+    expect(find.text('重新回答'), findsNothing);
+  });
+
+  testWidgets('重答按序号确认，保留草稿且不把回答发回 Android', (tester) async {
+    await mount(tester);
+    await tester.tap(find.byTooltip('回答操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('重新回答'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('保留原回答'), findsOneWidget);
+    await tester.tap(find.text('重新发送'));
+    await tester.pumpAndSettle();
+    expect(calls.single.$1, 'retryReply');
+    expect(calls.single.$2, {'id': 'one', 'seq': 4});
+    expect(chat.input.text, '我自己的问题');
+  });
+
+  testWidgets('历史回答只能分支，分享和分支都定位到选中消息', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'history': [
+        ...chat.history,
+        {'seq': 5, 'user': true, 'text': '第二问'},
+        {'seq': 6, 'text': '回答二'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('回答操作').at(1));
+    await tester.pumpAndSettle();
+    expect(find.text('重新回答'), findsNothing);
+    await tester.tap(find.text('从这里继续'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建分支'));
+    await tester.pumpAndSettle();
+    expect(calls.single.$1, 'forkReply');
+    expect(calls.single.$2, {'id': 'one', 'seq': 4});
+    await tester.tap(find.byTooltip('回答操作').at(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分享文字'));
+    await tester.pumpAndSettle();
+    expect(calls.last.$1, 'shareReply');
+    expect(calls.last.$2, {'id': 'one', 'seq': 6});
+  });
+
+  testWidgets('回答详情只展示有依据的耗时、工具与用量，附件问题不提供纯文字重发', (tester) async {
+    await mount(tester);
+    expect(find.textContaining('秒'), findsNothing);
+    chat.apply({
+      'history': [
+        {
+          'seq': 1,
+          'user': true,
+          'textOnly': false,
+          'text': '先看看',
+          'time': 1740044400000,
+        },
+        {
+          'seq': 2,
+          'steps': [
+            {'name': '读取', 'status': 'SUCCESS'},
+          ],
+        },
+        {
+          'seq': 4,
+          'text': answer,
+          'time': 1740044402300,
+          'usage': {'outputTokens': 15, 'cacheReadTokens': 0},
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('2.3 秒 · 1 次工具'));
+    await tester.pumpAndSettle();
+    expect(find.text('输出 Token'), findsOneWidget);
+    expect(find.text('输入 Token'), findsNothing);
+    expect(find.text('15'), findsOneWidget);
+    expect(find.text('重新回答'), findsNothing);
+  });
 }

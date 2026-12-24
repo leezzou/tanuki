@@ -13,29 +13,78 @@ import kotlinx.coroutines.flow.first
 
 /** 语音只跟随发起时的目标和新的最终消息，迟到的识别结果及旧回复都不再朗读。 */
 internal class VoiceBinding(
-    activity: ComponentActivity, private val scope: CoroutineScope,
+    private val activity: ComponentActivity, private val scope: CoroutineScope,
     private val dsh: DshNativeController, private val agents: AgentPool,
-    emit: (Frame) -> Unit
+    private val emit: (Frame) -> Unit
 ) {
     private val replies = VoiceReplies(scope)
+    private var agentCallActive = false
     val speech = SpeechCall(activity, ::onText, replies::interrupt) { frame ->
-        if (frame["voice"] == "error") replies.detach()
+        val phase = frame["voice"] as? String
+        agentCallActive = !phase.isNullOrEmpty() && phase != "error"
+        if (phase == "error") replies.detach()
         emit(frame)
     }
     private var target: String? = null
     private fun selected() = agents.current?.id ?: dsh.state.value.selectedId
 
-    fun request() { target = selected() }
-    fun grant(allowed: Boolean) {
-        if (target == null || target != selected()) return
-        if (allowed) speech.start() else speech.fail("请允许麦克风权限后重试")
+    private val direct = RealtimeCall(activity, scope, agents, ::selected, emit)
+    private var realtime: RealtimeSelection? = null
+    private var permissionPending = false
+    private var approved = false
+
+    suspend fun channels(id: String) = direct.options(id)
+
+    fun request(option: Frame?, ask: () -> Unit) {
+        check(!permissionPending && !approved && !direct.active && !agentCallActive)
+        check(activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+        val pick = option?.let { check(!agents.remote); RealtimeSelection.read(it) }
+        target = checkNotNull(selected())
+        realtime = pick
+        permissionPending = true
+        if (pick != null) emit(realtimeFrame("starting"))
+        try { ask() } catch (_: Exception) {
+            permissionPending = false
+            hangup()
+            speech.fail("无法请求麦克风权限，请检查系统设置")
+        }
     }
+
+    fun grant(allowed: Boolean) {
+        if (!permissionPending) return
+        permissionPending = false
+        if (target == null || target != selected()) return
+        if (!allowed) {
+            realtime = null
+            speech.fail("请允许麦克风权限后重试")
+            return
+        }
+        // 系统权限对话框的结果可能早于 ON_RESUME 返回。
+        approved = true
+        resume()
+    }
+
+    fun resume() {
+        if (!approved || !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
+        approved = false
+        val session = target ?: return
+        if (session != selected()) return hangup()
+        val pick = realtime
+        if (pick != null) direct.start(session, pick) else speech.start()
+    }
+
+    fun pause() { if (direct.active) hangup() }
     fun hangup() {
         target = null
+        approved = false
+        realtime = null
+        direct.hangup()
         replies.detach()
         speech.hangup()
     }
+    fun mute() { if (realtime != null) direct.mute() else speech.mute() }
     fun interrupt() {
+        if (realtime != null) return direct.interrupt()
         val response = speech.responseId ?: return
         speech.interrupt()
         replies.interrupt(response)
@@ -127,6 +176,7 @@ internal class ChatActions(
             "workspace", "files", "openBrowser", "settings", "storage", "maintenance", "notifications",
             "appearance", "appUpdate", "browserPrefs", "diagnostics" -> navigate(call.method)
             "hosts" -> hosts()
+            "relay" -> activity.startActivity(Intent(activity, com.tanuki.relay.RelayActivity::class.java))
             "browser" -> browser()
             "link" -> {
                 val url = str("url")
@@ -144,9 +194,9 @@ internal class ChatActions(
             }
             "cancelCodexLogin" -> agents.cancelCodexLogin()
             "start" -> if (!online && !sshOnly) start()
-            "call" -> { require(id.isNotBlank()); voice.request(); requestVoice() }
+            "call" -> { require(id.isNotBlank()); voice.request(call.argument<Frame>("realtime"), requestVoice) }
             "hangup" -> voice.hangup()
-            "mute" -> voice.speech.mute()
+            "mute" -> voice.mute()
             "interrupt" -> voice.interrupt()
             "checkAgent", "installAgent" -> agents.prepare(AgentProgram.valueOf(str("program")), call.method == "installAgent")
             "agent" -> {
@@ -157,13 +207,19 @@ internal class ChatActions(
                     if (!online) start() else if (s.selectedId == null) dsh.refresh()
                 } else agents.start(AgentProgram.valueOf(program))
             }
+            "parallelAdd" -> agents.addMember(AgentProgram.valueOf(str("program")))
             "parallel" -> {
-                val targets = requireNotNull(call.argument<List<String>>("targets")).distinct()
-                val prompt = str("text").trim()
-                require(targets.size in 1..5 && prompt.length in 1..64000)
-                val threads = targets.map { target -> agents.threads.single { it.id == target } }
-                require(threads.all { it.live && !it.running && it.session != null })
-                threads.forEach { agents.send(it, prompt, clearDraft = false) }
+                agents.rounds.start(
+                    str("token"), requireNotNull(call.argument<List<String>>("targets")), str("text"), str("mode"),
+                    requireNotNull(call.argument<Map<String, String>>("assignments")),
+                    requireNotNull(call.argument<Map<String, String>>("connections")),
+                    call.argument<String>("summaryBy"), call.argument<Boolean>("shareResults") == true
+                )
+                agents.changed()
+            }
+            "parallelStop" -> {
+                agents.rounds.stop(str("roundId"))
+                agents.changed()
             }
             "closeAgent" -> agents.remove(agents.threads.single { it.id == str("target") })
             "resumeAgent" -> agents.connect(agents.threads.single { it.id == str("target") })

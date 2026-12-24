@@ -444,11 +444,18 @@ class RemoteHostController(
         publishStage(RemoteConnectionStage.TCP)
         var candidate: SshTunnel? = null
         try {
-            candidate = openTunnel(config, fingerprint)
+            // 测试只认证 SSH 和检查前置条件。传输层根本拿不到安装或启动指令。
+            val checkOnly = !keepTunnel && config.installLatest
+            val target = if (checkOnly) config.copy(managed = false, installLatest = false, sshOnly = true) else config
+            candidate = openTunnel(target, fingerprint)
+            if (checkOnly) {
+                publishStage(RemoteConnectionStage.MANAGED_CHECK)
+                candidate.checkManagedPrerequisites()
+            }
             val managed = candidate.managed
-            if (config.managed != (managed != null)) throw ManagedDshProtocol.failure("")
-            val stages = RemoteConnectionStage.forMode(config.sshOnly).toSet()
-            val port = candidate.localPort.takeUnless { config.sshOnly }
+            if (target.managed != (managed != null)) throw ManagedDshProtocol.failure("")
+            val stages = RemoteConnectionStage.forMode(config.sshOnly, checkOnly).toSet()
+            val port = candidate.localPort.takeUnless { target.sshOnly }
             if (port != null) {
                 publishStage(RemoteConnectionStage.PORT_FORWARD)
                 publishStage(RemoteConnectionStage.DSH_PROBE)
@@ -467,6 +474,7 @@ class RemoteHostController(
                 candidate = null
                 publishStage(RemoteConnectionStage.COMPLETE)
                 val message = when {
+                    checkOnly -> "SSH、Node.js 和 npm 检查通过。连接时才会准备 DSH。"
                     config.sshOnly -> "SSH 认证通过。新建对话时将启动所选 Agent。"
                     managed != null -> "托管 DSH 已就绪。关闭向导后仍会运行，连接后可手动停止。"
                     else -> "连接测试成功：SSH 认证通过，远程 DSH 端口可达"

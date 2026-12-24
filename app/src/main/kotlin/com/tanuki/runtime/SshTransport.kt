@@ -25,6 +25,7 @@ interface SshTunnel {
     val managed: ManagedDshInstance? get() = null
     suspend fun openAgentSetup(request: AgentSetupRequest): AgentPipe = throw RemoteHostFailure("当前隧道不支持安装")
     suspend fun openAgent(program: List<String>): AgentPipe = throw RemoteHostFailure("当前隧道不支持远程 Agent")
+    suspend fun checkManagedPrerequisites(): Unit = throw ManagedDshProtocol.failure("")
     suspend fun stopManaged(): Unit = throw RemoteHostFailure("当前连接没有托管 DSH")
     fun isAlive(): Boolean
     fun close()
@@ -140,10 +141,10 @@ class JschSshTransport(
                 session.setPassword(config.password.toByteArray(Charsets.UTF_8))
             }
             session.connect(timeoutMs)
-            if (config.sshOnly) return@withContext JschTunnel(session, 0, null, null)
-            onStage(RemoteConnectionStage.PORT_FORWARD)
+            if (config.sshOnly) return@withContext JschTunnel(session, 0, script?.let(::ManagedRemote), null)
             val supervisor = if (config.managed) ManagedRemote(script ?: throw ManagedDshProtocol.failure("")) else null
-            val managed = supervisor?.start(session)
+            val managed = supervisor?.start(session, config.installLatest, onStage)
+            onStage(RemoteConnectionStage.PORT_FORWARD)
             val localPort = session.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", managed?.remotePort ?: config.remoteDshPort)
             JschTunnel(session, localPort, supervisor, managed)
         } catch (error: JSchException) {
@@ -248,6 +249,11 @@ private class JschTunnel(
     override suspend fun openAgent(program: List<String>): AgentPipe {
         check(isAlive())
         return session.openRemoteAgent(program)
+    }
+
+    override suspend fun checkManagedPrerequisites() {
+        check(isAlive() && supervisor != null && managed == null)
+        supervisor.checkPrerequisites(session)
     }
 
     override suspend fun stopManaged() {

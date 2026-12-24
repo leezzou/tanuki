@@ -9,7 +9,16 @@
 - Browser RPC：**17 个方法**，见 `app/src/main/kotlin/com/tanuki/browser/AgentBrowserController.kt`、`app/src/main/assets/browser/tanuki-browser.mjs`。
 - Phone RPC：**11 个方法**，见 `app/src/main/kotlin/com/tanuki/storage/PhoneFileService.kt`、`PhoneFileAccess.kt`、`app/src/main/assets/phone/tanuki-phone.mjs`。
 
-## 1. 控制面：DSH 启动、就绪与 WebView
+## 0.1.27 原生工作台
+
+Android 通过 \`tanuki/chat\` 向 Flutter 推送增量。切换主机后重建桥，切换会话后发送完整帧。以下为当前控制面，后文的网页聊天、WebView 和页面脚本段落仅作历史记录，普通浏览器独立保留。
+
+- 会话详情使用 \`history\` 的消息序号、角色、时间、用量、文本、工具列表和差异。空缺的时长、用量不补零。目标与待办为 \`goal\`、\`goalStatus\`、\`goalDetail\`、\`tasks\`，待确认以审批队列为准。侧栏列表仅含摘要。分享、重答和分支按会话 ID 与消息序号从当前投影回读，方法为 \`shareReply\`、\`retryReply\`、\`forkReply\`。
+- \`hubPermissions\` 读取 \`session/projections\` 的 \`values.permissions.currentValue\` 和 \`permissionPresets/catalog\`。\`hubSelectPermission\` 核对会话、空闲状态、旧值与目录，调用 \`permissionPresets/set\`，请求仅有 \`request.sessionId\` 和 \`request.preset\`。完全权限要求明确二次确认。返回的 \`currentValue\` 一致才算完成。CLI 和 DSH Remote 不允许此快捷操作。
+- \`parallelAdd\`、\`parallel\`、\`parallelStop\` 由当前主机的会话池处理。成员来自已连接的外部会话，启动前校验代次和空闲状态。分工或统一提问与可选的结果汇总保留独立成员状态，不自动跨主机重试。
+- \`voiceChannels\` 只返回渠道 ID、名称、端点及免认证标识。\`call\` 无参数扩展时沿用当前助手，携带 \`realtime\` 时由宿主重新核对本机渠道与模型，凭据不返回界面。WSS 传输 24 kHz、PCM16 单声道音频，收到语音起点事件时清空待播缓冲，按已播放位置发送截断。测试边界见[测试记录](TEST-REPORT.md)。
+
+## 1. 控制面：DSH 启动、就绪与历史 WebView
 
 ### 1.0 进程恢复屏障
 
@@ -179,7 +188,7 @@ HTTP 200..399 或 401 → 存活
 
 ### 1.5 远程主机、SSH 通道与 DSH Remote
 
-SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择。DSH Remote 网页入口独立，见[远程连接](REMOTE-CONNECT.md)。
+SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择。DSH Remote 原生配对入口独立，见[远程连接](REMOTE-CONNECT.md)。
 
 | 项目 | 契约 |
 |---|---|
@@ -188,7 +197,8 @@ SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择�
 | 模式 | 旧配置默认为已有 DSH。`managed=true` 和 `sshOnly=true` 互斥，均不接收已有实例 token。托管模式固定命令经 stdin 载入 `assets/remote/managed-dsh.cjs`，回包为 `READY <32 位小写十六进制代次> <port> <token>` 或固定错误码。停止仅接受匹配的代次 |
 | 仅 SSH | `RemotePhase.SSH_ONLY` 跳过端口转发和 HTTP 探测。此时 `sshConnected=true`，`connected=false`，`localPort`、`origin` 与 `authenticatedUrl` 为 null。断开后恢复本地端点 |
 | 外部 Agent | SSH 每次分配独立 agentConnectionId，经 openAgentSetup 校验连接，程序和脚本由宿主内置，账号和密钥不通过远程通道传递。 |
-| DSH Remote | 选定服务的 `/app` 由隔离 WebView 或外部浏览器打开。登录快捷入口只接受 `/api/v1/auth/oauth/providers` 返回的同站相对登录路径。此入口不创建 SSH、DSH 聊天端点或原生设备配对 |
+| DSH Remote | 原生扫描或选图，独立活动与凭据库。先核对服务、主机身份和配对码，WSS 中继中的 Noise IK 通道完成握手后，使用 \`harness.transport.describe\` 协商 v1 或 v3。仅按允许列表转发 \`harness.remote.call\` 和事件，不创建本地 DSH 监听端口 |
+| SSH 自动安装 | \`installLatest=true\` 只可与 \`managed=true\` 组合。测试连接仅预检，真实连接时从 npm 解析 \`latest\` 并校验，自有进程按代次复用和停止 |
 | 监听 | 本地转发绑定 `127.0.0.1` 的系统分配端口；不绑定 `0.0.0.0`，不开放局域网 |
 | 主机密钥 | 首次连接先读取主机公钥并展示 `SHA256:` 指纹，用户确认后才发送认证信息；之后按 `host:sshPort` 比对，不一致返回 `CHANGED` 并拒绝连接 |
 | origin | 远程模式 origin 固定为 `http://127.0.0.1:<本地转发端口>`；管理 WebView、`OriginPolicy`、Cookie 校验和 Blob 导出继续只认这个精确 origin |
@@ -203,7 +213,7 @@ SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择�
 | 命名连接 | 最多 50 条，名称 1-64 字符；非敏感字段与应用私有配置分离，密码/私钥/口令/token 只经 Android Keystore AES-256-GCM 保存；删除一条不影响其他连接；同一时间仍只允许一个活动远程连接 |
 | 活动副本归属 | 成功连接时在活动配置存储写入稳定的 `sourceProfileId`；公开“连接当前配置”/失败重试在配置匹配时恢复来源，新手工配置不继承旧来源；删除命名连接按来源 ID 清理对应活动副本（编辑目标后仍正确），同服务的其他 profile 不被误删；已建立隧道保持到用户断开 |
 | 失败 | 认证、超时、主机密钥变化、端口不可达都返回中文阶段化错误并关闭隧道；不自动重试、不静默降级为明文 |
-| 未实现 | 原生 DSH Remote 设备协议、WebRTC、多台 SSH 主机同时连接、Ed25519 私钥及主机密钥 |
+| 未实现 | DSH Remote WebRTC、多台 SSH 主机同时连接、Ed25519 私钥及主机密钥 |
 
 ### 1.6 无公网 IP 中继配对（反向注册切片）
 
@@ -281,7 +291,7 @@ Android 13+ 首次申请 `NEARBY_WIFI_DEVICES`（`neverForLocation`），请求�
 - 通知身份与正文：通知使用会话 tag + 固定通知 id，跨进程更新同一会话而不覆盖其他会话；PendingIntent 的 action/data 绑定会话。每个通过策略去重的新事件都再次提醒，摘要静默。正文仅使用 `ChatNotificationCopy` 的四类固定最小文案；应用内总开关、系统权限/渠道设置可关闭或调整。
 - 限制：需要 WebView 支持 `DOCUMENT_START_SCRIPT`/`WEB_MESSAGE_LISTENER`（当前最低 WebView 123 覆盖）；DSH 升级若调整转发事件表或侧栏 `data-*` 属性，必须先更新本节和回归；页面在回合已运行时才加载，靠会话行 `[data-state="ongoing"]` 补种一次 running；错误以官方 `api-session/error` 为准，若某类失败只写入 `turn/end` 而不触发该事件，只能按回合完成提示；WebView 后台节流和 ROM 后台限制可能延迟事件。
 
-### 1.10 可选原生界面的官方 DSH 接口
+### 1.10 原生界面的官方 DSH 接口
 
 设置 `ui/dsh-ui` 为 `native` 时，原生页通过官方 Typert Remote 读写会话、发送消息并处理审批，不另造聊天协议：
 

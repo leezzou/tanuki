@@ -9,7 +9,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 
-/** Direct 仅让常规本机 DSH 的 Node 主进程直启。子命令仍使用同一组客体绑定。 */
+/** Direct 让本机 DSH 或官方 CLI 对话桥的 Node 主进程直启。子命令仍使用同一组客体绑定。 */
 internal object DirectEngine {
     private const val LIBS = "direct-arm64"
     private const val LOADER = "ld-linux-aarch64.so.1"
@@ -97,7 +97,8 @@ internal object DirectEngine {
             rest = rest.drop(2)
         }
         if (rest.firstOrNull() == "-e") {
-            require(rest.size == 2)
+            require(rest.size == 2 || (rest.size == 4 && rest[2] == "--" &&
+                AgentProgram.entries.any { it.name == rest[3] }))
             command += rest
         } else {
             require(rest.isNotEmpty() && entry.matches(rest.first()))

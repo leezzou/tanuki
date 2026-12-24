@@ -355,6 +355,9 @@ module.exports = {
   stats,
 };
 
+// 会话提交必须覆盖整个进程生命周期，与可选的启动缓存分开。
+if (process.env.TANUKI_DSH_SESSION_LOG === '1') require('./session-publish.cjs').install();
+
 // 作为 `node --require` 预加载时自动安装；显式 require 时也保持同一实例。
 try {
   install();

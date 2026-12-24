@@ -10,6 +10,16 @@ class _TerminalScreen extends Terminal {
 
   Timer? _delay;
   (int, int)? _pending;
+  bool _syncAfterLayout = false;
+
+  // 只读恢复到可写时若软键盘还在移动，不把旧尺寸先发给主机。
+  void synchronize() {
+    if (_pending == null) {
+      onResize?.call(viewWidth, viewHeight, 0, 0);
+    } else {
+      _syncAfterLayout = true;
+    }
+  }
 
   @override
   void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
@@ -22,10 +32,13 @@ class _TerminalScreen extends Terminal {
     if (_pending == size) return;
     _delay?.cancel();
     _pending = null;
-    if (size == (viewWidth, viewHeight) || width < 2 || height < 1) return;
+    if (width < 2 || height < 1) return;
+    if (size == (viewWidth, viewHeight) && !_syncAfterLayout) return;
     _pending = size;
     _delay = Timer(const Duration(milliseconds: 96), () {
       _pending = null;
+      _syncAfterLayout = false;
+      if ((viewWidth, viewHeight) == size) return synchronize();
       super.resize(size.$1, size.$2, pixelWidth, pixelHeight);
       // 延后执行时已经离开布局阶段，需要通知视图刷新可见行和光标。
       notifyListeners();
@@ -53,18 +66,72 @@ class TerminalPage extends StatefulWidget {
 }
 
 class _TerminalPageState extends State<TerminalPage> {
+  // 即使父路由复用了这个页面，会话变更时也必须销毁旧连接及其全部异步回调。
+  @override
+  Widget build(BuildContext context) => _TerminalPane(
+    key: ValueKey(widget.sessionId),
+    sessionId: widget.sessionId,
+  );
+}
+
+class _TerminalPane extends StatefulWidget {
+  const _TerminalPane({super.key, required this.sessionId});
+  final String sessionId;
+  @override
+  State<_TerminalPane> createState() => _TerminalPaneState();
+}
+
+class _TerminalPaneState extends State<_TerminalPane> {
   late final api = _Tools(widget.sessionId);
   late final StreamSubscription<dynamic> subscription;
   final focus = FocusNode();
   final controller = TerminalController();
   final Map<String, _Row> items = {};
-  _TerminalScreen? emulator;
+  _SessionTerminal? emulator;
+  final scroll = _HistoryScroll();
+  final reviewing = ValueNotifier(false);
+  final activeTab = GlobalKey();
+  int permissionEpoch = 0;
+  bool pasting = false;
+
+  void scrollChanged() {
+    if (scroll.hasClients) reviewing.value = scroll.position.extentAfter > 1;
+  }
+
+  void bottom() {
+    if (scroll.hasClients && reviewing.value) {
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+    }
+  }
+
+  void revealTab() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final target = activeTab.currentContext;
+      if (mounted && target != null) {
+        Scrollable.ensureVisible(
+          target,
+          alignment: .5,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void revoke() {
+    permissionEpoch++;
+    writable = false;
+    emulator?.modifier = null;
+    focus.unfocus();
+  }
+
   String? selected;
   String? ticket;
   int epoch = 0;
   bool writable = false;
   double fontSize = 13;
-  bool responding = false;
   bool connecting = false;
   bool busy = false;
   String? error;
@@ -74,13 +141,16 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void initState() {
     super.initState();
+    scroll.addListener(scrollChanged);
     subscription = _Tools.events.listen(
       event,
       onError: (Object e) {
         if (mounted)
           setState(() {
             error = _error(e);
-            writable = connecting = false;
+            revoke();
+            connecting = false;
+            ticket = null;
           });
       },
     );
@@ -92,6 +162,8 @@ class _TerminalPageState extends State<TerminalPage> {
     emulator?.detach();
     unawaited(subscription.cancel());
     api.close();
+    scroll.dispose();
+    reviewing.dispose();
     controller.dispose();
     focus.dispose();
     super.dispose();
@@ -129,7 +201,9 @@ class _TerminalPageState extends State<TerminalPage> {
     emulator?.detach();
     remoteSize = null;
     controller.clearSelection();
-    writable = connecting = false;
+    revoke();
+    reviewing.value = false;
+    connecting = false;
     emulator = null;
     ticket = selected = null;
   }
@@ -152,13 +226,20 @@ class _TerminalPageState extends State<TerminalPage> {
     });
   }
 
+  void select(String id) {
+    if (id == selected && ticket != null && error == null) return;
+    request(() => attach(id));
+  }
+
   Future<void> attach(String id) async {
+    if (!items.containsKey(id)) return;
     clearScreen();
     setState(() {
       connecting = true;
       selected = id;
       ticket = '${api.page}-${++epoch}';
     });
+    revealTab();
     await api.call<void>('attach', {'id': id, 'attachment': ticket});
   }
 
@@ -169,19 +250,25 @@ class _TerminalPageState extends State<TerminalPage> {
         value['attachment'] != ticket)
       return;
     if (value['type'] == 'output') {
-      // xterm 解析终端状态查询时会同步回写。回包不能代替用户接管 Agent 的终端。
-      responding = true;
-      try {
-        emulator?.write(value['data'] as String);
-      } finally {
-        responding = false;
-      }
+      emulator?.enqueue(value['data'] as String);
       return;
+    }
+    if (value['type'] == 'snapshot' || value['type'] == 'state') {
+      if ((value['info'] as _Row)['id'] != selected) return;
     }
     if (value['type'] == 'state' &&
         writable == value['writable'] &&
         mapEquals(info, value['info'] as _Row))
       return;
+    // 宿主已经收回权限时，仍要解析此前的输出，但不能再回复其中的终端状态查询。
+    if (writable &&
+        (value['type'] == 'refused' ||
+            value['type'] == 'disconnected' ||
+            value['type'] == 'state' &&
+                (value['writable'] != true ||
+                    (value['info'] as _Row)['state'] != 'running')))
+      revoke();
+    emulator?.drain();
     setState(() {
       switch (value['type']) {
         case 'snapshot':
@@ -189,17 +276,22 @@ class _TerminalPageState extends State<TerminalPage> {
           final row = value['info'] as _Row;
           items[row['id'] as String] = row;
           final wasWritable = writable;
-          writable = value['writable'] == true;
+          writable = value['writable'] == true && row['state'] == 'running';
+          if (!writable && wasWritable) revoke();
           if (value['type'] == 'snapshot') {
             emulator?.detach();
             final cols = row['cols'] as int;
             final rows = row['rows'] as int;
             remoteSize = (cols, rows);
-            final newTerminal = _TerminalScreen(
+            final newTerminal = _SessionTerminal(
               cols,
               rows,
               value['screen'] as String,
             );
+            newTerminal.modifierChanged = () {
+              if (mounted && emulator == newTerminal) setState(() {});
+            };
+            newTerminal.checkPaste = paste;
             newTerminal.onOutput = (data) {
               if (emulator == newTerminal && writable) write(data);
             };
@@ -210,12 +302,13 @@ class _TerminalPageState extends State<TerminalPage> {
             connecting = false;
           } else if (!wasWritable && writable && emulator != null) {
             remoteSize = (row['cols'] as int, row['rows'] as int);
-            resizeHost(emulator!.viewWidth, emulator!.viewHeight);
+            emulator!.synchronize();
           }
         case 'refused':
-          writable = false;
+          break;
         case 'disconnected':
-          writable = connecting = false;
+          ticket = null;
+          connecting = false;
           if (info?['state'] == 'running') error = '终端连接已断开。重连不会重发之前的输入。';
       }
     });
@@ -229,13 +322,15 @@ class _TerminalPageState extends State<TerminalPage> {
 
   Future<void> send(String method, _Row fields) async {
     final current = ticket;
+    final generation = permissionEpoch;
     if (!writable || current == null) return;
     try {
       await api.call<void>(method, {'attachment': current, ...fields});
     } catch (e) {
-      if (mounted && current == ticket) {
+      if (mounted && current == ticket && generation == permissionEpoch) {
         setState(() {
-          writable = false;
+          revoke();
+          ticket = null;
           error = '输入未确认，请重连后核对终端内容。';
         });
       }
@@ -248,17 +343,53 @@ class _TerminalPageState extends State<TerminalPage> {
       _toast(context, '每次最多输入 4096 字节，请分段粘贴。');
       return;
     }
-    send('write', {'data': data, 'typed': !responding});
+    final typed = emulator?.responding != true;
+    if (typed) bottom();
+    send('write', {'data': data, 'typed': typed});
   }
 
-  Future<void> paste() async {
+  Future<void> paste([String? supplied]) async {
+    if (pasting || !writable || ticket == null) return;
     final current = ticket;
-    final value = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
-    if (!mounted || current != ticket || value == null || value.isEmpty) return;
-    if (value.contains(RegExp(r'[\x00-\x1f\x7f]')) &&
-        !await _confirm(context, '粘贴多行或控制字符？', '这些内容可能立即执行命令。请确认来源可信。', '粘贴'))
-      return;
-    if (mounted && current == ticket && writable) emulator?.paste(value);
+    final generation = permissionEpoch;
+    bool valid() =>
+        mounted &&
+        writable &&
+        current == ticket &&
+        generation == permissionEpoch;
+    pasting = true;
+    try {
+      final value =
+          supplied ?? (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      if (!valid()) return;
+      if (value == null || value.isEmpty) return _toast(context, '剪贴板为空');
+      if (value.length > 4096 || utf8.encode(value).length > 4096)
+        return _toast(context, '每次最多输入 4096 字节，请分段粘贴。');
+      if (value.contains(_confirmPaste) &&
+          !await _confirm(context, '粘贴多行或控制字符？', '这些内容可能立即执行命令。请确认来源可信。', '粘贴'))
+        return;
+      if (valid()) emulator?.commitPaste(value);
+    } on PlatformException {
+      if (valid()) _toast(context, '无法读取剪贴板');
+    } finally {
+      pasting = false;
+    }
+  }
+
+  KeyEventResult hardware(FocusNode _, KeyEvent event) {
+    final keys = HardwareKeyboard.instance;
+    final v =
+        event.logicalKey == LogicalKeyboardKey.keyV &&
+        (keys.isControlPressed || keys.isMetaPressed);
+    final insert =
+        event.logicalKey == LogicalKeyboardKey.insert && keys.isShiftPressed;
+    final copyKey =
+        event.logicalKey == LogicalKeyboardKey.keyC &&
+        (keys.isMetaPressed || (keys.isControlPressed && keys.isShiftPressed));
+    if (keys.isAltPressed || !(v || insert || copyKey))
+      return KeyEventResult.ignored;
+    if (event is KeyDownEvent) unawaited(copyKey ? copy() : paste());
+    return KeyEventResult.handled;
   }
 
   Future<void> copy() async {
@@ -288,10 +419,10 @@ class _TerminalPageState extends State<TerminalPage> {
     });
   }
 
-  Future<void> rename() async {
-    final id = selected;
-    if (id == null) return;
-    var title = info!['title'] as String;
+  Future<void> rename([String? target]) async {
+    final id = target ?? selected;
+    if (id == null || !items.containsKey(id)) return;
+    var title = items[id]!['title'] as String;
     final next = await showDialog<String>(
       context: context,
       animationStyle: panelMotion(context),
@@ -316,7 +447,12 @@ class _TerminalPageState extends State<TerminalPage> {
         ],
       ),
     );
-    if (!mounted || next == null || next.trim().isEmpty) return;
+    if (!mounted ||
+        next == null ||
+        next.trim().isEmpty ||
+        !items.containsKey(id) ||
+        items[id]!['title'] == next.trim())
+      return;
     await request(() async {
       await api.call<void>('rename', {'id': id, 'title': next.trim()});
       if (mounted && items.containsKey(id))
@@ -343,10 +479,10 @@ class _TerminalPageState extends State<TerminalPage> {
     final height =
         media.size.height - media.padding.vertical - media.viewInsets.vertical;
     final toolbar = (height * .27).clamp(0.0, kToolbarHeight);
-    final keys = emulator == null ? 0.0 : (height * .27).clamp(0.0, 50.0);
+    final keys = selected == null ? 0.0 : (height * .27).clamp(0.0, 50.0);
     // 键盘逐步挤压上方的标签和状态栏，优先为终端保留可见行。
     // 标签不能完整显示时，标题栏提供同一份终端列表，切换不会依赖被裁掉的控件。
-    final heading = (height - toolbar - keys - 2 - (emulator == null ? 0 : 88))
+    final heading = (height - toolbar - keys - 2 - (selected == null ? 0 : 88))
         .clamp(0.0, double.infinity);
     final compact = heading < 54 && items.isNotEmpty;
     return Scaffold(
@@ -356,7 +492,7 @@ class _TerminalPageState extends State<TerminalPage> {
             ? PopupMenuButton<String>(
                 tooltip: '切换终端',
                 enabled: !disabled,
-                onSelected: (id) => request(() => attach(id)),
+                onSelected: select,
                 itemBuilder: (_) => [
                   for (final entry in items.entries)
                     CheckedPopupMenuItem(
@@ -384,11 +520,12 @@ class _TerminalPageState extends State<TerminalPage> {
               )
             : const Text('会话终端'),
         actions: [
-          IconButton(
-            tooltip: '刷新列表',
-            icon: const Icon(Icons.refresh),
-            onPressed: disabled ? null : refresh,
-          ),
+          if (selected == null || media.size.width >= 340)
+            IconButton(
+              tooltip: '刷新列表',
+              icon: const Icon(Icons.refresh),
+              onPressed: disabled ? null : refresh,
+            ),
           IconButton(
             tooltip: '新建终端',
             icon: const Icon(Icons.add_box_outlined),
@@ -403,6 +540,12 @@ class _TerminalPageState extends State<TerminalPage> {
                     setState(() => fontSize++);
                   case 'smaller':
                     setState(() => fontSize--);
+                  case 'refresh':
+                    refresh();
+                  case 'paste':
+                    paste();
+                  case 'keyboard':
+                    emulator?.view.currentState?.requestKeyboard();
                   case 'rename':
                     rename();
                   case 'attach':
@@ -413,6 +556,12 @@ class _TerminalPageState extends State<TerminalPage> {
               },
               tooltip: '终端选项',
               itemBuilder: (_) => [
+                if (writable) ...[
+                  const PopupMenuItem(value: 'keyboard', child: Text('唤起键盘')),
+                  const PopupMenuItem(value: 'paste', child: Text('粘贴')),
+                ],
+                if (media.size.width < 340)
+                  const PopupMenuItem(value: 'refresh', child: Text('刷新列表')),
                 const PopupMenuItem(value: 'attach', child: Text('重新连接')),
                 const PopupMenuItem(value: 'rename', child: Text('重命名')),
                 PopupMenuItem(
@@ -449,39 +598,49 @@ class _TerminalPageState extends State<TerminalPage> {
                       if (items.isNotEmpty)
                         SizedBox(
                           height: 54,
-                          child: ListView.separated(
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
-                            itemCount: items.length,
-                            separatorBuilder: (_, _) =>
-                                const SizedBox(width: 8),
-                            itemBuilder: (_, i) {
-                              final id = items.keys.elementAt(i);
-                              final row = items[id]!;
-                              return ChoiceChip(
-                                selected: id == selected,
-                                showCheckmark: false,
-                                avatar: Icon(
-                                  row['state'] == 'running'
-                                      ? Icons.terminal
-                                      : Icons.stop_circle_outlined,
-                                  size: 17,
-                                ),
-                                label: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxWidth: 180,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Row(
+                              children: [
+                                for (final entry in items.entries)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: GestureDetector(
+                                      key: entry.key == selected
+                                          ? activeTab
+                                          : ValueKey(entry.key),
+                                      onLongPress: disabled
+                                          ? null
+                                          : () => rename(entry.key),
+                                      child: ChoiceChip(
+                                        selected: entry.key == selected,
+                                        showCheckmark: false,
+                                        selectedColor: colors.primaryContainer,
+                                        avatar: Icon(
+                                          entry.value['state'] == 'running'
+                                              ? Icons.terminal
+                                              : Icons.stop_circle_outlined,
+                                          size: 17,
+                                        ),
+                                        label: ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            maxWidth: 180,
+                                          ),
+                                          child: Text(
+                                            entry.value['title'] as String,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        onSelected: disabled
+                                            ? null
+                                            : (_) => select(entry.key),
+                                      ),
+                                    ),
                                   ),
-                                  child: Text(
-                                    row['title'] as String,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                onSelected: disabled
-                                    ? null
-                                    : (_) => request(() => attach(id)),
-                              );
-                            },
+                              ],
+                            ),
                           ),
                         ),
                       if (error != null)
@@ -535,20 +694,44 @@ class _TerminalPageState extends State<TerminalPage> {
             Expanded(
               key: const ValueKey('terminal-screen'),
               child: emulator != null
-                  ? RepaintBoundary(
-                      child: TerminalView(
-                        emulator!,
-                        key: ObjectKey(emulator),
-                        controller: controller,
-                        focusNode: focus,
-                        readOnly: !writable,
-                        padding: const EdgeInsets.all(8),
-                        keyboardType: TextInputType.visiblePassword,
-                        textStyle: TerminalStyle(
-                          fontSize: fontSize,
-                          height: 1.24,
+                  ? Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        RepaintBoundary(
+                          child: TerminalView(
+                            emulator!,
+                            key: emulator!.view,
+                            controller: controller,
+                            focusNode: focus,
+                            scrollController: scroll,
+                            shortcuts: const {},
+                            onKeyEvent: hardware,
+                            readOnly: !writable,
+                            padding: const EdgeInsets.all(8),
+                            keyboardType: TextInputType.visiblePassword,
+                            textStyle: TerminalStyle(
+                              fontSize: fontSize,
+                              height: 1.24,
+                            ),
+                          ),
                         ),
-                      ),
+                        Positioned(
+                          right: 10,
+                          bottom: 8,
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: reviewing,
+                            builder: (_, show, _) => show
+                                ? IconButton.filledTonal(
+                                    tooltip: '回到底部',
+                                    onPressed: bottom,
+                                    icon: const Icon(
+                                      Icons.vertical_align_bottom_rounded,
+                                    ),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        ),
+                      ],
                     )
                   : Center(
                       child: SingleChildScrollView(
@@ -592,52 +775,96 @@ class _TerminalPageState extends State<TerminalPage> {
                       ),
                     ),
             ),
-            if (emulator != null)
+            if (selected != null)
               SizedBox(
                 height: keys,
-                child: ListView(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  scrollDirection: Axis.horizontal,
-                  children: [
-                    IconButton(
-                      tooltip: '复制选区',
-                      onPressed: copy,
-                      icon: const Icon(Icons.copy_outlined, size: 20),
-                    ),
-                    IconButton(
-                      tooltip: '粘贴',
-                      onPressed: writable ? paste : null,
-                      icon: const Icon(Icons.content_paste, size: 20),
-                    ),
-                    for (final entry in const {
-                      'Esc': '\x1b',
-                      'Tab': '\t',
-                      'Ctrl C': '\x03',
-                      'Ctrl D': '\x04',
-                      'Ctrl L': '\x0c',
-                      '←': '\x1b[D',
-                      '↑': '\x1b[A',
-                      '↓': '\x1b[B',
-                      '→': '\x1b[C',
-                      'Enter': '\r',
-                      'Home': '\x1b[H',
-                      'End': '\x1b[F',
-                      'PgUp': '\x1b[5~',
-                      'PgDn': '\x1b[6~',
-                    }.entries)
-                      TextButton(
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                        ),
-                        onPressed: writable ? () => write(entry.value) : null,
-                        child: Text(entry.key),
-                      ),
-                  ],
-                ),
+                child: emulator == null
+                    ? null
+                    : _keys(emulator!, media.viewInsets.bottom > 0),
               ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _keys(_SessionTerminal terminal, bool keyboardShown) {
+    final colors = Theme.of(context).colorScheme;
+    Widget key(String label, VoidCallback press, {bool active = false}) =>
+        TextButton(
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            minimumSize: const Size(44, 44),
+            backgroundColor: active ? colors.primary : null,
+            foregroundColor: active ? colors.onPrimary : colors.onSurface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          onPressed: writable ? press : null,
+          child: Text(label, maxLines: 1),
+        );
+    return ListView(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      scrollDirection: Axis.horizontal,
+      children: [
+        IconButton(
+          tooltip: keyboardShown ? '收起键盘' : '显示键盘',
+          icon: Icon(
+            keyboardShown
+                ? Icons.keyboard_hide_outlined
+                : Icons.keyboard_alt_outlined,
+            size: 21,
+          ),
+          onPressed: !writable
+              ? null
+              : () {
+                  if (keyboardShown) {
+                    focus.unfocus();
+                  } else {
+                    terminal.view.currentState?.requestKeyboard();
+                  }
+                },
+        ),
+        key('Esc', () => terminal.keyInput(TerminalKey.escape)),
+        key('Tab', () => terminal.keyInput(TerminalKey.tab)),
+        for (final name in ['Ctrl', 'Alt'])
+          Semantics(
+            selected: terminal.modifier == name,
+            child: key(
+              name,
+              () => terminal.toggle(name),
+              active: terminal.modifier == name,
+            ),
+          ),
+        key('Ctrl C', () => terminal.keyInput(TerminalKey.keyC, ctrl: true)),
+        IconButton(
+          tooltip: '粘贴',
+          onPressed: writable ? paste : null,
+          icon: const Icon(Icons.content_paste, size: 20),
+        ),
+        IconButton(
+          tooltip: '复制选区',
+          onPressed: copy,
+          icon: const Icon(Icons.copy_outlined, size: 20),
+        ),
+        for (final entry in const {
+          '←': TerminalKey.arrowLeft,
+          '↑': TerminalKey.arrowUp,
+          '↓': TerminalKey.arrowDown,
+          '→': TerminalKey.arrowRight,
+          'Enter': TerminalKey.enter,
+          'Home': TerminalKey.home,
+          'End': TerminalKey.end,
+          'PgUp': TerminalKey.pageUp,
+          'PgDn': TerminalKey.pageDown,
+        }.entries)
+          key(entry.key, () => terminal.keyInput(entry.value)),
+        for (final symbol in const ['/', '-', '|', '~'])
+          key(symbol, () => terminal.textInput(symbol)),
+        key('Ctrl D', () => terminal.keyInput(TerminalKey.keyD, ctrl: true)),
+        key('Ctrl L', () => terminal.keyInput(TerminalKey.keyL, ctrl: true)),
+      ],
     );
   }
 }

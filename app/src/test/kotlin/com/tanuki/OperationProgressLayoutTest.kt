@@ -1,5 +1,7 @@
 package com.tanuki
 
+import com.tanuki.runtime.preparingComponents
+
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +15,15 @@ import org.junit.Test
  * 旧卡片函数不得重新出现在页面或组件文件里。
  */
 class OperationProgressLayoutTest {
+    @Test fun nativeSetupShowsOnlyOneProgressIndicator() {
+        val first = com.tanuki.runtime.Snapshot(operation = "initialize", phasePercent = 38)
+        assertTrue(first.preparingComponents)
+        assertTrue(first.copy(operation = "component-tools").preparingComponents)
+        assertFalse(first.copy(operation = null).preparingComponents)
+        assertFalse(first.copy(operation = "backup").preparingComponents)
+        assertTrue(ui("TanukiUi.kt").contains("tab != 1 || !s.preparingComponents"))
+    }
+
     private fun ui(name: String): String = File("src/main/kotlin/com/tanuki/ui/$name").readText()
 
     @Test fun `全局只保留细进度入口`() {

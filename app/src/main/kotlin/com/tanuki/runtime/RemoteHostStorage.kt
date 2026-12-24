@@ -175,6 +175,7 @@ class RemoteHostStorage(
             privateKey = runCatching { vault.get(SECRET_PRIVATE_KEY) }.getOrNull().orEmpty(),
             passphrase = runCatching { vault.get(SECRET_PASSPHRASE) }.getOrNull().orEmpty(),
             managed = config.getString(KEY_MANAGED) == "true",
+            installLatest = config.getString(KEY_INSTALL_LATEST) == "true",
             sshOnly = config.getString(KEY_SSH_ONLY) == "true",
             remoteDshPort = config.getString(KEY_REMOTE_DSH_PORT)?.toIntOrNull() ?: 3080,
             token = runCatching { vault.get(SECRET_TOKEN) }.getOrNull().orEmpty(),
@@ -197,6 +198,8 @@ class RemoteHostStorage(
                 vault.remove(SECRET_PASSWORD)
             }
         }
+        // 中途保存失败时也不能让新主机沿用旧主机的安装选择。
+        config.remove(KEY_INSTALL_LATEST)
         config.putString(KEY_HOST, value.host.trim())
         config.putString(KEY_SSH_PORT, value.sshPort.toString())
         config.putString(KEY_USER, value.user)
@@ -220,6 +223,7 @@ class RemoteHostStorage(
             config.putString(KEY_RELAY_PIN, relay.certPin)
             config.putString(KEY_MODE, MODE_RELAY)
         }
+        if (value.installLatest) config.putString(KEY_INSTALL_LATEST, "true")
         // 记录生成这份活动副本的稳定 profile ID；编辑连接目标后仍能按来源清理，
         // 避免用可变的 host/user/端口误判或误删另一条同服务连接。
         if (sourceProfileId.isNullOrBlank()) {
@@ -272,6 +276,7 @@ class RemoteHostStorage(
         private const val KEY_USER = "user"
         private const val KEY_AUTH = "auth"
         private const val KEY_MANAGED = "managed"
+        private const val KEY_INSTALL_LATEST = "installLatest"
         private const val KEY_SSH_ONLY = "sshOnly"
         private const val KEY_REMOTE_DSH_PORT = "remoteDshPort"
         private const val KEY_MODE = "mode"

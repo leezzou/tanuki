@@ -6,10 +6,12 @@ import 'package:flutter/foundation.dart' show mapEquals;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:xterm/xterm.dart';
 import '../style.dart';
 
 part 'terminal.dart';
+part 'terminal_input.dart';
 part 'login.dart';
 part 'team.dart';
 

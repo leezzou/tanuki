@@ -25,6 +25,7 @@ class ModelChannelTest {
     @Test fun catalogRequestsUseExactlyOneVersionAndOnlyTheProviderHeader() {
         for ((provider, path, expected) in listOf(
             Triple("openai", "/prefix/v1/", "/prefix/v1/models"),
+            Triple("magpie", "/prefix/v1", "/prefix/v1/models"),
             Triple("openai", "/custom", "/custom/models"),
             Triple("anthropic", "/prefix/v1", "/prefix/v1/models"),
             Triple("anthropic", "/prefix/", "/prefix/v1/models"),
@@ -37,8 +38,8 @@ class ModelChannelTest {
                         socket.soTimeout = 4000
                         val lines = socket.getInputStream().bufferedReader().lineSequence()
                             .takeWhile { it.isNotEmpty() }.toList()
-                        val body = if (provider == "google") """{"models":[{"name":"models/model-a"}]}"""
-                            else """{"data":[{"id":"model-a"},{"id":"fixture-key"}]}"""
+                        val body = if (provider == "google") """{"models":[{"name":"models/vendor/model-a"}]}"""
+                            else """{"data":[{"id":"vendor/model-a"},{"id":"fixture-key"}]}"""
                         val reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
                             body.toByteArray().size + "\r\n\r\n" + body
                         socket.getOutputStream().write(reply.toByteArray())
@@ -47,7 +48,7 @@ class ModelChannelTest {
                 }
                 thread(isDaemon = true) { request.run() }
                 val base = "http://127.0.0.1:" + server.localPort + path
-                assertEquals(listOf("model-a"), ModelChannel.models(profile(provider, base)))
+                assertEquals(listOf("vendor/model-a"), ModelChannel.models(profile(provider, base)))
                 val lines = request.get(5, TimeUnit.SECONDS)
                 assertEquals("GET $expected HTTP/1.1", lines.first())
                 val header = when (provider) {

@@ -78,6 +78,23 @@ void main() {
     await tap(tester, '开始对话');
     expect(calls.last.$1, 'hubDone');
   });
+  testWidgets('从本机引擎查看真实安装阶段并能取消', (tester) async {
+    chat.apply({
+      'online': false,
+      'busy': true,
+      'preparingComponents': true,
+      'stage': '安装系统组件',
+      'phasePercent': 34,
+    });
+    await open(tester, showDouyaWorkspace);
+    await tap(tester, '本机引擎');
+    expect(find.textContaining('34%'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    await tap(tester, '取消准备');
+    expect(calls.last.$1, 'hubCancel');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('设置搜索直达偏好，工作台保留浏览器和文件', (tester) async {
     await open(tester, showDouyaSettings);
     await tester.enterText(find.byType(TextField), '精简');

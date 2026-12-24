@@ -13,9 +13,13 @@ import 'chat_details.dart';
 import 'tools/tools.dart';
 
 part 'conversation.dart';
+part 'reply.dart';
+part 'session_details.dart';
+part 'permissions.dart';
 part 'composer.dart';
 part 'call.dart';
 part 'agents.dart';
+part 'parallel.dart';
 part 'hub.dart';
 part 'account.dart';
 part 'bindings.dart';
@@ -49,7 +53,7 @@ class DouyaApp extends StatelessWidget {
     // 系统栏与软键盘由宿主按实际可见区域裁定，避免 Flutter 再占一份高度。
     builder: (context, child) => ListenableBuilder(
       listenable: chat,
-      child: child,
+      child: _KeyboardViewport(chat, child!),
       builder: (context, content) => MediaQuery(
         data: MediaQuery.of(context).copyWith(
           disableAnimations:
@@ -70,15 +74,10 @@ class DouyaApp extends StatelessWidget {
           child: Builder(
             builder: (context) {
               final theme = Theme.of(context);
-              final icons = theme.brightness == Brightness.dark
-                  ? Brightness.light
-                  : Brightness.dark;
               return AnnotatedRegion<SystemUiOverlayStyle>(
-                value: SystemUiOverlayStyle(
-                  statusBarColor: theme.scaffoldBackgroundColor,
-                  statusBarIconBrightness: icons,
-                  systemNavigationBarColor: theme.scaffoldBackgroundColor,
-                  systemNavigationBarIconBrightness: icons,
+                value: systemBars(
+                  theme.brightness,
+                  theme.scaffoldBackgroundColor,
                 ),
                 child: content!,
               );
@@ -88,6 +87,36 @@ class DouyaApp extends StatelessWidget {
       ),
     ),
     home: Workbench(chat: chat),
+  );
+}
+
+/// 键盘升降时只布局可见区域，避免 Android 每帧重新分配渲染表面。
+class _KeyboardViewport extends StatelessWidget {
+  const _KeyboardViewport(this.chat, this.child);
+  final ChatModel chat;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: chat.keyboardPixels,
+    child: child,
+    builder: (context, pixels, content) {
+      final media = MediaQuery.of(context);
+      final size = media.size;
+      final inset = (pixels / media.devicePixelRatio)
+          .clamp(0.0, math.max(0.0, size.height - 96.0))
+          .toDouble();
+      return ColoredBox(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        child: Padding(
+          padding: EdgeInsets.only(bottom: inset),
+          child: MediaQuery(
+            data: media.copyWith(size: Size(size.width, size.height - inset)),
+            child: content!,
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -163,7 +192,9 @@ class _WorkbenchState extends State<Workbench> {
 
   void _open(String method) {
     FocusManager.instance.primaryFocus?.unfocus();
-    if (method == 'agents' ||
+    if (method == 'model') {
+      showModelPicker(context, chat);
+    } else if (method == 'agents' ||
         (method == 'create' && chat.has('sshOnly') && !chat.has('cli'))) {
       chooseAgent(context, chat);
     } else if (method == 'settings') {
@@ -172,6 +203,14 @@ class _WorkbenchState extends State<Workbench> {
       showDouyaWorkspace(context, chat);
     } else if (method == 'runtime') {
       _pushHub(context, _RuntimePage(chat));
+    } else if (method == 'details' || method == 'progress') {
+      if (chat.id.isNotEmpty)
+        _pushHub(
+          context,
+          _SessionDetails(chat, progress: method == 'progress'),
+        );
+    } else if (method == 'permissions') {
+      _showPermissions(context, chat);
     } else if (method == 'accounts') {
       showAccounts(context, chat);
     } else if (method == 'extensions') {
@@ -211,24 +250,35 @@ class _WorkbenchState extends State<Workbench> {
   }
 
   Future<void> _menu() async {
+    FocusManager.instance.primaryFocus?.unfocus();
     final source = chat.id;
     final available = source.isNotEmpty;
     final nativeDsh = chat.has('online') && !chat.has('cli');
-    final quick = [
-      ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
-      ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
-      ('hosts', Icons.dns_outlined, '远程主机'),
-      ('peers', Icons.groups_outlined, '并行协作'),
-      if (available && nativeDsh) ('terminal', Icons.terminal_rounded, '终端'),
-      if (available && nativeDsh) ('team', Icons.hub_outlined, 'Agent 团队'),
-      if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
-      _files,
-      _browser,
-      ('phone', Icons.phone_android_rounded, '手机协助'),
-      ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
-      if (!chat.has('sshOnly') || chat.has('cli'))
-        ('refresh', Icons.refresh_rounded, '重新连接'),
-    ];
+    final relay = chat.has('relayOnly');
+    final quick = relay
+        ? [
+            if (available) ('details', Icons.timeline_rounded, '会话详情'),
+            ('model', Icons.tune_rounded, '切换模型'),
+            if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
+            ('refresh', Icons.refresh_rounded, '刷新对话'),
+            ('hosts', Icons.link_off_rounded, '断开连接'),
+          ]
+        : [
+            if (available) ('details', Icons.timeline_rounded, '会话详情'),
+            ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
+            ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
+            ('hosts', Icons.dns_outlined, '远程主机'),
+            ('peers', Icons.groups_outlined, '并行协作'),
+            if (available && nativeDsh)
+              ('terminal', Icons.terminal_rounded, '终端'),
+            if (available && nativeDsh)
+              ('team', Icons.hub_outlined, 'Agent 团队'),
+            if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
+            _files,
+            _browser,
+            ('phone', Icons.phone_android_rounded, '手机协助'),
+            ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
+          ];
     final result = await showModalBottomSheet<String>(
       context: context,
       sheetAnimationStyle: panelMotion(context),
@@ -245,7 +295,19 @@ class _WorkbenchState extends State<Workbench> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text('对话工具', style: theme.textTheme.titleLarge),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text('对话工具', style: theme.textTheme.titleLarge),
+                    ),
+                    if (!relay && (!chat.has('sshOnly') || chat.has('cli')))
+                      TextButton.icon(
+                        onPressed: () => Navigator.pop(ctx, 'refresh'),
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: const Text('重新连接'),
+                      ),
+                  ],
+                ),
                 if (!chat.flag('simple'))
                   Text(_hostLabel(chat), style: theme.textTheme.bodySmall),
                 const SizedBox(height: 16),
@@ -271,9 +333,11 @@ class _WorkbenchState extends State<Workbench> {
                 ),
                 const SizedBox(height: 12),
                 for (final (id, icon, label) in [
-                  if (nativeDsh) ('manage', Icons.tune_rounded, '模型与会话'),
-                  ('extensions', Icons.extension_outlined, 'MCP 与技能'),
-                  ('settings', Icons.settings_outlined, '设置'),
+                  if (!relay) ...[
+                    if (nativeDsh) ('manage', Icons.tune_rounded, '模型与会话'),
+                    ('extensions', Icons.extension_outlined, 'MCP 与技能'),
+                    ('settings', Icons.settings_outlined, '设置'),
+                  ],
                   ('licenses', Icons.description_outlined, '开源许可'),
                 ])
                   ListTile(
@@ -407,11 +471,17 @@ class _WorkbenchState extends State<Workbench> {
                                       title: name.isNotEmpty ? name : '新对话',
                                       detail: detail,
                                       live: chat.has('live'),
-                                      onTap: () => _open('agents'),
+                                      relay: chat.has('relayOnly'),
+                                      onTap: () => _open(
+                                        chat.has('relayOnly')
+                                            ? 'hosts'
+                                            : 'agents',
+                                      ),
                                     ),
                                   ),
                                 ),
-                                if (!chat.flag('simple') &&
+                                if (!chat.has('relayOnly') &&
+                                    !chat.flag('simple') &&
                                     id.isNotEmpty &&
                                     viewport.width >= 365)
                                   IconButton(
@@ -558,11 +628,13 @@ class _SessionSelector extends StatelessWidget {
     required this.title,
     required this.detail,
     required this.live,
+    required this.relay,
     required this.onTap,
   });
   final String title;
   final String detail;
   final bool live;
+  final bool relay;
   final VoidCallback onTap;
 
   @override
@@ -570,7 +642,7 @@ class _SessionSelector extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Tooltip(
-      message: '切换 Agent',
+      message: relay ? '返回我的电脑' : '切换 Agent',
       child: Material(
         color: colors.surface,
         shape: const StadiumBorder(),
@@ -654,12 +726,37 @@ class _Sessions extends StatefulWidget {
   State<_Sessions> createState() => _SessionsState();
 }
 
+enum _SessionFilter {
+  all('全部'),
+  active('运行中'),
+  attention('待确认'),
+  archived('已归档');
+
+  const _SessionFilter(this.label);
+  final String label;
+  bool accepts(Wire row) => switch (this) {
+    _SessionFilter.all => true,
+    _SessionFilter.active => row['running'] == true || row['loading'] == true,
+    _SessionFilter.attention => row['pending'] == true,
+    _SessionFilter.archived => row['archived'] == true,
+  };
+}
+
 class _SessionsState extends State<_Sessions> {
+  _SessionFilter _status = _SessionFilter.all;
+  final _list = ScrollController();
+
+  void _refine(VoidCallback change) {
+    setState(change);
+    if (_list.hasClients && _list.offset > 0) _list.jumpTo(0);
+  }
+
   final _header = GlobalKey();
   final _search = TextEditingController();
 
   @override
   void dispose() {
+    _list.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -715,10 +812,22 @@ class _SessionsState extends State<_Sessions> {
     final filter = _search.text.trim().toLowerCase();
     final list = chat.sessions
         .where(
-          (s) => '${s['title']} ${s['cwd']}'.toLowerCase().contains(filter),
+          (s) =>
+              _status.accepts(s) &&
+              (filter.isEmpty ||
+                  [s['title'], s['cwd'], s['model']].whereType<String>().any(
+                    (value) => value.toLowerCase().contains(filter),
+                  )),
         )
         .toList();
-    final short = MediaQuery.sizeOf(context).height < 340;
+    final showFilters =
+        _status != _SessionFilter.all ||
+        chat.sessions.any(_SessionFilter.active.accepts) ||
+        chat.sessions.any(_SessionFilter.archived.accepts) ||
+        chat.sessions.any(_SessionFilter.attention.accepts);
+    final short =
+        MediaQuery.sizeOf(context).height < (showFilters ? 420 : 340) ||
+        MediaQuery.textScalerOf(context).scale(14) > 20;
     final host = Column(
       children: [
         const Divider(),
@@ -769,7 +878,14 @@ class _SessionsState extends State<_Sessions> {
           Row(
             spacing: 6,
             children: [
-              for (final (method, icon, label) in _navigation)
+              for (final (method, icon, label)
+                  in (chat.has('relayOnly')
+                      ? const [
+                          ('model', Icons.tune_rounded, '模型'),
+                          ('refresh', Icons.refresh_rounded, '刷新'),
+                          ('hosts', Icons.link_off_rounded, '断开'),
+                        ]
+                      : _navigation))
                 Expanded(
                   child: _Shortcut(
                     icon,
@@ -783,7 +899,7 @@ class _SessionsState extends State<_Sessions> {
           const SizedBox(height: 12),
           TextField(
             controller: _search,
-            onChanged: (_) => setState(() {}),
+            onChanged: (_) => _refine(() {}),
             decoration: InputDecoration(
               hintText: '搜索对话或目录',
               prefixIcon: const Icon(Icons.search_rounded),
@@ -792,7 +908,7 @@ class _SessionsState extends State<_Sessions> {
                   : IconButton(
                       tooltip: '清空搜索',
                       icon: const Icon(Icons.close_rounded, size: 18),
-                      onPressed: () => setState(_search.clear),
+                      onPressed: () => _refine(_search.clear),
                     ),
               filled: true,
               isDense: true,
@@ -803,6 +919,61 @@ class _SessionsState extends State<_Sessions> {
               ),
             ),
           ),
+          if (showFilters) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final status in _SessionFilter.values)
+                        Semantics(
+                          selected: _status == status,
+                          child: TextButton(
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(56, 40),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              textStyle: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                              backgroundColor: _status == status
+                                  ? colors.secondaryContainer
+                                  : null,
+                              foregroundColor: _status == status
+                                  ? colors.primary
+                                  : colors.onSurfaceVariant,
+                            ),
+                            onPressed: () => _refine(() => _status = status),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(status.label),
+                                if (status == _SessionFilter.attention &&
+                                    chat.sessions.any(status.accepts))
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 4),
+                                    child: Badge(backgroundColor: colors.error),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -814,6 +985,7 @@ class _SessionsState extends State<_Sessions> {
           Expanded(
             // 窄屏键盘弹出时整栏滚动，长对话列表仍按视口加载。
             child: CustomScrollView(
+              controller: _list,
               primary: false,
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               slivers: [
@@ -827,7 +999,11 @@ class _SessionsState extends State<_Sessions> {
                       padding: const EdgeInsets.symmetric(vertical: 24),
                       child: Center(
                         child: Text(
-                          filter.isEmpty ? '暂无对话' : '没有匹配的对话',
+                          filter.isNotEmpty
+                              ? '没有匹配的对话'
+                              : _status == _SessionFilter.all
+                              ? '暂无对话'
+                              : '没有${_status.label}的对话',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                       ),
@@ -852,6 +1028,9 @@ class _SessionsState extends State<_Sessions> {
                           else if (item['running'] == true)
                             '运行中',
                           if (item['cwd'] != null) item['cwd'],
+                          if (item['model'] is String &&
+                              (item['model'] as String).isNotEmpty)
+                            _modelLabel(item['model']),
                         ].join(' · ');
                         return ListTile(
                           shape: RoundedRectangleBorder(

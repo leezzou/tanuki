@@ -3,6 +3,12 @@ part of 'main.dart';
 Future<void> showAccounts(BuildContext context, ChatModel chat) =>
     _pushHub(context, _Accounts(chat));
 
+// 编辑渠道、按 Agent 分配和当前会话选模共用相同的自定义端点限制。
+bool _supportsEndpoint(String program, Object? provider, String base) =>
+    base.isEmpty ||
+    program != 'GOOSE' ||
+    const {'openai', 'anthropic', 'magpie'}.contains(provider);
+
 const _channelNames = <String, String>{
   'openai': 'OpenAI 兼容',
   'magpie': 'Magpie 多协议网关',
@@ -261,7 +267,11 @@ class _AccountsState extends State<_Accounts> {
                   else if (data == null)
                     const Center(child: CircularProgressIndicator())
                   else if (rows.isNotEmpty) ...[
-                    _BindingViews(_view, (v) => setState(() => _view = v)),
+                    _ViewSwitch(
+                      const ['按渠道', '按 Agent'],
+                      _view,
+                      (v) => setState(() => _view = v),
+                    ),
                     if (_view == 1)
                       _AgentBindings(chat, data!, _load, () => _edit())
                     else
@@ -505,13 +515,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
       ((widget.data['compatible'] as Map)[provider] as List)
           .cast<String>()
           .where(
-            (agent) =>
-                base.text.trim().isEmpty ||
-                (agent != 'PI' &&
-                    (agent != 'GOOSE' ||
-                        provider == 'openai' ||
-                        provider == 'magpie' ||
-                        provider == 'anthropic')),
+            (agent) => _supportsEndpoint(agent, provider, base.text.trim()),
           )
           .toList();
   @override
@@ -1134,7 +1138,9 @@ class _ModelPickerState extends State<_ModelPicker> {
 
   Future<void> _load() async {
     try {
-      final channels = Wire.from(await chat.query('hubProfiles') as Map);
+      final channels = remote
+          ? <String, dynamic>{}
+          : Wire.from(await chat.query('hubProfiles') as Map);
       if (!mounted) return;
       setState(() {
         data = channels;
@@ -1164,12 +1170,12 @@ class _ModelPickerState extends State<_ModelPicker> {
       return row['provider'] != 'google' &&
           (row['hasKey'] == true || row['noAuth'] == true);
     final program = chat.text('program');
-    if ((row['baseUrl'] as String? ?? '').isNotEmpty) {
-      if (program == 'PI') return false;
-      if (program == 'GOOSE' &&
-          !{'openai', 'anthropic', 'magpie'}.contains(row['provider']))
-        return false;
-    }
+    if (!_supportsEndpoint(
+      program,
+      row['provider'],
+      row['baseUrl'] as String? ?? '',
+    ))
+      return false;
     return ((data?['compatible'] as Map?)?[row['provider']] as List? ?? [])
         .contains(program);
   }
@@ -1297,19 +1303,38 @@ class _ModelPickerState extends State<_ModelPicker> {
         'model',
         'label',
       ].any((k) => row[k]?.toString().toLowerCase().contains(query) == true);
-      final channels = records(data?['profiles'])
-          .where(_compatible)
-          .map((row) {
-            final choice =
-                (row['choices'] as Map?)?[cli ? chat.text('program') : 'DSH'];
-            return choice is String
-                ? {...row, 'model': choice, 'override': true}
-                : row;
-          })
-          .where(matches);
+      final channels = records(data?['profiles']).where(_compatible).map((row) {
+        final choice =
+            (row['choices'] as Map?)?[cli ? chat.text('program') : 'DSH'];
+        return choice is String
+            ? {...row, 'model': choice, 'override': true}
+            : row;
+      }).toList();
+      // 同步过的渠道会同时出现在 DSH 目录。仅折叠供应商标识和模型都相同的记录。
+      final localModels = {
+        for (final row in channels) ('douya-${row['id']}', row['model']): row,
+      };
+      final duplicate = <Object?, Wire>{};
+      final hostModels = <Wire>[];
+      for (final model in catalog) {
+        final local = localModels[(model['provider'], model['model'])];
+        if (local == null) {
+          hostModels.add(model);
+        } else {
+          duplicate[local['id']] = model;
+        }
+      }
+      final saved = channels
+          .where(
+            (row) =>
+                matches(row) ||
+                (duplicate[row['id']] != null &&
+                    matches(duplicate[row['id']]!)),
+          )
+          .toList();
       final current = chat.text('currentModel');
       final disabled = working || chat.has('running') || chat.has('sending');
-      final visible = catalog.where(matches);
+      final visible = hostModels.where(matches);
       final provider = chat.text('currentProvider');
       Widget? check(Wire row) =>
           row['model'] == current &&
@@ -1356,7 +1381,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                   ),
                 ),
               if (!working && disabled) const Text('本轮回复结束后可切换模型'),
-              if (catalog.length > 6)
+              if (hostModels.length + channels.length > 6 || query.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 16),
                   child: TextField(
@@ -1370,7 +1395,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                 ),
               if (!remote)
                 _HubGroup('已保存的渠道', [
-                  for (final row in channels) ...[
+                  for (final row in saved) ...[
                     _HubRow(
                       Icons.route_outlined,
                       row['model'] as String,
@@ -1386,6 +1411,13 @@ class _ModelPickerState extends State<_ModelPicker> {
                       detail: row['name'] as String,
                       end: check(row),
                     ),
+                    if (records(duplicate[row['id']]?['efforts']).isNotEmpty)
+                      _HubRow(
+                        Icons.tune_rounded,
+                        '推理强度',
+                        disabled ? null : () => _choose(duplicate[row['id']]!),
+                        detail: row['name'] as String,
+                      ),
                     _HubRow(
                       Icons.list_alt_rounded,
                       '获取更多模型',
@@ -1432,6 +1464,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                   online &&
                   !loading &&
                   visible.isEmpty &&
+                  saved.isEmpty &&
                   problem == null)
                 Text(query.isEmpty ? '主机暂未返回可选模型' : '没有找到匹配项'),
             ],

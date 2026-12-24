@@ -47,6 +47,24 @@ void main() {
     expect(calls.last, 'hubCancel');
     await tester.pumpWidget(const SizedBox.shrink());
   });
+  testWidgets('系统组件阶段进度可见，字节数优先，百分比不向上取整', (tester) async {
+    await show(tester, {
+      'guideStep': 'ENVIRONMENT',
+      'busy': true,
+      'stage': '安装系统组件',
+      'phasePercent': 57,
+      'elapsed': 35,
+    });
+    expect(find.textContaining('57%'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    chat.apply({'received': 29, 'total': 100, 'phasePercent': 72});
+    await tester.pump();
+    expect(find.textContaining('29%'), findsOneWidget);
+    chat.apply({'total': 0, 'phasePercent': null});
+    await tester.pump();
+    expect(find.textContaining('%'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   testWidgets('无总量时不显示百分比，短屏可切换模型和返回', (tester) async {
     await show(tester, {
       'guideStep': 'ENVIRONMENT',

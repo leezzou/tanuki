@@ -171,3 +171,17 @@ PiPilot — Copyright (c) 2026 CikeSeven
 https://github.com/CikeSeven/pi_pilot
 MIT-licensed shortModelName and StreamingCursor adapted for the Flutter chat
 layer. See app/src/main/assets/licenses/PiPilot-MIT.txt for the full license.
+
+Noise-Java
+Source https://github.com/rweather/noise-java/tree/49377b6dfc6a1e75740bce2318118291a57c0d6e
+Copyright (C) 2016 Southern Storm Software, Pty Ltd.
+MIT license in app/src/main/assets/licenses/Noise-Java-MIT.txt.
+The Java library under app/src/main/java/com/southernstorm has formatting changes only.
+The full public domain declaration for RijndaelAES.java, including author contact lines,
+is reproduced in the same license file. The Java header retains the authors’ names.
+
+DSH Remote protocol v1
+Source https://github.com/liguobao/ds-harness-remote
+Copyright (c) 2026 DSH Remote contributors
+MIT license in app/src/main/assets/licenses/DSH-Remote-MIT.txt.
+Includes interoperability fixtures and protocol field definitions.

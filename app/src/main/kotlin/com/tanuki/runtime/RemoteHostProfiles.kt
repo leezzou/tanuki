@@ -73,6 +73,7 @@ class RemoteHostProfileStore(
                 privateKey = runCatching { vault.get(prefix + SECRET_PRIVATE_KEY) }.getOrNull().orEmpty(),
                 passphrase = runCatching { vault.get(prefix + SECRET_PASSPHRASE) }.getOrNull().orEmpty(),
                 managed = config.getString(prefix + KEY_MANAGED) == "true",
+                installLatest = config.getString(prefix + KEY_INSTALL_LATEST) == "true",
                 sshOnly = config.getString(prefix + KEY_SSH_ONLY) == "true",
                 remoteDshPort = config.getString(prefix + KEY_REMOTE_DSH_PORT)?.toIntOrNull() ?: 3080,
                 token = runCatching { vault.get(prefix + SECRET_TOKEN) }.getOrNull().orEmpty(),
@@ -117,6 +118,8 @@ class RemoteHostProfileStore(
             }
         }
         config.putString(prefix + KEY_NAME, trimmedName)
+        // 中途保存失败时也不能让新主机沿用旧主机的安装选择。
+        config.remove(prefix + KEY_INSTALL_LATEST)
         config.putString(prefix + KEY_HOST, value.host)
         config.putString(prefix + KEY_SSH_PORT, value.sshPort.toString())
         config.putString(prefix + KEY_USER, value.user)
@@ -138,6 +141,7 @@ class RemoteHostProfileStore(
             config.putString(prefix + KEY_RELAY_PIN, relay.certPin)
             config.putString(prefix + KEY_MODE, MODE_RELAY)
         }
+        if (value.installLatest) config.putString(prefix + KEY_INSTALL_LATEST, "true")
         val updated = if (actualId in existing) existing else existing + actualId
         config.putString(KEY_IDS, updated.joinToString(","))
         return RemoteHostProfile(actualId, trimmedName, value)
@@ -156,6 +160,7 @@ class RemoteHostProfileStore(
         config.remove(prefix + KEY_REMOTE_DSH_PORT)
         config.remove(prefix + KEY_MODE)
         config.remove(prefix + KEY_MANAGED)
+        config.remove(prefix + KEY_INSTALL_LATEST)
         config.remove(prefix + KEY_SSH_ONLY)
         RELAY_KEYS.forEach { config.remove(prefix + it) }
         SECRET_KEYS.forEach { runCatching { vault.remove(prefix + it) } }
@@ -211,6 +216,7 @@ class RemoteHostProfileStore(
         private const val KEY_USER = "user"
         private const val KEY_AUTH = "auth"
         private const val KEY_MANAGED = "managed"
+        private const val KEY_INSTALL_LATEST = "installLatest"
         private const val KEY_SSH_ONLY = "sshOnly"
         private const val KEY_REMOTE_DSH_PORT = "remoteDshPort"
         private const val KEY_MODE = "mode"

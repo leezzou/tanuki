@@ -123,7 +123,8 @@ data class RemoteHostDraft(
     /** 电脑端显示的 6 位核对码；与 [relayUri] 一起使用，单独输入无法完成配对。 */
     val pairingCode: String = "",
     val managed: Boolean = false,
-    val sshOnly: Boolean = false
+    val sshOnly: Boolean = false,
+    val installLatest: Boolean = false
 ) {
     override fun toString(): String =
         "RemoteHostDraft(host=$host, sshPort=$sshPort, user=$user, auth=$auth, " +
@@ -144,6 +145,7 @@ data class RemoteHostDraft(
             token = config.token,
             managed = config.managed,
             sshOnly = config.sshOnly,
+            installLatest = config.installLatest,
             relayUri = config.relay?.toUri().orEmpty(),
             pairingCode = config.relay?.let(RemotePairingCode::of).orEmpty()
         )
@@ -190,14 +192,20 @@ data class RemotePairingPreview(
     val sshPort: Int,
     val remoteDshPort: Int,
     val managed: Boolean = false,
-    val sshOnly: Boolean = false
+    val sshOnly: Boolean = false,
+    val installLatest: Boolean = false
 ) {
     /** 证书指纹是否固定；没有固定时依赖系统 CA，界面必须明确说明。 */
     val pinned: Boolean get() = pin.isNotEmpty()
 
     val sshHint: String get() = "$sshUser@127.0.0.1:$sshPort（经中继转发）"
 
-    val dshHint: String get() = if (sshOnly) "仅 SSH · 远程 Agent" else if (managed) "托管 DSH · 自动端口" else "127.0.0.1:$remoteDshPort"
+    val dshHint: String get() = when {
+        sshOnly -> "仅 SSH · 远程 Agent"
+        installLatest -> "托管 DSH · 自动安装最新版"
+        managed -> "托管 DSH · 自动端口"
+        else -> "127.0.0.1:$remoteDshPort"
+    }
 
     companion object {
         const val UNNAMED_SOURCE = "链接未包含电脑名，可返回上一步填写展示名"
@@ -223,6 +231,7 @@ data class RemotePairingPreview(
                 sshPort = draft.sshPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 22,
                 managed = draft.managed,
                 sshOnly = draft.sshOnly,
+                installLatest = draft.installLatest,
                 remoteDshPort = draft.remoteDshPort.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 3080
             )
         }
@@ -480,6 +489,7 @@ class RemoteHostWizard(
             } else {
                 it.copy(
                     method = method,
+                    draft = it.draft.copy(installLatest = false),
                     fieldErrors = it.fieldErrors - RemoteWizardField.METHOD,
                     pairingAcknowledged = false
                 )
@@ -515,7 +525,13 @@ class RemoteHostWizard(
     fun updateDraft(transform: (RemoteHostDraft) -> RemoteHostDraft) {
         _state.update {
             it.copy(
-                draft = transform(it.draft),
+                // 安装选择只对当前目标和 SSH 用户有效。切换目标后必须重新选择。
+                draft = transform(it.draft).let { next ->
+                    val old = it.draft
+                    if (next.managed && !next.sshOnly && next.host == old.host && next.user == old.user &&
+                        next.sshPort == old.sshPort && next.relayUri == old.relayUri
+                    ) next else next.copy(installLatest = false)
+                },
                 fieldErrors = emptyMap(),
                 pairingAcknowledged = false
             )
@@ -533,6 +549,7 @@ class RemoteHostWizard(
         _state.update { current ->
             current.copy(
                 draft = current.draft.copy(
+                    installLatest = current.draft.installLatest && current.draft.relayUri == value,
                     relayUri = value,
                     pairingCode = parsed?.let(RemotePairingCode::of).orEmpty()
                 ),
@@ -596,7 +613,7 @@ class RemoteHostWizard(
             }
             _state.update {
                 it.copy(
-                    draft = it.draft.copy(relayUri = raw, pairingCode = ""),
+                    draft = it.draft.copy(installLatest = false, relayUri = raw, pairingCode = ""),
                     fieldErrors = it.fieldErrors + (
                         RemoteWizardField.RELAY_LINK to
                             "剪贴板里的配对链接无法解析：$reason；请重新复制电脑上的完整链接，或手动粘贴"
@@ -644,6 +661,7 @@ class RemoteHostWizard(
         _state.update {
             it.copy(
                 draft = it.draft.copy(
+                    installLatest = false,
                     relayUri = raw,
                     pairingCode = RemotePairingCode.of(parsed)
                 ),
@@ -668,7 +686,7 @@ class RemoteHostWizard(
         val parsed = RemoteRelayPairing.parse(pending).getOrNull() ?: return false
         _state.update {
             it.copy(
-                draft = it.draft.copy(relayUri = pending, pairingCode = RemotePairingCode.of(parsed)),
+                draft = it.draft.copy(installLatest = false, relayUri = pending, pairingCode = RemotePairingCode.of(parsed)),
                 fieldErrors = it.fieldErrors -
                     RemoteWizardField.RELAY_LINK - RemoteWizardField.PAIRING_CODE,
                 pairingAcknowledged = false,
@@ -872,7 +890,7 @@ class RemoteHostWizard(
             current.copy(
                 stage = stage,
                 completedStages = current.completedStages +
-                    RemoteConnectionStage.forMode(current.draft.sshOnly).filter { it.order < stage.order }
+                    RemoteConnectionStage.forMode(current.draft.sshOnly, current.draft.installLatest).filter { it.order < stage.order }
             )
         }
     }
@@ -921,7 +939,7 @@ class RemoteHostWizard(
                 tested = true,
                 localPort = localPort,
                 stage = RemoteConnectionStage.COMPLETE,
-                completedStages = RemoteConnectionStage.forMode(current.draft.sshOnly).toSet(),
+                completedStages = RemoteConnectionStage.forMode(current.draft.sshOnly, current.draft.installLatest).toSet(),
                 failure = null
             )
         }
@@ -1006,6 +1024,7 @@ class RemoteHostWizard(
             passphrase = draft.passphrase,
             managed = draft.managed,
             sshOnly = draft.sshOnly,
+            installLatest = draft.installLatest,
             remoteDshPort = if (draft.managed || draft.sshOnly) 3080 else draft.remoteDshPort.trim().toIntOrNull() ?: return null,
             token = if (draft.managed || draft.sshOnly) "" else draft.token,
             relay = relay

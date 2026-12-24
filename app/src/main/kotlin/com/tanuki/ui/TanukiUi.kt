@@ -314,7 +314,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
     BackHandler(tab == 4) { settingsBack() }
     val hasRuntimeProgress = fileProgressHost(s, false) == FileProgressHost.RUNTIME
     val progressEntry: @Composable (Modifier) -> Unit = { modifier ->
-        OperationProgressEntry(snapshot = s, transfers = model.transfers,
+        if (tab != 1 || !s.preparingComponents) OperationProgressEntry(snapshot = s, transfers = model.transfers,
             onCancel = { callbacks.command("CANCEL") }, onCancelTransfer = callbacks.cancelTransfer,
             onRetry = { command ->
                 if (command == "OPEN_COMPONENTS") {
@@ -363,7 +363,8 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
             .background(MaterialTheme.colorScheme.background)
             .padding(padding)
             .consumeWindowInsets(padding)
-            .imePadding()
+            // Flutter 保持固定纹理大小，自行避让输入法。其他原生页面仍由 Compose 避让。
+            .then(if (tab == 1) Modifier else Modifier.imePadding())
         Box(Modifier.fillMaxSize()) {
             TanukiPageTransitionHost(
                 target = TanukiPageRoute(tab, settingsSection.takeIf { tab == 4 }),

@@ -25,6 +25,10 @@ class _ModelActions extends StatelessWidget {
     );
     void account() {
       FocusManager.instance.primaryFocus?.unfocus();
+      if (chat.has('relayOnly')) {
+        chat.action('hosts');
+        return;
+      }
       showAccounts(context, chat);
     }
 
@@ -90,10 +94,17 @@ class _ModelActions extends StatelessWidget {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (!compact) ...[
-                              const Icon(Icons.key_rounded, size: 18),
+                              Icon(
+                                chat.has('relayOnly')
+                                    ? Icons.computer_rounded
+                                    : Icons.key_rounded,
+                                size: 18,
+                              ),
                               const SizedBox(width: 6),
                             ],
-                            const Text('登录 / API Key'),
+                            Text(
+                              chat.has('relayOnly') ? '我的电脑' : '登录 / API Key',
+                            ),
                           ],
                         ),
                       ),
@@ -178,7 +189,10 @@ class Composer extends StatelessWidget {
             ('clipboard', Icons.content_paste_outlined, '粘贴剪贴板图片'),
             ('@', Icons.alternate_email_rounded, '引用文件或对话'),
             ('/', Icons.bolt_outlined, '快捷命令'),
-            ('manage', Icons.tune, '模型与会话'),
+            if (chat.has('relayOnly'))
+              ('model', Icons.tune, '切换模型')
+            else
+              ('manage', Icons.tune, '模型与会话'),
           ])
             ListTile(
               leading: Icon(icon),
@@ -242,13 +256,24 @@ class Composer extends StatelessWidget {
               onTap: () => open('approval'),
             ),
           if (todo.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              child: Text(
-                todo,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+            TextButton.icon(
+              onPressed: () => open('progress'),
+              icon: const Icon(Icons.checklist_rounded, size: 18),
+              label: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      todo,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right_rounded, size: 18),
+                ],
               ),
             ),
           if (error.isNotEmpty)

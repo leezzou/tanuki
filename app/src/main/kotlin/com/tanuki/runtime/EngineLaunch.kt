@@ -1,6 +1,7 @@
 package com.tanuki.runtime
 
 import java.io.File
+import kotlinx.coroutines.CancellationException
 
 internal class EngineProbeCleanupFailure(cause: Exception) : Exception("无法停止兼容性检查进程", cause)
 
@@ -25,6 +26,18 @@ internal data class LaunchEnvironment(val api: Int, val target: Int) {
 /** 只在本次请求仍有效、没有发布端点且用户没有停止时允许回退一次。 */
 internal fun permitEngineRetry(mode: EngineLaunchMode, published: Boolean, current: Boolean, cancelled: Boolean) =
     mode != EngineLaunchMode.PROOT && !published && current && !cancelled
+
+/** 自检失败可退回兼容模式，取消和无法确认进程退出的情况必须直接交给上层。 */
+internal suspend fun verifiedAgentMode(
+    preferred: EngineLaunchMode, restriction: String?, probe: suspend () -> Boolean
+): EngineLaunchMode {
+    if (preferred == EngineLaunchMode.PROOT || restriction != null) return EngineLaunchMode.PROOT
+    return try {
+        if (probe()) preferred else EngineLaunchMode.PROOT
+    } catch (e: CancellationException) { throw e }
+    catch (e: EngineProbeCleanupFailure) { throw e }
+    catch (_: Exception) { EngineLaunchMode.PROOT }
+}
 
 /** 三种加载方式共用同一组由宿主生成的参数，不传入 shell，不重写用户文件。 */
 internal data class EngineLaunchPlan(

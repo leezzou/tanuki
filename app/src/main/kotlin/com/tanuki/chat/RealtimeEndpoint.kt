@@ -1,0 +1,48 @@
+package com.tanuki.chat
+
+import java.net.URI
+import org.json.JSONObject
+
+/** 选择列表只含展示字段，不返回密钥、授权头或聊天配置。只允许同一已保存的 HTTPS 服务升级到 WSS。 */
+internal fun realtimeOption(row: Frame): Frame? {
+    if (row["provider"] !in listOf("openai", "magpie")) return null
+    val noAuth = row["noAuth"] == true
+    val custom = (row["baseUrl"] as? String).orEmpty()
+    if (noAuth && custom.isBlank() || !noAuth && row["hasKey"] != true) return null
+    if (row["provider"] == "magpie" && custom.isBlank()) return null
+    val base = if (custom.isEmpty()) "https://api.openai.com/v1" else custom
+    val uri = runCatching { URI(checkedServiceUrl(base)) }.getOrNull() ?: return null
+    if (uri.scheme != "https" || uri.host == null || uri.rawAuthority.endsWith(':')) return null
+    val path = uri.rawPath
+    if (!Regex("(/[a-zA-Z0-9._~-]+)*").matches(path) || path.split('/').any { it == "." || it == ".." }) return null
+    return mapOf("id" to row["id"], "name" to row["name"], "noAuth" to noAuth,
+        "endpoint" to "wss://${uri.rawAuthority}$path/realtime")
+}
+
+internal class RealtimeSelection private constructor(val id: String, val model: String, private val choice: Frame) {
+    companion object {
+        private val validModel = Regex("[a-zA-Z0-9][a-zA-Z0-9_./:+@-]{0,127}")
+        fun read(args: Frame): RealtimeSelection {
+            val id = args["id"] as String
+            val model = args["model"] as String
+            require(id.length in 1..64 && model.matches(validModel))
+            return RealtimeSelection(id, model, args - "model")
+        }
+    }
+
+    /** 授权返回后按原选择重新核查主机、端口、路径及认证方式，防止另一个窗口已更换服务。 */
+    fun authorize(profile: JSONObject): RealtimeCredentials {
+        val key = profile.optString("apiKey").takeIf { !profile.isNull("apiKey") }.orEmpty()
+        val actual = realtimeOption(mapOf(
+            "id" to profile.getString("id"), "name" to profile.getString("name"),
+            "provider" to profile.getString("provider"), "baseUrl" to profile.optString("baseUrl"),
+            "noAuth" to profile.optBoolean("noAuth"), "hasKey" to key.isNotEmpty()
+        ))
+        require(choice == actual && (key.isEmpty() == (choice["noAuth"] == true)))
+        require(key.length <= 4096 && key.all { it.code in 33..126 })
+        return RealtimeCredentials(URI(choice.getValue("endpoint") as String), model, key)
+    }
+}
+
+// 不使用 data class，避免自动生成包含凭据的字符串表示。
+internal class RealtimeCredentials(val target: URI, val model: String, val key: String)

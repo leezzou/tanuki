@@ -18,6 +18,7 @@ class ChatModel extends ChangeNotifier {
     : _dispatch = dispatch ?? channel.invokeMethod<dynamic>;
 
   final input = TextEditingController();
+  final keyboardPixels = ValueNotifier<int>(0);
   final navigator = GlobalKey<NavigatorState>();
   final home = GlobalKey<ScaffoldState>();
   final scaffold = GlobalKey<ScaffoldMessengerState>();
@@ -41,18 +42,46 @@ class ChatModel extends ChangeNotifier {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  int number(String key) => _state[key] as int? ?? 0;
+  int? optionalNumber(String key) => _state[key] as int?;
+  int number(String key) => optionalNumber(key) ?? 0;
   List<Wire> rows(String key) => records(_state[key]);
   String get id => text('id');
   bool get hasFrame => _state.isNotEmpty;
   static const maxLength = 64000;
   bool get tooLong => input.text.length > maxLength;
   final _longDrafts = <String, String>{};
+  // 只保存本页最后一条尚未写入历史的普通提问。队列、插话、附件与命令由宿主管理。
+  ({String prompt, int after})? _unconfirmed;
+  int get _latestMessage => history.fold<int>(-1, (latest, row) {
+    final seq = row['seq'];
+    return row['user'] is bool && seq is int && seq > latest ? seq : latest;
+  });
+
+  bool get canRecover =>
+      _unconfirmed != null &&
+      text('error').isNotEmpty &&
+      !has('sending') &&
+      !has('running') &&
+      input.text != _unconfirmed!.prompt;
+
+  void recoverPrompt() {
+    if (!canRecover) return;
+    final value = _unconfirmed!.prompt;
+    final draft = input.text.isEmpty ? value : '${input.text}\n$value';
+    if (draft.length > maxLength) {
+      message('请先缩短当前草稿，再取回提问');
+      return;
+    }
+    _unconfirmed = null;
+    edit(draft);
+  }
 
   Future<void> attach() async {
     channel.setMethodCallHandler((call) async {
       if (call.method == 'state') {
         apply(Wire.from(call.arguments as Map));
+      } else if (call.method == 'keyboardPixels' && !_disposed) {
+        keyboardPixels.value = call.arguments as int;
       } else if (call.method == 'back') {
         return await navigator.currentState?.maybePop() ?? false;
       }
@@ -63,9 +92,14 @@ class ChatModel extends ChangeNotifier {
 
   void apply(Wire delta) {
     if (_disposed) return;
+    if (delta.containsKey('host') && text('host') != delta['host'] ||
+        delta.containsKey('remote') && has('remote') != delta['remote']) {
+      _unconfirmed = null;
+    }
     if (delta.containsKey('id') && id != (delta['id'] ?? '')) {
       if (id.isNotEmpty)
         navigator.currentState?.popUntil((route) => route.isFirst);
+      _unconfirmed = null;
       _state.clear();
       history = const [];
       _edit = 0;
@@ -75,6 +109,9 @@ class ChatModel extends ChangeNotifier {
     if (delta.containsKey('sessions')) sessions = records(delta['sessions']);
     if (delta.containsKey('history')) {
       history = records(delta['history']);
+      if (_unconfirmed != null && _latestMessage > _unconfirmed!.after) {
+        _unconfirmed = null;
+      }
       revision++;
     }
     if (delta.containsKey('draft') && number('edit') >= _edit) {
@@ -133,7 +170,22 @@ class ChatModel extends ChangeNotifier {
 
   Future<bool> tryAction(String method, Wire args) async {
     try {
-      if (method == 'send' && tooLong) return false;
+      if (method == 'send') {
+        if (tooLong) return false;
+        final prompt = args['text'];
+        _unconfirmed =
+            !has('cli') &&
+                id.isNotEmpty &&
+                prompt is String &&
+                prompt.trim().isNotEmpty &&
+                !prompt.trimLeft().startsWith('/') &&
+                args['steer'] != true &&
+                !has('sending') &&
+                !has('running') &&
+                rows('attachments').isEmpty
+            ? (prompt: prompt, after: _latestMessage)
+            : null;
+      }
       await query(method, args);
       if (method == 'closeAgent') _longDrafts.remove(args['target']);
       return true;
@@ -154,7 +206,9 @@ class ChatModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _unconfirmed = null;
     input.dispose();
+    keyboardPixels.dispose();
     super.dispose();
   }
 }

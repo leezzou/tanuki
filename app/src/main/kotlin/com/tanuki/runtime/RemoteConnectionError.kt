@@ -3,23 +3,31 @@ package com.tanuki.runtime
 /**
  * 远程连接的分阶段进度。
  *
- * 顺序固定为 TCP -> SSH 握手 -> 用户认证 -> 端口转发 -> DSH 探测 -> 完成；
+ * SSH 认证后按模式检查环境、准备托管服务或直接建立转发。
  * UI 只按这个顺序展示，失败时停在对应阶段，避免把“连接失败”混成一句话。
  */
 enum class RemoteConnectionStage(val label: String, val order: Int) {
     TCP("TCP 连接", 0),
     SSH_HANDSHAKE("SSH 握手", 1),
     AUTHENTICATION("用户认证", 2),
-    PORT_FORWARD("端口转发", 3),
-    DSH_PROBE("DSH 探测", 4),
-    COMPLETE("完成", 5);
+    MANAGED_CHECK("检查 Node.js 和 npm", 3),
+    MANAGED_RESOLVE("检查 DSH 最新版", 4),
+    MANAGED_INSTALL("安装 DSH", 5),
+    MANAGED_START("启动托管 DSH", 6),
+    PORT_FORWARD("端口转发", 7),
+    DSH_PROBE("DSH 探测", 8),
+    COMPLETE("完成", 9);
 
     companion object {
         /** 测试连接需要展示的五个阶段；完成态单独展示。 */
-        val testStages: List<RemoteConnectionStage> = entries.filter { it != COMPLETE }
+        val testStages: List<RemoteConnectionStage> = listOf(TCP, SSH_HANDSHAKE, AUTHENTICATION, PORT_FORWARD, DSH_PROBE)
         private val sshStages = testStages.takeWhile { it.order <= AUTHENTICATION.order }
 
-        fun forMode(sshOnly: Boolean) = if (sshOnly) sshStages else testStages
+        fun forMode(sshOnly: Boolean, checkLatest: Boolean = false) = when {
+            sshOnly -> sshStages
+            checkLatest -> sshStages + MANAGED_CHECK
+            else -> testStages
+        }
     }
 }
 
@@ -140,10 +148,11 @@ object RemoteConnectionErrors {
             val message = error.message.orEmpty()
             if (message.startsWith("托管 DSH")) {
                 return RemoteFailureInfo(
-                    stage = RemoteConnectionStage.DSH_PROBE,
+                    stage = stage?.takeIf { it in RemoteConnectionStage.MANAGED_CHECK..RemoteConnectionStage.MANAGED_START }
+                        ?: RemoteConnectionStage.DSH_PROBE,
                     kind = RemoteFailureKind.DSH_PROBE,
                     reason = message,
-                    suggestion = "也可选择连接已有实例，手动填写远程 DSH 端口"
+                    suggestion = "处理后重试，或返回选择已有 DSH"
                 )
             }
             if (message.contains("DSH")) {
@@ -249,6 +258,8 @@ object RemoteConnectionErrors {
             RemoteConnectionStage.SSH_HANDSHAKE -> RemoteFailureKind.SSH_HANDSHAKE
             RemoteConnectionStage.AUTHENTICATION -> RemoteFailureKind.AUTHENTICATION
             RemoteConnectionStage.PORT_FORWARD -> RemoteFailureKind.PORT_FORWARD
+            RemoteConnectionStage.MANAGED_CHECK, RemoteConnectionStage.MANAGED_RESOLVE,
+            RemoteConnectionStage.MANAGED_INSTALL, RemoteConnectionStage.MANAGED_START,
             RemoteConnectionStage.DSH_PROBE -> RemoteFailureKind.DSH_PROBE
             RemoteConnectionStage.COMPLETE -> RemoteFailureKind.UNKNOWN
         }
@@ -261,6 +272,9 @@ object RemoteConnectionErrors {
                 "核对用户名与密码/私钥；确认远程账号允许 SSH 登录，私钥已加入 authorized_keys"
             RemoteConnectionStage.PORT_FORWARD ->
                 "确认远程 DSH 监听 127.0.0.1:<远程 DSH 端口>，且 sshd 允许 TCP 转发"
+            RemoteConnectionStage.MANAGED_CHECK, RemoteConnectionStage.MANAGED_RESOLVE,
+            RemoteConnectionStage.MANAGED_INSTALL, RemoteConnectionStage.MANAGED_START ->
+                "检查电脑的 Node.js、npm、可用空间及到 npm 官方仓库的网络后重试"
             RemoteConnectionStage.DSH_PROBE ->
                 "确认远程 DSH 已启动并监听配置的端口；必要时在远程主机查看 DSH 日志"
             RemoteConnectionStage.COMPLETE ->

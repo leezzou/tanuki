@@ -87,6 +87,7 @@ class DshNativeComposerBindingTest {
             fixture.source.emit("A", DshLiveEvent.Running(false))
             val idle = fixture.awaitComposer { !it.generationRunning }
             assertTrue(fixture.native.state.value.runningConfirmationVersion > version)
+            assertEquals("发送不能换掉正在等空闲确认的订阅", 1, fixture.source.connections.get())
             assertFalse(idle.stopping)
         } finally {
             fixture.close()
@@ -226,7 +227,8 @@ class DshNativeComposerBindingTest {
             }),
             drafts = MemoryDshDraftStore(),
             scope = scope,
-            onSent = { native.select(it, force = true) },
+            // 与主界面、远程会话一致。强制换订阅可能令旧收集者取走紧随发送回执的 idle。
+            onSent = native::onPromptAccepted,
             runningStaleTimeoutMillis = staleTimeoutMillis
         )
 
@@ -246,6 +248,7 @@ class DshNativeComposerBindingTest {
     }
 
     private class Source(initiallyRunning: Boolean) : DshChatSource {
+        val connections = java.util.concurrent.atomic.AtomicInteger()
         private val events = mapOf(
             "A" to Channel<DshLiveEvent>(Channel.UNLIMITED),
             "B" to Channel<DshLiveEvent>(Channel.UNLIMITED)
@@ -263,6 +266,7 @@ class DshNativeComposerBindingTest {
         override suspend fun send(sessionId: String, text: String): Result<Unit> = Result.success(Unit)
         override suspend fun cancel(sessionId: String): Result<Unit> = Result.success(Unit)
         override fun live(sessionId: String): Flow<DshLiveEvent> = flow {
+            connections.incrementAndGet()
             for (event in events.getValue(sessionId)) emit(event)
         }
 

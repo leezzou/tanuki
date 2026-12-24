@@ -1,5 +1,24 @@
 # 测试现状
 
+## 豆芽 0.1.27 原生对话与远程协作（2026-12-24）
+
+基线 c32b110df2301c9f4a2a351b164f925997fb56ef，见[交接](handoffs/20261224-1020-native-workflows.md)。Android 设备验证使用 Pixel_7_API_34_arm64 的隔离测试副本 emulator-5582。Android 14、ARM64、用户 0，测试包为 com.tanuki.modern.rewrite.workspacecheck。仅使用合成账号、指定网关和测试工作区。
+
+- Flutter 3.50.4 的脚本格式检查、分析和 147 项测试通过。覆盖账户与多模型渠道、会话过滤、回复分支与重答、查看进度和改动、权限确认、终端回看与快捷输入、并行分工、语音入口、窄屏和引导内的准备进度。
+- 使用 JDK 17、Gradle 8.13 和本地仓库镜像执行 `./gradlew --offline --max-workers=2 -I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.27 -PtanukiVersionCode=32 :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug --continue`。调试包与仪器包构建通过，1,673 项 JVM 全部通过，无跳过。lint 没有错误，保留 126 条警告和 2 条提示。首次运行时 DshNativeComposerBindingTest 缺少受理回调，补齐后重跑。
+- 最终调试包重跑 21 项设备用例及 3 组程序握手均通过。手动开合键盘三次，录屏在 540 × 1200 下采样 166 帧，标题上下沿始终在第 82 至 119 行，回复文字在第 251 至 266 或 267 行。PTY 的 stty size 返回 18 行 50 列，输出 250 行后回看，键盘弹出前后的首行均为 187。退出状态为 0。上述结果限于这台模拟器和所测页面。
+- 另在只读会话要求运行 pwd。官方 DSH 提示 SANDBOX_UNAVAILABLE，设备没有可用的 bubblewrap 或 Landlock。手动拒绝提升权限的请求后没有执行该命令。模型给出的路径不能作为命令执行成功的凭据。等待审批期间曾出现回复长时间没有更新的提示，需复核它在审批完成后的状态。
+- 执行 `node --test scripts/test-direct.mjs scripts/test-session-publish.mjs scripts/test-dsh-path-cache.mjs`，Direct 8 项、提交行为 2 项及启动缓存 10 种场景通过。主要检查官方清单搜索边界、同名冲突、迁移文件和符号链接拒绝。用隔离目录在 Node 24.24 下加载官方 DSH，复现并修正 Direct 的 agent-preset/invalid。
+- 早期候选在模拟器上能启动 DSH 且能保存渠道，但首次提问在会话落盘阶段因 EXDEV 失败。定位到 Android 内核拒绝硬链接，改用同目录的排他重命名，增加首次写入和冲突检查。随后发现 Direct 单独缺失官方预设清单的查找路径，增加仅对当前引擎生效的定位处理。错误只显示预定义分类，提问未进入历史时可取回。
+- `node --test scripts/test-cli-setup.mjs scripts/test-managed-remote.mjs` 通过 44 项。macOS ARM64 上使用隔离 HOME、合成密钥和仅允许本地服务的运行环境，实测 Pi 1.11.0 与 OpenCode 1.19.6。OpenAI、Anthropic、Google 三种协议共 12 个请求、6 次接续和 6 次拒绝跳转。
+- 调用安装入口 `OfficialCliTest#addMissingProgram` 分别安装和复查 Pi、OpenCode。已有 Codex、Qwen Code。对四个程序执行 `LocalEnginesTest#installedAgentHandshake`，按 tawcroot、Direct 和 PRoot 分别核对实际启动方式及握手。通过 `OfficialCliTest#localGatewayTurn` 使用反向端口转发，4 个程序 × 3 种方式均通过本机 3425 网关得到指定文本 DOUYA_OK。只要求回复合成文本，不要求工具调用。四个 CLI 之外的其他厂商没有在本轮模拟器上验证真实模型。
+- `ModelChannelDeviceTest#localDshGatewayTurn` 会启动真实 DSH，建会话、应用合成渠道、选择只读、通过指定模型请求 DOUYA_CHAT_OK，核对消息再创建分支。关闭服务后，以同一份独立数据目录在另一种引擎重启并回读原会话和分支。tawcroot → Direct、Direct → PRoot、PRoot → tawcroot 三组通过。通过 Android 界面另行选择只读、发送指定问题，看到 DOUYA_OK，查看用量、创建分支并打开轨迹。全程未使用真实密钥。
+- 设备回归首轮 21 项中 20 项通过。`RuntimeProbeTest#ubuntuRunsWithApplicationIdentity` 因可用空间约 1.2 GiB，被安装检查拦截。区分已校验 Ubuntu 与初次解包之后，原环境重跑 21 项通过。另重跑三组四程序握手通过。覆盖登录 Intent、设备码、加密归档、渠道、文件扩展、Flutter 会话、Ubuntu 身份和超时、引擎自检、PTY、同步子进程、DSH 启动、配对库和合成二维码。两次常规模型请求与前述矩阵有重叠，不按额外程序计算。
+- 通过实际 JSch 客户端和临时本机 SSH 服务，将托管脚本传入隔离用户目录。测试连接只读，真实连接从官方 npm 获取 latest，安装并启动，复用同一代次，再按代次停止。一次单独 npm 预检遇到网络超时，后续重试与 SSH 链路通过。未接入用户的电脑或生产服务器。
+- DSH Remote 采用官方协议库和合成双方互通。独立 JVM 套件 20 项中含 6 项跨实现互通，验证 v1/v3、请求匹配、心跳、分片、拒绝、列表、历史、跟随、提示、取消和审批。Android 端使用合成码与临时库测解码和 Keystore。未在真实公网服务器上登录、扫码、验证跨网络弱网和 WebRTC。
+- Kotlin 分支逻辑连接实际 @deepseek-ai/dsh 0.3.0-rc.4 的 SessionController 与合成内存会话。普通回答和带两条继承队列的历史回答均可创建独立分支，原会话未修改，仅清理子分支的已核对队列。
+- 语音使用合成事件与内存音频设备，覆盖协议协商、收发并行、打断与截断、静音和断连释放。未使用真实麦克风、外部付费语音服务、真实账号或真机。本轮用已缓存的基础组件、在线软件源和 npm latest 在模拟器中走完本机准备，显示 Ubuntu 24.04.5、Node 24.24.0、DSH 0.3.0-rc.4。未完成无缓存的全新安装、浏览器新内核复验、真机键盘帧率与长时间后台测试。
+
 ## 豆芽 0.1.26 修订（2026-12-23 至 24）
 
 基线 a5b6130495879b1c038012f3b07e93dd7650e0ab，见[交接](handoffs/20261223-2011-first-model.md)。此前 0.1.25 的发布后补测已完成，发布 APK 覆盖旧版，在模拟器上实测引导、选择 Magpie 网关、分配给 Codex 和 Qwen Code、为两个 Agent 选择不同模型并从关联图读回。0.1.25 的开发验证包 18 项设备测试、1,594 项 JVM 测试、lint 与三组 GitHub 检查均通过。

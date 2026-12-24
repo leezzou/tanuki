@@ -2,9 +2,10 @@
 // Copyright (c) 2026 yetone. MIT，许可全文见 APK 的 assets/licenses/Magpie-MIT.txt。
 part of 'main.dart';
 
-/// 切换的是同一份渠道配置的展示方式。只有保存过渠道时才出现。
-class _BindingViews extends StatelessWidget {
-  const _BindingViews(this.selected, this.onChange);
+/// 渠道分配和会话详情共用分段切换，按实际选项数计算滑块宽度。
+class _ViewSwitch extends StatelessWidget {
+  const _ViewSwitch(this.labels, this.selected, this.onChange);
+  final List<String> labels;
   final int selected;
   final ValueChanged<int> onChange;
   @override
@@ -14,7 +15,6 @@ class _BindingViews extends StatelessWidget {
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 220);
-    const labels = ['按渠道', '按 Agent'];
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: DecoratedBox(
@@ -30,9 +30,12 @@ class _BindingViews extends StatelessWidget {
                 child: AnimatedAlign(
                   duration: motion,
                   curve: const Cubic(.2, .8, .2, 1),
-                  alignment: AlignmentDirectional(selected * 2.0 - 1, 0),
+                  alignment: AlignmentDirectional(
+                    selected * 2.0 / (labels.length - 1) - 1,
+                    0,
+                  ),
                   child: FractionallySizedBox(
-                    widthFactor: .5,
+                    widthFactor: 1 / labels.length,
                     heightFactor: 1,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -97,10 +100,7 @@ class _AgentBindings extends StatelessWidget {
         ) ??
         false))
       return false;
-    if ((p['baseUrl'] as String? ?? '').isEmpty) return true;
-    return program != 'PI' &&
-        (program != 'GOOSE' ||
-            {'openai', 'anthropic', 'magpie'}.contains(kind));
+    return _supportsEndpoint(program, kind, p['baseUrl'] as String? ?? '');
   }).toList();
 
   Future<void> _choose(

@@ -34,6 +34,15 @@ import java.nio.file.FileVisitResult
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
+/** 缺少已校验的基础镜像时才预留整套解包空间。已装环境仍须保留工作区的磁盘余量。 */
+internal fun requireUbuntuSpace(free: Long, verified: Boolean) {
+    if (!verified) {
+        check(free >= 1536L * 1024 * 1024) { "至少需要 1.5GB 可用空间，建议预留 4GB" }
+    } else {
+        check(free > WorkspaceCapacity.DISK_RESERVE) { "设备剩余空间不足 64 MiB，请先清理存储" }
+    }
+}
+
 class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) {
     val paths = Paths(context)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -275,7 +284,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             checkReady()
             // 仅外部 Agent 不需要安装 DSH。在环境锁内核对基础组件的磁盘标记。
             check(components.baseReady()) { "请先准备 Ubuntu 和 Node.js" }
-        }, spawn = { launcher.spawnAgent(args, setup) })
+        }, spawn = { launcher.spawnSelectedAgent(args, setup) })
     }
 
     /** 变更环境的调用方在 mutation 内检查，禁止锁外检查后再异步替换组件。 */
@@ -513,12 +522,17 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
         phase("设备检查", EnvironmentState.CHECKING)
         check(Build.SUPPORTED_ABIS.contains("arm64-v8a")) { "第一版仅支持 ARM64：${Build.SUPPORTED_ABIS.toList()}" }
-        check(paths.base.usableSpace >= 1536L * 1024 * 1024) { "至少需要 1.5GB 可用空间，建议预留 4GB" }
         event(deviceInfo())
-        if (File(paths.root, ".base-verified").exists()) {
-            check(components.installedUbuntuVersion()!=null) { "Ubuntu 镜像校验记录未知，已保留环境；请使用组件重新安装入口" }
+        val marker = File(paths.root, ".base-verified")
+        val usableSpace = paths.base.usableSpace
+        if (Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            check(Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS) && components.installedUbuntuVersion()!=null) {
+                "Ubuntu 镜像校验记录未知，已保留环境；请使用组件重新安装入口"
+            }
+            requireUbuntuSpace(usableSpace, verified = true)
             return
         }
+        requireUbuntuSpace(usableSpace, verified = false)
         if (File(paths.root, ".base-uncommitted").exists()) { finishBase(); return }
         val artifact=components.selected(RuntimeComponent.UBUNTU)
         phase("Ubuntu ${artifact.version} 下载", EnvironmentState.DOWNLOADING)

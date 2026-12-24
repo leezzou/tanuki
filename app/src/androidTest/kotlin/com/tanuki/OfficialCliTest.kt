@@ -65,18 +65,45 @@ class OfficialCliTest {
         assertTrue(archive.load().isEmpty())
     }
 
+    /** 仅给显式指定的隔离模拟器安装缺失的测试 CLI，复用用户在界面点击安装时的通道。 */
+    @Test fun addMissingProgram(): Unit = runBlocking(Dispatchers.IO) {
+        isolated()
+        assumeTrue(args.containsKey("prepareMissing"))
+        val program = AgentProgram.valueOf(requireNotNull(args.getString("prepareMissing")))
+        require(program in setOf(AgentProgram.PI, AgentProgram.OPENCODE))
+        suspend fun setup(install: Boolean) = withTimeout(660_000L) {
+            runtime.openAgentSetup(program, install, null).use { pipe ->
+                val cancel = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try { awaitCancellation() } finally { pipe.close() }
+                }
+                try { readSetup(pipe.input) {} } finally { cancel.cancel() }
+            }
+        }
+        when (val current = setup(false)) {
+            "INSTALLED", "AVAILABLE" -> return@runBlocking
+            "MISSING" -> {
+                assertEquals("INSTALLED", setup(true))
+                assertEquals("INSTALLED", setup(false))
+            }
+            else -> error(current)
+        }
+    }
+
     @Test fun localGatewayTurn(): Unit = runBlocking(Dispatchers.IO) {
         isolated()
         assumeTrue(args.containsKey("gatewayAgent"))
         val agent = AgentProgram.valueOf(requireNotNull(args.getString("gatewayAgent")))
-        check(agent == AgentProgram.QWEN || agent == AgentProgram.CODEX)
+        check(agent in setOf(AgentProgram.QWEN, AgentProgram.CODEX, AgentProgram.PI, AgentProgram.OPENCODE))
         val config = JSONObject().put("provider", "openai").put("baseUrl", "http://127.0.0.1:3425/v1")
             .put("noAuth", true).put("model", "deepseek/deepseek-flash")
         assertTrue(config.getString("model") in ModelChannel.models(config))
         val request = AgentSetupRequest.launch(context, agent)
         val leases = LocalAgentLeases(Mutex(), this) {}
         withTimeout(150000L) {
-            leases.open({}, { runtime.launcher.spawnAgent(agent.argv, request) }).use { pipe ->
+            val mode = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.PROOT
+            var selected = EngineLaunchMode.PROOT
+            leases.open({}, { runtime.launcher.spawnSelectedAgent(agent.argv, request, mode) { selected = it } }).use { pipe ->
+                assertEquals(mode, selected)
                 var text = ""
                 val done = CompletableDeferred<Boolean>()
                 lateinit var session: CliSession

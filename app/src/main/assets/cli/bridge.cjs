@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {spawn} = require('node:child_process');
 const {randomUUID} = require('node:crypto');
+const http = require('node:http');
+const https = require('node:https');
 const commands = {
   CODEX:'codex', CLAUDE:'claude', GEMINI:'gemini', OPENCODE:'opencode',
   ANTIGRAVITY:'agy', QWEN:'qwen', GOOSE:'goose', PI:'pi', CUSTOM:'douya-agent'
@@ -89,15 +91,17 @@ function init(frame) {
     trimHistory();
   }
   binary = findBinary();
-  const result = {model,apiKey,baseUrl,provider,noAuth};
+  const profileRevision = frame.profileRevision ?? '';
+  check(typeof profileRevision === 'string' && profileRevision.length <= 256 && !/[\x00-\x1f\x7f]/.test(profileRevision));
+  const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision};
   environment(result);
   config = result;
   send({type:'ready'});
 }
 
-function isolatedHome(baseUrl,provider) {
+function isolatedHome(baseUrl,provider,scope) {
   // 自定义端点使用隔离的配置和会话目录。目录名不含凭据，不复制默认账号的令牌或设置。
-  const id = require('node:crypto').createHash('sha256').update(JSON.stringify([program,provider,baseUrl])).digest('hex');
+  const id = require('node:crypto').createHash('sha256').update(JSON.stringify([program,provider,baseUrl,...scope])).digest('hex');
   let dir = fs.realpathSync(process.env.HOME);
   for (const part of ['.local','share','douya-cli','profiles',id]) {
     dir = path.join(dir,part);
@@ -128,7 +132,36 @@ function sdkRoot(baseUrl,version) {
   return new URL(base).pathname.endsWith(version) ? base.slice(0,-version.length) : base;
 }
 
-function environment({model,apiKey,baseUrl,provider,noAuth}) {
+// Pi 用自己的 SDK 追加 /v1/messages，OpenCode 只追加 /messages。两者的 Google 地址都含版本。
+function gatewayProfile(env,{model,apiKey,provider,baseUrl},turn) {
+  check(Object.hasOwn(providerKeys,provider) && apiKey);
+  check(/^[a-zA-Z0-9][a-zA-Z0-9_:./+@-]{0,179}$/.test(model) &&
+    model.split('/').every(part => part && part !== '.' && part !== '..'));
+  if (!turn) return;
+  // CLI 只拿到当轮回环令牌。文件、进程环境和命令行均不含渠道密钥。
+  env.DOUYA_GATEWAY_KEY = turn.token;
+  env.NO_PROXY = env.no_proxy = '127.0.0.1';
+  baseUrl = turn.origin + new URL(baseUrl).pathname.replace(/\/+$/,'');
+  const google = provider === 'google', anthropic = provider === 'anthropic';
+  const root = google ? sdkRoot(baseUrl,'/v1beta')+'/v1beta'
+    : anthropic ? sdkRoot(baseUrl,'/v1')+(program === 'PI' ? '' : '/v1') : baseUrl;
+  if (program === 'PI') {
+    const api = google ? 'google-generative-ai' : anthropic ? 'anthropic-messages' : 'openai-completions';
+    return {providers:{douya:{api,baseUrl:root,apiKey:'$DOUYA_GATEWAY_KEY',models:[{id:model}]}}};
+  }
+  const npm = '@ai-sdk/'+(google ? 'google' : anthropic ? 'anthropic' : 'openai-compatible');
+  // OpenCode 把带斜线的 Google 模型当成完整资源路径。普通模型名仍应位于 /models/ 下。
+  const id = google && !/^(models|tunedModels)\//.test(model) ? 'models/'+model : model;
+  const route = 'douya/selected';
+  env.OPENCODE_DISABLE_AUTOUPDATE = env.OPENCODE_DISABLE_MODELS_FETCH = '1';
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+    enabled_providers:['douya'],model:route,small_model:route,
+    provider:{douya:{npm,env:['DOUYA_GATEWAY_KEY'],options:{baseURL:root},models:{selected:{id,name:model}}}}
+  });
+}
+
+function environment(settings,turn) {
+  const {model,apiKey,baseUrl,provider,noAuth,profileRevision} = settings;
   // 只继承运行所需变量，避免宿主或其他工具的模型凭据混入当前命令。
   const env = {LANG:'C.UTF-8',NO_COLOR:'1'};
   for (const k of ['HOME','PATH','TMPDIR','USER','LOGNAME','SHELL','TERM','LANG','LC_ALL','TZ',
@@ -137,8 +170,10 @@ function environment({model,apiKey,baseUrl,provider,noAuth}) {
     if (process.env[k]) env[k] = process.env[k];
   }
   const set = (k,v) => { if (v) env[k] = v; };
-  if (baseUrl) {
-    env.HOME = isolatedHome(baseUrl,provider);
+  const separate = (program === 'PI' || program === 'OPENCODE') && apiKey;
+  if (separate && program === 'OPENCODE') env.OPENCODE_DISABLE_PROJECT_CONFIG = env.OPENCODE_PURE = '1';
+  if (baseUrl || separate) {
+    env.HOME = isolatedHome(baseUrl,provider,separate ? [profileRevision,model] : []);
     for (const k of Object.keys(env)) if (k.startsWith('XDG_')) delete env[k];
   }
   switch (program) {
@@ -174,20 +209,24 @@ function environment({model,apiKey,baseUrl,provider,noAuth}) {
     case 'GOOSE':
     case 'PI':
     case 'OPENCODE': {
+      if (baseUrl && program !== 'GOOSE') {
+        const profile = gatewayProfile(env,settings,turn);
+        if (program === 'PI' && turn) {
+          // Pi 仅支持文件形式的自定义目录。临时目录只含变量引用，会话另存供同一渠道恢复。
+          turn.temp = fs.mkdtempSync(path.join(env.HOME,'pi-turn-'));
+          env.PI_CODING_AGENT_DIR = turn.temp;
+          env.PI_CODING_AGENT_SESSION_DIR = path.join(env.HOME,'sessions');
+          fs.writeFileSync(path.join(turn.temp,'models.json'),JSON.stringify(profile),{flag:'wx',mode:0o600});
+        }
+        break;
+      }
       const p = provider || (program === 'OPENCODE' && model.includes('/') ? model.split('/')[0] : 'openai');
       if (apiKey) {
         check(Object.hasOwn(providerKeys,p));
         set(providerKeys[p],apiKey);
         if (p === 'google' && program === 'OPENCODE') set('GOOGLE_GENERATIVE_AI_API_KEY',apiKey);
       }
-      if (program === 'OPENCODE') {
-        if (baseUrl) {
-          // OpenCode 的这两类客户端直接补请求名，版本要与目录查询保持一致。
-          const version = p === 'anthropic' ? '/v1' : p === 'google' ? '/v1beta' : '';
-          const baseURL = version ? sdkRoot(baseUrl,version)+version : baseUrl;
-          env.OPENCODE_CONFIG_CONTENT = JSON.stringify({provider:{[p]:{options:{baseURL}}}});
-        }
-      } else if (program === 'GOOSE') {
+      if (program === 'GOOSE') {
         env.GOOSE_MODE = 'approve';
         if (provider || apiKey) env.GOOSE_PROVIDER = p;
         set('GOOSE_MODEL',model);
@@ -195,9 +234,6 @@ function environment({model,apiKey,baseUrl,provider,noAuth}) {
           check(['anthropic','openai'].includes(p));
           set(p.toUpperCase() + '_HOST',sdkRoot(baseUrl,'/v1'));
         }
-      } else {
-        // Pi 的自定义模型配置需写入磁盘。这里仅使用内建 provider 和环境变量。
-        check(!baseUrl);
       }
       break;
     }
@@ -227,7 +263,7 @@ function trimHistory() {
 }
 
 function invocation(text) {
-  const {model,apiKey,provider} = config;
+  const {model,apiKey,provider,baseUrl} = config;
   const modelArgs = model ? ['--model',model] : [];
   const resume = sessionId ? ['--resume',sessionId] : [];
   // 没有独立恢复标识时，只回填当前宿主会话提供的上下文，绝不使用“继续最近会话”。
@@ -253,8 +289,11 @@ function invocation(text) {
       break;
     case 'OPENCODE':
       args = ['run','--format','json'];
-      // 如 OpenRouter 的模型本身含厂商前缀，仍需保留用户指定的渠道。
-      if (model) args.push('--model',provider && !model.startsWith(provider+'/') ? provider+'/'+model : model);
+      if (baseUrl) {
+        // 别名绑定完整的 API 模型 ID。明确提供会话标题，避免后台调用模型生成标题。
+        args.push('--model','douya/selected');
+        if (!sessionId) args.push('--title','豆芽');
+      } else if (model) args.push('--model',provider && !model.startsWith(provider+'/') ? provider+'/'+model : model);
       if (sessionId) args.push('--session',sessionId);
       break;
     case 'ANTIGRAVITY':
@@ -272,7 +311,9 @@ function invocation(text) {
       // 非交互模式没有工具审批入口，禁用会直接执行的内置工具。
       id = sessionId || randomUUID();
       args = ['--print','--mode','json','--no-tools','--session-id',id,...modelArgs];
-      if (model && (provider || apiKey)) args.push('--provider',provider || 'openai');
+      if (apiKey) args.push('--offline','--no-approve','--no-extensions');
+      if (baseUrl) args.push('--provider','douya');
+      else if (model && (provider || apiKey)) args.push('--provider',provider || 'openai');
       break;
     case 'CUSTOM':
       args = [];
@@ -395,6 +436,7 @@ function consume(turn,chunk,last = false) {
 function stop(turn) {
   if (!turn || turn.stopping) return;
   turn.stopping = true;
+  if (!turn.child) return finish(turn,1);
   function kill(signal) {
     if (!turn.child.pid) return;
     try { process.kill(-turn.child.pid,signal); }
@@ -408,8 +450,19 @@ function stop(turn) {
   },1500);
 }
 
+function cleanup(turn) {
+  if (turn.server) {
+    turn.server.close();
+    turn.server.closeAllConnections();
+  }
+  if (!turn.temp) return;
+  try { fs.rmSync(turn.temp,{recursive:true,force:true}); }
+  catch { turn.failed = true; }
+}
+
 function finish(turn,code) {
   if (active !== turn) return;
+  cleanup(turn);
   clearTimeout(turn.timer);
   active = undefined;
   if (closing) return;
@@ -429,11 +482,73 @@ function finish(turn,code) {
   send({type:'done'});
 }
 
+// 部分 SDK 会将非标准鉴权头跟随 307 转给其他服务。只允许本轮 CLI 请求固定推理路径，
+// 由桥补充真实密钥并流式转发。永不跟随重定向，也不转交 Cookie、Location 或诊断正文。
+function forward(turn,req,res) {
+  const {provider,model,baseUrl,noAuth,apiKey} = config;
+  const google = provider === 'google', anthropic = provider === 'anthropic';
+  const header = google ? 'x-goog-api-key' : anthropic ? 'x-api-key' : 'authorization';
+  const prefix = google || anthropic ? '' : 'Bearer ';
+  const fail = () => {
+    if (res.destroyed || res.writableEnded) return;
+    req.resume();
+    if (res.headersSent) return res.destroy();
+    res.writeHead(400,{'content-type':'application/json'}).end('{"error":{"message":"Channel unavailable"}}');
+  };
+  if (active !== turn || turn.stopping || req.method !== 'POST' || req.headers[header] !== prefix+turn.token) return fail();
+  const googleId = /^(models|tunedModels)\//.test(model) ? model : 'models/'+model;
+  const endpoint = google ? sdkRoot(baseUrl,'/v1beta')+'/v1beta/'+googleId+':streamGenerateContent'
+    : anthropic ? sdkRoot(baseUrl,'/v1')+'/v1/messages' : baseUrl.replace(/\/+$/,'')+'/chat/completions';
+  const target = new URL(endpoint);
+  if (google) target.search = '?alt=sse';
+  if (anthropic && req.url.endsWith('?beta=true')) target.search = '?beta=true';
+  if (req.url !== target.pathname+target.search) return fail();
+  const headers = {'content-type':'application/json',accept:'text/event-stream'};
+  if (!noAuth) headers[header] = prefix+apiKey;
+  if (anthropic) {
+    headers['anthropic-version'] = req.headers['anthropic-version'] || '2023-06-01';
+    if (req.headers['anthropic-beta']) headers['anthropic-beta'] = req.headers['anthropic-beta'];
+  }
+  if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
+  const client = target.protocol === 'https:' ? https : http;
+  const outbound = client.request(target,{method:'POST',headers,agent:false},response=>{
+    if (response.statusCode !== 200) {
+      response.destroy();
+      return fail();
+    }
+    res.writeHead(200,{'content-type':response.headers['content-type'] || 'text/event-stream'});
+    response.on('error',()=>res.destroy()).pipe(res);
+  });
+  outbound.setTimeout(180000,()=>outbound.destroy());
+  outbound.on('error',fail);
+  req.on('error',()=>outbound.destroy());
+  res.on('close',()=>outbound.destroy());
+  req.pipe(outbound);
+}
+
 function prompt(text) {
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
-  const {args,input,id} = invocation(text);
-  const child = spawn(binary,args,{env:environment(config),stdio:['pipe','pipe','ignore'],detached:true});
-  const turn = active = {child,text,id,buffer:'',answer:'',pending:''};
+  const request = invocation(text);
+  const turn = active = {text,id:request.id,buffer:'',answer:'',pending:''};
+  if (!config.baseUrl || (program !== 'PI' && program !== 'OPENCODE')) return launch(turn,request);
+  turn.token = randomUUID();
+  const server = turn.server = http.createServer((req,res)=>{
+    try { forward(turn,req,res); } catch { res.destroy(); }
+  });
+  server.once('error',()=>{ if (turn.child) stop(turn); else finish(turn,1); });
+  server.listen(0,'127.0.0.1',()=>{
+    if (active !== turn) return server.close();
+    turn.origin = 'http://127.0.0.1:'+server.address().port;
+    launch(turn,request);
+  });
+}
+
+function launch(turn,{args,input}) {
+  let child;
+  try {
+    child = spawn(binary,args,{env:environment(config,turn),stdio:['pipe','pipe','ignore'],detached:true});
+  } catch { return finish(turn,1); }
+  turn.child = child;
   child.once('error',() => { turn.failed = true; });
   child.stdin.on('error',() => {});
   child.stdout.setEncoding('utf8');

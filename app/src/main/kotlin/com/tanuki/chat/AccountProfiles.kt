@@ -55,9 +55,13 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val compatible = mapOf(
             "openai" to listOf("CODEX", "QWEN"), "anthropic" to listOf("CLAUDE"),
             "google" to listOf("GEMINI"), "deepseek" to emptyList(), "openrouter" to emptyList(),
-            "groq" to emptyList(), "mistral" to emptyList()
-        ).mapValues { it.value + listOf("PI", "GOOSE", "OPENCODE", "CUSTOM") } +
-            ("magpie" to listOf("CODEX", "CLAUDE", "GEMINI", "QWEN", "GOOSE", "CUSTOM"))
+            "groq" to emptyList(), "mistral" to emptyList(),
+            "magpie" to listOf("CODEX", "CLAUDE", "GEMINI", "QWEN")
+        ).mapValues { it.value + listOf("PI", "GOOSE", "OPENCODE", "CUSTOM") }
+
+        // Google 将模型 ID 拼入路径。拒绝路径跳转，但保留供应商、模型和版本间的斜线。
+        private fun validModel(model: String) = model.matches(modelId) &&
+            model.split('/').none { it.isEmpty() || it == "." || it == ".." }
     }
     private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
     private fun write(rows: List<JSONObject>) = vault.put("profiles", JSONArray(rows).toString())
@@ -85,7 +89,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val name = value("name")
         val model = value("model")
         require(!persist || name.length in 1..48 && name.none { it.isISOControl() })
-        require(!persist && model.isEmpty() || model.matches(modelId))
+        require(!persist && model.isEmpty() || validModel(model))
         val base = value("baseUrl").takeIf { it.isNotEmpty() }?.let(::checkedServiceUrl)
         val url = if (provider == "magpie") {
             val root = requireNotNull(base).removeSuffix("/v1")
@@ -93,7 +97,6 @@ internal class AccountProfiles(private val vault: SecretVault) {
         } else base
         val noAuth = values["noAuth"] == true
         if (url != null) {
-            require("PI" !in agents)
             if (provider !in setOf("openai", "anthropic", "magpie")) require("GOOSE" !in agents)
         }
         var key = value("apiKey")
@@ -138,7 +141,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val values = row.optJSONObject("choices") ?: JSONObject()
         if (model == null || model == row.getString("model")) values.remove(name)
         else {
-            require(model.matches(modelId))
+            require(validModel(model))
             values.put(name, model)
         }
         row.put("choices", values)
@@ -158,7 +161,6 @@ internal class AccountProfiles(private val vault: SecretVault) {
             val provider = profile.getString("provider")
             require(program.name in compatible.getValue(provider))
             if (profile.has("baseUrl")) {
-                require(program != AgentProgram.PI)
                 require(program != AgentProgram.GOOSE || provider in setOf("openai", "anthropic", "magpie"))
                 require(profile.optBoolean("noAuth") || profile.has("apiKey") || program == AgentProgram.CUSTOM)
             }
@@ -200,6 +202,11 @@ internal class AccountProfiles(private val vault: SecretVault) {
             profile.optJSONObject("choices")?.optString(program.name)?.takeIf { it.isNotBlank() }?.let {
                 result.put("model", it)
                 revision += "|$it"
+            }
+            // Pi 和 OpenCode 各自缓存会话。切换同址账号或独立选模也要使用不同的本机目录。
+            if (program == AgentProgram.PI || program == AgentProgram.OPENCODE) {
+                require(validModel(result.getString("model")))
+                if (result.has("baseUrl") || result.has("apiKey")) result.put("profileRevision", revision)
             }
         }
         return revision to result

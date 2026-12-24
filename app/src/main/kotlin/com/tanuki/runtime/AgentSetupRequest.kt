@@ -12,6 +12,9 @@ class AgentSetupRequest private constructor(
     private val source: String,
     private val localOnly: Boolean = false
 ) {
+    /** 只有本 APK 的对话桥可以随启动设置切换。安装、检查和登录保持兼容环境。 */
+    internal val chatBridge: Boolean get() = action.isEmpty() && !localOnly
+
     internal fun localArgs() = listOf("/opt/node/bin/node", "-e", source, "--") + arguments()
     private fun arguments() = if (action.isEmpty()) listOf(program.name) else listOf(action, program.name)
 

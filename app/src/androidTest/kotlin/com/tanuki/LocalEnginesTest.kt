@@ -37,6 +37,7 @@ class LocalEnginesTest {
         requireFixture()
         assumeTrue(InstrumentationRegistry.getArguments().getString("douyaAgents") == "prepared")
         val leases = LocalAgentLeases(kotlinx.coroutines.sync.Mutex(), this) {}
+        val mode = InstrumentationRegistry.getArguments().getString("bridgeMode")?.let(EngineLaunchMode::valueOf)
         val names = InstrumentationRegistry.getArguments().getString("programs")?.split(",")
         val programs = names?.map { AgentProgram.valueOf(it) } ?: AgentProgram.entries.filterNot { it == AgentProgram.CUSTOM }
         for (program in programs) {
@@ -45,7 +46,12 @@ class LocalEnginesTest {
                 leases.open({}, { runtime.launcher.spawnAgent(program.argv, request) }).use { pipe ->
                     assertEquals(program.name, "INSTALLED", com.tanuki.chat.readSetup(pipe.input) { fail() })
                 }
-                leases.open({}, { runtime.launcher.spawnAgent(program.argv, AgentSetupRequest.launch(context, program)) }).use { pipe ->
+                var selected = EngineLaunchMode.PROOT
+                leases.open({}, {
+                    val bridge = AgentSetupRequest.launch(context, program)
+                    runtime.launcher.spawnSelectedAgent(program.argv, bridge, mode ?: EngineLaunchMode.PROOT) { selected = it }
+                }).use { pipe ->
+                    if (mode != null) assertEquals(mode, selected)
                     val timeout = launch(Dispatchers.IO) { delay(40_000); pipe.close() }
                     try {
                         val hello = """{"type":"init"}"""

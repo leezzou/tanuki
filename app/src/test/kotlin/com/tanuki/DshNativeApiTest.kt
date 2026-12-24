@@ -4,6 +4,7 @@ import com.tanuki.web.DshApiProtocol
 import com.tanuki.web.DshEndpoint
 import com.tanuki.web.DshMessageRole
 import com.tanuki.web.DshNativeClient
+import com.tanuki.web.DshTurnFailure
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,6 +23,27 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class DshNativeApiTest {
+    @Test fun turnFailureClassifiesStorageAndNeverPassesHostTextThrough() {
+        val fixtures = listOf(
+            "EXDEV: link /data/sessions/synthetic/session.v1.jsonl" to "保存会话",
+            "ENOSPC: /synthetic" to "空间不足",
+            "EACCES: open synthetic.jsonl" to "目录不可写",
+            "HTTP 401 synthetic" to "认证失败",
+            "status code: 429 synthetic" to "请求受限",
+            "ECONNREFUSED 10.1.0.1:401 synthetic" to "无法连接",
+            "HTTP 503 synthetic" to "暂时不可用",
+            "synthetic opaque failure" to "未完成",
+            JSONObject().put("error", "synthetic") to "未完成",
+            null to "未完成",
+        )
+        for ((input, expected) in fixtures) {
+            val result = DshTurnFailure.describe(input)
+            assertTrue(expected in result)
+            assertFalse("synthetic" in result)
+            assertFalse("10.1" in result)
+        }
+    }
+
     @Test fun parsesOfficialSessionListTitlesAndCuts() {
         val body = responseOk(
             "rpc-list",
