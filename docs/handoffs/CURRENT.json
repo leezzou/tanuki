@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261224-1823-first-launch.md",
-  "recordSha256": "4858c84169da79297ea444eed6fef3ef8c7331f0a8d545a453248ad54b012f33",
-  "sourceFingerprint": "3cc3bd8736bd8de5fe1cd0601097cccbad074d0b9230cbf5aaedacd6fa8134af",
-  "evidenceFingerprint": "127bd339cf5b46273582138f0f8dba6e082c8d1c993ed2162171171d72d09274",
-  "fileCount": 1149
+  "record": "docs/handoffs/20261224-1906-plan-channels.md",
+  "recordSha256": "4d5599848ea49161b36f943b00dae7e9fe3e562a6a55e65447afc3b6fd7e7b91",
+  "sourceFingerprint": "f7f7e627e7fd739f8b1d5c9b76d9e210025dbaf0e66702a57ccbfff691d1a450",
+  "evidenceFingerprint": "d40d9acd3f0389a74be4980d35197663647002467e6043eb3c3df8729b265cd7",
+  "fileCount": 1176
 }

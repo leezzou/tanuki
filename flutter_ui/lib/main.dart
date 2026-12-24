@@ -29,6 +29,7 @@ part 'hub_chrome.dart';
 part 'appearance.dart';
 part 'account.dart';
 part 'channels.dart';
+part 'plan.dart';
 part 'bindings.dart';
 part 'routes.dart';
 part 'extensions.dart';

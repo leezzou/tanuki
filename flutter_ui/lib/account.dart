@@ -41,6 +41,8 @@ class _AccountsState extends State<_Accounts> {
   ChatModel get chat => widget.chat;
   _AccountView? _view;
   Wire? data;
+  Wire _planState = const {};
+  int _request = 0;
   String? error;
   bool working = false;
   @override
@@ -51,15 +53,22 @@ class _AccountsState extends State<_Accounts> {
   }
 
   Future<void> _load() async {
+    final request = ++_request;
     try {
       final result = Wire.from(await chat.query('hubProfiles') as Map);
-      if (mounted)
+      if (mounted && request == _request)
         setState(() {
           data = result;
+          final plan = result['planState'];
+          _planState = plan is Map ? Wire.from(plan) : const {};
+          if (_planState['welcome'] == true || _pendingPlan(_planState)) {
+            _view = _AccountView.signIn;
+          }
           error = null;
         });
     } on PlatformException {
-      if (mounted) setState(() => error = '读取失败，请解锁设备后重试');
+      if (mounted && request == _request)
+        setState(() => error = '读取失败，请解锁设备后重试');
     }
   }
 
@@ -114,6 +123,11 @@ class _AccountsState extends State<_Accounts> {
   }
 
   Future<void> _change(String method, Wire row) async {
+    if (method == 'plan') {
+      setState(() => _view = _AccountView.signIn);
+      await _load();
+      return;
+    }
     if (method == 'scope') return _access(row);
     if (method == 'edit') return _edit(row);
 
@@ -375,6 +389,11 @@ class _AccountsState extends State<_Accounts> {
                                         value: 'scope',
                                         child: Text('可见范围'),
                                       ),
+                                    if (_isPlan(row) && !remote)
+                                      const PopupMenuItem(
+                                        value: 'plan',
+                                        child: Text('管理 ChatGPT 账号'),
+                                      ),
                                     if (row['account'] != true) ...[
                                       const PopupMenuItem(
                                         value: 'edit',
@@ -424,14 +443,22 @@ class _AccountsState extends State<_Accounts> {
                         _load,
                         key: ValueKey(online),
                       ),
+                      if (data != null)
+                        _PlanControls(
+                          chat,
+                          rows.where(_isPlan).toList(),
+                          _planState,
+                          _load,
+                          (row) => _access(row),
+                        ),
                       _HubRow(
                         Icons.account_circle_outlined,
-                        '登录 ChatGPT / Codex',
+                        '仅登录 Codex',
                         () => showCodexLogin(context, chat),
                         detail: switch (chat.text('codexLogin')) {
                           'pending' => '正在等待授权',
                           'success' => '已登录 ChatGPT',
-                          _ => '在手机上使用设备码登录',
+                          _ => '使用官方 CLI 设备码',
                         },
                       ),
                       if (!_agentReady(chat))
@@ -1390,19 +1417,22 @@ class _ProfileEditorState extends State<_ProfileEditor>
   }
 }
 
-Future<void> showModelPicker(BuildContext context, ChatModel chat) =>
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: false,
-      clipBehavior: Clip.antiAlias,
-      sheetAnimationStyle: panelMotion(context),
-      builder: (ctx) => ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
-        child: _ModelPicker(chat),
-      ),
-    );
+Future<void> showModelPicker(
+  BuildContext context,
+  ChatModel chat, {
+  String? profileId,
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: false,
+  clipBehavior: Clip.antiAlias,
+  sheetAnimationStyle: panelMotion(context),
+  builder: (ctx) => ConstrainedBox(
+    constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
+    child: _ModelPicker(chat, profileId),
+  ),
+);
 
 double _modelPanelHeight(BuildContext context) {
   final height = MediaQuery.sizeOf(context).height;
@@ -1415,7 +1445,8 @@ bool _modelMatches(String id, String filter) =>
     _modelLabel(id).toLowerCase().contains(filter);
 
 class _ModelPicker extends StatefulWidget {
-  const _ModelPicker(this.chat);
+  const _ModelPicker(this.chat, this.profileId);
+  final String? profileId;
   final ChatModel chat;
   @override
   State<_ModelPicker> createState() => _ModelPickerState();
@@ -1429,6 +1460,7 @@ class _ModelPickerState extends State<_ModelPicker> {
   bool loading = true, working = false;
   String? problem;
   String query = '';
+  int _request = 0;
   bool get cli => chat.has('cli');
   bool get remote => chat.has('remote');
   bool get online => chat.has('online');
@@ -1439,38 +1471,93 @@ class _ModelPickerState extends State<_ModelPicker> {
   }
 
   Future<void> _load() async {
+    final request = ++_request;
     final source = (chat.id, cli, remote, chat.text('program'));
+    final program = cli ? chat.text('program') : 'DSH';
     bool active() =>
-        mounted && source == (chat.id, cli, remote, chat.text('program'));
+        mounted &&
+        request == _request &&
+        source == (chat.id, cli, remote, chat.text('program'));
     setState(() {
       loading = true;
       catalog = [];
       failures = [];
+      data = null;
     });
     try {
       final channels = remote
           ? <String, dynamic>{}
           : Wire.from(await chat.query('hubProfiles') as Map);
       if (!active()) return;
+      // 其他渠道可立即选择。账号模型以这次获取的列表为准，不显示宿主上次登记的目录。
+      final saved = records(channels['profiles']);
+      final selected = widget.profileId;
+      final requested = saved
+          .where((row) {
+            if (!_isPlan(row) ||
+                row['enabled'] == false ||
+                row['signedIn'] != true)
+              return false;
+            if (selected != null && selected != row['id']) return false;
+            return row['visible'] is List &&
+                (row['visible'] as List).contains(program);
+          })
+          .map((row) => row['id'])
+          .toSet();
+      List<Wire> plans = [];
+      var other = saved.where((row) => !_isPlan(row)).toList();
+      void publish() {
+        data = {
+          ...channels,
+          'profiles': [...other, ...plans],
+        };
+      }
+
       setState(() {
-        data = channels;
+        publish();
         problem = null;
       });
-      if (!cli && online) {
-        final response = await chat.query('hubCatalog');
-        final models = records(response is Map ? response['models'] : response);
-        if (active())
-          setState(() {
-            catalog = models;
-            failures = response is Map ? records(response['failures']) : [];
-            if (response is Map && response['profiles'] is List)
-              data?['profiles'] = response['profiles'];
-          });
+
+      Future<void> refreshPlans() async {
+        final response = await chat.query('hubPlanCatalog', {
+          'program': program,
+          if (selected != null) 'profileId': selected,
+        });
+        if (!active()) return;
+        if (response is! Map) throw PlatformException(code: 'plan_catalog');
+        plans = records(response['profiles'])
+            .where((row) => _isPlan(row) && requested.contains(row['id']))
+            .toList();
+        setState(() {
+          publish();
+          if (plans.any((row) => row['available'] == false))
+            problem = '部分 ChatGPT 账号未取得模型，请刷新或检查登录';
+        });
       }
+
+      Future<void> refreshHost() async {
+        final response = await chat.query('hubCatalog');
+        if (!active()) return;
+        setState(() {
+          catalog = records(response is Map ? response['models'] : response);
+          failures = response is Map ? records(response['failures']) : [];
+          if (response is Map && response['profiles'] is List) {
+            other = records(
+              response['profiles'],
+            ).where((row) => !_isPlan(row)).toList();
+            publish();
+          }
+        });
+      }
+
+      await Future.wait([
+        if (requested.isNotEmpty && !remote) refreshPlans(),
+        if (!cli && online && selected == null) refreshHost(),
+      ]);
     } on PlatformException {
-      if (mounted) setState(() => problem = '无法读取模型，请检查主机与账号');
+      if (active()) setState(() => problem = '无法读取模型，请检查主机与账号');
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (mounted && request == _request) setState(() => loading = false);
     }
   }
 
@@ -1494,6 +1581,7 @@ class _ModelPickerState extends State<_ModelPicker> {
 
   bool _compatible(Wire row) {
     final program = cli ? chat.text('program') : 'DSH';
+    if (widget.profileId != null && widget.profileId != row['id']) return false;
     if (!_canChoose(row, program)) return false;
     if (!cli)
       return row['account'] == true ||
@@ -1646,11 +1734,16 @@ class _ModelPickerState extends State<_ModelPicker> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: chat,
     builder: (context, _) {
-      bool matches(Wire row) => [
-        'name',
-        'model',
-        'label',
-      ].any((k) => _modelMatches(row[k]?.toString() ?? '', query));
+      bool matches(Wire row) =>
+          [
+            'name',
+            'model',
+            'label',
+          ].any((k) => _modelMatches(row[k]?.toString() ?? '', query)) ||
+          _modelMatches(
+            _channelLabel(row, row['model'] as String? ?? ''),
+            query,
+          );
       final program = cli ? chat.text('program') : 'DSH';
       final channels = records(data?['profiles']).where(_compatible).toList();
       final localModels = <(Object?, Object?), Wire>{};
@@ -1680,6 +1773,10 @@ class _ModelPickerState extends State<_ModelPicker> {
       for (final model in catalog) {
         final local = localModels[(model['provider'], model['model'])];
         if (local == null) {
+          // 登录、刷新与暂停时，本机引擎的旧目录可能晚一帧更新。不能借此展示未授权模型。
+          if (!remote &&
+              (model['provider'] as String? ?? '').startsWith('douya-plan-'))
+            continue;
           hostModels.add(model);
         } else {
           duplicate[(local['id'], model['model'])] = model;
@@ -1819,7 +1916,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                         for (final item in options[row['id']]!.take(5)) ...[
                           _HubRow(
                             Icons.auto_awesome_outlined,
-                            _modelLabel(item['model'] as String),
+                            _channelLabel(item, item['model'] as String),
                             disabled
                                 ? null
                                 : () => _choose(
@@ -1830,7 +1927,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                                         : null,
                                   ),
                             detail:
-                                _modelLabel(item['model'] as String) ==
+                                _channelLabel(item, item['model'] as String) ==
                                     item['model']
                                 ? null
                                 : item['model'] as String,
@@ -1936,7 +2033,11 @@ Future<String?> _selectSavedModel(
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, change) {
         final matches = models
-            .where((id) => _modelMatches(id, filter))
+            .where(
+              (id) =>
+                  _modelMatches(id, filter) ||
+                  _modelMatches(_channelLabel(row, id), filter),
+            )
             .toList();
         final theme = Theme.of(ctx);
         return Padding(
@@ -1996,7 +2097,7 @@ Future<String?> _selectSavedModel(
                               child: Text('没有找到匹配项'),
                             );
                           final id = matches[i];
-                          final name = _modelLabel(id);
+                          final name = _channelLabel(row, id);
                           final selected = id == row['model'];
                           return Pressable(
                             child: ListTile(

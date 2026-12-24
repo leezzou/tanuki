@@ -55,11 +55,23 @@ void main() {
       'phasePercent': 57,
       'elapsed': 35,
     });
-    expect(find.textContaining('57%'), findsOneWidget);
+    expect(find.textContaining('当前阶段 57%'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
     chat.apply({'received': 29, 'total': 100, 'phasePercent': 72});
     await tester.pump();
     expect(find.textContaining('29%'), findsOneWidget);
+    expect(find.textContaining('29 B / 100 B'), findsOneWidget);
+    chat.apply({
+      'received': 0,
+      'total': 0,
+      'elapsed': 125,
+      'stage': '离线解包 DSH（150/200）',
+      'phasePercent': 75,
+    });
+    await tester.pump();
+    expect(find.textContaining('离线解包 DSH（150/200）'), findsOneWidget);
+    expect(find.textContaining('当前阶段 75%'), findsOneWidget);
+    expect(find.textContaining('2 分 5 秒'), findsOneWidget);
     chat.apply({'total': 0, 'phasePercent': null});
     await tester.pump();
     expect(find.textContaining('%'), findsNothing);

@@ -10,6 +10,14 @@ String _prepareLabel(ChatModel chat) => switch (chat.text('prepare')) {
   _ => '下载并安装',
 };
 
+String _transferSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
+  if (bytes < 1024 * 1024 * 1024)
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GiB';
+}
+
 class _PreparationStatus extends StatefulWidget {
   const _PreparationStatus(this.chat);
   final ChatModel chat;
@@ -57,6 +65,10 @@ class _PreparationStatusState extends State<_PreparationStatus> {
       initialSeconds + watch.elapsed.inSeconds,
       chat.number('elapsed'),
     );
+    final elapsed = seconds < 60
+        ? '$seconds 秒'
+        : '${seconds ~/ 60} 分 ${seconds % 60} 秒';
+    final detail = Theme.of(context).textTheme.bodySmall;
     return Padding(
       padding: const EdgeInsets.all(18),
       child: Column(
@@ -74,10 +86,25 @@ class _PreparationStatusState extends State<_PreparationStatus> {
             borderRadius: BorderRadius.circular(4),
           ),
           const SizedBox(height: 6),
-          Text(
-            [if (percent != null) '$percent%', '已用 $seconds 秒'].join(' · '),
-            style: Theme.of(context).textTheme.bodySmall,
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                if (percent != null) Text('当前阶段 $percent%', style: detail),
+                Text('已用 $elapsed', style: detail),
+              ],
+            ),
           ),
+          if (available) ...[
+            const SizedBox(height: 4),
+            Text(
+              '${_transferSize(current)} / ${_transferSize(total)}',
+              style: detail,
+            ),
+          ],
         ],
       ),
     );

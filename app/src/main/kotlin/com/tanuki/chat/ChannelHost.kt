@@ -37,7 +37,8 @@ internal class ChannelPasses(private val now: () -> Long) {
 internal object ChannelHost {
     private val current = MutableStateFlow("")
     private val passes = ChannelPasses(SystemClock::elapsedRealtime)
-    private val slots = Semaphore(4)
+    private val slots = Semaphore(12)
+    fun refreshPlans() = PlanPort.refresh()
     private val addressPattern = Regex("douya-llm-[a-f0-9-]{36}")
     val address: String by lazy {
         val name = "douya-host-${UUID.randomUUID()}"
@@ -74,17 +75,21 @@ internal object ChannelHost {
         socket.soTimeout = 15_000
         val input = socket.inputStream.buffered()
         val host = input.record()
+        if (host.startsWith("plan ")) return PlanPort.serve(socket,host,input)
         require(host.matches(addressPattern))
+        val peer=PlanPort.Peer(host,socket)
         socket.soTimeout = 0
         current.value = host
         try {
+            PlanPort.connected(peer)
             while (true) {
                 val request = input.record().split(' ',limit=2)
                 require(request.size == 2 && request[0].matches(Regex("[a-f0-9-]{36}")))
                 val provider = passes.consume(host,request[0],request[1]).takeIf { current.value == host }
-                socket.outputStream.write(("${request[0]} ${provider ?: "-"}\n").toByteArray())
+                peer.reply("${request[0]} ${provider ?: "-"}")
             }
         } finally {
+            PlanPort.disconnected(peer)
             current.compareAndSet(host,"")
         }
     }

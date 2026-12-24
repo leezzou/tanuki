@@ -65,6 +65,9 @@ API Key 不编译入 APK 或写进仓库。账号和会话保存在 App 私有�
 - 使用麦克风前进入通话页并点击开始。Android 的语音服务可能联网。识别出的最终文本会作为消息交给当前 Agent，可能产生费用。离开通话页、切到后台或切换会话会停止录音和朗读。挂断本身不会撤回已提交的任务。
 - 外部 CLI 与其所在账号共享目录及权限，只允许内置程序表。工具审批由各 CLI 实现。没有交互审批的命令可能拒绝任务。并行协作仅向手动选中的会话发送消息。
 - 本机模型渠道和外部会话的文字记录使用 Android Keystore 和 AES-GCM，存入应用私有免备份目录。已存的渠道密钥不在界面回显。自定义地址仅允许 HTTPS 或回环 HTTP，获取模型和受管网关请求不跟随重定向。与豆芽共享工作区或系统身份的代码仍需要用户信任。
+- [ChatGPT 方案授权](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)独立于 Codex 设备码和其他 CLI 登录。使用随机 state、nonce 与 PKCE S256，临时回调只绑定 127.0.0.1。按官方公钥验证身份、签发方、受众和有效期，再按账号保存注册信息。凭据在 Android 宿主加密存储。缺少方案授权时不允许推理。
+- 登录、模型列表、[Responses 推理](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)、刷新和撤销使用固定 HTTPS 路径并禁用重定向。宿主以账号为单位串行续期，登出后清除本机令牌。若远端撤销未确认，请到 ChatGPT 设置断开连接。已发送内容无法收回。
+- ChatGPT 方案请求限于本机。CLI 使用短时单次凭据。DSH 插件通过本次登记的进程发起请求。宿主核对本机状态、对端 UID、账号版本、助手和模型授权，账号令牌不发送给模型桥。运行不可信的同 UID 代码仍有风险。受限提示根据结构化错误显示，不解析普通回复里的额度字样。
 - 手机协助必须单独启用。ADB 和 Shizuku 的 rish 使用同一 Android shell 身份，读取和点击都需要屏上再次确认。授权边界及限制见[手机协助](WORKBENCH-TOOLS.md#手机协助)。
 
 ### 工作区信任和审批

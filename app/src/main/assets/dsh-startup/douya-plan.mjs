@@ -1,0 +1,125 @@
+// 仅将宿主给出的本机渠道登记为 DSH 模型。令牌与远端连接始终留在 Android 宿主。
+function requirePlan(ok) {
+  if (!ok) throw Error('ChatGPT 方案账号暂不可用，请在账号与模型中刷新');
+}
+
+function generation(options,gateway) {
+  const messages=options.messages.map(message=>{
+    const content=[];
+    for (const part of message.content) {
+      if (part.type==='text') content.push({type:'text',text:part.text});
+      else if (part.type==='tool-call') {
+        content.push({type:part.type,id:part.id,name:part.name,arguments:part.arguments});
+      } else if (part.type==='image'||part.type==='file') throw Error('此渠道暂只支持文字与工具');
+    }
+    return {role:message.role,toolCallId:message.toolCallId,content};
+  });
+  return gateway.responseRequest({model:options.model,system:options.system,messages,
+    tools:options.tools,maxTokens:options.maxTokens});
+}
+
+export async function* planChunks(events) {
+  let text='',index=0,tools=false;
+  function endText() {
+    const end={type:'block-end',index:index++,block:{type:'text',text}};
+    text='';
+    return end;
+  }
+  for await (const event of events) {
+    if (event.text) {
+      if (!text) yield {type:'block-start',index,blockType:'text'};
+      text+=event.text;
+      yield {type:'text-delta',index,text:event.text};
+    }
+    if (event.call) {
+      if (text) yield endText();
+      const {id,name,arguments:args}=event.call;
+      tools=true;
+      yield {type:'block-start',index,blockType:'tool-call'};
+      yield {type:'tool-call-delta',index,id,name,argumentsDelta:args};
+      yield {type:'block-end',index:index++,block:{type:'tool-call',id,name,arguments:args}};
+    }
+    if (event.usage) {
+      yield {type:'usage',usage:{inputTokens:event.usage.input,outputTokens:event.usage.output}};
+    }
+    if (event.finish) {
+      if (text) yield endText();
+      yield {type:'finish',reason:{kind:event.finish==='length'?'max-tokens':tools?'tool-calls':'stop'}};
+      return;
+    }
+  }
+  throw Error('ChatGPT 方案的回复中断');
+}
+
+export function planAdapter(ctx,address,host,gateway) {
+  let catalog=new Map(), registration;
+  async function* stream(options,expected) {
+    const {provider,model,signal}=options;
+    const selected=catalog.get(provider);
+    requirePlan(selected && (!expected || expected===selected) && selected.models.has(model));
+    const route={provider:'plan-dsh',address,host,id:selected.id,revision:selected.revision};
+    const body=generation(options,gateway);
+    const response=await gateway.planStream(route,body,signal);
+    try {
+      if (response.statusCode===429) throw Error('请在 ChatGPT 用量设置中检查额度');
+      requirePlan(response.statusCode===200);
+      yield* planChunks(gateway.responseEvents(response));
+    } finally { response.destroy(); }
+  }
+  const adapter={
+    providerInfo(provider) {
+      requirePlan(catalog.has(provider));
+      return {id:provider,name:catalog.get(provider).name};
+    },
+    providerRetryPolicy(){},
+    imageRequestPricing(){},
+    imageRequestTarget(){ throw Error('此渠道暂不支持图片'); },
+    async listModels(provider) {
+      const row=catalog.get(provider);
+      requirePlan(row);
+      return [...row.models].map(([id,name])=>({provider,id,name,inputModalities:['text']}));
+    },
+    async resolveModel(provider,id) {
+      const row=catalog.get(provider);
+      requirePlan(row?.models.has(id));
+      return {provider,id,name:row.models.get(id),inputModalities:['text']};
+    },
+    async prepareCall(provider,model) {
+      const selected=catalog.get(provider);
+      return {model:await adapter.resolveModel(provider,model),stream:opts=>stream(opts,selected)};
+    },
+    stream,
+  };
+  return {
+    update(rows) {
+      requirePlan(Array.isArray(rows) && rows.length<=32);
+      const next=new Map();
+      for (const row of rows) {
+        const {id,revision,name}=row;
+        requirePlan(/^plan-[a-f0-9]{32}$/.test(id) && /^[a-f0-9-]{36}$/.test(revision));
+        requirePlan(typeof name==='string' && name.length && name.length<=48);
+        const models=new Map(Object.entries(row.models));
+        requirePlan(models.size && models.size<=1000 && [...models].every(([id,label])=>
+          id && typeof label==='string' && label.length && label.length<=180));
+        const route='douya-'+id;
+        requirePlan(!next.has(route));
+        const before=catalog.get(route);
+        if (before?.revision===revision && before.name===name &&
+            JSON.stringify([...before.models])===JSON.stringify([...models])) next.set(route,before);
+        else next.set(route,{id,name,revision,models});
+      }
+      const old=catalog;
+      catalog=next;
+      try {
+        const routes=[...next.keys()];
+        if (registration) registration.replace(routes);
+        else if (routes.length) registration=ctx.llm.registerAdapter(routes,adapter);
+      } catch(e) { catalog=old; throw e; }
+    },
+    close() {
+      catalog.clear();
+      registration?.();
+      registration=undefined;
+    }
+  };
+}

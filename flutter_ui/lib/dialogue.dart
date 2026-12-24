@@ -92,10 +92,12 @@ class _SourceListing extends StatelessWidget {
     required this.text,
     required this.language,
     required this.ready,
+    required this.wrap,
   });
   final String text;
   final String language;
   final bool ready;
+  final bool wrap;
   static final _syntax = allLanguagesRegistry();
 
   @override
@@ -110,11 +112,20 @@ class _SourceListing extends StatelessWidget {
     final grammar = ready && text.length <= 16384
         ? _syntax.lookup(language.toLowerCase())
         : null;
-    if (grammar == null) return SelectableText(text, style: style);
+    if (grammar == null) {
+      final body = SelectableText(text, style: style);
+      return wrap
+          ? body
+          : SingleChildScrollView(
+              primary: false,
+              scrollDirection: Axis.horizontal,
+              child: body,
+            );
+    }
     return syntax.CodeView(
       text,
       language: grammar,
-      wrap: true,
+      wrap: wrap,
       padding: EdgeInsets.zero,
       style: style,
     );

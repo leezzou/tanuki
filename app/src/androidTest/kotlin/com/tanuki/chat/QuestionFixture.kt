@@ -68,6 +68,11 @@ internal suspend fun exerciseQuestion(client: DshNativeClient, target: DshEndpoi
                 true
             } == true)
             assertTrue("回答后旧卡片未清理",inbox.state.value.pending.isEmpty())
+            val saved = client.messages(session).getOrThrow().timeline
+                .filterIsInstance<DshTimelineItem.Tool>().map { it.tool }
+            val receipts = saved.flatMap { it.questionReceipts(session, SettledQuestions()) }
+            assertTrue("重新加载历史后未恢复三个答案",
+                receipts.map { it["answer"] } == listOf("Dark", "Phone、Tablet", "DOUYA_CUSTOM"))
         } finally { controller.close() }
     }
 }

@@ -194,6 +194,26 @@ class DshComposerControllerTest {
         controller.close()
     }
 
+    @Test fun channelCheckCannotReplaceTheNewerDraftEvenWhenBothTextsAreIdentical() {
+        for (next in listOf("下一条", "上一条")) {
+            val remote = FakeRemote()
+            val store = MemoryDshDraftStore()
+            val controller = controller(remote, store)
+            controller.setSession("s1")
+            controller.updateText("上一条", inputRevision = 41)
+            controller.updateText(next, inputRevision = 42)
+            controller.submitText("上一条", 41, com.tanuki.ui.DshSendMode.QUEUE)
+            val state = awaitState(controller) { !it.sending && it.notice?.startsWith("已发送") == true }
+            val call = remote.calls.single { it.method == "session/prompt" }
+            assertEquals("上一条", call.args.getJSONObject("request")
+                .getJSONArray("content").getJSONObject(0).getString("text"))
+            assertEquals(next, state.text)
+            assertEquals(next, store.read("s1"))
+            assertEquals(42, state.inputRevision)
+            controller.close()
+        }
+    }
+
     @Test fun busySendFailureKeepsDraftAndDoesNotClaimQueued() {
         val remote = FakeRemote().apply { promptFailure = IOException("网络中断") }
         val controller = controller(remote)

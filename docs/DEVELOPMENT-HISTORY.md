@@ -1,5 +1,13 @@
 # 研发与发布历史事实
 
+## 2026-12-24 原生对话与远程协作
+
+豆芽 0.1.27 基于 c32b110df2301c9f4a2a351b164f925997fb56ef，发布提交 7ea494a40237aae3eee40b050a72c658e281efc0，开发签名 versionCode 32。2026-12-24 复核 GitHub [v0.1.27](https://github.com/leezzou/tanuki/releases/tag/v0.1.27) 的全部六份附件，摘要与本机交付相同。调试包和发布包安装身份不同。
+
+当时引入会话详情、分支、可恢复提问、权限核对、团队操作、原生配对、SSH 托管和双向音频。Direct 的内置预设查找、CLI 的独立目录、会话排他提交均保持官方 npm 包原样。启动自检不发模型请求。升级 DSH 后需复测隔离网关、换引擎重启读回和临时文件规则，不能在用户已发送消息后换引擎重放。
+
+[测试记录](TEST-REPORT.md#豆芽-0127-原生对话与远程协作2026-12-24)保留 Android 模拟器、临时 SSH、合成配对、语音和拒绝审批的结果。只读命令在缺少隔离能力时可能失败，等待审批结束后的超时提示仍需在真实主机复核。真机声学、相机配对、厂商账号和公网中继保留为未验范围。当前操作见[工作台](WORKBENCH.md)与[远程连接](REMOTE-CONNECT.md)。
+
 ## 2026-12-23 官方 CLI 与统一渠道
 
 0.1.25 在 ca3aadb 上开发，发布提交 2a250cb41fc3423522dea33c3e070ca5750c5297。Android ARM64 开发签名，versionCode 30，minSdk 26、targetSdk 28。官方 CLI 替换 ACP，本机引入 tawcroot 默认启动、npm latest、设备码、Keystore 凭据、按助手分配及历史、MCP 和技能。保留 Magpie MIT 许可。前序是[原生导航](handoffs/20261223-1708-native-only.md)。

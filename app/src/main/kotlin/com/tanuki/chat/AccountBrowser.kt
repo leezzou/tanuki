@@ -19,8 +19,8 @@ internal object AccountBrowser {
     private const val SERVICE = "android.support.customtabs.action.CustomTabsService"
 
     /** 只接收已由本机账号流程校验过的官方入口，不允许聊天链接复用。 */
-    internal fun intent(url: String, provider: String?): Intent {
-        require(url == CODEX_DEVICE_URL || DshOAuth.isAuthorization(url))
+    internal fun intent(url: String, provider: String?, plan:PlanAuthorization?=null): Intent {
+        require(url == CODEX_DEVICE_URL || DshOAuth.isAuthorization(url) || url == PLAN_USAGE || url==plan?.url)
         return Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
             if (provider != null) {
@@ -53,6 +53,7 @@ internal object AccountBrowser {
         activity: ComponentActivity,
         url: String,
         external: Boolean = false,
+        plan: PlanAuthorization? = null,
         current: () -> Boolean
     ) = withContext(Dispatchers.Main.immediate) {
         fun available() = !activity.isFinishing && !activity.isDestroyed &&
@@ -60,13 +61,13 @@ internal object AccountBrowser {
         check(available())
         if (!external) {
             val selected = provider(activity.packageManager)
-            if (selected != null && runCatching { activity.startActivity(intent(url, selected)) }.isSuccess) {
+            if (selected != null && runCatching { activity.startActivity(intent(url, selected,plan)) }.isSuccess) {
                 return@withContext
             }
             check(confirmExternal(activity))
         }
         check(available())
-        activity.startActivity(intent(url, null))
+        activity.startActivity(intent(url, null,plan))
     }
 
     private suspend fun confirmExternal(activity: ComponentActivity): Boolean =

@@ -6,6 +6,8 @@
 
 打开豆芽会自动启动已装好的本机 DSH。输入框里的钥匙打开「账号与模型」，旁边的模型名可直接切换。点「填写 API Key → 获取模型」可以同时选多个模型。点「按渠道」可暂停渠道，或限制每个助手能看到的模型。点「按 Agent」为助手指定渠道和默认模型。
 
+要让多个助手共用同一个账号，在「账号登录」里选 DeepSeek，或点「Continue with ChatGPT」单独授权方案用量。只想在手机上使用 Codex 的设备码登录，选「仅登录 Codex」。
+
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。
 
 连接自己的电脑时，可以用 DSH Remote 配对码、SSH 或自建中继。SSH 托管支持在装好 Node.js 和 npm 的电脑上自动安装最新版 DSH。

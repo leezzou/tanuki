@@ -1,0 +1,199 @@
+#!/usr/bin/env node
+// 使用合成数据验证已授权渠道。模型和浏览器都不出本机。
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {Readable} from 'node:stream';
+import {randomUUID} from 'node:crypto';
+import gateway from '../app/src/main/assets/cli/model-gateway.cjs';
+import {planAdapter,planChunks} from '../app/src/main/assets/dsh-startup/douya-plan.mjs';
+import {replies} from '../app/src/main/assets/dsh-startup/douya-account.mjs';
+
+const model='gpt-test';
+const input='测试提问';
+const tool={name:'weather',description:'测试',parameters:{type:'object',properties:{city:{type:'string'}}}};
+const makeCall=()=>({type:'function_call',name:tool.name,call_id:'test_call',arguments:'{"city":"测试"}'});
+const fn={type:'tool-call',id:'test_call',name:tool.name,arguments:makeCall().arguments};
+const messages=[
+  {role:'user',content:[{type:'text',text:input}]},
+  {role:'assistant',content:[{type:'text',text:'好'},fn]},
+  {role:'tool',toolCallId:fn.id,content:[{type:'text',text:'晴'}]}
+];
+const item={type:'message',role:'assistant',content:[{type:'output_text',text:'你好'}]};
+const completed=(output=[item])=>({type:'response.completed',response:{output,usage:{input_tokens:4,output_tokens:5}}});
+function response(events,statusCode=200) {
+  const body=Buffer.from(events.map(e=>'event: '+e.type+'\r\ndata: '+JSON.stringify(e)+'\r\n\r\n').join(''));
+  const stream=Readable.from(Array.from({length:Math.ceil(body.length/3)},(_,i)=>body.subarray(i*3,i*3+3)));
+  stream.statusCode=statusCode;
+  stream.headers={'content-type':'text/event-stream'};
+  return stream;
+}
+async function collect(items) {
+  const result=[];
+  for await (const event of items) result.push(event);
+  return result;
+}
+const deltas=[
+  {type:'response.output_text.delta',output_index:0,delta:'你'},
+  {type:'response.output_text.delta',output_index:0,delta:'好'}
+];
+
+test('单次选择会转换为官方无状态流，工具 ID、说明和结果完整',()=>{
+  const body=gateway.responseRequest({system:'约束',messages,model,tools:[tool],maxTokens:120});
+  assert.deepEqual(body,{instructions:'约束',model,input:[
+    {role:'user',content:[{type:'input_text',text:input}]},
+    {role:'assistant',content:[{type:'input_text',text:'好'}]},
+    makeCall(),{type:'function_call_output',call_id:'test_call',output:'晴'}],
+    stream:true,store:false,max_output_tokens:120,tools:[{type:'function',...tool,strict:false}]});
+  assert.equal(gateway.sourceFor({provider:'plan'},'chat'),'responses');
+  assert.throws(()=>gateway.responseRequest({model,messages:[]}));
+  assert.throws(()=>gateway.responseRequest({model,messages:[{role:'tool',content:[]}]}));
+});
+
+for (const [protocol,sample] of [
+  ['chat',{messages:[{role:'user',content:input}],tools:[{type:'function',function:tool}]}],
+  ['messages',{messages:[{role:'user',content:[{type:'text',text:input}]}],
+    tools:[{name:tool.name,description:tool.description,input_schema:tool.parameters}]}],
+  ['gemini',{contents:[{role:'user',parts:[{text:input}]}],tools:[{functionDeclarations:[tool]}]}],
+  ['responses',{input:[{type:'message',role:'user',content:[{type:'input_text',text:input}]}],tools:[{type:'function',...tool}]}]
+]) test('可以从 '+protocol+' 转发已选模型且不转发自由地址和会话',()=>{
+  const request=gateway.requestOf(protocol,{...sample,baseUrl:'https://invalid.invalid',previous_response_id:'old'},model);
+  const body=gateway.outgoing('responses',request);
+  assert.equal(body.model,model);
+  assert.equal(body.input[0].content[0].text,input);
+  assert.equal(body.tools[0].name,tool.name);
+  assert.equal(body.stream,true);
+  assert.equal(body.store,false);
+  assert.ok(!('baseUrl' in body) && !('previous_response_id' in body));
+});
+
+test('分段、完整消息、拒绝和长度限制只输出一次',async()=>{
+  const events=await collect(gateway.responseEvents(response([...deltas,completed()])));
+  assert.deepEqual(events,[{text:'你'},{text:'好'},{usage:{input:4,output:5}},{finish:'stop'}]);
+  const final=await collect(gateway.responseEvents(response([completed()])));
+  assert.equal(final[0].text,'你好');
+  const refusal=await collect(gateway.responseEvents(response([
+    {type:'response.refusal.delta',delta:'抱歉'},
+    completed([{type:'message',content:[{type:'refusal',refusal:'抱歉'}]}])
+  ])));
+  assert.equal(refusal.filter(e=>e.text).length,1);
+  assert.equal(refusal[0].text,'抱歉');
+  const limit=await collect(gateway.responseEvents(response([...deltas,{type:'response.incomplete',
+    response:{incomplete_details:{reason:'max_output_tokens'},output:[item]}}])));
+  assert.deepEqual(limit.at(-1),{finish:'length'});
+});
+
+test('工具动作拼接分段参数，结束时不会重放，也不转发推理字段',async()=>{
+  const events=[...deltas,
+    {type:'response.reasoning_summary_text.delta',delta:'internal-only'},
+    {type:'response.output_item.added',output_index:1,item:{...makeCall(),arguments:''}},
+    {type:'response.function_call_arguments.delta',output_index:1,delta:'{"city":'},
+    {type:'response.function_call_arguments.delta',output_index:1,delta:'"测试"}'},
+    {type:'response.function_call_arguments.done',output_index:1,arguments:fn.arguments},
+    {type:'response.output_item.done',output_index:1,item:makeCall()},
+    completed([item,makeCall()])
+  ];
+  const chunks=await collect(planChunks(gateway.responseEvents(response(events))));
+  assert.deepEqual(chunks.filter(e=>e.type==='block-end').map(e=>e.block),
+    [{type:'text',text:'你好'},fn]);
+  assert.equal(chunks.at(-1).reason.kind,'tool-calls');
+  assert.ok(!JSON.stringify(chunks).includes('internal-only'));
+  assert.equal(chunks.find(e=>e.type==='usage').usage.inputTokens,4);
+});
+
+test('协议失败、提前结束及不可信的地址不会产生正常完成',async()=>{
+  const stream=events=>collect(planChunks(gateway.responseEvents(response(events))));
+  for (const events of [[],deltas,[{type:'response.failed'}],[{type:'response.cancelled'}],
+      [{type:'response.completed',response:{error:{message:'bad'}}}],[completed([])],
+      [{type:'response.incomplete',response:{incomplete_details:{reason:'content_filter'}}}]]) {
+    await assert.rejects(stream(events));
+  }
+  await assert.rejects(collect(replies([{type:'finish',reason:{kind:'error'}}])));
+  for (const route of [{provider:'plan',address:'/tmp/socket',ticket:randomUUID()},
+      {provider:'plan',address:'douya-host-'+randomUUID(),ticket:'no'},
+      {provider:'plan-dsh',address:'douya-host-'+randomUUID(),id:'other'}]) {
+    await assert.rejects(gateway.planStream(route,{model}));
+  }
+});
+
+function fixture() {
+  const route={id:'plan-'+randomUUID().replaceAll('-',''),name:'测试渠道',revision:randomUUID(),models:{[model]:'测试模型'}};
+  const snapshot={requests:[],providers:[],registered:0,closed:0,code:200};
+  const llm={registerAdapter(ids,adapter){
+    ++snapshot.registered;
+    snapshot.providers=ids;
+    snapshot.adapter=adapter;
+    const close=()=>{++snapshot.closed;snapshot.providers=[];};
+    close.replace=providers=>{snapshot.providers=providers;};
+    return close;
+  }};
+  const stub={...gateway,async planStream(route,body) {
+    snapshot.requests.push({route,body});
+    return response([completed()],snapshot.code);
+  }};
+  const plans=planAdapter({llm},'douya-host-'+randomUUID(),'douya-llm-'+randomUUID(),stub);
+  plans.update([route]);
+  const provider='douya-'+route.id;
+  const options={model,provider,messages,tools:[tool],system:'约束'};
+  return {route,plans,provider,options,snapshot,adapter:snapshot.adapter};
+}
+
+test('DSH 只调用当前开放的渠道，同一目录更新可继续，暂停或改授权立即阻止旧请求',async()=>{
+  const {route,plans,provider,options,snapshot,adapter}=fixture();
+  assert.deepEqual(snapshot.providers,[provider]);
+  assert.equal((await adapter.listModels(provider))[0].name,'测试模型');
+  const prepared=await adapter.prepareCall(provider,model);
+  plans.update([structuredClone(route)]);
+  const chunks=await collect(prepared.stream(options));
+  assert.equal(chunks.at(-1).reason.kind,'stop');
+  assert.equal(snapshot.requests.length,1);
+  const {body,route:request}=snapshot.requests[0];
+  assert.equal(request.provider,'plan-dsh');
+  assert.equal(request.id,route.id);
+  assert.equal(request.revision,route.revision);
+  assert.ok(!('token' in request) && !('apiKey' in request));
+  assert.equal(body.input.at(-1).call_id,fn.id);
+  await assert.rejects(collect(prepared.stream({...options,model:'other'})));
+  const next={...route,revision:randomUUID()};
+  plans.update([next]);
+  await assert.rejects(collect(prepared.stream(options)));
+  const replaced=await adapter.prepareCall(provider,model);
+  plans.update([]);
+  assert.deepEqual(snapshot.providers,[]);
+  await assert.rejects(collect(replaced.stream(options)));
+  assert.equal(snapshot.requests.length,1);
+  plans.update([next]);
+  assert.equal(snapshot.registered,1);
+  assert.throws(()=>plans.update([route,route]));
+  assert.throws(()=>plans.update([{...route,id:'dsh'}]));
+  assert.deepEqual(snapshot.providers,[provider]);
+  plans.close();
+  plans.close();
+  assert.equal(snapshot.closed,1);
+});
+
+test('不降级使用其他账号，不把上游的失败信息传给模型',async()=>{
+  const {options,snapshot,adapter}=fixture();
+  snapshot.code=429;
+  await assert.rejects(collect(adapter.stream(options)),/额度/);
+  snapshot.code=403;
+  await assert.rejects(collect(adapter.stream(options)),/暂不可用/);
+  await assert.rejects(collect(adapter.stream({...options,messages:[
+    {role:'user',content:[{type:'file',url:'file:///ignored'}]}
+  ]})),/文字/);
+  assert.equal(snapshot.requests.length,2);
+});
+
+test('DSH 传入的系统消息和开发者消息保持角色与顺序，工具返回仍是普通输出',async()=>{
+  const {options,snapshot,adapter}=fixture();
+  const system={role:'system',content:[{type:'text',text:'系统消息'}]};
+  const dev={role:'developer',content:[{type:'text',text:'项目约定'}]};
+  await collect(adapter.stream({...options,messages:[system, messages[0], dev, ...messages.slice(1)]}));
+  const [{body}]=snapshot.requests;
+  assert.equal(body.instructions,'约束');
+  assert.deepEqual(body.input.map(m=>m.role||m.type),
+    ['system','user','developer','assistant','function_call','function_call_output']);
+  assert.deepEqual(body.input[0].content,[{type:'input_text',text:'系统消息'}]);
+  assert.deepEqual(body.input[2].content,[{type:'input_text',text:'项目约定'}]);
+  await assert.rejects(collect(adapter.stream({...options,messages:[{...system,role:'unknown'}]})));
+  assert.equal(snapshot.requests.length,1);
+});

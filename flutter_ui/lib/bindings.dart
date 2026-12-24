@@ -148,7 +148,7 @@ class _AgentBindings extends StatelessWidget {
                 ListTile(
                   leading: const Icon(Icons.dns_outlined),
                   title: Text(row['name'] as String),
-                  subtitle: Text(row['model'] as String),
+                  subtitle: Text(_channelLabel(row, row['model'] as String)),
                   trailing: TextButton(
                     onPressed: () =>
                         Navigator.pop(ctx, (row['id'] as String, 'more')),
@@ -162,7 +162,9 @@ class _AgentBindings extends StatelessWidget {
                 ListTile(
                   leading: const Icon(Icons.restore_rounded),
                   title: const Text('使用渠道默认模型'),
-                  subtitle: Text(_modelLabel(current['model'] as String)),
+                  subtitle: Text(
+                    _channelLabel(current, current['model'] as String),
+                  ),
                   onTap: () =>
                       Navigator.pop(ctx, (current['id'] as String, 'default')),
                 ),
@@ -316,7 +318,7 @@ class _AgentBindings extends StatelessWidget {
                 children: [
                   Flexible(
                     child: Text(
-                      _modelLabel(model ?? '选择渠道'),
+                      _channelLabel(profile, model ?? '选择渠道'),
                       maxLines: 2,
                       textAlign: TextAlign.center,
                       semanticsLabel: model,

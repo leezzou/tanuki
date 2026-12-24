@@ -169,6 +169,17 @@ Future<void> _showReplyMenu(
     builder: (_) => _ReplyMenu(chat, facts),
   );
   if (!context.mounted || method == null || chat.id != id) return;
+  await _performReply(context, chat, seq, method);
+}
+
+Future<void> _performReply(
+  BuildContext context,
+  ChatModel chat,
+  int seq,
+  String method,
+) async {
+  final id = chat.id;
+  if (_ReplyFacts.forSeq(chat, seq) == null) return;
   if (method != 'shareReply') {
     final retry = method == 'retryReply';
     final confirmed = await showDialog<bool>(

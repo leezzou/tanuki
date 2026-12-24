@@ -172,7 +172,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
 
     fun frame() = mapOf(
         "id" to id, "title" to title, "agent" to program.title, "cli" to true, "archived" to archived,
-        "program" to program.name, "currentModel" to activeModel,
+        "program" to program.name, "currentModel" to activeModel, "usingPlan" to (channel?.plan == true),
         "live" to live, "loading" to loading, "running" to running, "attempt" to attempt,
         "draft" to draft, "edit" to edit, "stream" to stream.toString(), "history" to history.toList(),
         "approval" to "", "error" to error, "trustMarker" to trustMarker

@@ -132,6 +132,45 @@ void main() {
     expect(find.text('已回答'), findsNothing);
   });
 
+  testWidgets('重新进入对话时从已完成的提问恢复答案，交接期间不会显示两次', (t) async {
+    await mount(t, [
+      {
+        ...request([single]),
+        'step': 2,
+      },
+    ]);
+    await tap(t, '深色');
+    await tap(t, '提交');
+    expect(find.text('已回答'), findsOneWidget);
+    const saved = [
+      {'seq': 1, 'text': '准备好了'},
+      {
+        'seq': 3,
+        'stepKey': 2,
+        'steps': [
+          {'name': 'ask_user_question', 'status': 'SUCCESS'},
+        ],
+        'receipts': [
+          {'title': '请选择主题', 'answer': '深色', 'step': 2},
+        ],
+      },
+      {'seq': 4, 'text': '选好了'},
+    ];
+    chat.apply({'history': saved});
+    await t.pumpAndSettle();
+    expect(find.text('已回答'), findsOneWidget);
+    expect(find.text('深色'), findsOneWidget);
+    chat.apply({'id': 'away', 'questions': <Wire>[], 'history': <Wire>[]});
+    await t.pumpAndSettle();
+    expect(find.text('已回答'), findsNothing);
+    chat.apply({'id': 's', 'history': saved});
+    await t.pumpAndSettle();
+    expect(find.text('已回答'), findsOneWidget);
+    expect(find.text('深色'), findsOneWidget);
+    expect(find.text('请选择主题'), findsOneWidget);
+    expect(writes, hasLength(1));
+  });
+
   testWidgets('多题逐项确认，单选、自定义、多选和自由文本只发往本次请求', (t) async {
     await mount(t, [
       request([single, multi, free]),

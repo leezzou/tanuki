@@ -1,5 +1,26 @@
 # 测试现状
 
+## 豆芽 0.1.32 账号渠道、对话和解包（2026-12-24）
+
+从 main c6a065077a88ae92bab38e641602c851c431443b 开始，详见[本次交接](handoffs/20261224-1906-plan-channels.md)。本次区分真实 CLI、合成授权与本机测试模型。
+
+### 构建和脚本
+
+- Android ARM64，com.tanuki.modern.workspacecheck，开发签名，versionCode 37，minSdk 26，targetSdk 28。assembleModernRelease 通过，28,642,799 字节，SHA-256 为 5b8a28f6591b18302b4559d73fb3700510cdc34072b724507f4fb73ae10d49d9。
+- assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest 通过。JVM 1,743 项，无失败和跳过。lintModernDebug 为 0 错误、117 警告、2 条提示。
+- Flutter 3.50.4、Dart 3.14.4。58 个文件格式检查无变化，静态分析通过，218 项全量测试通过。包含立即显示已发文字、失败复原、保留后续草稿、卡片展开、已答问题、代码换行、方案入口及解包阶段。
+- 按 verify.yml 运行 Node 9 组、Python 15 组。计数用例 112 和 235 项通过，另有脚本断言、RPC 契约及 737 个锁定项核验。
+
+### Android 14 ARM64
+
+- Pixel_7_API_34_arm64，emulator-5582，com.tanuki.modern.rewrite.workspacecheck，调试 APK 的 SHA-256 为 3df5d01d01286ceb76238e4c2fcbe17761244c57273a948e15ff8d1703702565。模拟器共 98 项通过，包括 3 项 DSH 方案调用、7 项 CLI 方案调用、3 项交互问题、21 项宿主与连接、50 项界面和浏览器以及 14 项实际网关调用。
+- DSH 0.3.0-rc.4 的方案调用与交互提问各在 tawcroot、Direct、PRoot 运行。提问从收到选项、提交到重新加载答案。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi、Goose 各运行官方 CLI，方案测试只替换上游服务和账号。用户授权的本机 Magpie 测试模型另跑两种协议路径，各 7 个官方 CLI，14 项通过。
+- emulator-5590，独立临时实例。0.1.31 已从空环境完成准备、选择同一 Key 下两个模型，实际回复 FIRST OK 和 AUTO OK。在 0.1.31 停止 DSH 后覆盖安装 0.1.32，桌面启动自动连接，底部没有报错，两轮历史和模型均保留。相同 Key 为 DSH 选择 Flash、Codex 选择 Pro。经一次性审批，实际执行 pwd 和 uname -m，结果为 /workspaces 与 aarch64，回复中的代码换行开关有效。两台模拟器同时高负荷运行时，启动中一次 adb input 长文本缺少中段字符，重输完整，需另做启动输入复测。
+
+### 发现和边界
+
+初版方案请求拒绝 DSH 发送的 system 和 developer 消息，修正后重测。工具调用和结果不保证使用同一序号，修复后按调用恢复。退出第二个账号的夹具原先断言撤销第一个身份，改为互异的合成令牌并验证剩余账号仍可续用。期间的编译失败、测试文件名拼错、提示时限断言和 lint 缩进问题均已修正后复跑。未检验真实 ChatGPT 授权、付费额度、微信或其他第三方登录、真机、公网中继或生产签名。语音与远程协议沿用各自前次测试范围。
+
 ## 豆芽 0.1.31 首次启动修复（2026-12-24）
 
 基线为合并 0.1.30 的 main e0e2f453c81505ed7e7426f701b68052516af717。前一版的合并后 verify 已通过。详见[本次交接](handoffs/20261224-1823-first-launch.md)。
@@ -99,7 +120,7 @@ Android 14、ARM64 隔离模拟器 Pixel_7_API_34_arm64，emulator-5582、用户
 
 ## 豆芽 0.1.27 原生对话与远程协作（2026-12-24）
 
-基线 c32b110df2301c9f4a2a351b164f925997fb56ef，见[交接](handoffs/20261224-1020-native-workflows.md)。Android 设备验证使用 Pixel_7_API_34_arm64 的隔离测试副本 emulator-5582。Android 14、ARM64、用户 0，测试包为 com.tanuki.modern.rewrite.workspacecheck。仅使用合成账号、指定网关和测试工作区。
+基线 c32b110df2301c9f4a2a351b164f925997fb56ef，见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-原生对话与远程协作)。Android 设备验证使用 Pixel_7_API_34_arm64 的隔离测试副本 emulator-5582。Android 14、ARM64、用户 0，测试包为 com.tanuki.modern.rewrite.workspacecheck。仅使用合成账号、指定网关和测试工作区。
 
 - Flutter 3.50.4 的脚本格式检查、分析和 147 项测试通过。覆盖账户与多模型渠道、会话过滤、回复分支与重答、查看进度和改动、权限确认、终端回看与快捷输入、并行分工、语音入口、窄屏和引导内的准备进度。
 - 使用 JDK 17、Gradle 8.13 和本地仓库镜像执行 `./gradlew --offline --max-workers=2 -I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.27 -PtanukiVersionCode=32 :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug --continue`。调试包与仪器包构建通过，1,673 项 JVM 全部通过，无跳过。lint 没有错误，保留 126 条警告和 2 条提示。首次运行时 DshNativeComposerBindingTest 缺少受理回调，补齐后重跑。

@@ -387,14 +387,29 @@ class DshComposerController(
         ensureUploadWorker()
     }
 
+    /** 模型权限检查可能晚于后续输入。使用点击时的文本和版本，不能覆盖更新的草稿。 */
+    fun submitText(text: String, revision: Int, mode: DshSendMode) {
+        val current = _state.value
+        check(!current.sending)
+        if (current.inputRevision <= revision && (current.text != text || current.inputRevision != revision)) {
+            updateText(text, inputRevision = revision)
+        }
+        sendSnapshot(mode, text, revision)
+    }
+
     fun send(mode: DshSendMode = DshSendMode.QUEUE) {
+        val current = _state.value
+        sendSnapshot(mode, current.text, current.inputRevision)
+    }
+
+    private fun sendSnapshot(mode: DshSendMode, submittedText: String, revision: Int) {
         val current = _state.value
         val sessionId = current.sessionId ?: run {
             _state.update { it.copy(error = "请先选择对话") }
             return
         }
         if (current.sending) return
-        if (current.text.isBlank() && current.attachments.isEmpty()) return
+        if (submittedText.isBlank() && current.attachments.isEmpty()) return
         if (current.attachments.any { it.kind == DshAttachmentKind.FILE && it.status == DshAttachmentStatus.FAILED }) {
             _state.update { it.copy(error = "有附件上传失败，请重试或移除后再发送") }
             return
@@ -403,7 +418,7 @@ class DshComposerController(
             _state.update { it.copy(error = "文件仍在上传，请稍候再发送") }
             return
         }
-        val text = current.text.trim()
+        val text = submittedText.trim()
         if (text.startsWith("/") && !current.commandsLoaded) {
             _state.update { it.copy(error = "正在读取斜杠命令，请稍候再发送") }
             return
@@ -415,7 +430,6 @@ class DshComposerController(
         }
         val attachments = current.attachments
         // 发送时快照：成功返回后只清理这份快照，等待期间的编辑/新附件必须保留。
-        val submittedText = current.text
         val submittedAttachmentIds = attachments.map { it.id }.toSet()
         val requestGeneration = generation
         val officialVersionAtSend = officialStateVersion
@@ -479,7 +493,7 @@ class DshComposerController(
             result.onSuccess {
                 // 发送期间仍可继续编辑；只移除本次实际提交的文本/附件，保留之后的新输入。
                 val latest = _state.value
-                val keepText = if (latest.text == submittedText) "" else latest.text
+                val keepText = if (latest.inputRevision == revision && latest.text == submittedText) "" else latest.text
                 val keepAttachments = latest.attachments.filterNot { it.id in submittedAttachmentIds }
                 if (keepText.isBlank() && keepAttachments.isEmpty()) drafts.clear(sessionId)
                 else drafts.write(sessionId, keepText)

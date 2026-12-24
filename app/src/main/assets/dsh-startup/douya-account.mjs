@@ -1,5 +1,7 @@
 // 账号由官方 DSH 的模型服务调用。仅接收本机宿主签发的一次性请求，不提供账号读写或通用 RPC。
 import fs from 'node:fs';
+import {createRequire} from 'node:module';
+import {planAdapter} from './douya-plan.mjs';
 import net from 'node:net';
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
@@ -74,9 +76,10 @@ export async function* replies(stream) {
         yield {usage:{input:chunk.usage.inputTokens,output:chunk.usage.outputTokens}};
         break;
       case 'finish': {
-        check(!['error','cancelled','aborted'].includes(chunk.reason));
+        const reason=chunk.reason?.kind ?? chunk.reason;
+        check(!['error','cancelled','aborted'].includes(reason));
         for (const [idx,call] of calls) if (!complete.has(idx)) yield {call};
-        yield {finish:chunk.reason==='length'?'length':'stop'};
+        yield {finish:['max-tokens','length'].includes(reason)?'length':'stop'};
         return;
       }
     }
@@ -110,6 +113,7 @@ export function maintainConnection(connect, schedule=(action,ms)=>{
 function open(ctx, address, lost, connected) {
   const host = 'douya-llm-'+randomUUID();
   const control = new net.Socket();
+  const plans=planAdapter(ctx,address,host,createRequire(import.meta.url)('./model-gateway.cjs'));
   const pending = new Map();
   const active = new Set();
   let buffer = '', disposed = false;
@@ -164,6 +168,7 @@ function open(ctx, address, lost, connected) {
     disposed=true;
     for (const end of pending.values()) end('');
     for (const task of active) task.abort();
+    plans.close();
     control.destroy();
     if (server.listening) {server.close();server.closeAllConnections();}
     lost();
@@ -175,8 +180,14 @@ function open(ctx, address, lost, connected) {
     buffer += chunk;
     const lines = buffer.split('\n');
     buffer=lines.pop();
-    if (buffer.length>256) return close();
+    if (buffer.length>2*1024*1024) return close();
     for (const line of lines) {
+      if (line.startsWith('!')) {
+        try {
+          plans.update(JSON.parse(Buffer.from(line.slice(1),'base64').toString('utf8')));
+        } catch { plans.close(); }
+        continue;
+      }
       const [ticket,provider]=line.split(' ');
       pending.get(ticket)?.(provider);
     }

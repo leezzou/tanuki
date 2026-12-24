@@ -124,14 +124,21 @@ internal fun ChatSurface(
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
     val appearance by rememberAppearancePreferenceStore().state.collectAsState()
     val appearanceFrame = remember(appearance) { appearance.frame() }
-    val history = remember(s.messages, s.tools) { chatHistory(s) }
+    val history = remember(s.selectedId, s.messages, s.tools, questions.settled) {
+        chatHistory(s, questions.settled)
+    }
     val awaiting = remember(approvals.pending) { approvals.pending.map { it.request.sessionId }.toSet() }
     LaunchedEffect(composer, c.sessionId, awaiting) {
         c.sessionId?.let { composer.setAwaitingApproval(it, it in awaiting) }
     }
-    val visibleQuestions = remember(questions.pending, id, thread == null, online) {
+    val visibleQuestions = remember(questions.pending, id, thread == null, online, s.tools) {
         if (!online || thread != null) emptyList()
-        else questions.pending.filter { it.request.session == id }.take(4).map { it.view() }
+        else questions.pending.filter { it.request.session == id }.take(4).map { item ->
+            val step = item.request.call?.let { call ->
+                s.tools.lastOrNull { it.name == "ask_user_question" && it.callId == call }?.callSeq
+            }
+            if (step == null) item.view() else item.view() + ("step" to step)
+        }
     }
     val sessions = remember(s.sessions, version, awaiting, questions.pending) {
         val questionsBySession = questions.pending.groupBy { it.request.session }
@@ -150,8 +157,13 @@ internal fun ChatSurface(
                 "pending" to (requiresPermission || requests.isNotEmpty()))
         }
     }
+    val model = if (thread == null) hub?.modelFrame(s.selectedId).orEmpty() else emptyMap()
+    val limits by (activity.application as com.tanuki.TanukiApp).planAccounts.broker.limits.collectAsState()
+    val planId = thread?.channel?.takeIf { it.plan }?.id
+        ?: (model["currentProvider"] as? String)?.removePrefix("douya-")
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
-        (if (thread == null) hub?.modelFrame(s.selectedId).orEmpty() else emptyMap()) + mapOf(
+        model + mapOf(
+        "planLimited" to (!agents.remote && planId != null && planId in limits),
         "questions" to visibleQuestions,
         "effectiveReduceMotion" to TanukiDesign.tokens.reducedMotion,
         "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
@@ -290,7 +302,11 @@ internal fun ChatSurface(
             private fun parent() {
                 if (disposed) return
                 isEnabled = false
-                try { activity.onBackPressedDispatcher.onBackPressed() } finally { isEnabled = true }
+                try {
+                    activity.onBackPressedDispatcher.onBackPressed()
+                } finally {
+                    isEnabled = true
+                }
             }
             override fun handleOnBackPressed() {
                 // 回调在首帧之前就会安装，按键到达时再读取当前握手结果。

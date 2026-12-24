@@ -58,7 +58,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
             "magpie" to listOf("CODEX", "CLAUDE", "GEMINI", "QWEN")
         ).mapValues { it.value + listOf("PI", "GOOSE", "OPENCODE", "CUSTOM") }
 
-        val shared = (compatible.keys + ChannelAccess.accounts).associateWith { ChannelAccess.clients }
+        val shared = (compatible.keys + ChannelAccess.accounts + PLAN_PROVIDER).associateWith { ChannelAccess.clients }
         private fun validModel(model: String) = ChannelAccess.valid(model)
     }
     private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
@@ -86,6 +86,48 @@ internal class AccountProfiles(private val vault: SecretVault) {
         ChannelAccess.apply(row,emptyMap())
         write(listOf(row) + all.filterNot { it === existing })
         return row.getString("id")
+    }
+
+    /** 账号凭据独立加密。普通渠道只记录模型、可见范围和用户可编辑的名称。 */
+    fun plan(
+        id:String, models:Map<String,String>?, issue:String="", renewed:Boolean=false, signedIn:Boolean=true
+    ) {
+        require(validPlanId(id))
+        val rows=records()
+        val previous=rows.singleOrNull { it.getString("id")==id }
+        val original = previous?.toString()
+        val count=rows.count { it.optString("provider")==PLAN_PROVIDER }
+        require(previous!=null || count<32)
+        require(previous==null || previous.isPlan())
+        val name=generateSequence(1) { it+1 }.map { if (it==1) "ChatGPT" else "ChatGPT $it" }
+            .first { candidate -> rows.none { it.optString("name")==candidate } }
+        val current=previous ?: JSONObject().put("id",id).put("account",true).put("name",name)
+            .put("provider",PLAN_PROVIDER).put("agents",JSONArray()).put("choices",JSONObject())
+            .put("models",JSONArray()).put("model","")
+        if (models!=null) {
+            require(models.size<=1000 && models.keys.all(ChannelAccess::valid))
+            current.put("models",JSONArray(models.keys.toList()))
+            current.put("modelNames",JSONObject(models))
+            if (current.optString("model") !in models) current.put("model",models.keys.firstOrNull().orEmpty())
+        }
+        val usable=signedIn && issue.isEmpty() && ChannelAccess.catalog(current).isNotEmpty()
+        if (renewed || previous==null || usable!=ChannelAccess.available(current)) {
+            current.put("revision",UUID.randomUUID().toString())
+        }
+        current.put("signedIn",signedIn).put("available",usable).put("issue",issue)
+        ChannelAccess.apply(current,emptyMap())
+        // 刷新目录不能改变账号顺序，内容未变也无需重写加密文件。
+        if (previous == null) write(listOf(current) + rows)
+        else if (original != current.toString()) write(rows)
+    }
+
+    fun renamePlan(id:String,name:String) {
+        val rows=records()
+        val row=rows.single { it.getString("id")==id && it.isPlan() }
+        require(name.length in 1..48 && name.none(Char::isISOControl) &&
+            rows.none { it!==row && it.optString("name")==name })
+        row.put("name",name)
+        write(rows)
     }
 
     fun accessPreview(id: String, values: Frame) = get(id).also { ChannelAccess.apply(it,values) }
@@ -226,7 +268,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
             return null
         }
         return ChannelBinding(row.getString("id"),row.getString("revision"),ChannelAccess.selected(row,program.name),
-            program,row.optBoolean("account"))
+            program,row.optBoolean("account"),row.isPlan())
     }
 
     fun connection(program: AgentProgram): Pair<String, JSONObject> {

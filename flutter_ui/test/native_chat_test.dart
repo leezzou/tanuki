@@ -136,6 +136,93 @@ void main() {
     expect(find.textContaining('SANDBOX_ESCALATION_REJECTED'), findsOneWidget);
   });
 
+  testWidgets('已保存的回答可以直接打开系统分享入口', (tester) async {
+    await open(tester, {
+      'history': [
+        {'seq': 1, 'user': true, 'text': '合成提问'},
+        {'seq': 2, 'user': false, 'text': '测试回答'},
+      ],
+    });
+    await tester.tap(find.byTooltip('分享回答'));
+    await tester.pumpAndSettle();
+    expect(calls.where((name) => name == 'shareReply'), hasLength(1));
+  });
+
+  testWidgets('点发送立即显示用户消息，宿主确认后原位保留且不复制', (tester) async {
+    final chat = await open(tester, {'draft': '还没到宿主的消息'});
+    await chat.action('send', {'text': chat.input.text});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 130));
+    final bubble = find.byWidgetPredicate(
+      (w) => w is SelectableText && w.data == '还没到宿主的消息',
+    );
+    expect(bubble, findsOneWidget);
+    final original = tester.element(bubble);
+    expect(chat.input.text, isEmpty);
+    expect(chat.history, isEmpty);
+    chat.apply({'sending': true, 'draft': '还没到宿主的消息', 'attempt': 1});
+    await tester.pump();
+    expect(chat.input.text, isEmpty);
+    chat.edit('后续草稿');
+    chat.apply({
+      'running': true,
+      'sending': false,
+      'draft': '',
+      'history': [
+        {'user': true, 'seq': 8, 'text': '还没到宿主的消息'},
+      ],
+    });
+    await tester.pump();
+    expect(bubble, findsOneWidget);
+    expect(tester.element(bubble), same(original));
+    expect(chat.history, hasLength(1));
+    expect(chat.input.text, '后续草稿');
+    expect(calls.where((a) => a == 'send'), hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('转入空闲且没有历史回执时结束临时状态，下一条仍可发送', () async {
+    final outgoing = <Wire>[];
+    final chat = ChatModel(
+      dispatch: (name, args) async {
+        if (name == 'send') outgoing.add(args);
+      },
+    );
+    chat.apply({'id': 's', 'draft': '在路上', 'edit': 9, 'online': true});
+    await chat.action('send', {'text': chat.input.text});
+    expect(outgoing.single['edit'], 9);
+    chat.apply({'sending': true, 'attempt': 1});
+    chat.apply({'running': true, 'sending': false});
+    chat.edit('下一条');
+    chat.apply({'running': false});
+    expect(await chat.tryAction('send', {'text': chat.input.text}), isTrue);
+    expect(outgoing.last['text'], '下一条');
+    expect(outgoing.last['edit'], 10);
+    expect(outgoing, hasLength(2));
+    chat.dispose();
+  });
+
+  testWidgets('发送失败时撤回临时气泡，切换会话不串字，不把排队当作已发送', (tester) async {
+    final chat = await open(tester, {'draft': '暂时不可用'});
+    await chat.action('send', {'text': chat.input.text});
+    chat.apply({'sending': true, 'attempt': 1});
+    chat.apply({'sending': false, 'composeError': '通道不可用'});
+    await tester.pumpAndSettle();
+    expect(chat.input.text, '暂时不可用');
+    expect(find.byType(SelectableText), findsNothing);
+    chat.apply({'running': true, 'composeError': ''});
+    await chat.action('send', {'text': '进入队列'});
+    await tester.pump();
+    expect(find.text('进入队列'), findsNothing);
+    chat.apply({'running': false});
+    await chat.action('send', {'text': chat.input.text});
+    chat.apply({'id': '新对话', 'draft': '新的草稿'});
+    await tester.pumpAndSettle();
+    expect(find.text('暂时不可用'), findsNothing);
+    expect(chat.input.text, '新的草稿');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('首条问题未保存时可取回原文，保留新编辑且不会自动重发', (tester) async {
     final chat = await open(tester, {'draft': '第一条提问'});
     await chat.action('send', {'text': chat.input.text});

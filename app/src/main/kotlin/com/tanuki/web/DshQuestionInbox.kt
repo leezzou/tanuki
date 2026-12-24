@@ -22,6 +22,7 @@ internal data class OpenQuestion(
 internal data class QuestionList(
     val pending: List<OpenQuestion> = emptyList(),
     val revision: Long = 0L,
+    val settled: SettledQuestions = SettledQuestions(),
 )
 
 internal typealias QuestionRpc = suspend (String, JSONObject) -> Any?
@@ -74,12 +75,13 @@ internal class DshQuestionInbox(private val io: CoroutineDispatcher = Dispatcher
         val prior = data.value
         val item = prior.pending.firstOrNull { it.request.event == event } ?: return
         readSerial++
-        data.value = QuestionList(prior.pending - item, prior.revision + if (item.request.call != null) 1 else 0)
+        data.value = prior.copy(pending = prior.pending - item,
+            revision = prior.revision + if (item.request.call != null) 1 else 0)
     }
 
-    private suspend fun read(session: String, rpc: QuestionRpc): List<DshUserRequest> {
+    private suspend fun read(session: String, rpc: QuestionRpc): JSONObject {
         val request = JSONObject().put("request", JSONObject().put("sessionId", session))
-        return DshUserQuestions.continued(session, rpc("session/projections", request) as JSONObject)
+        return rpc("session/projections", request) as JSONObject
     }
 
     suspend fun refresh(session: String, rpc: QuestionRpc) {
@@ -88,7 +90,12 @@ internal class DshQuestionInbox(private val io: CoroutineDispatcher = Dispatcher
             if (connection == null) return
             ++readSerial
         }
-        val pending = try { read(session, rpc) }
+        val (pending, settled) = try {
+            val snapshot = read(session, rpc)
+            withContext(io) {
+                DshUserQuestions.continued(session, snapshot) to SettledQuestions.from(session, snapshot)
+            }
+        }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { return }
         synchronized(this) {
@@ -99,7 +106,7 @@ internal class DshQuestionInbox(private val io: CoroutineDispatcher = Dispatcher
             val late = pending.filterNot { it.call in active }.take(16).map { request ->
                 prior.firstOrNull { it.request == request } ?: OpenQuestion(request)
             }
-            data.value = data.value.copy(pending = current + late)
+            data.value = data.value.copy(pending = current + late, settled = settled)
         }
     }
 
@@ -126,7 +133,7 @@ internal class DshQuestionInbox(private val io: CoroutineDispatcher = Dispatcher
         var stale = false
         try {
             if (request.continued) {
-                val active = read(session, rpc)
+                val active = DshUserQuestions.continued(session, read(session, rpc))
                 stale = request !in active
                 check(!stale && visible())
                 verify()
@@ -149,7 +156,9 @@ internal class DshQuestionInbox(private val io: CoroutineDispatcher = Dispatcher
                     readSerial++
                     if (sent || stale) replace(key, null)
                     else replace(key, item.copy(error = "未收到确认，请先核对对话再重试"))
-                    if (stale) data.value = data.value.copy(revision = data.value.revision + 1)
+                    if (stale || sent && request.continued) {
+                        data.value = data.value.copy(revision = data.value.revision + 1)
+                    }
                 }
             }
         }
