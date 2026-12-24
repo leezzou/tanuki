@@ -19,10 +19,10 @@ internal fun DshFollowParser.toLiveEvents(value: JSONObject): List<DshLiveEvent>
     accept(value).forEach { frame ->
         add(when (frame) {
             is DshFollowFrame.Snapshot -> DshLiveEvent.Snapshot(
-                frame.messages, frame.hasMore, frame.liveText, frame.tools, frame.coordination
+                frame.messages, frame.hasMore, frame.liveText, frame.tools, frame.coordination, frame.thinking
             )
             is DshFollowFrame.Message -> DshLiveEvent.Message(frame.message)
-            is DshFollowFrame.Streaming -> DshLiveEvent.Streaming(frame.text)
+            is DshFollowFrame.Streaming -> DshLiveEvent.Streaming(frame.text, frame.thinking)
             is DshFollowFrame.Finished -> DshLiveEvent.Finished(frame.committed)
             is DshFollowFrame.Coordination -> DshLiveEvent.Coordination(frame.update)
         })

@@ -117,7 +117,8 @@ class _HubPageState extends State<_HubPage> {
       _pushHub(context, PeerPage(chat: chat));
       return;
     }
-    if (chat.id.isEmpty ||
+    if (chat.has('serviceStopping') ||
+        chat.id.isEmpty ||
         (tool != 'voice' && (!chat.has('online') || chat.has('cli')))) {
       _prepareTool(context, chat, tool);
       return;
@@ -142,6 +143,9 @@ class _HubPageState extends State<_HubPage> {
           .toLowerCase()
           .replaceAll('登陆', '登录')
           .replaceAll(RegExp(r'[\s\u3000\-_/]+'), ' ')
+          .replaceAll(RegExp(r'\b(?:log *in|sign *in)\b'), '登录')
+          .replaceAll(RegExp(r'\binstall\b'), '安装')
+          .replaceAll(RegExp(r'\bmodels?\b'), '模型')
           .trim();
 
   void _accounts() {
@@ -155,12 +159,13 @@ class _HubPageState extends State<_HubPage> {
 
   String _terms(String label) => switch (label) {
     '账号与模型' =>
-      '登录 授权 设备码 api key apikey 填key 填写密钥 供应商 模型渠道 共享 按 agent 逐个 分配 选模 切换模型 chatgpt '
+      '登录 授权 设备码 dsh api key apikey 填key 填写密钥 供应商 模型渠道 共享 按 agent 逐个 分配 选模 切换模型 chatgpt '
           '${_channelNames.values.join(' ')} ${_agentPrograms.map((p) => p.$2).join(' ')}',
     '安装与切换 Agent' => _agentPrograms.map((p) => p.$2).join(' '),
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
-    '本机引擎' => 'ubuntu node.js proot tawcroot direct 安装 启动 备份 更新',
+    '本机引擎' =>
+      'DSH 自动启动 打开豆芽时启动 DSH 开机自启 ubuntu node.js proot tawcroot direct 安装 启动 备份 更新',
     '远程主机' => 'ssh DSH Remote 扫码 连接电脑 中继 服务器',
     '交互式终端' => 'terminal shell 命令行',
     '外观与字号' =>
@@ -244,7 +249,9 @@ class _HubPageState extends State<_HubPage> {
       final remote = chat.has('remote') || chat.has('sshOnly');
       final colors = Theme.of(context).colorScheme;
       final version = chat.text('dsh');
-      final status = chat.has('busy')
+      final status = chat.has('serviceStopping')
+          ? '正在停止'
+          : chat.has('busy')
           ? '准备中'
           : !remote && chat.has('online')
           ? '运行中'
@@ -379,6 +386,7 @@ class _HubPageState extends State<_HubPage> {
           ),
         ],
         '系统': [
+          localHost,
           _HubRow(
             Icons.phone_android_outlined,
             '手机控制',
@@ -540,6 +548,9 @@ class _RuntimePage extends StatelessWidget {
     builder: (context, _) {
       final busy = chat.has('busy');
       final next = chat.has('updateAvailable');
+      final autoStart = chat.flag('autoStart');
+      void toggleStart(bool value) =>
+          chat.action('hubOption', {'key': 'autoStart', 'enabled': value});
       final online = chat.has('online') && !chat.has('remote');
       return StudioBackdrop(
         child: Scaffold(
@@ -554,6 +565,24 @@ class _RuntimePage extends StatelessWidget {
             padding: const EdgeInsets.all(16),
             children: [
               _HubGroup('运行环境', [
+                _HubRow(
+                  Icons.power_settings_new_rounded,
+                  '打开豆芽时启动 DSH',
+                  () => toggleStart(!autoStart),
+                  end: Switch.adaptive(
+                    value: autoStart,
+                    onChanged: toggleStart,
+                  ),
+                ),
+                if (chat.has('serviceFailed') && !busy && !online)
+                  _HubRow(
+                    Icons.info_outline_rounded,
+                    chat.text('failure').isEmpty
+                        ? '启动未完成'
+                        : chat.text('failure'),
+                    () => chat.action('hubPrepare'),
+                    detail: '点此重试',
+                  ),
                 _HubRow(
                   Icons.computer_outlined,
                   'Ubuntu ARM64',

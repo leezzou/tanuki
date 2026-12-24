@@ -1,0 +1,421 @@
+part of 'main.dart';
+
+/// 同一次回答使用同一棵排版树。渲染器只推进收到的内容，结束时追上余下的文字。
+class _ReplyBody extends StatelessWidget {
+  const _ReplyBody({
+    required this.text,
+    required this.chat,
+    required this.streaming,
+    required this.reveal,
+  });
+  final ChatModel chat;
+  final String text;
+  final bool streaming;
+  final bool reveal;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final motion = reveal && !MediaQuery.disableAnimationsOf(context);
+    final style = TextStyle(
+      fontSize: 16,
+      height: 1.58,
+      letterSpacing: .05,
+      color: colors.onSurface,
+    );
+    final accent = colors.surfaceContainerLow;
+    return SelectionArea(
+      child: md.GptMarkdown(
+        text,
+        style: style,
+        isStreaming: streaming,
+        animation: motion
+            ? md.GptMarkdownAnimation.fade
+            : md.GptMarkdownAnimation.none,
+        charactersPerSecond: 120,
+        revealFadeSeconds: .24,
+        // 消息不触发网络图片或 HTML 资源加载，链接交给宿主检查。
+        html: false,
+        autolinkSchemes: const {'https', 'http'},
+        imageBuilder: (context, url, width, height) => const Text('〔图片〕'),
+        onLinkTap: (url, title) => chat.action('link', {'url': url}),
+        styleSheet: md.GptMarkdownStyleSheet(
+          blockSpacing: 11,
+          heading: md.HeadingStyle(
+            showDivider: false,
+            textStyle: style.copyWith(
+              fontSize: 18,
+              height: 1.42,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          inlineCode: md.InlineCodeStyle(
+            color: colors.onSurface,
+            fontFamily: 'monospace',
+            fontSizeFactor: .84,
+            backgroundColor: colors.surface.withValues(alpha: .65),
+            borderColor: colors.outlineVariant.withValues(alpha: .45),
+            borderRadius: const Radius.circular(5),
+          ),
+        ),
+        codeBuilder: (context, name, code, closed) {
+          final source = code.endsWith('\n')
+              ? code.substring(0, code.length - 1)
+              : code;
+          return DecoratedBox(
+            decoration: BoxDecoration(
+              color: Color.alphaBlend(
+                colors.surface.withValues(alpha: .55),
+                accent,
+              ),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: colors.outlineVariant.withValues(alpha: .66),
+              ),
+            ),
+            child: _CodeCard(
+              chat: chat,
+              text: source,
+              language: name.trim().split(RegExp(r'\s+')).first,
+              closed: closed || !streaming,
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SourceListing extends StatelessWidget {
+  const _SourceListing({
+    required this.text,
+    required this.language,
+    required this.ready,
+  });
+  final String text;
+  final String language;
+  final bool ready;
+  static final _syntax = allLanguagesRegistry();
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      fontFamily: 'monospace',
+      fontSize: 13,
+      height: 1.5,
+      color: Theme.of(context).colorScheme.onSurface,
+    );
+    // 源码还在增长时不为每个字触发整块高亮，超长块和未知语法退回可选择的文本。
+    final grammar = ready && text.length <= 16384
+        ? _syntax.lookup(language.toLowerCase())
+        : null;
+    if (grammar == null) return SelectableText(text, style: style);
+    return syntax.CodeView(
+      text,
+      language: grammar,
+      wrap: true,
+      padding: EdgeInsets.zero,
+      style: style,
+    );
+  }
+}
+
+/// 只有到达时就在视口内的行才有入场效果。滚回历史和重复投递不再次播放。
+class _Arrival extends StatefulWidget {
+  const _Arrival({
+    super.key,
+    this.receipts,
+    required this.animate,
+    required this.outgoing,
+    required this.child,
+  });
+  final List<_AnswerReceipt>? receipts;
+  final bool animate;
+  final bool outgoing;
+  final Widget child;
+  @override
+  State<_Arrival> createState() => _ArrivalState();
+}
+
+class _ArrivalState extends State<_Arrival>
+    with SingleTickerProviderStateMixin {
+  AnimationController? entrance;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      entrance?.value = 1;
+    } else if (entrance == null && widget.animate) {
+      entrance = AnimationController(
+        vsync: this,
+        duration: Duration(milliseconds: widget.outgoing ? 360 : 215),
+      )..forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    entrance?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final animation = entrance;
+    final body = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [widget.child, ...?widget.receipts],
+    );
+    if (animation == null) return body;
+    return AnimatedBuilder(
+      animation: animation,
+      child: body,
+      builder: (context, child) {
+        final progress = animation.value;
+        final fade = Curves.easeOutCubic.transform(
+          (progress * 1.55).clamp(0.0, 1.0),
+        );
+        final t = (widget.outgoing ? Curves.easeOutBack : Curves.easeOutCubic)
+            .transform(progress);
+        return Opacity(
+          opacity: fade,
+          child: Transform.translate(
+            offset: Offset(0, (widget.outgoing ? 32.0 : 7.0) * (1 - t)),
+            child: Transform.scale(
+              alignment: Alignment.bottomRight,
+              scale: widget.outgoing ? .955 + .045 * t : 1,
+              child: child,
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 只补偿尾部新增的内容。翻阅已有消息时，流式回复不会把正在看的字顶走。
+class _ConversationPhysics extends ScrollPhysics {
+  const _ConversationPhysics({super.parent, required this.hold});
+  final bool Function() hold;
+  @override
+  _ConversationPhysics applyTo(ScrollPhysics? ancestor) =>
+      _ConversationPhysics(parent: buildParent(ancestor), hold: hold);
+  @override
+  double adjustPositionForNewDimensions({
+    required ScrollMetrics oldPosition,
+    required ScrollMetrics newPosition,
+    required bool isScrolling,
+    required double velocity,
+  }) {
+    final shift = newPosition.maxScrollExtent - oldPosition.maxScrollExtent;
+    if (!isScrolling &&
+        shift.isFinite &&
+        shift != 0 &&
+        hold() &&
+        oldPosition.viewportDimension == newPosition.viewportDimension &&
+        oldPosition.pixels == newPosition.pixels &&
+        !oldPosition.outOfRange) {
+      return (oldPosition.pixels + shift).clamp(
+        newPosition.minScrollExtent,
+        newPosition.maxScrollExtent,
+      );
+    }
+    return super.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: newPosition,
+      isScrolling: isScrolling,
+      velocity: velocity,
+    );
+  }
+}
+
+class _ReplyActivity extends StatelessWidget {
+  const _ReplyActivity({required this.sending, required this.thinking});
+  final bool sending;
+  final bool thinking;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 10),
+      child: Row(
+        children: [
+          _ActionMark(
+            icon: thinking ? Icons.hub_outlined : Icons.auto_awesome_outlined,
+            running: true,
+          ),
+          const SizedBox(width: 9),
+          Text(
+            sending
+                ? '正在发送'
+                : thinking
+                ? '正在思考'
+                : '等待回复',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ActionMark extends StatelessWidget {
+  const _ActionMark({
+    required this.icon,
+    this.running = false,
+    this.failed = false,
+  });
+  final IconData icon;
+  final bool running;
+  final bool failed;
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final tint = failed
+        ? colors.error
+        : running
+        ? colors.primary
+        : colors.onSurfaceVariant;
+    return Container(
+      width: 24,
+      height: 24,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        color: tint.withValues(alpha: .09),
+      ),
+      child: Icon(icon, size: 16, color: tint),
+    );
+  }
+}
+
+/// 过程里展示最近几步。命令仅显示安全的程序名和已知只读参数，完整输出仍由用户点开。
+class _LiveSteps extends StatelessWidget {
+  const _LiveSteps({required this.steps});
+  final List<Wire> steps;
+
+  (IconData, String) _summary(Wire step) {
+    final name = (step['name'] as String? ?? '').toLowerCase();
+    if (name.contains('bash') || name == 'exec' || name.contains('shell')) {
+      final command = (step['command'] as String? ?? '').trim();
+      final program = RegExp(r'^[\w.-]+').firstMatch(command)?.group(0);
+      if ([
+        'pwd',
+        'uname -m',
+        'node -v',
+        'git status',
+        'git diff',
+        'ls',
+        'ls -la',
+      ].contains(command)) {
+        return (Icons.terminal_rounded, '运行 · $command');
+      }
+      final shown = [
+        'git',
+        'ls',
+        'rg',
+        'npm',
+        'node',
+        'dart',
+        'flutter',
+        'python3',
+        'bash',
+        'sh',
+        'go',
+        'cargo',
+        'gradle',
+        'java',
+        'cat',
+        'find',
+        'grep',
+      ].contains(program);
+      return (Icons.terminal_rounded, shown ? '运行 · $program' : '运行命令');
+    }
+    if (name.contains('ask_user')) return (Icons.help_outline, '提问');
+    if (name.contains('read')) return (Icons.article_outlined, '读取文件');
+    if (name.contains('write') ||
+        name.contains('edit') ||
+        name.contains('patch'))
+      return (Icons.edit_note_rounded, '修改文件');
+    if (name.contains('search') || name.contains('grep'))
+      return (Icons.manage_search_rounded, '搜索');
+    if (name.contains('agent')) return (Icons.groups_2_outlined, '与助手协作');
+    if (name.contains('browser') || name.contains('web_fetch'))
+      return (Icons.language_rounded, '访问网页');
+    if (name.contains('phone')) return (Icons.phone_android_outlined, '手机工具');
+    return (Icons.extension_outlined, name.isEmpty ? '调用工具' : name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final first = math.max(0, steps.length - 3);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (first > 0)
+          Padding(
+            padding: const EdgeInsets.only(left: 2, bottom: 5),
+            child: Text('还有 $first 个步骤', style: theme.textTheme.labelMedium),
+          ),
+        for (int i = first; i < steps.length; i++)
+          Builder(
+            key: ValueKey(i),
+            builder: (context) {
+              final step = steps[i];
+              final (icon, label) = _summary(step);
+              final running = step['status'] == 'RUNNING';
+              final error = step['status'] == 'FAILED';
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  children: [
+                    _ActionMark(icon: icon, running: running, failed: error),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: error ? colors.error : colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    if (running && !MediaQuery.disableAnimationsOf(context))
+                      const SizedBox.square(
+                        dimension: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.5),
+                      )
+                    else
+                      Icon(
+                        running
+                            ? Icons.schedule_rounded
+                            : error
+                            ? Icons.error_outline
+                            : Icons.done_rounded,
+                        size: 16,
+                        color: error ? colors.error : colors.onSurfaceVariant,
+                      ),
+                    const SizedBox(width: 5),
+                    Icon(
+                      Icons.expand_more_rounded,
+                      size: 16,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+      ],
+    );
+  }
+}

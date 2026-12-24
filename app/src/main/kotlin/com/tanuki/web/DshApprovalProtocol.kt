@@ -105,6 +105,9 @@ object DshApprovalProtocol {
     fun answerNextBody(rpcId: String, clientId: String, eventId: String): String =
         resultBody(rpcId, clientId, eventId, JSONObject().put("kind", "next"))
 
+    internal fun questionBody(rpcId: String, clientId: String, eventId: String, answer: DshUserAnswer): String =
+        resultBody(rpcId, clientId, eventId, answer.outcome())
+
     private fun resultBody(rpcId: String, clientId: String, eventId: String, outcome: JSONObject): String =
         JSONObject()
             .put("type", "client-request")
@@ -150,8 +153,11 @@ object DshApprovalProtocol {
 
     private fun parseWaterfall(value: JSONObject): DshEventFrame {
         if (value.optString("event") == "approval/request") return parseApproval(value)
-        val eventId = value.optString("eventId")
+        val eventId = value.opt("eventId") as? String ?: return DshEventFrame.Ignored
         if (!safeId(eventId, 128)) return DshEventFrame.Ignored
+        if (value.opt("event") == "user-questions/request") {
+            DshUserQuestions.live(eventId, value)?.let { return DshEventFrame.Question(it) }
+        }
         return DshEventFrame.UnsupportedWaterfall(eventId)
     }
 

@@ -102,7 +102,9 @@ internal object DirectEngine {
             command += rest
         } else {
             require(rest.isNotEmpty() && entry.matches(rest.first()))
-            require(rest.drop(1) == listOf("web", "--no-open", "--host", "127.0.0.1", "--port", "0"))
+            val standard = listOf(args.first(), rest.first(), "web", "--no-open", "--host", "127.0.0.1", "--port", "0")
+            require(rest == standard.drop(1) || (DshStartup.GUEST_DIR in mounts &&
+                rest == DshStartup.overlay(standard, true).drop(1)))
             command += translated(rest.first())
             command += rest.drop(1)
         }

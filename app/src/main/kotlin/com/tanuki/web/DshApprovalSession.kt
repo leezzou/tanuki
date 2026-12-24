@@ -28,11 +28,12 @@ class DshApprovalSession(
         fun onChatSignal(signal: ChatSignal) = Unit
 
         fun onApproval(request: DshApprovalRequest)
+        fun onQuestion(request: DshUserRequest) = onUnsupportedWaterfall(requireNotNull(request.event))
 
         /** Host 撤回了审批请求；界面应移除对应卡片。 */
         fun onCancel(eventId: String)
 
-        /** 合法但本切片不展示的 waterfall（如用户提问）；由上层回 next。 */
+        /** 无法完整识别的 waterfall 由上层回 next，留给下一个处理端。 */
         fun onUnsupportedWaterfall(eventId: String)
 
         /** 连接断开或读取失败；界面保留但禁用回答，并显示中文错误。 */
@@ -80,6 +81,7 @@ class DshApprovalSession(
                         listener.onReady()
                     }
                     is DshEventFrame.Approval -> listener.onApproval(frame.request)
+                    is DshEventFrame.Question -> listener.onQuestion(frame.request)
                     is DshEventFrame.Cancelled -> listener.onCancel(frame.eventId)
                     is DshEventFrame.UnsupportedWaterfall -> listener.onUnsupportedWaterfall(frame.eventId)
                     is DshEventFrame.StreamError -> disconnect("审批通道返回错误（${frame.code}）")
@@ -146,6 +148,13 @@ class DshApprovalSession(
         val snapshot = readySnapshot().getOrElse { return Result.failure(it) }
         return postResult(snapshot, eventId) { rpcId ->
             DshApprovalProtocol.answerNextBody(rpcId, snapshot.clientId, eventId)
+        }
+    }
+
+    override fun answerQuestion(eventId: String, answer: DshUserAnswer): Result<Unit> {
+        val snapshot = readySnapshot().getOrElse { return Result.failure(it) }
+        return postResult(snapshot, eventId) { rpcId ->
+            DshApprovalProtocol.questionBody(rpcId, snapshot.clientId, eventId, answer)
         }
     }
 
@@ -316,6 +325,9 @@ interface DshApprovalTransport {
 
     /** 对不支持的合法 waterfall 回 next，避免 Host 永久等待。 */
     fun answerNext(eventId: String): Result<Unit>
+
+    fun answerQuestion(eventId: String, answer: DshUserAnswer): Result<Unit> =
+        Result.failure(IOException("当前连接不支持提问"))
 
     fun close()
 }

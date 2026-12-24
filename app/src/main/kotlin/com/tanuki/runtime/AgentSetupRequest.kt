@@ -10,12 +10,13 @@ class AgentSetupRequest private constructor(
     val program: AgentProgram,
     private val action: String,
     private val source: String,
-    private val localOnly: Boolean = false
+    private val localOnly: Boolean = false,
+    private val gateway: String = ""
 ) {
     /** 只有本 APK 的对话桥可以随启动设置切换。安装、检查和登录保持兼容环境。 */
     internal val chatBridge: Boolean get() = action.isEmpty() && !localOnly
 
-    internal fun localArgs() = listOf("/opt/node/bin/node", "-e", source, "--") + arguments()
+    internal fun localArgs() = listOf("/opt/node/bin/node", "-e", gateway + source, "--") + arguments()
     private fun arguments() = when (action) {
         "" -> listOf(program.name)
         "INVENTORY" -> listOf(action)
@@ -33,7 +34,8 @@ class AgentSetupRequest private constructor(
     companion object {
         internal fun launch(context: Context, program: AgentProgram): AgentSetupRequest {
             val source = context.assets.open("cli/bridge.cjs").bufferedReader().use { it.readText() }
-            return AgentSetupRequest(program, "", source)
+            val gateway = context.assets.open("cli/model-gateway.cjs").bufferedReader().use { it.readText() }
+            return AgentSetupRequest(program, "", source, gateway = gateway + "\n")
         }
 
         internal fun login(context: Context, program: AgentProgram): AgentSetupRequest {

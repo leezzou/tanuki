@@ -60,6 +60,7 @@ data class DshNativeState(
     val actionError: String? = null,
     val notice: String? = null,
     val streamingText: String = "",
+    val thinking: Boolean = false,
     /** 与文本消息按 seq 交错渲染的工具调用卡片；来自同一官方 session/page 或 follow 事件。 */
     val tools: List<DshToolItem> = emptyList(),
     /** 最近一次发送失败的原文与原因；保留在页面上供复制、重试或回填输入框。 */
@@ -322,6 +323,7 @@ class DshNativeController(
                 actionError = null,
                 notice = null,
                 streamingText = "",
+                thinking = false,
                 failedPrompt = null
             )
         }
@@ -578,7 +580,8 @@ class DshNativeController(
                         // 合并阶段不截断工具，窗口与视口释放统一由 trimWindow 负责。
                         tools = DshToolMerge.merge(state.tools, event.tools, maxTools = null),
                         hasMore = state.hasMore || event.hasMore,
-                        streamingText = event.liveText
+                        streamingText = event.liveText,
+                        thinking = event.thinking
                     ).withCoordination(event.coordination)
                 }
             }
@@ -588,6 +591,7 @@ class DshNativeController(
                     state.copy(
                         // 同 seq 重复投递只保留一份；重放/重连不会插入第二条气泡。
                         messages = DshMessageLedger.merge(state.messages, listOf(event.message)),
+                        thinking = state.thinking && event.message.role != DshMessageRole.ASSISTANT,
                         streamingText = if (event.message.role == DshMessageRole.ASSISTANT) "" else state.streamingText
                     )
                 }
@@ -595,8 +599,12 @@ class DshNativeController(
             is DshLiveEvent.Timeline -> _state.update { state ->
                 state.copy(tools = DshToolMerge.merge(state.tools, event.tools, maxTools = null))
             }
-            is DshLiveEvent.Streaming -> scheduleStreaming(event.text)
+            is DshLiveEvent.Streaming -> {
+                _state.update { if (it.thinking == event.thinking) it else it.copy(thinking = event.thinking) }
+                scheduleStreaming(event.text)
+            }
             is DshLiveEvent.Finished -> {
+                _state.update { if (it.thinking) it.copy(thinking = false) else it }
                 // 结束事件到达时先同步发布最后一帧，避免 committed 文本停在上一帧。
                 if (event.committed) commitStreamingNow() else resetStreaming()
             }
@@ -674,7 +682,7 @@ class DshNativeController(
 
     private fun resetStreaming() {
         cancelStreamFlush()
-        _state.update { if (it.streamingText.isEmpty()) it else it.copy(streamingText = "") }
+        _state.update { if (it.streamingText.isEmpty() && !it.thinking) it else it.copy(streamingText = "", thinking = false) }
     }
 
     private fun refreshMessages(sessionId: String, token: Int) {

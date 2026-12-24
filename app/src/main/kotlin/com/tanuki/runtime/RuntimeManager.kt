@@ -831,35 +831,37 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         event("项目容量预算已保存；现有文件保留")
         refreshWorkspaceStorage()
     }
-    /**
-     * 首帧前提前拉起已安装且空闲的运行时。
-     *
-     * 只发起既有前台服务 START 动作，安装/密钥/用户数据仍走 [start] 的原有流程；
-     * 条件不满足、重复调用或系统拒绝时返回 false，不改变当前状态。
-     */
+    /** 用于拒绝用户停止或主机变化之前排队的启动请求。 */
     @Synchronized fun startRequestGeneration(): Long = runtimeGeneration
     fun startServiceIntent(early: Boolean = false): Intent = startServiceIntent(early, startRequestGeneration())
     private fun startServiceIntent(early: Boolean, generation: Long): Intent =
         Intent(context, RuntimeService::class.java).setAction(if (early) "START_EARLY" else "START")
             .putExtra(START_REQUEST_GENERATION, generation)
 
-    fun requestEarlyStart(enabled: Boolean): Boolean = requestEarlyStart(enabled, startRequestGeneration())
-    private fun requestEarlyStart(enabled: Boolean, expectedGeneration: Long): Boolean {
-        if (!initialization.isComplete) {
-            if (!enabled) return false
-            scope.launch {
-                if (awaitInitialized()) requestEarlyStart(enabled, expectedGeneration)
-            }
-            return true
-        }
-        if (!initialization.succeeded) return false
-        return earlyStartGate.request(earlyConditions(enabled)) {
-            try {
-                context.startForegroundService(startServiceIntent(early = true, generation = expectedGeneration))
-                event("启动优化：已请求在首帧前提前拉起已就绪的 DSH")
-            } catch (error: Throwable) {
-                event("提前启动未能发起，仍可手动启动：${Redact.text(error.message ?: error.javaClass.simpleName)}")
-                throw error
+    /** 冷启动等待恢复完成，热启动等待短暂的检查任务。离开前台或用户手动停止立即作废。 */
+    suspend fun requestForegroundStart(enabled: () -> Boolean) {
+        val generation = startRequestGeneration()
+        if (!enabled() || !awaitInitialized()) return
+        withTimeoutOrNull(90_000) {
+            while (enabled() && generation == startRequestGeneration()) {
+                val conditions = earlyConditions(true)
+                if (!conditions.enabled || conditions.environment != EnvironmentState.READY || conditions.liveChild ||
+                    conditions.stopping || conditions.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING) ||
+                    conditions.update == UpdateState.RECOVERY_REQUIRED || autoRestartJob?.isActive == true) return@withTimeoutOrNull
+                if (conditions.operationActive) {
+                    delay(350)
+                    continue
+                }
+                earlyStartGate.request(conditions,generation) {
+                    try {
+                        context.startForegroundService(startServiceIntent(early = true, generation = generation))
+                        event("打开应用，启动本机 DSH")
+                    } catch (error: Exception) {
+                        event("系统未接受启动请求，可手动重试")
+                        throw error
+                    }
+                }
+                return@withTimeoutOrNull
             }
         }
     }
@@ -994,12 +996,13 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         if (!initialization.succeeded) return
         withStartAdmission(this, generation, { runtimeGeneration }, { stopping }) {
             // 服务端收到 START_EARLY 时重新校验，避免请求后环境变化或已被安装/手动启动占用。
-            if (early && !EarlyRuntimeStart.shouldStart(earlyConditions(true))) return
+            if (early && !EarlyRuntimeStart.shouldStart(earlyConditions(
+                    context.getSharedPreferences("runtime",0).getBoolean(EarlyRuntimeStart.PREFERENCE,true)))) return
             if(stopping || state.value.service==ServiceState.STOPPING){event("服务正在停止，请稍后启动");return}
             if (serverJob?.isActive == true || child != null) return
             if (!automatic) autoRestartJob?.cancel()
             val nowMillis = System.currentTimeMillis()
-            val prepared = if (automatic) failurePolicy.prepareAutomaticStart(recoveryState.value, nowMillis)
+            val prepared = if (automatic || early) failurePolicy.prepareAutomaticStart(recoveryState.value, nowMillis)
             else failurePolicy.prepareManualStart(recoveryState.value, nowMillis)
             if (prepared != recoveryState.value) publishRecovery(prepared)
             runtimeGeneration++

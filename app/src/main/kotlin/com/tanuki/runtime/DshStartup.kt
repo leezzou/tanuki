@@ -47,7 +47,16 @@ data class DshStartupConfig(
 object DshStartup {
     const val GUEST_DIR = "/opt/tanuki-startup"
     const val SCRIPT_NAME = "path-cache.cjs"
-    internal val components = listOf(SCRIPT_NAME, "session-publish.cjs", "session-publish.node")
+    const val OVERLAY = "douya.patch.yml"
+    internal val components = listOf(SCRIPT_NAME, "session-publish.cjs", "session-publish.node",
+        OVERLAY, "douya-mcp.mjs", "douya-account.mjs")
+
+    // 保持安全模式独立；不改已安装的官方包和用户 profile。
+    internal fun overlay(arguments: List<String>, normal: Boolean): List<String> {
+        if (!normal || arguments.getOrNull(2) != "web" ||
+            arguments.drop(3) != listOf("--no-open", "--host", "127.0.0.1", "--port", "0")) return arguments
+        return arguments.take(3) + listOf("--patch", "$GUEST_DIR/$OVERLAY") + arguments.drop(3)
+    }
 
     fun directory(paths: Paths) = File(paths.base, "dsh-startup-tools")
 
@@ -69,6 +78,10 @@ object DshStartup {
                 atomicWrite(script, bytes)
             }
         }
+        val address = com.tanuki.chat.ChannelHost.address.toByteArray()
+        val endpoint = File(tools,"channel-address")
+        if (!endpoint.isFile || Files.isSymbolicLink(endpoint.toPath()) || endpoint.length() != address.size.toLong()
+            || !endpoint.readBytes().contentEquals(address)) atomicWrite(endpoint,address)
         File(tools, SCRIPT_NAME)
     }.onFailure {
         android.util.Log.w("TANUKI_RUNTIME", "DSH startup path cache unavailable: ${it.message}")

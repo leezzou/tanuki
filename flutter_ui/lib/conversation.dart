@@ -17,34 +17,133 @@ class _ConversationState extends State<Conversation> {
   final _indices = <Key, int>{};
   final _rendered = <int, Widget>{};
 
-  Key _key(Wire row) => ValueKey((row['seq'], row.containsKey('steps')));
+  final _answered = <Key, List<_AnswerReceipt>>{};
+  final _adopted = <Key, Key>{};
+  final _arriving = <Key>{};
+  Key? _live;
+  String _lastText = '';
+  bool _busy = false;
+  bool _newStream = false;
+  int _tail = -1;
+  DateTime? _anchoring;
 
-  // 第 0 行显示流式回复。新消息插入时，展开的工具详情和选区跟随原行移动。
-  void _indexHistory(List<Wire> rows) {
-    if (_revision == chat.revision) return;
-    _revision = chat.revision;
-    _indices.clear();
-    _rendered.clear();
-    for (var i = 0; i < rows.length; i++) {
-      _indices[_key(rows[i])] = rows.length - i;
-    }
+  Key _identity(Wire row) => ValueKey((row['seq'], row.containsKey('steps')));
+  Key _key(Wire row) {
+    final original = _identity(row);
+    return _adopted[original] ?? original;
   }
 
-  // 仅复用按需渲染的近期行。输入草稿或更新流式内容时不重复构建历史 Markdown。
+  // 以稳定的行标识把临时回答移交给历史。不能让消息落盘后重新打字或丢失选区。
+  void _indexHistory(List<Wire> rows, String stream, bool busy) {
+    final changed = _revision != chat.revision;
+    final hadLive = _live != null;
+    if (!changed && hadLive == stream.isNotEmpty && busy == _busy) {
+      _lastText = stream;
+      return;
+    }
+    final initial = _revision < 0;
+    final shouldAnimate = !initial && !chat.has('loading') && !_away;
+    if (changed && hadLive) {
+      for (final row in rows.reversed) {
+        final seq = row['seq'];
+        if (seq is! int ||
+            seq <= _tail ||
+            row['user'] == true ||
+            row['text'] is! String)
+          continue;
+        final value = row['text'] as String;
+        if (stream.isEmpty ||
+            value.startsWith(_lastText) && !stream.startsWith(_lastText)) {
+          _adopted[_identity(row)] = _live!;
+          _live = null;
+        }
+        break;
+      }
+    }
+    if (stream.isEmpty) {
+      _live = null;
+    } else if (_live == null) {
+      _live = UniqueKey();
+      _newStream = shouldAnimate;
+    }
+    _lastText = stream;
+    _revision = chat.revision;
+    _busy = busy;
+    _indices.clear();
+    _rendered.clear();
+    _arriving.clear();
+    final extra = _live == null ? 0 : 1;
+    if (_live != null) _indices[_live!] = 1;
+    int maxSeq = -1;
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      final key = _key(row);
+      _indices[key] = rows.length - i + extra;
+      final seq = row['seq'];
+      if (seq is! int) continue;
+      if (shouldAnimate &&
+          (busy || chat.number('attempt') > 0) &&
+          seq > _tail &&
+          i >= rows.length - 4 &&
+          !_adopted.containsKey(_identity(row))) {
+        _arriving.add(key);
+      }
+      maxSeq = math.max(maxSeq, seq);
+    }
+    _tail = maxSeq;
+    _adopted.removeWhere((_, key) => !_indices.containsKey(key));
+  }
+
+  void _preserveStep() {
+    // 反向列表展开卡片时补偿高度变化，用户仍能在原位置看到折叠按钮。
+    _anchoring = DateTime.now().add(const Duration(milliseconds: 360));
+  }
+
+  bool get _anchor => _away || (_anchoring?.isAfter(DateTime.now()) ?? false);
+
+  // 只复用最近构建的行，不随输入和流式增量重复排版较早的消息。
   Widget _historyRow(int index, Wire row) {
     final cached = _rendered[index];
     if (cached != null) return cached;
     if (_rendered.length >= 64) _rendered.remove(_rendered.keys.first);
-    return _rendered[index] = KeyedSubtree(
-      key: _key(row),
+    final key = _key(row);
+    final animate = _arriving.remove(key);
+    final receipts = _answered[key];
+    return _rendered[index] = _Arrival(
+      receipts: receipts,
+      key: key,
+      animate: animate,
+      outgoing: row['user'] == true,
       child: row.containsKey('steps')
-          ? _Steps(steps: records(row['steps']))
+          ? _Steps(
+              steps: records(row['steps']),
+              live: _busy && index == 1,
+              onExpand: _preserveStep,
+            )
           : _Message(
               text: row['text'],
               user: row['user'] == true,
               chat: chat,
+              reveal: _adopted.containsKey(_identity(row)),
               seq: row['seq'] as int?,
             ),
+    );
+  }
+
+  Widget _liveRow(String stream) {
+    final animate = _newStream;
+    _newStream = false;
+    return _Arrival(
+      key: _live!,
+      outgoing: false,
+      animate: animate,
+      child: _Message(
+        text: stream,
+        user: false,
+        streaming: true,
+        reveal: true,
+        chat: chat,
+      ),
     );
   }
 
@@ -62,7 +161,16 @@ class _ConversationState extends State<Conversation> {
     chat.addListener(_changed);
   }
 
+  String? _lastQuestion;
   void _changed() {
+    final question = _inlineRequest(chat)?['key'] as String?;
+    if (question != null &&
+        question != _lastQuestion &&
+        !_away &&
+        chat.input.text.isEmpty) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
+    _lastQuestion = question;
     final next = chat.number('attempt');
     if (_attempt != next) {
       _attempt = next;
@@ -135,11 +243,19 @@ class _ConversationState extends State<Conversation> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final rows = chat.history;
-    _indexHistory(rows);
+    final inline = _inlineRequest(chat);
+    final anchor = rows.isEmpty ? null : _key(rows.last);
     final stream = chat.text('stream');
     final busy = chat.has('running') || chat.has('sending');
-    final problem = chat.text('error');
-    if (rows.isEmpty && !busy && stream.isEmpty) {
+    _indexHistory(rows, stream, busy);
+    final extra = stream.isEmpty ? 0 : 1;
+    final starting =
+        chat.has('serviceStarting') && !chat.has('cli') && !chat.has('remote');
+    final problem = starting ? '' : chat.text('error');
+    if (starting && rows.isEmpty && stream.isEmpty) {
+      return const Center(child: _Sprout(size: 54));
+    }
+    if (rows.isEmpty && !busy && stream.isEmpty && inline == null) {
       if (chat.has('loading')) return const SizedBox.shrink();
       final failed = problem.isNotEmpty;
       final needsSession = chat.id.isEmpty;
@@ -310,12 +426,13 @@ class _ConversationState extends State<Conversation> {
             shrinkWrap: true,
             controller: _scroll,
             reverse: true,
+            physics: _ConversationPhysics(hold: () => _anchor),
             findChildIndexCallback: (key) => _indices[key],
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            itemCount: rows.length + 2,
+            padding: EdgeInsets.fromLTRB(16, problem.isEmpty ? 8 : 72, 16, 12),
+            itemCount: rows.length + 2 + extra,
             itemBuilder: (context, i) {
-              if (i == rows.length + 1) {
+              if (i == rows.length + 1 + extra) {
                 if (!chat.has('older') && !chat.has('loadingOlder'))
                   return const SizedBox.shrink();
                 return Center(
@@ -331,33 +448,55 @@ class _ConversationState extends State<Conversation> {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (stream.isNotEmpty)
-                      _Message(
-                        text: stream,
-                        user: false,
-                        streaming: true,
+                    if (inline != null)
+                      _InlineAnswer(
+                        key: ValueKey(inline['key']),
                         chat: chat,
-                      )
-                    else if (busy)
-                      Row(
-                        children: [
-                          SizedBox.square(
-                            dimension: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: colors.primary,
-                            ),
-                          ),
-                          const SizedBox(width: 9),
-                          Text(
-                            chat.has('sending') ? '正在发送' : '正在处理',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: colors.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
+                        request: inline,
+                        onAccepted: (answer) {
+                          if (!mounted || anchor == null) return;
+                          setState(() {
+                            (_answered[anchor] ??= []).add(
+                              _AnswerReceipt(_questionTitle(inline), answer),
+                            );
+                            _rendered.clear();
+                          });
+                        },
                       ),
+                    if (busy &&
+                        stream.isEmpty &&
+                        problem.isEmpty &&
+                        !chat.has('stopping') &&
+                        chat.text('approval').isEmpty &&
+                        chat.rows('questions').isEmpty &&
+                        !(rows.lastOrNull?.containsKey('steps') ?? false))
+                      _ReplyActivity(
+                        sending: chat.has('sending'),
+                        thinking: chat.has('thinking'),
+                      ),
+                  ],
+                );
+              }
+              if (extra > 0 && i == 1) return _liveRow(stream);
+              final historyIndex = i - extra;
+              return _historyRow(
+                historyIndex,
+                rows[rows.length - historyIndex],
+              );
+            },
+          ),
+        ),
+        if (problem.isNotEmpty)
+          Align(
+            alignment: Alignment.topCenter,
+            child: Material(
+              color: colors.surface,
+              borderRadius: BorderRadius.circular(16),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                     if (problem.isNotEmpty &&
                         !chat.has('remote') &&
                         chat.has('live') &&
@@ -380,12 +519,10 @@ class _ConversationState extends State<Conversation> {
                             : () => chat.action('refresh'),
                       ),
                   ],
-                );
-              }
-              return _historyRow(i, rows[rows.length - i]);
-            },
+                ),
+              ),
+            ),
           ),
-        ),
         if (_away)
           Align(
             alignment: Alignment.bottomCenter,
@@ -408,6 +545,7 @@ class _Message extends StatelessWidget {
   final String text;
   final bool user;
   final bool streaming;
+  final bool reveal;
   final int? seq;
   final ChatModel chat;
   const _Message({
@@ -415,6 +553,7 @@ class _Message extends StatelessWidget {
     required this.user,
     required this.chat,
     this.streaming = false,
+    this.reveal = false,
     this.seq,
   });
 
@@ -451,55 +590,14 @@ class _Message extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 流式文本用轻量渲染，落盘后解析 Markdown。远端图片必须由用户明确打开。
-          if (streaming)
-            Text.rich(
-              TextSpan(
-                style: style,
-                children: [
-                  TextSpan(text: text),
-                  const WidgetSpan(
-                    alignment: PlaceholderAlignment.middle,
-                    child: StreamingCursor(),
-                  ),
-                ],
-              ),
-            )
-          else
-            MarkdownBody(
-              selectable: true,
-              data: text,
-              shrinkWrap: true,
-              builders: {'pre': _CodeBuilder(chat)},
-              styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
-                  .copyWith(
-                    p: style,
-                    blockSpacing: 12,
-                    h1: style.copyWith(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                    ),
-                    h2: style.copyWith(
-                      fontSize: 19,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    code: TextStyle(
-                      fontFamily: 'monospace',
-                      color: colors.onSurface,
-                      backgroundColor: colors.surfaceContainerLow,
-                      fontSize: 13,
-                    ),
-                    codeblockDecoration: BoxDecoration(
-                      color: colors.surface,
-                      border: Border.all(color: colors.outlineVariant),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-              imageBuilder: (uri, title, alt) => Text(alt ?? title ?? '图片'),
-              onTapLink: (_, href, _) {
-                if (href != null) chat.action('link', {'url': href});
-              },
-            ),
+          _ReplyBody(
+            chat: chat,
+            text: text,
+            streaming: streaming,
+            reveal: reveal,
+          ),
+          if (streaming && !MediaQuery.disableAnimationsOf(context))
+            const StreamingCursor(width: 15, height: 2),
           if (!streaming && text.isNotEmpty)
             _ReplyActions(chat: chat, text: text, seq: seq),
         ],
@@ -743,28 +841,15 @@ class _ReplyActionsState extends State<_ReplyActions> {
   }
 }
 
-/// 使用已解析的 Markdown 代码节点。远程内容只能复制或加入草稿，不执行。
-class _CodeBuilder extends MarkdownElementBuilder {
-  _CodeBuilder(this.chat);
-  final ChatModel chat;
-
-  @override
-  Widget visitElementAfterWithContext(
-    BuildContext context,
-    element,
-    TextStyle? preferredStyle,
-    TextStyle? parentStyle,
-  ) {
-    final String text = element.textContent;
-    return _CodeCard(
-      chat: chat,
-      text: text.endsWith('\n') ? text.substring(0, text.length - 1) : text,
-    );
-  }
-}
-
 class _CodeCard extends StatefulWidget {
-  const _CodeCard({required this.chat, required this.text});
+  const _CodeCard({
+    required this.chat,
+    required this.text,
+    required this.language,
+    required this.closed,
+  });
+  final String language;
+  final bool closed;
   final ChatModel chat;
   final String text;
 
@@ -790,7 +875,7 @@ class _CodeCardState extends State<_CodeCard> {
             children: [
               Expanded(
                 child: Text(
-                  '代码 · $lines 行',
+                  '${widget.language.isEmpty ? '代码' : widget.language} · $lines 行',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall,
@@ -799,18 +884,24 @@ class _CodeCardState extends State<_CodeCard> {
               IconButton(
                 tooltip: '插入草稿',
                 icon: const Icon(Icons.edit_note_rounded, size: 20),
-                onPressed: () {
-                  widget.chat.insert(widget.text);
-                  widget.chat.message('已插入草稿');
-                },
+                onPressed: !widget.closed
+                    ? null
+                    : () {
+                        widget.chat.insert(widget.text);
+                        widget.chat.message('已插入草稿');
+                      },
               ),
               IconButton(
                 tooltip: '复制代码',
                 icon: const Icon(Icons.copy_rounded, size: 17),
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: widget.text));
-                  if (mounted) widget.chat.message('已复制代码');
-                },
+                onPressed: !widget.closed
+                    ? null
+                    : () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: widget.text),
+                        );
+                        if (mounted) widget.chat.message('已复制代码');
+                      },
               ),
             ],
           ),
@@ -827,14 +918,10 @@ class _CodeCardState extends State<_CodeCard> {
             child: SingleChildScrollView(
               primary: false,
               padding: const EdgeInsets.all(12),
-              child: SelectableText(
-                widget.text,
-                style: TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 13,
-                  height: 1.5,
-                  color: theme.colorScheme.onSurface,
-                ),
+              child: _SourceListing(
+                text: widget.text,
+                language: widget.language,
+                ready: widget.closed,
               ),
             ),
           ),
@@ -852,7 +939,9 @@ class _CodeCardState extends State<_CodeCard> {
 
 class _Steps extends StatefulWidget {
   final List<Wire> steps;
-  const _Steps({required this.steps});
+  const _Steps({required this.steps, this.live = false, this.onExpand});
+  final bool live;
+  final VoidCallback? onExpand;
   @override
   State<_Steps> createState() => _StepsState();
 }
@@ -873,6 +962,7 @@ class _StepsState extends State<_Steps> {
     final colors = Theme.of(context).colorScheme;
     final steps = widget.steps;
     final busy = steps.any((item) => item['status'] == 'RUNNING');
+    final current = widget.live && !expanded;
     final errors = steps.where((item) => item['status'] == 'FAILED').length;
     final reason = !busy && errors == steps.length && steps.isNotEmpty
         ? _sandboxNotice(steps.last)
@@ -883,9 +973,13 @@ class _StepsState extends State<_Steps> {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Material(
-        color: colors.surface,
+        color: current
+            ? Colors.transparent
+            : colors.surface.withValues(alpha: .68),
         shape: RoundedRectangleBorder(
-          side: BorderSide(color: colors.outlineVariant),
+          side: current
+              ? BorderSide.none
+              : BorderSide(color: colors.outlineVariant.withValues(alpha: .7)),
           borderRadius: BorderRadius.circular(16),
         ),
         clipBehavior: Clip.antiAlias,
@@ -894,52 +988,57 @@ class _StepsState extends State<_Steps> {
           alignment: Alignment.topCenter,
           curve: Curves.easeOutCubic,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: EdgeInsets.symmetric(horizontal: current ? 0 : 12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 InkWell(
-                  onTap: () => setState(() => expanded = !expanded),
+                  onTap: () {
+                    widget.onExpand?.call();
+                    setState(() => expanded = !expanded);
+                  },
                   borderRadius: BorderRadius.circular(12),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(minHeight: 48),
-                    child: Row(
-                      children: [
-                        Icon(
-                          busy
-                              ? Icons.pending_outlined
-                              : errors > 0
-                              ? Icons.error_outline
-                              : Icons.done_all_rounded,
-                          size: 19,
-                          color: errors > 0
-                              ? colors.error
-                              : colors.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            reason ??
-                                '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
-                            style: TextStyle(
-                              fontSize: 14,
-                              color: errors > 0
-                                  ? colors.error
-                                  : colors.onSurfaceVariant,
-                            ),
+                    child: current
+                        ? _LiveSteps(steps: steps)
+                        : Row(
+                            children: [
+                              Icon(
+                                busy
+                                    ? Icons.pending_outlined
+                                    : errors > 0
+                                    ? Icons.error_outline
+                                    : Icons.done_all_rounded,
+                                size: 19,
+                                color: errors > 0
+                                    ? colors.error
+                                    : colors.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  reason ??
+                                      '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    color: errors > 0
+                                        ? colors.error
+                                        : colors.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              AnimatedRotation(
+                                turns: expanded ? .5 : 0,
+                                duration: motion,
+                                child: Icon(
+                                  Icons.expand_more,
+                                  size: 19,
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                        AnimatedRotation(
-                          turns: expanded ? .5 : 0,
-                          duration: motion,
-                          child: Icon(
-                            Icons.expand_more,
-                            size: 19,
-                            color: colors.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
                   ),
                 ),
                 if (expanded)

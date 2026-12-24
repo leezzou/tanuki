@@ -1,5 +1,34 @@
 # 测试现状
 
+## 豆芽 0.1.30 自动启动、对话与模型渠道（2026-12-24）
+
+基线为合并 0.1.29 的 main bb7dab3f9efa66440be8fe02e217f7a40da5d9d5，详见[交接](handoffs/20261224-1619-interactive-questions.md)。0.1.29 的 GitHub 附件中，APK 已下载核对并覆盖安装，两个助手的配置仍各自保留。下列结果仅代表本次所列构建。
+
+### 构建与主机测试
+
+- Flutter 3.50.4 / Dart 3.14.4，`bash scripts/verify-flutter.sh` 格式、分析与 203 项测试通过。覆盖启动时写入草稿、键盘高度边界、切换对话、授权与答题、富文本增量渲染和模型选择。曾复现可用高度 225 到 226 时控件跳动，已移除该高度分支并复测。
+- JDK 17、Gradle 8.13，执行 `:app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug`，使用 `scripts/douya-preview.init.gradle`，本机另有依赖重定向。195 个 JVM 测试类，1,714 项通过，0 跳过。lint 0 错误、117 警告、2 提示。
+- `node --test scripts/test-*.mjs` 103 项通过，包括协议转换、官方 CLI 配置、账号桥断线重连、受控工具等。13 组 Python 单元测试共 235 项通过，另有 RPC 检查和 166 条原生功能表检查通过。核查 737 个 HTTPS 和 SHA-512 锁定条目及 3 个负例，没有进行全量下载。
+
+### Android 与本机模型
+
+Android 14、ARM64 隔离模拟器 Pixel_7_API_34_arm64，emulator-5582、用户 0。最终调试包 com.tanuki.modern.rewrite.workspacecheck，versionCode 35，SHA-256 `f8f27077e600b5cab6933aa0d0718b6c4c5d19ee5176643c5f8cd92d1b658f36`。安装前核对包名、测试目标和签名。两次调试包覆盖安装遇到空间不足，归档校验后只移走测试环境中旧 Node 24.22.2 的编译缓存，现用 Node 24.24.0、Ubuntu、应用数据和历史保留。
+
+- 使用 AndroidJUnitRunner 和隔离 HOME，21 项基础测试通过。包括应用身份、模型渠道、授权、CLI、PTY、网页服务、三种引擎、Flutter 绘制和连接切换、设备密钥和合成二维码。另跑 `chat.ModelChannelDeviceTest#localQuestionRoundTrip`，tawcroot 8.451 秒、Direct 10.457 秒、PRoot 20.097 秒，均通过。包含真实运行的 DSH、合成模型源、手机工具发现、三种题型和本机账号桥。PRoot 在改动前曾出现并发构建下未及时登记，单测复跑通过，之后改为优先监听并重连，增加握手窗口再重跑三种模式。
+- 界面用例 50 项通过。SettingsSearchInteractionTest 5 项、AgentBrowserControlTest 14 项、BrowserInputThreadTest 6 项、BrowserLibraryTest 3 项、SetupPresentationTest 22 项。覆盖授权操作、浏览器输入、设置搜索、安装与传输进度、文件操作可点性及大字号。
+- 在本轮候选中，使用用户授权的本机测试网关、真实模型和隔离配置。Codex、Claude Code、Gemini CLI、OpenCode、Qwen Code、Goose、Pi 分别以原生协议和跨协议各完成一次调用。Gemini 先前路径多出一层版本，已修复并复跑两种模式。两种协议的矩阵来自中间构建，最终调试包另复测 Codex、Qwen 和三种运行模式下的账号桥。
+
+### 同题体验与手工验收
+
+- 用相同的测试模型在豆芽和 DSH Go 2.3.3 实际发问。对照边界自查、工具调用、表格、茶或咖啡的选择、中文标题/列表/代码、命令输出。豆芽 0.1.29 上的助手能运行命令、读写测试文件并连接本地测试端口，没有发现 Android 工具。DSH Go 的隔离实例可发现手机工具，执行仍需另行授权。只对测试对话临时设置完全权限，结束后恢复工作区权限。仅用于对照的临时实例 emulator-5590 已关闭。没有授权操作真实手机、登录私人账号或向模型发送用户数据。
+- 本轮豆芽候选在对话中选择茶、提交、收到继续回答，展开工具后核对工作目录和 aarch64。用同一测试渠道选择两种模型，按助手限制可见模型和开关，暂停本机引擎后返回桌面、重新点图标可自动启动。发现仅调整 Codex 的授权也影响 DSH，修复后补了作用域和发送前校验。
+- 最终调试包冷启动即显示 DSH 正在启动，底部只有输入和账号/模型入口。启动时输入一条合成短句，恢复上次对话后文字、输入焦点和键盘位置保持，发送键在加载完成后可点。手动发送收到 `SPROUT OK`，未自动发出。随后询问模型可见工具，回复列出状态、Android 屏幕与点击、浏览器查看与操作、共享目录读取共六项。此处只验证工具声明，未授予真机操作。单独对 Codex 隐藏当前渠道后，原 DSH 对话继续收到 `DSH OK`，恢复可见时 Codex 仍为原先的 1/2 模型。
+
+### 交付范围
+
+- 开发签名预发布，`com.tanuki.modern.workspacecheck`，0.1.30 / 35，Android 8.0 及以上，targetSdk 28，arm64-v8a。APK 28,553,088 字节，SHA-256 `d6d6d28452dcd4c3461d21fe229609b4adbee3214c3c991a2891bd61d620f412`。包名和开发签名与 0.1.29 一致。版本附件、源码包和外部校验以 GitHub 与 [取包说明](ARTIFACTS.md) 为准。
+- 未覆盖真机、真实 DeepSeek 登录和消费、全部账号供应商互通、真实公网中继、生产签名、全部文件/阅读器回归及商用语音服务。官方 CLI 的原生登录不等于用户已授权向其他助手提供订阅用量。本次未引入 DSH Go 的 AGPL 源码。
+
 ## 豆芽 0.1.29 工作台、外观与连接体验（2026-12-24）
 
 基线为 0.1.28 的 main a3d9979b5f5aaafbbac89ad2ac706d06ad3b6753，详见[交接](handoffs/20261224-1401-workbench-design.md)。从 GitHub 下载 0.1.28，APK 与本地校验一致，覆盖前一版后两个助手的测试渠道和模型选择仍在。以下为本轮验证。
@@ -82,7 +111,7 @@ WebView 159 的控制权切换用例前两次未通过。第一次在 BrowserWor
 
 ## 豆芽 0.1.25 预览（2026-12-23）
 
-基线 ca3aadb，详细范围见[交接](handoffs/20261223-1919-official-cli.md)。用户要求先发预发布，剩余测试后置。
+基线 ca3aadb，详细范围见[归档](DEVELOPMENT-HISTORY.md#2026-12-23-官方-cli-与统一渠道)。用户要求先发预发布，剩余测试后置。
 
 - Flutter 3.50.4，bash scripts/verify-flutter.sh 格式与分析通过，75 项测试通过。覆盖账号、设备码面板、渠道保存开关、选模、分配、关联图和窄屏。JDK 17、SDK 36 下分阶段跑通调试 APK、AndroidTest 编译、JVM 与 lint。最后一次加入 Magpie 交互后的调试构建已生成 APK，剩余测试为提前发布中止，不计作全套通过。
 - Pixel_7_API_34_arm64，Android 14 隔离数据，emulator-5582。调试包 com.tanuki.modern.rewrite.workspacecheck。Ubuntu 24.04.5 镜像和 Node 24.24.0 校验后分步准备，真实设备侧安装管线加载缓存 npm 归档，DSH 0.3.0-rc.4 安装与锁检查通过。非完整在线安装。PRoot、Direct、tawcroot 启动，Direct 和 tawcroot 下 PTY 与 DSH，Direct 同步进程通过。

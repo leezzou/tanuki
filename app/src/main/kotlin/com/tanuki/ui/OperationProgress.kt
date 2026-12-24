@@ -57,6 +57,7 @@ internal fun OperationProgressEntry(
     onRetry: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     showFileTransfers: Boolean = true,
+    showRuntime: Boolean = true,
 ) {
     // 只有入口自己订阅传输流；进度帧不会重组整页内容。
     val transferItems by transfers.collectAsState()
@@ -71,7 +72,10 @@ internal fun OperationProgressEntry(
     }
     // 运行时没有 startedAt 时用入口首次出现的时间兜底，不把页面停留时长算成安装耗时。
     val appearedAt = remember(snapshot.operationActive) { SystemClock.elapsedRealtime() }
-    val runtime = remember(snapshot, now, appearedAt) { operationProgress(snapshot, now, appearedAt) }
+    // 失败原因与重试位于顶部和诊断页，不能在输入框上方重复悬挂失败浮条。
+    val runtime = remember(snapshot, now, appearedAt, showRuntime) {
+        if (showRuntime && snapshot.operationActive) operationProgress(snapshot, now, appearedAt) else null
+    }
     val summary = FileTransferPresentation.summary(visibleTransfers)
     val hasContent = runtime != null || summary != null
     val fraction = if (runtime != null) runtime.fraction else summary?.percent?.let { it / 100f }

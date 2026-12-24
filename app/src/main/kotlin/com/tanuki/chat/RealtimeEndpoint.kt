@@ -5,6 +5,7 @@ import org.json.JSONObject
 
 /** 选择列表只含展示字段，不返回密钥、授权头或聊天配置。只允许同一已保存的 HTTPS 服务升级到 WSS。 */
 internal fun realtimeOption(row: Frame): Frame? {
+    if (row["enabled"] == false || row["available"] == false) return null
     if (row["provider"] !in listOf("openai", "magpie")) return null
     val noAuth = row["noAuth"] == true
     val custom = (row["baseUrl"] as? String).orEmpty()
@@ -32,6 +33,7 @@ internal class RealtimeSelection private constructor(val id: String, val model: 
 
     /** 授权返回后按原选择重新核查主机、端口、路径及认证方式，防止另一个窗口已更换服务。 */
     fun authorize(profile: JSONObject): RealtimeCredentials {
+        require(ChannelAccess.enabled(profile) && ChannelAccess.available(profile))
         val key = profile.optString("apiKey").takeIf { !profile.isNull("apiKey") }.orEmpty()
         val actual = realtimeOption(mapOf(
             "id" to profile.getString("id"), "name" to profile.getString("name"),

@@ -26,6 +26,7 @@ void main() {
     bool hasProfiles = false,
     bool gateway = false,
     bool twoChannels = false,
+    bool overrideModel = false,
     bool foreignAuthorization = false,
     bool switchToCli = false,
     bool signedIn = false,
@@ -78,6 +79,10 @@ void main() {
                   if (gateway) 'baseUrl': 'http://127.0.0.1:3425/v1',
                   'model': 'local/demo',
                   'name': '本地渠道',
+                  if (overrideModel) ...{
+                    'agents': ['CODEX'],
+                    'choices': {'CODEX': 'local/second'},
+                  },
                   'hasKey': true,
                 },
                 {
@@ -281,8 +286,12 @@ void main() {
       'draft': '草稿\n第二行\n第三行\n第四行\n第五行',
     });
     expect(
-      tester.getBottomLeft(find.text(account)).dy,
-      lessThan(tester.getTopLeft(find.byType(Composer)).dy),
+      find.descendant(of: find.byType(Composer), matching: find.text(account)),
+      findsOneWidget,
+    );
+    expect(
+      tester.getBottomLeft(find.text(warning)).dy,
+      lessThanOrEqualTo(tester.getTopLeft(find.byType(Conversation)).dy),
     );
     expect(
       tester.getTopLeft(find.text(account)).dy,
@@ -410,7 +419,8 @@ void main() {
     expect(find.text('已保存的渠道'), findsOneWidget);
     expect(find.text('主机模型'), findsNothing);
     expect(find.text('主机暂未返回可选模型'), findsNothing);
-    expect(find.text('获取更多模型'), findsOneWidget);
+    expect(find.byTooltip('获取本地渠道的更多模型'), findsOneWidget);
+    expect(find.text('google/demo'), findsOneWidget);
     await tap(tester, 'local/demo');
     await tap(tester, '确认切换');
     expect(writes.single['profileId'], 'channel-one');
@@ -566,6 +576,35 @@ void main() {
     expect(profile['agents'], unorderedEquals(['GEMINI', 'CLAUDE', 'PI']));
     expect(profile['provider'], 'magpie');
     expect(writes.single['useDsh'], isFalse);
+  });
+
+  testWidgets('重选当前渠道不改变独立模型，只有显式选择默认值才写回', (tester) async {
+    await mount(
+      tester,
+      {'id': '', 'online': false},
+      hasProfiles: true,
+      overrideModel: true,
+    );
+    await tap(tester, account);
+    await tap(tester, '按 Agent');
+    await tap(tester, 'Codex');
+    expect(find.text('使用渠道默认模型'), findsOneWidget);
+    final selected = find.widgetWithText(ListTile, 'local/second');
+    expect(selected, findsOneWidget);
+    await tester.tap(selected);
+    await tester.pumpAndSettle();
+    expect(writes, isEmpty);
+    await tap(tester, 'Codex');
+    await tap(tester, '选模型');
+    expect(
+      tester
+          .widget<ListTile>(find.widgetWithText(ListTile, 'local/second'))
+          .selected,
+      isTrue,
+    );
+    await tap(tester, 'local/demo');
+    expect(writes.single['model'], 'local/demo');
+    expect(writes.single['program'], 'CODEX');
   });
 
   testWidgets('在账号页按 Agent 配置不需要启动对话，也不重填凭据', (tester) async {
@@ -739,6 +778,84 @@ void main() {
     expect(calls, isNot(contains('loginCodex')));
     expect(writes, isEmpty);
   });
+  testWidgets('按 Agent 同时列出 DSH 与仅支持官方账号的助手，点选不会静默安装', (t) async {
+    await mount(t, {
+      'id': 's',
+      'installed': true,
+      'online': true,
+      'agentSetup': [
+        {'program': 'ANTIGRAVITY', 'state': 'MISSING'},
+      ],
+    }, hasProfiles: true);
+    await tap(t, account);
+    await tap(t, '按 Agent');
+    expect(find.text('DSH'), findsOneWidget);
+    await tap(t, 'DSH');
+    expect(calls, contains('hubCatalog'));
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, 'Antigravity');
+    expect(find.byTooltip('安装 Antigravity'), findsOneWidget);
+    expect(find.text('登录终端'), findsNothing);
+    expect(calls, isNot(contains('installAgent')));
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('官方 CLI 登录先显示所选程序的可用性，主机切换后旧按钮失效', (t) async {
+    await mount(t, {
+      'id': 's',
+      'installed': true,
+      'online': true,
+      'agentSetup': [
+        {'program': 'GEMINI', 'state': 'INSTALLED'},
+      ],
+    });
+    await tap(t, account);
+    await tap(t, '登录 Gemini CLI');
+    expect(find.text('登录终端'), findsOneWidget);
+    expect(find.text('启动'), findsNothing);
+    expect(find.textContaining('/auth'), findsOneWidget);
+    expect(calls, isNot(contains('agent')));
+    chat.apply({'remote': true, 'host': '远程'});
+    await t.pumpAndSettle();
+    expect(find.text('登录终端'), findsNothing);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('指定助手的渠道面板能直达登录，保留已分配的模型', (t) async {
+    await mount(
+      t,
+      {
+        'id': 's',
+        'installed': true,
+        'agentSetup': [
+          {'program': 'CODEX', 'state': 'INSTALLED'},
+        ],
+      },
+      hasProfiles: true,
+      overrideModel: true,
+    );
+    await tap(t, account);
+    await tap(t, '按 Agent');
+    await tap(t, 'Codex');
+    await tap(t, '登录 Codex');
+    expect(find.text('用 ChatGPT 登录'), findsOneWidget);
+    expect(calls, isNot(contains('loginCodex')));
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('英文登录搜索直接进入登录分栏，不启动设备授权', (tester) async {
+    await mount(tester, {'id': '', 'online': false}, hasProfiles: true);
+    showDouyaSettings(tester.element(find.byType(Workbench)), chat);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Codex login');
+    await tester.pumpAndSettle();
+    await tap(tester, '账号与模型');
+    expect(find.text('登录 ChatGPT / Codex'), findsOneWidget);
+    expect(calls, isNot(contains('loginCodex')));
+    expect(writes, isEmpty);
+  });
+
   testWidgets('账号搜索可直接打开登录方法，未安装时其他 CLI 登录提供下一步', (tester) async {
     await mount(tester, {
       'id': '',

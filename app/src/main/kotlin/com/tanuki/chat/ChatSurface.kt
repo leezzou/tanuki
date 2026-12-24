@@ -48,16 +48,30 @@ internal fun ChatSurface(
     val s by controller.state.collectAsState()
     val c by composer.state.collectAsState()
     val approvals by approval.state.collectAsState()
+    val questions by approval.questions.state.collectAsState()
     val version by agents.changes.collectAsState()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
     LaunchedEffect(hub, s.selectedId, online, thread == null) {
         if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online })
     }
+    // 初次进入、重连或前台等待结束时补读仍可回答的问题。不开第二条事件流。
+    LaunchedEffect(online, s.selectedId, s.running, thread == null, approvals.ready, questions.revision) {
+        val selected = s.selectedId
+        if (online && approvals.ready && thread == null && selected != null) {
+            kotlinx.coroutines.delay(350)
+            approval.questions.refresh(selected, transport::call)
+        }
+    }
     val ready = holder.ready
     var showApproval by remember(id) { mutableStateOf(false) }
     var voiceState by remember { mutableStateOf<Frame>(emptyMap()) }
-    val voice = remember { VoiceBinding(activity, scope, controller, agents) { voiceState = it } }
+    val authorizeVoice by rememberUpdatedState(hub)
+    val voice = remember {
+        VoiceBinding(activity, scope, controller, agents, { session ->
+            authorizeVoice?.authorizeMessage(session) != false
+        }) { voiceState = it }
+    }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
     val reader = remember { MessageReader(activity) }
     val replies = remember { ReplyController(activity, agents, controller, transport) }
@@ -115,19 +129,30 @@ internal fun ChatSurface(
     LaunchedEffect(composer, c.sessionId, awaiting) {
         c.sessionId?.let { composer.setAwaitingApproval(it, it in awaiting) }
     }
-    val sessions = remember(s.sessions, version, awaiting) {
+    val visibleQuestions = remember(questions.pending, id, thread == null, online) {
+        if (!online || thread != null) emptyList()
+        else questions.pending.filter { it.request.session == id }.take(4).map { it.view() }
+    }
+    val sessions = remember(s.sessions, version, awaiting, questions.pending) {
+        val questionsBySession = questions.pending.groupBy { it.request.session }
         agents.threads.map {
             mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title,
                 "connection" to it.marker, "model" to it.activeModel, "error" to it.error,
                 "external" to true, "live" to it.live, "preview" to it.preview,
                 "running" to it.running, "pending" to false, "archived" to it.archived, "loading" to it.loading)
         } + s.sessions.map {
+            val requests = questionsBySession[it.id].orEmpty()
+            val requiresPermission = it.id in awaiting || requests.any { row ->
+                row.request.items.any { item -> item.intent == "approval" }
+            }
             mapOf("id" to it.id, "title" to it.displayTitle, "cwd" to it.cwd, "running" to it.running,
-                "pending" to (it.id in awaiting))
+                "needsAnswer" to (!requiresPermission && requests.isNotEmpty()),
+                "pending" to (requiresPermission || requests.isNotEmpty()))
         }
     }
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
         (if (thread == null) hub?.modelFrame(s.selectedId).orEmpty() else emptyMap()) + mapOf(
+        "questions" to visibleQuestions,
         "effectiveReduceMotion" to TanukiDesign.tokens.reducedMotion,
         "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
         "remote" to agents.remote, "relayOnly" to agents.relayOnly, "codexDeviceCode" to agents.codexDeviceCode, "codexLogin" to agents.codexLogin,
@@ -165,7 +190,21 @@ internal fun ChatSurface(
             } else scope.launch {
                 try {
                     if (agents.relayOnly) require(relayChatAction(call.method))
-                    if (call.method == "forkReply" || call.method == "retryReply" || call.method == "shareReply") {
+                    if (call.method == "questionReply") {
+                        val selected = requireNotNull(call.argument<String>("id"))
+                        approval.questions.reply(
+                            selected, requireNotNull(call.argument<String>("key")),
+                            requireNotNull(call.argument<List<*>>("answers")),
+                            requireNotNull(call.argument<Boolean>("decline")),
+                            requireNotNull(call.argument<Boolean>("confirmed")), transport::call,
+                        ) {
+                            connected && agents.current == null && controller.state.value.selectedId == selected &&
+                                activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        }
+                        result.success(true)
+                    } else if (call.method in setOf("send","retryReply","forkReply") && hub?.authorizeMessage(controller.state.value.selectedId) == false) {
+                        result.error("channel_unavailable","此渠道已暂停或未开放，请切换模型",null)
+                    } else if (call.method == "forkReply" || call.method == "retryReply" || call.method == "shareReply") {
                         result.success(replies.handle(call, connected))
                     } else if (call.method == "voiceChannels") {
                         result.success(voice.channels(requireNotNull(call.argument<String>("id"))))
@@ -211,6 +250,7 @@ internal fun ChatSurface(
                         "link" -> "无法在浏览器中打开这个链接"
                         "hubPermissions" -> "暂时无法读取权限，请检查主机连接和会话状态"
                         "hubSelectPermission" -> "权限状态有变化或主机未确认，请重新查看"
+                        "questionReply" -> "提问状态已变化或未收到确认，请查看当前会话"
                         "hubModels", "hubSavedModels" -> "无法获取模型，请检查地址、协议和密钥"
                         "hubSave" -> "保存失败，请检查名称和模型 ID。更换地址或供应商需重新输入密钥"
                         "hubApplyDsh", "hubRemoveDsh" -> "未能同步，请打开本机 DSH 对话并检查渠道设置"

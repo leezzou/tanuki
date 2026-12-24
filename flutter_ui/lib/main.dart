@@ -5,7 +5,9 @@ import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:gpt_markdown/gpt_markdown.dart' as md;
+import 'package:val_highlight/languages/all.dart' show allLanguagesRegistry;
+import 'package:val_highlight_flutter/val_highlight_flutter.dart' as syntax;
 import 'chat.dart';
 import 'style.dart';
 import 'go_motion.dart';
@@ -13,10 +15,12 @@ import 'chat_details.dart';
 import 'tools/tools.dart';
 
 part 'conversation.dart';
+part 'dialogue.dart';
 part 'reply.dart';
 part 'session_details.dart';
 part 'permissions.dart';
 part 'composer.dart';
+part 'questions.dart';
 part 'call.dart';
 part 'agents.dart';
 part 'parallel.dart';
@@ -24,6 +28,7 @@ part 'hub.dart';
 part 'hub_chrome.dart';
 part 'appearance.dart';
 part 'account.dart';
+part 'channels.dart';
 part 'bindings.dart';
 part 'routes.dart';
 part 'extensions.dart';
@@ -396,31 +401,48 @@ class _WorkbenchState extends State<Workbench> {
         }
         if (chat.flag('needsGuide')) return DouyaSetup(chat: chat);
         final id = chat.id;
-        // 模型入口独立于输入区滚动和消息列表。键盘压缩窗口时连续收紧间距，
-        // 避免换行草稿、补全列表把账号与模型选择挤出视口。
-        final issue = chat.text('modelIssue').trim();
+        final starting =
+            chat.has('serviceStarting') &&
+            !chat.has('cli') &&
+            !chat.has('remote');
+        final failed =
+            chat.has('serviceFailed') &&
+            !chat.has('cli') &&
+            !chat.has('online') &&
+            !chat.has('busy');
+        final issue = starting ? '' : chat.text('modelIssue').trim();
+        final composeError = starting || id.isEmpty
+            ? ''
+            : chat.text('composeError').trim();
+        final notice = starting || id.isEmpty ? '' : chat.text('notice').trim();
+        final alert = composeError.isNotEmpty
+            ? composeError
+            : issue.isNotEmpty
+            ? issue
+            : notice == '已发送'
+            ? ''
+            : notice;
+        final tiny = viewport.height < 226 || viewport.width < 265;
         final toolsHeight = math.min(44.0, viewport.height * .22);
-        final issueHeight = issue.isEmpty
-            ? 0.0
-            : (viewport.height - 200).clamp(0.0, 24.0);
+        final compose = id.isNotEmpty || chat.preparingDraft;
+        final showAccess = !compose;
         final progressHeight = math.min(2.0, viewport.height * .05);
-        final remaining =
-            viewport.height -
-            headerHeight -
-            progressHeight -
-            toolsHeight -
-            issueHeight;
+        final statusHeight = alert.isNotEmpty && !tiny ? 42.0 : 0.0;
+        final remaining = math.max(
+          0.0,
+          viewport.height -
+              headerHeight -
+              progressHeight -
+              (showAccess ? toolsHeight : 0) -
+              statusHeight,
+        );
         final access = ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),
           child: Padding(
             padding: EdgeInsets.symmetric(
               horizontal: viewport.width < 300 ? 8 : 16,
             ),
-            child: _ModelActions(
-              chat: chat,
-              height: toolsHeight,
-              issueHeight: issueHeight,
-            ),
+            child: _ModelActions(chat: chat, height: toolsHeight),
           ),
         );
         final drawer = _Sessions(
@@ -437,8 +459,12 @@ class _WorkbenchState extends State<Workbench> {
         final host = _hostLabel(chat);
         final detail = [
           if (agent.isNotEmpty) agent,
-          if (chat.has('running'))
-            '回复中'
+          if (starting)
+            '正在启动'
+          else if (failed)
+            '启动未完成'
+          else if (chat.has('running'))
+            chat.has('thinking') ? '正在思考' : '回复中'
           else if (chat.has('loading'))
             '连接中'
           else
@@ -540,6 +566,14 @@ class _WorkbenchState extends State<Workbench> {
                                         ? null
                                         : () => _open('create'),
                                   ),
+                                if (failed && viewport.width >= 300)
+                                  IconButton(
+                                    tooltip: '查看启动状态',
+                                    icon: const Icon(
+                                      Icons.info_outline_rounded,
+                                    ),
+                                    onPressed: () => _open('runtime'),
+                                  ),
                                 IconButton(
                                   tooltip: '更多功能',
                                   icon: const Icon(Icons.more_horiz_rounded),
@@ -552,11 +586,27 @@ class _WorkbenchState extends State<Workbench> {
                       ),
                       SizedBox(
                         height: progressHeight,
-                        child: chat.has('loading') || chat.has('creating')
+                        child:
+                            starting ||
+                                chat.has('loading') ||
+                                chat.has('creating')
                             ? const LinearProgressIndicator()
                             : null,
                       ),
-                      if (id.isEmpty) access,
+                      if (statusHeight > 0)
+                        SizedBox(
+                          height: statusHeight,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 18),
+                            child: _Notice(
+                              message: alert,
+                              label: alert == issue ? '切换' : '关闭',
+                              onTap: () =>
+                                  _open(alert == issue ? 'model' : 'dismiss'),
+                            ),
+                          ),
+                        ),
+                      if (showAccess) access,
                       Expanded(
                         child: Center(
                           child: ConstrainedBox(
@@ -572,13 +622,12 @@ class _WorkbenchState extends State<Workbench> {
                           ),
                         ),
                       ),
-                      if (id.isNotEmpty) ...[
-                        access,
+                      if (compose) ...[
                         ConstrainedBox(
                           constraints: BoxConstraints(
                             maxWidth: 820,
                             maxHeight: math.min(
-                              viewport.height * .56,
+                              math.max(100.0, viewport.height * .56),
                               remaining,
                             ),
                           ),
@@ -1048,6 +1097,8 @@ class _SessionsState extends State<_Sessions> {
                             '正在启动'
                           else if (archived)
                             '已归档 · 点按继续'
+                          else if (item['needsAnswer'] == true)
+                            '待回答'
                           else if (item['pending'] == true)
                             '待授权'
                           else if (item['running'] == true)

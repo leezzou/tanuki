@@ -51,7 +51,6 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 /** 除显式同步至本机 DSH 外，配置只用于新建本机 CLI 进程。读回给界面的投影不含密钥。 */
 internal class AccountProfiles(private val vault: SecretVault) {
     companion object {
-        private val modelId = Regex("[a-zA-Z0-9][a-zA-Z0-9_:./+@-]{0,179}")
         val compatible = mapOf(
             "openai" to listOf("CODEX", "QWEN"), "anthropic" to listOf("CLAUDE"),
             "google" to listOf("GEMINI"), "deepseek" to emptyList(), "openrouter" to emptyList(),
@@ -59,21 +58,44 @@ internal class AccountProfiles(private val vault: SecretVault) {
             "magpie" to listOf("CODEX", "CLAUDE", "GEMINI", "QWEN")
         ).mapValues { it.value + listOf("PI", "GOOSE", "OPENCODE", "CUSTOM") }
 
-        // Google 将模型 ID 拼入路径。拒绝路径跳转，但保留供应商、模型和版本间的斜线。
-        private fun validModel(model: String) = model.matches(modelId) &&
-            model.split('/').none { it.isEmpty() || it == "." || it == ".." }
+        val shared = (compatible.keys + ChannelAccess.accounts).associateWith { ChannelAccess.clients }
+        private fun validModel(model: String) = ChannelAccess.valid(model)
     }
     private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
     private fun write(rows: List<JSONObject>) = vault.put("profiles", JSONArray(rows).toString())
     fun get(id: String) = records().single { it.getString("id") == id }
-    fun list() = records().map {
-        val choices = it.optJSONObject("choices")
-        mapOf("id" to it.getString("id"), "name" to it.getString("name"), "model" to it.getString("model"),
-            "provider" to it.getString("provider"), "baseUrl" to it.optString("baseUrl"),
-            "hasKey" to it.has("apiKey"), "noAuth" to it.optBoolean("noAuth"),
-            "linked" to it.optBoolean("linked"), "agents" to it.getJSONArray("agents").strings(),
-            "choices" to choices?.keys()?.asSequence()?.associateWith { key -> choices.getString(key) }.orEmpty())
+    fun list() = records().map(ChannelAccess::projection)
+    fun findAccount(provider: String) = records().singleOrNull { it.optBoolean("account") && it.optString("provider") == provider }
+
+    /** 仅保存账号渠道的公开目录。授权由对应的官方宿主持有。 */
+    fun account(provider: String, name: String, catalog: List<String>, issue: String = ""): String {
+        require(provider in ChannelAccess.accounts)
+        val all = records()
+        val existing = all.singleOrNull { it.optBoolean("account") && it.optString("provider") == provider }
+        val row = existing ?: JSONObject().put("id", "account-$provider").put("account", true)
+            .put("name", name).put("provider", provider).put("agents", JSONArray()).put("choices",JSONObject())
+            .put("revision", UUID.randomUUID().toString())
+        val models = catalog.distinct().filter(ChannelAccess::valid).take(1000)
+        val available = models.isNotEmpty() && issue.isEmpty()
+        if (existing != null && ChannelAccess.available(existing) != available) row.put("revision",UUID.randomUUID().toString())
+        if (models.isNotEmpty() || existing == null) {
+            row.put("models",JSONArray(models))
+            if (row.optString("model") !in models) row.put("model", models.firstOrNull().orEmpty())
+        }
+        row.put("available",available).put("issue",issue)
+        ChannelAccess.apply(row,emptyMap())
+        write(listOf(row) + all.filterNot { it === existing })
+        return row.getString("id")
     }
+
+    fun accessPreview(id: String, values: Frame) = get(id).also { ChannelAccess.apply(it,values) }
+    fun changeAccess(id: String, values: Frame) {
+        val rows=records()
+        val row=rows.single { it.getString("id")==id }
+        ChannelAccess.apply(row,values)
+        write(rows)
+    }
+
     fun preview(values: Frame): JSONObject = update(values, false)
     fun save(values: Frame): String = update(values, true).getString("id")
     private fun update(values: Frame, persist: Boolean): JSONObject {
@@ -81,9 +103,11 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val id = value("id")
         val all = records()
         val old = id.takeIf { it.isNotEmpty() }?.let { all.single { row -> row.getString("id") == id } }
-        require(old != null || all.size < 32)
+        require(old?.optBoolean("account") != true && (old != null || all.count { !it.optBoolean("account") } < 64))
         val provider = value("provider")
-        val allowed = compatible.getValue(provider)
+        val managed = values.containsKey("models") || old?.has("models") == true
+        require(provider in compatible)
+        val allowed = if (managed) shared.getValue(provider) else compatible.getValue(provider)
         val agents = (values["agents"] as List<*>).map { it as String }.distinct()
         require(agents.all { it in allowed })
         val name = value("name")
@@ -96,7 +120,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
             checkedServiceUrl("$root/v1")
         } else base
         val noAuth = values["noAuth"] == true
-        if (url != null) {
+        if (url != null && !managed) {
             if (provider !in setOf("openai", "anthropic", "magpie")) require("GOOSE" !in agents)
         }
         var key = value("apiKey")
@@ -107,6 +131,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
         require(!noAuth || (url != null && key.isEmpty()))
         require(provider != "magpie" || noAuth || key.isNotEmpty())
         require(url == null || noAuth || key.isNotEmpty() || agents.all { it == "CUSTOM" } && persist)
+        if (persist && managed) require(noAuth || key.isNotEmpty())
         require(key.length <= 4096 && key.all { it.code in 33..126 })
         val sameEndpoint = old != null && old.optString("provider") == provider && old.optString("baseUrl") == url.orEmpty()
         // DSH 的路由由所有历史会话共享。先撤销旧路由，换地址后再分配新身份，防止旧会话改投新服务。
@@ -115,6 +140,10 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val next = if (id.isNotEmpty() && (!usedByDsh || sameEndpoint)) id else UUID.randomUUID().toString().replace("-", "")
         val record = JSONObject().put("id", next).put("name", name).put("model", model)
             .put("provider", provider).put("baseUrl", url).put("noAuth", noAuth).put("linked", old?.optBoolean("linked") == true).put("apiKey", key.ifEmpty { null }).put("agents", JSONArray(agents))
+        if (persist && managed) {
+            ChannelAccess.setModels(record, values["models"] ?: ChannelAccess.catalog(requireNotNull(old)))
+        }
+        ChannelAccess.apply(record,values,old)
         // 凭据更换后，即使模型和 URL 一致，也要隔离原生会话标识和历史。
         val same = old != null && listOf("provider", "model", "baseUrl", "apiKey", "noAuth")
             .all { old.opt(it) == record.opt(it) }
@@ -138,6 +167,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
     // 一个渠道只存一份凭据。独立的模型选择不改其他 Agent 的连接和会话标识。
     private fun choose(row: JSONObject, name: String, model: String?) {
+        if (model != null) require(ChannelAccess.allowed(row,name,model))
         val values = row.optJSONObject("choices") ?: JSONObject()
         if (model == null || model == row.getString("model")) values.remove(name)
         else {
@@ -152,23 +182,29 @@ internal class AccountProfiles(private val vault: SecretVault) {
         write(rows)
     }
     fun selected(id: String, name: String): JSONObject = get(id).also { row ->
-        row.optJSONObject("choices")?.optString(name)?.takeIf { it.isNotBlank() }?.let { row.put("model", it) }
+        row.put("model",ChannelAccess.selected(row,name))
     }
     fun assign(program: AgentProgram, id: String, model: String? = null) {
         val rows = records()
         if (id.isNotEmpty()) {
             val profile = rows.single { it.getString("id") == id }
             val provider = profile.getString("provider")
-            require(program.name in compatible.getValue(provider))
+            val managed = profile.has("models")
+            require(program.name in (if (managed) shared else compatible).getValue(provider))
+            require(ChannelAccess.allowed(profile,program.name,model))
             if (profile.has("baseUrl")) {
-                require(program != AgentProgram.GOOSE || provider in setOf("openai", "anthropic", "magpie"))
+                require(managed || program != AgentProgram.GOOSE || provider in setOf("openai", "anthropic", "magpie"))
                 require(profile.optBoolean("noAuth") || profile.has("apiKey") || program == AgentProgram.CUSTOM)
             }
         }
         for (profile in rows) {
-            val previous = profile.getJSONArray("agents").strings() - program.name
-            val names = if (profile.getString("id") == id) previous + program.name else previous
-            choose(profile, program.name, model.takeIf { profile.getString("id") == id })
+            val assigned = profile.getJSONArray("agents").strings()
+            val selected = profile.getString("id") == id
+            // 仅确认同一渠道时保留独立选模。明确传入默认模型或解除绑定才清除覆盖项。
+            if (selected && program.name in assigned && model == null) continue
+            val previous = assigned - program.name
+            val names = if (selected) previous + program.name else previous
+            choose(profile, program.name, model.takeIf { selected })
             profile.put("agents", JSONArray(names))
         }
         write(rows)
@@ -179,10 +215,20 @@ internal class AccountProfiles(private val vault: SecretVault) {
         write(all)
     }
     fun remove(id: String) {
-        require(!get(id).optBoolean("linked"))
+        require(!get(id).let { it.optBoolean("linked") || it.optBoolean("account") })
         require(id.isNotBlank())
         write(records().filterNot { it.getString("id") == id })
     }
+    fun binding(program: AgentProgram): ChannelBinding? {
+        val row = records().singleOrNull { program.name in it.getJSONArray("agents").strings() } ?: return null
+        if (!row.optBoolean("account") && !row.optBoolean("noAuth") && !row.has("apiKey")) {
+            check(!row.has("models") && ChannelAccess.allowed(row,program.name))
+            return null
+        }
+        return ChannelBinding(row.getString("id"),row.getString("revision"),ChannelAccess.selected(row,program.name),
+            program,row.optBoolean("account"))
+    }
+
     fun connection(program: AgentProgram): Pair<String, JSONObject> {
         val profile = records().singleOrNull { program.name in it.getJSONArray("agents").strings() }
         var revision = profile?.getString("revision") ?: "default"
@@ -199,10 +245,10 @@ internal class AccountProfiles(private val vault: SecretVault) {
                 result.put("provider", protocol)
                 if (protocol != "openai") result.put("baseUrl", result.getString("baseUrl").removeSuffix("/v1"))
             }
-            profile.optJSONObject("choices")?.optString(program.name)?.takeIf { it.isNotBlank() }?.let {
-                result.put("model", it)
-                revision += "|$it"
-            }
+            val model = ChannelAccess.selected(profile,program.name)
+            result.put("model",model)
+            if (model != profile.optString("model")) revision += "|$model"
+            if (profile.has("models")) result.put("channelId",profile.getString("id"))
             // Pi 和 OpenCode 各自缓存会话。切换同址账号或独立选模也要使用不同的本机目录。
             if (program == AgentProgram.PI || program == AgentProgram.OPENCODE) {
                 require(validModel(result.getString("model")))

@@ -126,7 +126,10 @@ class OfficialCliTest {
             else -> error("此用例不允许登录或执行自定义程序")
         }
         val suffix = if (provider == "google") "/v1beta" else "/v1"
-        val config = if (args.getString("sharedGateway") == "magpie") {
+        val sharing = args.getString("sharedGateway")
+        var authorize: (suspend () -> JSONObject)? = null
+        var granted = false
+        val config = if (sharing in setOf("magpie","translate")) {
             // 独立的内存后端只保留本次合成记录。复用真实 Keystore、协议选择和凭据投影路径。
             val encrypted = mutableMapOf<String, String>()
             val backing = object : KeyValueStore {
@@ -139,20 +142,25 @@ class OfficialCliTest {
             val profiles = AccountProfiles(vault)
             val programs = listOf("CODEX", "CLAUDE", "GEMINI", "QWEN", "OPENCODE", "PI", "GOOSE")
             val model = "deepseek/deepseek-flash"
-            profiles.save(mapOf("name" to "合成共享网关", "provider" to "magpie", "model" to model,
+            val source = if(sharing=="magpie") "magpie" else "openai"
+            profiles.save(mapOf("name" to "合成共享网关", "provider" to source, "model" to model,
+                "models" to listOf(model,"fixture-other"),
                 "baseUrl" to "http://127.0.0.1:3425/v1", "noAuth" to true, "agents" to programs))
             assertFalse(encrypted.values.single().contains(model))
             val restored = AccountProfiles(vault)
             assertEquals(programs.toSet(), (restored.list().single()["agents"] as List<*>).toSet())
-            restored.connection(agent).second.also {
-                assertEquals(provider, it.getString("provider"))
-                assertEquals(model, it.getString("model"))
-                assertTrue(it.getBoolean("noAuth"))
+            val binding=requireNotNull(restored.binding(agent))
+            assertEquals(model,binding.model)
+            assertTrue(model in ModelChannel.models(binding.requireAvailable(restored)))
+            authorize = { binding.authorize(restored).also { granted=true } }
+            binding.config().also {
+                assertFalse(it.has("apiKey"))
+                assertFalse(it.has("baseUrl"))
             }
         } else JSONObject().put("provider", provider).put("baseUrl", "http://127.0.0.1:3425$suffix")
             .put("noAuth", true).put("model", "deepseek/deepseek-flash")
         measure("config")
-        assertTrue(config.getString("model") in ModelChannel.models(config))
+        if (authorize==null) assertTrue(config.getString("model") in ModelChannel.models(config))
         measure("catalog")
         val request = AgentSetupRequest.launch(context, agent)
         val leases = LocalAgentLeases(Mutex(), this) {}
@@ -168,7 +176,7 @@ class OfficialCliTest {
                 val trustFixture = agent == AgentProgram.GEMINI && args.getString("trustTestWorkspace") == "true"
                 var approved = false
                 lateinit var session: CliSession
-                session = CliSession(agent, pipe, false) { event ->
+                session = CliSession(agent, pipe, false, authorize) { event ->
                     when (event["type"]) {
                         "ready" -> {
                             measure("ready")
@@ -189,6 +197,7 @@ class OfficialCliTest {
                 try {
                     assertTrue("CLI 未成功结束", done.await())
                     measure("completed")
+                    if(authorize!=null)assertTrue("未实际调用渠道",granted)
                     assertTrue("未收到合成回复", text.contains("DOUYA_OK"))
                     if (trustFixture) assertTrue("未验证首次拒绝及明确重试", approved)
                 } finally { reader.cancelAndJoin() }

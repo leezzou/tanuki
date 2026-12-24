@@ -26,6 +26,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var continuation = ""
     var route = ""
     var activeModel = ""
+    var channel: ChannelBinding? = null
     val archived get() = !live && !loading && !emptyFailure()
     var title = program.title
     var live = false
@@ -157,6 +158,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     fun finishConnection(owner: Job, failure: String?, remote: Boolean = false): Boolean {
         if (job !== owner) return false
         loading = false
+        channel = null
         trustMarker = ""
         session = null
         stream.clear()
@@ -371,13 +373,23 @@ internal class AgentPool(
             try {
                 closing?.join()
                 ensureActive()
-                val (route, config) = if (remote) "ssh" to JSONObject() else withContext(agentStorageIo) {
-                    val (binding, settings) = accounts.connection(program)
-                    val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
-                    cliRoute(binding, settings, login) to settings
+                val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
+                    val bound = try { accounts.binding(program) } catch (_: IllegalStateException) {
+                        throw CliSession.Failure("渠道已暂停或不再可用，请切换模型")
+                    }
+                    if (bound != null) Triple("managed|${bound.revision}|${bound.model}", bound.config(), bound)
+                    else {
+                        val (binding, settings) = accounts.connection(program)
+                        val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
+                        Triple(cliRoute(binding, settings, login),settings,null)
+                    }
                 }
                 if (previous.isNotEmpty() && previous != route) {
                     failure = "登录或渠道已变更，历史仅供查看。请新建对话"
+                    return@launch
+                }
+                if (channel != null && !channel.ensureEngine(runtime)) {
+                    failure = "账号渠道需要本机 DSH，请启动正常模式后重试"
                     return@launch
                 }
                 if (sessionId.isNotBlank()) config.put("sessionId", sessionId)
@@ -385,11 +397,18 @@ internal class AgentPool(
                 withContext(Dispatchers.Main) {
                     if (thread.job !== owner) throw CancellationException()
                     thread.route = route
+                    thread.channel = channel
                     thread.activeModel = config.optString("model")
                 }
                 runtime.openProgram(program, connectionId).use { pipe ->
                     ensureActive()
-                    CliSession(program, pipe, connectionId != null) { event ->
+                    val authorize: (suspend () -> JSONObject)? = channel?.let { source ->
+                        suspend {
+                            check(sameHost() && owner.isActive)
+                            source.authorize(accounts)
+                        }
+                    }
+                    CliSession(program, pipe, connectionId != null, authorize) { event ->
                         withContext(Dispatchers.Main) {
                             if (thread.job !== owner) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }
@@ -445,12 +464,17 @@ internal class AgentPool(
         save(thread)
         val sending = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
+                thread.channel?.let { source ->
+                    withContext(agentStorageIo) { source.requireAvailable(accounts) }
+                    check(thread.session === session && thread.attempt == attempt && sameHost())
+                }
                 session.prompt(text, trustWorkspace)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 if (thread.session !== session || thread.attempt != attempt) return@launch
                 thread.running = false
-                thread.error = "未能发送，请检查 Agent 连接"
+                thread.error = if (thread.channel != null) "渠道已变更或不可用，请检查可见范围和模型"
+                    else "未能发送，请检查 Agent 连接"
                 rounds.finish(thread.id, thread.connection, attempt, "error")
                 if (clearDraft && thread.draft.isBlank()) thread.draft = text
                 changed()

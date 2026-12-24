@@ -107,12 +107,29 @@ String _setupLabel(Wire row, String command) {
 }
 
 Future<void> showCodexLogin(BuildContext context, ChatModel chat) =>
-    chooseAgent(context, chat, codexOnly: true);
+    chooseAgent(context, chat, loginProgram: 'CODEX');
+
+/// 登录入口只选择手机上的受管程序，和普通对话选择器共用安装确认与实时进度。
+Future<void> _officialLogin(
+  BuildContext context,
+  ChatModel chat,
+  String program,
+) async {
+  if (chat.has('remote') || chat.has('sshOnly') || chat.has('relayOnly'))
+    return;
+  if (program == 'CUSTOM' || !_agentPrograms.any((p) => p.$1 == program))
+    return;
+  if (!_agentReady(chat)) {
+    await _pushHub(context, _RuntimePage(chat));
+  } else {
+    await chooseAgent(context, chat, loginProgram: program);
+  }
+}
 
 Future<void> chooseAgent(
   BuildContext context,
   ChatModel chat, {
-  bool codexOnly = false,
+  String? loginProgram,
   bool forParallel = false,
 }) async {
   (String, String, bool, bool) currentTarget() =>
@@ -137,12 +154,33 @@ Future<void> chooseAgent(
       builder: (ctx) => _AgentPicker(
         chat: chat,
         current: () => !changed,
-        codexOnly: codexOnly,
+        loginProgram: loginProgram,
         forParallel: forParallel,
       ),
     );
     if (!context.mounted || result == null || changed) return;
-    if (result == 'accounts') {
+    if (result == 'login') {
+      if (loginProgram == null ||
+          loginProgram == 'CODEX' ||
+          loginProgram == 'CUSTOM' ||
+          chat.has('remote') ||
+          chat.has('sshOnly') ||
+          chat.has('relayOnly') ||
+          !_agentReady(chat) ||
+          chat.has('agentBusy') ||
+          !chat
+              .rows('agentSetup')
+              .any(
+                (row) =>
+                    row['program'] == loginProgram &&
+                    row['state'] == 'INSTALLED',
+              ))
+        return;
+      await _pushHub(
+        context,
+        LoginTerminal(program: loginProgram, label: _sourceName(loginProgram)),
+      );
+    } else if (result == 'accounts') {
       await showAccounts(context, chat);
     } else if (result == 'hosts' || result == 'start') {
       await chat.action(result);
@@ -163,10 +201,12 @@ class _AgentPicker extends StatefulWidget {
   const _AgentPicker({
     required this.chat,
     required this.current,
-    required this.codexOnly,
+    required this.loginProgram,
     required this.forParallel,
   });
-  final bool codexOnly;
+  final String? loginProgram;
+  bool get loginOnly => loginProgram != null;
+  bool get codexOnly => loginProgram == 'CODEX';
   final bool forParallel;
   final ChatModel chat;
   final bool Function() current;
@@ -190,7 +230,7 @@ class _AgentPickerState extends State<_AgentPicker> {
   void initState() {
     super.initState();
     // 从账号页登录时先检测本机，避免已安装的用户再次手动寻找检测按钮。
-    if (!widget.codexOnly && _agentReady(chat) && !chat.has('relayOnly')) {
+    if (!widget.loginOnly && _agentReady(chat) && !chat.has('relayOnly')) {
       scanning = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -203,15 +243,16 @@ class _AgentPickerState extends State<_AgentPicker> {
         }
         _inspect();
       });
-    } else if (widget.codexOnly && !remote && _agentReady(chat)) {
+    } else if (widget.loginOnly && !remote && _agentReady(chat)) {
+      final target = widget.loginProgram!;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || busy || remote || !widget.current()) return;
         if (!chat
             .rows('agentSetup')
             .any(
-              (row) => row['program'] == 'CODEX' && row['state'] == 'INSTALLED',
+              (row) => row['program'] == target && row['state'] == 'INSTALLED',
             )) {
-          setup('CODEX', 'Codex');
+          setup(target, _sourceName(target));
         }
       });
     }
@@ -332,15 +373,15 @@ class _AgentPickerState extends State<_AgentPicker> {
               children: [
                 Expanded(
                   child: Text(
-                    widget.codexOnly
-                        ? 'Codex 登录'
+                    widget.loginOnly
+                        ? '${_sourceName(widget.loginProgram!)} 登录'
                         : widget.forParallel
                         ? '添加成员'
                         : '选择 Agent',
                     style: Theme.of(ctx).textTheme.titleLarge,
                   ),
                 ),
-                if (!widget.codexOnly)
+                if (!widget.loginOnly)
                   TextButton(
                     onPressed: () => Navigator.pop(ctx, 'accounts'),
                     child: const Text('账号与模型'),
@@ -364,7 +405,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                     style: Theme.of(ctx).textTheme.bodySmall,
                   ),
                 ),
-                if (ready && !widget.codexOnly)
+                if (ready && !widget.loginOnly)
                   SizedBox(
                     height: 44,
                     child: Center(
@@ -385,14 +426,16 @@ class _AgentPickerState extends State<_AgentPicker> {
               ],
             ),
             const SizedBox(height: 4),
-            if (widget.codexOnly && remote)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 14),
-                child: Text('请切换到这台手机后登录 Codex。'),
+            if (widget.loginOnly && remote)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                child: Text(
+                  '请切换到这台手机后登录 ${_sourceName(widget.loginProgram!)}。',
+                ),
               ),
             if (!ssh &&
                 !(widget.forParallel && ready) &&
-                (!widget.codexOnly || (!ready && !remote)))
+                (!widget.loginOnly || (!ready && !remote)))
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const _Sprout(size: 26),
@@ -406,7 +449,8 @@ class _AgentPickerState extends State<_AgentPicker> {
               ),
             if (ready)
               for (final (program, label, command, package) in _agentPrograms)
-                if (!widget.codexOnly || (program == 'CODEX' && !remote))
+                if (!widget.loginOnly ||
+                    (program == widget.loginProgram && !remote))
                   _option(
                     ctx,
                     program,
@@ -416,7 +460,20 @@ class _AgentPickerState extends State<_AgentPicker> {
                     states[program] ?? const {},
                     locked,
                   ),
-            if (!widget.codexOnly || remote) ...[
+            if (ready &&
+                !remote &&
+                widget.loginOnly &&
+                !widget.codexOnly &&
+                states[widget.loginProgram]?['state'] == 'INSTALLED')
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(switch (widget.loginProgram) {
+                  'GEMINI' || 'QWEN' => '在登录终端中输入 /auth，退出页面会结束登录。',
+                  'PI' => '在登录终端中输入 /login，退出页面会结束登录。',
+                  _ => '退出登录终端会结束登录进程。',
+                }, style: Theme.of(ctx).textTheme.bodySmall),
+              ),
+            if (!widget.loginOnly || remote) ...[
               const Divider(),
               ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -451,7 +508,10 @@ class _AgentPickerState extends State<_AgentPicker> {
     final auth = chat.text('codexLogin');
     final waiting = localCodex && installed && auth == 'pending';
     final launch =
-        locked || waiting || (widget.codexOnly && auth != 'success') || missing
+        locked ||
+            waiting ||
+            (widget.loginOnly && (!widget.codexOnly || auth != 'success')) ||
+            missing
         ? null
         : () => Navigator.pop(ctx, program);
     return Column(
@@ -470,8 +530,11 @@ class _AgentPickerState extends State<_AgentPicker> {
                     children: [
                       Text(label, style: Theme.of(ctx).textTheme.titleMedium),
                       Text(
-                        localCodex && state['state'] == 'AVAILABLE'
-                            ? '检测到外部命令，安装内置版后可用 ChatGPT 登录'
+                        (localCodex || widget.loginOnly) &&
+                                state['state'] == 'AVAILABLE'
+                            ? localCodex
+                                  ? '检测到外部命令，安装内置版后可用 ChatGPT 登录'
+                                  : '检测到外部命令，安装内置版后可登录'
                             : _setupLabel(state, command),
                         style: TextStyle(
                           fontSize: 13,
@@ -509,7 +572,9 @@ class _AgentPickerState extends State<_AgentPicker> {
                   child: const Text('检测'),
                 ),
               )
-            else if (package != null && !installed && (!ok || localCodex))
+            else if (package != null &&
+                !installed &&
+                (!ok || localCodex || widget.loginOnly))
               Tooltip(
                 message: '安装 $label',
                 child: TextButton(
@@ -519,7 +584,12 @@ class _AgentPickerState extends State<_AgentPicker> {
                   child: Text(state.isEmpty || missing || ok ? '安装' : '重试'),
                 ),
               )
-            else if (!widget.codexOnly || auth == 'success')
+            else if (widget.loginOnly && !widget.codexOnly && installed)
+              TextButton(
+                onPressed: locked ? null : () => Navigator.pop(ctx, 'login'),
+                child: const Text('登录终端'),
+              )
+            else if (!widget.loginOnly || auth == 'success')
               TextButton(onPressed: launch, child: const Text('启动')),
           ],
         ),

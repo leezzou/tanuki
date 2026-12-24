@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.first
 internal class VoiceBinding(
     private val activity: ComponentActivity, private val scope: CoroutineScope,
     private val dsh: DshNativeController, private val agents: AgentPool,
+    private val authorize: suspend (String) -> Boolean,
     private val emit: (Frame) -> Unit
 ) {
     private val replies = VoiceReplies(scope)
@@ -106,6 +107,8 @@ internal class VoiceBinding(
                         // 先等历史加载，避免上次说过的同一句话在本轮被误认成新回显。
                         val state = dsh.state.first { !sameSession() || !it.loading }
                         if (!sameSession() || state.running || state.sending || state.stopping) return@withTimeoutOrNull null
+                        // 等待模型校验时仍可打断，切换目标或撤销渠道后不得通过语音继续提交。
+                        if (!authorize(id) || !sameSession() || speech.responseId != response) return@withTimeoutOrNull null
                         val reply = DshVoiceReply(state, text)
                         stop = {
                             // 发出请求到服务器确认间也可插话。待原发送结束再取消，避免停止消息先于请求到达。

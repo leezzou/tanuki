@@ -1,0 +1,11 @@
+# 仅由豆芽加载到本机正常引擎，保留用户已有的 MCP 配置。
+- insert:
+    - id: douya-account
+      name: /opt/tanuki-startup/douya-account.mjs
+    - id: douya-tools
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: douya
+        transport: stdio
+        command: /opt/node/bin/node
+        args: ['/opt/tanuki-startup/douya-mcp.mjs']

@@ -71,6 +71,16 @@ class _SessionDetailsState extends State<_SessionDetails> {
     final host = _hostLabel(chat);
     final state = chat.text('approval').isNotEmpty
         ? '待确认'
+        : !cli && chat.rows('questions').isNotEmpty
+        ? (chat
+                  .rows('questions')
+                  .any(
+                    (row) => records(
+                      row['items'],
+                    ).any((item) => item['intent'] == 'approval'),
+                  )
+              ? '待授权'
+              : '待回答')
         : chat.has('running') || chat.has('sending')
         ? '执行中'
         : '';

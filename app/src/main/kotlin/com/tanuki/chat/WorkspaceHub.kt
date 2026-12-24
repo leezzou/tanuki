@@ -20,6 +20,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/** 运行时收尾期间，下载和启动阶段可能仍保存上一次的就绪文案。 */
+internal fun currentLocalStage(snapshot: Snapshot): String =
+    if (snapshot.service == ServiceState.STOPPING) "正在停止本机服务" else snapshot.stage
+
 /** Flutter 只传固定操作名。宿主保存设备配置、进程权限和实际主机身份。 */
 internal class WorkspaceHub(
     private val runtime: RuntimeManager, private val agents: AgentPool, private val transport: DshTransport,
@@ -41,28 +45,159 @@ internal class WorkspaceHub(
     private var permission by mutableStateOf("" to "")
     private val profiles get() = agents.accounts
 
+    private var scannedGeneration: Long? = null
+    private val accountUpdates = Mutex()
+
+    // 登录状态、模型目录分别来自 DSH。凭据已保存并不表示远端已返回可用模型。
+    private suspend fun synchronizeAccount(view: Frame, catalog: DshModelCatalog? = null): Frame = accountUpdates.withLock {
+        val generation = runtime.startRequestGeneration()
+        if (agents.remote || !runtime.state.value.remote.usingPhone) return@withLock view
+        val provider = ChannelAccess.DEEPSEEK
+        if (view["status"] != "signedIn") {
+            if (view["status"] in setOf("ready", "pending")) {
+                withContext(agentStorageIo) {
+                    if (profiles.findAccount(provider) != null) profiles.account(provider,"DeepSeek 账号",emptyList(),"需要登录")
+                }
+                scannedGeneration = null
+            }
+            return@withLock view
+        }
+        val available = catalog ?: admin.models().getOrNull()
+        check(runtime.startRequestGeneration() == generation && runtime.state.value.remote.usingPhone)
+        val names = available?.groups?.firstOrNull { it.id == provider }?.models?.map { it.id }
+            .orEmpty().filter(ChannelAccess::valid).distinct()
+        val failed = available?.failures?.firstOrNull { it.id == provider }
+        val warning = when {
+            names.isNotEmpty() -> ""
+            failed != null -> ChannelAccess.issue(failed.message)
+            available == null -> "无法读取本机模型目录，请检查引擎后重试"
+            else -> "DeepSeek 账号未返回可用模型，请刷新或重新登录"
+        }
+        withContext(agentStorageIo) { profiles.account(provider,"DeepSeek 账号",names,warning) }
+        scannedGeneration = if (warning.isEmpty()) generation else null
+        return@withLock view + mapOf("modelIssue" to warning, "modelCount" to names.size)
+    }
+
+    private suspend fun profileView(): Frame {
+        if (!agents.remote && runtime.state.value.let { it.remote.usingPhone && it.service == ServiceState.RUNNING } &&
+            scannedGeneration != runtime.startRequestGeneration()) {
+            kotlinx.coroutines.withTimeoutOrNull(6000) {
+                val view=account.state()
+                synchronizeAccount(view)
+                if (view["status"]=="ready") scannedGeneration=runtime.startRequestGeneration()
+            }
+        }
+        return withContext(agentStorageIo) {
+            mapOf("profiles" to profiles.list(), "compatible" to AccountProfiles.shared, "defaults" to ModelChannel.defaults,
+                "accessClients" to ChannelAccess.all)
+        }
+    }
+
+    private suspend fun permitted(provider: String, model: String): Boolean {
+        if (agents.remote || provider.isEmpty()) return true
+        return withContext(agentStorageIo) {
+            val profile = when {
+                provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(provider) ?: return@withContext true
+                provider.startsWith("douya-") -> runCatching { profiles.get(provider.removePrefix("douya-")) }.getOrNull()?.takeIf { it.optBoolean("linked") }
+                    ?: return@withContext false
+                else -> return@withContext true
+            }
+            ChannelAccess.allowed(profile, ChannelAccess.DSH, model)
+        }
+    }
+
+    private suspend fun readSelection(session: String) {
+        val snapshot = transport.call("session/projections",
+            JSONObject().put("request", JSONObject().put("sessionId", session))) as JSONObject
+        permission = session to SessionPermissions.current(snapshot)
+        val model = snapshot.optJSONObject("values")?.optJSONObject("modelSelection")
+        val active = model?.optJSONObject("next")?.takeIf { it.optString("model").isNotBlank() }
+            ?: model?.optJSONObject("lastUsed")?.takeIf { it.optString("model").isNotBlank() }
+        val fallback = if (active == null) admin.models().getOrThrow().default else null
+        currentModel = active?.optString("model") ?: fallback?.model.orEmpty()
+        currentProvider = active?.optString("provider") ?: fallback?.provider.orEmpty()
+    }
+
+    // 发送前以本次会话的投影为准。切换窗口、暂停或删除当前渠道后不能沿用旧的界面状态。
+    suspend fun authorizeMessage(session: String?): Boolean = mutations.withLock {
+        if (agents.current != null || agents.remote) return@withLock true
+        if (session.isNullOrBlank()) return@withLock false
+        try {
+            readSelection(session)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {
+            modelIssue = "无法核对当前模型，请重新连接"
+            return@withLock false
+        }
+        val ok = currentProvider.isNotBlank() && currentModel.isNotBlank() && permitted(currentProvider, currentModel)
+        modelIssue = when {
+            ok -> ""
+            currentProvider.isBlank() || currentModel.isBlank() -> "先选择一个可用模型"
+            else -> "此渠道已暂停或未对 DSH 开放，请切换模型"
+        }
+        ok
+    }
+
+    private suspend fun hostCatalog(): Frame {
+        val available=admin.models().getOrThrow()
+        if (!agents.remote && available.groups.any { it.id == ChannelAccess.DEEPSEEK }) {
+            synchronizeAccount(mapOf("status" to "signedIn"),available)
+        }
+        val filtered = if (agents.remote) emptyMap() else withContext(agentStorageIo) {
+            profiles.list().associate { row ->
+                val key = if (row["account"]==true) row["provider"] else "douya-${row["id"]}"
+                key to row
+            }
+        }
+        val models = available.groups.flatMap { group ->
+            val row=filtered[group.id]
+            if (row == null && !agents.remote && group.id.startsWith("douya-")) return@flatMap emptyList()
+            // 本地有记录的渠道由同一个选择器绘制，不能从主机目录绕过授权。
+            val policy = row?.let { JSONObject(it) }
+            group.models.filter { model -> policy==null || ChannelAccess.allowed(policy,ChannelAccess.DSH,model.id) }
+                .map { model ->
+                    mapOf("provider" to group.id, "label" to group.name, "model" to model.id, "name" to model.name,
+                        "efforts" to model.efforts.map { mapOf("id" to it.id, "name" to it.name) },
+                        "defaultEffort" to model.defaultEffort)
+                }
+        }
+        val failures = available.failures.filter { it.id !in filtered || filtered[it.id]?.get("enabled") == true }.map {
+            val label=if (it.id==ChannelAccess.DEEPSEEK) "DeepSeek 账号" else it.name.take(80)
+            mapOf("provider" to it.id, "label" to label, "issue" to ChannelAccess.issue(it.message))
+        }
+        return mapOf("models" to models, "failures" to failures, "profiles" to filtered.values.toList())
+    }
+
     private suspend fun applyChannel(id: String, session: String?, remove: Boolean) {
         check(!agents.remote && runtime.state.value.remote.usingPhone)
-        val profile = withContext(agentStorageIo) { profiles.selected(id, "DSH") }
+        val profile = withContext(agentStorageIo) { if (remove) profiles.get(id) else profiles.selected(id, "DSH") }
+        val official=profile.optBoolean("account")
+        val route=if (official) profile.getString("provider") else "douya-$id"
+        if (official) require(!remove && route == ChannelAccess.DEEPSEEK)
         if (!remove) {
-            require(profile.getString("provider") != "google")
-            require(profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
+            require(official || profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
             if (session.isNullOrBlank()) {
                 prefs.edit().putString("pendingModel", id).apply()
                 currentModel = profile.getString("model")
-                currentProvider = "douya-$id"
+                currentProvider = route
                 modelIssue = "新建本机 DSH 对话后自动应用"
                 return
             }
             // 标记已开始同步，中途失败也保留清理凭据的入口。
-            withContext(agentStorageIo) { profiles.linked(id, true) }
+            if (!official) withContext(agentStorageIo) { profiles.linked(id, true) }
         }
-        ModelChannel.applyDsh(transport, profile, session, remove)
+        if (official) {
+            admin.selectModel(requireNotNull(session),DshModelSelection(route,profile.getString("model"),null)).getOrThrow()
+        } else ModelChannel.applyDsh(transport, profile, session, remove)
         if (remove) withContext(agentStorageIo) { profiles.linked(id, false) }
         if (!remove || prefs.getString("pendingModel", "") == id) prefs.edit().remove("pendingModel").apply()
-        currentModel = if (remove) "" else profile.getString("model")
-        currentProvider = if (remove) "" else "douya-$id"
-        modelIssue = ""
+        if (!remove) {
+            currentModel = profile.getString("model")
+            currentProvider = route
+            modelIssue = ""
+        } else if (currentProvider == route) {
+            modelIssue = "渠道已移除，请切换模型"
+        }
     }
 
     suspend fun refreshModel(session: String?) = mutations.withLock {
@@ -78,15 +213,8 @@ internal class WorkspaceHub(
             if (session.isNullOrBlank()) {
                 return@withLock
             }
-            val snapshot = transport.call("session/projections",
-                JSONObject().put("request", JSONObject().put("sessionId", session))) as JSONObject
-            permission = session to SessionPermissions.current(snapshot)
-            val model = snapshot.optJSONObject("values")?.optJSONObject("modelSelection")
-            val active = model?.optJSONObject("next")?.takeIf { it.optString("model").isNotBlank() }
-                ?: model?.optJSONObject("lastUsed")?.takeIf { it.optString("model").isNotBlank() }
-            val fallback = if (active == null) admin.models().getOrNull()?.default else null
-            currentModel = active?.optString("model") ?: fallback?.model.orEmpty()
-            currentProvider = active?.optString("provider") ?: fallback?.provider.orEmpty()
+            readSelection(session)
+            if (!permitted(currentProvider,currentModel)) modelIssue = "此渠道已暂停或未对 DSH 开放，请切换模型"
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
             if (pending.isNotEmpty() && currentProvider.isBlank()) modelIssue = "渠道同步失败，请点切换模型重试"
@@ -110,7 +238,11 @@ internal class WorkspaceHub(
             "ubuntu" to s.ubuntu, "node" to s.node, "dsh" to s.dsh, "candidate" to s.candidate,
             "updateAvailable" to (s.update == UpdateState.AVAILABLE && s.candidate.isNotBlank()),
             "preparingComponents" to s.preparingComponents, "phasePercent" to s.phasePercent,
-            "stage" to s.stage, "failure" to (s.failure?.title ?: ""),
+            "serviceStarting" to (s.remote.usingPhone && s.service == ServiceState.STARTING),
+            "serviceStopping" to (s.remote.usingPhone && s.service == ServiceState.STOPPING),
+            "serviceFailed" to (s.remote.usingPhone && s.service in setOf(ServiceState.FAILED, ServiceState.INTERRUPTED)),
+            "autoStart" to runtime.context.getSharedPreferences("runtime",0).getBoolean(EarlyRuntimeStart.PREFERENCE,true),
+            "stage" to currentLocalStage(s), "failure" to (s.failure?.title ?: ""),
             "received" to (s.download?.received ?: s.bytes), "total" to (s.download?.total ?: s.total),
             "elapsed" to if (s.operationActive && s.timing.startedAtMillis > 0)
                 (SystemClock.elapsedRealtime() - s.timing.startedAtMillis).coerceAtLeast(0) / 1000 else 0
@@ -124,16 +256,20 @@ internal class WorkspaceHub(
         return when (call.method) {
             "hubAccountState", "hubAccountStart", "hubAccountCancel" -> {
                 check(!agents.remote && runtime.state.value.remote.usingPhone)
-                when (call.method) {
+                val result = when (call.method) {
                     "hubAccountState" -> account.state()
                     "hubAccountStart" -> account.start()
                     else -> account.cancel()
                 }
+                synchronizeAccount(result)
             }
             "hubOption" -> {
                 val key = arg("key")
-                require(key in setOf("simple", "reduceMotion"))
-                prefs.edit().putBoolean(key, call.argument<Boolean>("enabled") == true).apply()
+                require(key in setOf("simple", "reduceMotion", "autoStart"))
+                val enabled = call.argument<Boolean>("enabled") == true
+                if (key == "autoStart") runtime.context.getSharedPreferences("runtime",0)
+                    .edit().putBoolean(EarlyRuntimeStart.PREFERENCE,enabled).apply()
+                else prefs.edit().putBoolean(key, enabled).apply()
                 revision++
                 null
             }
@@ -174,19 +310,12 @@ internal class WorkspaceHub(
                     applied
                 }
             }
-            "hubCatalog" -> {
-                admin.models().getOrThrow().groups.flatMap { group ->
-                    group.models.map { model ->
-                        mapOf("provider" to group.id, "label" to group.name, "model" to model.id, "name" to model.name,
-                            "efforts" to model.efforts.map { mapOf("id" to it.id, "name" to it.name) },
-                            "defaultEffort" to model.defaultEffort)
-                    }
-                }
-            }
+            "hubCatalog" -> hostCatalog()
             "hubSelectModel" -> mutations.withLock {
                 require(agents.current == null && selected != null)
                 val choice = DshModelSelection(arg("provider"), arg("model"), call.argument<String>("effort"))
                 require(choice.provider.isNotBlank() && choice.model.isNotBlank())
+                require(permitted(choice.provider, choice.model))
                 val applied = admin.selectModel(selected, choice).getOrThrow()
                 currentModel = applied.model
                 currentProvider = applied.provider
@@ -213,8 +342,24 @@ internal class WorkspaceHub(
                 agents.start(thread.program)
                 null
             }
-            "hubProfiles" -> withContext(agentStorageIo) {
-                mapOf("profiles" to profiles.list(), "compatible" to AccountProfiles.compatible, "defaults" to ModelChannel.defaults)
+            "hubProfiles" -> profileView()
+            "hubAccess" -> mutations.withLock {
+                require(!agents.remote && runtime.state.value.remote.usingPhone)
+                val id=arg("profileId")
+                val patch=requireNotNull(call.argument<Map<String, Any?>>("access"))
+                val (before,preview) = withContext(agentStorageIo) { profiles.get(id) to profiles.accessPreview(id,patch) }
+                val affectingDsh = ChannelAccess.dshScopeChanged(before,preview)
+                if (affectingDsh) ModelChannel.syncScope(transport, preview)
+                withContext(agentStorageIo) { profiles.changeAccess(id,patch) }
+                if (!ChannelAccess.allowed(preview,"DSH") && prefs.getString("pendingModel","")==id) {
+                    prefs.edit().remove("pendingModel").apply()
+                }
+                if (currentProvider == "douya-$id" || currentProvider == preview.optString("provider") && preview.optBoolean("account")) {
+                    if (!ChannelAccess.allowed(preview,"DSH",currentModel)) {
+                        modelIssue="此渠道已暂停或未对 DSH 开放，请切换模型"
+                    } else if (modelIssue.startsWith("此渠道")) modelIssue=""
+                }
+                null
             }
             "hubSave" -> mutations.withLock {
                 val data = requireNotNull(call.argument<Map<String, Any?>>("profile"))
@@ -237,7 +382,10 @@ internal class WorkspaceHub(
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id = arg("profileId")
                 val profile = withContext(agentStorageIo) { profiles.get(id) }
-                withContext(Dispatchers.IO) { ModelChannel.models(profile) }
+                val program=call.argument<String>("program") ?: agents.current?.program?.name ?: "DSH"
+                require(ChannelAccess.allowed(profile,program))
+                if (profile.has("models")) ChannelAccess.filter(profile,program)
+                else withContext(Dispatchers.IO) { ModelChannel.models(profile) }
             }
             "hubModels" -> {
                 val data = requireNotNull(call.argument<Map<String, Any?>>("profile"))

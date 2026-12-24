@@ -102,6 +102,23 @@ class AccountProfilesTest {
         assertEquals("test/deep", store.selected(id, "DSH").getString("model"))
     }
 
+    @Test fun tappingTheSameRouteKeepsTheIndividualModelUntilExplicitlyReset() {
+        val id = store.save(profile)
+        store.chooseDsh(id, "test/deep")
+        store.assign(AgentProgram.QWEN, id, "test/fast")
+        val before = store.connection(AgentProgram.QWEN).first
+        store.assign(AgentProgram.QWEN, id)
+        assertEquals(before, store.connection(AgentProgram.QWEN).first)
+        assertEquals("test/fast", store.connection(AgentProgram.QWEN).second.getString("model"))
+        store.assign(AgentProgram.QWEN, id, "test/model")
+        assertEquals("test/model", store.connection(AgentProgram.QWEN).second.getString("model"))
+        assertEquals("test/deep", store.selected(id, "DSH").getString("model"))
+        store.assign(AgentProgram.QWEN, id, "test/new")
+        store.assign(AgentProgram.QWEN, "")
+        store.assign(AgentProgram.QWEN, id)
+        assertEquals("test/model", store.connection(AgentProgram.QWEN).second.getString("model"))
+    }
+
     @Test fun sharesAcrossAssignedClientsButDoesNotExposeKeys() {
         val id = store.save(profile)
         assertFalse(store.list().toString().contains("hidden-example"))
@@ -151,5 +168,76 @@ class AccountProfilesTest {
         }
         assertTrue(runCatching { store.save(profile + ("agents" to listOf("CLAUDE"))) }.isFailure)
         assertTrue(store.list().isEmpty())
+    }
+
+    @Test fun oneKeyManyModelsAndVisibilityAreIndependentFromSelectedDefaults() {
+        val id = store.save(profile + mapOf("models" to listOf("test/model","v2","v3","v3"),
+            "visible" to listOf("DSH","CODEX","QWEN","GOOSE"), "modelAccess" to mapOf("CODEX" to listOf("v2"))))
+        val view = store.list().single()
+        assertEquals(listOf("test/model","v2","v3"), view["models"])
+        assertEquals("v2", store.connection(AgentProgram.CODEX).second.getString("model"))
+        assertEquals("test/model",store.connection(AgentProgram.QWEN).second.getString("model"))
+        assertFalse(view.toString().contains("hidden-example"))
+        assertThrows(IllegalArgumentException::class.java) { store.assign(AgentProgram.CODEX,id,"test/model") }
+        assertThrows(IllegalArgumentException::class.java) { store.assign(AgentProgram.CLAUDE,id,"v2") }
+        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(id,"zzz") }
+        store.assign(AgentProgram.GOOSE,id,"v3")
+        assertEquals("v3",store.connection(AgentProgram.GOOSE).second.getString("model"))
+        store.changeAccess(id,mapOf("enabled" to false))
+        assertFalse(store.list().single()["enabled"] as Boolean)
+        assertThrows(IllegalStateException::class.java) { store.connection(AgentProgram.GOOSE) }
+        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(id,"v2") }
+        store.changeAccess(id,mapOf("enabled" to true,"visible" to listOf("GOOSE","QWEN")))
+        assertEquals("v3",store.connection(AgentProgram.GOOSE).second.getString("model"))
+        assertThrows(IllegalStateException::class.java) { store.connection(AgentProgram.CODEX) }
+        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(id,"v2") }
+        assertFalse(store.list().toString().contains("hidden-example"))
+    }
+
+    @Test fun accountCatalogHasNoKeyAndKeepsUserControlsAcrossRefresh(){
+        val id=store.account("deepseek-account","DeepSeek 账号",listOf("flash","pro"))
+        val view=store.list().single()
+        assertEquals(true,view["account"])
+        assertEquals(false,view["hasKey"])
+        assertFalse(store.get(id).has("apiKey"))
+        store.assign(AgentProgram.CLAUDE,id,"pro")
+        store.changeAccess(id,mapOf("visible" to listOf("DSH","CLAUDE"),"modelAccess" to mapOf("CLAUDE" to listOf("pro"))))
+        assertEquals(id,store.account("deepseek-account","DeepSeek 账号",listOf("fast","flash","pro")))
+        assertEquals("pro",store.connection(AgentProgram.CLAUDE).second.getString("model"))
+        assertThrows(IllegalArgumentException::class.java) {store.assign(AgentProgram.PI,id,"flash")}
+        assertThrows(IllegalArgumentException::class.java) {store.save(profile+("id" to id))}
+        store.account("deepseek-account","DeepSeek 账号",listOf("flash"))
+        assertThrows(IllegalStateException::class.java){store.connection(AgentProgram.CLAUDE)}
+        store.account("deepseek-account","DeepSeek 账号", emptyList(),"未登录")
+        assertFalse(store.list().single()["available"] as Boolean)
+        assertThrows(IllegalArgumentException::class.java){store.assign(AgentProgram.CLAUDE,id,"flash")}
+    }
+
+    @Test fun signedLeaseHasNoSecretAndRechecksVisibilitySpecificModelAndKeyRotation() = kotlinx.coroutines.runBlocking {
+        val data=profile + mapOf("models" to listOf("test/model","pro"))
+        val id=store.save(data)
+        store.assign(AgentProgram.CLAUDE,id,"pro")
+        val binding=requireNotNull(store.binding(AgentProgram.CLAUDE))
+        assertEquals("pro",binding.config().getString("model"))
+        assertFalse(binding.config().has("apiKey"))
+        assertFalse(binding.config().has("baseUrl"))
+        assertEquals("hidden-example",binding.authorize(store).getString("apiKey"))
+        store.changeAccess(id,mapOf("enabled" to false))
+        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        store.changeAccess(id,mapOf("enabled" to true, "visible" to listOf("CLAUDE"), "modelAccess" to mapOf("CLAUDE" to listOf("test/model"))))
+        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        store.changeAccess(id,mapOf("modelAccess" to mapOf("CLAUDE" to listOf("pro"))))
+        assertEquals("hidden-example",binding.authorize(store).getString("apiKey"))
+        store.save(data + mapOf("id" to id, "apiKey" to "key-rotated"))
+        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        store.remove(id)
+        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+    }
+
+    @Test fun channelInputsCannotAddSecretAsModelOrInventAnAgent(){
+        assertThrows(IllegalArgumentException::class.java) {store.save(profile+("models" to listOf("test/model","hidden-example")))}
+        assertThrows(IllegalArgumentException::class.java) {store.save(profile+("models" to listOf("test/model","x/../y")))}
+        assertThrows(IllegalArgumentException::class.java) {store.save(profile+("models" to listOf("x")))}
+        assertThrows(IllegalArgumentException::class.java) {store.save(profile+("visible" to listOf("NOPE")))}
     }
 }

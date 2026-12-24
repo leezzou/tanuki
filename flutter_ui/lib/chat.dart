@@ -20,14 +20,15 @@ class ChatModel extends ChangeNotifier {
   ChatModel({Dispatch? dispatch})
     : _dispatch = dispatch ?? channel.invokeMethod<dynamic>;
 
-  // 纯成功反馈不占用输入区，需处理的提示仍由页面呈现。
-  final _confirmations = StreamController<String>.broadcast();
-  Stream<String> get confirmations => _confirmations.stream;
+  // 反馈在顶部短暂显示，不挤占输入区或引发键盘避让。
+  final _confirmations = StreamController<(String, bool)>.broadcast();
+  Stream<(String, bool)> get confirmations => _confirmations.stream;
   void confirmed(String value) {
-    if (!_disposed) _confirmations.add(value);
+    if (!_disposed) _confirmations.add((value, true));
   }
 
   final input = TextEditingController();
+  final composerField = GlobalKey();
   final keyboardPixels = ValueNotifier<int>(0);
   final navigator = GlobalKey<NavigatorState>();
   final home = GlobalKey<ScaffoldState>();
@@ -40,7 +41,8 @@ class ChatModel extends ChangeNotifier {
   bool _disposed = false;
   String text(String key) => _state[key] as String? ?? '';
   bool has(String key) => _state[key] == true;
-  bool flag(String key) => _state[key] as bool? ?? (key == 'simple');
+  bool flag(String key) =>
+      _state[key] as bool? ?? (key == 'simple' || key == 'autoStart');
 
   void openDrawer() {
     FocusManager.instance.primaryFocus?.unfocus();
@@ -59,6 +61,15 @@ class ChatModel extends ChangeNotifier {
   bool get hasFrame => _state.isNotEmpty;
   static const maxLength = 64000;
   bool get tooLong => input.text.length > maxLength;
+  // 只在当前本机启动周期内缓存用户先写的内容，等宿主明确绑定后再合并。
+  String? _startupDraft;
+  bool get preparingDraft =>
+      !has('remote') &&
+      !has('cli') &&
+      (_startupDraft != null ||
+          id.isEmpty &&
+              (has('serviceStarting') ||
+                  (has('installed') && has('online') && has('loading'))));
   final _longDrafts = <String, String>{};
   // 只保存本页最后一条尚未写入历史的普通提问。队列、插话、附件与命令由宿主管理。
   ({String prompt, int after})? _unconfirmed;
@@ -115,7 +126,15 @@ class ChatModel extends ChangeNotifier {
             text('host').isNotEmpty &&
             text('host') != delta['host'] ||
         delta.containsKey('remote') && has('remote') != delta['remote'];
-    if (changedHost) {
+    if (changedHost ||
+        delta['cli'] == true ||
+        delta['remote'] == true ||
+        (_startupDraft != null &&
+            id.isNotEmpty &&
+            delta.containsKey('id') &&
+            id != delta['id'])) {
+      if (_startupDraft != null) input.clear();
+      _startupDraft = null;
       _unconfirmed = null;
     }
     if (delta.containsKey('id') && id != (delta['id'] ?? '')) {
@@ -136,7 +155,7 @@ class ChatModel extends ChangeNotifier {
       _state.clear();
       history = const [];
       _edit = 0;
-      input.clear();
+      if (_startupDraft == null) input.clear();
     }
     if (replace) {
       _state.clear();
@@ -152,7 +171,26 @@ class ChatModel extends ChangeNotifier {
       }
       revision++;
     }
-    if (delta.containsKey('draft') && number('edit') >= _edit) {
+    if (_startupDraft != null) {
+      if (id.isNotEmpty && has('online') && has('draftReady')) {
+        final pending = _startupDraft!;
+        _startupDraft = null;
+        final existing = _longDrafts[id] ?? text('draft');
+        _edit = number('edit');
+        final merged = [
+          if (existing.isNotEmpty) existing,
+          if (pending.isNotEmpty && pending != existing) pending,
+        ].join('\n');
+        if (merged == existing) {
+          input.value = TextEditingValue(
+            text: existing,
+            selection: TextSelection.collapsed(offset: existing.length),
+          );
+        } else {
+          edit(merged);
+        }
+      }
+    } else if (delta.containsKey('draft') && number('edit') >= _edit) {
       _edit = number('edit');
       final draft = _longDrafts[id] ?? text('draft');
       if (draft != input.text) {
@@ -184,6 +222,11 @@ class ChatModel extends ChangeNotifier {
         text: value,
         selection: TextSelection.collapsed(offset: value.length),
       );
+    }
+    if (preparingDraft) {
+      _startupDraft = value;
+      _publish(editOnly: true);
+      return;
     }
     if (tooLong) {
       _longDrafts[id] = value;
@@ -222,7 +265,7 @@ class ChatModel extends ChangeNotifier {
   Future<bool> tryAction(String method, Wire args) async {
     try {
       if (method == 'send') {
-        if (tooLong) return false;
+        if (tooLong || preparingDraft) return false;
         final prompt = args['text'];
         _unconfirmed =
             !has('cli') &&
@@ -249,9 +292,7 @@ class ChatModel extends ChangeNotifier {
   }
 
   void message(String value) {
-    scaffold.currentState
-      ?..clearSnackBars()
-      ..showSnackBar(SnackBar(content: Text(value)));
+    if (!_disposed) _confirmations.add((value, false));
   }
 
   @override

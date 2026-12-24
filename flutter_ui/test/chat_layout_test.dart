@@ -33,7 +33,7 @@ void main() {
     final focus = FocusManager.instance.primaryFocus;
     final top = tester.getTopLeft(find.byType(Conversation)).dy;
     var composerY = tester.getTopLeft(find.byType(Composer)).dy;
-    for (final height in [450, 391, 389, 371, 369, 340, 260, 192]) {
+    for (final height in [450, 391, 389, 371, 369, 340, 260, 226, 225, 192]) {
       tester.view.physicalSize = Size(412, height.toDouble());
       await tester.pump(const Duration(milliseconds: 16));
       final next = tester.getTopLeft(find.byType(Composer)).dy;
