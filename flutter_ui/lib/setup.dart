@@ -457,9 +457,11 @@ class _SetupContents extends StatelessWidget {
           _SetupTile(
             Icons.forum_outlined,
             'DSH',
-            chat.text('currentModel').isEmpty
+            chat.text('modelStatus').isNotEmpty
+                ? chat.text('modelStatus')
+                : chat.text('currentModel').isEmpty
                 ? '本机助手'
-                : chat.text('currentModel'),
+                : _modelLabel(chat.text('currentModel')),
             () => _startDshConversation(chat),
           ),
           const SizedBox(height: 12),

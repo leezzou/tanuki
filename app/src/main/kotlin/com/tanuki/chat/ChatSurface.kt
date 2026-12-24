@@ -53,7 +53,7 @@ internal fun ChatSurface(
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
     LaunchedEffect(hub, s.selectedId, online, thread == null) {
-        if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online })
+        if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online }, online)
     }
     // 初次进入、重连或前台等待结束时补读仍可回答的问题。不开第二条事件流。
     LaunchedEffect(online, s.selectedId, s.running, thread == null, approvals.ready, questions.revision) {

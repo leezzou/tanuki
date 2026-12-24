@@ -28,6 +28,10 @@ class WorkbenchTest {
         assertEquals("", thread.frame()["currentModel"])
         thread.activeModel = "test/model"
         assertEquals("test/model", thread.frame()["currentModel"])
+        assertEquals("", thread.frame()["currentChannelId"])
+        thread.channel = ChannelBinding("a-channel", "example", "test/model", AgentProgram.CODEX, false)
+        assertEquals("a-channel", thread.frame()["currentChannelId"])
+        assertFalse(thread.frame().containsKey("revision"))
         assertEquals("CODEX", thread.frame()["program"])
         assertEquals("", AgentThread(AgentProgram.CLAUDE).frame()["currentModel"])
     }

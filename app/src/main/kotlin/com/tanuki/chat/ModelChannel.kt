@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -85,6 +87,23 @@ internal object ModelChannel {
         require(depth == 0 && !quoted)
     }
     private val channelWrites = Mutex()
+
+    // 只在本机连接上重放最新范围。旧回执不能抹掉较新的暂停或恢复操作。
+    suspend fun syncPending(
+        transport: DshTransport, profiles: AccountProfiles, id: String? = null, onApplied: () -> Unit = {}
+    ) {
+        val rows = withContext(agentStorageIo) { profiles.pendingScopes(id) }
+        for (profile in rows) {
+            try {
+                syncScope(transport, profile)
+                if (withContext(agentStorageIo) { profiles.scopeApplied(profile) }) onApplied()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 连接中断或 DSH 设置冲突时保留标记。失败渠道不影响其他渠道。
+            }
+        }
+    }
 
     // 收窄范围时只同步供应商目录，不更改任一会话的选择。暂停期间移除 DSH 侧凭据。
     suspend fun syncScope(transport: DshTransport, profile: JSONObject) {

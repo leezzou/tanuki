@@ -132,6 +132,26 @@ class _SourceListing extends StatelessWidget {
   }
 }
 
+// 选项收起和回执展开使用相同的时长和曲线，避免贴底的列表瞬间跳动。
+class _AnswerSpace extends StatelessWidget {
+  const _AnswerSpace({required this.children});
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => AnimatedSize(
+    alignment: Alignment.topCenter,
+    duration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 230),
+    curve: Curves.easeOutCubic,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: children,
+    ),
+  );
+}
+
 /// 只有到达时就在视口内的行才有入场效果。滚回历史和重复投递不再次播放。
 class _Arrival extends StatefulWidget {
   const _Arrival({
@@ -177,31 +197,52 @@ class _ArrivalState extends State<_Arrival>
     final body = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [widget.child, ...?widget.receipts],
+      children: [
+        widget.child,
+        if (widget.child is _Steps)
+          _AnswerSpace(children: widget.receipts ?? const [])
+        else
+          ...?widget.receipts,
+      ],
     );
     if (animation == null) return body;
-    return AnimatedBuilder(
-      animation: animation,
-      child: body,
-      builder: (context, child) {
-        final progress = animation.value;
-        final fade = Curves.easeOutCubic.transform(
-          (progress * 1.55).clamp(0.0, 1.0),
-        );
-        final t = (widget.outgoing ? Curves.easeOutBack : Curves.easeOutCubic)
-            .transform(progress);
-        return Opacity(
-          opacity: fade,
-          child: Transform.translate(
-            offset: Offset(0, (widget.outgoing ? 32.0 : 7.0) * (1 - t)),
-            child: Transform.scale(
-              alignment: Alignment.bottomRight,
-              scale: widget.outgoing ? .955 + .045 * t : 1,
-              child: child,
+    // 首帧保留非零高度，富文本可以立即挂载。贴底列表只按实际露出的高度上移。
+    return SizeTransition(
+      alignment: Alignment.topCenter,
+      sizeFactor: animation
+          .drive(
+            CurveTween(
+              curve: Interval(
+                0,
+                widget.outgoing ? .68 : .85,
+                curve: Curves.easeOutCubic,
+              ),
             ),
-          ),
-        );
-      },
+          )
+          .drive(Tween<double>(begin: .024, end: 1)),
+      child: AnimatedBuilder(
+        animation: animation,
+        child: body,
+        builder: (context, child) {
+          final progress = animation.value;
+          final fade = Curves.easeOutCubic.transform(
+            (progress * 1.55).clamp(0.0, 1.0),
+          );
+          final t = (widget.outgoing ? Curves.easeOutBack : Curves.easeOutCubic)
+              .transform(progress);
+          return Opacity(
+            opacity: fade,
+            child: Transform.translate(
+              offset: Offset(0, (widget.outgoing ? 32.0 : 7.0) * (1 - t)),
+              child: Transform.scale(
+                alignment: Alignment.bottomRight,
+                scale: widget.outgoing ? .955 + .045 * t : 1,
+                child: child,
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 }

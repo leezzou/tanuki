@@ -1,5 +1,30 @@
 # 测试现状
 
+## 豆芽 0.1.33 渠道恢复与对话动效（2026-12-24 至 25）
+
+基线 234d270c1fc7f32f5bcba5f88fd78cb912640d00。见[交接](handoffs/20261224-2000-channel-resume.md)。
+
+### 复现与修正
+
+- 上一版 [v0.1.32](https://github.com/leezzou/tanuki/releases/tag/v0.1.32) 标签对应 73f4fb4563052c50478e285ddc686d04e2ba0088，六个附件与本地摘要相同。GitHub 下载 APK SHA-256 为 5b8a28f6591b18302b4559d73fb3700510cdc34072b724507f4fb73ae10d49d9。同签名覆盖 0.1.31 时，Codex 和 Qwen 的不同选择均保留。#123 合入 main 后的远端检查已通过。
+- 在独立的 Android 14 ARM64 测试实例上从头安装 0.1.32。本机组件下载、离线解包、启动完成，同一应用进程保留。授权的本地网关提供 Flash 和 Pro。给 DSH 两个模型、Codex 一个、Gemini 零个，选择器分别验证。安装中暂停再启用，原选择丢失。同名模型容易与 DSH 的默认值混淆。明确改选后实际回复 FRESH OK。手动停止 DSH 后再次暂停已关联的 Key 失败。两处均在本轮修正。
+- 对比 DSH Go 实际提问和豆芽同题录屏，单选卡收缩和第一段回复都会使先前消息突然位移。新测试先在原实现复现 244 和 109 个逻辑像素的首帧位移。最初把提问组件随工具行搬动，迟到的工具行会重置选择。固定提问位置后改为同步收放。首次展开保留非零高度，让富文本首帧可挂载。回归覆盖中间帧和收尾位置，不把模拟器截图用作真机帧率结论。
+
+### 本次验证
+
+- Flutter 3.50.4 格式与分析通过，227 项测试通过。覆盖不同来源同名模型、离线提示、已打开页面刷新、受限模型隐藏、迟到工具行、提交与首段回答位移。
+- Node 9 组命令通过，计数器列出 112 项。Python 15 组命令通过，unittest 列出 235 项，另含 RPC 和 166 行原生功能对照表检查。依赖检查覆盖 737 项 HTTPS/SHA-512、658 个目标归档与 3 个不兼容 Node 版本。依赖模拟没有执行真实安装。
+- 单击实际桌面启动入口使用的 MAIN/LAUNCHER 意图，隔离设备为 Pixel_7_API_34_arm64，Android 14。emulator-5582 使用原测试 AVD，emulator-5590 使用同一机型的临时数据盘。只操作合成数据和授权的测试网关。没有卸载、清空或恢复快照。
+- 第一候选开发签名 APK b54da45890a604f2a8989e04cebdbb1e4b4a7a6e92417131d16aeb4b93378bf2 在 5590 覆盖 0.1.32。自动启动期间顶部显示进度，底部保留输入，草稿和键盘在接通后仍在。点发送后本地网关实际回复 START OK。手动停止后离线暂停成功，重新打开后 DSH 仍为暂停。账号页一直打开时「待同步」未及时消失，返回重进后正确。修正为仅在对应范围成功写入、版本匹配时通知界面。
+- 第一候选 debug 760cefe7084bb07ffef21dd400bbc67fca0415d88cd41d2dcc4f90e689e9fe4a 在 5582 完成 98 项设备测试，含 50 项独立界面测试。设置搜索 5、浏览器授权 14、输入线程 6、浏览器库 3、引导与运行界面 22。宿主休眠延长了墙钟用时，最后一组以仪器明确返回的 22 项成功为准。第一候选没有作为发布附件。
+- 最后一次范围同步后原位刷新账号列表。针对原提示残留增加回归，原实现失败，修正后通过。Debug、androidTest、开发签名 release 构建成功。JVM 1,752 项通过，无失败、错误或跳过。lint 0 错误、115 警告、2 提示。最终 debug 的 SHA-256 为 15c54967a2cb6d77e18a8a40fc3553ced61b8697a961582f8b325915e9c59faf。
+- Android 设备复测涵盖三引擎下本机 DSH 的方案和提问各 3 项，7 个官方 CLI 使用模拟 ChatGPT 方案各 1 项，浏览器、登录回调、归档、扩展、Flutter 宿主、渠道、引擎、终端与配对 21 项。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi、Goose 各通过 Magpie 多协议和转换路径实际调用本地网关，合计 14 项。真实模型与模拟的方案上游分开统计。
+- 最终候选在 5582 完成 48 项设备复测。签名包以 adb install --no-streaming -r 覆盖同机的 0.1.32，系统返回 Success，安装后 APK 摘要一致。打开「账号与模型 → 按 Agent」确认上一版的 Codex Flash、Qwen Code Pro 及开关保留。
+- 在另一台临时模拟器 5590 由首个候选更新至同版本最终候选时，窗口管理服务阻塞 68 秒，Android 系统看门狗终止 system_server，安装命令报 Broken pipe。文件已写入不能当作这次安装成功。该实例的重连提示、最终包全新安装与回答录屏留作发布后回测。
+- 发布候选 com.tanuki.modern.workspacecheck 0.1.33 / versionCode 38，开发签名 ARM64，minSdk 26、targetSdk 28，28,652,795 字节。APK SHA-256 为 cfffe2adb441501c0365dbe079434e0c7b26b5bc63876023d9b52bea1f1b092a，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。 原生运行组件、Direct、官方 CLI、Magpie MIT、PiPilot 声明和远程组件归档核对通过。
+
+没有登录个人账号或使用真实 ChatGPT 方案额度。未验 Antigravity 的实际账号回复、厂商授权、真机、弱网长时恢复、公网中继、真实双向语音和声学打断。不以模拟器、合成上游或历史通过记录代替这些验收。
+
 ## 豆芽 0.1.32 账号渠道、对话和解包（2026-12-24）
 
 从 main c6a065077a88ae92bab38e641602c851c431443b 开始，详见[本次交接](handoffs/20261224-1906-plan-channels.md)。本次区分真实 CLI、合成授权与本机测试模型。
@@ -104,7 +129,7 @@ Android 14、ARM64 隔离模拟器 Pixel_7_API_34_arm64，emulator-5582、用户
 
 ## 豆芽 0.1.28 返回导航、权限与官方 Agent（2026-12-24）
 
-开发基线 c02b90c717d57c5d593dbf9dcb51a34c1ce1a251，见[交接](handoffs/20261224-1227-navigation-and-agents.md)。上一版 v0.1.27 已从 GitHub 下载并覆盖 0.1.26。与上传前 APK 逐字节相同，保留测试渠道及两个 Agent 的不同模型。本版的调试与发布身份继续独立。
+开发基线 c02b90c717d57c5d593dbf9dcb51a34c1ce1a251，见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-返回导航与官方-cli)。上一版 v0.1.27 已从 GitHub 下载并覆盖 0.1.26。与上传前 APK 逐字节相同，保留测试渠道及两个 Agent 的不同模型。本版的调试与发布身份继续独立。
 
 - Flutter 3.50.4、Dart 3.14.4，运行 `bash scripts/verify-flutter.sh`，格式、分析和 158 项组件测试通过。增加首次为指定 Agent 添加渠道、按实际人数共享、关闭确认框后键盘焦点、等待汇总授权、可恢复错误、自动检测与安装阶段的回归。初次键盘测试误选消息的可选择文字控件，改为匹配真实输入框的控制器后通过。
 - 使用 JDK 17、Gradle 8.13 运行 `./gradlew --offline --max-workers=2 -I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.28 -PtanukiVersionCode=33 :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug`。JVM 1,683 项，0 跳过，0 失败。lint 0 错误，124 警告，2 提示。开发签名 release 构建、aapt、apksigner、压缩包完整性和关键资产字节对照通过。统一默认版本号并重建，应用 APK 与显式指定版本的早期候选逐字节一致。之后改动宿主进度绘制和下载源无障碍标签，重新构建与核验。

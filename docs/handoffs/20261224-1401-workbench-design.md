@@ -3,7 +3,7 @@
 - Agent/会话标识：豆芽 Android 发布集成
 - 时间：2026-12-24 14:01 +08:00 起
 - 状态：候选验证完成，实际上传与合并以 GitHub 状态为准
-- 前一记录：[返回导航和官方 Agent](20261224-1227-navigation-and-agents.md)
+- 前一记录：[返回导航和官方 Agent](../DEVELOPMENT-HISTORY.md#2026-12-24-返回导航与官方-cli)
 
 ## 用户目标与范围
 
