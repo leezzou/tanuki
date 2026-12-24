@@ -149,11 +149,26 @@ class _ConversationState extends State<Conversation> {
       final setup =
           !failed && needsSession && !chat.has('remote') && !_agentReady(chat);
       if (!failed && !needsSession) {
-        return Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(14),
-            child: _QuickTasks(chat, widget.open),
-          ),
+        return LayoutBuilder(
+          builder: (context, bounds) {
+            final factor = MediaQuery.textScalerOf(context).scale(14) / 14;
+            final compact = bounds.maxHeight < 360 * factor.clamp(1.0, 1.6);
+            final tiny = bounds.maxHeight < 152;
+            return Center(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: tiny ? 0 : 10,
+                ),
+                child: _QuickTasks(
+                  chat,
+                  widget.open,
+                  compact: compact,
+                  height: bounds.maxHeight,
+                ),
+              ),
+            );
+          },
         );
       }
       return Center(

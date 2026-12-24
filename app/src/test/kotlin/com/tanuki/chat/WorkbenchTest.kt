@@ -73,10 +73,23 @@ class WorkbenchTest {
         assertTrue(thread.latest.isEmpty())
     }
 
+    @Test fun projectedRevisionAlwaysBelongsToTheSameDraftSnapshot() {
+        val session = DshNativeState(selectedId = "s")
+        val composer = com.tanuki.ui.DshComposerState(sessionId = "s")
+        val deltas = ChatDeltas()
+        for (i in 0..80) {
+            val snapshot = composer.copy(text = "字".repeat(i), inputRevision = i)
+            val data = deltas.next(dshFrame(session, snapshot, com.tanuki.ui.DshApprovalState(), emptyList()))
+            assertEquals(i, data["edit"])
+            assertEquals(snapshot.text, data["draft"])
+        }
+    }
+
     @Test fun draftIsNotProjectedIntoAnotherSession() {
         val frame = dshFrame(DshNativeState(selectedId = "new"),
-            com.tanuki.ui.DshComposerState(sessionId = "old", text = "其他项目草稿"),
-            com.tanuki.ui.DshApprovalState(), emptyList(), 0)
-        assertEquals("",frame["draft"])
+            com.tanuki.ui.DshComposerState(sessionId = "old", text = "其他项目草稿", inputRevision = 42),
+            com.tanuki.ui.DshApprovalState(), emptyList())
+        assertEquals("", frame["draft"])
+        assertEquals(0, frame["edit"])
     }
 }

@@ -20,8 +20,18 @@ const _channelNames = <String, String>{
   'mistral': 'Mistral',
 };
 
+enum _AccountView {
+  signIn('账号登录'),
+  channels('按渠道'),
+  agents('按 Agent');
+
+  const _AccountView(this.label);
+  final String label;
+}
+
 class _Accounts extends StatefulWidget {
-  const _Accounts(this.chat);
+  const _Accounts(this.chat, {this.initial});
+  final _AccountView? initial;
   final ChatModel chat;
   @override
   State<_Accounts> createState() => _AccountsState();
@@ -29,13 +39,14 @@ class _Accounts extends StatefulWidget {
 
 class _AccountsState extends State<_Accounts> {
   ChatModel get chat => widget.chat;
-  int _view = 0;
+  _AccountView? _view;
   Wire? data;
   String? error;
   bool working = false;
   @override
   void initState() {
     super.initState();
+    _view = widget.initial;
     _load();
   }
 
@@ -59,7 +70,10 @@ class _AccountsState extends State<_Accounts> {
         builder: (_) => _ProfileEditor(chat, data!, profile, target: target),
       ),
     );
-    if (mounted && saved == true) await _load();
+    if (mounted && saved == true) {
+      if (_view != _AccountView.agents) _view = _AccountView.channels;
+      await _load();
+    }
   }
 
   Future<void> _chooseModel() async {
@@ -69,7 +83,7 @@ class _AccountsState extends State<_Accounts> {
 
   Future<void> _login() async {
     if (!chat.has('installed')) {
-      chat.message('请先在本机引擎里准备 DSH 和终端组件');
+      await _pushHub(context, _RuntimePage(chat));
       return;
     }
     final result = await showModalBottomSheet<(String, String)>(
@@ -124,8 +138,8 @@ class _AccountsState extends State<_Accounts> {
           remove
               ? '已启动的 CLI 将在结束会话后停止使用这份配置。'
               : sync
-              ? '将「${row['name']}」的地址、模型和凭据写入本机 DSH，并在${source.isEmpty ? '新对话' : '当前对话'}中使用。'
-              : '移除这条渠道及关联凭据。可在豆芽中继续使用。',
+              ? '将「${row['name']}」的地址、模型${row['noAuth'] == true ? '' : '和凭据'}写入本机 DSH，并在${source.isEmpty ? '新对话' : '当前对话'}中使用。'
+              : '移除这条渠道${row['noAuth'] == true ? '' : '及关联凭据'}。可在豆芽中继续使用。',
         ),
         actions: [
           TextButton(
@@ -160,7 +174,7 @@ class _AccountsState extends State<_Accounts> {
       if (!mounted) return;
       await _load();
       if (ok && mounted)
-        chat.message(
+        chat.confirmed(
           remove
               ? '已删除'
               : sync
@@ -179,11 +193,20 @@ class _AccountsState extends State<_Accounts> {
       final rows = records(data?['profiles']);
       final remote = chat.has('remote');
       final online = chat.has('online') && !remote;
+      final views = [
+        if (!remote) _AccountView.signIn,
+        _AccountView.channels,
+        _AccountView.agents,
+      ];
+      final fallback = remote || rows.isNotEmpty
+          ? _AccountView.channels
+          : _AccountView.signIn;
+      final view = views.contains(_view) ? _view! : fallback;
       final enabled = data != null && !working;
       final theme = Theme.of(context);
       final current = chat.text('currentModel');
       final target = chat.text('agent').isEmpty ? 'DSH' : chat.text('agent');
-      return _StudioBackdrop(
+      return StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(
@@ -217,7 +240,7 @@ class _AccountsState extends State<_Accounts> {
                                 onEdit: (row) => Navigator.pop(sheet, row),
                                 onAgents: () {
                                   Navigator.pop(sheet);
-                                  setState(() => _view = 1);
+                                  setState(() => _view = _AccountView.agents);
                                 },
                               ),
                             ],
@@ -246,7 +269,7 @@ class _AccountsState extends State<_Accounts> {
                       detail: [
                         target,
                         _hostLabel(chat),
-                        if (current.isNotEmpty) current,
+                        if (current.isNotEmpty) _modelLabel(current),
                       ].join(' · '),
                     ),
                   ]),
@@ -270,18 +293,27 @@ class _AccountsState extends State<_Accounts> {
                     const Center(child: CircularProgressIndicator())
                   else if (!remote || rows.isNotEmpty) ...[
                     _ViewSwitch(
-                      const ['按渠道', '按 Agent'],
-                      _view,
-                      (v) => setState(() => _view = v),
+                      views.map((v) => v.label).toList(),
+                      views.indexOf(view),
+                      (v) => setState(() => _view = views[v]),
                     ),
-                    if (_view == 1)
+                    if (view == _AccountView.agents)
                       _AgentBindings(
                         chat,
                         data!,
                         _load,
                         (agent) => _edit(null, agent),
                       )
-                    else if (rows.isNotEmpty)
+                    else if (view == _AccountView.channels && rows.isEmpty)
+                      _HubGroup('', [
+                        _HubRow(
+                          Icons.add_rounded,
+                          '添加模型渠道',
+                          enabled ? () => _edit() : null,
+                          detail: 'OpenAI、DeepSeek、Magpie 等',
+                        ),
+                      ])
+                    else if (view == _AccountView.channels)
                       _HubGroup('', [
                         for (final row in rows)
                           _HubRow(
@@ -289,7 +321,7 @@ class _AccountsState extends State<_Accounts> {
                             row['name'] as String,
                             working ? null : () => _edit(row),
                             detail: [
-                              row['model'],
+                              _modelLabel(row['model'] as String),
                               if (row['linked'] == true) 'DSH',
                               for (final (id, name, _, _) in _agentPrograms)
                                 if ((row['agents'] as List?)?.contains(id) ==
@@ -347,8 +379,10 @@ class _AccountsState extends State<_Accounts> {
                           ),
                       ]),
                   ],
-                  if (!remote && (data != null || error != null))
-                    _HubGroup('账号登录', [
+                  if (!remote &&
+                      ((data != null && view == _AccountView.signIn) ||
+                          error != null))
+                    _HubGroup('', [
                       _DeepSeekLogin(
                         chat,
                         online,
@@ -369,7 +403,9 @@ class _AccountsState extends State<_Accounts> {
                         Icons.login_rounded,
                         '其他 CLI 登录',
                         _login,
-                        detail: 'Claude Code、Gemini、Qwen 等',
+                        detail: chat.has('installed')
+                            ? 'Claude Code、Gemini、Qwen 等'
+                            : '先准备本机环境',
                       ),
                     ]),
                 ],
@@ -663,15 +699,17 @@ class _ProfileEditorState extends State<_ProfileEditor>
           if (!await _openFirstSession(chat) || !mounted) return;
         }
         final status = await chat.query('hubSave', data);
-        chat.message(
-          status == 'saved'
-              ? '已保存，模型同步失败。请点切换模型重试'
-              : !canDsh || !useDsh
-              ? '渠道已保存'
-              : chat.has('online') && chat.id.isNotEmpty
-              ? '已应用到本机 DSH'
-              : '已保存，首次连接本机 DSH 时自动应用',
-        );
+        if (status == 'saved') {
+          chat.message('已保存，模型同步失败。请点切换模型重试');
+        } else {
+          chat.confirmed(
+            !canDsh || !useDsh
+                ? '渠道已保存'
+                : chat.has('online') && chat.id.isNotEmpty
+                ? '已应用到本机 DSH'
+                : '已保存，首次连接本机 DSH 时自动应用',
+          );
+        }
         if (mounted) Navigator.pop(context, true);
       }
     } on PlatformException catch (e) {
@@ -1010,7 +1048,13 @@ class _ProfileEditorState extends State<_ProfileEditor>
         SwitchListTile.adaptive(
           contentPadding: EdgeInsets.zero,
           title: const Text('用于本机 DSH'),
-          subtitle: Text(linked ? '关闭仅跳过本次同步，撤销请从渠道菜单移除。' : '同步凭据，连接后切换模型。'),
+          subtitle: Text(
+            linked
+                ? '关闭仅跳过本次同步，撤销请从渠道菜单移除。'
+                : noAuth
+                ? '无需密钥，连接后切换模型。'
+                : '同步凭据，连接后切换模型。',
+          ),
           value: useDsh,
           onChanged: (value) => setState(() => useDsh = value),
         ),
@@ -1051,7 +1095,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         : const Duration(milliseconds: 170);
     final width = MediaQuery.sizeOf(context).width;
     final gutter = width < 300 ? 8.0 : 16.0;
-    return _StudioBackdrop(
+    return StudioBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
         appBar: AppBar(
@@ -1164,11 +1208,21 @@ Future<void> showModelPicker(BuildContext context, ChatModel chat) =>
       showDragHandle: false,
       clipBehavior: Clip.antiAlias,
       sheetAnimationStyle: panelMotion(context),
-      builder: (_) => FractionallySizedBox(
-        heightFactor: MediaQuery.sizeOf(context).height < 420 ? 1 : .8,
+      builder: (ctx) => ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
         child: _ModelPicker(chat),
       ),
     );
+
+double _modelPanelHeight(BuildContext context) {
+  final height = MediaQuery.sizeOf(context).height;
+  return height < 420 ? height : height * .86;
+}
+
+bool _modelMatches(String id, String filter) =>
+    filter.isEmpty ||
+    id.toLowerCase().contains(filter) ||
+    _modelLabel(id).toLowerCase().contains(filter);
 
 class _ModelPicker extends StatefulWidget {
   const _ModelPicker(this.chat);
@@ -1313,10 +1367,24 @@ class _ModelPickerState extends State<_ModelPicker> {
         context: context,
         builder: (context) => AlertDialog(
           title: Text(cli ? '切换并新建对话？' : '使用这个模型？'),
-          content: Text(
-            cli
-                ? '将保留原对话，使用${row['model'] ?? '默认设置'}重新连接 ${chat.text('agent')}。'
-                : '把「${row['name']}」的地址、${row['model']} 和凭据同步到本机 DSH。${online ? '当前对话将切换模型。' : '就绪后自动切换。'}',
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                saved ? row['name'] as String : '${chat.text('agent')} 自带设置',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              if (row['model'] is String) Text(row['model'] as String),
+              const SizedBox(height: 12),
+              Text(
+                cli
+                    ? '保留原对话，用新配置连接 ${chat.text('agent')}。'
+                    : '将地址、模型${row['noAuth'] == true ? '' : '和凭据'}同步到本机 DSH。${online ? '当前对话将切换模型。' : '就绪后自动切换。'}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
           ),
           actions: [
             TextButton(
@@ -1357,7 +1425,7 @@ class _ModelPickerState extends State<_ModelPicker> {
     setState(() => working = false);
     if (ok) {
       Navigator.of(context).pop();
-      chat.message(deferDsh ? '已选择，连接本机 DSH 后自动应用' : '已切换模型');
+      chat.confirmed(deferDsh ? '已选择，连接本机 DSH 后自动应用' : '已切换模型');
     }
   }
 
@@ -1369,7 +1437,7 @@ class _ModelPickerState extends State<_ModelPicker> {
         'name',
         'model',
         'label',
-      ].any((k) => row[k]?.toString().toLowerCase().contains(query) == true);
+      ].any((k) => _modelMatches(row[k]?.toString() ?? '', query));
       final channels = records(data?['profiles']).where(_compatible).map((row) {
         final choice =
             (row['choices'] as Map?)?[cli ? chat.text('program') : 'DSH'];
@@ -1418,132 +1486,180 @@ class _ModelPickerState extends State<_ModelPicker> {
               color: Theme.of(context).colorScheme.primary,
             )
           : null;
-      return _StudioBackdrop(
-        child: Scaffold(
-          backgroundColor: Colors.transparent,
-          appBar: AppBar(
-            backgroundColor: Colors.transparent,
-            leading: const BackButton(),
-            centerTitle: true,
-            title: const Text('切换模型'),
-            actions: [
-              IconButton(
-                tooltip: '刷新模型',
-                onPressed: loading || working ? null : _load,
-                icon: const Icon(Icons.refresh_rounded),
+      final searchable =
+          hostModels.length + channels.length > 6 || query.isNotEmpty;
+      return StudioBackdrop(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              height: math.min(56.0, MediaQuery.sizeOf(context).height * .46),
+              child: AppBar(
+                backgroundColor: Colors.transparent,
+                primary: false,
+                leading: const BackButton(),
+                centerTitle: true,
+                title: const Text('切换模型'),
+                actions: [
+                  IconButton(
+                    tooltip: '刷新模型',
+                    onPressed: loading || working ? null : _load,
+                    icon: const Icon(Icons.refresh_rounded),
+                  ),
+                ],
               ),
-            ],
-          ),
-          body: ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              if (loading || working) const LinearProgressIndicator(),
-              if (problem != null) Text(problem!),
-              if (current.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: Text(
-                    '当前模型  $current',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-              if (!working && disabled) const Text('本轮回复结束后可切换模型'),
-              if (hostModels.length + channels.length > 6 || query.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: TextField(
-                    decoration: const InputDecoration(
-                      hintText: '搜索供应商或模型',
-                      prefixIcon: Icon(Icons.search_rounded),
-                    ),
-                    onChanged: (v) =>
-                        setState(() => query = v.trim().toLowerCase()),
-                  ),
-                ),
-              if (!remote)
-                _HubGroup('已保存的渠道', [
-                  for (final row in saved) ...[
-                    _HubRow(
-                      Icons.route_outlined,
-                      row['model'] as String,
-                      disabled
-                          ? null
-                          : () => _choose(
-                              row,
-                              saved: true,
-                              model: row['override'] == true
-                                  ? row['model'] as String
-                                  : null,
-                            ),
-                      detail: row['name'] as String,
-                      end: check(row),
-                    ),
-                    if (records(duplicate[row['id']]?['efforts']).isNotEmpty)
-                      _HubRow(
-                        Icons.tune_rounded,
-                        '推理强度',
-                        disabled ? null : () => _choose(duplicate[row['id']]!),
-                        detail: row['name'] as String,
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: !searchable,
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                children: [
+                  if (loading || working) const LinearProgressIndicator(),
+                  if (problem != null) Text(problem!),
+                  if (current.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: Text(
+                        '当前模型  ${_modelLabel(current)}',
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
-                    _HubRow(
-                      Icons.list_alt_rounded,
-                      '获取更多模型',
-                      disabled ? null : () => _more(row),
-                      detail:
-                          '复用该渠道的凭据，仅切换 ${cli ? chat.text('agent') : 'DSH'}',
                     ),
-                  ],
-                  if (cli)
-                    _HubRow(
-                      Icons.account_circle_outlined,
-                      '使用 CLI 自带设置',
-                      disabled ? null : () => _choose({'id': ''}),
+                  if (!working && disabled) const Text('本轮回复结束后可切换模型'),
+                  if (searchable)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: TextField(
+                        decoration: const InputDecoration(
+                          hintText: '搜索供应商或模型',
+                          prefixIcon: Icon(Icons.search_rounded),
+                        ),
+                        onChanged: (v) =>
+                            setState(() => query = v.trim().toLowerCase()),
+                      ),
                     ),
-                  if (cli && chat.text('program') == 'ANTIGRAVITY')
-                    _HubRow(
-                      Icons.account_circle_outlined,
-                      'Antigravity 官方账号',
-                      working ? null : () => showAccounts(context, chat),
-                      detail: '在「其他 CLI 登录」中授权',
-                    )
-                  else
-                    _HubRow(
-                      Icons.add_rounded,
-                      '填写 API Key',
-                      data == null || working ? null : _add,
-                      detail: '添加渠道并从供应商获取模型',
+                  if (!remote && saved.isNotEmpty)
+                    for (final row in saved)
+                      _HubGroup(row == saved.first ? '已保存的渠道' : '', [
+                        Padding(
+                          padding: const EdgeInsetsDirectional.fromSTEB(
+                            16,
+                            0,
+                            6,
+                            0,
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  row['name'] as String,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(
+                                    context,
+                                  ).textTheme.titleMedium,
+                                ),
+                              ),
+                              Tooltip(
+                                message: '获取${row['name']}的更多模型',
+                                child: TextButton(
+                                  onPressed: disabled ? null : () => _more(row),
+                                  child: Text(
+                                    saved.length > 1 ? '更多模型' : '获取更多模型',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        _HubRow(
+                          Icons.auto_awesome_outlined,
+                          _modelLabel(row['model'] as String),
+                          disabled
+                              ? null
+                              : () => _choose(
+                                  row,
+                                  saved: true,
+                                  model: row['override'] == true
+                                      ? row['model'] as String
+                                      : null,
+                                ),
+                          detail:
+                              _modelLabel(row['model'] as String) ==
+                                  row['model']
+                              ? null
+                              : row['model'] as String,
+                          end: check(row),
+                        ),
+                        if (records(
+                          duplicate[row['id']]?['efforts'],
+                        ).isNotEmpty)
+                          _HubRow(
+                            Icons.tune_rounded,
+                            '推理强度',
+                            disabled
+                                ? null
+                                : () => _choose(duplicate[row['id']]!),
+                          ),
+                      ]),
+                  if (!remote)
+                    _HubGroup('', [
+                      if (cli)
+                        _HubRow(
+                          Icons.account_circle_outlined,
+                          '使用 CLI 自带设置',
+                          disabled ? null : () => _choose({'id': ''}),
+                        ),
+                      if (cli && chat.text('program') == 'ANTIGRAVITY')
+                        _HubRow(
+                          Icons.account_circle_outlined,
+                          'Antigravity 官方账号',
+                          working ? null : () => showAccounts(context, chat),
+                          detail: '在「其他 CLI 登录」中授权',
+                        )
+                      else
+                        _HubRow(
+                          Icons.add_rounded,
+                          '填写 API Key',
+                          data == null || working ? null : _add,
+                          detail: '添加渠道并从供应商获取模型',
+                        ),
+                    ]),
+                  if (cli && remote) const Text('远程 CLI 使用目标主机的模型配置。'),
+                  if (!cli && !online)
+                    _HubGroup('DSH', [
+                      _HubRow(
+                        Icons.play_circle_outline_rounded,
+                        chat.has('installed') ? '启动 DSH' : '准备本机环境',
+                        chat.has('busy') ? null : () => chat.action('start'),
+                        detail: '启动后可选用 DSH 已配置的模型',
+                      ),
+                    ]),
+                  if (!cli && online && visible.isNotEmpty)
+                    _HubGroup('主机模型', [
+                      for (final row in visible)
+                        _HubRow(
+                          Icons.auto_awesome_outlined,
+                          row['name'] as String,
+                          disabled ? null : () => _choose(row),
+                          detail: row['label'] as String,
+                          end: check(row),
+                        ),
+                    ]),
+                  if (!loading &&
+                      visible.isEmpty &&
+                      saved.isEmpty &&
+                      problem == null &&
+                      (query.isNotEmpty || (!cli && online)))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 20),
+                      child: Text(query.isEmpty ? '主机暂未返回可选模型' : '没有找到匹配项'),
                     ),
-                ]),
-              if (cli && remote) const Text('远程 CLI 使用目标主机的模型配置。'),
-              if (!cli && !online)
-                _HubGroup('DSH', [
-                  _HubRow(
-                    Icons.play_circle_outline_rounded,
-                    chat.has('installed') ? '启动 DSH' : '准备本机环境',
-                    chat.has('busy') ? null : () => chat.action('start'),
-                    detail: '启动后可选用 DSH 已配置的模型',
-                  ),
-                ]),
-              if (!cli && online && visible.isNotEmpty)
-                _HubGroup('主机模型', [
-                  for (final row in visible)
-                    _HubRow(
-                      Icons.auto_awesome_outlined,
-                      row['name'] as String,
-                      disabled ? null : () => _choose(row),
-                      detail: row['label'] as String,
-                      end: check(row),
-                    ),
-                ]),
-              if (!cli &&
-                  online &&
-                  !loading &&
-                  visible.isEmpty &&
-                  saved.isEmpty &&
-                  problem == null)
-                Text(query.isEmpty ? '主机暂未返回可选模型' : '没有找到匹配项'),
-            ],
-          ),
+                ],
+              ),
+            ),
+          ],
         ),
       );
     },
@@ -1557,51 +1673,98 @@ Future<String?> _selectSavedModel(
   String agent,
 ) {
   String filter = '';
+  final searchable = models.length > 6;
   return showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
+    useSafeArea: true,
     sheetAnimationStyle: panelMotion(context),
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, change) {
-        final items = models
-            .where((id) => id.toLowerCase().contains(filter))
+        final matches = models
+            .where((id) => _modelMatches(id, filter))
             .toList();
+        final theme = Theme.of(ctx);
         return Padding(
           padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
-          child: SizedBox(
-            height: MediaQuery.sizeOf(ctx).height * .68,
-            child: Column(
-              children: [
-                Text(
-                  '${row['name']} · $agent',
-                  style: Theme.of(ctx).textTheme.titleMedium,
-                ),
-                if (models.length > 6)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                    child: TextField(
-                      decoration: const InputDecoration(
-                        hintText: '搜索模型',
-                        prefixIcon: Icon(Icons.search_rounded),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
+            child: LayoutBuilder(
+              builder: (ctx, bounds) {
+                // 横屏或输入法只留一小块高度时优先给搜索和列表，避免按屏幕百分比把选项推走。
+                final compact = bounds.maxHeight < 230;
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (!compact)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(
+                            '${row['name']} · $agent',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                        ),
                       ),
-                      onChanged: (value) =>
-                          change(() => filter = value.toLowerCase().trim()),
+                    if (searchable)
+                      SizedBox(
+                        key: const ValueKey('model-search'),
+                        height: math.min(63.0, bounds.maxHeight * .54),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                          child: TextField(
+                            decoration: const InputDecoration(
+                              hintText: '搜索模型',
+                              isDense: true,
+                              prefixIcon: Icon(Icons.search_rounded, size: 21),
+                            ),
+                            textInputAction: TextInputAction.search,
+                            onChanged: (value) => change(
+                              () => filter = value.toLowerCase().trim(),
+                            ),
+                          ),
+                        ),
+                      ),
+                    Flexible(
+                      child: ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        shrinkWrap: !searchable,
+                        itemCount: math.max(1, matches.length),
+                        itemBuilder: (context, i) {
+                          if (matches.isEmpty)
+                            return const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: Text('没有找到匹配项'),
+                            );
+                          final id = matches[i];
+                          final name = _modelLabel(id);
+                          final selected = id == row['model'];
+                          return Pressable(
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              title: Text(name),
+                              subtitle: name == id ? null : Text(id),
+                              selected: selected,
+                              trailing: selected
+                                  ? const Icon(Icons.check_rounded)
+                                  : null,
+                              onTap: () => Navigator.pop(ctx, id),
+                            ),
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: items.length,
-                    itemBuilder: (context, i) => ListTile(
-                      title: Text(items[i]),
-                      trailing: items[i] == row['model']
-                          ? const Icon(Icons.check_rounded)
-                          : null,
-                      onTap: () => Navigator.pop(ctx, items[i]),
-                    ),
-                  ),
-                ),
-              ],
+                  ],
+                );
+              },
             ),
           ),
         );

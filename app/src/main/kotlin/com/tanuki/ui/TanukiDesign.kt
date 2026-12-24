@@ -3,6 +3,10 @@ package com.tanuki.ui
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
@@ -54,5 +58,12 @@ internal fun tanukiDisabledContentColor(): Color = Color(TanukiDesign.tokens.col
 fun TanukiTheme(content: @Composable () -> Unit) {
     val appearance = rememberAppearancePreferenceStore()
     val state by appearance.state.collectAsState()
-    TanukiDesignTheme(dark = state.mode.isDark(isSystemInDarkTheme()), content = content)
+    val system = LocalDensity.current
+    val density = remember(system, state.text) {
+        if (state.text == WorkbenchText.SYSTEM) system
+        else Density(system.density, system.fontScale * state.text.percent / 100f)
+    }
+    CompositionLocalProvider(LocalDensity provides density) {
+        TanukiDesignTheme(dark = state.mode.isDark(isSystemInDarkTheme()), accent = state.accent, content = content)
+    }
 }

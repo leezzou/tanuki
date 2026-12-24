@@ -12,6 +12,57 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolsApiTest {
+    @Test fun teamModeRequiresCurrentHealthyProjectionAndReadsBackOfficialState() = runBlocking {
+        var flag = false
+        val calls = mutableListOf<String>()
+        val api = ToolsApi { method, args ->
+            calls += method
+            when (method) {
+                "session/projections" -> {
+                    assertEquals("main", args.getJSONObject("request").getString("sessionId"))
+                    JSONObject("""{"kind":"sequenced","values":{"agentTeam":{"enabled":$flag,"tasks":[]}}}""")
+                }
+                "agentTeams/setEnabled" -> {
+                    assertEquals(setOf("enabled", "agentId"), args.keys().asSequence().toSet())
+                    assertEquals("main", args.getString("agentId"))
+                    flag = args.getBoolean("enabled")
+                    null
+                }
+                else -> error("意外调用")
+            }
+        }
+        val result = api.setTeamMode("main", previous = false)
+        assertEquals(true, result["teamAvailable"])
+        assertEquals(true, result["teamEnabled"])
+        assertEquals(listOf("session/projections", "agentTeams/setEnabled", "session/projections"), calls)
+        assertTrue(runCatching { api.setTeamMode("main", previous = false) }.isFailure)
+        assertEquals(1, calls.count { it == "agentTeams/setEnabled" })
+        assertEquals(false, api.setTeamMode("main", previous = true)["teamEnabled"])
+    }
+
+    @Test fun unavailableOrIncompleteTeamsNeverReceiveWrites() = runBlocking {
+        for (team in listOf("null", "{}", """{"enabled":"false"}""", """{"failure":"bad","enabled":false}""")) {
+            var writes = 0
+            val api = ToolsApi { method, _ ->
+                if (method != "session/projections") writes++
+                JSONObject("""{"kind":"sequenced","values":{"agentTeam":$team}}""")
+            }
+            assertEquals(false, api.team("main")["teamAvailable"])
+            assertTrue(runCatching { api.setTeamMode("main", previous = false) }.isFailure)
+            assertEquals(0, writes)
+        }
+    }
+
+    @Test fun unchangedTeamAfterAcknowledgmentIsNotSuccessOrRetried() = runBlocking {
+        var writes = 0
+        val api = ToolsApi { method, _ ->
+            if (method == "agentTeams/setEnabled") { writes++; null }
+            else JSONObject("""{"kind":"sequenced","values":{"agentTeam":{"enabled":false}}}""")
+        }
+        assertTrue(runCatching { api.setTeamMode("main", previous = false) }.isFailure)
+        assertEquals(1, writes)
+    }
+
     @Test fun teamReflectsRealCatalogAndTaskBoard() = runBlocking {
         val api = ToolsApi { method, _ ->
             when (method) {

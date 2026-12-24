@@ -51,6 +51,7 @@ internal data class TanukiDesignTokens(
     val reducedMotion: Boolean,
     val colors: TanukiColorTokens,
     val type: TanukiTextStyles,
+    val accent: WorkbenchAccent = WorkbenchAccent.SPROUT,
 ) {
     val motion = TanukiMotionSpecs(reducedMotion)
 }
@@ -113,20 +114,21 @@ private val LocalTanukiDesignTokens = staticCompositionLocalOf<TanukiDesignToken
 /**
  * 新增的原生界面主题入口。
  *
- * 不修改现有 `TanukiTheme` 与业务页面；页面迁移时可逐步用本主题包裹，再替换
- * 硬编码色值和尺寸。默认跟随系统深色和系统动画缩放。
+ * 默认跟随系统深色和动画缩放。根主题传入用户已保存的外观选项。
  */
 @Composable
 internal fun TanukiDesignTheme(
     dark: Boolean = isSystemInDarkTheme(),
     reducedMotion: Boolean = rememberTanukiReducedMotion(),
+    accent: WorkbenchAccent = WorkbenchAccent.SPROUT,
     content: @Composable () -> Unit,
 ) {
-    val tokens = remember(dark, reducedMotion) {
+    val tokens = remember(dark, reducedMotion, accent) {
         TanukiDesignTokens(
             isDark = dark,
             reducedMotion = reducedMotion,
-            colors = if (dark) TanukiColorTokens.Dark else TanukiColorTokens.Light,
+            colors = accent.colors(dark),
+            accent = accent,
             type = buildTextStyles(),
         )
     }

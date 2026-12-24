@@ -100,6 +100,7 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
                 } else active.resize(size("cols"), size("rows"))
             }
             "team" -> api.team(session)
+            "teamMode" -> api.setTeamMode(session, requireNotNull(call.argument<Boolean>("previous")))
             "history" -> api.history(session, str("child"), str("mode"))
             "prompt" -> api.prompt(session, call.argument("child"), str("delivery"), str("text").trim())
             "interrupt" -> api.interrupt(session, str("child"))
@@ -163,6 +164,8 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
             "terminal/limit-reached" -> "此会话已达到终端上限，请先结束不再使用的终端。"
             "subagent/not-resumable", "subagent/unauthorized" -> "此子代理不可续聊，请刷新成员列表。"
             "subagent/parent-unavailable" -> "主会话未运行，请回到对话激活主会话。"
+            "TEAM_LEAD_REQUIRED" -> "请在主对话开启或关闭共享任务板。"
+            "TEAM_STATE_CORRUPT" -> "任务板暂时不可用，请刷新团队。"
             "session/not-found" -> "会话已不可用，请重新选择。"
             else -> "助手未接受请求，请检查引擎版本和插件状态。"
         }

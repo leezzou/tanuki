@@ -1,5 +1,36 @@
 # 测试现状
 
+## 豆芽 0.1.29 工作台、外观与连接体验（2026-12-24）
+
+基线为 0.1.28 的 main a3d9979b5f5aaafbbac89ad2ac706d06ad3b6753，详见[交接](handoffs/20261224-1401-workbench-design.md)。从 GitHub 下载 0.1.28，APK 与本地校验一致，覆盖前一版后两个助手的测试渠道和模型选择仍在。以下为本轮验证。
+
+### 构建和主机回归
+
+- Flutter 3.50.4、Dart 3.14.4，执行 `bash scripts/verify-flutter.sh`。格式与分析通过，175 项测试通过。覆盖登录和填写 Key 的入口、渠道切换、重名模型、全角和多词搜索、外观回读、工具的启动引导、团队确认、终端切换和小屏键盘。
+- JDK 17、Gradle 8.13，执行 `./gradlew --offline --max-workers=1 -I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.29 -PtanukiVersionCode=34 :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug --continue`。本机另有依赖目录重定向。192 个类、1,691 项 JVM 测试通过，跳过 0，lint 0 错误、116 警告和 2 提示。一次失败来自 OperationProgressLayoutTest 仍依赖阅读器旧代码结构，已更新断言并复跑。
+- `node --test scripts/test-*.mjs` 共 85 项通过。11 份 Python 验证脚本共 186 项通过，另核查 737 个官方 HTTPS SHA-512 条目和 3 个负例。原生接口与 RPC 契约检查通过。脚本和依赖未随最后的阅读器修复变化。
+
+### Android 设备
+
+仅使用隔离测试环境 Pixel_7_API_34_arm64、emulator-5582、用户 0、Android 14、ARM64。调试包 com.tanuki.modern.rewrite.workspacecheck，versionCode 34，最终 SHA-256 `6c52823c96952d8a07f4e5a5a34cd0cf5aed1c5b6c01e411be370a547c34f6f4`。安装前核对包名、签名、测试目标和环境空闲状态。模拟器原 WebView 113 缺少多配置支持，给同一测试 AVD 的合成用户 10 启用已安装的 com.android.webview 后，切换系统 WebView 实现至 159.0.8133.0。未涉及真机、清数据或卸载。
+
+- 运行 AndroidJUnitRunner 的 21 项基础回归，全部通过。包括 Ubuntu 应用身份、tawcroot / Direct / PRoot、PTY、网页服务、Flutter 绘制和连接更换、扩展文件、账号授权、渠道读写、归档、已装程序、Codex 和 Qwen 的授权回环模型收发、中继的设备密钥和合成二维码。回环映射仅在相应测试期间启用。上一轮完整 CLI 矩阵未重跑。
+- 运行 `chat.ModelChannelDeviceTest#localTeamModeRoundTrip`，使用 `-e douyaFixture isolated -e douyaChannel team`。独立 HOME 的真实 DSH 上建立两个主会话，只开启其中一个的共享任务板，重启后重新核对，通过。该用例未创建模型任务。
+- FilesBrowserPresentationTest 14 项、ReaderConfigChangeTest 5 项通过。初测文件组 9 项失败。修复文件被删除或替换后仍反复恢复失效阅读页的问题，测试改为等到输入框出现并核对最终值，校验有行号的正文和含大小的 PDF 标签。重建后重新找节点，检查实际滚动偏移、行号开关和第三段内容。新增文件删除、路径变链接后恢复到目录并打开其他文件的验证。
+- DshChatMotionPresentationTest 5 项、DshQuestionFrameTest 1 项通过。旧断言取得过期的无障碍节点，或跳过已禁用的按钮读到父布局。改为逐次读取当前按钮状态。另用可控 Compose 时钟检查选择后下一帧允许提交，提交后下一帧锁定。这里测试的是原有展示组件，未接入 DSH 交互式回答。
+- ui.SettingsSearchInteractionTest 5 项、AgentBrowserControlTest 14 项、BrowserInputThreadTest 6 项、BrowserLibraryTest 3 项、SetupPresentationTest 22 项通过。设置搜索初测依赖旧占位语，改为匹配当前控件并检查后续搜索结果。以上 5 组在最终安装上依次重跑，合计 50 项。按设备用例统计，本轮最终调试包共通过 97 项。
+
+### 人工操作与性能
+
+- 早期 0.1.29 调试包在授权的回环渠道上完成 DSH 真实对话，测试标记 DOUYA_BLUE_OK、DOUYA_TABS_OK。冷启动核对蓝色主题、120% 字号、键盘打开时四个快捷操作和跨渠道同名模型选中状态。手动切换两个 bash 窗口并验证各自的回显，关闭第二个返回第一个。高负载下快速输入曾少了末尾字符，改为文本和序号一次提交。Flutter 回归用连续 80 字、80 次旧回显和 80 次当前回显检查合成输入与内容保留，整页监听通知从 240 次降到 1 次。
+- 模拟器 1080×2400、420 dpi、软件绘制，终端窗口中运行 `seq 1 90`，字号 120%，收起输入法。每轮 6 次 900 ms 上下往复滑动，按 SurfaceFlinger 的实际呈现时间统计连续帧间隔。TextureView 两轮的 P50 分别为 59.4、56.7 ms，P90 为 97.9、93.1 ms。SurfaceView 两轮的 P50 为 40.3、40.4 ms，P90 为 62.1、58.4 ms。不同合成层的对照只反映本模拟器的趋势，仍有慢帧。
+- 切换渲染方式后，在模拟器上首次启动服务一度出现空白。修复为保留同一 FlutterView，连接变化时重新绑定当前工具、会话与语音。设备回归通过 PixelCopy 检查更换连接前后的实际画面。另在中间调试包 `f113633b1fb2fd1d0c626d8ec0c1e078fd4eedd0e0b0fb625472330e6b721f73` 上手动启停本机 DSH 两轮，核对终端、浏览器、文件和返回路径。再次测得 102 个帧间隔，P50 为 46.0 ms、P90 为 65.0 ms。授权回环模型收到完整长输入并返回 DOUYA_DRAFT_OK。最后从外观页恢复默认主题。
+- 最终调试包上从抽屉直接打开文件管理器再返回，从工作台打开浏览器退回原页。无 DSH 时打开团队面板，依次核对启动本机引擎、查看准备进度、打开 DSH 团队。开启共享任务板并刷新，核对开关与空任务板，关闭并刷新后恢复原状。手动停止本机服务时，底部正确显示正在停止，列表中短暂沿用上一阶段的已就绪文案。停止后按钮已恢复为启动 DSH，下一版需处理过渡期间的提示。
+
+使用 `:app:assembleModernRelease` 开发签名构建。验证 com.tanuki.modern.workspacecheck、名称豆芽、minSdk 26、targetSdk 28、ARM64、versionCode 34、APK 24791493 字节，SHA-256 `630146e1de893b0f37737081e60dcfef206ecfac4860d8f6106ec0760a997d54`。签名与 0.1.28 相同。已核查 AOT、原生运行库、远程脚本、许可及 ZIP 完整性。
+
+未运行全部 Android 仪器用例、真机输入法与性能、真实个人登录、新环境从零联网安装、公网配对及付费语音服务。设备与主机原始日志均不发布。
+
 ## 豆芽 0.1.28 返回导航、权限与官方 Agent（2026-12-24）
 
 开发基线 c02b90c717d57c5d593dbf9dcb51a34c1ce1a251，见[交接](handoffs/20261224-1227-navigation-and-agents.md)。上一版 v0.1.27 已从 GitHub 下载并覆盖 0.1.26。与上传前 APK 逐字节相同，保留测试渠道及两个 Agent 的不同模型。本版的调试与发布身份继续独立。

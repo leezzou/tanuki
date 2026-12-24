@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -151,9 +152,9 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
         target = screen,
         navigation = ::tanukiBrowserPageNavigation,
         modifier = interactionModifier,
-        webView = screen == null,
+        fixedSurface = screen == null,
     ) { pageModifier ->
-    if (screen == null) Surface(pageModifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    if (screen == null) Surface(pageModifier.fillMaxSize(), color = Color.Transparent, contentColor = MaterialTheme.colorScheme.onBackground) {
         Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().imePadding()) {
             if (!fullscreen) BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {

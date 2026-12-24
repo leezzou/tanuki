@@ -9,14 +9,21 @@
 - Browser RPC：**17 个方法**，见 `app/src/main/kotlin/com/tanuki/browser/AgentBrowserController.kt`、`app/src/main/assets/browser/tanuki-browser.mjs`。
 - Phone RPC：**11 个方法**，见 `app/src/main/kotlin/com/tanuki/storage/PhoneFileService.kt`、`PhoneFileAccess.kt`、`app/src/main/assets/phone/tanuki-phone.mjs`。
 
+## 0.1.29 工作台界面与团队模式
+
+- `tanuki/chat` 通过 `appearanceMode`、`accent`、`textPercent`、`accents`、`appearanceBusy` 与 `appearanceError` 传输宿主的显示偏好。`hubAppearance` 只接受 `mode`、`accent`、`text` 和 `reset`、`reload` 这五种操作。`reduceMotion` 体现用户选择，`effectiveReduceMotion` 同时计入系统状态。
+- DSH 的 `edit` 和 `draft` 来自同一个输入快照。确认同一份文字时不改变选区或组合状态。换会话重置序号，宿主只恢复所属会话的草稿。
+- `tanuki/tools` 的 `team` 先绑定 `page` 和 `session`，回传 `teamAvailable`、`teamEnabled`、`incomplete`、`members` 和 `tasks`。`teamMode` 只接受当前绑定页、会话及预期布尔值 `previous`。确认后重取 `session/projections`，检查 `kind=sequenced` 和 `values.agentTeam.enabled`。仅在没有投影错误且值仍等于 `previous` 时调用官方 `agentTeams/setEnabled`，使用 `agentId=session` 和 `enabled=!previous`。读回再展示，拒绝、过期和保存不确定时不自动重试写入，不代发任务。服务端仅允许活动的根会话修改团队模式。
+- 浏览器和手机工具的 RPC 方法集不变。指定的协作操作仅供原生界面通过受限方法通道发起。
+
 ## 0.1.27 原生工作台
 
-Android 通过 \`tanuki/chat\` 向 Flutter 推送增量。切换主机后重建桥，切换会话后发送完整帧。以下为当前控制面，后文的网页聊天、WebView 和页面脚本段落仅作历史记录，普通浏览器独立保留。
+Android 通过 `tanuki/chat` 向 Flutter 推送增量。切换主机后重建桥，切换会话后发送完整帧。以下为当前控制面，后文的网页聊天、WebView 和页面脚本段落仅作历史记录，普通浏览器独立保留。
 
-- 会话详情使用 \`history\` 的消息序号、角色、时间、用量、文本、工具列表和差异。空缺的时长、用量不补零。目标与待办为 \`goal\`、\`goalStatus\`、\`goalDetail\`、\`tasks\`，待确认以审批队列为准。侧栏列表仅含摘要。分享、重答和分支按会话 ID 与消息序号从当前投影回读，方法为 \`shareReply\`、\`retryReply\`、\`forkReply\`。
-- \`hubPermissions\` 读取 \`session/projections\` 的 \`values.permissions.currentValue\` 和 \`permissionPresets/catalog\`。\`hubSelectPermission\` 核对会话、空闲状态、旧值与目录，调用 \`permissionPresets/set\`，请求仅有 \`request.sessionId\` 和 \`request.preset\`。完全权限要求明确二次确认。返回的 \`currentValue\` 一致才算完成。CLI 和 DSH Remote 不允许此快捷操作。
-- \`parallelAdd\`、\`parallel\`、\`parallelStop\` 由当前主机的会话池处理。成员来自已连接的外部会话，启动前校验代次和空闲状态。分工或统一提问与可选的结果汇总保留独立成员状态，不自动跨主机重试。
-- \`voiceChannels\` 只返回渠道 ID、名称、端点及免认证标识。\`call\` 无参数扩展时沿用当前助手，携带 \`realtime\` 时由宿主重新核对本机渠道与模型，凭据不返回界面。WSS 传输 24 kHz、PCM16 单声道音频，收到语音起点事件时清空待播缓冲，按已播放位置发送截断。测试边界见[测试记录](TEST-REPORT.md)。
+- 会话详情使用 `history` 的消息序号、角色、时间、用量、文本、工具列表和差异。空缺的时长、用量不补零。目标与待办为 `goal`、`goalStatus`、`goalDetail`、`tasks`，待确认以审批队列为准。侧栏列表仅含摘要。分享、重答和分支按会话 ID 与消息序号从当前投影回读，方法为 `shareReply`、`retryReply`、`forkReply`。
+- `hubPermissions` 读取 `session/projections` 的 `values.permissions.currentValue` 和 `permissionPresets/catalog`。`hubSelectPermission` 核对会话、空闲状态、旧值与目录，调用 `permissionPresets/set`，请求仅有 `request.sessionId` 和 `request.preset`。完全权限要求明确二次确认。返回的 `currentValue` 一致才算完成。CLI 和 DSH Remote 不允许此快捷操作。
+- `parallelAdd`、`parallel`、`parallelStop` 由当前主机的会话池处理。成员来自已连接的外部会话，启动前校验代次和空闲状态。分工或统一提问与可选的结果汇总保留独立成员状态，不自动跨主机重试。
+- `voiceChannels` 只返回渠道 ID、名称、端点及免认证标识。`call` 无参数扩展时沿用当前助手，携带 `realtime` 时由宿主重新核对本机渠道与模型，凭据不返回界面。WSS 传输 24 kHz、PCM16 单声道音频，收到语音起点事件时清空待播缓冲，按已播放位置发送截断。测试边界见[测试记录](TEST-REPORT.md)。
 
 ## 1. 控制面：DSH 启动、就绪与历史 WebView
 
@@ -197,8 +204,8 @@ SSH 直连和下节的自建中继共享同一套指纹、认证和模式选择�
 | 模式 | 旧配置默认为已有 DSH。`managed=true` 和 `sshOnly=true` 互斥，均不接收已有实例 token。托管模式固定命令经 stdin 载入 `assets/remote/managed-dsh.cjs`，回包为 `READY <32 位小写十六进制代次> <port> <token>` 或固定错误码。停止仅接受匹配的代次 |
 | 仅 SSH | `RemotePhase.SSH_ONLY` 跳过端口转发和 HTTP 探测。此时 `sshConnected=true`，`connected=false`，`localPort`、`origin` 与 `authenticatedUrl` 为 null。断开后恢复本地端点 |
 | 外部 Agent | SSH 每次分配独立 agentConnectionId，经 openAgentSetup 校验连接，程序和脚本由宿主内置，账号和密钥不通过远程通道传递。 |
-| DSH Remote | 原生扫描或选图，独立活动与凭据库。先核对服务、主机身份和配对码，WSS 中继中的 Noise IK 通道完成握手后，使用 \`harness.transport.describe\` 协商 v1 或 v3。仅按允许列表转发 \`harness.remote.call\` 和事件，不创建本地 DSH 监听端口 |
-| SSH 自动安装 | \`installLatest=true\` 只可与 \`managed=true\` 组合。测试连接仅预检，真实连接时从 npm 解析 \`latest\` 并校验，自有进程按代次复用和停止 |
+| DSH Remote | 原生扫描或选图，独立活动与凭据库。先核对服务、主机身份和配对码，WSS 中继中的 Noise IK 通道完成握手后，使用 `harness.transport.describe` 协商 v1 或 v3。仅按允许列表转发 `harness.remote.call` 和事件，不创建本地 DSH 监听端口 |
+| SSH 自动安装 | `installLatest=true` 只可与 `managed=true` 组合。测试连接仅预检，真实连接时从 npm 解析 `latest` 并校验，自有进程按代次复用和停止 |
 | 监听 | 本地转发绑定 `127.0.0.1` 的系统分配端口；不绑定 `0.0.0.0`，不开放局域网 |
 | 主机密钥 | 首次连接先读取主机公钥并展示 `SHA256:` 指纹，用户确认后才发送认证信息；之后按 `host:sshPort` 比对，不一致返回 `CHANGED` 并拒绝连接 |
 | origin | 远程模式 origin 固定为 `http://127.0.0.1:<本地转发端口>`；管理 WebView、`OriginPolicy`、Cookie 校验和 Blob 导出继续只认这个精确 origin |

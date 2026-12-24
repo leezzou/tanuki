@@ -54,6 +54,51 @@ class _TeamPageState extends State<TeamPage> {
     }
   }
 
+  Future<void> changeMode(bool enabled) async {
+    final previous = board?['teamEnabled'];
+    if (previous is! bool ||
+        previous == enabled ||
+        board?['teamAvailable'] != true)
+      return;
+    final confirmed = await _confirm(
+      context,
+      enabled ? '开启共享任务板？' : '关闭共享任务板？',
+      enabled
+          ? '主助手和成员可以在当前对话中分配任务、跟踪进度。所有成员使用同一工作目录。'
+          : '保留任务记录，已在执行的工作会继续。只影响当前主对话。',
+      enabled ? '开启' : '关闭',
+    );
+    if (!mounted || !confirmed) return;
+    if (busy ||
+        error != null ||
+        previous != board?['teamEnabled'] ||
+        board?['teamAvailable'] != true) {
+      _toast(context, '团队状态有变化，请重新确认');
+      return;
+    }
+    setState(() => busy = true);
+    try {
+      final result = await api.call<_Row>('teamMode', {'previous': previous});
+      if (!mounted) return;
+      board = result;
+      if (result['teamAvailable'] != true || result['teamEnabled'] != enabled) {
+        error = '主机尚未确认任务板状态';
+      }
+    } catch (e) {
+      if (!mounted) return;
+      // 写入失败时也可能已有部分变更，仅重新读取，不重发开关操作。
+      error = _error(e);
+      try {
+        board = await api.call<_Row>('team');
+      } catch (_) {
+        // 原错误保留，交给用户下拉刷新。
+      }
+    } finally {
+      busy = false;
+      if (mounted) setState(() {});
+    }
+  }
+
   Future<void> askLead() async {
     if (await _compose(context, api) == true && mounted) {
       _toast(context, '已提交给主助手');
@@ -77,18 +122,18 @@ class _TeamPageState extends State<TeamPage> {
     final tasks = (board?['tasks'] as List? ?? const []).cast<_Row>();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final available = board?['teamAvailable'] == true;
+    final enabled = board?['teamEnabled'] == true;
     final done = tasks.where((task) => task['status'] == 'completed').length;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('协作'),
-        actions: [
-          IconButton(
-            tooltip: '刷新团队',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: widget.sessionId.isEmpty || busy ? null : refresh,
-          ),
-        ],
-      ),
+    return StudioToolPage(
+      title: const Text('DSH 团队'),
+      actions: [
+        IconButton(
+          tooltip: '刷新团队',
+          icon: const Icon(Icons.refresh_rounded),
+          onPressed: widget.sessionId.isEmpty || busy ? null : refresh,
+        ),
+      ],
       body: widget.sessionId.isEmpty
           ? const Center(child: Text('请先打开主会话'))
           : RefreshIndicator(
@@ -97,15 +142,15 @@ class _TeamPageState extends State<TeamPage> {
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                 physics: const AlwaysScrollableScrollPhysics(),
                 children: [
-                  if (board == null && error == null)
+                  if ((board == null || busy) && error == null)
                     const LinearProgressIndicator(),
                   if (error != null) _Notice(error!, retry: refresh),
                   if (board != null) ...[
                     if (board?['incomplete'] == true)
                       const _Notice('部分协作记录暂不可用'),
                     Material(
-                      color: colors.primaryContainer,
-                      borderRadius: BorderRadius.circular(16),
+                      color: colors.surface,
+                      borderRadius: BorderRadius.circular(20),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(18, 16, 14, 12),
                         child: Column(
@@ -113,17 +158,14 @@ class _TeamPageState extends State<TeamPage> {
                           children: [
                             Row(
                               children: [
-                                Icon(
-                                  Icons.hub_outlined,
-                                  color: colors.onPrimaryContainer,
-                                ),
+                                Icon(Icons.hub_outlined, color: colors.primary),
                                 const SizedBox(width: 10),
                                 Expanded(
                                   child: Text(
                                     '主助手',
                                     style: theme.textTheme.titleMedium
                                         ?.copyWith(
-                                          color: colors.onPrimaryContainer,
+                                          color: colors.onSurface,
                                           fontWeight: FontWeight.bold,
                                         ),
                                   ),
@@ -133,7 +175,7 @@ class _TeamPageState extends State<TeamPage> {
                                   icon: const Icon(
                                     Icons.chat_bubble_outline_rounded,
                                   ),
-                                  color: colors.onPrimaryContainer,
+                                  color: colors.primary,
                                   onPressed: () {
                                     Navigator.pop(context);
                                     widget.onSession(widget.sessionId);
@@ -143,10 +185,10 @@ class _TeamPageState extends State<TeamPage> {
                             ),
                             Text(
                               members.isEmpty
-                                  ? '分配任务给团队'
+                                  ? '让主助手拆分任务，安排成员协作。'
                                   : '${members.length} 位成员  ·  ${tasks.isEmpty ? "暂无任务" : "已完成 $done / ${tasks.length} 项任务"}',
                               style: theme.textTheme.bodyMedium?.copyWith(
-                                color: colors.onPrimaryContainer,
+                                color: colors.onSurfaceVariant,
                               ),
                             ),
                             if (tasks.isNotEmpty) ...[
@@ -166,7 +208,24 @@ class _TeamPageState extends State<TeamPage> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 24),
+                    if (available) ...[
+                      const SizedBox(height: 12),
+                      Material(
+                        color: colors.surface,
+                        borderRadius: BorderRadius.circular(20),
+                        clipBehavior: Clip.antiAlias,
+                        child: SwitchListTile(
+                          title: const Text('共享任务板'),
+                          secondary: Icon(
+                            Icons.view_kanban_outlined,
+                            color: colors.primary,
+                          ),
+                          value: enabled,
+                          onChanged: busy || error != null ? null : changeMode,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
                     Text('成员', style: theme.textTheme.titleMedium),
                     if (members.isEmpty)
                       const Padding(
@@ -196,18 +255,16 @@ class _TeamPageState extends State<TeamPage> {
                             ? null
                             : () => openMember(member),
                       ),
-                    const SizedBox(height: 18),
-                    Text('任务板', style: theme.textTheme.titleMedium),
-                    if (tasks.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 18),
-                        child: Text(
-                          board?['teamEnabled'] == true
-                              ? '暂无任务'
-                              : '启用团队插件后可查看任务。',
+                    if (enabled || tasks.isNotEmpty || !available) ...[
+                      const SizedBox(height: 18),
+                      Text('任务板', style: theme.textTheme.titleMedium),
+                      if (tasks.isEmpty && board?['incomplete'] != true)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 18),
+                          child: Text(enabled ? '暂无任务' : '当前主机未提供共享任务板'),
                         ),
-                      ),
-                    for (final task in tasks) _TaskTile(task),
+                      for (final task in tasks) _TaskTile(task),
+                    ],
                   ],
                 ],
               ),
@@ -340,17 +397,15 @@ class _MemberPageState extends State<_MemberPage> {
   @override
   Widget build(BuildContext context) {
     final canWrite = widget.member['mode'] == 'continuable';
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(widget.member['name'] as String),
-        actions: [
-          IconButton(
-            tooltip: '刷新消息',
-            icon: const Icon(Icons.refresh),
-            onPressed: busy ? null : load,
-          ),
-        ],
-      ),
+    return StudioToolPage(
+      title: Text(widget.member['name'] as String),
+      actions: [
+        IconButton(
+          tooltip: '刷新消息',
+          icon: const Icon(Icons.refresh_rounded),
+          onPressed: busy ? null : load,
+        ),
+      ],
       body: SafeArea(
         child: Column(
           children: [

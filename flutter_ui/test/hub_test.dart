@@ -118,6 +118,34 @@ void main() {
     await tap(tester, '开始对话');
     expect(calls.last.$1, 'hubDone');
   });
+  testWidgets('启动期间原位显示状态，下面的启动方式不移位也不重复提交', (tester) async {
+    chat.apply({
+      'online': false,
+      'installed': true,
+      'prepare': 'START',
+      'engines': [
+        {'name': 'DIRECT', 'label': 'Direct'},
+      ],
+    });
+    await open(tester, showDouyaWorkspace);
+    await tap(tester, '本机引擎');
+    final next = find.text('下次启动方式');
+    final position = tester.getTopLeft(next);
+    await tester.tap(find.text('启动 DSH'));
+    await tester.pumpAndSettle();
+    expect(calls.single.$1, 'hubPrepare');
+    chat.apply({'busy': true, 'stage': '正在启动'});
+    await tester.pump();
+    expect(tester.getTopLeft(next), position);
+    await tester.tap(find.text('正在启动'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(calls, hasLength(1));
+    chat.apply({'busy': false, 'online': true});
+    await tester.pumpAndSettle();
+    expect(find.text('停止本机服务'), findsOneWidget);
+    expect(tester.getTopLeft(next), position);
+  });
+
   testWidgets('从本机引擎查看真实安装阶段并能取消', (tester) async {
     chat.apply({
       'online': false,

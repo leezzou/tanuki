@@ -3,7 +3,8 @@ part of 'main.dart';
 Future<void> _pushHub(BuildContext context, Widget page) =>
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        settings: page is _HubPage || page is _RuntimePage
+        settings:
+            page is _HubPage || page is _RuntimePage || page is _AppearancePage
             ? const RouteSettings(name: localHubRoute)
             : null,
         builder: (_) => page,
@@ -48,7 +49,7 @@ class _HubGroup extends StatelessWidget {
             child: Column(
               children: [
                 for (var i = 0; i < children.length; i++) ...[
-                  if (i > 0) const Divider(height: 1, indent: 54),
+                  if (i > 0) const Divider(height: 1, indent: 63),
                   children[i],
                 ],
               ],
@@ -61,7 +62,15 @@ class _HubGroup extends StatelessWidget {
 }
 
 class _HubRow extends StatelessWidget {
-  const _HubRow(this.icon, this.label, this.onTap, {this.detail, this.end});
+  const _HubRow(
+    this.icon,
+    this.label,
+    this.onTap, {
+    this.detail,
+    this.end,
+    this.singleLine = false,
+  });
+  final bool singleLine;
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
@@ -73,12 +82,12 @@ class _HubRow extends StatelessWidget {
     child: ListTile(
       minTileHeight: 56,
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-      leading: Icon(
-        icon,
-        size: 22,
-        color: Theme.of(context).colorScheme.primary,
+      leading: _HubIcon(icon),
+      title: Text(
+        label,
+        maxLines: singleLine ? 1 : null,
+        overflow: singleLine ? TextOverflow.ellipsis : null,
       ),
-      title: Text(label),
       subtitle: (detail ?? '').isEmpty
           ? null
           : Text(detail!, maxLines: 3, overflow: TextOverflow.ellipsis),
@@ -110,19 +119,10 @@ class _HubPageState extends State<_HubPage> {
     }
     if (chat.id.isEmpty ||
         (tool != 'voice' && (!chat.has('online') || chat.has('cli')))) {
-      chat.message(tool == 'voice' ? '请先打开对话' : '请先打开一个 DSH 对话');
+      _prepareTool(context, chat, tool);
       return;
     }
-    void select(String id) {
-      chat.navigator.currentState?.popUntil((r) => r.isFirst);
-      chat.action('select', {'target': id});
-    }
-
-    _pushHub(context, switch (tool) {
-      'terminal' => TerminalPage(sessionId: chat.id, onSession: select),
-      'team' => TeamPage(sessionId: chat.id, onSession: select),
-      _ => CallPage(chat: chat),
-    });
+    _openTool(context, chat, tool);
   }
 
   final query = TextEditingController();
@@ -132,16 +132,43 @@ class _HubPageState extends State<_HubPage> {
     super.dispose();
   }
 
-  // 搜索可直接抵达另一个页面中的入口，不要求用户记得它在哪一组。
+  // 匹配固定入口和标题，不将搜索内容作为宿主动作或执行参数。
+  String _normalize(String value) =>
+      String.fromCharCodes(
+            value.runes.map(
+              (rune) => rune >= 0xff01 && rune <= 0xff5e ? rune - 0xfee0 : rune,
+            ),
+          )
+          .toLowerCase()
+          .replaceAll('登陆', '登录')
+          .replaceAll(RegExp(r'[\s\u3000\-_/]+'), ' ')
+          .trim();
+
+  void _accounts() {
+    final tab = ['登录', '授权', '设备码', '账号'].any(search.contains)
+        ? _AccountView.signIn
+        : ['按 agent', '逐个', '分配', '共享'].any(search.contains)
+        ? _AccountView.agents
+        : null;
+    _pushHub(context, _Accounts(chat, initial: tab));
+  }
+
   String _terms(String label) => switch (label) {
-    '账号与模型' => '登录 api key apikey 密钥 供应商 渠道 共享 magpie deepseek chatgpt',
+    '账号与模型' =>
+      '登录 授权 设备码 api key apikey 填key 填写密钥 供应商 模型渠道 共享 按 agent 逐个 分配 选模 切换模型 chatgpt '
+          '${_channelNames.values.join(' ')} ${_agentPrograms.map((p) => p.$2).join(' ')}',
     '安装与切换 Agent' => _agentPrograms.map((p) => p.$2).join(' '),
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
     '本机引擎' => 'ubuntu node.js proot tawcroot direct 安装 启动 备份 更新',
     '远程主机' => 'ssh DSH Remote 扫码 连接电脑 中继 服务器',
     '交互式终端' => 'terminal shell 命令行',
-    '外观与语言' => '主题 颜色 深色 字体',
+    '外观与字号' =>
+      '主题 颜色 配色 强调色 浅色 深色 暗色 夜间 跟随系统 字号 字体 大小 文字 dark light theme font',
+    '存储与空间' => '清理 清除 缓存 备份 恢复 重置 空间占用',
+    '减少动效' => '关闭动画 减少动画 无障碍',
+    '语音通话' => '实时语音 全双工 语音识别 朗读 通话',
+    '文件管理器' => '工作区 浏览文件 上传 下载 导出 导入',
     '并行协作' => '多 agent',
     '开源许可' => 'license 许可证',
     _ => '',
@@ -167,36 +194,35 @@ class _HubPageState extends State<_HubPage> {
             for (final item in tools)
               SizedBox(
                 width: width,
-                child: Material(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(19),
-                    side: BorderSide(
-                      color: colors.outlineVariant.withValues(alpha: .44),
+                child: Pressable(
+                  child: Material(
+                    color: colors.surface.withValues(alpha: .89),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(20),
                     ),
-                  ),
-                  color: colors.surface.withValues(alpha: .85),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    onTap: item.onTap,
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          CircleAvatar(
-                            radius: 17,
-                            backgroundColor: colors.primaryContainer,
-                            foregroundColor: colors.onPrimaryContainer,
-                            child: Icon(item.icon, size: 19),
-                          ),
-                          const SizedBox(height: 11),
-                          Text(
-                            item.label,
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w600,
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: item.onTap,
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _HubIcon(item.icon, size: 36),
+                            const SizedBox(height: 10),
+                            Text(
+                              item.label,
+                              style: theme.textTheme.titleMedium,
                             ),
-                          ),
-                        ],
+                            if (item.detail != null) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                item.detail!,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -240,7 +266,11 @@ class _HubPageState extends State<_HubPage> {
             ? null
             : [
                 status,
-                if (version.isNotEmpty) 'DSH $version',
+                if (version.isNotEmpty &&
+                    version != '未安装' &&
+                    version != status &&
+                    version != '未知')
+                  'DSH $version',
                 if (chat.has('updateAvailable')) '可更新',
               ].join(' · '),
       );
@@ -261,29 +291,60 @@ class _HubPageState extends State<_HubPage> {
             : 'DSH Remote 扫码、SSH',
       );
       final tools = <_HubRow>[
-        _HubRow(Icons.folder_open_rounded, '文件管理器', () => chat.action('files')),
+        _HubRow(
+          Icons.folder_open_rounded,
+          '文件管理器',
+          () => chat.action('files'),
+          detail: '浏览与传输',
+        ),
         _HubRow(
           Icons.language_rounded,
           '浏览器',
           () => chat.action('openBrowser'),
+          detail: '网页与标签',
         ),
-        _HubRow(Icons.terminal_rounded, '交互式终端', () => _tool('terminal')),
-        _HubRow(Icons.graphic_eq_rounded, '语音通话', () => _tool('voice')),
-        _HubRow(Icons.groups_outlined, '并行协作', () => _tool('peers')),
-        _HubRow(Icons.hub_outlined, 'DSH 团队', () => _tool('team')),
+        _HubRow(
+          Icons.terminal_rounded,
+          '交互式终端',
+          () => _tool('terminal'),
+          detail: '工作区命令行',
+        ),
+        _HubRow(
+          Icons.graphic_eq_rounded,
+          '语音通话',
+          () => _tool('voice'),
+          detail: '语音与实时对话',
+        ),
+        _HubRow(
+          Icons.groups_outlined,
+          '并行协作',
+          () => _tool('peers'),
+          detail: '多个助手分别回答',
+        ),
+        _HubRow(
+          Icons.hub_outlined,
+          'DSH 团队',
+          () => _tool('team'),
+          detail: '查看子任务',
+        ),
       ];
+      final model = chat.text('currentModel');
+      final agent = chat.text('agent');
       final groups = <String, List<_HubRow>>{
         '账号与助手': [
           _HubRow(
             Icons.manage_accounts_outlined,
             '账号与模型',
-            () => showAccounts(context, chat),
-            detail: '登录、API Key 和模型渠道',
+            _accounts,
+            detail: model.isEmpty
+                ? '登录、API Key 和模型渠道'
+                : '登录 / API Key · ${_modelLabel(model)}',
           ),
           _HubRow(
             Icons.smart_toy_outlined,
             '安装与切换 Agent',
             () => chooseAgent(context, chat),
+            detail: agent.isEmpty || chat.id.isEmpty ? null : '当前使用 $agent',
           ),
           _HubRow(
             Icons.extension_outlined,
@@ -294,8 +355,9 @@ class _HubPageState extends State<_HubPage> {
         '外观与交互': [
           _HubRow(
             Icons.palette_outlined,
-            '外观与语言',
-            () => chat.action('appearance'),
+            '外观与字号',
+            () => showDouyaAppearance(context, chat),
+            detail: _appearanceDescription(chat),
           ),
           _HubRow(
             Icons.tune_rounded,
@@ -372,16 +434,18 @@ class _HubPageState extends State<_HubPage> {
       if (search.isNotEmpty) {
         final all = settings ? {...groups, ...hosts} : {...hosts, ...groups};
         for (final group in all.entries) {
-          final rows = group.value
-              .where(
-                (row) => [
-                  row.label,
-                  row.detail,
-                  group.key,
-                  _terms(row.label),
-                ].whereType<String>().join(' ').toLowerCase().contains(search),
-              )
-              .toList();
+          final words = search.split(' ');
+          final rows = group.value.where((row) {
+            final candidates = _normalize(
+              [
+                row.label,
+                row.detail,
+                group.key,
+                _terms(row.label),
+              ].whereType<String>().join(' '),
+            );
+            return words.every(candidates.contains);
+          }).toList();
           if (rows.isNotEmpty) items.add(_HubGroup(group.key, rows));
         }
       } else if (settings) {
@@ -397,62 +461,66 @@ class _HubPageState extends State<_HubPage> {
           ]),
         );
       }
-      return _StudioBackdrop(
+      return StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
-          appBar: AppBar(
-            backgroundColor: Colors.transparent,
-            surfaceTintColor: Colors.transparent,
-            centerTitle: true,
-            title: Text(settings ? '设置' : '工作台'),
-            actions: [
-              if (!settings)
-                IconButton(
-                  tooltip: '设置',
-                  onPressed: () => showDouyaSettings(context, chat),
-                  icon: const Icon(Icons.settings_outlined),
-                ),
-            ],
-          ),
           body: Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 620),
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 6, 16, 28),
+              child: CustomScrollView(
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
-                children: [
-                  TextField(
-                    controller: query,
-                    onChanged: (v) =>
-                        setState(() => search = v.trim().toLowerCase()),
-                    textInputAction: TextInputAction.search,
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(Icons.search_rounded, size: 21),
-                      hintText: settings ? '搜索设置' : '搜索工具',
-                      suffixIcon: search.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: '清空搜索',
-                              icon: const Icon(Icons.close_rounded, size: 19),
-                              onPressed: () {
-                                query.clear();
-                                setState(() => search = '');
-                              },
+                slivers: [
+                  _HubBar(
+                    settings ? '设置' : '工作台',
+                    settings: settings
+                        ? null
+                        : () => showDouyaSettings(context, chat),
+                  ),
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 28),
+                    sliver: SliverList.list(
+                      children: [
+                        TextField(
+                          controller: query,
+                          onChanged: (v) =>
+                              setState(() => search = _normalize(v)),
+                          textInputAction: TextInputAction.search,
+                          decoration: InputDecoration(
+                            prefixIcon: const Icon(
+                              Icons.search_rounded,
+                              size: 21,
                             ),
-                      filled: true,
-                      fillColor: colors.onSurface.withValues(alpha: .055),
-                      isDense: true,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(32),
-                        borderSide: BorderSide.none,
-                      ),
+                            hintText: settings ? '搜索设置' : '搜索工具',
+                            suffixIcon: search.isEmpty
+                                ? null
+                                : IconButton(
+                                    tooltip: '清空搜索',
+                                    icon: const Icon(
+                                      Icons.close_rounded,
+                                      size: 19,
+                                    ),
+                                    onPressed: () {
+                                      query.clear();
+                                      setState(() => search = '');
+                                    },
+                                  ),
+                            filled: true,
+                            fillColor: colors.onSurface.withValues(alpha: .055),
+                            isDense: true,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(32),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        if (items.isEmpty) const Center(child: Text('没有找到匹配项')),
+                        ...items,
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 18),
-                  if (items.isEmpty) const Center(child: Text('没有找到匹配项')),
-                  ...items,
                 ],
               ),
             ),
@@ -473,7 +541,7 @@ class _RuntimePage extends StatelessWidget {
       final busy = chat.has('busy');
       final next = chat.has('updateAvailable');
       final online = chat.has('online') && !chat.has('remote');
-      return _StudioBackdrop(
+      return StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(
@@ -518,8 +586,20 @@ class _RuntimePage extends StatelessWidget {
                     '取消准备',
                     () => chat.action('hubCancel'),
                   ),
-                ],
-                if (!busy && !chat.has('remote'))
+                ] else if (busy && !chat.has('remote'))
+                  _HubRow(
+                    Icons.timelapse_rounded,
+                    chat.text('stage').trim().isEmpty
+                        ? '准备中'
+                        : chat.text('stage'),
+                    null,
+                    singleLine: true,
+                    end: const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+                else if (!chat.has('remote'))
                   _HubRow(
                     online
                         ? Icons.stop_circle_outlined

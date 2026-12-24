@@ -125,7 +125,9 @@ data class DshComposerState(
     val stopping: Boolean = false,
     val stopOutcome: DshStopOutcome? = null,
     val error: String? = null,
-    val notice: String? = null
+    val notice: String? = null,
+    // 与草稿一起提交，避免 Flutter 收到标有新序号的旧文本。切换会话后重新计数。
+    val inputRevision: Int = 0,
 ) {
     val hasDraft: Boolean get() = text.isNotBlank() || attachments.isNotEmpty()
 
@@ -210,24 +212,28 @@ class DshComposerController(
     fun isCurrentSession(token: DshComposerSessionToken): Boolean =
         token.generation == generation && token.sessionId == _state.value.sessionId
 
-    fun updateText(text: String, cursor: Int = text.length) {
+    fun updateText(text: String, cursor: Int = text.length, inputRevision: Int? = null) {
         val bounded = text.take(DshComposerProtocol.MAX_TEXT_CHARS)
         val safeCursor = cursor.coerceIn(0, bounded.length)
-        _state.update { it.copy(text = bounded, error = null) }
-        scheduleDraftSave()
         val mention = DshComposerPolicy.mentionQuery(bounded, safeCursor)
         val previousQuery = _state.value.mentionQuery?.query
-        _state.update { it.copy(mentionQuery = mention) }
-        if (mention == null) {
-            mentionJob?.cancel()
-            _state.update { it.copy(mentionCandidates = emptyList(), mentionLoading = false, mentionError = null) }
-        } else if (mention.query != previousQuery) {
-            loadMentions(mention.query)
-        }
         val slash = DshComposerPolicy.slashQuery(bounded, safeCursor)
-        _state.update {
-            it.copy(commandCandidates = slash?.let { query -> filterCommands(it.commands, query) }.orEmpty())
+        _state.update { current ->
+            val keep = mention != null && mention.query == current.mentionQuery?.query
+            current.copy(
+                text = bounded,
+                inputRevision = inputRevision ?: current.inputRevision,
+                error = null,
+                mentionQuery = mention,
+                mentionCandidates = if (keep) current.mentionCandidates else emptyList(),
+                mentionLoading = keep && current.mentionLoading,
+                mentionError = if (keep) current.mentionError else null,
+                commandCandidates = slash?.let { filterCommands(current.commands, it) }.orEmpty(),
+            )
         }
+        scheduleDraftSave()
+        if (mention == null) mentionJob?.cancel()
+        else if (mention.query != previousQuery) loadMentions(mention.query)
     }
 
     /** 用户从候选菜单选择后由界面插入文本，再回到 updateText 刷新候选。 */

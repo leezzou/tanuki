@@ -238,7 +238,7 @@ class _SessionDetailsState extends State<_SessionDetails> {
       }
       final rows = tab == 1 ? activity.changes : activity.rows;
       final older = tab != 2 && (chat.has('older') || chat.has('loadingOlder'));
-      return _StudioBackdrop(
+      return StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(

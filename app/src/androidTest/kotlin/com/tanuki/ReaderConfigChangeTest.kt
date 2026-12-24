@@ -12,6 +12,9 @@ import com.tanuki.onboarding.OnboardingRecord
 import com.tanuki.onboarding.OnboardingStatus
 import com.tanuki.onboarding.OnboardingStore
 import com.tanuki.storage.FileLocation
+import com.tanuki.storage.WorkspaceFileManager
+import kotlinx.coroutines.runBlocking
+import java.nio.file.Files
 import com.tanuki.ui.PreferencesReaderStateStore
 import com.tanuki.ui.ReaderSessionState
 import com.tanuki.ui.ReaderViewState
@@ -78,6 +81,44 @@ class ReaderConfigChangeTest {
         assertNull(store.load())
     }
 
+    @Test fun reopeningMissingReaderReturnsToUsableWorkspace() {
+        val absent = "missing-${java.util.UUID.randomUUID()}/gone.txt"
+        store.save(ReaderSessionState(absent, "gone.txt", false, FileLocation.WORKSPACE))
+        val activity = launch()
+        try {
+            openFromChatDrawer("文件", ::nodes)
+            find(FILE_NAME)
+            assertNull(store.load())
+            click(FILE_NAME)
+            find("关闭文件")
+            click("关闭文件")
+            find(FILE_NAME)
+        } finally { instrumentation.runOnMainSync { activity.finish() } }
+    }
+
+    @Test fun readerRestorationRechecksFileKindPathAndLink() = runBlocking {
+        val manager = WorkspaceFileManager(runtime.paths)
+        val parent = runtime.paths.workspaces
+        val source = File(parent, FILE_NAME)
+        val name = "replaced-${java.util.UUID.randomUUID()}"
+        val target = File(parent, name)
+        val entry = requireNotNull(manager.readerEntry(FILE_NAME, false))
+        assertEquals(FILE_NAME, entry.name)
+        assertEquals(source.length(), entry.bytes)
+        assertNull(manager.readerEntry(FILE_NAME, true))
+        assertNull(manager.readerEntry("../$FILE_NAME", false))
+        assertNull(manager.readerEntry(name, false))
+        try {
+            check(target.mkdir())
+            assertNull(manager.readerEntry(name, false))
+            check(target.delete())
+            Files.createSymbolicLink(target.toPath(), source.toPath())
+            assertNull(manager.readerEntry(name, false))
+            assertNull(manager.readerEntry(name, true))
+        } finally { Files.deleteIfExists(target.toPath()) }
+        assertTrue(source.isFile)
+    }
+
     @Test fun configurationChangeKeepsSameFileScrollOffsetAndLineNumberChoice() {
         val activity = launch()
         openFromChatDrawer("文件", ::nodes)
@@ -94,7 +135,10 @@ class ReaderConfigChangeTest {
             SystemClock.sleep(200)
         }
         SystemClock.sleep(700)
-        val before = Rect().also(text::getBoundsInScreen)
+        // 旧的无障碍节点仍有滚动前的坐标。读取新节点，同时核对磁盘里保存的像素偏移。
+        val before = Rect().also(findTextStartingWith("LINE-0000")::getBoundsInScreen)
+        val offset = requireNotNull(store.load()).view.scrollOffset
+        assertTrue("重建前必须实际滚动", offset > 0)
 
         // Activity 重建等价于深色切换/字体缩放引发的配置重建；保存状态必须恢复文件与位置。
         instrumentation.runOnMainSync { activity.recreate() }
@@ -104,7 +148,15 @@ class ReaderConfigChangeTest {
         val restored = findTextStartingWith("LINE-0000")
         assertTrue("配置重建后不应显示行号", restored.text.toString().startsWith("LINE-0000"))
         assertNotNull(find(FILE_NAME))
-        val after = Rect().also(restored::getBoundsInScreen)
+        // 等待文本布局和滚动偏移恢复，读取最终可见的首行区域。
+        val after = Rect()
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        do {
+            instrumentation.waitForIdleSync()
+            findTextStartingWith("LINE-0000").getBoundsInScreen(after)
+            if (kotlin.math.abs(before.top - after.top) <= 3 && store.load()?.view?.scrollOffset == offset) break
+            SystemClock.sleep(30)
+        } while (SystemClock.elapsedRealtime() < deadline)
         assertTrue(
             "配置重建后正文滚动位置应保持：重建前 ${before.top}，重建后 ${after.top}",
             kotlin.math.abs(before.top - after.top) <= 3,
@@ -114,7 +166,7 @@ class ReaderConfigChangeTest {
         assertEquals(FILE_NAME, saved.name)
         assertEquals(FileLocation.WORKSPACE, saved.location)
         assertFalse(saved.view.showLineNumbers)
-        assertTrue("滚动偏移应大于 0", saved.view.scrollOffset > 0)
+        assertEquals("阅读偏移必须精确还原", offset, saved.view.scrollOffset)
     }
 
     @Test fun configurationChangeKeepsThirdSegmentAndAllowsGoingBack() {
@@ -128,7 +180,7 @@ class ReaderConfigChangeTest {
             waitForSegment(index + 1)
         }
         val before = requireNotNull(store.load()).view
-        val body = nodes().first { it.isVisibleToUser && it.text.toString().length > 1_000 }
+        val body = nodes().first { it.isVisibleToUser && (it.text?.length ?: 0) > 1_000 }
             .text.toString()
         assertEquals(2, before.pageIndex)
         assertTrue(before.offsets[2] > 0L)
@@ -151,7 +203,7 @@ class ReaderConfigChangeTest {
         repeat(100) {
             instrumentation.waitForIdleSync()
             if (store.load()?.view?.pageIndex == index &&
-                nodes().any { it.isVisibleToUser && it.text.toString().length > 1_000 }) return
+                nodes().any { it.isVisibleToUser && (it.text?.length ?: 0) > 1_000 }) return
             SystemClock.sleep(100)
         }
         throw AssertionError("未恢复到第 ${index + 1} 段")

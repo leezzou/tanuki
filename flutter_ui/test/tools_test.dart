@@ -48,6 +48,63 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('团队模式由主机确认，取消无写入，失败刷新而不重发', (tester) async {
+    final calls = <MethodCall>[];
+    bool enabled = false;
+    bool reject = false;
+    Map<String, dynamic> snapshot() => {
+      'teamAvailable': true,
+      'teamEnabled': enabled,
+      'members': [],
+      'tasks': [],
+    };
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'team') return snapshot();
+      if (call.method == 'teamMode') {
+        if (reject) throw PlatformException(code: 'tools', message: '未能确认团队状态');
+        enabled = !enabled;
+        return snapshot();
+      }
+      return null;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TeamPage(sessionId: 'team-test', onSession: (_) {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    bool selected() =>
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value;
+    expect(selected(), isFalse);
+    await tester.tap(find.text('共享任务板'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(calls.map((m) => m.method), ['team']);
+    await tester.tap(find.text('共享任务板'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开启'));
+    await tester.pumpAndSettle();
+    expect(calls.last.arguments['previous'], isFalse);
+    expect(calls.last.arguments['session'], 'team-test');
+    expect(selected(), isTrue);
+    reject = true;
+    await tester.tap(find.text('共享任务板'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(selected(), isTrue);
+    expect(calls.map((m) => m.method), [
+      'team',
+      'teamMode',
+      'teamMode',
+      'team',
+    ]);
+    expect(find.text('未能确认团队状态'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('终端手选连接，忽略过期连接数据并在离开时只分离', (tester) async {
     final calls = <MethodCall>[];
     final row = {

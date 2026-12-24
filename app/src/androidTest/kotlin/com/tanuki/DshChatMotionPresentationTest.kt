@@ -79,7 +79,10 @@ class DshChatMotionPresentationTest {
 
     private fun button(label: String): AccessibilityNodeInfo {
         var node = find(label)
-        while (!node.isClickable && node.parent != null) node = node.parent
+        // 禁用按钮有时不再提供点击动作，不能穿过它继续检查可用的页面根节点。
+        while (!node.isClickable && node.isEnabled && node.className != "android.widget.Button") {
+            node = node.parent ?: error("找不到控件所属按钮：$label")
+        }
         return node
     }
 
@@ -116,10 +119,14 @@ class DshChatMotionPresentationTest {
         try {
             assertFalse(button("提交").isEnabled)
             click("构建")
-            // 不等待 160ms 选中色动画，组合提交后 enabled 就应为真。
+            // 无障碍服务可能先返回上一帧的树，单帧内的状态另由 DshQuestionFrameTest 按帧验证。
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            while (!button("提交").isEnabled && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(15)
             assertTrue(button("提交").isEnabled)
             ui { submitting.value = true }
             instrumentation.waitForIdleSync()
+            val disabledDeadline = SystemClock.elapsedRealtime() + 5_000
+            while (button("提交中…").isEnabled && SystemClock.elapsedRealtime() < disabledDeadline) SystemClock.sleep(15)
             assertFalse(button("提交中…").isEnabled)
         } finally { ui { activity.finish() } }
     }
@@ -168,7 +175,13 @@ class DshChatMotionPresentationTest {
                     }
                 } finally { image.recycle() }
             }
-            val first = pixels()
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            var first = pixels()
+            while (first.none { it == TanukiColorTokens.Light.textPrimary.toInt() } &&
+                SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(40)
+                first = pixels()
+            }
             assertTrue("reduced 光标必须以不透明前景色常亮，不能用不可见冒充静止",
                 first.any { it == TanukiColorTokens.Light.textPrimary.toInt() })
             SystemClock.sleep(1200)

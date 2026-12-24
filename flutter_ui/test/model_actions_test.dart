@@ -25,10 +25,12 @@ void main() {
     Wire values, {
     bool hasProfiles = false,
     bool gateway = false,
+    bool twoChannels = false,
     bool foreignAuthorization = false,
     bool switchToCli = false,
     bool signedIn = false,
     List<Wire>? models,
+    List<String>? discovered,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = sizes.first;
@@ -64,7 +66,8 @@ void main() {
         }
         if (method == 'hubAccountStart')
           return {'status': 'pending', 'canCancel': true};
-        if (method == 'hubSavedModels') return ['local/demo', 'local/second'];
+        if (method == 'hubSavedModels')
+          return discovered ?? ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
           return {
             'profiles': [
@@ -79,10 +82,11 @@ void main() {
                 },
                 {
                   'id': 'channel-two',
-                  'provider': 'google',
-                  'model': 'google/demo',
+                  'provider': twoChannels ? 'openai' : 'google',
+                  'model': twoChannels ? 'local/demo' : 'google/demo',
                   'name': '另一渠道',
-                  'hasKey': true,
+                  'noAuth': twoChannels,
+                  'hasKey': !twoChannels,
                 },
               ],
             ],
@@ -364,6 +368,30 @@ void main() {
     });
   });
 
+  testWidgets('同名模型按渠道分组，免密渠道确认不声称同步凭据', (tester) async {
+    await mount(
+      tester,
+      {'id': 'a', 'online': true, 'textPercent': 120},
+      hasProfiles: true,
+      twoChannels: true,
+    );
+    await tap(tester, picker);
+    expect(find.byTooltip('获取本地渠道的更多模型'), findsOneWidget);
+    expect(find.byTooltip('获取另一渠道的更多模型'), findsOneWidget);
+    final target = find.byTooltip('获取另一渠道的更多模型');
+    await tester.ensureVisible(target);
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+    await tap(tester, 'local/second');
+    expect(find.textContaining('另一渠道'), findsWidgets);
+    expect(find.textContaining('凭据'), findsNothing);
+    expect(writes, isEmpty);
+    await tap(tester, '确认切换');
+    expect(writes.single['profileId'], 'channel-two');
+    expect(writes.single['model'], 'local/second');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('主机目录只有已保存渠道时不重复显示或误报空目录', (tester) async {
     await mount(
       tester,
@@ -449,7 +477,24 @@ void main() {
     await tap(tester, '确认切换');
     expect(find.text('已切换模型'), findsOneWidget);
     expect(find.text('已选择，连接本机 DSH 后自动应用'), findsNothing);
-    expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli']);
+    final field = find.descendant(
+      of: find.byType(Composer),
+      matching: find.byType(TextField),
+    );
+    expect(
+      tester.getBottomLeft(find.text('已切换模型')).dy,
+      lessThan(tester.getTopLeft(field).dy),
+    );
+    expect(field.hitTestable(), findsOneWidget);
+    await tester.tap(field);
+    await tester.pump();
+    chat.keyboardPixels.value = 320;
+    await tester.enterText(field, '可以接着写');
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(chat.input.text, '可以接着写');
+    expect(find.text('已切换模型'), findsNothing);
+    expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli', 'edit']);
     expect(writes.single, {
       'id': 'cli1',
       'profileId': 'channel-one',
@@ -634,4 +679,82 @@ void main() {
       expect(write['profile']['apiKey'], 'fake-for-widget-test');
     });
   }
+  testWidgets('短模型列表按内容收起，授权和切换前不改配置', (tester) async {
+    await mount(tester, {
+      'id': 'cli1',
+      'cli': true,
+      'program': 'CODEX',
+      'agent': 'Codex',
+    }, hasProfiles: true);
+    await tap(tester, picker);
+    await tap(tester, '获取更多模型');
+    expect(tester.getTopLeft(find.text('local/second')).dy, greaterThan(440));
+    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(writes, isEmpty);
+    expect(find.text('获取更多模型'), findsOneWidget);
+  });
+  testWidgets('长模型目录支持别名和空结果，键盘收窄可见高度时不溢出', (tester) async {
+    await mount(
+      tester,
+      {'id': 'cli1', 'cli': true, 'program': 'CODEX', 'agent': 'Codex'},
+      hasProfiles: true,
+      discovered: [
+        'deepseek/deepseek-flash',
+        for (var i = 0; i < 40; i++) 'models/$i',
+      ],
+    );
+    await tap(tester, picker);
+    await tap(tester, '获取更多模型');
+    final search = find.widgetWithText(TextField, '搜索模型');
+    await tester.enterText(search, 'Missing model');
+    await tester.pumpAndSettle();
+    expect(find.text('没有找到匹配项'), findsOneWidget);
+    await tester.enterText(search, 'DeepSeek Flash');
+    await tester.pumpAndSettle();
+    expect(find.text('deepseek/deepseek-flash'), findsOneWidget);
+    tester.view.physicalSize = const Size(320, 165);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    tester.view.physicalSize = sizes.first;
+    await tester.pumpAndSettle();
+    await tap(tester, 'deepseek/deepseek-flash');
+    expect(writes, isEmpty);
+    await tap(tester, '确认切换');
+    expect(writes.single['model'], 'deepseek/deepseek-flash');
+  });
+  testWidgets('已保存渠道时仍能直接进入账号登录与按助手配置，切页不触发授权或写入', (tester) async {
+    await mount(tester, {'id': 'demo', 'online': true}, hasProfiles: true);
+    await tap(tester, account);
+    expect(find.text('本地渠道'), findsOneWidget);
+    expect(find.text('账号登录').hitTestable(), findsOneWidget);
+    expect(find.text('登录 DeepSeek'), findsNothing);
+    await tap(tester, '按 Agent');
+    expect(find.text('账号登录').hitTestable(), findsOneWidget);
+    await tap(tester, '账号登录');
+    expect(find.text('登录 ChatGPT / Codex'), findsOneWidget);
+    expect(find.text('登录 DeepSeek'), findsOneWidget);
+    expect(calls, isNot(contains('hubAccountStart')));
+    expect(calls, isNot(contains('loginCodex')));
+    expect(writes, isEmpty);
+  });
+  testWidgets('账号搜索可直接打开登录方法，未安装时其他 CLI 登录提供下一步', (tester) async {
+    await mount(tester, {
+      'id': '',
+      'online': false,
+      'installed': false,
+    }, hasProfiles: true);
+    showDouyaSettings(tester.element(find.byType(Workbench)), chat);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Ｃｏｄｅｘ　登陆');
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tap(tester, '账号与模型');
+    expect(find.text('登录 ChatGPT / Codex'), findsOneWidget);
+    await tap(tester, '其他 CLI 登录');
+    expect(find.text('本机引擎'), findsOneWidget);
+    expect(calls, isNot(contains('start')));
+    expect(writes, isEmpty);
+  });
 }

@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261224-1227-navigation-and-agents.md",
-  "recordSha256": "4cddc6af99f3c8eac561a98388839a81c868fdc56366ea6f7c18945e5fdb3f63",
-  "sourceFingerprint": "f15aabb0f1e4b81c17ffbef20fef9e6896b138bfc7e4022b5b67070dba513ee7",
-  "evidenceFingerprint": "307b1a7daf71ae18a76caa596a40fb9bb7488c97ba3d052c75164ac83536c1b7",
-  "fileCount": 1121
+  "record": "docs/handoffs/20261224-1401-workbench-design.md",
+  "recordSha256": "51ab705f063bc96afd4145ab9f5da8fec203593af4bcc412efc727c6ff42a8d0",
+  "sourceFingerprint": "1327c23619fc874b4af3567f1bd684c1e6666d966d36b0db38681086e9e2be29",
+  "evidenceFingerprint": "331e644fa7915d1a9f6925c50a56e54af81aec4acb9821f73fd6051b0f6f0dd5",
+  "fileCount": 1127
 }

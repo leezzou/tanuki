@@ -168,46 +168,44 @@ class _LoginTerminalState extends State<LoginTerminal> {
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) _release();
       },
-      child: Scaffold(
-        appBar: AppBar(
-          toolbarHeight: (height * .29).clamp(0.0, 56.0),
-          title: SizedBox(
-            height: (height * .29).clamp(0.0, 56.0),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Flexible(
-                  child: Text(
-                    widget.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+      child: StudioToolPage(
+        toolbarHeight: (height * .29).clamp(0.0, 56.0),
+        title: SizedBox(
+          height: (height * .29).clamp(0.0, 56.0),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Flexible(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-                Flexible(
-                  child: Text(
-                    status,
-                    style: Theme.of(context).textTheme.bodySmall,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            IconButton(
-              tooltip: '复制登录链接',
-              onPressed: () => _copy(link: true),
-              icon: const Icon(Icons.link_rounded),
-            ),
-            if (_ok != null)
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('完成'),
               ),
-          ],
+              Flexible(
+                child: Text(
+                  status,
+                  style: Theme.of(context).textTheme.bodySmall,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
         ),
+        actions: [
+          IconButton(
+            tooltip: '复制登录链接',
+            onPressed: () => _copy(link: true),
+            icon: const Icon(Icons.link_rounded),
+          ),
+          if (_ok != null)
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('完成'),
+            ),
+        ],
         body: Column(
           children: [
             Expanded(

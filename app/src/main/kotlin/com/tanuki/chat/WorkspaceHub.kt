@@ -8,6 +8,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.tanuki.runtime.*
 import com.tanuki.web.*
+import com.tanuki.ui.AppearancePreferenceStore
+import com.tanuki.ui.AppearanceMode
+import com.tanuki.ui.WorkbenchText
+import com.tanuki.ui.design.WorkbenchAccent
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import io.flutter.plugin.common.MethodCall
@@ -131,6 +135,18 @@ internal class WorkspaceHub(
                 require(key in setOf("simple", "reduceMotion"))
                 prefs.edit().putBoolean(key, call.argument<Boolean>("enabled") == true).apply()
                 revision++
+                null
+            }
+            "hubAppearance" -> {
+                val store = AppearancePreferenceStore.get(runtime.context)
+                when (arg("key")) {
+                    "mode" -> store.select(AppearanceMode.entries.first { it.storedValue == arg("value") })
+                    "accent" -> store.selectAccent(requireNotNull(WorkbenchAccent.fromId(arg("value"))))
+                    "text" -> store.selectText(requireNotNull(WorkbenchText.fromValue(arg("value"))))
+                    "reset" -> store.reset()
+                    "reload" -> store.reload()
+                    else -> error("未知的外观选项")
+                }
                 null
             }
             "hubEngine" -> {

@@ -47,7 +47,7 @@ internal fun tanukiPageMotion(
     navigation: TanukiPageNavigation,
     reducedMotion: Boolean,
     layoutDirection: LayoutDirection,
-    webView: Boolean = false,
+    fixedSurface: Boolean = false,
 ): TanukiPageMotion {
     val duration = if (navigation == TanukiPageNavigation.Instant) 0
         else TanukiMotion.durationMs(TanukiMotion.page, reducedMotion)
@@ -57,7 +57,7 @@ internal fun tanukiPageMotion(
         else -> TanukiMotionEasing.standard
     }
     val direction = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f
-    val offset = if (duration == 0 || webView) 0f else when (navigation) {
+    val offset = if (duration == 0 || fixedSurface) 0f else when (navigation) {
         TanukiPageNavigation.Forward -> 8f * direction
         TanukiPageNavigation.Back -> -8f * direction
         else -> 0f
@@ -106,14 +106,14 @@ internal fun tanukiBrowserPageNavigation(from: String?, to: String?): TanukiPage
 /**
  * 单槽页面宿主：导航立即提交，只组合当前页，旧页不会继续注册返回处理器或发请求。
  * 一个进度同时控制 alpha/位移；快速切换取消旧协程，不排队，也不保留两个活页面。
- * 活 WebView 仅由原生背景遮罩揭示，不进入 graphicsLayer，不移动、缩放或复制网页。
+ * WebView 和 Flutter 表面仅由原生背景遮罩揭示，不进入 graphicsLayer，不移动、缩放或复制网页。
  */
 @Composable
 internal fun <T> TanukiPageTransitionHost(
     target: T,
     navigation: (T, T) -> TanukiPageNavigation,
     modifier: Modifier = Modifier,
-    webView: Boolean = false,
+    fixedSurface: Boolean = false,
     content: @Composable (Modifier) -> Unit,
 ) {
     val reduced = TanukiDesign.motion.reducedMotion
@@ -124,7 +124,7 @@ internal fun <T> TanukiPageTransitionHost(
     val progress = remember { Animatable(1f) }
     val changed = committed != target
     val nextKind = if (changed) navigation(committed, target) else kind
-    val policy = tanukiPageMotion(nextKind, reduced || parentActive, direction, webView)
+    val policy = tanukiPageMotion(nextKind, reduced || parentActive, direction, fixedSurface)
     // 目标变化的首帧即使用起点，避免 LaunchedEffect 启动前先闪出完整的新页。
     // 图层与遮罩直接读取逐帧进度。仅在进入或结束动画时重组页面树。
     val moving by remember { derivedStateOf { progress.value < 1f } }
@@ -140,7 +140,7 @@ internal fun <T> TanukiPageTransitionHost(
             progress.snapTo(0f)
             committed = target
         }
-        val current = tanukiPageMotion(kind, reduced || parentActive, direction, webView)
+        val current = tanukiPageMotion(kind, reduced || parentActive, direction, fixedSurface)
         if (current.durationMs == 0) progress.snapTo(1f)
         else progress.animateTo(1f, current.spec)
     }
@@ -149,13 +149,13 @@ internal fun <T> TanukiPageTransitionHost(
             LocalTanukiPageMotionOwned provides true,
             LocalTanukiPageMotionActive provides (parentActive || active),
         ) {
-            val pageModifier = if (webView) Modifier.fillMaxSize() else Modifier.fillMaxSize().graphicsLayer {
+            val pageModifier = if (fixedSurface) Modifier.fillMaxSize() else Modifier.fillMaxSize().graphicsLayer {
                 alpha = policy.alpha(fraction())
                 translationY = policy.offsetDp(fraction()).dp.toPx()
             }
             content(pageModifier)
         }
-        if (webView && active) {
+        if (fixedSurface && active) {
             // 遮罩不接收输入、没有语义；页面状态、权限与返回处理始终立即生效。
             val background = MaterialTheme.colorScheme.background
             Box(Modifier.fillMaxSize().drawBehind { drawRect(background.copy(alpha = 1f - fraction())) })

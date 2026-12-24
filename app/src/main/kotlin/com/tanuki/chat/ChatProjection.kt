@@ -53,7 +53,7 @@ private fun DshComposerState.hints(): List<Frame> {
 }
 
 internal fun dshFrame(s: DshNativeState, composer: DshComposerState, approval: DshApprovalState,
-                      history: List<Frame>, edit: Int): Frame {
+                      history: List<Frame>): Frame {
     // 切换和草稿绑定由不同的状态流提交，交界帧不能显示上个会话的草稿。
     val c = composer.takeIf { it.sessionId == s.selectedId } ?: DshComposerState()
     return mapOf(
@@ -65,7 +65,7 @@ internal fun dshFrame(s: DshNativeState, composer: DshComposerState, approval: D
         "running" to (s.running || c.generationRunning), "sending" to (s.sending || c.sending),
         "stopping" to (s.stopping || c.stopping), "attempt" to c.sendAttempt,
         "stream" to s.streamingText, "history" to history,
-        "draft" to c.text, "edit" to edit, "hints" to c.hints(),
+        "draft" to c.text, "edit" to c.inputRevision, "hints" to c.hints(),
         "approval" to DshApprovalEntry.of(approval, s.selectedId).label,
         "todo" to listOfNotNull(s.goal?.summary, s.todos?.summary).joinToString(" · "),
         "goal" to s.goal?.oneLineSummary.orEmpty(), "goalStatus" to s.goal?.statusLabel.orEmpty(),

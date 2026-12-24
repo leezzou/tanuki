@@ -71,6 +71,12 @@ void main() {
       ('shizuku', '手机控制'),
       ('SSH', '远程主机'),
       ('terminal', '交互式终端'),
+      ('逐个 选模', '账号与模型'),
+      ('深色　主题', '外观与字号'),
+      ('Ｃｏｄｅｘ　登陆', '账号与模型'),
+      ('claude 安装', '安装与切换 Agent'),
+      ('api-key', '账号与模型'),
+      ('清除 缓存', '存储与空间'),
     ]) {
       await query(t, key);
       expect(find.text(label), findsOneWidget);
@@ -81,5 +87,87 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('账号与模型'), findsOneWidget);
     expect(actions, isEmpty);
+  });
+  testWidgets('没有运行环境时终端提供本机与远程入口，不擅自安装', (t) async {
+    await open(t);
+    chat.apply({'online': false, 'dsh': '未安装', 'installed': false});
+    await t.pumpAndSettle();
+    expect(find.textContaining('未安装 · DSH 未安装'), findsNothing);
+    expect(find.text('未安装'), findsOneWidget);
+    await t.tap(find.text('交互式终端'));
+    await t.pumpAndSettle();
+    expect(find.text('准备本机环境'), findsOneWidget);
+    expect(actions, isEmpty);
+    await t.tap(find.text('选择远程主机'));
+    await t.pumpAndSettle();
+    expect(actions, ['hosts']);
+  });
+  testWidgets('本机已有环境时，在工具引导中明确选择启动即可启动引擎', (t) async {
+    await open(t);
+    chat.apply({'id': '', 'installed': true, 'online': false});
+    await t.pumpAndSettle();
+    await t.tap(find.text('交互式终端'));
+    await t.pumpAndSettle();
+    expect(actions, isEmpty);
+    await t.tap(find.text('启动本机引擎'));
+    await t.pumpAndSettle();
+    expect(actions, ['start']);
+    chat.apply({'busy': true});
+    await t.pumpAndSettle();
+    expect(find.text('查看准备进度'), findsOneWidget);
+    chat.apply({'busy': false, 'online': true});
+    await t.pumpAndSettle();
+    expect(find.text('新建 DSH 对话'), findsOneWidget);
+    expect(find.text('查看准备进度'), findsNothing);
+    chat.apply({'id': 'opened', 'online': true});
+    await t.pumpAndSettle();
+    expect(find.text('打开交互式终端'), findsOneWidget);
+    expect(find.text('新建 DSH 对话'), findsNothing);
+    expect(actions, ['start']);
+    await t.tap(find.text('选择远程主机'));
+    await t.pumpAndSettle();
+    expect(actions, ['start', 'hosts']);
+  });
+
+  testWidgets('工具引导随准备进度更新，切换主机后不提交旧主机的操作', (t) async {
+    await open(t);
+    chat.apply({
+      'id': '',
+      'busy': true,
+      'installed': true,
+      'host': '本机',
+      'online': false,
+    });
+    await t.pumpAndSettle();
+    await t.tap(find.text('交互式终端'));
+    await t.pumpAndSettle();
+    expect(find.text('查看准备进度'), findsOneWidget);
+    chat.apply({'busy': false, 'online': true});
+    await t.pumpAndSettle();
+    expect(find.text('新建 DSH 对话'), findsOneWidget);
+    chat.apply({'host': '其他设备', 'remote': true});
+    await t.pumpAndSettle();
+    expect(find.text('新建 DSH 对话'), findsNothing);
+    expect(find.text('主机已切换，请重新打开'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('CLI 会话进入团队前需明确确认切换，不关闭正在运行的助手', (t) async {
+    await open(t);
+    chat.apply({
+      'online': true,
+      'cli': true,
+      'agent': 'Codex',
+      'currentModel': 'deepseek/deepseek-flash',
+    });
+    await t.pumpAndSettle();
+    await t.ensureVisible(find.text('DSH 团队'));
+    await t.tap(find.text('DSH 团队'));
+    await t.pumpAndSettle();
+    expect(find.text('切换到 DSH'), findsOneWidget);
+    expect(actions, isEmpty);
+    await t.tap(find.text('切换到 DSH'));
+    await t.pumpAndSettle();
+    expect(actions, ['agent']);
   });
 }

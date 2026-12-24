@@ -330,10 +330,9 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                 } else callbacks.command(command)
             }, modifier = modifier.widthIn(max = 360.dp))
     }
-    val management = tab == 0 || tab == 4
-    val container = if (management) Color.Transparent else MaterialTheme.colorScheme.background
-    Scaffold(modifier = Modifier.fillMaxSize().then(if (management) Modifier.workbenchBackground() else Modifier),
-        containerColor = container,
+    // 页面共用静止背景，浏览器只给地址栏与空白页着色，网页自行绘制。
+    Scaffold(modifier = Modifier.fillMaxSize().workbenchBackground(),
+        containerColor = Color.Transparent,
         contentWindowInsets = if (activeFullscreen) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         topBar = {
             Column {
@@ -371,17 +370,16 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
         // 外壳统一预留系统栏，子页不重复叠加同一 inset。
         val bottomInset = 0.dp
         val pageModifier = Modifier.fillMaxSize()
-            .background(container)
             .padding(padding)
             .consumeWindowInsets(padding)
-            // Flutter 保持固定纹理大小，自行避让输入法。其他原生页面仍由 Compose 避让。
+            // Flutter 保持固定绘制表面大小，自行避让输入法。其他原生页面仍由 Compose 避让。
             .then(if (tab == 1) Modifier else Modifier.imePadding())
         Box(Modifier.fillMaxSize()) {
             TanukiPageTransitionHost(
                 target = TanukiPageRoute(tab, settingsSection.takeIf { tab == 4 }),
                 navigation = ::tanukiPageNavigation,
                 modifier = pageModifier,
-                webView = tab == 3,
+                fixedSurface = tab == 1 || tab == 3,
             ) { pageContentModifier ->
                 when (tab) {
                     1 -> nativeDshPage(pageContentModifier) { destination ->

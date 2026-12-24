@@ -153,7 +153,6 @@ internal class ChatActions(
     private val voice: VoiceBinding,
     private val online: Boolean,
     private val sshOnly: Boolean,
-    private val edit: (Int) -> Unit,
     private val approve: () -> Unit,
     private val attach: (DshAttachmentKind, Boolean) -> Unit,
     private val requestVoice: () -> Unit,
@@ -256,8 +255,7 @@ internal class ChatActions(
                     agents.changed()
                 } else {
                     require(id.isNotEmpty() && composer.state.value.sessionId == id)
-                    edit(revision)
-                    composer.updateText(text, (call.argument<Int>("cursor") ?: text.length).coerceIn(0, text.length))
+                    composer.updateText(text, call.argument<Int>("cursor") ?: text.length, inputRevision = revision)
                 }
             }
             "send" -> {

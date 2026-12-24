@@ -14,7 +14,7 @@ class SessionDetailsTest {
                 TodoDockItem("second", "选择 Agent", TodoDockItemStatus.IN_PROGRESS),
                 TodoDockItem("third", "核对登录")
             )))
-        fun project(s: DshNativeState) = dshFrame(s, DshComposerState(), DshApprovalState(), emptyList(), 0)
+        fun project(s: DshNativeState) = dshFrame(s, DshComposerState(), DshApprovalState(), emptyList())
         val frame = project(state)
         assertEquals("受阻", frame["goalStatus"])
         assertEquals("等待确认", frame["goalDetail"])

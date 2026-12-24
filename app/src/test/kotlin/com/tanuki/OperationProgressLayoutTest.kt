@@ -55,10 +55,12 @@ class OperationProgressLayoutTest {
         assertFalse(page.contains("showFileTransfers = tab != 2"))
 
         val files = ui("WorkspaceFilesPage.kt")
-        val externalViewer = files.substringAfter("externalDocument?.let { document ->")
-            .substringBefore("openedEntry?.let { entry ->")
-        val workspaceViewer = files.substringAfter("externalDocument?.let { document ->")
-            .substringAfter("openedEntry?.let { entry ->")
+        val viewerStart = "visibleEntry?.let { entry ->"
+        val viewerBranches = files.substringAfter("externalDocument?.let { document ->")
+        assertTrue("应先核验保存的文件再显示查看器", viewerStart in viewerBranches)
+        val externalViewer = viewerBranches
+            .substringBefore(viewerStart)
+        val workspaceViewer = viewerBranches.substringAfter(viewerStart)
             .substringBefore("Surface(pageModifier.fillMaxSize()")
         val list = files.substringAfter("Surface(pageModifier.fillMaxSize()")
             .substringBefore("private fun FileListState(")

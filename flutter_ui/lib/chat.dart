@@ -1,3 +1,4 @@
+import 'dart:async';
 // Markdown 和终端依赖 SDK 版 Material 的主题与本地化类型。
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -18,6 +19,13 @@ class ChatModel extends ChangeNotifier {
   final Dispatch _dispatch;
   ChatModel({Dispatch? dispatch})
     : _dispatch = dispatch ?? channel.invokeMethod<dynamic>;
+
+  // 纯成功反馈不占用输入区，需处理的提示仍由页面呈现。
+  final _confirmations = StreamController<String>.broadcast();
+  Stream<String> get confirmations => _confirmations.stream;
+  void confirmed(String value) {
+    if (!_disposed) _confirmations.add(value);
+  }
 
   final input = TextEditingController();
   final keyboardPixels = ValueNotifier<int>(0);
@@ -154,6 +162,19 @@ class ChatModel extends ChangeNotifier {
         );
       }
     }
+    _publish(
+      editOnly:
+          !replace &&
+          delta.keys.every((key) => key == 'draft' || key == 'edit'),
+    );
+  }
+
+  // TextEditingController 已经更新文字和组合区。逐字输入和回执只在操作状态变化时刷新整页。
+  (bool, bool, bool) _controls = (false, false, false);
+  void _publish({required bool editOnly}) {
+    final next = (input.text.trim().isNotEmpty, tooLong, canRecover);
+    if (editOnly && next == _controls) return;
+    _controls = next;
     notifyListeners();
   }
 
@@ -167,7 +188,7 @@ class ChatModel extends ChangeNotifier {
     if (tooLong) {
       _longDrafts[id] = value;
       _edit++;
-      notifyListeners();
+      _publish(editOnly: true);
       return;
     }
     _longDrafts.remove(id);
@@ -176,7 +197,7 @@ class ChatModel extends ChangeNotifier {
       'cursor': input.selection.extentOffset,
       'edit': ++_edit,
     });
-    notifyListeners();
+    _publish(editOnly: true);
   }
 
   void insert(String value, [int? begin, int? end]) {
@@ -237,6 +258,7 @@ class ChatModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _unconfirmed = null;
+    unawaited(_confirmations.close());
     input.dispose();
     keyboardPixels.dispose();
     super.dispose();
