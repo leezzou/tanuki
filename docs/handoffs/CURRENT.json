@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261223-2011-first-model.md",
-  "recordSha256": "16a3d6a31f957661448a917d870d33faafd850f154772fc93fac4dc99ca86ac5",
-  "sourceFingerprint": "7f276c35036a52a3f6b35d6d103eb1a87bfaabe5eccea40bae8659ca4c2b2af3",
-  "evidenceFingerprint": "7803fc2c7b9cb93973fd0cce56d050f640d88676178e8d8d7390d1c02fb353f8",
-  "fileCount": 1038
+  "record": "docs/handoffs/20261224-1020-native-workflows.md",
+  "recordSha256": "d86eb7b020113bcfeb004972cea6d22623ea38872d4dad219085702c5fd0b487",
+  "sourceFingerprint": "bbe4681d5bf2c68a88422531ec6d94d4febe9fee7b55cd0ec49bc0b3268ffa8d",
+  "evidenceFingerprint": "d1bd99f5f9e89144670d732df978b8adc7cc562d6a7ec0d3ff1ff9b911c422e4",
+  "fileCount": 1120
 }

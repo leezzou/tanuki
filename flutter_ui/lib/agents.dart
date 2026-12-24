@@ -55,6 +55,7 @@ Future<void> chooseAgent(
   BuildContext context,
   ChatModel chat, {
   bool codexOnly = false,
+  bool forParallel = false,
 }) async {
   (String, String, bool, bool) currentTarget() =>
       (chat.id, chat.text('host'), chat.has('sshOnly'), chat.has('remote'));
@@ -79,6 +80,7 @@ Future<void> chooseAgent(
         chat: chat,
         current: () => !changed,
         codexOnly: codexOnly,
+        forParallel: forParallel,
       ),
     );
     if (!context.mounted || result == null || changed) return;
@@ -86,6 +88,8 @@ Future<void> chooseAgent(
       await showAccounts(context, chat);
     } else if (result == 'hosts' || result == 'start') {
       await chat.action(result);
+    } else if (forParallel && result != 'DSH' && _agentReady(chat)) {
+      await chat.tryAction('parallelAdd', {'program': result});
     } else if (result == 'DSH' || _agentReady(chat)) {
       final launched = await chat.tryAction('agent', {'program': result});
       if (launched && context.mounted) {
@@ -102,8 +106,10 @@ class _AgentPicker extends StatefulWidget {
     required this.chat,
     required this.current,
     required this.codexOnly,
+    required this.forParallel,
   });
   final bool codexOnly;
+  final bool forParallel;
   final ChatModel chat;
   final bool Function() current;
   @override
@@ -243,7 +249,11 @@ class _AgentPickerState extends State<_AgentPicker> {
               children: [
                 Expanded(
                   child: Text(
-                    widget.codexOnly ? 'Codex 登录' : '选择 Agent',
+                    widget.codexOnly
+                        ? 'Codex 登录'
+                        : widget.forParallel
+                        ? '添加成员'
+                        : '选择 Agent',
                     style: Theme.of(ctx).textTheme.titleLarge,
                   ),
                 ),
@@ -280,7 +290,9 @@ class _AgentPickerState extends State<_AgentPicker> {
                 padding: EdgeInsets.symmetric(vertical: 14),
                 child: Text('请切换到这台手机后登录 Codex。'),
               ),
-            if (!ssh && (!widget.codexOnly || (!ready && !remote)))
+            if (!ssh &&
+                !(widget.forParallel && ready) &&
+                (!widget.codexOnly || (!ready && !remote)))
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const _Sprout(size: 26),
@@ -602,187 +614,3 @@ Future<void> closeExternal(
 }
 
 /// 只把本次填写的任务发给勾选的 Agent，不共享历史或工具输出。
-class PeerPage extends StatefulWidget {
-  const PeerPage({super.key, required this.chat});
-  final ChatModel chat;
-  @override
-  State<PeerPage> createState() => _PeerPageState();
-}
-
-class _PeerPageState extends State<PeerPage> {
-  final chosen = <String>{};
-  bool submitting = false;
-  final prompt = TextEditingController();
-
-  String preview(Map session) {
-    final text = (session['preview'] as String? ?? '')
-        .replaceAll(RegExp(r'\*\*|`{1,3}'), '')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    return text.isEmpty ? '可接收任务' : text;
-  }
-
-  @override
-  void dispose() {
-    prompt.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final chat = widget.chat;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('并行协作'),
-        actions: [
-          IconButton(
-            tooltip: '启动 Agent',
-            onPressed: () => chooseAgent(context, chat),
-            icon: const Icon(Icons.add),
-          ),
-        ],
-      ),
-      body: ListenableBuilder(
-        listenable: chat,
-        builder: (context, _) {
-          final active = chat.sessions
-              .where((s) => s['external'] == true && s['archived'] != true)
-              .toList();
-          final ready = active
-              .where(
-                (s) =>
-                    s['live'] == true &&
-                    s['running'] != true &&
-                    s['pending'] != true,
-              )
-              .map((s) => s['id'] as String)
-              .toSet();
-          final valid = ready.where(chosen.contains).toList();
-          final all = valid.length == ready.length;
-          final running = active.where((s) => s['running'] == true).length;
-          return ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              if (active.isEmpty)
-                FilledButton.icon(
-                  onPressed: () => chooseAgent(context, chat),
-                  icon: const Icon(Icons.add),
-                  label: const Text('启动 Agent'),
-                )
-              else ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '${ready.length} 个空闲 · $running 个执行中',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: ready.isEmpty || submitting
-                          ? null
-                          : () => setState(() {
-                              chosen.clear();
-                              if (!all) chosen.addAll(ready);
-                            }),
-                      child: Text(all && ready.isNotEmpty ? '取消全选' : '全选空闲'),
-                    ),
-                  ],
-                ),
-                Text(
-                  '仅发送本次任务，历史对话互不共享。',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 8),
-              ],
-              for (final session in active)
-                Row(
-                  children: [
-                    Checkbox(
-                      value: valid.contains(session['id']),
-                      onChanged: submitting || !ready.contains(session['id'])
-                          ? null
-                          : (on) => setState(() {
-                              if (on == true) {
-                                chosen.add(session['id']);
-                              } else {
-                                chosen.remove(session['id']);
-                              }
-                            }),
-                    ),
-                    Expanded(
-                      child: ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                          session['cwd'] == session['title']
-                              ? session['title']
-                              : '${session['cwd']} · ${session['title']}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          session['pending'] == true
-                              ? '等待授权'
-                              : session['running'] == true
-                              ? '正在执行'
-                              : session['live'] != true
-                              ? '未就绪'
-                              : preview(session),
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () {
-                          Navigator.pop(context);
-                          chat.action('select', {'target': session['id']});
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              if (active.isNotEmpty) ...[
-                const SizedBox(height: 20),
-                TextField(
-                  controller: prompt,
-                  minLines: 3,
-                  maxLines: 8,
-                  onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(
-                    hintText: '描述需要分别完成的任务…',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                FilledButton(
-                  onPressed:
-                      submitting || valid.isEmpty || prompt.text.trim().isEmpty
-                      ? null
-                      : () async {
-                          if (submitting) return;
-                          final value = prompt.text;
-                          setState(() => submitting = true);
-                          try {
-                            final sent = await chat.tryAction('parallel', {
-                              'targets': valid,
-                              'text': value,
-                            });
-                            if (mounted && sent && prompt.text == value) {
-                              prompt.clear();
-                              chosen.clear();
-                            }
-                          } finally {
-                            if (mounted) setState(() => submitting = false);
-                          }
-                        },
-                  child: Text(
-                    submitting ? '正在分发…' : '发送给 ${valid.length} 个 Agent',
-                  ),
-                ),
-              ],
-            ],
-          );
-        },
-      ),
-    );
-  }
-}

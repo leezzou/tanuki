@@ -26,7 +26,15 @@ internal fun chatHistory(state: DshNativeState): List<Frame> {
     }
     state.messages.sortedBy { if (it.pending) Int.MAX_VALUE else it.seq }.forEach {
         steps(if (it.pending) null else it.seq)
-        rows += mapOf("seq" to it.seq, "text" to it.text, "user" to (it.role == DshMessageRole.USER))
+        rows += buildMap<String, Any?> {
+            put("seq", it.seq)
+            put("text", it.text)
+            put("user", it.role == DshMessageRole.USER)
+            if (it.time > 0 && !it.pending) put("time", it.time)
+            if (it.partial) put("partial", true)
+            if (!it.textOnly) put("textOnly", false)
+            it.usage?.let { data -> put("usage", data) }
+        }
     }
     steps(null)
     return rows
@@ -60,11 +68,14 @@ internal fun dshFrame(s: DshNativeState, composer: DshComposerState, approval: D
         "draft" to c.text, "edit" to edit, "hints" to c.hints(),
         "approval" to DshApprovalEntry.of(approval, s.selectedId).label,
         "todo" to listOfNotNull(s.goal?.summary, s.todos?.summary).joinToString(" · "),
+        "goal" to s.goal?.oneLineSummary.orEmpty(), "goalStatus" to s.goal?.statusLabel.orEmpty(),
+        "goalDetail" to s.goal?.detail.orEmpty(),
+        "tasks" to s.todos?.items.orEmpty().map { mapOf("text" to it.oneLineText, "status" to it.status.name) },
         "attachments" to c.attachments.map {
             mapOf("id" to it.id, "name" to it.name, "failed" to (it.status == DshAttachmentStatus.FAILED))
         },
         "uploading" to c.uploadBusy, "composeError" to (c.error ?: c.mentionError ?: s.sendError ?: s.actionError),
-        "notice" to (c.notice ?: s.notice)
+        "notice" to (c.notice ?: s.notice?.takeUnless { it == "已创建并进入新对话" })
     )
 }
 

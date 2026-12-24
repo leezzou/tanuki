@@ -24,9 +24,11 @@ void main() {
     WidgetTester tester,
     Wire values, {
     bool hasProfiles = false,
+    bool gateway = false,
     bool foreignAuthorization = false,
     bool switchToCli = false,
     bool signedIn = false,
+    List<Wire>? models,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = sizes.first;
@@ -69,7 +71,8 @@ void main() {
               if (hasProfiles) ...[
                 {
                   'id': 'channel-one',
-                  'provider': 'openai',
+                  'provider': gateway ? 'magpie' : 'openai',
+                  if (gateway) 'baseUrl': 'http://127.0.0.1:3425/v1',
                   'model': 'local/demo',
                   'name': '本地渠道',
                   'hasKey': true,
@@ -85,20 +88,22 @@ void main() {
             ],
             'compatible': {
               'openai': ['CODEX'],
+              'magpie': ['PI', 'OPENCODE'],
               'google': ['GEMINI'],
             },
             'defaults': {},
           };
         }
         if (method == 'hubCatalog') {
-          return [
-            {
-              'provider': 'demo',
-              'model': 'demo/fast',
-              'name': '快速模型',
-              'label': '测试主机',
-            },
-          ];
+          return models ??
+              [
+                {
+                  'provider': 'demo',
+                  'model': 'demo/fast',
+                  'name': '快速模型',
+                  'label': '测试主机',
+                },
+              ];
         }
         if ([
           'hubSave',
@@ -316,6 +321,72 @@ void main() {
     expect(find.text('填写 API Key'), findsOneWidget);
   });
 
+  testWidgets('同一渠道的已同步模型只出现一次，保留推理强度和其他渠道同名模型', (tester) async {
+    await mount(
+      tester,
+      {
+        'id': 'a',
+        'online': true,
+        'currentModel': 'local/demo',
+        'currentProvider': 'douya-channel-one',
+      },
+      hasProfiles: true,
+      models: [
+        {
+          'provider': 'douya-channel-one',
+          'model': 'local/demo',
+          'name': '同步的副本',
+          'label': '本地渠道',
+          'efforts': [
+            {'id': 'high', 'name': '高'},
+          ],
+        },
+        {
+          'provider': 'other',
+          'model': 'local/demo',
+          'name': '同名备用',
+          'label': '备用渠道',
+        },
+      ],
+    );
+    await tap(tester, 'local/demo');
+    expect(find.text('同步的副本'), findsNothing);
+    expect(find.text('同名备用'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+    await tap(tester, '推理强度');
+    await tap(tester, '高');
+    expect(writes.single, {
+      'id': 'a',
+      'provider': 'douya-channel-one',
+      'model': 'local/demo',
+      'effort': 'high',
+    });
+  });
+
+  testWidgets('主机目录只有已保存渠道时不重复显示或误报空目录', (tester) async {
+    await mount(
+      tester,
+      {'id': 'a', 'online': true},
+      hasProfiles: true,
+      models: [
+        {
+          'provider': 'douya-channel-one',
+          'model': 'local/demo',
+          'name': '同步的副本',
+          'label': '本地渠道',
+        },
+      ],
+    );
+    await tap(tester, picker);
+    expect(find.text('已保存的渠道'), findsOneWidget);
+    expect(find.text('主机模型'), findsNothing);
+    expect(find.text('主机暂未返回可选模型'), findsNothing);
+    expect(find.text('获取更多模型'), findsOneWidget);
+    await tap(tester, 'local/demo');
+    await tap(tester, '确认切换');
+    expect(writes.single['profileId'], 'channel-one');
+  });
+
   testWidgets('从当前模型切换到主机模型时按会话发送供应商和模型 ID', (tester) async {
     await mount(tester, {
       'id': 's1',
@@ -398,6 +469,77 @@ void main() {
       'profileId': 'channel-one',
       'model': 'local/second',
     });
+  });
+
+  for (final (program, label) in [('PI', 'Pi'), ('OPENCODE', 'OpenCode')]) {
+    testWidgets('$label 可从 Magpie 取模型，确认后才在当前会话切换', (tester) async {
+      await mount(
+        tester,
+        {
+          'id': 'active',
+          'online': true,
+          'cli': true,
+          'program': program,
+          'agent': label,
+        },
+        hasProfiles: true,
+        gateway: true,
+      );
+      await tap(tester, picker);
+      await tap(tester, '获取更多模型');
+      await tap(tester, 'local/second');
+      expect(writes, isEmpty);
+      await tap(tester, '确认切换');
+      expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli']);
+      expect(writes.single, {
+        'id': 'active',
+        'profileId': 'channel-one',
+        'model': 'local/second',
+      });
+    });
+
+    testWidgets('$label 在账号页能独立分配 Magpie 模型', (tester) async {
+      await mount(
+        tester,
+        {'id': '', 'online': false},
+        hasProfiles: true,
+        gateway: true,
+      );
+      await tap(tester, account);
+      await tap(tester, '按 Agent');
+      await tap(tester, label);
+      await tap(tester, '选模型');
+      await tap(tester, 'local/second');
+      expect(writes.single, {
+        'id': '',
+        'program': program,
+        'profileId': 'channel-one',
+        'model': 'local/second',
+      });
+    });
+  }
+
+  testWidgets('自定义地址可同时分享给 Pi 和 OpenCode', (tester) async {
+    await mount(tester, {'id': '', 'online': false});
+    await tap(tester, account);
+    await tap(tester, '填写 API Key');
+    await tap(tester, 'OpenAI 兼容');
+    await tap(tester, 'Magpie 多协议网关');
+    await tap(tester, '无鉴权网关');
+    final input = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.labelText == '模型 ID',
+    );
+    await tester.enterText(input, 'vendor/model');
+    await tester.pumpAndSettle();
+    for (final label in ['Pi', 'OpenCode']) {
+      await tap(tester, label);
+    }
+    await tap(tester, '保存并使用');
+    final profile = writes.single['profile'];
+    expect(profile['agents'], unorderedEquals(['PI', 'OPENCODE']));
+    expect(profile['baseUrl'], 'http://127.0.0.1:3425/v1');
+    expect(profile['model'], 'vendor/model');
+    expect(profile['noAuth'], true);
   });
 
   for (final enabled in [true, false]) {

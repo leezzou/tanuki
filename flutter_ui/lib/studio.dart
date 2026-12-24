@@ -103,17 +103,19 @@ class _QuickTasks extends StatelessWidget {
           Wrap(
             alignment: WrapAlignment.center,
             children: [
-              TextButton.icon(
-                onPressed: () => open('agents'),
-                icon: const Icon(Icons.memory_rounded, size: 16),
-                label: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(agent.isEmpty ? 'DSH' : agent),
-                    const Icon(Icons.expand_more_rounded, size: 16),
-                  ],
+              if (!chat.has('relayOnly'))
+                TextButton.icon(
+                  onPressed: () => open('agents'),
+                  icon: const Icon(Icons.memory_rounded, size: 16),
+                  label: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(agent.isEmpty ? 'DSH' : agent),
+                      const Icon(Icons.expand_more_rounded, size: 16),
+                    ],
+                  ),
                 ),
-              ),
+              if (_canChoosePermission(chat)) _PermissionButton(chat),
               TextButton.icon(
                 onPressed: () => open('hosts'),
                 icon: const Icon(Icons.dns_outlined, size: 16),

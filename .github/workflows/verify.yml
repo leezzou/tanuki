@@ -79,6 +79,8 @@ jobs:
         run: python3 scripts/test-direct-build.py
       - name: Test DSH startup path cache
         run: node scripts/test-dsh-path-cache.mjs
+      - name: Test exclusive DSH session persistence
+        run: node --test scripts/test-session-publish.mjs
       - name: Test remote relay reference
         run: python3 scripts/remote-relay/test_remote_relay.py
       - name: Test remote relay quickstart

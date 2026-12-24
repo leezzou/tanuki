@@ -26,7 +26,8 @@ data class RemoteHostConfig(
     /** 非空表示经中继配对连接；此时 host 只作展示名，实际 SSH 连接走中继桥。 */
     val relay: RemoteRelayPairing? = null,
     val managed: Boolean = false,
-    val sshOnly: Boolean = false
+    val sshOnly: Boolean = false,
+    val installLatest: Boolean = false
 ) {
     /**
      * 管理页 Cookie 的逻辑服务身份。
@@ -81,6 +82,7 @@ data class RemoteHostConfig(
                 if (passphrase.length > MAX_PASSPHRASE_CHARS) return "私钥口令过长（上限 $MAX_PASSPHRASE_CHARS 字符）"
             }
         }
+        if (installLatest && !managed) return "只有托管 DSH 可选择自动安装"
         if (sshOnly && (managed || token.isNotEmpty())) return "仅 SSH 不能同时托管 DSH 或设置登录令牌"
         if (managed && token.isNotEmpty()) return "托管 DSH 不接受已有实例的登录令牌"
         if (token.length > MAX_TOKEN_CHARS) return "远程 DSH token 过长（上限 $MAX_TOKEN_CHARS 字符）"

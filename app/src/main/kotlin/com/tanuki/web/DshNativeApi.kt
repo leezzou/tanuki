@@ -59,7 +59,10 @@ data class DshMessage(
     val text: String,
     val time: Long,
     /** 仅本地发送占位使用；官方落盘后同一文本的用户消息会替换它。 */
-    val pending: Boolean = false
+    val pending: Boolean = false,
+    val usage: Map<String, Long>? = null,
+    val textOnly: Boolean = true,
+    val partial: Boolean = false
 )
 
 data class DshSessionPage(
@@ -71,6 +74,39 @@ data class DshSessionPage(
 )
 
 /** 官方 Remote 返回的业务错误；只保留短错误码，避免把响应细节带入界面或日志。 */
+/** 原始错误可能含 API Key、路径和请求正文。仅向界面传递预设的分类，不转发主机文本。 */
+internal object DshTurnFailure {
+    private val code = Regex("""\b(?:EXDEV|EROFS|ENOSPC|EDQUOT|EACCES|EPERM|EEXIST|EIO|ENOENT|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN)\b""")
+    private val status = Regex("""\b(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|error|request failed with status)[:= ]+([45]\d\d)\b""", RegexOption.IGNORE_CASE)
+
+    fun describe(raw: Any?): String {
+        val text = (raw as? String)?.take(2048).orEmpty()
+        val lower = text.lowercase()
+        val log = ".jsonl" in lower || "/sessions/" in lower
+        when (code.find(text)?.value) {
+            "ENOSPC", "EDQUOT" -> return "存储空间不足，请释放空间后重试"
+            "EXDEV" -> return if (log) "未能保存会话，请检查运行环境是否支持文件链接" else "跨目录文件操作失败，请检查存储位置"
+            "EACCES", "EPERM", "EROFS" -> return if (log) "会话目录不可写，请检查存储权限" else "文件或操作权限不足，请检查运行环境"
+            "EEXIST" -> if (log) return "会话已存在，请刷新历史后再继续"
+            "EIO", "ENOENT" -> if (log) return "无法读写会话，请检查存储后刷新"
+            "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "ETIMEDOUT", "EAI_AGAIN" -> return "无法连接服务，请检查网络和渠道地址"
+        }
+        val http = status.find(text)?.groupValues?.get(1)?.toIntOrNull()
+            ?: text.trimStart().takeWhile { it.isDigit() }.toIntOrNull()
+        return when {
+            http == 401 || "invalid_api_key" in lower || "incorrect api key" in lower ||
+                "missing api key" in lower || "unauthorized" in lower -> "认证失败，请在账号与模型中检查登录或 API Key"
+            http == 403 -> "服务拒绝访问，请检查模型权限"
+            http == 429 || "rate_limit" in lower -> "请求受限，请稍后重试或检查额度"
+            http == 404 || "model_not_found" in lower -> "找不到模型或接口，请检查渠道地址和模型名称"
+            http != null && http in 500..599 -> "服务暂时不可用，请稍后重试"
+            "context_length_exceeded" in lower -> "对话过长，请压缩上下文或新建对话"
+            "fetch failed" in lower -> "网络请求失败，请检查网络和渠道地址"
+            else -> "本次请求未完成，请先刷新会话再重试"
+        }
+    }
+}
+
 class DshApiException(val code: String) : IOException("DSH 接口返回 $code")
 
 /**
@@ -235,7 +271,19 @@ object DshApiProtocol {
             seq = event.optInt("seq", 0),
             role = role,
             text = text,
-            time = event.optLong("time", 0L)
+            time = event.optLong("time", 0L),
+            usage = data.optJSONObject("usage")?.takeIf { role == DshMessageRole.ASSISTANT }?.let { usage ->
+                listOf("inputTokens", "outputTokens", "cacheReadTokens", "reasoningTokens").mapNotNull { key ->
+                    val value = usage.opt(key)
+                    if (value !is Long && value !is Int) null
+                    else (value as Number).toLong().takeIf { it >= 0 }?.let { key to it }
+                }.toMap().takeIf { it.isNotEmpty() }
+            },
+            partial = role == DshMessageRole.ASSISTANT && (data.optBoolean("interrupted") ||
+                data.optJSONObject("message")?.optBoolean("interrupted") == true ||
+                (0 until content.length()).any { content.optJSONObject(it)?.optString("type") == "tool-call" }),
+            textOnly = role != DshMessageRole.USER || (text.length <= MAX_MESSAGE_CHARS &&
+                (0 until content.length()).all { content.optJSONObject(it)?.optString("type") == "text" })
         )
     }
 
@@ -293,10 +341,18 @@ interface DshSessionSource {
  * 用当前 DSH 启动 token 换取一个独立 API Peer，再读取官方会话、历史、实时流并发送消息。
  * Cookie 只保存在本对象内存中；本类不写日志、不把 token/Cookie 放进异常文本。
  */
-class DshNativeClient(
-    private val socketFactory: () -> DshMuxSocket = { DshWebSocketMuxSocket() },
-    private val endpointProvider: () -> DshEndpoint?
+class DshNativeClient private constructor(
+    private val socketFactory: () -> DshMuxSocket,
+    private val endpointProvider: () -> DshEndpoint?,
+    private val peer: DshRemotePeer?
 ) : DshChatSource, DshTransport {
+    constructor(
+        socketFactory: () -> DshMuxSocket = { DshWebSocketMuxSocket() },
+        endpointProvider: () -> DshEndpoint?
+    ) : this(socketFactory, endpointProvider, null)
+
+    internal constructor(peer: DshRemotePeer) : this({ error("远程连接不能打开本地通道") }, { null }, peer)
+
     private val stateLock = Any()
     /** 同一时刻只允许一条 remote.mux 物理连接；切换会话时先关闭旧连接。 */
     private val muxLock = Mutex()
@@ -418,6 +474,25 @@ class DshNativeClient(
     /** 聊天流接收状态通知；waterfall 只转交给负责审批 UI 的 Peer。 */
     override fun live(sessionId: String): Flow<DshLiveEvent> = flow {
         require(sessionId.isNotBlank()) { "会话标识为空" }
+        if (peer != null) {
+            muxLock.withLock {
+                _connection.value = DshConnectionState.CONNECTING
+                try {
+                    peer.live(sessionId).collect {
+                        _connection.value = DshConnectionState.CONNECTED
+                        emit(it)
+                    }
+                    throw IOException("消息订阅已结束")
+                } catch (cancelled: CancellationException) {
+                    _connection.value = DshConnectionState.DISCONNECTED
+                    throw cancelled
+                } catch (_: Exception) {
+                    _connection.value = DshConnectionState.FAILED
+                    emit(DshLiveEvent.Failure("电脑上的消息同步中断，请重新打开会话", terminal = true))
+                }
+            }
+            return@flow
+        }
         muxLock.withLock {
             // 认证、握手与 socket 读取都是阻塞 I/O；整个上游必须在 IO 线程，不能占主线程。
             _connection.value = DshConnectionState.CONNECTING
@@ -447,32 +522,7 @@ class DshNativeClient(
                     when (val downlink = DshMuxProtocol.parseDownlink(text)) {
                         is DshMuxDownlink.Item -> when (downlink.streamId) {
                             eventsId -> handleEvent(downlink.value, sessionId, eventsPeer)?.let { emit(it) }
-                            followId -> {
-                                // 工具事件从同一 follow 事件流增量合成；文本仍交给 follow 解析器。
-                                if (downlink.value.optString("type") == "event") {
-                                    val tools = DshToolTimeline.parse(JSONArray().put(downlink.value))
-                                        .filterIsInstance<DshTimelineItem.Tool>()
-                                        .map { it.tool }
-                                    if (tools.isNotEmpty()) emit(DshLiveEvent.Timeline(tools))
-                                }
-                                followParser.accept(downlink.value).forEach { frame ->
-                                when (frame) {
-                                    is DshFollowFrame.Snapshot -> emit(
-                                        DshLiveEvent.Snapshot(
-                                            frame.messages,
-                                            frame.hasMore,
-                                            frame.liveText,
-                                            frame.tools,
-                                            frame.coordination
-                                        )
-                                    )
-                                    is DshFollowFrame.Message -> emit(DshLiveEvent.Message(frame.message))
-                                    is DshFollowFrame.Streaming -> emit(DshLiveEvent.Streaming(frame.text))
-                                    is DshFollowFrame.Finished -> emit(DshLiveEvent.Finished(frame.committed))
-                                    is DshFollowFrame.Coordination -> emit(DshLiveEvent.Coordination(frame.update))
-                                }
-                                }
-                            }
+                            followId -> followParser.toLiveEvents(downlink.value).forEach { emit(it) }
                         }
                         is DshMuxDownlink.Failure -> {
                             if (downlink.streamId == followId || downlink.streamId == eventsId) {
@@ -537,7 +587,7 @@ class DshNativeClient(
                 }
                 "api-session/error" -> {
                     if (frame.args.length() < 1 || frame.args.optString(0) != sessionId) return null
-                    DshLiveEvent.Failure("Agent 报告错误，请检查模型和登录状态后重试")
+                    DshLiveEvent.Failure(DshTurnFailure.describe(frame.args.opt(1)))
                 }
                 else -> null
             }
@@ -617,10 +667,13 @@ class DshNativeClient(
         }
     }
 
-    private fun <T> parse(reader: (String) -> T, method: String, args: JSONObject): T =
+    private suspend fun <T> parse(reader: (String) -> T, method: String, args: JSONObject): T =
         reader(callEnvelope(method, args))
 
-    private fun callEnvelope(method: String, args: JSONObject): String {
+    private suspend fun callEnvelope(method: String, args: JSONObject): String {
+        if (peer != null) {
+            return JSONObject().put("type", "server-response").put("result", peer.result(method, args)).toString()
+        }
         val endpoint = endpointProvider() ?: throw IOException("DSH 服务地址尚未就绪")
         var requestGeneration = synchronized(stateLock) { authGeneration }
         var currentCookie = ensureCookie(endpoint, requestGeneration)

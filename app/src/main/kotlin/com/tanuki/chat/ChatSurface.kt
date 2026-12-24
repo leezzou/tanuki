@@ -7,7 +7,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
@@ -34,7 +38,8 @@ internal fun ChatSurface(
     modifier: Modifier, host: String, online: Boolean, sshOnly: Boolean, installed: Boolean, busy: Boolean, agentReady: Boolean,
     onBrowser: () -> Unit, onLink: (String) -> Unit, onHosts: () -> Unit,
     onStart: () -> Unit, onNavigate: (String) -> Unit = {},
-    hub: WorkspaceHub? = null, overview: Frame = emptyMap(), onHubCommand: (String) -> Unit = {}
+    hub: WorkspaceHub? = null, overview: Frame = emptyMap(), forwardIme: Boolean = false,
+    onHubCommand: (String) -> Unit = {}
 ) = key(transport, agents) {
     val engine = remember { FlutterEngine(activity, null, false) }
     val view = remember { FlutterView(activity, FlutterTextureView(activity)) }
@@ -56,6 +61,7 @@ internal fun ChatSurface(
     val voice = remember { VoiceBinding(activity, scope, controller, agents) { voiceState = it } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
     val reader = remember { MessageReader(activity) }
+    val replies = remember { ReplyController(activity, agents, controller, transport) }
     DisposableEffect(id) { onDispose { reader.stop(); voice.hangup() } }
 
     var pending by remember { mutableStateOf<Pair<DshComposerSessionToken, DshAttachmentKind>?>(null) }
@@ -104,20 +110,24 @@ internal fun ChatSurface(
     val delta = remember { ChatDeltas() }
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
     val history = remember(s.messages, s.tools) { chatHistory(s) }
-    val sessions = remember(s.sessions, version) {
+    val awaiting = remember(approvals.pending) { approvals.pending.map { it.request.sessionId }.toSet() }
+    val sessions = remember(s.sessions, version, awaiting) {
         agents.threads.map {
             mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title,
-                "external" to true, "live" to it.live, "preview" to it.latest.take(180).ifBlank { null },
+                "connection" to it.marker, "model" to it.activeModel, "error" to it.error,
+                "external" to true, "live" to it.live, "preview" to it.preview,
                 "running" to it.running, "pending" to false, "archived" to it.archived, "loading" to it.loading)
         } + s.sessions.map {
-            mapOf("id" to it.id, "title" to it.displayTitle, "cwd" to it.cwd, "running" to it.running)
+            mapOf("id" to it.id, "title" to it.displayTitle, "cwd" to it.cwd, "running" to it.running,
+                "pending" to (it.id in awaiting))
         }
     }
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history, edit)) + voiceState + overview +
-        (if (thread == null) hub?.modelFrame().orEmpty() else emptyMap()) + mapOf(
+        (if (thread == null) hub?.modelFrame(s.selectedId).orEmpty() else emptyMap()) + mapOf(
         "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
-        "remote" to agents.remote, "codexDeviceCode" to agents.codexDeviceCode, "codexLogin" to agents.codexLogin,
+        "remote" to agents.remote, "relayOnly" to agents.relayOnly, "codexDeviceCode" to agents.codexDeviceCode, "codexLogin" to agents.codexLogin,
         "codexInUse" to agents.codexInUse,
+        "parallelRevision" to agents.rounds.revision, "parallelToken" to agents.rounds.token, "parallelRounds" to agents.rounds.frames,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
@@ -126,10 +136,21 @@ internal fun ChatSurface(
         val changes = delta.next(frame)
         if (changes.isNotEmpty()) channel.invokeMethod("state", changes)
     }
+    // 输入法动画只改变 Flutter 内部可用高度。逐帧缩放 TextureView 会拉伸上一帧的文字和按钮。
+    // 单独传像素，不重新投影历史、草稿或协作状态。系统已负责缩窗的独立 Activity 不重复扣减。
+    if (ready && forwardIme) {
+        val keyboard = WindowInsets.ime
+        val system = WindowInsets.navigationBars
+        val density = LocalDensity.current
+        LaunchedEffect(channel, keyboard, system, density) {
+            snapshotFlow { (keyboard.getBottom(density) - system.getBottom(density)).coerceAtLeast(0) }
+                .collect { channel.invokeMethod("keyboardPixels", it) }
+        }
+    }
     AndroidView(factory = { view }, modifier = modifier)
     DisposableEffect(engine) {
         val platform = PlatformPlugin(activity, engine.platformChannel)
-        val tools = ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
+        val tools = if (agents.relayOnly) null else ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
@@ -138,7 +159,12 @@ internal fun ChatSurface(
                 result.success(null)
             } else scope.launch {
                 try {
-                    if (call.method == "readAloud" || call.method == "stopReading") {
+                    if (agents.relayOnly) require(relayChatAction(call.method))
+                    if (call.method == "forkReply" || call.method == "retryReply" || call.method == "shareReply") {
+                        result.success(replies.handle(call, connected))
+                    } else if (call.method == "voiceChannels") {
+                        result.success(voice.channels(requireNotNull(call.argument<String>("id"))))
+                    } else if (call.method == "readAloud" || call.method == "stopReading") {
                         val current = agents.current
                         val snapshot = controller.state.value
                         require(call.argument<String>("id") == (current?.id ?: snapshot.selectedId))
@@ -156,7 +182,11 @@ internal fun ChatSurface(
                     } else if (call.method.startsWith("hub")) {
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
-                        result.success(checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand))
+                        result.success(checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand) {
+                            val active = controller.state.value
+                            connected && agents.current == null && active.selectedId == selected &&
+                                !active.running && !active.sending && !active.stopping && !active.loading
+                        })
                     } else {
                         if (call.method == "call") reader.stop()
                         actions.dispatch(call)
@@ -167,9 +197,14 @@ internal fun ChatSurface(
                     val message = when (call.method) {
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
+                        "shareReply" -> "无法分享这条回答，请尝试复制"
+                        "forkReply" -> "无法创建分支，请检查连接、对话长度和空闲会话名额"
+                        "retryReply" -> "未能重发，请检查这条消息和对话状态"
                         "checkAgent", "installAgent" -> "请等待其他操作完成，并关闭要安装的 Agent 会话"
                         "agent", "create" -> "无法新建，请检查环境或关闭闲置的 Agent 会话"
                         "link" -> "无法在浏览器中打开这个链接"
+                        "hubPermissions" -> "暂时无法读取权限，请检查主机连接和会话状态"
+                        "hubSelectPermission" -> "权限状态有变化或主机未确认，请重新查看"
                         "hubModels", "hubSavedModels" -> "无法获取模型，请检查地址、协议和密钥"
                         "hubSave" -> "保存失败，请检查名称和模型 ID。更换地址或供应商需重新输入密钥"
                         "hubApplyDsh", "hubRemoveDsh" -> "未能同步，请打开本机 DSH 对话并检查渠道设置"
@@ -183,8 +218,8 @@ internal fun ChatSurface(
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> engine.lifecycleChannel.appIsResumed()
-                Lifecycle.Event.ON_PAUSE -> engine.lifecycleChannel.appIsInactive()
+                Lifecycle.Event.ON_RESUME -> { engine.lifecycleChannel.appIsResumed(); voice.resume() }
+                Lifecycle.Event.ON_PAUSE -> { voice.pause(); engine.lifecycleChannel.appIsInactive() }
                 Lifecycle.Event.ON_STOP -> {
                     reader.stop()
                     voice.hangup()
@@ -217,7 +252,7 @@ internal fun ChatSurface(
             activity.lifecycle.removeObserver(observer)
             channel.setMethodCallHandler(null)
             login?.close()
-            tools.close()
+            tools?.close()
             platform.destroy()
             view.detachFromFlutterEngine()
             engine.lifecycleChannel.appIsDetached()

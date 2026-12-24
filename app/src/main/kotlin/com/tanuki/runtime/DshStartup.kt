@@ -47,7 +47,7 @@ data class DshStartupConfig(
 object DshStartup {
     const val GUEST_DIR = "/opt/tanuki-startup"
     const val SCRIPT_NAME = "path-cache.cjs"
-    private const val ASSET = "dsh-startup/$SCRIPT_NAME"
+    internal val components = listOf(SCRIPT_NAME, "session-publish.cjs", "session-publish.node")
 
     fun directory(paths: Paths) = File(paths.base, "dsh-startup-tools")
 
@@ -58,17 +58,23 @@ object DshStartup {
         Files.createDirectories(tools.toPath())
         check(Files.isDirectory(tools.toPath(), LinkOption.NOFOLLOW_LINKS)) { "DSH 启动支持路径不是目录" }
         Os.chmod(tools.absolutePath, 448)
-        val script = File(tools, SCRIPT_NAME)
-        check(!Files.isSymbolicLink(script.toPath())) { "DSH 启动缓存脚本被重定向" }
-        val text = context.assets.open(ASSET).bufferedReader().use { it.readText() }
-        if (!script.isFile || script.readText() != text) atomicWrite(script, text)
-        check(script.isFile && script.length() > 0) { "DSH 启动缓存脚本为空" }
-        script
+        for (name in components) {
+            val script = File(tools, name)
+            val path = script.toPath()
+            check(Files.notExists(path, LinkOption.NOFOLLOW_LINKS) ||
+                Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) { "DSH 启动组件被重定向" }
+            val bytes = context.assets.open("dsh-startup/$name").use { it.readBytes() }
+            check(bytes.isNotEmpty()) { "DSH 启动组件为空" }
+            if (!script.isFile || script.length() != bytes.size.toLong() || !script.readBytes().contentEquals(bytes)) {
+                atomicWrite(script, bytes)
+            }
+        }
+        File(tools, SCRIPT_NAME)
     }.onFailure {
         android.util.Log.w("TANUKI_RUNTIME", "DSH startup path cache unavailable: ${it.message}")
     }.getOrNull()
 
-    private fun atomicWrite(file: File, text: String) {
+    private fun atomicWrite(file: File, bytes: ByteArray) {
         check(listOf(file, File(file.path + ".bak"), File(file.path + ".new")).none { Files.isSymbolicLink(it.toPath()) }) {
             "DSH 启动缓存暂存路径被重定向"
         }
@@ -77,7 +83,7 @@ object DshStartup {
         try {
             // 与浏览器工具一致：只允许应用自身读取，客体经 PRoot root 映射访问。
             Os.fchmod(output.fd, 384)
-            output.write(text.toByteArray(Charsets.UTF_8))
+            output.write(bytes)
             atomic.finishWrite(output)
         } catch (failure: Throwable) {
             atomic.failWrite(output)

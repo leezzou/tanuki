@@ -33,6 +33,8 @@ internal class WorkspaceHub(
     private var currentModel by mutableStateOf("")
     private var currentProvider by mutableStateOf("")
     private var modelIssue by mutableStateOf("")
+    private val permissions = SessionPermissions(transport::call)
+    private var permission by mutableStateOf("" to "")
     private val profiles get() = agents.accounts
 
     private suspend fun applyChannel(id: String, session: String?, remove: Boolean) {
@@ -45,7 +47,7 @@ internal class WorkspaceHub(
                 prefs.edit().putString("pendingModel", id).apply()
                 currentModel = profile.getString("model")
                 currentProvider = "douya-$id"
-                modelIssue = "将在本机 DSH 就绪后应用"
+                modelIssue = "新建本机 DSH 对话后自动应用"
                 return
             }
             // 标记已开始同步，中途失败也保留清理凭据的入口。
@@ -63,17 +65,18 @@ internal class WorkspaceHub(
         currentModel = ""
         currentProvider = ""
         modelIssue = ""
+        permission = "" to ""
         val pending = if (agents.remote) "" else prefs.getString("pendingModel", "").orEmpty()
         try {
             if (pending.isNotEmpty() && runtime.state.value.remote.usingPhone) {
                 applyChannel(pending, session, false)
-                return@withLock
             }
-            if (session == null) {
+            if (session.isNullOrBlank()) {
                 return@withLock
             }
             val snapshot = transport.call("session/projections",
                 JSONObject().put("request", JSONObject().put("sessionId", session))) as JSONObject
+            permission = session to SessionPermissions.current(snapshot)
             val model = snapshot.optJSONObject("values")?.optJSONObject("modelSelection")
             val active = model?.optJSONObject("next")?.takeIf { it.optString("model").isNotBlank() }
                 ?: model?.optJSONObject("lastUsed")?.takeIf { it.optString("model").isNotBlank() }
@@ -82,11 +85,14 @@ internal class WorkspaceHub(
             currentProvider = active?.optString("provider") ?: fallback?.provider.orEmpty()
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
-            if (pending.isNotEmpty()) modelIssue = "渠道同步失败，请点切换模型重试"
+            if (pending.isNotEmpty() && currentProvider.isBlank()) modelIssue = "渠道同步失败，请点切换模型重试"
         }
     }
 
-    fun modelFrame(): Frame = mapOf("currentModel" to currentModel, "currentProvider" to currentProvider, "modelIssue" to modelIssue)
+    fun modelFrame(session: String?): Frame = mapOf(
+        "currentModel" to currentModel, "currentProvider" to currentProvider, "modelIssue" to modelIssue,
+        "currentPermission" to permission.second.takeIf { permission.first == session }.orEmpty()
+    )
 
 
     fun frame(s: Snapshot, guide: Boolean, space: Long, preparation: String): Frame {
@@ -99,6 +105,7 @@ internal class WorkspaceHub(
                 "restriction" to EngineLaunchPreferences.restriction(runtime.context, it)) },
             "ubuntu" to s.ubuntu, "node" to s.node, "dsh" to s.dsh, "candidate" to s.candidate,
             "updateAvailable" to (s.update == UpdateState.AVAILABLE && s.candidate.isNotBlank()),
+            "preparingComponents" to s.preparingComponents, "phasePercent" to s.phasePercent,
             "stage" to s.stage, "failure" to (s.failure?.title ?: ""),
             "received" to (s.download?.received ?: s.bytes), "total" to (s.download?.total ?: s.total),
             "elapsed" to if (s.operationActive && s.timing.startedAtMillis > 0)
@@ -106,7 +113,8 @@ internal class WorkspaceHub(
         )
     }
 
-    suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit): Any? {
+    suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
+                       permissionAvailable: () -> Boolean): Any? {
         if (call.method.startsWith("hubExt")) return extensions.handle(call, selected)
         fun arg(key: String) = requireNotNull(call.argument<String>(key))
         return when (call.method) {
@@ -135,6 +143,20 @@ internal class WorkspaceHub(
             "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubCancel", "hubRemote", "hubCheck", "hubStop" -> {
                 command(call.method)
                 null
+            }
+            "hubPermissions", "hubSelectPermission" -> mutations.withLock {
+                require(selected != null && agents.current == null && !agents.relayOnly && permissionAvailable())
+                if (call.method == "hubPermissions") {
+                    val view = permissions.read(selected)
+                    check(permissionAvailable())
+                    permission = selected to (view["current"] as String)
+                    view
+                } else {
+                    val applied = permissions.select(selected, arg("previous"), arg("preset"),
+                        call.argument<Boolean>("confirmed") == true, permissionAvailable)
+                    permission = selected to applied
+                    applied
+                }
             }
             "hubCatalog" -> {
                 admin.models().getOrThrow().groups.flatMap { group ->

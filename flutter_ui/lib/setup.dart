@@ -20,9 +20,11 @@ class _PreparationStatus extends StatefulWidget {
 class _PreparationStatusState extends State<_PreparationStatus> {
   late final Timer timer;
   final watch = Stopwatch()..start();
+  late final int initialSeconds;
   @override
   void initState() {
     super.initState();
+    initialSeconds = widget.chat.number('elapsed');
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
@@ -39,10 +41,22 @@ class _PreparationStatusState extends State<_PreparationStatus> {
     final chat = widget.chat;
     final total = chat.number('total');
     final current = chat.number('received');
-    final fraction = total > 0 && current >= 0
-        ? (current / total).clamp(0.0, 1.0)
+    final available = total > 0 && current >= 0;
+    final phase = chat.optionalNumber('phasePercent');
+    final percent = available
+        ? (current * 100 ~/ total).clamp(0, 100)
+        : phase != null && phase >= 0 && phase <= 100
+        ? phase
         : null;
-    final seconds = math.max(watch.elapsed.inSeconds, chat.number('elapsed'));
+    final fraction = available
+        ? (current / total).clamp(0.0, 1.0)
+        : percent == null
+        ? null
+        : percent / 100;
+    final seconds = math.max(
+      initialSeconds + watch.elapsed.inSeconds,
+      chat.number('elapsed'),
+    );
     return Padding(
       padding: const EdgeInsets.all(18),
       child: Column(
@@ -61,10 +75,7 @@ class _PreparationStatusState extends State<_PreparationStatus> {
           ),
           const SizedBox(height: 6),
           Text(
-            [
-              if (fraction != null) '${(fraction * 100).floor()}%',
-              '已用 $seconds 秒',
-            ].join(' · '),
+            [if (percent != null) '$percent%', '已用 $seconds 秒'].join(' · '),
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],
@@ -341,7 +352,7 @@ class _SetupContents extends StatelessWidget {
           _SetupTile(
             Icons.dns_outlined,
             '连接远程主机',
-            '通过 SSH 或中继连接电脑',
+            'DSH Remote 扫码、SSH 或自建中继',
             () => chat.action('hubRemote'),
           ),
         ] else if (step == 1) ...[

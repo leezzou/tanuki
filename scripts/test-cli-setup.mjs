@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 不访问网络或真实用户配置。伪 npm 按锁生成包目录，并验证调用参数、入口校验与切换失败时的行为。
 import test from 'node:test';
+import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {join, relative} from 'node:path';
@@ -408,9 +409,9 @@ test('自定义网关按 CLI 适配版本路径，保留代理前缀与 OpenAI �
       "if(variable==='config'){",
       "  if(!fs.readFileSync(process.env.HOME+'/.codex/config.toml','utf8').includes('base_url = '+JSON.stringify(expected))) process.exit(1);",
       "}else if(variable==='openCode'){",
-      "  const provider="+JSON.stringify(provider)+";",
-      "  if(JSON.parse(process.env.OPENCODE_CONFIG_CONTENT).provider[provider].options.baseURL!==expected)process.exit(1);",
-      "  if(!process.argv.includes(provider+'/vendor/model')) process.exit(1);",
+      "  const config=JSON.parse(process.env.OPENCODE_CONFIG_CONTENT), gateway=config.provider.douya;",
+      "  if(new URL(gateway.options.baseURL).hostname!=='127.0.0.1'||new URL(gateway.options.baseURL).pathname!==new URL(expected).pathname||gateway.models.selected.id!=="+JSON.stringify(provider==='google'?'models/vendor/model':'vendor/model')+")process.exit(1);",
+      "  if(!process.argv.includes('douya/selected')) process.exit(1);",
       "  console.log(JSON.stringify({type:'text',part:{text:'ok'}}));",
       "}else if(process.env[variable]!==expected)process.exit(1);",
       "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));",
@@ -420,5 +421,128 @@ test('自定义网关按 CLI 适配版本路径，保留代理前缀与 OpenAI �
     send({type:'init',provider,noAuth:true,baseUrl:base+sourceRoot,model:key==='OPENCODE'?'vendor/model':''});
     assert.equal((await read()).type,'ready');
     assert.equal((await turn('synthetic-prompt')).at(-1).type,'done',key+' '+provider);
+  }
+});
+
+for (const [program,cmd] of [['PI','pi'],['OPENCODE','opencode']]) {
+  test(program+' 将渠道和模型原样交给独立客户端，切换后不泄露默认账号或密钥',{timeout:25000},async t=>{
+    for (const [provider,baseUrl,expected,piApi,ocApi] of [
+      ['openai','/prefix/v1','/prefix/v1','openai-completions','openai-compatible'],
+      ['openrouter','/gateway','/gateway','openai-completions','openai-compatible'],
+      ['anthropic','/prefix/v1/',program==='PI'?'/prefix':'/prefix/v1','anthropic-messages','anthropic'],
+      ['google','/prefix','/prefix/v1beta','google-generative-ai','google'],
+      ['google','/prefix/v1beta/','/prefix/v1beta','google-generative-ai','google']
+    ]) {
+      const url='https://endpoint.example', model=provider+'/vendor/model:fast';
+      const {home,send,read,turn}=harness(t,program,cmd,[
+        "const fs=require('node:fs'),args=process.argv.slice(2),env=process.env;",
+        "const text=fs.readFileSync(0,'utf8');",
+        "const [model,base,api,sdk,provider]="+JSON.stringify([model,url+expected,piApi,ocApi,provider])+";",
+        "if (Object.keys(env).some(k=>k.endsWith('_API_KEY'))||env.OTHER_PRIVATE||!env.DOUYA_GATEWAY_KEY||JSON.stringify(env).includes('synthetic-secret'))process.exit(1);",
+        "if (args.join(' ').includes(env.DOUYA_GATEWAY_KEY)||!env.HOME.includes('/douya-cli/profiles/'))process.exit(2);",
+        "if (env.PI_CODING_AGENT_DIR) {",
+        " const file=env.PI_CODING_AGENT_DIR+'/models.json', raw=fs.readFileSync(file,'utf8'), d=JSON.parse(raw).providers.douya;",
+        " if((fs.statSync(file).mode&0o077)||raw.includes(env.DOUYA_GATEWAY_KEY)||d.apiKey!=='$DOUYA_GATEWAY_KEY')process.exit(3);",
+        " if(d.models[0].id!==model||d.api!==api||new URL(d.baseUrl).hostname!=='127.0.0.1'||new URL(d.baseUrl).pathname!==new URL(base).pathname)process.exit(4);",
+        " if(!['--no-tools','--offline','--no-approve','--no-extensions','--provider','douya',model].every(e=>args.includes(e)))process.exit(5);",
+        " if(!env.PI_CODING_AGENT_SESSION_DIR.startsWith(env.HOME+'/'))process.exit(6);",
+        " console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'ok'}}));",
+        "} else {",
+        " const conf=JSON.parse(env.OPENCODE_CONFIG_CONTENT), d=conf.provider.douya;",
+        " if(conf.enabled_providers.join()!=='douya'||conf.model!=='douya/selected'||conf.model!==conf.small_model)process.exit(7);",
+        " if(!args.includes(conf.model)||d.models.selected.id!==(provider==='google'?'models/':'')+model||new URL(d.options.baseURL).hostname!=='127.0.0.1'||new URL(d.options.baseURL).pathname!==new URL(base).pathname)process.exit(8);",
+        " if (env.OPENCODE_CONFIG_CONTENT.includes(env.DOUYA_GATEWAY_KEY)||d.npm!=='@ai-sdk/'+sdk||d.env.join()!=='DOUYA_GATEWAY_KEY')process.exit(9);",
+        " if(!env.OPENCODE_DISABLE_PROJECT_CONFIG||!env.OPENCODE_PURE||args.includes('--auto'))process.exit(10);",
+        " console.log(JSON.stringify({type:'text',sessionID:'ses_test',part:{text:'ok'}}));",
+        "}",
+        "if(text.includes('failure'))process.exit(11);"
+      ].join('\n'));
+      send({type:'init',provider,baseUrl:url+baseUrl,apiKey:'synthetic-secret',model});
+      assert.equal((await read()).type,'ready');
+      for (const [message,done] of [['first','done'],['failure','error'],['retry','done']]) {
+        assert.equal((await turn(message)).at(-1).type,done,program+' '+provider+' '+message);
+        if(program==='PI') assert.deepEqual(fs.readdirSync(home,{recursive:true}).filter(f=>f.includes('models.json')||f.includes('pi-turn-')),[]);
+      }
+    }
+  });
+  test(program+' 自定义端点配置不全时拒绝启动，不改用默认服务',async t=>{
+    for(const invalid of [{provider:'unknown'},{provider:''},{model:''},{model:'vendor/../other'},{apiKey:''}]) {
+      const {send,read}=harness(t,program,cmd,"process.exit(2)");
+      send({type:'init',provider:'openai',baseUrl:'https://test.invalid',apiKey:'synthetic-secret',model:'demo',...invalid});
+      assert.equal((await read()).type,'error');
+    }
+  });
+}
+
+for(const [program,cmd] of [['PI','pi'],['OPENCODE','opencode']]) {
+  test(program+' 单轮网关只转发选中的模型和鉴权头，不跟随跳转；无鉴权不发送密钥',{timeout:30000},async t=>{
+    const requests=[];
+    const gateway=createServer((req,res)=>{
+      requests.push([req.url,req.headers.authorization,req.headers['x-api-key'],req.headers['x-goog-api-key']]);
+      req.resume();
+      res.writeHead(307,{Location:'http://127.0.0.1:'+gateway.address().port+'/next'}).end();
+    });
+    gateway.listen(0,'127.0.0.1');
+    await once(gateway,'listening');
+    t.after(()=>gateway.close());
+    const base='http://127.0.0.1:'+gateway.address().port+'/prefix';
+    for(const [provider,version,route,header] of [
+      ['openai','/v1','/v1/chat/completions','authorization'],
+      ['anthropic','/v1','/v1/messages','x-api-key'],
+      ['google','/v1beta','/v1beta/models/vendor/test:streamGenerateContent?alt=sse','x-goog-api-key']
+    ]) {
+      const {send,read,turn}=harness(t,program,cmd,[
+        "const env=process.env,p=env.PI_CODING_AGENT_DIR;",
+        "const fs=require('node:fs'),text=fs.readFileSync(0,'utf8');",
+        "const target=p?JSON.parse(fs.readFileSync(p+'/models.json','utf8')).providers.douya.baseUrl:JSON.parse(env.OPENCODE_CONFIG_CONTENT).provider.douya.options.baseURL;",
+        "const [route,key]="+JSON.stringify([route,header])+";",
+        "const origin=new URL(target).origin,token=env.DOUYA_GATEWAY_KEY;",
+        "async function send(path,auth,model='vendor/test'){",
+        " return fetch(origin+path,{method:'POST',redirect:'manual',headers:{'content-type':'application/json',[key]:(key==='authorization'?'Bearer ':'')+auth},body:JSON.stringify({model})})",
+        "}",
+        "(async()=>{",
+        " const path='/prefix'+route;",
+        " if ((await send(path,'wrong')).ok||(await send('/unexpected',token)).ok)process.exit(2);",
+        " const r=await send(path,token);",
+        " if(r.ok||r.headers.get('location')||r.status<400)process.exit(3);",
+        " console.log(JSON.stringify(p?{type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'rejected'}}:{type:'text',part:{text:'rejected'}}));",
+        "})().catch(()=>process.exit(4));"
+      ].join('\n'));
+      const noAuth=provider==='openai';
+      send({type:'init',provider,model:'vendor/test',baseUrl:base+version,noAuth,apiKey:noAuth?'':'synthetic-secret'});
+      assert.equal((await read()).type,'ready');
+      assert.equal((await turn('synthetic-prompt')).at(-1).type,'done');
+      assert.deepEqual(requests.splice(0),[['/prefix'+route,undefined,provider==='anthropic'?'synthetic-secret':undefined,provider==='google'?'synthetic-secret':undefined]]);
+    }
+  });
+}
+
+test('Pi 取消和断开均清理临时模型文件与回环监听，保留重试能力',{timeout:12000},async t=>{
+  const {home,send,read,child}=harness(t,'PI','pi',[
+    "const env=process.env,fs=require('node:fs');fs.readFileSync(0);",
+    "const url=JSON.parse(fs.readFileSync(env.PI_CODING_AGENT_DIR+'/models.json','utf8')).providers.douya.baseUrl;",
+    "console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:url}}));",
+    "setInterval(()=>{},1000);"
+  ].join('\n'));
+  send({type:'init',provider:'openai',model:'vendor/model',baseUrl:'https://test.invalid/v1',apiKey:'synthetic-secret'});
+  assert.equal((await read()).type,'ready');
+  // 取消可能早于监听完成。
+  send({type:'prompt',text:'first'});
+  send({type:'cancel'});
+  assert.deepEqual(await read(),{type:'done',reason:'cancelled'});
+  for (const cancel of [true,false]) {
+    send({type:'prompt',text:'retry'});
+    const url=(await read()).text;
+    assert.match(url,/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    if(cancel) {
+      send({type:'cancel'});
+      assert.deepEqual(await read(),{type:'done',reason:'cancelled'});
+    } else {
+      const closed=once(child,'close');
+      child.stdin.end();
+      await closed;
+    }
+    assert.deepEqual(fs.readdirSync(home,{recursive:true}).filter(f=>f.includes('pi-turn-')),[]);
+    await assert.rejects(fetch(url,{signal:AbortSignal.timeout(800)}));
   }
 });

@@ -134,7 +134,9 @@ class _ConversationState extends State<Conversation> {
               const SizedBox(height: 16),
               Text(
                 failed
-                    ? '暂时无法载入对话'
+                    ? chat.canRecover
+                          ? '尚未确认送达'
+                          : '暂时无法载入对话'
                     : setup
                     ? '在哪里运行？'
                     : needsSession
@@ -182,42 +184,51 @@ class _ConversationState extends State<Conversation> {
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                FilledButton.icon(
-                  onPressed: preparing || chat.has('creating')
-                      ? null
-                      : () => widget.open(
-                          failed
-                              ? 'refresh'
-                              : ssh
-                              ? 'agents'
-                              : 'create',
-                        ),
-                  icon: Icon(
-                    failed
-                        ? Icons.refresh
-                        : ssh
-                        ? Icons.swap_horiz_rounded
-                        : Icons.add,
-                  ),
-                  label: Text(
-                    failed
-                        ? '重试'
-                        : ssh
-                        ? '选择 Agent'
-                        : online
-                        ? '新建对话'
+                if (chat.canRecover)
+                  FilledButton.icon(
+                    onPressed: chat.recoverPrompt,
+                    icon: const Icon(Icons.undo_rounded),
+                    label: const Text('取回提问'),
+                  )
+                else
+                  FilledButton.icon(
+                    onPressed: chat.has('creating')
+                        ? null
                         : preparing
-                        ? '正在准备环境'
-                        : chat.has('installed')
-                        ? '启动 DSH'
-                        : '准备本机环境',
+                        ? () => widget.open('runtime')
+                        : () => widget.open(
+                            failed
+                                ? 'refresh'
+                                : ssh
+                                ? 'agents'
+                                : 'create',
+                          ),
+                    icon: Icon(
+                      failed
+                          ? Icons.refresh
+                          : ssh
+                          ? Icons.swap_horiz_rounded
+                          : Icons.add,
+                    ),
+                    label: Text(
+                      failed
+                          ? '重试'
+                          : ssh
+                          ? '选择 Agent'
+                          : online
+                          ? '新建对话'
+                          : preparing
+                          ? '查看准备进度'
+                          : chat.has('installed')
+                          ? '启动 DSH'
+                          : '准备本机环境',
+                    ),
                   ),
-                ),
                 const SizedBox(height: 8),
                 Wrap(
                   alignment: WrapAlignment.center,
                   children: [
-                    if (!ssh || failed)
+                    if (!chat.has('relayOnly') && (!ssh || failed))
                       TextButton.icon(
                         onPressed: () => widget.open('agents'),
                         icon: const Icon(Icons.swap_horiz_rounded),
@@ -296,10 +307,14 @@ class _ConversationState extends State<Conversation> {
                     if (problem.isNotEmpty)
                       _Notice(
                         message: problem,
-                        label: chat.has('cli')
+                        label: chat.canRecover
+                            ? '取回提问'
+                            : chat.has('cli')
                             ? (chat.has('live') ? '关闭' : '另开会话')
                             : '重连',
-                        onTap: () => chat.action('refresh'),
+                        onTap: chat.canRecover
+                            ? chat.recoverPrompt
+                            : () => chat.action('refresh'),
                       ),
                   ],
                 );
@@ -511,6 +526,7 @@ class _ReplyActionsState extends State<_ReplyActions> {
   }
 
   Future<void> _select() async {
+    FocusManager.instance.primaryFocus?.unfocus();
     final session = widget.chat.id;
     final text = widget.text;
     var selection = const TextSelection.collapsed(offset: 0);
@@ -588,6 +604,7 @@ class _ReplyActionsState extends State<_ReplyActions> {
     final colors = Theme.of(context).colorScheme;
     final chat = widget.chat;
     final seq = widget.seq;
+    final facts = seq == null ? null : _ReplyFacts.forSeq(chat, seq);
     Widget button(
       String label,
       IconData icon,
@@ -612,6 +629,7 @@ class _ReplyActionsState extends State<_ReplyActions> {
     return Padding(
       padding: const EdgeInsets.only(top: 3),
       child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           button(
             '复制回答',
@@ -637,6 +655,25 @@ class _ReplyActionsState extends State<_ReplyActions> {
                     ),
             ),
           button('选择文字', Icons.text_fields_rounded, _select),
+          if (seq != null && seq > 0 && facts != null) ...[
+            button(
+              '回答操作',
+              Icons.more_horiz_rounded,
+              () => _showReplyMenu(context, chat, seq),
+            ),
+            if (facts.caption.isNotEmpty)
+              TextButton(
+                onPressed: () => _showReplyMenu(context, chat, seq),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(36, 40),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text(
+                  facts.caption,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+          ],
         ],
       ),
     );
@@ -877,46 +914,7 @@ class _StepsState extends State<_Steps> {
                               ),
                             ),
                           for (final diff in records(step['diffs']))
-                            ExpansionTile(
-                              title: Text(
-                                diff['path'],
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                              children: [
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxHeight: 300,
-                                  ),
-                                  child: SingleChildScrollView(
-                                    child: SelectableText.rich(
-                                      TextSpan(
-                                        style: const TextStyle(
-                                          fontFamily: 'monospace',
-                                          fontSize: 13,
-                                        ),
-                                        children: [
-                                          if (diff['old'] != null)
-                                            TextSpan(
-                                              text:
-                                                  '- ${diff['old'].replaceAll('\n', '\n- ')}\n',
-                                              style: TextStyle(
-                                                color: colors.error,
-                                              ),
-                                            ),
-                                          TextSpan(
-                                            text:
-                                                '+ ${diff['new'].replaceAll('\n', '\n+ ')}',
-                                            style: TextStyle(
-                                              color: colors.primary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
+                            _ChangeTile(diff),
                         ],
                       ),
                     ),
@@ -925,6 +923,41 @@ class _StepsState extends State<_Steps> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ChangeTile extends StatelessWidget {
+  const _ChangeTile(this.diff);
+  final Wire diff;
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return ExpansionTile(
+      title: Text(diff['path'], style: const TextStyle(fontSize: 13)),
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 300),
+          child: SingleChildScrollView(
+            child: SelectableText.rich(
+              TextSpan(
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                children: [
+                  if (diff['old'] != null)
+                    TextSpan(
+                      text: '- ${diff['old'].replaceAll('\n', '\n- ')}\n',
+                      style: TextStyle(color: colors.error),
+                    ),
+                  TextSpan(
+                    text: '+ ${diff['new'].replaceAll('\n', '\n+ ')}',
+                    style: TextStyle(color: colors.primary),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

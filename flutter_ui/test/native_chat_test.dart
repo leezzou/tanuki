@@ -26,6 +26,90 @@ void main() {
     return chat;
   }
 
+  testWidgets('键盘连续变化只缩减可见区一次，保留草稿、焦点和聊天表面', (tester) async {
+    final chat = await open(tester, {'draft': '保留草稿'});
+    final field = find.byType(TextField).first;
+    await tester.tap(field);
+    await tester.pump();
+    final oldBottom = tester.getBottomLeft(field).dy;
+    final original = tester.state(find.byType(Workbench));
+    for (final inset in [44, 126, 220, 260, 215, 36, 0]) {
+      chat.keyboardPixels.value = inset;
+      await tester.pump();
+      expect(tester.getBottomLeft(field).dy, closeTo(oldBottom - inset, 1));
+      expect(chat.input.text, '保留草稿');
+      expect(tester.state(find.byType(Workbench)), same(original));
+      expect(
+        Focus.of(tester.element(find.byType(EditableText))).hasFocus,
+        isTrue,
+      );
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('首条问题未保存时可取回原文，保留新编辑且不会自动重发', (tester) async {
+    final chat = await open(tester, {'draft': '第一条提问'});
+    await chat.action('send', {'text': chat.input.text});
+    chat.apply({'draft': '', 'sending': false, 'error': '无法保存会话'});
+    await tester.pump();
+    expect(find.text('取回提问'), findsOneWidget);
+    chat.edit('下一条草稿');
+    await tester.pump();
+    await tester.tap(find.text('取回提问'));
+    await tester.pump();
+    expect(chat.input.text, '下一条草稿\n第一条提问');
+    expect(calls.where((name) => name == 'send'), hasLength(1));
+    expect(find.text('取回提问'), findsNothing);
+  });
+
+  testWidgets('已有记录时可取回，历史确认、切换会话和主机后不保留副本', (tester) async {
+    final first = {'user': true, 'seq': 2, 'text': '前文'};
+    final chat = await open(tester, {
+      'history': [first],
+      'host': '本机',
+    });
+    await chat.action('send', {'text': '新的提问'});
+    chat.apply({'error': '请求未完成'});
+    await tester.pumpAndSettle();
+    expect(find.text('取回提问'), findsOneWidget);
+    chat.apply({
+      'history': [
+        first,
+        {'user': true, 'seq': 3, 'text': '新的提问'},
+      ],
+    });
+    expect(chat.canRecover, isFalse);
+    await chat.action('send', {'text': '其他提问'});
+    chat.apply({'host': '远程'});
+    expect(chat.canRecover, isFalse);
+    await chat.action('send', {'text': '不同会话'});
+    chat.apply({'id': 'b', 'error': '连接中断'});
+    expect(chat.canRecover, isFalse);
+    await tester.pump();
+  });
+
+  test('不为运行中的队列、附件、命令或 CLI 准备恢复操作', () async {
+    for (final state in <Wire>[
+      {'cli': true},
+      {'running': true},
+      {
+        'attachments': [
+          {'id': 'a'},
+        ],
+      },
+      {'command': true},
+    ]) {
+      final chat = ChatModel(dispatch: (_, _) async {});
+      chat.apply({'id': 'a', ...state});
+      await chat.action('send', {
+        'text': state['command'] == true ? '/help' : '问题',
+      });
+      chat.apply({'running': false, 'error': '失败'});
+      expect(chat.canRecover, isFalse);
+      chat.dispose();
+    }
+  });
+
   testWidgets('等待宿主首帧期间不会闪现本机初始化', (tester) async {
     final chat = ChatModel(dispatch: (_, _) async {});
     await tester.pumpWidget(DouyaApp(chat: chat));
@@ -298,5 +382,66 @@ void main() {
     expect(theme().dividerTheme.color, const Color(0xff2c2c32));
     expect(theme().colorScheme.primary, const Color(0xff79ddbb));
     expect(chat.input.text, '保留草稿');
+  });
+  testWidgets('透明标题栏下的状态栏图标始终与页面背景对比', (tester) async {
+    final chat = await open(tester);
+    showDouyaSettings(tester.element(find.byType(Workbench)), chat);
+    await tester.pumpAndSettle();
+    SystemUiOverlayStyle overlay() => tester
+        .widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+          find
+              .descendant(
+                of: find.byType(AppBar),
+                matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
+              )
+              .first,
+        )
+        .value;
+    expect(overlay().statusBarIconBrightness, Brightness.dark);
+    chat.apply({'dark': true});
+    await tester.pumpAndSettle();
+    expect(overlay().statusBarIconBrightness, Brightness.light);
+  });
+
+  testWidgets('会话抽屉叠加状态与文本过滤，状态变化不会隐藏取消筛选入口', (tester) async {
+    final sessions = [
+      {'id': 'approval', 'title': '核对修改', 'pending': true, 'running': true},
+      {'id': 'doing', 'title': '准备测试', 'running': true},
+      {
+        'id': 'closed',
+        'title': '早期计划',
+        'archived': true,
+        'cwd': 'Codex',
+        'model': 'o-demo',
+      },
+    ];
+    final chat = await open(tester, {'sessions': sessions});
+    chat.openDrawer();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('待确认'));
+    await tester.pumpAndSettle();
+    expect(find.text('核对修改'), findsOneWidget);
+    expect(find.text('准备测试'), findsNothing);
+    chat.apply({
+      'sessions': [sessions[1], sessions[2]],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('没有待确认的对话'), findsOneWidget);
+    await tester.tap(find.text('已归档'));
+    await tester.pumpAndSettle();
+    expect(find.text('早期计划'), findsOneWidget);
+    final input = find.descendant(
+      of: find.byType(Drawer),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(input, 'O-demo');
+    await tester.pump();
+    expect(find.text('早期计划'), findsOneWidget);
+    await tester.enterText(input, '准备');
+    await tester.pump();
+    expect(find.text('没有匹配的对话'), findsOneWidget);
+    await tester.tap(find.text('全部'));
+    await tester.pumpAndSettle();
+    expect(find.text('准备测试'), findsOneWidget);
   });
 }

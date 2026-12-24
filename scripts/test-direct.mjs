@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const preload = fileURLToPath(new URL('../app/src/main/assets/direct.cjs', import.meta.url));
 
-function check(t, code, executable = 'proot') {
+function check(t, code, executable = 'proot', dsh = false) {
   const base = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'douya-direct-')));
   t.after(() => fs.rmSync(base, {recursive: true, force: true}));
   const root = join(base, 'ubuntu');
@@ -29,7 +29,11 @@ function check(t, code, executable = 'proot') {
   fs.writeFileSync(to('profiles/input.mjs'), 'export const profile = 16');
   fs.writeFileSync(to('engine/node_modules/node-pty/index.js'),
     'exports.spawn = (file, args, options) => ({file, args, options});');
-  fs.writeFileSync(to('engine/entry.mjs'), "import assert from 'node:assert/strict';\n"+code);
+  const main = dsh ? 'engine/1.0.0/node_modules/@deepseek-ai/dsh/lib/bin.js' : 'engine/entry.mjs';
+  const inner = 'engine/1.0.0/node_modules/@deepseek-ai/dsh-agent-preset';
+  for (const dir of [dirname(to(main)), to(inner), to('profiles/profiles/web')]) fs.mkdirSync(dir, {recursive: true});
+  fs.writeFileSync(to(inner + '/package.json'), JSON.stringify({name: '@deepseek-ai/dsh-agent-preset'}));
+  fs.writeFileSync(to(main), "import assert from 'node:assert/strict';\n"+code);
   fs.writeFileSync(to('shm/douya-direct-marker'), 'isolated');
   fs.writeFileSync(to('private'), 'sentinel');
   fs.symlinkSync(to('private'), to('workspace/escape'));
@@ -40,7 +44,7 @@ function check(t, code, executable = 'proot') {
   const cfg = {root, mounts, guestEnv, proot: [to(executable), '-r', root],
     prootEnv: {PROOT_LOADER: to('loader'), PROOT_TMP_DIR: to('tmp'), PROOT_L2S_DIR: to('links')},
     dns: ['192.0.2.1']};
-  const result = spawnSync(process.execPath, ['--require', preload, to('engine/entry.mjs')], {
+  const result = spawnSync(process.execPath, ['--require', preload, to(main)], {
     cwd: to('workspace'), encoding: 'utf8', timeout: 10000, env: {
       HOME: to('home'), DSH_HOME: to('profiles'), TMPDIR: to('tmp'), TANUKI_DIRECT: JSON.stringify(cfg)
     }
@@ -51,6 +55,32 @@ function check(t, code, executable = 'proot') {
   assert.ok(!fs.existsSync(to('missing')));
   return to;
 }
+
+test('Direct 从配置目录查找官方预设，只对 DSH 恢复缺失的清单，工作区和显式搜索路径不受影响', t => {
+  check(t, `
+    import {createRequire} from 'node:module';
+    import {readFileSync} from 'node:fs';
+    const name = '@deepseek-ai/dsh-agent-preset/package.json';
+    for (const key of ['/dsh-data/profiles/web/', 'file:///dsh-data/profiles/web/', new URL('file:///dsh-data/profiles/web/')]) {
+      const local = createRequire(key);
+      assert.equal(JSON.parse(readFileSync(local.resolve(name))).name, '@deepseek-ai/dsh-agent-preset');
+      assert.equal(typeof local.resolve.paths, 'function');
+      assert.throws(() => local.resolve(name, {paths: []}));
+      assert.throws(() => local.resolve('@deepseek-ai/dsh-agent-preset/lib/index.js'));
+      assert.throws(() => local.resolve('node-pty'));
+    }
+    assert.throws(() => createRequire('/workspaces/test.js').resolve(name));
+    assert.throws(() => createRequire('/dsh-data/profiles-other/test.js').resolve(name));
+    assert.equal(process.env.NODE_PATH, undefined);
+  `, 'proot', true);
+});
+
+test('普通 Direct 入口不借用 DSH 预设', t => {
+  check(t, `
+    import {createRequire} from 'node:module';
+    assert.throws(() => createRequire('/dsh-data/profiles/web/').resolve('@deepseek-ai/dsh-agent-preset/package.json'));
+  `);
+});
 
 test('会话、工作区、重叠绑定和模块加载使用同一套目录', t => {
   const to = check(t, `

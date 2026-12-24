@@ -21,13 +21,7 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
                 continuation = obj.optString("sessionId")
                 route = obj.optString("route")
                 activeModel = obj.optString("model")
-                for (row in obj.getJSONArray("history").objects()) {
-                    if (row.optBoolean("user")) begin(row.getString("text"))
-                    else {
-                        update(mapOf("type" to "chunk", "text" to row.getString("text")))
-                        update(mapOf("type" to "done"))
-                    }
-                }
+                obj.getJSONArray("history").objects().forEach(::restoreMessage)
                 title = obj.getString("title")
                 running = false
             }
@@ -65,6 +59,10 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
                 remaining -= text.length
                 val user = item["user"] == true
                 result += JSONObject().put("user", user).put("role", if (user) "user" else "assistant").put("text", text)
+                    .also { json ->
+                        (item["time"] as? Long)?.let { json.put("time", it) }
+                        if (item["partial"] == true) json.put("partial", true)
+                    }
             }
             return JSONArray(result.asReversed())
         }

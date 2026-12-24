@@ -29,7 +29,21 @@ internal object ManagedDshProtocol {
         return ManagedDshInstance(port.toInt(), generation, token)
     }
 
+    // 只接收闭集阶段标识。不得把包管理器输出或远程主机提供的任意文本显示到界面。
+    fun stage(line: String): RemoteConnectionStage = when (line) {
+        "STEP resolve" -> RemoteConnectionStage.MANAGED_RESOLVE
+        "STEP install" -> RemoteConnectionStage.MANAGED_INSTALL
+        "STEP start" -> RemoteConnectionStage.MANAGED_START
+        else -> throw failure("")
+    }
+
     fun failure(reply: String) = RemoteHostFailure(when (reply) {
+        "ERROR node" -> "托管 DSH 需要在 SSH 环境中运行 Node.js，请检查 node 命令"
+        "ERROR npm" -> "托管 DSH 需要 npm，请检查 SSH 环境中的 npm 命令"
+        "ERROR engine" -> "托管 DSH 最新版与当前 Node.js 不兼容，请在电脑上更新 Node.js"
+        "ERROR registry" -> "托管 DSH 无法获取最新版，请检查电脑到 registry.npmjs.org 的网络"
+        "ERROR install" -> "托管 DSH 安装失败，请检查电脑的网络、磁盘空间和家目录权限"
+        "ERROR package" -> "托管 DSH 文件校验失败，请检查 ~/.tanuki-remote 中的安装目录"
         "ERROR stale" -> "托管 DSH 已变更或已退出，没有停止其他实例"
         "ERROR stop", "ERROR stopping" -> "托管 DSH 仍在停止，请稍后重新连接"
         "ERROR directory" -> "托管 DSH 需要安全的短路径家目录，请检查 ~/.tanuki-remote 的归属和权限"
@@ -42,8 +56,24 @@ internal object ManagedDshProtocol {
 
 /** 标准输入只发送 APK 自带引导脚本。远端命令无用户自定义路径、主机名或其他可执行参数。 */
 internal class ManagedRemote(private val script: () -> ByteArray) {
-    suspend fun start(session: Session): ManagedDshInstance =
-        ManagedDshProtocol.ready(exchange(session, "node --input-type=commonjs - start", 95_000))
+    suspend fun checkPrerequisites(session: Session) {
+        val reply = exchange(session, "node --input-type=commonjs - check", 15_000)
+        if (reply != "CHECKED") throw ManagedDshProtocol.failure(reply)
+    }
+
+    suspend fun start(
+        session: Session,
+        installLatest: Boolean,
+        onStage: (RemoteConnectionStage) -> Unit
+    ): ManagedDshInstance {
+        val reply = if (installLatest) {
+            onStage(RemoteConnectionStage.MANAGED_CHECK)
+            exchange(session, "node --input-type=commonjs - latest", 365_000, onStage)
+        } else {
+            exchange(session, "node --input-type=commonjs - start", 95_000)
+        }
+        return ManagedDshProtocol.ready(reply)
+    }
 
     suspend fun stop(session: Session, instance: ManagedDshInstance) {
         check(instance.generation.matches(Regex("[0-9a-f]{32}")))
@@ -51,7 +81,12 @@ internal class ManagedRemote(private val script: () -> ByteArray) {
         if (reply != "STOPPED") throw ManagedDshProtocol.failure(reply)
     }
 
-    private suspend fun exchange(session: Session, command: String, timeoutMs: Long): String =
+    private suspend fun exchange(
+        session: Session,
+        command: String,
+        timeoutMs: Long,
+        onStage: ((RemoteConnectionStage) -> Unit)? = null
+    ): String =
         withContext(Dispatchers.IO) {
             val channel = session.openChannel("exec") as ChannelExec
             val response = LimitedResponse()
@@ -66,16 +101,19 @@ internal class ManagedRemote(private val script: () -> ByteArray) {
                     if (response.overflow || System.nanoTime() >= deadline) {
                         throw ManagedDshProtocol.failure("ERROR timeout")
                     }
-                    delay(40)
+                    if (onStage != null) response.progress(onStage)
+                    delay(80)
                 }
+                if (channel.exitStatus == 127) throw ManagedDshProtocol.failure("ERROR node")
                 if (channel.exitStatus != 0 || response.overflow) throw ManagedDshProtocol.failure("")
+                if (onStage != null) response.progress(onStage)
                 response.line()
             } finally {
                 channel.disconnect()
             }
         }
 
-    private class LimitedResponse : OutputStream() {
+    internal class LimitedResponse : OutputStream() {
         private val bytes = ByteArrayOutputStream()
         @Volatile var overflow = false
             private set
@@ -88,7 +126,23 @@ internal class ManagedRemote(private val script: () -> ByteArray) {
             if (length > 8192 - bytes.size()) overflow = true else bytes.write(buffer, offset, length)
         }
 
-        fun line(): String = bytes.toString("US-ASCII").removeSuffix("\n")
+        private var consumed = 0
+        private var lastOrder = -1
+
+        fun progress(onStage: (RemoteConnectionStage) -> Unit) {
+            val data = bytes.toString("US-ASCII")
+            while (data.startsWith("STEP ", consumed)) {
+                val end = data.indexOf('\n', consumed)
+                if (end < 0) return
+                val stage = ManagedDshProtocol.stage(data.substring(consumed, end))
+                if (stage.order <= lastOrder) throw ManagedDshProtocol.failure("")
+                consumed = end + 1
+                lastOrder = stage.order
+                onStage(stage)
+            }
+        }
+
+        fun line(): String = bytes.toString("US-ASCII").substring(consumed).removeSuffix("\n")
     }
 }
 

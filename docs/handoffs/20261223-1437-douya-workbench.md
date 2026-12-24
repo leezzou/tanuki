@@ -3,7 +3,7 @@
 - Agent/会话标识：Codex / 豆芽工作台
 - 时间：2026-12-23 14:37 起，上海时区
 - 状态：已完成候选开发与本地验证，等待发布流程
-- 前一记录：[DSH Go 对比](20261223-1420-dsh-go-comparison.md)
+- 前一记录：[DSH Go 对比](../DEVELOPMENT-HISTORY.md)
 
 ## 用户目标与范围
 

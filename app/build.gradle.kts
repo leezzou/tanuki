@@ -15,8 +15,8 @@ android {
         minSdk = 26
         // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 31
-        versionName = requestedVersion ?: "0.1.26"
+        versionCode = configuredCode ?: 32
+        versionName = requestedVersion ?: "0.1.27"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -79,13 +79,24 @@ val directRuntime = tasks.register<Exec>("buildDirectRuntime") {
     commandLine("python3", "-B", "runtime/build-direct.py", directAssets.get().asFile.resolve("direct-arm64"))
 }
 android.sourceSets.getByName("main").assets.srcDir(directAssets)
+// 独立于 PRoot 缓存，确保只重建会话扩展时也会同步到 APK。
+val sessionAssets = layout.buildDirectory.dir("generated/session/assets")
+val sessionNdk = androidComponents.sdkComponents.ndkDirectory
+val sessionRuntime = tasks.register<Exec>("buildSessionRuntime") {
+    workingDir(rootProject.projectDir)
+    inputs.files(rootProject.file("runtime/build-session-publish.sh"), file("src/main/cpp/session_publish.c"))
+    inputs.file(sessionNdk.map { it.file("source.properties") })
+    outputs.dir(sessionAssets)
+    commandLine("bash", "runtime/build-session-publish.sh", sessionNdk.get().asFile, sessionAssets.get().asFile)
+}
+android.sourceSets.getByName("main").assets.srcDir(sessionAssets)
 val nativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
     workingDir(rootProject.projectDir)
     commandLine("bash", "runtime/build-native-runtime.sh")
     inputs.files(rootProject.file("runtime/build-native-runtime.sh"), rootProject.file("runtime/build-tawcroot.py"),rootProject.file("runtime/patches/proot-exitkill.patch"),file("src/main/cpp/supervisor.c"))
     outputs.dir(file("src/main/jniLibs/arm64-v8a"))
 }
-tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncNotices, nativeRuntime, directRuntime) }
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncNotices, nativeRuntime, directRuntime, sessionRuntime) }
 dependencies {
     implementation("androidx.webkit:webkit:1.10.0")
     implementation("androidx.activity:activity-compose:1.9.0")

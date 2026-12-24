@@ -16,11 +16,14 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.util.UUID
 
-/** 仅限隔离模拟器。启动独立的 DSH，使用临时账号目录和合成渠道，整个过程不发出模型请求。 */
+/** 仅限隔离模拟器。默认只检查合成配置。需显式指定单独的回环测试才发出一次模型请求。 */
 class ModelChannelDeviceTest {
-    @Test fun localModelChannelRoundTrip(): Unit = runBlocking(Dispatchers.IO) {
+    @Test fun localModelChannelRoundTrip() = isolated("synthetic")
+    @Test fun localDshGatewayTurn() = isolated("gateway")
+
+    private fun isolated(mode: String): Unit = runBlocking(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
-        assumeTrue(args.getString("douyaFixture") == "isolated" && args.getString("douyaChannel") == "synthetic")
+        assumeTrue(args.getString("douyaFixture") == "isolated" && args.getString("douyaChannel") == mode)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(context.packageName.endsWith(".rewrite.workspacecheck"))
         val runtime = (context.applicationContext as TanukiApp).runtime
@@ -38,27 +41,44 @@ class ModelChannelDeviceTest {
             try {
                 // tawcroot 需要标准挂载，故只在本次 Node 进程加载 DSH 前重新指定数据目录。
                 for (name in listOf("home", "dsh", "work")) check(File(dir, name).mkdir())
-                File(dir, "fixture.cjs").writeText("""
-                    process.env.HOME = __dirname + '/home';
-                    process.env.DSH_HOME = __dirname + '/dsh';
-                    process.env.PWD = __dirname + '/work';
+                val original = checkNotNull(DshStartup.prepare(context, runtime.paths))
+                val harness = File(dir, "tools").apply { check(mkdir()) }
+                for (name in DshStartup.components) {
+                    File(original.parentFile, name).copyTo(File(harness, name))
+                }
+                val startup = File(harness, DshStartup.SCRIPT_NAME)
+                // 使用隔离的挂载副本，不改变生产启动参数、Direct 入口检查或真实数据目录。
+                startup.appendText("\n" + """
+                    process.env.HOME = '/tmp/${dir.name}/home';
+                    process.env.DSH_HOME = '/tmp/${dir.name}/dsh';
+                    process.env.PWD = '/tmp/${dir.name}/work';
                     if (require('node:worker_threads').isMainThread) process.chdir(process.env.PWD);
                 """.trimIndent())
-                val child = runtime.launcher.start(runtime.paths.root,
-                    listOf("/opt/node/bin/node", "--require", "/tmp/${dir.name}/fixture.cjs") + entry,
-                    phoneFiles = true, startupTools = DshStartup.prepare(context, runtime.paths),
-                    startupConfig = DshStartupConfig(), launchMode = EngineLaunchMode.TAWCROOT)
-                process = child
-                exercise(child)
+                val selected = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.TAWCROOT
+                suspend fun withEngine(engine: EngineLaunchMode, block: suspend (DshNativeClient) -> Unit) {
+                    val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node") + entry,
+                        phoneFiles = true, startupTools = startup, startupConfig = DshStartupConfig(), launchMode = engine)
+                    process = child
+                    check(child.launchMode == engine)
+                    exercise(child, block)
+                    check(!child.process.isAlive)
+                }
+                if (mode == "gateway") {
+                    val sessions = mutableListOf<String>()
+                    withEngine(selected) { sessions += gatewayTurn(it) }
+                    // 关闭原服务后再读，防止只验证了进程内的缓存。
+                    val next = args.getString("readMode")?.let(EngineLaunchMode::valueOf) ?: selected
+                    withEngine(next) { client -> sessions.forEach { verifyMessages(client, it) } }
+                } else withEngine(selected) { roundTrip(it) }
             } finally {
-                if (process?.process?.isAlive == true) process.stop()
+                process?.takeIf { it.process.isAlive }?.stop()
                 check(process?.process?.isAlive != true)
                 RuntimeManager.deleteTree(dir)
             }
         } finally { runtime.mutation.unlock() }
     }
 
-    private suspend fun exercise(child: Child) = coroutineScope {
+    private suspend fun exercise(child: Child, block: suspend (DshNativeClient) -> Unit) = coroutineScope {
         val endpoint = CompletableDeferred<DshEndpoint>()
         val address = Regex("""(http://127\.0\.0\.1:\d+)/[^\s\u001B]+""")
         // 只在内存中解析本次子进程的入口，原始输出不进入运行日志或断言文本。
@@ -79,7 +99,6 @@ class ModelChannelDeviceTest {
         drain(child.process.inputStream, false)
         drain(child.process.errorStream, true)
         try {
-            check(child.launchMode == EngineLaunchMode.TAWCROOT)
             val target = withTimeout(90_000) {
                 while (!endpoint.isCompleted && child.process.isAlive) delay(50)
                 assertTrue("DSH 未启动", endpoint.isCompleted)
@@ -87,7 +106,7 @@ class ModelChannelDeviceTest {
             }
             val client = DshNativeClient { target.takeIf { child.process.isAlive } }
             try {
-                roundTrip(client)
+                block(client)
             } catch (error: Exception) {
                 // 解析或网络异常可能携带响应正文。只保留错误类型，禁止把认证参数或会话交给测试报告。
                 throw AssertionError("合成渠道协议验证失败（${error.javaClass.simpleName}）")
@@ -96,6 +115,52 @@ class ModelChannelDeviceTest {
             // 先关服务才能唤醒两个阻塞读取线程。
             child.stop()
         }
+    }
+
+    private suspend fun gatewayTurn(client: DshNativeClient) = coroutineScope {
+        val admin = DshSessionAdminClient(DshAdminTransportAdapter(client::call, client::reset))
+        val session = admin.createSession().getOrThrow()
+        val profile = JSONObject().put("id", UUID.randomUUID().toString().replace("-", ""))
+            .put("name", "本机回环测试").put("provider", "openai").put("baseUrl", "http://127.0.0.1:3425/v1")
+            .put("noAuth", true).put("model", "deepseek/deepseek-flash")
+        ModelChannel.applyDsh(client, profile, session, remove = false)
+        val rights = SessionPermissions(client::call)
+        val previous = rights.read(session)["current"] as String
+        if (previous != "read-only") rights.select(session, previous, "read-only", false) { true }
+        assertTrue("权限未生效", rights.read(session)["current"] == "read-only")
+        val ready = CompletableDeferred<Unit>()
+        val result = CompletableDeferred<Boolean>()
+        val job = launch {
+            client.live(session).collect { frame ->
+                when (frame) {
+                    is DshLiveEvent.Snapshot -> ready.complete(Unit)
+                    is DshLiveEvent.Message -> if (frame.message.role == DshMessageRole.ASSISTANT &&
+                        "DOUYA_CHAT_OK" in frame.message.text) result.complete(true)
+                    is DshLiveEvent.Failure -> { ready.complete(Unit); result.complete(false) }
+                    else -> Unit
+                }
+            }
+        }
+        try {
+            withTimeout(20_000) { ready.await() }
+            assertTrue("回环监听未就绪", !result.isCompleted)
+            client.send(session, "Reply only DOUYA_CHAT_OK. Do not use tools.").getOrThrow()
+            val received = withTimeout(120_000) { result.await() }
+            assertTrue("DSH 问答未成功", received)
+            val seq = verifyMessages(client, session)
+            val fork = branchDsh(session, seq, "合成历史", client::call)
+            assertTrue("分支未就绪", fork.ready && fork.id != session)
+            verifyMessages(client, fork.id)
+            listOf(session, fork.id)
+        } finally { job.cancelAndJoin() }
+    }
+
+    private suspend fun verifyMessages(client: DshNativeClient, id: String): Int {
+        val rows = client.messages(id).getOrThrow().messages
+        assertTrue("没有保存提问", rows.any { it.role == DshMessageRole.USER && "DOUYA_CHAT_OK" in it.text })
+        val answer = rows.lastOrNull { it.role == DshMessageRole.ASSISTANT && "DOUYA_CHAT_OK" in it.text }
+        assertTrue("没有保存回答", answer != null)
+        return checkNotNull(answer).seq
     }
 
     private suspend fun roundTrip(client: DshTransport) {

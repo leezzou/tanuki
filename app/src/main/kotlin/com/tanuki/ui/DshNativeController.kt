@@ -538,6 +538,22 @@ class DshNativeController(
         job.start()
     }
 
+    /** 空会话先于首轮持久化创建。完成后只补回主机标题，不能用列表缺项切走当前对话。 */
+    private fun refreshInitialTitle(sessionId: String, token: Int) {
+        val original = _state.value.selectedSession ?: return
+        if (original.id != sessionId || original.displayTitle != "新对话" || listSyncJob?.isActive == true) return
+        listSyncJob = scope.launch {
+            val updated = client.sessions().getOrNull()?.firstOrNull { it.id == sessionId } ?: return@launch
+            if (token != generation || updated.displayTitle == original.displayTitle) return@launch
+            _state.update { state ->
+                if (state.selectedId != sessionId || state.selectedSession?.title != original.title) state
+                else state.copy(sessions = state.sessions.map {
+                    if (it.id == sessionId) it.copy(title = updated.title, blank = updated.blank) else it
+                })
+            }
+        }
+    }
+
     private fun applyLive(event: DshLiveEvent, sessionId: String, token: Int) {
         when (event) {
             DshLiveEvent.Connected -> {
@@ -585,10 +601,12 @@ class DshNativeController(
                 if (event.committed) commitStreamingNow() else resetStreaming()
             }
             is DshLiveEvent.Running -> {
+                val ended = !event.running && _state.value.running
                 if (!event.running) resetStreaming()
                 _state.update { state ->
                     state.copy(
                         running = event.running,
+                        liveError = if (event.running && !state.running && state.live) null else state.liveError,
                         runningConfirmationVersion = state.runningConfirmationVersion + 1L,
                         stopping = if (event.running) state.stopping else false,
                         streamingText = if (event.running) state.streamingText else "",
@@ -597,6 +615,7 @@ class DshNativeController(
                         }
                     )
                 }
+                if (ended && _state.value.messages.any { !it.pending }) refreshInitialTitle(sessionId, token)
             }
             is DshLiveEvent.Failure -> {
                 if (event.terminal) liveInvalidated = true

@@ -132,7 +132,7 @@ class _HubPageState extends State<_HubPage> {
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
     '本机引擎' => 'ubuntu node.js proot tawcroot direct 安装 启动 备份 更新',
-    '远程主机' => 'ssh 连接电脑 中继 服务器',
+    '远程主机' => 'ssh DSH Remote 扫码 连接电脑 中继 服务器',
     '交互式终端' => 'terminal shell 命令行',
     '外观与语言' => '主题 颜色 深色 字体',
     '并行协作' => '多 agent',
@@ -217,6 +217,11 @@ class _HubPageState extends State<_HubPage> {
           ? '运行中'
           : chat.has('installed')
           ? '已安装'
+          : [
+              'ubuntu',
+              'node',
+            ].any((key) => RegExp(r'^\d').hasMatch(chat.text(key)))
+          ? '待补齐'
           : '未安装';
       void option(String key, bool value) =>
           chat.action('hubOption', {'key': key, 'enabled': value});
@@ -246,7 +251,7 @@ class _HubPageState extends State<_HubPage> {
                 else
                   '未连接',
               ].join(' · ')
-            : null,
+            : 'DSH Remote 扫码、SSH',
       );
       final tools = <_HubRow>[
         _HubRow(Icons.folder_open_rounded, '文件管理器', () => chat.action('files')),
@@ -499,7 +504,14 @@ class _RuntimePage extends StatelessWidget {
                     onPressed: busy ? null : () => chat.action('hubCheck'),
                   ),
                 ),
-                if (busy) _PreparationStatus(chat),
+                if (busy && chat.has('preparingComponents')) ...[
+                  _PreparationStatus(chat),
+                  _HubRow(
+                    Icons.cancel_outlined,
+                    '取消准备',
+                    () => chat.action('hubCancel'),
+                  ),
+                ],
                 if (!busy && !chat.has('remote'))
                   _HubRow(
                     online

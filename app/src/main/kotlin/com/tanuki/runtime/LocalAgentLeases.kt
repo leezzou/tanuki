@@ -36,7 +36,7 @@ internal class LocalAgentLeases(
         check(count == 0) { "请先关闭本机 Agent 会话，等待进程退出后再修改环境" }
     }
 
-    suspend fun open(admit: suspend () -> Unit, spawn: () -> LocalAgentChild): AgentPipe {
+    suspend fun open(admit: suspend () -> Unit, spawn: suspend () -> LocalAgentChild): AgentPipe {
         var pending: Pipe? = null
         try {
             return withContext(Dispatchers.IO) {

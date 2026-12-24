@@ -88,3 +88,7 @@ class Paths(context: Context) {
     }
     fun metadata(): JSONObject = runCatching { JSONObject(read("installed.json") ?: "{}") }.getOrDefault(JSONObject())
 }
+
+/** 引导和本机引擎页提供同一套阶段、取消和耗时信息，不再叠加遮住控件的宿主进度条。 */
+internal val Snapshot.preparingComponents: Boolean
+    get() = operation == "initialize" || operation == "component-tools"

@@ -1,6 +1,7 @@
 // 与 Android 宿主共用色值、字号和转场时长。
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 const _pageTime = Duration(milliseconds: 180);
 const _panelTime = Duration(milliseconds: 240);
@@ -41,6 +42,20 @@ class _PageMotion extends PageTransitionsBuilder {
       ),
     );
   }
+}
+
+// 透明 AppBar 会按透明黑估算图标亮度，统一使用真正承载页面的主题色。
+SystemUiOverlayStyle systemBars(Brightness brightness, Color canvas) {
+  final icons = brightness == Brightness.dark
+      ? Brightness.light
+      : Brightness.dark;
+  return SystemUiOverlayStyle(
+    statusBarColor: canvas,
+    statusBarIconBrightness: icons,
+    statusBarBrightness: brightness,
+    systemNavigationBarColor: canvas,
+    systemNavigationBarIconBrightness: icons,
+  );
 }
 
 ThemeData douyaTheme(Brightness brightness) {
@@ -101,6 +116,7 @@ ThemeData douyaTheme(Brightness brightness) {
       },
     ),
     appBarTheme: AppBarThemeData(
+      systemOverlayStyle: systemBars(brightness, canvas),
       backgroundColor: surface,
       foregroundColor: ink,
       scrolledUnderElevation: 0,

@@ -88,4 +88,88 @@ class ManagedRemoteTest {
             assertFalse(machine.remoteActive)
         } finally { scope.cancel() }
     }
+
+    @Test fun latestIsOptInAndScopedToThisTarget() {
+        assertFalse(cfg.installLatest)
+        assertNotNull(cfg.copy(managed = false, installLatest = true).validationError())
+        val latest = cfg.copy(installLatest = true)
+        val profileStore = RemoteHostProfileStore(Store(), vault)
+        val profile = profileStore.save("合成主机", latest)
+        assertEquals(latest, profileStore.load(profile.id)?.config)
+        storage.save(latest)
+        assertEquals(latest, storage.load())
+        storage.save(cfg)
+        assertEquals(cfg, storage.load())
+        val wizard = RemoteHostWizard(latest)
+        assertEquals(latest, wizard.buildConfig())
+        wizard.updateDraft { it.copy(user = "another") }
+        assertFalse(wizard.state.value.draft.installLatest)
+        wizard.updateDraft { it.copy(installLatest = true) }
+        wizard.updateDraft { it.copy(host = "another.example") }
+        assertFalse(wizard.state.value.draft.installLatest)
+        wizard.updateDraft { it.copy(installLatest = true) }
+        wizard.updateDraft { it.copy(managed = false, sshOnly = true) }
+        assertFalse(wizard.state.value.draft.installLatest)
+    }
+
+    @Test fun latestTestUsesOnlyVerifiedSshAndExplicitConnectStarts() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+        val calls = mutableListOf<String>()
+        val latest = cfg.copy(installLatest = true)
+        val transport = object : SshTransport {
+            override suspend fun probeHostKey(config: RemoteHostConfig) = HostKeyProbe("fp")
+            override suspend fun open(config: RemoteHostConfig, expectedFingerprint: String): SshTunnel {
+                assertEquals("fp", expectedFingerprint)
+                if (!config.installLatest) assertTrue(config.sshOnly && !config.managed)
+                calls += if (config.installLatest) "install" else "ssh"
+                return object : SshTunnel {
+                    override val localPort = if (config.managed) 16666 else 0
+                    override val managed = if (config.managed)
+                        ManagedDshProtocol.ready("READY " + "a".repeat(32) + " 4321 temporary") else null
+                    override suspend fun checkManagedPrerequisites() { calls += "check" }
+                    override fun isAlive() = true
+                    override fun close() { calls += "close" }
+                }
+            }
+        }
+        try {
+            val controller = RemoteHostController(storage, transport, scope, RemoteHostMachine(),
+                httpProbe = { calls += "http"; true })
+            assertTrue(controller.attempt(latest, false) is RemoteAttemptResult.HostKeyConfirmation)
+            assertTrue(calls.isEmpty())
+            assertTrue(controller.confirmHostKeyNow() is RemoteAttemptResult.Success)
+            assertEquals(listOf("ssh", "check", "close"), calls)
+            assertNull(controller.ui.value.localPort)
+            assertNull(storage.load())
+            assertTrue(controller.attempt(latest, true) is RemoteAttemptResult.Success)
+            assertEquals(listOf("ssh", "check", "close", "install", "http"), calls)
+            assertEquals(latest, storage.load())
+            controller.disconnectNow()
+        } finally { scope.cancel() }
+    }
+
+    @Test fun progressAcceptsSplitPhasesButRejectsUntrustedTextAndDuplicates() {
+        val reply = ManagedRemote.LimitedResponse()
+        val stages = mutableListOf<RemoteConnectionStage>()
+        reply.write("STEP resol".toByteArray())
+        reply.progress { stages += it }
+        assertTrue(stages.isEmpty())
+        reply.write("ve\nSTEP install\nSTEP start\nREADY ${"a".repeat(32)} 3000 synthetic\n".toByteArray())
+        reply.progress { stages += it }
+        reply.progress { stages += it }
+        assertEquals(listOf(RemoteConnectionStage.MANAGED_RESOLVE, RemoteConnectionStage.MANAGED_INSTALL,
+            RemoteConnectionStage.MANAGED_START), stages)
+        assertEquals(3000, ManagedDshProtocol.ready(reply.line()).remotePort)
+        for (message in listOf("STEP untrusted\n", "STEP install\nSTEP install\n", "STEP start\nSTEP resolve\n")) {
+            val invalid = ManagedRemote.LimitedResponse()
+            invalid.write(message.toByteArray())
+            val error = runCatching { invalid.progress {} }.exceptionOrNull()
+            assertTrue(error is RemoteHostFailure)
+            assertFalse(error.toString().contains("untrusted"))
+        }
+        val failure = RemoteConnectionErrors.from(ManagedDshProtocol.failure("ERROR install"),
+            RemoteConnectionStage.MANAGED_INSTALL)
+        assertTrue(failure.retryable)
+        assertEquals(RemoteConnectionStage.MANAGED_INSTALL, failure.stage)
+    }
 }

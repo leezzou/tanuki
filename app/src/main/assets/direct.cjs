@@ -185,7 +185,31 @@ function modulePath(value) {
   return value.startsWith('/') ? mapped(value) : value;
 }
 const createRequire = Module.createRequire;
-Module.createRequire = filename => createRequire(modulePath(filename));
+// DSH 会从空的配置目录查找内置预设的清单。Direct 的 Node 不使用客体的全局搜索路径。
+// 只在当前 DSH 入口下解析缺失的官方清单，不给工作区、CLI 或外部进程增加 NODE_PATH。
+const engine = process.argv[1];
+const fromEngine = engine && /^\/opt\/engines\/[^/]+\/node_modules\/@deepseek-ai\/dsh\/lib\/bin\.js$/.test(guest(engine))
+  ? createRequire(mapped(engine)) : null;
+Module.createRequire = filename => {
+  const location = modulePath(filename);
+  const local = createRequire(location);
+  if (!fromEngine || !process.env.DSH_HOME) return local;
+  const directory = guest(location.startsWith('file:') ? fileURLToPath(location) : location);
+  if (!inside(directory, process.env.DSH_HOME + '/profiles')) return local;
+  const resolve = local.resolve;
+  local.resolve = function(name, options) {
+    try { return resolve(name, options); }
+    catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND' || options !== undefined ||
+          !/^@deepseek-ai\/dsh-[a-z0-9-]+\/package\.json$/.test(name)) throw error;
+      const found = checked(fromEngine.resolve(name));
+      if (!inside(native.realpath(found), path.resolve(path.dirname(engine), '../../..'))) denied();
+      return found;
+    }
+  };
+  local.resolve.paths = resolve.paths;
+  return local;
+};
 Module.registerHooks({
   resolve(specifier, context, nextResolve) {
     const result = nextResolve(modulePath(specifier), context);

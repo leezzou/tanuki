@@ -4,6 +4,11 @@ import com.tanuki.runtime.EngineLaunchMode
 import com.tanuki.runtime.EngineLaunchPlan
 import com.tanuki.runtime.LaunchEnvironment
 import com.tanuki.runtime.permitEngineRetry
+import com.tanuki.runtime.verifiedAgentMode
+import com.tanuki.runtime.requireUbuntuSpace
+import com.tanuki.runtime.EngineProbeCleanupFailure
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
@@ -20,6 +25,15 @@ class EngineLaunchTest {
     private val args = listOf(node, "/opt/engines/1.2.3/dsh.js", "web")
     private fun plan(mode: EngineLaunchMode, binds: List<String> = bindings) = EngineLaunchPlan.create(
         mode, "/native", base, root, workspace, binds, environment, args)
+
+    @Test fun verifiedUbuntuCanLaunchBelowFreshInstallThresholdButKeepsDiskReserve() {
+        val mib = 1024L * 1024
+        requireUbuntuSpace(1200 * mib, verified = true)
+        assertThrows(IllegalStateException::class.java) { requireUbuntuSpace(64 * mib, verified = true) }
+        assertThrows(IllegalStateException::class.java) { requireUbuntuSpace(-1, verified = true) }
+        assertThrows(IllegalStateException::class.java) { requireUbuntuSpace(1536 * mib - 1, verified = false) }
+        requireUbuntuSpace(1536 * mib, verified = false)
+    }
 
     @Test fun legacyKeepsWorkingDirectoryBindsAndEnv() {
         val plan = plan(EngineLaunchMode.PROOT)
@@ -61,6 +75,11 @@ class EngineLaunchTest {
         assertEquals("/native/libproot.so", config.getJSONArray("proot").getString(0))
         assertEquals("192.0.2.1", config.getJSONArray("dns").getString(0))
         assertEquals(listOf("-e", "probe"), direct(listOf(node, "-e", "probe")).command.takeLast(2))
+        val bridge = listOf(node, "-e", "bridge", "--", "CODEX")
+        assertEquals(bridge.drop(1), direct(bridge).command.takeLast(4))
+        for (invalid in listOf(bridge + "extra", bridge.dropLast(1) + "malformed", bridge.dropLast(2) + listOf("--inspect", "PI"))) {
+            assertThrows(IllegalArgumentException::class.java) { direct(invalid) }
+        }
         assertThrows(IllegalArgumentException::class.java) { direct(args + "--inspect") }
         assertThrows(IllegalArgumentException::class.java) { direct(args, mounts + listOf("-b", "/sdcard")) }
         assertThrows(IllegalArgumentException::class.java) { direct(args, mounts + listOf("-b", "/private/../bad:/tmp")) }
@@ -75,6 +94,22 @@ class EngineLaunchTest {
                 listOf("-b", "/private/" + "a".repeat(247) + ":/tmp"), listOf("-b", "/private/tmp:/" + "界".repeat(85)))) {
             assertThrows(IllegalArgumentException::class.java) { plan(EngineLaunchMode.TAWCROOT, invalid) }
         }
+    }
+
+    @Test fun bridgeOnlyFallsBackBeforeOpeningAndAfterCleanup() = runBlocking {
+        val fallback = EngineLaunchMode.PROOT
+        var checks = 0
+        assertEquals(fallback, verifiedAgentMode(fallback, null) { checks++; true })
+        for (mode in listOf(EngineLaunchMode.TAWCROOT, EngineLaunchMode.DIRECT)) {
+            assertEquals(fallback, verifiedAgentMode(mode, "受限") { checks++; true })
+            assertEquals(mode, verifiedAgentMode(mode, null) { true })
+            assertEquals(fallback, verifiedAgentMode(mode, null) { false })
+            assertEquals(fallback, verifiedAgentMode(mode, null) { error("无法启动") })
+            for (error in listOf(CancellationException(), EngineProbeCleanupFailure(Exception()))) {
+                assertSame(error, runCatching { verifiedAgentMode(mode, null) { throw error } }.exceptionOrNull())
+            }
+        }
+        assertEquals(0, checks)
     }
 
     @Test fun accelerationRequiresPlatformSupportAndRespectForTarget() {

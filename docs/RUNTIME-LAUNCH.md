@@ -1,27 +1,39 @@
 # 本机 Ubuntu 启动方式
 
-设置中的“本机启动方式”只作用于下一次手动启动本机 DSH。默认使用 tawcroot，Direct 可选。系统不支持或自检失败时自动回退到 PRoot。已有 Ubuntu ARM64、Node.js、DSH、工作区与用户配置继续原位使用。切换方式无需重装。远程主机的启动方式由远端管理，本设置不影响 SSH 或远程服务。
+设置中的“本机启动方式”作用于下一次手动启动本机 DSH 和新建的本机 CLI 聊天桥。默认使用 tawcroot，Direct 可选。系统不支持或自检失败时自动回退到 PRoot。已有 Ubuntu ARM64、Node.js、DSH、工作区与用户配置继续原位使用。切换方式无需重装。远程主机的启动方式由远端管理，本设置不影响 SSH 或远程服务。
 
 | 方式 | 启动路径 | 可用条件 |
 | --- | --- | --- |
-| PRoot | 原生 supervisor → PRoot → 客体 env → Node.js | 兼容与自动回退路径。安装、维护、安全模式、自动恢复、还原后的首次核验及独立 CLI 进程都使用它 |
+| PRoot | 原生 supervisor → PRoot → 客体 env → Node.js | 兼容与自动回退路径。安装、维护、安全模式、自动恢复、还原后的首次核验、CLI 安装检查与交互登录都使用它 |
 | tawcroot | supervisor → 静态 ARM64 tawcroot → 客体 env → Node.js | 默认方式，要求 Android 10 及以上，内核、系统策略和客体组件须通过实机自检 |
 | Direct | supervisor → Android 兼容的 glibc 加载器 → Node.js + Direct 适配层 | 主进程直接运行，外部命令与终端由 PRoot 运行 |
 
 从 0.1.23 起，GitHub 侧载包按用户选择使用 targetSdk 28。Android 10 及以上对 target 29 及以上应用[限制从应用数据目录执行文件](https://developer.android.com/about/versions/10/behavior-changes-10#execute-permission)。降低目标版本不保证所有厂商固件允许这种启动方式，也不适合按当前 Google Play 新应用要求提交。最低 Android 8.0，编译 SDK 36。不申请 Root，不修改系统策略或 Ubuntu 原有库。
 
-[DirectEngine](../app/src/main/kotlin/com/tanuki/runtime/DirectEngine.kt) 从 APK 向私有目录准备独立的 ARM64 运行库，使用 [direct.cjs](../app/src/main/assets/direct.cjs) 映射工作目录、模块、文件、SQLite、DNS、工作线程和子进程。直接调用系统接口的第三方原生插件可能不兼容。构建脚本 [build-direct.py](../runtime/build-direct.py) 固定 glibc 2.44-0 二进制归档和八个文件的校验值。许可见 [licenses/direct](../licenses/direct)，原生附件的 `direct/` 目录含对应源码及构建材料。
+[DirectEngine](../app/src/main/kotlin/com/tanuki/runtime/DirectEngine.kt) 从 APK 向私有目录准备独立的 ARM64 运行库，使用 [direct.cjs](../app/src/main/assets/direct.cjs) 映射工作目录、模块、文件、SQLite、DNS、工作线程和子进程。对于官方 DSH 从空白配置目录查找内置预设清单的请求，只有当前配置目录原本找不到清单时，才从该版本引擎查找。工作区、官方 CLI 和显式的模块路径不受影响。直接调用系统接口的第三方原生插件可能不兼容。构建脚本 [build-direct.py](../runtime/build-direct.py) 固定 glibc 2.44-0 二进制归档和八个文件的校验值。许可见 [licenses/direct](../licenses/direct)，原生附件的 `direct/` 目录含对应源码及构建材料。
 
 ## 自检和回退
 
 1. `EngineLaunchPreferences` 只持久化所选值。没有偏好或值无法识别时使用 tawcroot。用户已选的 Direct、PRoot 继续生效。设置页显示最近一次启动结果，诊断驻留内存。
-2. `Launcher.probeEngine` 用所选路径启动固定 Node.js 自检，核对工作目录、数据目录、组件与受控手机文件工具入口，并运行一次 `/bin/sh` 子进程。12 秒超时。自检不启动 DSH、不连接模型。
+2. `Launcher.probeEngine` 用所选路径启动固定 Node.js 自检，核对工作目录、数据目录、组件与受控手机文件工具入口，并运行一次 `/bin/sh` 子进程。DSH 还会在数据卷的独立空目录里提交一份临时记录，检查同名冲突时两份内容都保持不变，随后清理。12 秒超时。自检不启动 DSH、不连接模型。
 3. 自检通过后使用同一方式启动本机 DSH，仍要求官方就绪信息和本机 HTTP 检查通过。首次发布端点前失败且该次启动仍有效时，先停止旧进程、等输出收集结束，再检查一次代次和端点，最多改用一次 PRoot。用户停止、启动被取代、旧进程清理失败或已发布端点时不自动重放。
 4. 回退不重写偏好。设备长期不兼容时，将偏好改回 PRoot 可省去下次探测。自检只覆盖启动依赖，个别插件或系统调用仍可能在运行时失败。
 
+首次解包 Ubuntu 或恢复未完成的基础安装要求至少 1.5 GiB 空间。复用已核验的 Ubuntu 时检查版本标记和 64 MiB 工作区保留空间。新下载与安装的组件仍执行自己的容量校验。
+
 三条路径都由应用私有 supervisor 创建会话。宿主不把共享存储映射为工作区，不切换 DSH 审批策略。tawcroot 对工具、Node 和引擎目录使用只读绑定，由 `TawcDevices` 准备必要设备入口，`/dev/shm` 使用同一应用专用共享内存目录。PRoot、tawcroot 和 Direct 都不提供对恶意代码的安全隔离。只运行可信的组件与插件。
 
-## 独立本机 官方 CLI
+## 首次会话写入
+
+Android 有时拒绝在应用私有目录建立硬链接。官方 JSONL 后端在首次写入时将同步好的临时文件链接到最终文件名，失败会使请求在到达模型之前结束。豆芽仅对本机 DSH 启用 [会话提交适配](../app/src/main/assets/dsh-startup/session-publish.cjs)。它识别 DSH_HOME 下 sessions 的同目录日志及迁移临时名，拒绝通过符号链接提交。普通文件操作、其他 Agent、SSH、DSH Remote、官方 npm 文件均不修改。
+
+[ARM64 扩展](../app/src/main/cpp/session_publish.c) 在同一个已打开的目录中用 [renameat2 的 RENAME_NOREPLACE](https://man7.org/linux/man-pages/man2/rename.2.html) 提交。冲突时返回 EEXIST，不复制半份内容，不覆盖既有日志。DSH 继续负责同步目录与清理冗余临时名。最终文件为普通文件，切换引擎时无需转换。原生扩展与路径缓存分别启停，启动缓存超时不影响稍后首发。只对上游当前命名规则作适配，更新 DSH 后需重跑首发与回读。
+
+Gradle 任务 buildSessionRuntime 用 NDK Clang 构建独立的 Node-API 模块，随 APK 资源一起打包，不从网络另取二进制。运行 `node --test scripts/test-session-publish.mjs` 可检查匹配范围、同名冲突和符号链接拒绝。安卓仪器测试另行验证真正的扩展。
+
+## 本机官方 CLI
+
+[Launcher.spawnSelectedAgent](../app/src/main/kotlin/com/tanuki/runtime/Launcher.kt) 只让聊天桥跟随启动偏好。tawcroot 和 Direct 先以 CLI 的独立数据目录核对工作区、子进程和环境隔离，探测失败时在传入用户内容之前改用 PRoot。Direct 直接运行 Node.js 桥，外部的官方程序由其子进程适配层运行。安装、登录与维护仍用 PRoot。已经交给程序的消息不自动重发。
 
 `RuntimeManager.openLocalAgent` 只接受 `AgentProgram` 中的完整固定参数列表。可在「选择 Agent」中安装八款官方 CLI，或自行在 Ubuntu 的 PATH 中准备命令。程序通过原始 stdin/stdout 管道交换消息，不经过 shell。工作目录为 `/workspaces`，复用用户 HOME，另用独立的 `/dsh-data`，不挂载浏览器或手机文件工具。适配器仍可访问工作区与同一 HOME，仅安装可信软件。
 

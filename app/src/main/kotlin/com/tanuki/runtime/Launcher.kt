@@ -153,15 +153,34 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             } finally { if(interrupted)Thread.currentThread().interrupt() }
         }
     }
+    /** 只在尚未打开对话桥以前检查兼容性。收到任何用户输入后都不能自动重启 CLI。 */
+    internal suspend fun spawnSelectedAgent(
+        args: List<String>, setup: AgentSetupRequest?,
+        preferred: EngineLaunchMode = EngineLaunchPreferences.read(context),
+        report: (EngineLaunchMode) -> Unit = {}
+    ): LocalAgentChild {
+        if (setup?.chatBridge != true || preferred == EngineLaunchMode.PROOT) return spawnAgent(args, setup)
+        val mode = verifiedAgentMode(preferred, EngineLaunchPreferences.restriction(context, preferred)) {
+            probeEngine(preferred, cli = true)
+        }
+        currentCoroutineContext().ensureActive()
+        if (mode == EngineLaunchMode.PROOT) log.append("${preferred.title} 未通过 CLI 兼容性检查，本次对话使用 PRoot")
+        report(mode)
+        return spawnAgent(args, setup, mode)
+    }
+
     /** 仅由 RuntimeManager 持有本机租约后调用。CLI 原始管道不进入 DSH 日志收集器。 */
-    internal fun spawnAgent(program: List<String>, setup: AgentSetupRequest? = null): LocalAgentChild {
+    internal fun spawnAgent(
+        program: List<String>, setup: AgentSetupRequest? = null, mode: EngineLaunchMode = EngineLaunchMode.PROOT
+    ): LocalAgentChild {
+        check(mode == EngineLaunchMode.PROOT || setup?.chatBridge == true)
         val args = AgentProcess.checked(program)
         val data = File(paths.runtime, "cli-data")
         check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "Agent 数据目录被重定向" }
         val target = AgentProgram.entries.single { it.argv == args }
         require(setup == null || setup.program == target)
         val child = startProcess(paths.root, setup?.localArgs() ?: args, paths.home, data,
-            paths.workspaces, paths.engines, null, false, null, null, EngineLaunchMode.PROOT, true,
+            paths.workspaces, paths.engines, null, false, null, null, mode, true,
             if (setup == null) target else null)
         return LocalAgentChild(child.process, child::stop) {
             val registered = CountDownLatch(1)
@@ -238,7 +257,8 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             }.getOrElse { emptyList() }
         } else emptyList()
         // 只有绑定成功才注入 --require 和受控配置；准备失败时保持原生 node 启动参数与环境边界。
-        val startupEnvironment = if (startupBinding.isNotEmpty()) startupConfig?.environment().orEmpty() else emptyList()
+        val startupEnvironment = if (startupBinding.isNotEmpty())
+            startupConfig?.environment().orEmpty() + "TANUKI_DSH_SESSION_LOG=1" else emptyList()
         val effectiveArgs = if (startupBinding.isNotEmpty() && args.firstOrNull()?.endsWith("/node") == true) {
             listOf(args.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + args.drop(1)
         } else args
@@ -258,9 +278,13 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4", "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
         if (launchMode != EngineLaunchMode.PROOT) {
+            val regular = !agent && dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty()
+            val bridge = agent && dshHome == File(paths.runtime, "cli-data") && !phoneFiles &&
+                !java.nio.file.Files.isSymbolicLink(dshHome.toPath()) && browserBinding.isEmpty() &&
+                phoneBinding.isEmpty() && startupBinding.isEmpty() && args.getOrNull(1) == "-e"
             check(root == paths.root && workspace == paths.workspaces && home == paths.home &&
-                dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty() && engineHome == paths.engines &&
-                nodeHome == null && args.firstOrNull() == "/opt/node/bin/node") { "仅正常模式的本机助手可使用加速方式" }
+                (regular || bridge) && engineHome == paths.engines && nodeHome == null &&
+                args.firstOrNull() == "/opt/node/bin/node") { "仅正常模式的本机助手可使用加速方式" }
             check(EngineLaunchPreferences.restriction(context, launchMode) == null) { "当前系统不支持所选启动方式" }
             if (launchMode == EngineLaunchMode.TAWCROOT) TawcDevices.prepare(paths.base)
         }
@@ -277,16 +301,41 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                 put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
             }
         }
-        if (agent) return Child(spawn(pb), log, "CLI")
+        if (agent) return Child(spawn(pb), log, "CLI", launchMode)
         log.append("launch $effectiveArgs root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
         return Child(spawn(pb), log, effectiveArgs.firstOrNull() ?: "child", launchMode)
     }
     /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
-    internal suspend fun probeEngine(mode: EngineLaunchMode): Boolean {
+    internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false): Boolean {
+        val checkTools = if (cli) "if (process.env.TANUKI_PHONE_FILES) process.exit(5)"
+            else "fs.accessSync('/opt/tanuki-phone/tanuki-phone.mjs', fs.constants.R_OK)"
+        val checkSession = if (cli) "" else """
+            // 使用一次性目录复现 DSH 首次提交和并发冲突，不枚举或更改已有会话。
+            const home = fs.mkdtempSync('/dsh-data/.douya-test-')
+            process.env.DSH_HOME = home
+            try {
+                const parent = home + '/sessions/project/session'
+                fs.mkdirSync(parent, {recursive: true, mode: 0o700})
+                const dest = parent + '/session.v1.jsonl'
+                const tmp = dest + '.0123456789ab.tmp'
+                const link = (await import('node:fs/promises')).link
+                fs.writeFileSync(tmp, 'first', {flag: 'wx', mode: 0o600})
+                await link(tmp, dest)
+                fs.rmSync(tmp, {force: true})
+                if (!fs.lstatSync(dest).isFile()) throw Error('log type')
+                fs.writeFileSync(tmp, 'second', {flag: 'wx', mode: 0o600})
+                try { await link(tmp, dest); throw Error('collision') }
+                catch (e) { if (e.code !== 'EEXIST') throw e }
+                if (fs.readFileSync(dest, 'utf8') !== 'first' || fs.readFileSync(tmp, 'utf8') !== 'second')
+                    throw Error('log changed')
+            } finally { fs.rmSync(home, {recursive: true, force: true}) }
+        """.trimIndent()
         val program = """
+            ;(async () => {
             const fs = require('node:fs')
             if (process.cwd() !== '/workspaces' || process.env.DSH_HOME !== '/dsh-data') process.exit(2)
-            for (const path of ['/home/tanuki', '/dsh-data', '/opt/engines', '/opt/tanuki-phone/tanuki-phone.mjs'])
+            $checkTools
+            for (const path of ['/home/tanuki', '/dsh-data', '/opt/engines'])
                 fs.accessSync(path, fs.constants.R_OK)
             const dir = fs.mkdtempSync('/dev/shm/douya-')
             try {
@@ -299,10 +348,19 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                     ['-c', 'test -d /workspaces && test -c /dev/null && cat "$1"', 'probe', sample], {timeout: 5000})
                 if (sh.status !== 0 || sh.stdout?.toString() !== bytes.toString('hex')) process.exitCode = 3
             } finally { fs.rmSync(dir, {recursive: true, force: true}) }
+            $checkSession
             process.stdout.write('TANUKI_ENGINE_OK')
+            })().catch(() => { process.exitCode = 6 })
         """.trimIndent()
-        val probe = start(paths.root, listOf("/opt/node/bin/node", "-e", program),
-            phoneFiles = true, launchMode = mode)
+        val args = listOf("/opt/node/bin/node", "-e", program)
+        val probe = if (cli) {
+            val data = File(paths.runtime, "cli-data")
+            check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
+            startProcess(paths.root, args, paths.home, data, paths.workspaces, paths.engines, null,
+                false, null, null, mode, true)
+        } else start(paths.root, args, phoneFiles = true, launchMode = mode,
+            startupTools = DshStartup.prepare(context, paths) ?: return false,
+            startupConfig = DshStartupConfig(enabled = false))
         return try {
             val result = withCommandDeadline(12_000) { collect(probe) }
             result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"

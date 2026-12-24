@@ -191,6 +191,35 @@ class DshNativeControllerTest {
         controller.close()
     }
 
+    @Test fun firstTurnReadsOfficialTitleAndRetainsHistoryWithoutSwitchingOnMissingRows() = runBlocking {
+        val events = kotlinx.coroutines.channels.Channel<DshLiveEvent>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val original = session("A").copy(title = "新对话", blank = true)
+        var rows = listOf(original)
+        val source = object : DshChatSource by FakeSource(rows) {
+            override suspend fun sessions() = Result.success(rows)
+            override fun live(sessionId: String) = kotlinx.coroutines.flow.flow {
+                emit(DshLiveEvent.Connected)
+                for (event in events) emit(event)
+            }
+        }
+        val controller = controller(source)
+        try {
+            controller.refresh()
+            awaitState(controller) { it.live && !it.loading }
+            rows = listOf(session("B"))
+            events.send(DshLiveEvent.Running(true))
+            events.send(DshLiveEvent.Running(false))
+            assertEquals("A", controller.state.value.selectedId)
+            rows = listOf(original.copy(title = "已保存的标题", blank = false))
+            events.send(DshLiveEvent.Running(true))
+            events.send(DshLiveEvent.Running(false))
+            val state = awaitState(controller) { it.selectedSession?.displayTitle == "已保存的标题" }
+            assertEquals("A", state.selectedId)
+            assertEquals(listOf("message-A"), state.messages.map { it.text })
+            assertTrue(state.live)
+        } finally { controller.close(); events.close() }
+    }
+
     @Test fun terminalFailureRestoresFollowEvenWhileFlowIsStillOpen() = runBlocking {
         val events = kotlinx.coroutines.channels.Channel<DshLiveEvent>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         var starts = 0

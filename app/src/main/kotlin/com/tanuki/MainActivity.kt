@@ -641,7 +641,7 @@ class MainActivity : ComponentActivity() {
                     nativeDshPage = { modifier, navigate ->
                         ChatSurface(
                             this@MainActivity, nativeClient, nativeController, nativeComposer,
-                            approvalController, agents, modifier,
+                            approvalController, agents, modifier, forwardIme = true,
                             host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
                             online = endpointReady, sshOnly = sshOnly,
                             installed = s.environment == EnvironmentState.READY, busy = s.operationActive, agentReady = agentReady,

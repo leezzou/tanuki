@@ -375,6 +375,7 @@ private fun RemoteHostSettingsContent(
                 Text(
                     when {
                         profile.config.sshOnly -> "将通过 SSH 连接“${profile.name}”，仅使用电脑上的外部 Agent。要使用手机上的 DSH，请先断开连接。"
+                        profile.config.installLatest -> "连接“${profile.name}”并复用托管 DSH。若未运行，将在电脑的用户目录准备最新版并启动。"
                         profile.config.managed -> "将在“${profile.name}”启动或复用托管 DSH。断开后服务继续运行，可在远程主机页手动停止。"
                         else -> "将切换到“${profile.name}”上的 DSH。本地运行时继续在后台运行，远程连接失败会自动回退本地。"
                     }
@@ -539,11 +540,16 @@ private fun LanHostRow(host: LanDiscoveredHost, enabled: Boolean, onClick: () ->
 /** 扫码/粘贴与手动填写；与局域网列表并列，作为网络不支持发现时的稳定入口。 */
 @Composable
 private fun ConnectionActions(enabled: Boolean, onUseQr: () -> Unit, onPaste: () -> Unit, onUseManual: () -> Unit) {
+    val context = LocalContext.current
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp)) {
+            ActionRow("DSH Remote", "扫码配对电脑 · 无需公网 IP", enabled = enabled, onClick = {
+                context.startActivity(android.content.Intent(context, com.tanuki.relay.RelayActivity::class.java))
+            })
+            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow(LanDiscoveryCopy.USE_MANUAL, "SSH · 已有服务或自动托管", enabled = enabled, onClick = onUseManual)
             androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("扫码连接", enabled = enabled, onClick = onUseQr)
+            ActionRow("扫码连接", "SSH 配对码", enabled = enabled, onClick = onUseQr)
             androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("粘贴配对链接", enabled = enabled, onClick = onPaste)
         }
@@ -648,17 +654,22 @@ private fun StatusCard(
             if (model.remoteBusy && model.remoteStage != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Text("正在${model.remoteStage.label}…", style = MaterialTheme.typography.bodySmall)
+                    if (model.remoteAttemptConfig?.installLatest == true) {
+                        ManagedProgress(model.remoteStage.label)
+                    } else {
+                        Text("正在${model.remoteStage.label}…", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
-            if (model.remoteMessage.isNotBlank()) {
+            if (model.remoteMessage.isNotBlank() && !(model.remoteBusy && model.remoteAttemptConfig?.installLatest == true)) {
                 Text(model.remoteMessage, style = MaterialTheme.typography.bodySmall)
             }
             if (model.remoteFailure != null) {
                 FailurePanel(
                     info = model.remoteFailure,
                     onRetry = if (model.remoteFailure.retryable) onRetry else null,
-                    onEdit = onEditFailed
+                    onEdit = onEditFailed,
+                    retryLabel = if (model.remoteAttemptConfig?.installLatest == true) "连接并准备最新版" else "重试"
                 )
             } else if (model.remoteError.isNotBlank()) {
                 SelectionContainer {
@@ -674,7 +685,7 @@ private fun StatusCard(
                 OutlinedButton(
                     onClick = onConnectSaved,
                     enabled = !model.remoteBusy && !status.sshConnected
-                ) { Text("连接当前配置") }
+                ) { Text(if (saved.installLatest) "连接并准备最新版" else "连接当前配置") }
             }
             if (status.sshConnected || status.phase == RemotePhase.CONNECTING) {
                 TextButton(onClick = { onEdit() }) { Text("查看/编辑当前配置") }
@@ -1026,6 +1037,7 @@ private fun RemoteWizardDialog(
                                 modifier = Modifier.weight(1f)
                             ) { Text(when {
                                 keyLoading -> "正在读取私钥…"
+                                state.draft.installLatest -> "检查 SSH 和安装环境"
                                 state.draft.managed -> "启动托管服务并测试"
                                 else -> "开始测试连接"
                             }) }
@@ -1284,7 +1296,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
         )
     }
     Text(
-        "用户名是远程电脑上的登录账号，可用 whoami 查看；不是 DSH 的显示名。",
+        "填写电脑的登录账号，可用 whoami 查看。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
@@ -1309,18 +1321,35 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
     }
     if (state.draft.sshOnly) {
         Text(
-            "只运行电脑上的外部 Agent，无需安装 DSH。请先在电脑上安装并登录所选 官方 CLI，确保 SSH 登录后可直接运行。测试只检查 SSH 认证。",
+            "通过 SSH 运行电脑上的 Agent CLI，测试只检查 SSH 认证。",
             style = MaterialTheme.typography.bodySmall
         )
         return
     }
     if (state.draft.managed) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = !state.draft.installLatest,
+                onClick = { session.machine.updateDraft { it.copy(installLatest = false) } },
+                label = { Text("使用已安装版本") }
+            )
+            FilterChip(
+                selected = state.draft.installLatest,
+                onClick = { session.machine.updateDraft { it.copy(installLatest = true) } },
+                label = { Text("自动安装最新版") }
+            )
+        }
         Text(
-            "测试或连接时，豆芽会通过 SSH 在电脑上启动或复用当前用户的托管 DSH。需要 macOS 或 Linux，且 SSH 环境中可运行 node 和 dsh。",
+            if (state.draft.installLatest) {
+                "测试只检查 SSH、Node.js 和 npm。连接时复用运行中的服务，首次启动或重启时从 npm 获取最新版。"
+            } else {
+                "测试和连接都会启动或复用电脑上的 DSH。SSH 环境需能运行 node 和 dsh。"
+            },
             style = MaterialTheme.typography.bodySmall
         )
         Text(
-            "服务仅监听电脑本机。断开或关闭向导后仍会继续运行，连接后可在当前主机状态中手动停止。",
+            if (state.draft.installLatest) "仅限 macOS 或 Linux。安装到 ~/.tanuki-remote，不影响全局版本。"
+            else "仅限 macOS 或 Linux。断开后服务继续运行，可在主机状态中手动停止。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1585,9 +1614,22 @@ private fun StepFingerprint(session: WizardSession, state: com.tanuki.runtime.Re
 }
 
 @Composable
+private fun ManagedProgress(label: String) {
+    val started = remember { android.os.SystemClock.elapsedRealtime() }
+    var seconds by remember { mutableStateOf(0L) }
+    LaunchedEffect(started) {
+        while (true) {
+            delay(1_000)
+            seconds = (android.os.SystemClock.elapsedRealtime() - started) / 1_000
+        }
+    }
+    Text("$label… · $seconds 秒", style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
 private fun StepTest(session: WizardSession, state: com.tanuki.runtime.RemoteWizardState) {
     Text(
-        "正在分阶段验证连接。每一阶段失败都会指出原因和下一步，不会只显示“连接失败”。",
+        if (state.draft.installLatest) "仅检查安装条件，不下载或启动 DSH。" else "连接检查",
         style = MaterialTheme.typography.bodyMedium
     )
     Surface(
@@ -1596,7 +1638,7 @@ private fun StepTest(session: WizardSession, state: com.tanuki.runtime.RemoteWiz
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            RemoteConnectionStage.forMode(state.draft.sshOnly).forEach { stage ->
+            RemoteConnectionStage.forMode(state.draft.sshOnly, state.draft.installLatest).forEach { stage ->
                 StageRow(stage, session.machine.stageStatus(stage))
             }
         }
@@ -1604,7 +1646,8 @@ private fun StepTest(session: WizardSession, state: com.tanuki.runtime.RemoteWiz
     if (state.busy) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            Text("正在测试，请稍候…", style = MaterialTheme.typography.bodySmall)
+            if (state.draft.installLatest) ManagedProgress("正在检查")
+            else Text("正在测试，请稍候…", style = MaterialTheme.typography.bodySmall)
         }
     }
     state.failure?.let { failure ->
@@ -1663,6 +1706,7 @@ private fun StepDone(
             Text("测试通过", style = MaterialTheme.typography.titleMedium)
             Text(
                 if (state.draft.sshOnly) "SSH 认证成功。新建对话时将启动所选 Agent。"
+                else if (state.draft.installLatest) "SSH、Node.js 和 npm 检查通过。尚未下载安装。"
                 else if (state.draft.managed) "托管 DSH 已就绪。关闭向导后仍会运行，连接后可手动停止。"
                 else "SSH 认证与远程 DSH 探测均成功。",
                 style = MaterialTheme.typography.bodySmall
@@ -1684,6 +1728,7 @@ private fun StepDone(
     )
     Text(
         if (state.draft.sshOnly) "保存并连接后，可在聊天页使用远程 Agent。断开后恢复本地 DSH。"
+        else if (state.draft.installLatest) "仅保存不会安装。连接时复用运行中的 DSH，下次启动时检查最新版。断开后服务继续运行。"
         else "保存并连接后切换到远程 DSH，本地运行时继续在后台运行。可在“我的连接”里编辑或删除。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1693,7 +1738,8 @@ private fun StepDone(
         FailurePanel(
             info = model.remoteFailure,
             onRetry = if (model.remoteFailure.retryable) onRetryConnect else null,
-            onEdit = onRetest
+            onEdit = onRetest,
+            retryLabel = if (state.draft.installLatest) "连接并准备最新版" else "重试"
         )
     }
     if (state.notice.isNotBlank()) {
@@ -1705,7 +1751,8 @@ private fun StepDone(
 private fun FailurePanel(
     info: RemoteFailureInfo,
     onRetry: (() -> Unit)?,
-    onEdit: (() -> Unit)?
+    onEdit: (() -> Unit)?,
+    retryLabel: String = "重试"
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -1720,7 +1767,7 @@ private fun FailurePanel(
             if ((info.retryable && onRetry != null) || onEdit != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (info.retryable && onRetry != null) {
-                        Button(onClick = onRetry) { Text("重试") }
+                        Button(onClick = onRetry) { Text(retryLabel) }
                     }
                     if (onEdit != null) {
                         TextButton(onClick = onEdit) { Text("返回修改") }
@@ -1871,6 +1918,7 @@ private fun SwitchRow(
 
 private fun RemoteHostConfig.serviceLabel() = when {
     sshOnly -> "仅 SSH · 远程 Agent"
+    installLatest -> "托管 DSH · 自动安装最新版"
     managed -> "自动托管 DSH"
     else -> "远程 DSH 127.0.0.1:$remoteDshPort"
 }

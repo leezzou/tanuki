@@ -72,9 +72,10 @@ internal class TerminalConnection(
     private val publish: suspend (Map<String, Any?>) -> Unit,
 ) {
     private val stream = UUID.randomUUID().toString()
-    private val pending = Channel<JSONObject>(capacity = 64)
+    private class Pending(val permit: Any, val command: JSONObject)
+    private val pending = Channel<Pending>(capacity = 64)
     private val acks = Channel<Long>(capacity = 1)
-    @Volatile private var writable = false
+    @Volatile private var permit: Any? = null
     @Volatile private var agentControlled = false
     @Volatile private var window = 0
     private var outputSequence: Long? = null
@@ -90,8 +91,15 @@ internal class TerminalConnection(
     fun resize(cols: Int, rows: Int) = enqueue(dimensions(cols, rows).put("type", "resize"))
 
     private fun enqueue(value: JSONObject) {
-        check(writable && valid())
-        if (!pending.trySend(value).isSuccess) throw IOException("终端输入队列已满")
+        val current = checkNotNull(permit)
+        check(valid())
+        if (!pending.trySend(Pending(current, value)).isSuccess) throw IOException("终端输入队列已满")
+    }
+
+    // 等待 ACK 时也可能经历只读和再次授权。旧输入和旧尺寸均不能跨越这条边界。
+    private fun revoke() {
+        permit = null
+        while (pending.tryReceive().isSuccess) { /* 清空队列，保留已经发出命令的 ACK */ }
     }
 
     suspend fun run(origin: String, cookie: String) = coroutineScope {
@@ -103,9 +111,10 @@ internal class TerminalConnection(
                 JSONObject().put("agentId", session).put("id", terminalId(id))))
             val writer = launch {
                 var sequence = 0L
-                for (command in pending) {
-                    if (!writable || !valid()) break
-                    val frame = DshMuxProtocol.itemFrame(stream, command.put("sequence", ++sequence))
+                for (entry in pending) {
+                    if (permit !== entry.permit) continue
+                    check(valid())
+                    val frame = DshMuxProtocol.itemFrame(stream, entry.command.put("sequence", ++sequence))
                     check(frame.toByteArray().size <= window)
                     socket.send(frame)
                     // 每次只交付一个命令，等 Host 确认才发送下一个，避免将键盘输入静默重放。
@@ -136,7 +145,7 @@ internal class TerminalConnection(
                 output.flush()
             }
         } finally {
-            writable = false
+            revoke()
             pending.cancel()
             acks.cancel()
             socket.close()
@@ -148,17 +157,19 @@ internal class TerminalConnection(
         check((outputSequence == null) == (type == "snapshot"))
         when (type) {
             "snapshot", "state" -> {
-                output.flush()
                 val rawInfo = frame.getJSONObject("info")
                 val info = terminalInfo(rawInfo)
                 check(info["id"] == id)
+                val writable = frame.getBoolean("writable") && info["state"] == "running"
+                if (!writable) revoke()
+                output.flush()
                 agentControlled = rawInfo.optString("control") == "agent"
                 val screen = if (type == "snapshot") {
                     outputSequence = frame.getLong("sequence")
                     window = frame.optJSONObject("inputWindow")?.optInt("maxBytes", 65536) ?: 65536
                     frame.getString("screen")
                 } else null
-                writable = frame.getBoolean("writable") && info["state"] == "running"
+                if (writable && permit == null) permit = Any()
                 publish(mapOf("type" to type, "info" to info, "screen" to screen, "writable" to writable))
             }
             "output" -> {
@@ -169,8 +180,8 @@ internal class TerminalConnection(
             }
             "ack" -> {
                 if (frame.has("refusal")) {
+                    revoke()
                     output.flush()
-                    writable = false
                     publish(mapOf("type" to "refused"))
                 }
                 check(acks.trySend(frame.getLong("sequence")).isSuccess)
