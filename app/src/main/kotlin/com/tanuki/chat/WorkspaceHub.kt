@@ -108,7 +108,9 @@ internal class WorkspaceHub(
     }
 
     private suspend fun selectionStatus(provider: String, model: String): DshModelStatus {
-        if (agents.remote || provider.isEmpty()) return DshModelStatus.READY
+        if (agents.remote) return DshModelStatus.READY
+        // 读取会话和默认模型成功后才判断未选，启动首帧和同步期间保留正常的连接流程。
+        if (provider.isBlank() || model.isBlank()) return DshModelStatus.UNSELECTED
         return withContext(agentStorageIo) {
             val profile = when {
                 provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(provider) ?: return@withContext DshModelStatus.READY
@@ -523,7 +525,7 @@ internal class WorkspaceHub(
                         row
                     }
                     if (prefs.getString("pendingModel", "") == id) prefs.edit().remove("pendingModel").apply()
-                    if (currentProvider == channelRoute(deleted)) showSelection()
+                    if (currentProvider == channelRoute(deleted)) showSelection(status = DshModelStatus.UNSELECTED)
                 } else {
                     if (call.method == "hubApplyDsh" && !agents.remote && runtime.state.value.remote.usingPhone) {
                         call.argument<String>("model")?.let { model ->

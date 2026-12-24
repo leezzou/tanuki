@@ -70,6 +70,15 @@ class ChatModel extends ChangeNotifier {
           id.isEmpty &&
               (has('serviceStarting') ||
                   (has('installed') && has('online') && has('loading'))));
+  bool get needsModel =>
+      has('modelBlocked') &&
+      id.isNotEmpty &&
+      has('online') &&
+      !has('cli') &&
+      !has('remote') &&
+      !has('relayOnly') &&
+      !has('serviceStarting') &&
+      !preparingDraft;
   final _longDrafts = <String, String>{};
   // 只保存本页最后一条尚未写入历史的普通提问。队列、插话、附件与命令由宿主管理。
   ({String prompt, int after})? _unconfirmed;
@@ -307,11 +316,21 @@ class ChatModel extends ChangeNotifier {
     await tryAction(method, args);
   }
 
+  void reportActionError(PlatformException error) {
+    // 渠道在提交途中失效时，宿主已通过 modelIssue 提供可操作的切换入口。
+    if (_disposed || (error.code == 'channel_unavailable' && id.isNotEmpty))
+      return;
+    message(error.message ?? '操作失败，请重试');
+  }
+
   Future<bool> tryAction(String method, Wire args) async {
     Wire? sent;
     try {
       if (method == 'send') {
-        if (tooLong || preparingDraft || (_preview != null && !has('running')))
+        if (tooLong ||
+            preparingDraft ||
+            needsModel ||
+            (_preview != null && !has('running')))
           return false;
         if (!has('cli')) {
           args = {
@@ -355,7 +374,7 @@ class ChatModel extends ChangeNotifier {
       if (method == 'closeAgent') _longDrafts.remove(args['target']);
       return true;
     } on PlatformException catch (e) {
-      if (!_disposed) message(e.message ?? '操作失败，请重试');
+      reportActionError(e);
     } on MissingPluginException {
       if (!_disposed) message('没有连接 Android 宿主');
     }

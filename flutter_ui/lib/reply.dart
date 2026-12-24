@@ -181,6 +181,10 @@ Future<void> _performReply(
   final id = chat.id;
   if (_ReplyFacts.forSeq(chat, seq) == null) return;
   if (method != 'shareReply') {
+    if (chat.needsModel) {
+      await showModelPicker(context, chat);
+      return;
+    }
     final retry = method == 'retryReply';
     final confirmed = await showDialog<bool>(
       context: context,
@@ -213,7 +217,7 @@ Future<void> _performReply(
     final notice = await chat.query(method, {'seq': seq});
     if (notice is String && notice.isNotEmpty) chat.message(notice);
   } on PlatformException catch (error) {
-    if (chat.id == id) chat.message(error.message ?? '操作失败，请重试');
+    if (chat.id == id) chat.reportActionError(error);
   } on MissingPluginException {
     if (chat.id == id) chat.message('没有连接 Android 宿主');
   }

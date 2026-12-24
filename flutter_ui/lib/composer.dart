@@ -294,6 +294,7 @@ class Composer extends StatelessWidget {
         chat.has('uploading') ||
         (chat.has('cli') && !chat.has('live'));
     final sending = chat.has('sending');
+    final chooseModel = hasText && !locked && chat.needsModel;
     final cli = chat.has('cli');
     final approval = chat.text('approval');
     final hints = chat.rows('hints');
@@ -309,6 +310,10 @@ class Composer extends StatelessWidget {
     );
     void send([bool steer = false]) {
       if (hasText && !locked && !(cli && busy)) {
+        if (chooseModel) {
+          open('model');
+          return;
+        }
         if (!steer && !busy) FocusManager.instance.primaryFocus?.unfocus();
         chat.action('send', {'text': chat.input.text, 'steer': steer});
       }
@@ -494,7 +499,7 @@ class Composer extends StatelessWidget {
                         ),
                       ),
                     Expanded(child: _ComposerModels(chat, open)),
-                    if (busy && !cli && hasText)
+                    if (busy && !cli && hasText && !chooseModel)
                       SizedBox(
                         width: actionWidth,
                         height: 42,
@@ -539,6 +544,8 @@ class Composer extends StatelessWidget {
                           ),
                           tooltip: waiting
                               ? '等待连接'
+                              : chooseModel
+                              ? '选择可用模型'
                               : hasText || sending
                               ? (busy && !cli ? '排队发送' : '发送')
                               : '语音通话',
@@ -561,12 +568,14 @@ class Composer extends StatelessWidget {
                                       ? Duration.zero
                                       : const Duration(milliseconds: 140),
                                   child: Icon(
-                                    !hasText
+                                    chooseModel
+                                        ? Icons.swap_horiz_rounded
+                                        : !hasText
                                         ? Icons.mic_none_rounded
                                         : busy && !cli
                                         ? Icons.playlist_add_rounded
                                         : Icons.arrow_upward_rounded,
-                                    key: ValueKey((hasText, busy)),
+                                    key: ValueKey((hasText, busy, chooseModel)),
                                   ),
                                 ),
                         ),
