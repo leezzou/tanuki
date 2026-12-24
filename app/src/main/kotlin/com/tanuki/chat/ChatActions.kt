@@ -198,6 +198,7 @@ internal class ChatActions(
             "hangup" -> voice.hangup()
             "mute" -> voice.mute()
             "interrupt" -> voice.interrupt()
+            "agentInventory" -> agents.refreshPrograms()
             "checkAgent", "installAgent" -> agents.prepare(AgentProgram.valueOf(str("program")), call.method == "installAgent")
             "agent" -> {
                 val program = str("program")
@@ -269,6 +270,7 @@ internal class ChatActions(
                     composer.send(if (call.argument<Boolean>("steer") == true) DshSendMode.STEER else DshSendMode.QUEUE)
                 }
             }
+            "trustGemini" -> agents.trustGemini(requireNotNull(agent), str("marker"))
             "stop" -> if (agent != null) agents.cancel(agent) else composer.requestStop()
             "refresh" -> when {
                 agent != null && !agent.live && !agent.loading -> agents.connect(agent)

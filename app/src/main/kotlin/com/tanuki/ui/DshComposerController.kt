@@ -31,6 +31,8 @@ import kotlinx.coroutines.withContext
 import java.util.TimeZone
 import java.util.UUID
 
+internal const val STALE_REPLY_NOTICE = "回复较久没有更新，可继续发送或结束本次回复"
+
 enum class DshAttachmentStatus { READY, UPLOADING, UPLOADED, FAILED }
 
 /** 投递模式直接对应官方 session/prompt，不把排队回执当成已执行。 */
@@ -173,6 +175,7 @@ class DshComposerController(
     private var stopJob: Job? = null
     private var stopTimeoutJob: Job? = null
     private var runningWatchdogJob: Job? = null
+    private var awaitingApproval = false
     /** 上传串行锁：取消后立即重启 worker 时，旧请求必须结束后新请求才能开始。 */
     private val uploadLock = Mutex()
 
@@ -180,6 +183,7 @@ class DshComposerController(
     fun setSession(sessionId: String?) {
         val normalized = sessionId?.takeIf { DshComposerProtocol.validSessionId(it) }
         if (normalized == _state.value.sessionId) return
+        awaitingApproval = false
         flushDraft()
         generation++
         draftJob?.cancel()
@@ -534,6 +538,7 @@ class DshComposerController(
                 state.copy(
                     generationRunning = true,
                     runStateStale = false,
+                    notice = state.notice.takeUnless { it == STALE_REPLY_NOTICE },
                     stopOutcome = if (state.stopOutcome == DshStopOutcome.STOPPED) null else state.stopOutcome
                 )
             }
@@ -550,7 +555,7 @@ class DshComposerController(
                     runStateStale = false,
                     stopping = false,
                     stopOutcome = if (awaitingStop) DshStopOutcome.STOPPED else state.stopOutcome,
-                    notice = if (awaitingStop) "已结束本次回复" else state.notice
+                    notice = if (awaitingStop) "已结束本次回复" else state.notice.takeUnless { it == STALE_REPLY_NOTICE }
                 )
             }
         }
@@ -641,12 +646,27 @@ class DshComposerController(
         }
     }
 
+    /** 等待用户选择不计入回复超时。审批变化不能充当官方运行回执，或改变已提交的停止请求。 */
+    fun setAwaitingApproval(sessionId: String, pending: Boolean) {
+        if (sessionId != _state.value.sessionId || awaitingApproval == pending) return
+        awaitingApproval = pending
+        if (pending) {
+            runningWatchdogJob?.cancel()
+            _state.update { state ->
+                state.copy(runStateStale = false, notice = state.notice.takeUnless { it == STALE_REPLY_NOTICE })
+            }
+        } else if (_state.value.generationRunning) {
+            scheduleRunningWatchdog()
+        }
+    }
+
     /**
      * 运行态兜底：一段时间内没有任何新的 running/stream 事件时，恢复发送入口。
      * 这避免页面忘记接线或 live 事件中断后，发送键被永久替换成停止键。
      */
     private fun scheduleRunningWatchdog() {
         runningWatchdogJob?.cancel()
+        if (awaitingApproval) return
         val sessionId = _state.value.sessionId ?: return
         val requestGeneration = generation
         val versionAtSchedule = officialStateVersion
@@ -654,11 +674,11 @@ class DshComposerController(
             delay(runningStaleTimeoutMillis.coerceAtLeast(1L))
             if (requestGeneration != generation || sessionId != _state.value.sessionId) return@launch
             _state.update { state ->
-                if (state.generationRunning && officialStateVersion == versionAtSchedule) {
+                if (!awaitingApproval && state.generationRunning && officialStateVersion == versionAtSchedule) {
                     // 只进入 UI 降级，不推测回合结束；停止入口和 requestStop 仍然可用。
                     state.copy(
                         runStateStale = true,
-                        notice = "回复较久没有更新，可继续发送或结束本次回复"
+                        notice = STALE_REPLY_NOTICE
                     )
                 } else state
             }

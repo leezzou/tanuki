@@ -242,6 +242,14 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         return openProgram(AgentProgram.entries.single { it.argv == args }, null)
     }
 
+    internal suspend fun openAgentInventory(connectionId: Int?): AgentPipe {
+        val request = withContext(Dispatchers.IO) { AgentSetupRequest.inventory(context) }
+        return agentAccess.open(connectionId, request.program, false) {
+            if (connectionId == null) localAgentPipe(request.program.argv, request)
+            else remoteHost.openAgentSetup(request, connectionId)
+        }
+    }
+
     internal suspend fun openAgentSetup(program: AgentProgram, install: Boolean, connectionId: Int?): AgentPipe {
         val setup = withContext(Dispatchers.IO) { AgentSetupRequest.load(context, program, install) }
         return agentAccess.open(connectionId, program, install) {

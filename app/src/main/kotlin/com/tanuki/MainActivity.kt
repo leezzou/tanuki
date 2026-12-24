@@ -52,6 +52,7 @@ import com.tanuki.ui.DshNativeController
 import com.tanuki.chat.AgentPool
 import com.tanuki.chat.WorkspaceHub
 import com.tanuki.chat.ChatSurface
+import com.tanuki.chat.rememberWorkbenchEngine
 import com.tanuki.ui.DshSessionManagerActivity
 import com.tanuki.ui.SharedPreferencesDshDraftStore
 import com.tanuki.ui.WorkspaceFilesPage
@@ -347,6 +348,7 @@ class MainActivity : ComponentActivity() {
                     provider
                 }
                 val nativeClient = remember(nativeEndpointProvider, agents) { DshNativeClient(endpointProvider = nativeEndpointProvider) }
+                val workbench = rememberWorkbenchEngine(this@MainActivity, agents, nativeClient)
                 var confirmation by remember { mutableStateOf<String?>(null) }
                 val prepareLocal: () -> Unit = prepare@ {
                     if (manager.hasActiveOperation || updates.hasActiveOperation || appUpdates.hasActiveOperation) return@prepare
@@ -641,7 +643,7 @@ class MainActivity : ComponentActivity() {
                     nativeDshPage = { modifier, navigate ->
                         ChatSurface(
                             this@MainActivity, nativeClient, nativeController, nativeComposer,
-                            approvalController, agents, modifier, forwardIme = true,
+                            approvalController, agents, modifier, forwardIme = true, retained = workbench,
                             host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
                             online = endpointReady, sshOnly = sshOnly,
                             installed = s.environment == EnvironmentState.READY, busy = s.operationActive, agentReady = agentReady,

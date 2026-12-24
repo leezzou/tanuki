@@ -1,5 +1,9 @@
 # 研发与发布历史事实
 
+## 2026-12-23 豆芽 0.1.22 原生工作台
+
+在 daff295f285f468043abb5d4f083714f335b39bb 上启用 Flutter 聊天、终端和团队入口，保留 Kotlin 的进程管理、文件与浏览器。第一轮修正 Flutter 资源构建依赖、静止会话首帧、主题、通话退场与跨会话发送状态，发布前加强了普通浏览标签与账号授权页面的隔离。[测试记录](TEST-REPORT.md)保留 Android 升级、开发签名、最终 APK 摘要、合成数据与未测项。测试只使用隔离临时数据盘，原 AVD 空间不足时未清理已有应用。该版本的 ACP 和网页配对已被官方 CLI 与原生远程配对取代。当前的权限、账号、语音和实机覆盖范围见[功能对照](FEATURE-STATUS.md)。
+
 ## 2026-12-23 首次 DSH Go 对比
 
 当时发布基线为 [Tanuki 0.1.21](https://github.com/leezzou/tanuki/releases/tag/v0.1.21) 的 daff295f285f468043abb5d4f083714f335b39bb 与 [DSH Go 2.3.2](https://github.com/ccch1mneyyy/dsh-Go/releases/tag/v2.3.2) 的 af72dd41cdfb04cf171a6bfc27803df6d30419fc。只对照源码和 GitHub API 发布信息，ARM64 完整包分别为 13,129,010 和 292,917,089 字节。前者按需下载环境、分开文件读写与浏览器授权，后者包含环境和会话终端、托管与插件市场。下载大小不能替代实测磁盘、功耗、后台稳定性和任务成功率。首装弱网恢复、真机和真实账号未验证。后续实测对照已移至[功能对照](FEATURE-STATUS.md)、[设计](DESIGN.md)和[测试记录](TEST-REPORT.md)。

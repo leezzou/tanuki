@@ -30,11 +30,14 @@ internal class CliSession(
         pipe.output.flush()
     }
     // 先在调用方排队，再切 IO 写管道。紧随发送的停止不能越过发送，也不能被当作空闲操作。
-    suspend fun prompt(text: String) = commands.withLock {
+    suspend fun prompt(text: String, trustWorkspace: Boolean = false) = commands.withLock {
+        require(!trustWorkspace || (!remote && program == AgentProgram.GEMINI))
         require(text.isNotBlank() && text.length <= 64000)
         check(ready && waiting.compareAndSet(false, true))
         try {
-            withContext(Dispatchers.IO) { write(JSONObject().put("type", "prompt").put("text", text)) }
+            val frame = JSONObject().put("type", "prompt").put("text", text)
+            if (trustWorkspace) frame.put("trustWorkspace", true)
+            withContext(Dispatchers.IO) { write(frame) }
         } catch (e: Exception) {
             withContext(NonCancellable + Dispatchers.IO) { close() }
             throw e
@@ -82,8 +85,20 @@ internal class CliSession(
                         "name" to frame.optString("name").take(80), "status" to frame.optString("status").take(24)))
                     "error", "done" -> {
                         waiting.set(false)
-                        emit(mapOf("type" to kind, "reason" to frame.optString("reason").take(24),
-                            "message" to "本轮未完成，请检查 ${program.title} 的登录、模型或网络"))
+                        val reason = frame.optString("reason")
+                        val gemini = program == AgentProgram.GEMINI && kind == "error"
+                        val request = gemini && !remote && reason == "workspaceTrust"
+                        val message = when {
+                            request -> "Gemini 需要确认本机工作区的信任设置"
+                            gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
+                                "请在${if (remote) "远程主机" else "本机"}终端运行 gemini，检查目录信任设置"
+                            else -> "本轮未完成，请检查 ${program.title} 的登录、模型或网络"
+                        }
+                        emit(mapOf("type" to kind, "reason" to when {
+                            request -> "workspaceTrust"
+                            reason == "cancelled" -> reason
+                            else -> ""
+                        }, "message" to message))
                     }
                     else -> throw Failure("CLI 消息格式无效")
                 }

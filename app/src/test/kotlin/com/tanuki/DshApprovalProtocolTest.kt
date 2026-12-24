@@ -20,6 +20,15 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 
 class DshApprovalProtocolTest {
+    @Test fun onlyExactPermissionFieldDescribesSandboxEscape() {
+        assertTrue(DshApprovalPresentation.requestsFullAccess("""{"sandbox_permissions":"danger-full-access"}"""))
+        assertTrue(DshApprovalPresentation.requestsFullAccess("""{"sandboxPermissions":"danger-full-access"}"""))
+        assertFalse(DshApprovalPresentation.requestsFullAccess("""{"command":"echo danger-full-access"}"""))
+        assertFalse(DshApprovalPresentation.requestsFullAccess("""{"sandbox_permissions":"read-only"}"""))
+        assertFalse(DshApprovalPresentation.requestsFullAccess("bad"))
+        assertFalse(DshApprovalPresentation.requestsFullAccess(null))
+    }
+
     @Test fun parsesReadyAndKeepsClientId() {
         val frame = DshApprovalProtocol.parseStreamItem(item(JSONObject()
             .put("type", "ready")

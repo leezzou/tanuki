@@ -16,7 +16,11 @@ class AgentSetupRequest private constructor(
     internal val chatBridge: Boolean get() = action.isEmpty() && !localOnly
 
     internal fun localArgs() = listOf("/opt/node/bin/node", "-e", source, "--") + arguments()
-    private fun arguments() = if (action.isEmpty()) listOf(program.name) else listOf(action, program.name)
+    private fun arguments() = when (action) {
+        "" -> listOf(program.name)
+        "INVENTORY" -> listOf(action)
+        else -> listOf(action, program.name)
+    }
 
     internal fun remoteCommand(): String {
         require(!localOnly)
@@ -42,6 +46,12 @@ class AgentSetupRequest private constructor(
             val check = load(context, AgentProgram.CODEX, false)
             val login = context.assets.open("cli/codex-login.cjs").bufferedReader().use { it.readText() }
             return AgentSetupRequest(AgentProgram.CODEX, "CHECK", check.source + "\n" + login, localOnly = true)
+        }
+
+        internal fun inventory(context: Context): AgentSetupRequest {
+            val source = context.assets.open("cli/setup.cjs").bufferedReader().use { it.readText() }
+            // 不将任何程序的私有目录加入 PATH。这里只使用公共的安装检查租约。
+            return AgentSetupRequest(AgentProgram.CUSTOM, "INVENTORY", source)
         }
 
         internal fun load(context: Context, program: AgentProgram, install: Boolean): AgentSetupRequest {

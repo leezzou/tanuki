@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.ContextThemeWrapper
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -54,6 +55,13 @@ import com.tanuki.ui.FileTransferOverlay
 import com.tanuki.ui.BrowserControlButton
 import com.tanuki.ui.BrowserControlUiState
 import com.tanuki.ui.TanukiTheme
+import com.tanuki.ui.design.TanukiDesignTheme
+import com.tanuki.ui.DshPendingApproval
+import com.tanuki.ui.DshApprovalSheet
+import com.tanuki.ui.DshApprovalState
+import com.tanuki.web.DshApprovalOutcome
+import com.tanuki.web.DshApprovalRequest
+import com.tanuki.web.DshApprovalRisk
 import com.tanuki.ui.TanukiUi
 import com.tanuki.ui.TanukiUiCallbacks
 import com.tanuki.ui.TanukiUiModel
@@ -82,6 +90,16 @@ class SetupPresentationTest {
     }
     private fun cleanup(activity: MainActivity) {
         cancelSourceTests(); runCatching { instrumentation.runOnMainSync { activity.finish() } }; SystemClock.sleep(200)
+    }
+
+    // 不定进度持续请求绘制，低帧率时消息队列可能一直不空闲。等待跨过完整的一帧，再按控件状态断言。
+    private fun awaitUiFrame() {
+        val drawn = CountDownLatch(1)
+        instrumentation.runOnMainSync {
+            val frames = Choreographer.getInstance()
+            frames.postFrameCallback { frames.postFrameCallback { drawn.countDown() } }
+        }
+        assertTrue("未收到界面刷新", drawn.await(8, TimeUnit.SECONDS))
     }
 
     private fun nodes(): List<AccessibilityNodeInfo> {
@@ -122,7 +140,7 @@ class SetupPresentationTest {
     private fun click(text: String) {
         find(text)
         repeat(8) {
-            instrumentation.waitForIdleSync()
+            awaitUiFrame()
             for (candidate in nodes().filter { matches(it, text) && it.isVisibleToUser }.asReversed()) {
                 var node: AccessibilityNodeInfo? = candidate
                 while (node != null && !node.isClickable) node = node.parent
@@ -140,6 +158,25 @@ class SetupPresentationTest {
         })
         error("Control did not accept click: $text")
     }
+    // Compose 将描述拆成只读叶节点，进度状态、按钮边界与操作留在父节点。抽屉标题不能当作按钮。
+    private fun progressNode(label: String = "操作进度"): AccessibilityNodeInfo {
+        var details = ""
+        repeat(50) {
+            val visible = nodes().filter { it.isVisibleToUser }
+            for (candidate in visible.filter { matches(it, label) }) {
+                var node: AccessibilityNodeInfo? = candidate
+                while (node != null) {
+                    if (node.stateDescription != null && (label != "操作进度" || node.isClickable)) return node
+                    node = node.parent
+                }
+            }
+            details = visible.filter { matches(it, label) || it.stateDescription != null || it.rangeInfo != null }
+                .take(12).joinToString { "${it.className}/${it.isClickable}/${it.stateDescription}/${it.rangeInfo?.current}" }
+            SystemClock.sleep(120)
+        }
+        throw AssertionError("未找到${label}的状态节点，实际 $details")
+    }
+
     private fun tap(text: String) = click(text)
 
     private fun fromChat(page: String) {
@@ -193,7 +230,7 @@ class SetupPresentationTest {
         instrumentation.runOnMainSync {
             activity.setContent {
                 CompositionLocalProvider(LocalConfiguration provides config, LocalDensity provides Density(density, fontScale)) {
-                    TanukiTheme { Surface(Modifier.fillMaxSize()) {
+                    TanukiDesignTheme(dark = night) { Surface(Modifier.fillMaxSize()) {
                         val cb = remember { callbacks(state, rec) }
                         TanukiUi(state.value, cb, filesPage = filesPage,
                             pendingPage = rec.pendingPage.value,
@@ -212,6 +249,7 @@ class SetupPresentationTest {
                                             TextButton(onClick = { go("files") }) { Text("文件") }
                                             TextButton(onClick = { go("openBrowser") }) { Text("浏览器") }
                                             TextButton(onClick = { go("settings") }) { Text("设置") }
+                                            TextButton(onClick = { go("appearance") }) { Text("外观入口") }
                                         }
                                     }
                                     TextButton(onClick = { rec.chatLabel.value = "合成会话乙" },
@@ -222,7 +260,7 @@ class SetupPresentationTest {
                 }
             }
         }
-        instrumentation.waitForIdleSync(); SystemClock.sleep(400)
+        awaitUiFrame(); SystemClock.sleep(400)
     }
 
     private fun callbacks(state: MutableState<TanukiUiModel>, rec: Recorder) = TanukiUiCallbacks(
@@ -317,13 +355,13 @@ class SetupPresentationTest {
                 x = from + (targetX - from) * step / 8f
                 inject(MotionEvent.ACTION_MOVE)
             }
-            instrumentation.waitForIdleSync(); SystemClock.sleep(200)
+            awaitUiFrame(); SystemClock.sleep(200)
         }
         fun finish(cancel: Boolean = false) {
             check(active)
             inject(if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP)
             active = false
-            instrumentation.waitForIdleSync(); SystemClock.sleep(700)
+            awaitUiFrame(); SystemClock.sleep(700)
         }
         override fun close() { if (active) finish(cancel = true) }
     }
@@ -436,7 +474,7 @@ class SetupPresentationTest {
             find("返回聊天")
             assertFalse(nodes().any { matches(it, "合成会话甲") && it.isVisibleToUser })
             instrumentation.runOnMainSync { state.value = state.value.copy(snapshot = runningSnapshot()) }
-            instrumentation.waitForIdleSync()
+            awaitUiFrame()
             find("合成会话甲")
             assertEquals("rendering running status cannot start twice", listOf("START"), rec.commands)
         } finally { cleanup(activity) }
@@ -456,11 +494,11 @@ class SetupPresentationTest {
             assertTrue("previewing guide steps must not install", rec.installs.isEmpty())
             assertTrue("previewing guide steps must not issue commands", rec.commands.isEmpty())
             tap("第 1 步，系统组件")
-            click("查看测速与下载源"); click("使用清华 TUNA"); find("手动优先：清华 TUNA")
+            click("查看下载源"); click("使用清华 TUNA"); find("优先使用：清华 TUNA")
             assertTrue(rec.sourceSelections.contains(RuntimeComponent.UBUNTU to "tuna"))
             assertEquals("tuna", state.value.components.ubuntuSource)
-            click("Ubuntu 镜像：Ubuntu Base 24.04.5 LTS"); click("Ubuntu Base 26.04.1 LTS")
-            find("Ubuntu 镜像：Ubuntu Base 26.04.1 LTS")
+            click("系统组件版本：Ubuntu Base 24.04.5 LTS"); click("Ubuntu Base 26.04.1 LTS")
+            find("系统组件版本：Ubuntu Base 26.04.1 LTS")
             assertTrue(rec.versionSelections.contains(RuntimeComponent.UBUNTU to "26.04.1"))
             assertEquals("26.04.1", state.value.components.selectedUbuntuVersion)
             val beforeDownload=state.value.snapshot
@@ -475,12 +513,12 @@ class SetupPresentationTest {
             light = run { SystemClock.sleep(300); screenshot("setup-guide-light-font130.png") }
             find("返回聊天")
             mount(activity, state, rec, night = true, fontScale = 1.3f)
-            find("手动优先：清华 TUNA"); find("Ubuntu 镜像：Ubuntu Base 26.04.1 LTS")
+            find("优先使用：清华 TUNA"); find("系统组件版本：Ubuntu Base 26.04.1 LTS")
             dark = run { SystemClock.sleep(300); screenshot("setup-guide-dark-font130.png") }
             assertEquals("local night override must not mutate device/app configuration",
                 originalNight, isNight(activity.resources.configuration))
             assertTrue("light and dark130% screenshots should differ", differ(light!!, dark!!))
-            click("查看测速与下载源"); click("恢复自动择优")
+            click("查看下载源"); click("自动选择")
             assertTrue("automatic selection can be restored",state.value.components.ubuntuAutomatic)
         } finally { light?.recycle(); dark?.recycle(); cleanup(activity) }
     }
@@ -503,13 +541,15 @@ class SetupPresentationTest {
                 Snapshot(update=UpdateState.TESTING,stage="检查 DSH 候选启动"))
             for (stage in stages) {
                 instrumentation.runOnMainSync { state.value=state.value.copy(snapshot=stage.copy(timing=OperationTiming(now-20_000,now))) }
-                val bounds=Rect().also(find("操作进度")::getBoundsInScreen)
-                assertTrue("进度入口必须在屏幕内且至少 48dp 高：${stage.stage}",
+                awaitUiFrame()
+                val bounds = Rect().also(progressNode()::getBoundsInScreen)
+                val frame = visibleFrame(activity)
+                assertTrue("进度入口须在可见区内且至少 48dp 高：${stage.stage} $bounds / $frame",
                     bounds.height() >= (48 * activity.resources.displayMetrics.density).toInt() &&
-                        bounds.top >= 0 && bounds.bottom <= activity.resources.displayMetrics.heightPixels)
-                // 细入口只显示短状态；原始阶段说明在抽屉里，点开才能确认文案没有丢。
+                        frame.contains(bounds))
+                // 检查运行环境时要覆盖上一阶段遗留的文案，其余阶段在详情里显示实际步骤。
                 click("操作进度")
-                find(stage.stage)
+                find(if (stage.environment == EnvironmentState.CHECKING) "正在检查运行环境" else stage.stage)
                 click("关闭进度详情")
             }
             fromChat("浏览器"); find("合成浏览器"); find("操作进度")
@@ -552,7 +592,7 @@ class SetupPresentationTest {
                         area.exactCenterX(), area.exactCenterY(), 0).apply { source = InputDevice.SOURCE_TOUCHSCREEN }
                     try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
                 }
-                instrumentation.waitForIdleSync(); SystemClock.sleep(200)
+                awaitUiFrame(); SystemClock.sleep(200)
             }
             val snapshots = listOf(Snapshot(operation = "init", stage = "下载组件"),
                 Snapshot(failedOperation = FailedOperation(17, "下载组件", "合成失败原因", 2_000)))
@@ -587,7 +627,7 @@ class SetupPresentationTest {
                 return row
             }
             aboutRow().performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
-            instrumentation.waitForIdleSync(); SystemClock.sleep(250)
+            awaitUiFrame(); SystemClock.sleep(250)
             val row = Rect().also(aboutRow()::getBoundsInScreen)
             assertTrue("关于与诊断整行必须可滚入可见区域", visibleFrame(activity).contains(row))
             click("关于与诊断"); find("诊断与高级")
@@ -611,13 +651,13 @@ class SetupPresentationTest {
                 state.value = state.value.copy(snapshot = Snapshot(environment = EnvironmentState.INSTALLING,
                     stage = "离线安装 DSH 依赖"))
             }
-            find("操作进度"); instrumentation.waitForIdleSync()
+            find("操作进度"); awaitUiFrame()
             assertEquals("安装入口出现不能改变文件页边界", idle, area.get())
             click("操作进度"); find("正在安装"); click("关闭进度详情")
             instrumentation.runOnMainSync {
                 state.value = state.value.copy(snapshot = Snapshot(environment = EnvironmentState.READY))
             }
-            instrumentation.waitForIdleSync()
+            awaitUiFrame()
             assertEquals("安装结束也不能改变文件页边界", idle, area.get())
         } finally { cleanup(activity) }
     }
@@ -629,8 +669,10 @@ class SetupPresentationTest {
             val state=mutableStateOf(model(Snapshot(environment=EnvironmentState.DOWNLOADING,stage="下载 Node.js",
                 download=RuntimeDownloadProgress("node","本地测试源",256,1024,64),timing=OperationTiming(now-5000,now))))
             mount(activity,state,Recorder(),false,1f)
-            assertEquals("下载，25%",find("操作进度").stateDescription?.toString())
+            assertEquals("下载，25%",progressNode().stateDescription?.toString())
             click("操作进度")
+            assertEquals("当前阶段 25%", progressNode("当前阶段进度").stateDescription?.toString())
+            assertTrue(nodes().any { it.text?.contains("百分比只代表当前阶段") == true })
             val before=nodes().first { it.text?.startsWith("已用 ")==true }.text.toString()
             screenshot("progress-known-bytes.png").recycle()
             SystemClock.sleep(1400)
@@ -640,7 +682,7 @@ class SetupPresentationTest {
             instrumentation.runOnMainSync { state.value=state.value.copy(snapshot=Snapshot(environment=EnvironmentState.READY),
                 transfers=MutableStateFlow(listOf(FileTransferProgress(1,"下载测试文件",2048,-1,OperationTiming(now,now)),
                     FileTransferProgress(2,"正在准备导出文件",0,-1,OperationTiming(now,now))))) }
-            find("操作进度");assertEquals("传输中",find("操作进度").stateDescription?.toString())
+            find("操作进度");assertEquals("传输中",progressNode().stateDescription?.toString())
             click("操作进度");find("正在准备导出文件");find("已传输 2.0 KB · 总大小未知")
             screenshot("progress-unknown-transfers.png").recycle()
             click("关闭进度详情")
@@ -658,10 +700,90 @@ class SetupPresentationTest {
             mount(activity,state,Recorder(),true,2f)
             find("操作进度")
             click("操作进度")
+            // 依赖解析没有下载总量，检查真实的不定进度。百分比说明属于有下载进度的场景。
+            assertEquals("进行中，未提供可信总量", progressNode("当前阶段进度").stateDescription?.toString())
             assertTrue(nodes().any { it.text?.contains("没有新进展")==true })
             screenshot("progress-quiet-dark-font200.png").recycle()
-            assertTrue(nodes().any { it.text?.contains("百分比只代表当前阶段")==true })
+            assertFalse(nodes().any { it.text?.contains("百分比只代表当前阶段") == true })
             click("关闭进度详情")
+        } finally { cleanup(activity) }
+    }
+
+    @Test fun toolApprovalShowsDecisionBeforeDetailsAndResetsWhenArgumentsChange() {
+        val activity = launch()
+        cancelSourceTests()
+        try {
+            val command = mutableStateOf("pwd")
+            val replies = java.util.concurrent.CopyOnWriteArrayList<Triple<String, DshApprovalOutcome, Boolean>>()
+            instrumentation.runOnMainSync {
+                activity.setContent {
+                    TanukiTheme {
+                        val reason = "演示说明".repeat(300)
+                        val args = """{"command":"${command.value}","sandbox_permissions":"danger-full-access","justification":"$reason"}"""
+                        val pending = DshPendingApproval(
+                            DshApprovalRequest("fixture", "session", "bash", callId = "tool", reason = reason),
+                            arguments = args, risk = DshApprovalRisk.assess("bash", args)
+                        )
+                        DshApprovalSheet(
+                            visible = true, onDismiss = {},
+                            state = DshApprovalState(ready = true, connected = true, pending = listOf(pending)),
+                            sessionId = "session", sessionTitle = "合成审批",
+                            onAnswer = { id, outcome, keep -> replies.add(Triple(id, outcome, keep)) },
+                            onRetry = {}, onClearRemembered = {}
+                        )
+                    }
+                }
+            }
+            awaitUiFrame()
+            // 首次连接 UiAutomation 与弹窗动画异步完成。只读等待首屏，不调用会自动滚动的 find。
+            val labels = listOf("pwd", "拒绝", "允许一次", "查看原因和参数")
+            val deadline = SystemClock.elapsedRealtime() + 8_000
+            var first: List<AccessibilityNodeInfo>
+            do {
+                SystemClock.sleep(100)
+                first = nodes().filter { it.isVisibleToUser }
+            } while (labels.any { label -> first.none { matches(it, label) } } &&
+                SystemClock.elapsedRealtime() < deadline)
+            for (label in labels) {
+                assertTrue("首屏应可见 $label", first.any { matches(it, label) })
+            }
+            assertFalse(first.any { it.text?.contains("演示说明") == true })
+            click("允许一次")
+            find("确认允许高风险")
+            assertTrue(replies.isEmpty())
+            instrumentation.runOnMainSync { command.value = "ls" }
+            find("ls")
+            find("允许一次")
+            click("查看原因和参数")
+            find("收起详情")
+            assertTrue(nodes().any { it.text?.contains("演示说明") == true })
+            click("收起详情")
+            click("拒绝")
+            awaitUiFrame()
+            assertEquals(listOf(Triple("fixture", DshApprovalOutcome.REJECTED, false)), replies.toList())
+        } finally { cleanup(activity) }
+    }
+
+    @Test fun directSectionsNeverInsertAnExtraSettingsPage() {
+        val activity = launch()
+        cancelSourceTests()
+        try {
+            val rec = Recorder()
+            mount(activity, mutableStateOf(model()), rec, night = false, fontScale = 1f)
+            fromChat("外观入口")
+            find("外观与语言")
+            click("存储与空间")
+            find("项目与备份")
+            click("返回上一页")
+            find("外观与语言")
+            backToChat(activity)
+            assertFalse(nodes().any { matches(it, "搜索设置") })
+            instrumentation.runOnMainSync { rec.pendingPage.value = PageDestination.REMOTE }
+            find("手动填写地址")
+            click("返回上一页")
+            find("打开合成抽屉")
+            assertFalse(nodes().any { matches(it, "搜索设置") })
+            assertTrue(rec.commands.isEmpty())
         } finally { cleanup(activity) }
     }
 
@@ -720,7 +842,7 @@ class SetupPresentationTest {
                 rec.pendingPage.value = PageDestination.CHAT
             }
             find("合成会话甲")
-            instrumentation.waitForIdleSync()
+            awaitUiFrame()
             org.junit.Assert.assertNull(rec.pendingPage.value)
             assertFalse(nodes().any { matches(it, "远程主机") })
         } finally { cleanup(activity) }
@@ -750,7 +872,7 @@ class SetupPresentationTest {
             find("合成文件 39")
             // 找到末项可能只露出一部分，再向前滚到尾部，让 contentPadding 完全进入视口。
             nodes().firstOrNull { it.isScrollable }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-            instrumentation.waitForIdleSync(); SystemClock.sleep(500)
+            awaitUiFrame(); SystemClock.sleep(500)
             val tail = Rect().also(find("合成文件 39")::getBoundsInScreen)
             assertTrue("最后一行应完整出现在文件列表内，行范围 $tail，列表范围 $listBounds",
                 listBounds.contains(tail) && visibleFrame(activity).contains(tail) &&
@@ -806,7 +928,7 @@ class SetupPresentationTest {
             mount(activity, state, record, night = false, fontScale = 1f)
             fromChat("工作台")
             click("组件与下载设置")
-            click("选择其他版本")
+            click("换个版本")
             val target = RuntimeCatalog.node.last()
             click("v${target.version}${if (target.lts) " · LTS" else " · 非 LTS"}")
             assertEquals(listOf(RuntimeComponent.NODE to target.version), record.versionSelections)

@@ -91,7 +91,7 @@ class _AgentBindings extends StatelessWidget {
   final ChatModel chat;
   final Wire data;
   final Future<void> Function() reload;
-  final VoidCallback add;
+  final ValueChanged<String> add;
 
   List<Wire> _options(String program) => records(data['profiles']).where((p) {
     final kind = p['provider'];
@@ -168,7 +168,7 @@ class _AgentBindings extends StatelessWidget {
         chat.has('remote'))
       return;
     if (pick.$1 == 'add') {
-      add();
+      add(id);
       return;
     }
     String? model;
@@ -220,6 +220,10 @@ class _AgentBindings extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
       child: Row(
         children: [
+          if (MediaQuery.sizeOf(context).width >= 355) ...[
+            _AgentMark(id),
+            const SizedBox(width: 10),
+          ],
           Expanded(
             child: InkWell(
               onTap: isRemote
@@ -243,7 +247,10 @@ class _AgentBindings extends StatelessWidget {
                       ],
                       Flexible(
                         child: Text(
-                          profile?['name'] as String? ?? '使用自带设置',
+                          _shortChannel(
+                            profile?['name'] as String? ?? '使用自带设置',
+                          ),
+                          semanticsLabel: profile?['name'] as String?,
                           style: theme.textTheme.bodySmall,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -255,7 +262,7 @@ class _AgentBindings extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 6),
-          Flexible(
+          Expanded(
             child: TextButton(
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -285,6 +292,7 @@ class _AgentBindings extends StatelessWidget {
               ),
             ),
           ),
+          const SizedBox(width: 6),
           Semantics(
             label: '$name 渠道',
             child: Switch.adaptive(

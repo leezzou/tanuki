@@ -1,7 +1,14 @@
 part of 'main.dart';
 
 Future<void> _pushHub(BuildContext context, Widget page) =>
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        settings: page is _HubPage || page is _RuntimePage
+            ? const RouteSettings(name: localHubRoute)
+            : null,
+        builder: (_) => page,
+      ),
+    );
 
 Future<void> showDouyaSettings(BuildContext context, ChatModel chat) =>
     _pushHub(context, _HubPage(chat: chat, settings: true));

@@ -64,6 +64,46 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('本机启停保留引擎与工作台路径，换主机时返回对话', (tester) async {
+    await open(tester, showDouyaWorkspace);
+    await tap(tester, '本机引擎');
+    chat.apply({'id': '', 'online': false, 'host': '本机'}, replace: true);
+    await tester.pumpAndSettle();
+    expect(find.text('本机引擎'), findsOneWidget);
+    chat.apply({
+      'id': 'reconnected',
+      'host': '本机',
+      'online': true,
+    }, replace: true);
+    await tester.pumpAndSettle();
+    expect(find.text('本机引擎'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('工作台'), findsOneWidget);
+    chat.apply({
+      'id': 'remote',
+      'online': true,
+      'remote': true,
+      'host': '远程',
+    }, replace: true);
+    await tester.pumpAndSettle();
+    expect(find.text('打开'), findsOneWidget);
+  });
+
+  testWidgets('返回页面时用完整快照清掉未提供的审批和授权状态', (tester) async {
+    chat.apply({
+      'approval': '待审批',
+      'codexDeviceCode': 'TEST',
+      'readingSeq': 7,
+      'draft': '已保存草稿',
+    });
+    chat.apply({'id': 'demo', 'draft': '已保存草稿'}, replace: true);
+    expect(chat.text('approval'), isEmpty);
+    expect(chat.text('codexDeviceCode'), isEmpty);
+    expect(chat.optionalNumber('readingSeq'), isNull);
+    expect(chat.input.text, '已保存草稿');
+  });
+
   testWidgets('引导先选择位置，本机准备独立于远程', (tester) async {
     chat.apply({'needsGuide': true, 'online': false});
     await tester.pumpWidget(DouyaApp(chat: chat));

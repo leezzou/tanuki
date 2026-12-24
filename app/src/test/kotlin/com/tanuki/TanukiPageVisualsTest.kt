@@ -29,6 +29,16 @@ import java.util.Locale
  * 真正的截图自查仍需设备或独立视觉 QA。
  */
 class TanukiPageVisualsTest {
+    @Test fun directSettingsVisitsPreserveOnlyActualParents() {
+        val direct = com.tanuki.ui.nextSettingsPath(emptyList(), "远程主机")
+        assertEquals(listOf("远程主机"), direct)
+        val path = com.tanuki.ui.nextSettingsPath(direct, "存储与空间")
+        assertEquals(listOf("远程主机", "存储与空间"), path)
+        assertEquals(direct, com.tanuki.ui.nextSettingsPath(path, "远程主机"))
+        assertEquals(path, com.tanuki.ui.nextSettingsPath(path, "存储与空间"))
+        assertEquals(listOf("", "应用更新"), com.tanuki.ui.nextSettingsPath(listOf(""), "应用更新"))
+    }
+
 
     // ---- 令牌取值 ----
 

@@ -18,6 +18,38 @@ const _agentPrograms = [
   ('CUSTOM', '自定义 CLI', 'douya-agent', null),
 ];
 
+IconData _agentGlyph(String program) => switch (program) {
+  'DSH' => Icons.eco_outlined,
+  'CODEX' => Icons.terminal_rounded,
+  'CLAUDE' => Icons.brightness_high_rounded,
+  'GEMINI' => Icons.auto_awesome_rounded,
+  'OPENCODE' => Icons.code_rounded,
+  'QWEN' => Icons.hub_outlined,
+  'GOOSE' => Icons.draw_outlined,
+  'PI' => Icons.functions_rounded,
+  'ANTIGRAVITY' => Icons.change_history_rounded,
+  _ => Icons.extension_outlined,
+};
+
+class _AgentMark extends StatelessWidget {
+  const _AgentMark(this.program);
+  final String program;
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = _sourceColor(program, Theme.of(context).colorScheme);
+    return Container(
+      width: 32,
+      height: 32,
+      decoration: BoxDecoration(
+        color: tint.withValues(alpha: .13),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Icon(_agentGlyph(program), color: tint, size: 19),
+    );
+  }
+}
+
 bool _agentReady(ChatModel chat) =>
     chat.has('agentReady') ||
     chat.has('sshOnly') ||
@@ -25,20 +57,46 @@ bool _agentReady(ChatModel chat) =>
     chat.has('online');
 
 bool _inProgress(Wire row) =>
-    const {'START', 'DOWNLOAD', 'VERIFY'}.contains(row['state']);
+    const {'START', 'DOWNLOAD', 'VERIFY', 'RETRY'}.contains(row['state']);
+
+double? _fraction(Wire row) {
+  final size = row['total'];
+  final received = row['received'];
+  if (row['state'] != 'DOWNLOAD' ||
+      size is! int ||
+      size <= 0 ||
+      received is! int ||
+      received < 0 ||
+      received > size)
+    return null;
+  return received / size;
+}
 
 String _setupLabel(Wire row, String command) {
   final label = switch (row['state']) {
     'START' => '准备中',
-    'DOWNLOAD' => '正在下载',
+    'DOWNLOAD' => switch (_fraction(row)) {
+      final double value => '下载 ${(value * 100).floor()}%',
+      null => '正在下载',
+    },
+    'RETRY' => '下载中断，正在重试',
+    'NETWORK_ERROR' => '下载中断，请检查网络后重试',
+    'SERVER_ERROR' => '下载源暂不可用，请稍后重试',
+    'TLS_ERROR' => '无法验证下载源证书，请检查系统时间和网络',
+    'DOWNLOAD_TIMEOUT' => '下载超时，请换用稳定网络',
+    'NPM_FAILED' => 'npm 下载失败，请检查网络和存储空间',
+    'HASH_MISMATCH' => '安装包校验不一致，已停止安装',
+    'NO_SPACE' => '存储不足，请先清理空间',
+    'UNPACK_FAILED' => '解压失败，请检查存储空间和 tar 命令',
     'VERIFY' => '正在校验',
     'INSTALLED' => '已安装',
     'AVAILABLE' => '已找到命令',
-    'MISSING' => '未找到 $command',
-    'NO_NODE' || 'OLD_NODE' => '需要 Node.js 20 或更高版本',
+    'MISSING' => command == 'douya-agent' ? '未找到 $command' : '未安装',
+    'NO_NODE' || 'OLD_NODE' =>
+      command == 'qwen' ? '需要 Node.js 22 或更高版本' : '需要 Node.js 20 或更高版本',
     'NO_NPM' => '请在主机上安装 npm',
     'UNSUPPORTED' => '当前系统或架构不支持安装',
-    'FAILED' => '操作失败，请检查网络和主机权限',
+    'FAILED' => '检查未通过，请核对安装目录和权限',
     'TIMEOUT' => '操作超时，请重新检测',
     'BUSY' => '主机正忙，请稍后重试',
     _ => '',
@@ -119,8 +177,10 @@ class _AgentPicker extends StatefulWidget {
 class _AgentPickerState extends State<_AgentPicker> {
   ChatModel get chat => widget.chat;
   bool sending = false;
+  bool scanning = false;
   bool get busy =>
       chat.has('agentBusy') ||
+      chat.has('checkingAgents') ||
       sending ||
       chat.rows('agentSetup').any(_inProgress);
   bool get remote => chat.has('remote') || chat.has('sshOnly');
@@ -130,7 +190,20 @@ class _AgentPickerState extends State<_AgentPicker> {
   void initState() {
     super.initState();
     // 从账号页登录时先检测本机，避免已安装的用户再次手动寻找检测按钮。
-    if (widget.codexOnly && !remote && _agentReady(chat)) {
+    if (!widget.codexOnly && _agentReady(chat) && !chat.has('relayOnly')) {
+      scanning = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (!widget.current() ||
+            busy ||
+            !_agentReady(chat) ||
+            chat.text('codexLogin') == 'pending') {
+          setState(() => scanning = false);
+          return;
+        }
+        _inspect();
+      });
+    } else if (widget.codexOnly && !remote && _agentReady(chat)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || busy || remote || !widget.current()) return;
         if (!chat
@@ -141,6 +214,16 @@ class _AgentPickerState extends State<_AgentPicker> {
           setup('CODEX', 'Codex');
         }
       });
+    }
+  }
+
+  Future<void> _inspect() async {
+    if (!mounted || !widget.current() || busy || !_agentReady(chat)) return;
+    setState(() => scanning = true);
+    try {
+      await chat.action('agentInventory');
+    } finally {
+      if (mounted) setState(() => scanning = false);
     }
   }
 
@@ -238,7 +321,7 @@ class _AgentPickerState extends State<_AgentPicker> {
       final states = {
         for (final row in chat.rows('agentSetup')) row['program']: row,
       };
-      final locked = busy;
+      final locked = busy || scanning;
       return SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
         child: Column(
@@ -281,10 +364,27 @@ class _AgentPickerState extends State<_AgentPicker> {
                     style: Theme.of(ctx).textTheme.bodySmall,
                   ),
                 ),
-                if (chat.has('agentBusy')) const Text('维护中'),
+                if (ready && !widget.codexOnly)
+                  SizedBox(
+                    height: 44,
+                    child: Center(
+                      child: chat.has('agentBusy')
+                          ? const Text('维护中')
+                          : scanning || chat.has('checkingAgents')
+                          ? const Text('正在检测')
+                          : IconButton(
+                              tooltip: '重新检测全部 Agent',
+                              icon: const Icon(Icons.refresh_rounded, size: 20),
+                              onPressed:
+                                  locked || chat.text('codexLogin') == 'pending'
+                                  ? null
+                                  : _inspect,
+                            ),
+                    ),
+                  ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 4),
             if (widget.codexOnly && remote)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 14),
@@ -326,11 +426,6 @@ class _AgentPickerState extends State<_AgentPicker> {
                 onTap: () => Navigator.pop(ctx, 'hosts'),
               ),
             ],
-            if (ready && !widget.codexOnly)
-              Text(
-                'CLI 使用当前主机的权限。已归档的会话可在对话列表继续。',
-                style: Theme.of(ctx).textTheme.bodySmall,
-              ),
           ],
         ),
       );
@@ -349,26 +444,27 @@ class _AgentPickerState extends State<_AgentPicker> {
     final colors = Theme.of(ctx).colorScheme;
     final active = _inProgress(state);
     final installed = state['state'] == 'INSTALLED';
+    final missing = state['state'] == 'MISSING';
+    final checking = scanning || chat.has('checkingAgents');
     final ok = installed || state['state'] == 'AVAILABLE';
     final localCodex = program == 'CODEX' && !remote;
     final auth = chat.text('codexLogin');
     final waiting = localCodex && installed && auth == 'pending';
     final launch =
-        locked ||
-            waiting ||
-            (widget.codexOnly && auth != 'success') ||
-            state['state'] == 'MISSING'
+        locked || waiting || (widget.codexOnly && auth != 'success') || missing
         ? null
         : () => Navigator.pop(ctx, program);
     return Column(
       children: [
         Row(
           children: [
+            _AgentMark(program),
+            const SizedBox(width: 12),
             Expanded(
               child: InkWell(
                 onTap: launch,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -381,7 +477,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                           fontSize: 13,
                           color: ok || active
                               ? colors.primary
-                              : state.isEmpty
+                              : state.isEmpty || missing
                               ? colors.onSurfaceVariant
                               : colors.error,
                         ),
@@ -391,19 +487,36 @@ class _AgentPickerState extends State<_AgentPicker> {
                 ),
               ),
             ),
-            IconButton(
-              tooltip: '检测 $label',
-              icon: const Icon(Icons.manage_search_rounded),
-              onPressed: locked || waiting ? null : () => setup(program, label),
-            ),
-            if (package != null && !installed)
+            if (!checking &&
+                !active &&
+                !installed &&
+                !missing &&
+                package != null)
+              IconButton(
+                tooltip: '检测 $label',
+                icon: const Icon(Icons.manage_search_rounded),
+                onPressed: locked || waiting
+                    ? null
+                    : () => setup(program, label),
+              ),
+            if ((checking && state.isEmpty) || active)
+              const SizedBox(width: 64)
+            else if (package == null && !ok)
+              Tooltip(
+                message: '检测 $label',
+                child: TextButton(
+                  onPressed: locked ? null : () => setup(program, label),
+                  child: const Text('检测'),
+                ),
+              )
+            else if (package != null && !installed && (!ok || localCodex))
               Tooltip(
                 message: '安装 $label',
                 child: TextButton(
                   onPressed: locked || waiting
                       ? null
                       : () => setup(program, label, package),
-                  child: const Text('安装'),
+                  child: Text(state.isEmpty || missing || ok ? '安装' : '重试'),
                 ),
               )
             else if (!widget.codexOnly || auth == 'success')
@@ -412,7 +525,9 @@ class _AgentPickerState extends State<_AgentPicker> {
         ),
         SizedBox(
           height: 2,
-          child: active ? const LinearProgressIndicator() : null,
+          child: active
+              ? LinearProgressIndicator(value: _fraction(state))
+              : null,
         ),
         if (localCodex && installed && chat.has('codexInUse') && !waiting)
           const Padding(

@@ -43,6 +43,14 @@ data class DshPendingApproval(
     val automatic: Boolean = false
 )
 
+internal val DshPendingApproval.approvalBlocked: String?
+    get() = when {
+        request.unknownTool -> "未知审批类型只能拒绝"
+        lookupPending -> "请等待读取参数"
+        lookupError != null -> "未读取到参数，无法允许"
+        else -> null
+    }
+
 data class DshApprovalState(
     val connecting: Boolean = false,
     val connected: Boolean = false,
@@ -288,10 +296,11 @@ class DshApprovalController(
             }
             return
         }
-        if (item.request.unknownTool && outcome == DshApprovalOutcome.ALLOWED_ONCE) {
+        val blocked = item.approvalBlocked
+        if (blocked != null && outcome == DshApprovalOutcome.ALLOWED_ONCE) {
             _state.update { state ->
                 state.copy(pending = state.pending.map {
-                    if (it.request.eventId == eventId) it.copy(error = "未知审批类型只能拒绝") else it
+                    if (it.request.eventId == eventId) it.copy(error = blocked) else it
                 })
             }
             return
@@ -313,7 +322,7 @@ class DshApprovalController(
         }
         scope.launch(ioDispatcher) {
             val result = current.answer(eventId, outcome)
-            if (remember && result.isSuccess && session === current) {
+            if (remember && blocked == null && result.isSuccess && session === current) {
                 memory.remember(item.request.sessionId, item.request.toolName, item.risk.level, outcome)
             }
             // 即使连接已变化也要释放自己的 in-flight 标记；finishAnswer 会按代次校验归属。
@@ -458,7 +467,7 @@ class DshApprovalController(
     private fun maybeAutoAnswer(eventId: String) {
         if (!_state.value.ready) return
         val item = _state.value.pending.firstOrNull { it.request.eventId == eventId } ?: return
-        if (item.request.unknownTool || item.answering || item.automatic || item.lookupPending) return
+        if (item.approvalBlocked != null || item.answering || item.automatic) return
         val remembered = memory.lookup(item.request.sessionId, item.request.toolName, item.risk.level) ?: return
         _state.update { state ->
             state.copy(pending = state.pending.map {

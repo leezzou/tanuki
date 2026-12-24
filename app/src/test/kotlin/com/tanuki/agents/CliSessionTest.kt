@@ -15,7 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class CliSessionTest {
-    private class Harness(remote: Boolean) : AgentPipe {
+    private class Harness(remote: Boolean, program: AgentProgram = AgentProgram.CODEX) : AgentPipe {
         val client = Channel<JSONObject>(Channel.UNLIMITED)
         val events = Channel<Map<String, Any?>>(Channel.UNLIMITED)
         override val input = PipedInputStream(65536)
@@ -28,12 +28,37 @@ class CliSessionTest {
                 reset()
             }
         }
-        val cli = CliSession(AgentProgram.CODEX, this, remote) { events.trySend(it) }
+        val cli = CliSession(program, this, remote) { events.trySend(it) }
         fun send(frame: String) {
             writer.write((frame + "\n").toByteArray())
             writer.flush()
         }
         override fun close() { writer.close(); input.close() }
+    }
+
+    @Test fun onlyPhoneGeminiMayRequestTemporaryTrust() = runBlocking {
+        withTimeout(5000) {
+            for ((remote, program) in listOf(false to AgentProgram.GEMINI,
+                true to AgentProgram.GEMINI, false to AgentProgram.CODEX)) {
+                val h = Harness(remote, program)
+                val reader = launch(Dispatchers.IO) { runCatching { h.cli.run() } }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("本轮")
+                    assertFalse(h.client.receive().has("trustWorkspace"))
+                    h.send("""{"type":"error","reason":"workspaceTrust","message":"private"}""")
+                    val event = h.events.receive()
+                    val allowed = !remote && program == AgentProgram.GEMINI
+                    assertEquals(allowed, event["reason"] == "workspaceTrust")
+                    assertFalse(event.toString().contains("private"))
+                    assertEquals(allowed, runCatching { h.cli.prompt("本轮", true) }.isSuccess)
+                    if (allowed) assertTrue(h.client.receive().getBoolean("trustWorkspace"))
+                    else assertTrue(h.client.tryReceive().isFailure)
+                } finally { h.cli.close(); reader.cancelAndJoin() }
+            }
+        }
     }
 
     @Test fun immediateStopQueuesBehindThePromptBeingWritten() = runBlocking {

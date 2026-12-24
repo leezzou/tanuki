@@ -6,6 +6,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AgentReconnectTest {
+    @Test fun trustOnlyRetriesExactFailedGeminiTurnAndKeepsDraft() {
+        val thread = AgentThread(AgentProgram.GEMINI)
+        val error = mapOf("type" to "error", "reason" to "workspaceTrust", "message" to "确认")
+        thread.connection = "fixture"
+        thread.update(mapOf("type" to "ready"))
+        thread.begin("第一轮")
+        thread.draft = "新草稿"
+        assertTrue(runCatching { thread.trustRetry("") }.isFailure)
+        thread.update(error)
+        val request = thread.trustMarker
+        assertEquals("fixture:1", request)
+        assertTrue(runCatching { thread.trustRetry("other:1") }.isFailure)
+        assertEquals("第一轮", thread.trustRetry(request))
+        assertEquals(1, thread.history.size)
+        assertEquals("新草稿", thread.draft)
+        assertEquals(2, thread.attempt)
+        assertTrue(thread.trustMarker.isEmpty() && thread.running && thread.error.isEmpty())
+        assertTrue(runCatching { thread.trustRetry(request) }.isFailure)
+        thread.update(error)
+        val next = thread.trustMarker
+        thread.begin("下一轮")
+        assertTrue(runCatching { thread.trustRetry(next) }.isFailure)
+        thread.update(mapOf("type" to "chunk", "text" to "部分回答"))
+        thread.update(error)
+        assertEquals("", thread.trustMarker)
+        val other = AgentThread(AgentProgram.CODEX)
+        other.begin("第一轮")
+        other.update(error)
+        assertEquals("", other.trustMarker)
+    }
+
     @Test fun cancelledOwnerCannotClearOrPublishToReplacement() = runBlocking {
         val thread = AgentThread(AgentProgram.CODEX)
         val closing = CompletableDeferred<Unit>()

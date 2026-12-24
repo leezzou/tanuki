@@ -23,12 +23,12 @@ const programs = {
   QWEN: ['qwen','@qwen-code/qwen-code','0.31.0']
 };
 
-function fixture(t) {
+function fixture(t, workspace = 'work') {
   const base = fs.realpathSync(fs.mkdtempSync(join(tmpdir(),'douya-cli-')));
   t.after(() => fs.rmSync(base, {recursive:true,force:true}));
   const home = join(base,'user home');
   const bin = join(base,'bin');
-  const work = join(base,'work');
+  const work = join(base,workspace);
   const agents = join(home,'.local/share/douya-cli');
   for (const dir of [home, bin, work]) fs.mkdirSync(dir);
   fs.writeFileSync(join(home,'.npmrc'),'registry=http://bad.invalid\n');
@@ -77,6 +77,30 @@ function fixture(t) {
   }
   return {base,home,bin,work,agents,run,mock};
 }
+
+test('一次核对全部程序，隔离损坏目录，不安装、不执行 CLI', t => {
+  const {home,bin,run,agents,mock} = fixture(t);
+  mock();
+  assert.deepEqual(run(['INSTALL','CODEX']),['START','DOWNLOAD','VERIFY','INSTALLED']);
+  fs.writeFileSync(join(bin,'douya-agent'),'#!/bin/sh\nexit 9\n',{mode:0o700});
+  fs.symlinkSync(bin,join(agents,'CLAUDE'));
+  const files = fs.readdirSync(agents);
+  const rows = run(['INVENTORY']);
+  assert.equal(rows[0],'START');
+  assert.equal(rows.at(-1),'DONE');
+  const selected = Object.fromEntries(rows.slice(1,-1).map(row => row.split(' ')));
+  assert.equal(rows.length,11);
+  assert.deepEqual(Object.keys(selected).sort(),['CODEX','CLAUDE','GEMINI','OPENCODE','ANTIGRAVITY','QWEN','GOOSE','PI','CUSTOM'].sort());
+  assert.equal(selected.CODEX,'INSTALLED');
+  assert.equal(selected.CLAUDE,'FAILED');
+  assert.equal(selected.CUSTOM,'AVAILABLE');
+  assert.equal(selected.GEMINI,'MISSING');
+  assert.deepEqual(fs.readdirSync(agents),files);
+  assert.deepEqual(run(['INVENTORY','CODEX']),['START','UNSUPPORTED']);
+  assert.deepEqual(run(['INVENTORY','CUSTOM','extra']),['START','UNSUPPORTED']);
+  assert.deepEqual(run(['INVENTORY'],{},true),rows);
+  assert.equal(fs.existsSync(join(home,'.local/share/douya-cli/GEMINI')),false);
+});
 
 for (const [key,[cli,pkg,version]] of Object.entries(programs)) {
   test(key + ' 独立安装与重复检测', t => {
@@ -155,7 +179,7 @@ test('下载、包名版本、缺失入口、入口越界失败均保留已安�
   fs.writeFileSync(join(base,'0.15.0/previous'),'old');
   for (const mode of ['fail','wrong','missing','escape']) {
     mock(mode);
-    assert.equal(run(['INSTALL','CODEX']).at(-1),'FAILED');
+    assert.equal(run(['INSTALL','CODEX']).at(-1),mode==='fail' ? 'NPM_FAILED' : 'FAILED');
     assert.equal(fs.readlinkSync(join(base,'current')),'0.15.0');
     assert.equal(fs.readFileSync(join(base,'0.15.0/previous'),'utf8'),'old');
     assert.deepEqual(fs.readdirSync(base).sort(),['0.15.0','current']);
@@ -204,6 +228,34 @@ test('仅受管 Codex 登录可提供官方设备码，忽略其他输出', t =>
   assert.deepEqual(run(['CHECK','CODEX']),['START','INSTALLED']);
 });
 
+test('\u4e0b\u8f7d\u663e\u793a\u5b9e\u9645\u5b57\u8282\uff0c\u4e34\u65f6\u5931\u8d25\u91cd\u8bd5\u4e24\u6b21\uff0c\u8bc1\u4e66\u3001\u5927\u5c0f\u4e0e\u54c8\u5e0c\u9519\u8bef\u4e0d\u53ef\u91cd\u8bd5', t=>{
+  const {bin,home,work} = fixture(t);
+  function run(fetch) {
+    const pre = 'let tries=0;globalThis.fetch=async url=>{tries++;'+fetch+'};\n';
+    const synthetic = source.replace("say('START');",
+      "programs.PI.archive[system]=['https://fixture.invalid/archive','0'.repeat(64)];say('START');")
+      .replace('1000 * (attempt + 1)','1');
+    const result = spawnSync(process.execPath,['-e',pre+synthetic,'--','INSTALL','PI'],{
+      cwd:work,env:{HOME:home,PATH:bin},encoding:'utf8',timeout:10000
+    });
+    assert.equal(result.status,0,result.stderr);
+    const lines = result.stdout.trim().split('\n');
+    assert.deepEqual(lines.splice(0,2),['START','DOWNLOAD']);
+    return lines;
+  }
+  const payload = "return {ok:true,url,headers:{get:k=>k==='content-length'?'6':null},body:[Buffer.alloc(1),Buffer.alloc(5)]}";
+  assert.deepEqual(run("if(tries===1)throw Error('network');"+payload),
+    ['RETRY','BYTES 1 6','BYTES 6 6','VERIFY','HASH_MISMATCH']);
+  assert.deepEqual(run("throw {cause:{code:'ERR_TLS_CERT_ALTNAME_INVALID'}}"),['TLS_ERROR']);
+  assert.deepEqual(run("throw {code:'ENOSPC'}"),['NO_SPACE']);
+  assert.deepEqual(run("return {url,status:503,ok:false}"),['RETRY','RETRY','SERVER_ERROR']);
+  assert.deepEqual(run("throw {code:'ETIMEDOUT'}"),['RETRY','RETRY','DOWNLOAD_TIMEOUT']);
+  assert.deepEqual(run(payload.replace("'6'","'600000000'")),['SERVER_ERROR']);
+  assert.deepEqual(run(payload.replace('Buffer.alloc(5)','Buffer.alloc(6)')),['BYTES 1 6','SERVER_ERROR']);
+  assert.deepEqual(run(payload.replace('Buffer.alloc(5)','Buffer.alloc(4)')),
+    ['BYTES 1 6','BYTES 5 6','RETRY','BYTES 1 6','BYTES 5 6','RETRY','BYTES 1 6','BYTES 5 6','NETWORK_ERROR']);
+});
+
 for (const [key,command,entry] of [['PI','pi','pi/pi'],['GOOSE','goose','goose'],['ANTIGRAVITY','agy','antigravity']]) {
   test(key+' 只解压固定摘要匹配的归档', t => {
     const {bin,work,home,agents} = fixture(t);
@@ -222,15 +274,15 @@ for (const [key,command,entry] of [['PI','pi','pi/pi'],['GOOSE','goose','goose']
       assert.equal(result.status,0,result.stderr);
       return result.stdout.trim().split('\n');
     }
-    assert.deepEqual(runWith('0'.repeat(64)),['START','DOWNLOAD','VERIFY','FAILED']);
+    assert.deepEqual(runWith('0'.repeat(64)),['START','DOWNLOAD','VERIFY','HASH_MISMATCH']);
     assert.ok(!fs.existsSync(join(agents,key,'current')));
     assert.deepEqual(runWith(digest),['START','DOWNLOAD','VERIFY','INSTALLED']);
     fs.accessSync(join(agents,key,'current/node_modules/.bin',command),fs.constants.X_OK);
   });
 }
 
-function harness(t,key,command,script) {
-  const {home,work,bin} = fixture(t);
+function harness(t,key,command,script,workspace) {
+  const {home,work,bin} = fixture(t,workspace);
   fs.writeFileSync(join(bin,command),'#!'+process.execPath+'\n'+script,{mode:0o700});
   const child = spawn(process.execPath,['-e',bridge,'--',key],{
     cwd:work,env:{HOME:home,PATH:bin,OPENAI_API_KEY:'synthetic-inherited',OTHER_PRIVATE:'synthetic-parent'}
@@ -253,8 +305,54 @@ function harness(t,key,command,script) {
       if (['done','error'].includes(event.type)) return events;
     }
   }
-  return {home,send,read,turn,child};
+  return {home,work,send,read,turn,child};
 }
+
+test('Gemini \u4fe1\u4efb\u53ea\u5728\u786e\u8ba4\u539f\u8bf7\u6c42\u540e\u751f\u6548\uff0c\u6bcf\u4e00\u8f6e\u90fd\u6e05\u9664\u4e34\u65f6\u6587\u4ef6', {timeout:15000}, async t=>{
+  const {home,send,read,turn} = harness(t,'GEMINI','gemini',[
+    "const fs=require('node:fs');",
+    "const file=process.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH;",
+    "if(!file||!fs.existsSync(file)) process.exit(55);",
+    "const rules=JSON.parse(fs.readFileSync(file,'utf8'));",
+    "if(rules[process.cwd()]!=='TRUST_FOLDER'||Object.keys(rules).length!==1) process.exit(3);",
+    "if((fs.statSync(file).mode&0o077)!==0||process.env.GEMINI_CLI_TRUST_WORKSPACE)process.exit(4);",
+    "console.log(JSON.stringify({type:'message',role:'assistant',content:'\u5df2\u54cd\u5e94',delta:true}));"
+  ].join('\n'),'workspaces');
+  send({type:'init',baseUrl:'http://127.0.0.1:3425/v1beta',noAuth:true,provider:'google'});
+  assert.equal((await read()).type,'ready');
+  send({type:'prompt',text:'\u7b2c\u4e00\u8f6e',trustWorkspace:true});
+  assert.equal((await read()).type,'error');
+  assert.deepEqual(await turn('\u7b2c\u4e00\u8f6e'),[{type:'error',reason:'workspaceTrust'}]);
+  send({type:'prompt',text:'\u7be1\u6539\u540e\u7684\u63d0\u95ee',trustWorkspace:true});
+  assert.equal((await read()).type,'error');
+  send({type:'prompt',text:'\u7b2c\u4e00\u8f6e',trustWorkspace:true});
+  assert.equal((await read()).type,'error');
+  assert.deepEqual(await turn('\u7b2c\u4e8c\u8f6e'),[{type:'error',reason:'workspaceTrust'}]);
+  send({type:'prompt',text:'\u7b2c\u4e8c\u8f6e',trustWorkspace:true});
+  assert.equal((await read()).text,'\u5df2\u54cd\u5e94');
+  assert.equal((await read()).type,'done');
+  assert.equal((await turn('\u7b2c\u4e09\u8f6e')).at(-1).type,'done');
+  assert.ok(!fs.readdirSync(home,{recursive:true}).some(x=>/trustedFolders|gemini-turn-/.test(x)));
+  fs.mkdirSync(join(home,'.gemini'),{recursive:true});
+  fs.writeFileSync(join(home,'.gemini','trustedFolders.json'),'{}');
+  assert.equal((await turn('\u8bbe\u7f6e\u53d8\u66f4')).at(-1).type,'error');
+  assert.equal(fs.readFileSync(join(home,'.gemini','trustedFolders.json'),'utf8'),'{}');
+});
+
+test('\u5df2\u6709 Gemini \u76ee\u5f55\u51b3\u7b56\u548c\u975e\u5de5\u4f5c\u76ee\u5f55\u4e0d\u4f1a\u751f\u6210\u65b0\u7684\u6388\u6743', {timeout:10000}, async t=>{
+  for(const dir of ['work','workspaces']){
+    const {home,work,send,read,turn}=harness(t,'GEMINI','gemini','process.exit(55)',dir);
+    if(dir==='workspaces'){
+      fs.mkdirSync(join(home,'.gemini'));
+      fs.writeFileSync(join(home,'.gemini','trustedFolders.json'),JSON.stringify({[work]:'DO_NOT_TRUST'}));
+    }
+    send({type:'init'});
+    assert.equal((await read()).type,'ready');
+    assert.deepEqual(await turn('\u6587\u4ef6'),[{type:'error',reason:'workspaceDenied'}]);
+    send({type:'prompt',text:'\u6587\u4ef6',trustWorkspace:true});
+    assert.equal((await read()).type,'error');
+  }
+});
 
 const exampleId = 'aa123456-a07f-4afb-9b79-0f4034baf4bb';
 for (const [key,command,flags,events] of [

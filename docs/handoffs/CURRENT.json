@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261224-1020-native-workflows.md",
-  "recordSha256": "d86eb7b020113bcfeb004972cea6d22623ea38872d4dad219085702c5fd0b487",
-  "sourceFingerprint": "bbe4681d5bf2c68a88422531ec6d94d4febe9fee7b55cd0ec49bc0b3268ffa8d",
-  "evidenceFingerprint": "d1bd99f5f9e89144670d732df978b8adc7cc562d6a7ec0d3ff1ff9b911c422e4",
-  "fileCount": 1120
+  "record": "docs/handoffs/20261224-1227-navigation-and-agents.md",
+  "recordSha256": "4cddc6af99f3c8eac561a98388839a81c868fdc56366ea6f7c18945e5fdb3f63",
+  "sourceFingerprint": "f15aabb0f1e4b81c17ffbef20fef9e6896b138bfc7e4022b5b67070dba513ee7",
+  "evidenceFingerprint": "307b1a7daf71ae18a76caa596a40fb9bb7488c97ba3d052c75164ac83536c1b7",
+  "fileCount": 1121
 }

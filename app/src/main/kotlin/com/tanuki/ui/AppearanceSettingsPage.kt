@@ -84,8 +84,6 @@ internal fun AppearanceSettingsContent(
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                 null -> Unit
             }
-            Text("网页内容与系统浮窗使用各自的主题设置。", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         SettingsSearchAnchor(SettingsTarget.LANGUAGE, requestedTarget) {
@@ -98,8 +96,8 @@ internal fun AppearanceSettingsContent(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Column {
-            TextButton(onClick = { onOpenSection("通知与后台") }, modifier = Modifier.heightIn(min = 48.dp)) { Text("通知与后台") }
-            TextButton(onClick = { onOpenSection("存储与空间") }, modifier = Modifier.heightIn(min = 48.dp)) { Text("存储与空间") }
+            ActionRow("通知与后台") { onOpenSection("通知与后台") }
+            ActionRow("存储与空间") { onOpenSection("存储与空间") }
         }
     }
 }

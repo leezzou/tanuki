@@ -24,6 +24,7 @@ class _PeerPageState extends State<PeerPage> {
   final chosen = <String, String>{};
   String? leader, roundId;
   bool split = false, sending = false, stale = false;
+  bool confirming = false;
   (String, bool, bool) get _host =>
       (chat.text('host'), chat.has('remote'), chat.has('sshOnly'));
   late final (String, bool, bool) origin;
@@ -206,7 +207,11 @@ class _PeerPageState extends State<PeerPage> {
       ...chosen,
       if (reporter != null) reporter: _available[reporter],
     };
-    setState(() => sending = true);
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      sending = true;
+      confirming = reporter != null;
+    });
     try {
       if (reporter != null) {
         final names = targets.map(_label).join('、');
@@ -229,11 +234,9 @@ class _PeerPageState extends State<PeerPage> {
               children: [
                 Text('${_hostLabel(chat)} · $names'),
                 const SizedBox(height: 12),
-                Text(
-                  '本轮任务、成功成员的分工和最终回复（每人最多 6000 字）将发送给「$recipient」，并保留在其原对话中。',
-                ),
+                Text('将任务、成功成员的分工和回复（每人最多 6000 字）发给「$recipient」，保留在其原对话中。'),
                 const SizedBox(height: 8),
-                const Text('不会转发工具记录或失败的回复。每位成员沿用各自的对话历史、目录和权限。'),
+                const Text('不转发工具记录和失败回复。成员沿用各自的历史、目录和权限。'),
               ],
             ),
             actions: [
@@ -249,6 +252,7 @@ class _PeerPageState extends State<PeerPage> {
           ),
         );
         if (!mounted || ok != true) return;
+        setState(() => confirming = false);
       }
       if (stale ||
           token != expected ||
@@ -276,7 +280,11 @@ class _PeerPageState extends State<PeerPage> {
       leader = null;
       FocusManager.instance.primaryFocus?.unfocus();
     } finally {
-      if (mounted) setState(() => sending = false);
+      if (mounted)
+        setState(() {
+          sending = false;
+          confirming = false;
+        });
     }
   }
 
@@ -590,7 +598,13 @@ class _PeerPageState extends State<PeerPage> {
                     sending || chosen.isEmpty || prompt.text.trim().isEmpty
                     ? null
                     : _send,
-                child: Text(sending ? '正在分发…' : '发送给 ${chosen.length} 个 Agent'),
+                child: Text(
+                  confirming
+                      ? '等待确认'
+                      : sending
+                      ? '正在分发…'
+                      : '发送给 ${chosen.length} 个 Agent',
+                ),
               ),
             ),
           ),

@@ -66,6 +66,8 @@ void main() {
     await tap(tester, 'Codex');
     await tap(tester, '发送给 2 个 Agent');
     expect(calls, isEmpty);
+    expect(find.text('等待确认'), findsOneWidget);
+    expect(find.text('正在分发…'), findsNothing);
     expect(find.textContaining('6000'), findsOneWidget);
     await tap(tester, '取消');
     expect(calls, isEmpty);
@@ -119,8 +121,8 @@ void main() {
     await tap(tester, '添加第一个 Agent');
     expect(find.text('DSH'), findsNothing);
     await tap(tester, 'Qwen Code');
-    expect(calls.single.$1, 'parallelAdd');
-    expect(calls.single.$2['program'], 'QWEN');
+    expect(calls.map((call) => call.$1), ['agentInventory', 'parallelAdd']);
+    expect(calls.last.$2['program'], 'QWEN');
     expect(find.byType(PeerPage), findsOneWidget);
   });
 

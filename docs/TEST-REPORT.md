@@ -1,5 +1,21 @@
 # 测试现状
 
+## 豆芽 0.1.28 返回导航、权限与官方 Agent（2026-12-24）
+
+开发基线 c02b90c717d57c5d593dbf9dcb51a34c1ce1a251，见[交接](handoffs/20261224-1227-navigation-and-agents.md)。上一版 v0.1.27 已从 GitHub 下载并覆盖 0.1.26。与上传前 APK 逐字节相同，保留测试渠道及两个 Agent 的不同模型。本版的调试与发布身份继续独立。
+
+- Flutter 3.50.4、Dart 3.14.4，运行 `bash scripts/verify-flutter.sh`，格式、分析和 158 项组件测试通过。增加首次为指定 Agent 添加渠道、按实际人数共享、关闭确认框后键盘焦点、等待汇总授权、可恢复错误、自动检测与安装阶段的回归。初次键盘测试误选消息的可选择文字控件，改为匹配真实输入框的控制器后通过。
+- 使用 JDK 17、Gradle 8.13 运行 `./gradlew --offline --max-workers=2 -I scripts/douya-preview.init.gradle -PtestBuildType=debug -PtanukiVersionName=0.1.28 -PtanukiVersionCode=33 :app:assembleModernDebug :app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest :app:lintModernDebug`。JVM 1,683 项，0 跳过，0 失败。lint 0 错误，124 警告，2 提示。开发签名 release 构建、aapt、apksigner、压缩包完整性和关键资产字节对照通过。统一默认版本号并重建，应用 APK 与显式指定版本的早期候选逐字节一致。之后改动宿主进度绘制和下载源无障碍标签，重新构建与核验。
+- `node --test scripts/test-cli-setup.mjs scripts/test-managed-remote.mjs` 48 项通过。脚本覆盖归档下载进度、重试、摘要不符与信任目录。另测 browser-client、direct、dsh-path-cache、phone-client、phone-control、session-publish，合计 37 项通过。协议与原生依赖检查通过。另用 Python 3 执行 scripts/test-*.py 全部 11 个离线脚本，10 套 unittest 的 186 项通过，test-dsh-lock.py 核对 737 条官方 HTTPS 与 SHA-512 记录及 3 个反例。
+- 设备为 Pixel_7_API_34_arm64 隔离副本 emulator-5582，用户 0，Android 14、ARM64，调试安装身份 com.tanuki.modern.rewrite.workspacecheck。测试前核对设备、目标应用、签名和空闲状态。基础 21 项通过，含 Ubuntu 身份、三种后端、PTY、登录 Intent、Codex 设备授权入口、加密归档、模型渠道、扩展读写、Flutter 会话、配对存储和合成码。
+- 最终调试 APK 再跑 `SetupPresentationTest` 全部 22 项通过。初次整组运行在持续绘制进度条时等待主线程完全空闲，定位到 `waitForIdleSync` 后终止该次隔离测试，换成有超时的跨帧等待。复跑发现五项失败，涉及主题测试被已存偏好覆盖、版本和下载源按钮改名、进度条可访问性标签与状态位于不同节点，以及检查环境时误断言上一步文案。修正测试装配和断言，同时为下载源补充具体选择标签，进度动画改为只更新绘制层。复测检查了百分比、总量未知、静默阶段、跨页入口、取消操作和结束后移除。基础 21 项也在此调试 APK 复跑。下文的官方程序、网关和 DSH 设备矩阵使用同版本调整进度动画和下载源标签前的调试候选，未在发布包上重复整套矩阵。
+- 通过安装界面补齐 Antigravity，连同 Codex、Claude Code、Gemini CLI、Qwen Code、Goose、Pi 及 OpenCode 共 8 个程序。用 `OfficialCliTest#installedProgramInventory` 检查实际安装状态，`LocalEnginesTest#installedAgentHandshake` 依次指定 tawcroot、Direct、PRoot，检查所选程序、路径与桥的 ready，共 24 组通过。对只走官方账号的 Antigravity，运行 `LocalEnginesTest#installedAntigravityVersion`。三种引擎均实际执行其 ARM64 程序的 `--version`，与安装版本 1.6.3 匹配，未登录账号或使用其模型。
+- 用 `OfficialCliTest#localGatewayTurn`，参数 `-e douyaFixture isolated -e sharedGateway magpie -e trustTestWorkspace true -e gatewayAgent <程序> -e bridgeMode <模式>`。每次构建同一份分给 7 个助手的 Magpie 渠道，用真实 Android Keystore 和独立内存后端，保存后重读并检查对应协议、模型目录和引擎，没有回退。通过指定本机 3425 网关对 deepseek/deepseek-flash 发出合成问题。除 Antigravity 外上述 7 个程序各在三种模式收到 DOUYA_OK，21 组通过。Gemini 还检查首次要求信任及明确确认后的原请求重试。
+- 一次 Qwen Direct 收发用时 105.329 秒。加上 `-e measureStages true` 单独复跑，2 次分别为 13.162 和 11.824 秒，桥就绪耗时 697 和 634 毫秒，首段文字出现在第 8.102 和 6.808 秒，任务完成在第 10.020 和 8.676 秒，收尾各约 3.1 秒。另跑 Codex Direct 和 Qwen 的其余两种模式，均通过。单次长延迟没有复现，不能据此确定原因或认为延迟问题已解决。
+- 在界面中从「按 Agent → Gemini CLI → 添加渠道」选择 Magpie，多协议网关实际返回 3 个模型。选用 DeepSeek Flash，将一个渠道共享给 Gemini CLI、Claude Code 和 Goose。Gemini 首次退出 55，按「查看权限 → 信任并重试」后得到 DOUYA_OK，原消息保留一条。三位成员在同一轮独立答复 TEAM_OK，选定的 Claude Code 收到并汇总 3 份有效回复。随后结束这些测试连接并保留历史。在此基础上修正保存按钮分配数量、汇总前的等待状态与键盘焦点，后续 Flutter 测试覆盖这些更改。
+- `ModelChannelDeviceTest#localDshGatewayTurn` 通过真实 DSH 0.3.0-rc.4 收到指定模型回复，分支后停服、换引擎、重启读回。tawcroot → Direct、Direct → PRoot 和 PRoot → tawcroot 三组全部通过。 在另一个本机 DSH 只读对话中请求 pwd。模拟器没有可用的系统命令沙箱，出现提权请求。首屏可见命令、风险、拒绝与允许，等待超过 30 秒后拒绝，提示清除。模型解释目录来自上下文。命令没有执行，没有切换完全权限。
+- 仅用隔离文件、合成提问与授权的回环网关，没有访问用户账号、个人会话、真机、付费音频服务或真实公网配对。没有完成低版本系统和所有浏览器内核、无缓存环境全新安装、所有机型的输入法与长时间后台帧率测试。以上数据不可合并为全部功能验收。
+
 ## 豆芽 0.1.27 原生对话与远程协作（2026-12-24）
 
 基线 c32b110df2301c9f4a2a351b164f925997fb56ef，见[交接](handoffs/20261224-1020-native-workflows.md)。Android 设备验证使用 Pixel_7_API_34_arm64 的隔离测试副本 emulator-5582。Android 14、ARM64、用户 0，测试包为 com.tanuki.modern.rewrite.workspacecheck。仅使用合成账号、指定网关和测试工作区。
@@ -88,7 +104,7 @@ PR #114 首次远程检查在异常启动用例中超时。新增测试先向已
 
 ## 豆芽 0.1.22 候选验证（2026-12-23）
 
-首轮候选对应 `ba529c83`。之后的授权链接修复单独复测，首轮 APK 的散列不作为发布依据。本次沿用 0.1.21 的 workspacecheck 开发签名，候选版本代码 27。测试与实现边界见[交接记录](handoffs/20261223-1437-douya-workbench.md)和[工作台说明](WORKBENCH.md)。
+首轮候选对应 `ba529c83`。之后的授权链接修复单独复测，首轮 APK 的散列不作为发布依据。本次沿用 0.1.21 的 workspacecheck 开发签名，候选版本代码 27。测试与实现边界见[研发历史](DEVELOPMENT-HISTORY.md)和[工作台说明](WORKBENCH.md)。
 
 ### 修复登录页隔离后的最终候选
 

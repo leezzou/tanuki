@@ -26,6 +26,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -172,10 +175,16 @@ internal fun OperationProgressBar(
                     label = "不定进度位置",
                 )
                 val barWidth = maxWidth * 0.35f
+                val trackWidth = maxWidth
+                val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
                 Box(
                     Modifier.fillMaxHeight()
                         .width(barWidth)
-                        .offset(x = (maxWidth + barWidth) * progress - barWidth)
+                        // 只移动绘制层。动画每帧都读位置，不能反复重组或测量文件和安装页面。
+                        .graphicsLayer {
+                            val x = (trackWidth + barWidth).toPx() * progress - barWidth.toPx()
+                            translationX = if (rtl) -x else x
+                        }
                         .background(barColor),
                 )
             }
