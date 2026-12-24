@@ -45,11 +45,29 @@ class _AccountsState extends State<_Accounts> {
   int _request = 0;
   String? error;
   bool working = false;
+  late int _channelRevision;
+
   @override
   void initState() {
     super.initState();
     _view = widget.initial;
+    _channelRevision = chat.number('channelRevision');
+    chat.addListener(_onChannelApplied);
     _load();
+  }
+
+  // 连接恢复早于设置落盘。收到新回执才更新已打开的列表，不轮询或重置用户所在的页签。
+  void _onChannelApplied() {
+    final revision = chat.number('channelRevision');
+    if (revision == _channelRevision) return;
+    _channelRevision = revision;
+    if (!working && !chat.has('remote')) _load();
+  }
+
+  @override
+  void dispose() {
+    chat.removeListener(_onChannelApplied);
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -286,7 +304,10 @@ class _AccountsState extends State<_Accounts> {
                       detail: [
                         target,
                         _hostLabel(chat),
-                        if (current.isNotEmpty) _modelLabel(current),
+                        if (chat.text('modelStatus').isNotEmpty)
+                          chat.text('modelStatus')
+                        else if (current.isNotEmpty)
+                          _modelLabel(current),
                       ].join(' · '),
                     ),
                   ]),
@@ -345,6 +366,7 @@ class _AccountsState extends State<_Accounts> {
                                       ? _edit(row)
                                       : _access(row),
                             detail: [
+                              if (row['awaitingDsh'] == true) '待同步 DSH',
                               if (row['available'] == false)
                                 row['issue'] as String? ?? '暂不可用'
                               else if (row['enabled'] == false)
@@ -1795,16 +1817,28 @@ class _ModelPickerState extends State<_ModelPicker> {
       final disabled = working || chat.has('running') || chat.has('sending');
       final visible = hostModels.where(matches);
       final provider = chat.text('currentProvider');
-      Widget? check(Wire row) =>
-          row['model'] == current &&
-              (cli
-                  ? ((row['agents'] as List?)?.contains(chat.text('program')) ??
-                        false)
-                  : provider.isEmpty ||
-                        provider ==
-                            (row['id'] == null
-                                ? row['provider']
-                                : _channelRoute(row)))
+      final binding = chat.text('currentChannelId');
+      // 当前会话的渠道与下次新对话的默认项是独立的。来源不明时不按同名模型猜测。
+      bool selected(Wire row) {
+        if (current.isEmpty || row['model'] != current) return false;
+        if (cli) return binding.isNotEmpty && binding == row['id'];
+        if (provider.isEmpty) return false;
+        return provider ==
+            (row['id'] == null ? row['provider'] : _channelRoute(row));
+      }
+
+      final actual = localModels.values.where(selected).firstOrNull;
+      final host = hostModels.where(selected).firstOrNull;
+      final resolvedLabel =
+          (actual?['name'] as String? ?? host?['label'] as String? ?? '')
+              .trim();
+      final sourceLabel = resolvedLabel.isNotEmpty
+          ? resolvedLabel
+          : !cli && provider.isNotEmpty && !provider.startsWith('douya-')
+          ? (remote ? _hostLabel(chat) : '本机 DSH')
+          : '';
+      final status = chat.text('modelStatus');
+      Widget? check(Wire row) => selected(row)
           ? Icon(
               Icons.check_circle_rounded,
               color: Theme.of(context).colorScheme.primary,
@@ -1850,12 +1884,30 @@ class _ModelPickerState extends State<_ModelPicker> {
                       detail: issue['issue'] as String,
                       end: const Icon(Icons.refresh_rounded),
                     ),
-                  if (current.isNotEmpty)
+                  if (status.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        status,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    )
+                  else if (current.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 16),
-                      child: Text(
-                        '当前模型  ${_modelLabel(current)}',
-                        style: Theme.of(context).textTheme.titleMedium,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '当前模型  ${_modelLabel(current)}',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          if (sourceLabel.isNotEmpty)
+                            Text(
+                              '当前渠道  $sourceLabel',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                        ],
                       ),
                     ),
                   if (!working && disabled) const Text('本轮回复结束后可切换模型'),
@@ -1947,6 +1999,17 @@ class _ModelPickerState extends State<_ModelPicker> {
                             ),
                         ],
                       ]),
+                  if (!cli && online && visible.isNotEmpty)
+                    _HubGroup('主机模型', [
+                      for (final row in visible)
+                        _HubRow(
+                          Icons.auto_awesome_outlined,
+                          row['name'] as String,
+                          disabled ? null : () => _choose(row),
+                          detail: row['label'] as String,
+                          end: check(row),
+                        ),
+                    ]),
                   if (!remote)
                     _HubGroup('', [
                       if (cli)
@@ -1985,17 +2048,6 @@ class _ModelPickerState extends State<_ModelPicker> {
                         chat.has('busy') ? null : () => chat.action('start'),
                         detail: '启动后可选用 DSH 已配置的模型',
                       ),
-                    ]),
-                  if (!cli && online && visible.isNotEmpty)
-                    _HubGroup('主机模型', [
-                      for (final row in visible)
-                        _HubRow(
-                          Icons.auto_awesome_outlined,
-                          row['name'] as String,
-                          disabled ? null : () => _choose(row),
-                          detail: row['label'] as String,
-                          end: check(row),
-                        ),
                     ]),
                   if (!loading &&
                       visible.isEmpty &&

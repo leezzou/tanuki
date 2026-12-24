@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261224-1906-plan-channels.md",
-  "recordSha256": "4d5599848ea49161b36f943b00dae7e9fe3e562a6a55e65447afc3b6fd7e7b91",
-  "sourceFingerprint": "f7f7e627e7fd739f8b1d5c9b76d9e210025dbaf0e66702a57ccbfff691d1a450",
-  "evidenceFingerprint": "d40d9acd3f0389a74be4980d35197663647002467e6043eb3c3df8729b265cd7",
-  "fileCount": 1176
+  "record": "docs/handoffs/20261224-2000-channel-resume.md",
+  "recordSha256": "f4789eef5d6e2c249258dcea0c6ffffb304883e67aacb0a5175e589ba2b40ae8",
+  "sourceFingerprint": "125b9019f9681fe67097a70505cd3389ed168d46a736a2537b2f4da6837330d3",
+  "evidenceFingerprint": "298b7a86edfaabb34a9fa7c8d7487fb409e362a90e8a8a1ad9328152032f6479",
+  "fileCount": 1178
 }

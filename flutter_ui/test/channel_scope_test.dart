@@ -102,6 +102,85 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('暂停渠道后选模页不再显示当前模型，恢复时显示渠道和同名模型', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'modelStatus': '渠道已暂停',
+      'currentModel': '',
+      'currentProvider': '',
+    });
+    await tester.pumpAndSettle();
+    await tap(tester, '切换模型');
+    expect(find.text('渠道已暂停'), findsOneWidget);
+    expect(find.textContaining('当前模型'), findsNothing);
+    expect(find.text('x/pause'), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    chat.apply({
+      'modelStatus': '',
+      'currentProvider': 'deepseek-account',
+      'currentModel': 'local/fast',
+    });
+    await tester.pumpAndSettle();
+    await tap(tester, 'local/fast');
+    expect(find.text('当前模型  local/fast'), findsOneWidget);
+    expect(find.text('当前渠道  DeepSeek 账号'), findsOneWidget);
+    expect(find.text('渠道已暂停'), findsNothing);
+  });
+
+  testWidgets('两个渠道使用同一模型时只标明当前渠道，不猜测来源', (tester) async {
+    await mount(tester);
+    rows.insert(0, {
+      'id': 'another',
+      'provider': 'openai',
+      'hasKey': true,
+      'shared': true,
+      'name': '另一个渠道',
+      'model': 'local/fast',
+      'models': ['local/fast'],
+      'visible': ['DSH'],
+    });
+    chat.apply({
+      'currentProvider': 'douya-another',
+      'currentModel': 'local/fast',
+    });
+    await tester.pumpAndSettle();
+    await tap(tester, 'local/fast');
+    expect(find.text('当前渠道  另一个渠道'), findsOneWidget);
+    expect(find.text('当前渠道  DeepSeek 账号'), findsNothing);
+  });
+
+  testWidgets('助手会话仍按实际渠道打勾，修改新会话默认项不会挪动已有会话的勾选', (tester) async {
+    await mount(tester, cli: true);
+    rows.add({
+      'id': 'next',
+      'name': '下次使用',
+      'provider': 'openai',
+      'hasKey': true,
+      'model': 'local/pro',
+      'models': ['local/pro'],
+      'shared': true,
+      'agents': ['CODEX'],
+      'visible': ['CODEX'],
+    });
+    chat.apply({
+      'currentModel': 'local/pro',
+      'currentChannelId': 'account-deepseek-account',
+    });
+    await tester.pumpAndSettle();
+    await tap(tester, 'local/pro');
+    expect(find.text('当前渠道  DeepSeek 账号'), findsOneWidget);
+    expect(find.text('当前渠道  下次使用'), findsNothing);
+    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+  });
+  testWidgets('无来源时同名模型不冒充已选择', (tester) async {
+    await mount(tester);
+    chat.apply({'currentModel': 'local/fast', 'currentProvider': ''});
+    await tester.pumpAndSettle();
+    await tap(tester, 'local/fast');
+    expect(find.byIcon(Icons.check_circle_rounded), findsNothing);
+    expect(find.textContaining('当前渠道'), findsNothing);
+  });
   testWidgets('账号登录后主会话只展示授权的模型，同名主机副本只保留一份并展示取模错误', (tester) async {
     await mount(tester);
     await tap(tester, '切换模型');
@@ -130,6 +209,41 @@ void main() {
     expect(writes.single.$1, 'hubSelectCli');
     expect(writes.single.$2['model'], 'local/pro');
   });
+  testWidgets('离线暂停已关联的渠道时显示待同步，仍不出现在可选列表', (tester) async {
+    await mount(tester);
+    rows[2]['linked'] = true;
+    rows[2]['awaitingDsh'] = true;
+    chat.apply({'online': false});
+    await tester.pumpAndSettle();
+    await tap(tester, '登录 / API Key');
+    expect(find.text('待同步 DSH · 已暂停'), findsOneWidget);
+    await tap(tester, '切换模型');
+    expect(find.text('x/pause'), findsNothing);
+  });
+  testWidgets('停留在账号页重连时等待真实的同步回执，原位清除待同步提示', (tester) async {
+    await mount(tester);
+    rows[2]['linked'] = true;
+    rows[2]['awaitingDsh'] = true;
+    chat.apply({'online': false, 'channelRevision': 0});
+    await tester.pumpAndSettle();
+    await tap(tester, '登录 / API Key');
+    expect(find.text('待同步 DSH · 已暂停'), findsOneWidget);
+    chat.apply({'online': true});
+    await tester.pumpAndSettle();
+    expect(find.text('待同步 DSH · 已暂停'), findsOneWidget);
+    rows = [
+      rows[0],
+      rows[1],
+      {...rows[2], 'awaitingDsh': false},
+    ];
+    chat.apply({'channelRevision': 1});
+    await tester.pumpAndSettle();
+    expect(find.text('待同步 DSH · 已暂停'), findsNothing);
+    expect(find.text('已暂停'), findsOneWidget);
+    expect(find.text('账号与模型'), findsOneWidget);
+    expect(writes, isEmpty);
+  });
+
   testWidgets('总开关不改变模型范围，按助手设置可见范围后持久化', (tester) async {
     await mount(tester);
     await tap(tester, '登录 / API Key');

@@ -67,6 +67,61 @@ class ModelChannelTest {
             .put("ns", "llm-pi-ai").put("revision", 7).put("user", values).put("value", values)))
     }
 
+    @Test fun offlineChangesRetryAcrossDisconnectWithoutSelectingAnotherSession() = runBlocking {
+        val values = mutableMapOf<String, String>()
+        val profiles = AccountProfiles(object : com.tanuki.runtime.SecretVault {
+            override fun get(name: String) = values[name]
+            override fun put(name: String, value: String) { values[name] = value }
+            override fun remove(name: String) { values.remove(name) }
+        })
+        val id = profiles.save(mapOf(
+            "name" to "测试", "provider" to "openai", "apiKey" to "synthetic-only",
+            "baseUrl" to "https://unit.invalid/v1", "model" to "demo-a",
+            "models" to listOf("demo-a", "demo-b"), "agents" to emptyList<String>()
+        ))
+        profiles.linked(id, true)
+        profiles.changeAccess(id, mapOf("enabled" to false))
+        val ref = "DOUYA_${id.uppercase()}_API_KEY"
+        var connected = false
+        val calls = mutableListOf<String>()
+        val transport = object : DshTransport {
+            override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
+            override suspend fun call(method: String, args: JSONObject): Any? {
+                check(connected)
+                calls.add(method)
+                return when (method) {
+                    "settings/describe" -> describe()
+                    "credentials/describe" -> JSONObject().put(ref, JSONObject().put("configured", true))
+                    "credentials/unset", "credentials/set" -> assertEquals(ref, args.getString("ref"))
+                    "settings/mutate" -> {
+                        val route = args.getJSONArray("ops").getJSONObject(0).getJSONObject("value")
+                        assertEquals(listOf("demo-b"), route.getJSONArray("models").objects().map { it.getString("id") })
+                    }
+                    else -> fail("同步范围不应重选会话")
+                }
+            }
+            override fun live(sessionId: String) = emptyFlow<DshLiveEvent>()
+            override fun reset() = Unit
+        }
+        var receipts = 0
+        ModelChannel.syncPending(transport, profiles) { receipts++ }
+        assertEquals(0, receipts)
+        assertTrue(profiles.pendingScopes().isNotEmpty())
+        connected = true
+        ModelChannel.syncPending(transport, profiles) { receipts++ }
+        assertEquals(1, receipts)
+        assertEquals(listOf("settings/describe", "credentials/describe", "credentials/unset"), calls)
+        assertTrue(profiles.pendingScopes().isEmpty())
+        calls.clear()
+        profiles.changeAccess(id, mapOf("enabled" to true))
+        profiles.changeAccess(id, mapOf("modelAccess" to mapOf("DSH" to listOf("demo-b"))))
+        ModelChannel.syncPending(transport, profiles) { receipts++ }
+        ModelChannel.syncPending(transport, profiles) { receipts++ }
+        assertEquals(2, receipts)
+        assertEquals(listOf("settings/describe", "settings/mutate", "credentials/set"), calls)
+        assertTrue(profiles.pendingScopes().isEmpty())
+    }
+
     @Test fun existingModelsAreMergedWithoutRedirectingEarlierConversations() = runBlocking {
         val base = "https://example.org/v1"
         val profile = profile("openai", base)

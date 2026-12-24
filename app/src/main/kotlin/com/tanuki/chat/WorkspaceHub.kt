@@ -37,10 +37,12 @@ internal class WorkspaceHub(
     }
     private val account = DshAccount(transport, runtime, activity)
     private var revision by mutableIntStateOf(0)
+    private var channelRevision by mutableIntStateOf(0)
     private val admin = DshSessionAdminClient(DshAdminTransportAdapter(transport::call))
     private var currentModel by mutableStateOf("")
     private var currentProvider by mutableStateOf("")
     private var modelIssue by mutableStateOf("")
+    private var modelStatus by mutableStateOf(DshModelStatus.READY)
     private val permissions = SessionPermissions(transport::call)
     private var permission by mutableStateOf("" to "")
     private val profiles get() = agents.accounts
@@ -96,17 +98,62 @@ internal class WorkspaceHub(
         }
     }
 
-    private suspend fun permitted(provider: String, model: String): Boolean {
-        if (agents.remote || provider.isEmpty()) return true
+    // 在 mutations 内执行。远端主机不得接收手机里待同步的配置。
+    private suspend fun syncScopes(id: String? = null) {
+        val state = runtime.state.value
+        if (agents.remote || !state.remote.usingPhone || state.service != ServiceState.RUNNING) return
+        kotlinx.coroutines.withTimeoutOrNull(6000) {
+            ModelChannel.syncPending(transport, profiles, id) { channelRevision++ }
+        }
+    }
+
+    private suspend fun selectionStatus(provider: String, model: String): DshModelStatus {
+        if (agents.remote || provider.isEmpty()) return DshModelStatus.READY
         return withContext(agentStorageIo) {
             val profile = when {
-                provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(provider) ?: return@withContext true
-                provider.startsWith("douya-") -> runCatching { profiles.get(provider.removePrefix("douya-")) }.getOrNull()?.takeIf { it.optBoolean("linked") || it.isPlan() }
-                    ?: return@withContext false
-                else -> return@withContext true
+                provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(provider) ?: return@withContext DshModelStatus.READY
+                provider.startsWith("douya-") -> profiles.find(provider.removePrefix("douya-"))
+                    ?.takeIf { it.optBoolean("linked") || it.isPlan() }
+                else -> return@withContext DshModelStatus.READY
             }
-            ChannelAccess.allowed(profile, ChannelAccess.DSH, model)
+            DshModelStatus.of(profile, model)
         }
+    }
+
+    private fun showSelection(model: String = "", provider: String = "", status: DshModelStatus = DshModelStatus.READY) {
+        currentModel = model
+        currentProvider = provider
+        modelStatus = status
+        modelIssue = ""
+    }
+
+    // 旧安装只存渠道 ID，首次恢复时将明确选择的模型转入加密记录。
+    private suspend fun waitingFor(session: String?): WaitingDshModel? {
+        if (agents.remote || !runtime.state.value.remote.usingPhone) return null
+        val legacy = prefs.getString("pendingModel", "").orEmpty()
+        return withContext(agentStorageIo) {
+            if (legacy.isNotBlank()) {
+                val row = profiles.find(legacy)
+                val choice = row?.optJSONObject("choices")?.optString(ChannelAccess.DSH).orEmpty()
+                    .ifEmpty { row?.optString("model").orEmpty() }
+                if (choice.isNotBlank()) profiles.waiting.importIfEmpty(legacy, choice)
+                prefs.edit().remove("pendingModel").apply()
+            }
+            profiles.waiting.forSession(session)
+        }
+    }
+
+    private suspend fun forgetWaiting(id: String? = null, session: String? = null): Boolean {
+        if (agents.remote) return false
+        val legacy = prefs.getString("pendingModel", "").orEmpty()
+        val clear = legacy.isNotBlank() && (id == null || id == legacy)
+        if (clear) prefs.edit().remove("pendingModel").apply()
+        return withContext(agentStorageIo) { profiles.waiting.drop(id, session) } || clear
+    }
+
+    private suspend fun readSelectionStatus(session: String) {
+        readSelection(session)
+        modelStatus = selectionStatus(currentProvider, currentModel)
     }
 
     private suspend fun readSelection(session: String) {
@@ -126,17 +173,27 @@ internal class WorkspaceHub(
         if (agents.current != null || agents.remote) return@withLock true
         if (session.isNullOrBlank()) return@withLock false
         try {
-            readSelection(session)
+            val pending = waitingFor(session)
+            if (pending != null) syncScopes(pending.id)
+            if (pending != null && !restoreWaiting(pending, session)) {
+                modelIssue = "${modelStatus.label}，请切换模型"
+                return@withLock false
+            }
+            readSelectionStatus(session)
+            if (modelStatus == DshModelStatus.SYNCING) {
+                syncScopes(currentProvider.removePrefix("douya-"))
+                modelStatus = selectionStatus(currentProvider, currentModel)
+            }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
             modelIssue = "无法核对当前模型，请重新连接"
             return@withLock false
         }
-        val ok = currentProvider.isNotBlank() && currentModel.isNotBlank() && permitted(currentProvider, currentModel)
+        val ok = currentProvider.isNotBlank() && currentModel.isNotBlank() && modelStatus == DshModelStatus.READY
         modelIssue = when {
             ok -> ""
             currentProvider.isBlank() || currentModel.isBlank() -> "先选择一个可用模型"
-            else -> "此渠道已暂停或未对 DSH 开放，请切换模型"
+            else -> "${modelStatus.label}，请切换模型"
         }
         ok
     }
@@ -171,19 +228,44 @@ internal class WorkspaceHub(
         return mapOf("models" to models, "failures" to failures, "profiles" to filtered.values.toList())
     }
 
+    private fun channelRoute(profile: JSONObject): String {
+        val id = profile.getString("id")
+        return when {
+            profile.isPlan() -> planProviderId(id)
+            profile.optBoolean("account") -> profile.getString("provider")
+            else -> "douya-$id"
+        }
+    }
+
+    // 待应用项要按原模型核验。不可用时绝不借用目录首项、另一个渠道或另一条会话。
+    private suspend fun restoreWaiting(waiting: WaitingDshModel, session: String?): Boolean {
+        val row = withContext(agentStorageIo) { profiles.find(waiting.id) }
+        val status = waiting.status(row)
+        if (row == null || status != DshModelStatus.READY || session.isNullOrBlank()) {
+            showSelection(waiting.model, row?.let(::channelRoute).orEmpty(), status)
+            return status == DshModelStatus.READY
+        }
+        applyProfile(row.put("model", waiting.model), session, false)
+        return true
+    }
+
     private suspend fun applyChannel(id: String, session: String?, remove: Boolean) {
+        val profile = withContext(agentStorageIo) { if (remove) profiles.get(id) else profiles.selected(id, ChannelAccess.DSH) }
+        applyProfile(profile, session, remove)
+    }
+
+    private suspend fun applyProfile(profile: JSONObject, session: String?, remove: Boolean) {
         check(!agents.remote && runtime.state.value.remote.usingPhone)
-        val profile = withContext(agentStorageIo) { if (remove) profiles.get(id) else profiles.selected(id, "DSH") }
-        val official=profile.optBoolean("account")
-        val route=when { profile.isPlan() -> planProviderId(id); official -> profile.getString("provider"); else -> "douya-$id" }
+        val id = profile.getString("id")
+        val official = profile.optBoolean("account")
+        val route = channelRoute(profile)
         if (official) require(!remove && (route == ChannelAccess.DEEPSEEK || profile.isPlan()))
         if (!remove) {
             require(official || profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
             if (session.isNullOrBlank()) {
-                prefs.edit().putString("pendingModel", id).apply()
-                currentModel = profile.getString("model")
-                currentProvider = route
-                // 已选模型等待首个会话绑定，属于正常状态。\n                modelIssue = ""
+                withContext(agentStorageIo) { profiles.waiting.remember(id, profile.getString("model")) }
+                prefs.edit().remove("pendingModel").apply()
+                showSelection(profile.getString("model"), route)
                 return
             }
             // 标记已开始同步，中途失败也保留清理凭据的入口。
@@ -203,46 +285,45 @@ internal class WorkspaceHub(
             admin.selectModel(requireNotNull(session),DshModelSelection(route,profile.getString("model"),null)).getOrThrow()
         } else ModelChannel.applyDsh(transport, profile, session, remove)
         if (remove) withContext(agentStorageIo) { profiles.linked(id, false) }
-        if (!remove || prefs.getString("pendingModel", "") == id) prefs.edit().remove("pendingModel").apply()
-        if (!remove) {
-            currentModel = profile.getString("model")
-            currentProvider = route
-            modelIssue = ""
-        } else if (currentProvider == route) {
-            modelIssue = "渠道已移除，请切换模型"
+        if (remove) {
+            forgetWaiting(id)
+            if (currentProvider == route) showSelection(status = DshModelStatus.UNAVAILABLE)
+        } else {
+            if (profile.has("scopeRevision") && withContext(agentStorageIo) { profiles.scopeApplied(profile) }) {
+                channelRevision++
+            }
+            forgetWaiting(session = session)
+            showSelection(profile.getString("model"), route)
         }
     }
 
-    suspend fun refreshModel(session: String?) = mutations.withLock {
-        currentModel = ""
-        currentProvider = ""
-        modelIssue = ""
+    suspend fun refreshModel(session: String?, online: Boolean) = mutations.withLock {
+        showSelection()
         permission = "" to ""
-        val pending = if (agents.remote) "" else prefs.getString("pendingModel", "").orEmpty()
+        var restoring = false
         try {
-            if (pending.isNotEmpty() && runtime.state.value.remote.usingPhone) {
-                applyChannel(pending, session, false)
+            if (online) syncScopes()
+            val pending = waitingFor(session)
+            if (pending != null) {
+                restoring = true
+                if (!restoreWaiting(pending, session)) return@withLock
             }
-            if (session.isNullOrBlank()) {
-                return@withLock
-            }
-            readSelection(session)
-            if (!permitted(currentProvider,currentModel)) modelIssue = "此渠道已暂停或未对 DSH 开放，请切换模型"
+            if (!session.isNullOrBlank()) readSelectionStatus(session)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
-            if (pending.isNotEmpty() && currentProvider.isBlank()) modelIssue = "渠道同步失败，请点切换模型重试"
+            if (restoring && currentProvider.isBlank()) modelIssue = "渠道同步失败，请点切换模型重试"
         }
     }
 
-    fun modelFrame(session: String?): Frame = mapOf(
-        "currentModel" to currentModel, "currentProvider" to currentProvider, "modelIssue" to modelIssue,
+    fun modelFrame(session: String?): Frame = modelStatus.frame(currentModel, currentProvider) + mapOf(
+        "modelIssue" to modelIssue,
         "currentPermission" to permission.second.takeIf { permission.first == session }.orEmpty()
     )
-
 
     fun frame(s: Snapshot, guide: Boolean, space: Long, preparation: String): Frame {
         val mode = EngineLaunchPreferences.read(runtime.context)
         return mapOf(
+            "channelRevision" to channelRevision,
             "preferences" to revision, "simple" to prefs.getBoolean("simple", true),
             "reduceMotion" to prefs.getBoolean("reduceMotion", false), "needsGuide" to guide,
             "space" to space, "prepare" to preparation, "engine" to mode.name,
@@ -338,17 +419,25 @@ internal class WorkspaceHub(
                     applied
                 }
             }
-            "hubCatalog" -> hostCatalog()
+            "hubCatalog" -> {
+                mutations.withLock {
+                    syncScopes()
+                    // 目录刷新可能刚好重放了离线修改，不能让当前栏仍显示「等待同步」。
+                    if (modelStatus == DshModelStatus.SYNCING && !agents.remote && runtime.state.value.remote.usingPhone) {
+                        val status = selectionStatus(currentProvider, currentModel)
+                        if (status != DshModelStatus.SYNCING) showSelection(currentModel, currentProvider, status)
+                    }
+                }
+                hostCatalog()
+            }
             "hubSelectModel" -> mutations.withLock {
                 require(agents.current == null && selected != null)
                 val choice = DshModelSelection(arg("provider"), arg("model"), call.argument<String>("effort"))
                 require(choice.provider.isNotBlank() && choice.model.isNotBlank())
-                require(permitted(choice.provider, choice.model))
+                require(selectionStatus(choice.provider, choice.model) == DshModelStatus.READY)
                 val applied = admin.selectModel(selected, choice).getOrThrow()
-                currentModel = applied.model
-                currentProvider = applied.provider
-                if (!agents.remote) prefs.edit().remove("pendingModel").apply()
-                modelIssue = ""
+                forgetWaiting(session = selected)
+                showSelection(applied.model, applied.provider)
                 null
             }
             "hubBindAgent" -> mutations.withLock {
@@ -375,18 +464,24 @@ internal class WorkspaceHub(
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id=arg("profileId")
                 val patch=requireNotNull(call.argument<Map<String, Any?>>("access"))
-                val (before,preview) = withContext(agentStorageIo) { profiles.get(id) to profiles.accessPreview(id,patch) }
-                val affectingDsh = ChannelAccess.dshScopeChanged(before,preview)
-                if (affectingDsh) ModelChannel.syncScope(transport, preview)
-                withContext(agentStorageIo) { profiles.changeAccess(id,patch) }
+                val saved = withContext(agentStorageIo) { profiles.changeAccess(id, patch) }
+                val preview = if (saved.has("scopeRevision")) {
+                    syncScopes(id)
+                    withContext(agentStorageIo) { profiles.get(id) }
+                } else saved
                 if (preview.isPlan()) ChannelHost.refreshPlans()
-                if (!ChannelAccess.allowed(preview,"DSH") && prefs.getString("pendingModel","")==id) {
-                    prefs.edit().remove("pendingModel").apply()
-                }
-                if (currentProvider == "douya-$id" || currentProvider == preview.optString("provider") && preview.optBoolean("account")) {
-                    if (!ChannelAccess.allowed(preview,"DSH",currentModel)) {
-                        modelIssue="此渠道已暂停或未对 DSH 开放，请切换模型"
-                    } else if (modelIssue.startsWith("此渠道")) modelIssue=""
+                // 暂停不是删除。保存原始选择，恢复时仍要核对本机、目标会话和模型权限。
+                val waiting = if (agents.current == null) waitingFor(selected) else null
+                if (waiting?.id == id) {
+                    try {
+                        restoreWaiting(waiting, selected)
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        showSelection(status = DshModelStatus.UNAVAILABLE)
+                        modelIssue = "渠道同步失败，请点切换模型重试"
+                    }
+                } else if (currentProvider == channelRoute(preview)) {
+                    showSelection(currentModel, currentProvider, DshModelStatus.of(preview, currentModel))
                 }
                 null
             }
@@ -400,10 +495,8 @@ internal class WorkspaceHub(
                         modelIssue = "已保存，请在切换模型中重新应用"
                         return@withLock "saved"
                     }
-                } else if (prefs.getString("pendingModel", "") == id) {
-                    prefs.edit().remove("pendingModel").apply()
-                    currentModel = ""
-                    modelIssue = ""
+                } else if (forgetWaiting(id)) {
+                    showSelection()
                 }
                 "ok"
             }
@@ -424,12 +517,13 @@ internal class WorkspaceHub(
             "hubApplyDsh", "hubRemoveDsh", "hubDelete" -> mutations.withLock {
                 val id = arg("profileId")
                 if (call.method == "hubDelete") {
-                    withContext(agentStorageIo) { profiles.remove(id) }
-                    if (prefs.getString("pendingModel", "") == id) {
-                        prefs.edit().remove("pendingModel").apply()
-                        currentModel = ""
-                        modelIssue = ""
+                    val deleted = withContext(agentStorageIo) {
+                        val row = profiles.get(id)
+                        profiles.remove(id)
+                        row
                     }
+                    if (prefs.getString("pendingModel", "") == id) prefs.edit().remove("pendingModel").apply()
+                    if (currentProvider == channelRoute(deleted)) showSelection()
                 } else {
                     if (call.method == "hubApplyDsh" && !agents.remote && runtime.state.value.remote.usingPhone) {
                         call.argument<String>("model")?.let { model ->

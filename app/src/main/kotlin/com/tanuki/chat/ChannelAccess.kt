@@ -88,6 +88,7 @@ internal object ChannelAccess {
             "id" to row.getString("id"), "name" to row.getString("name"), "provider" to row.getString("provider"),
             "model" to row.optString("model"), "models" to models, "baseUrl" to row.optString("baseUrl"),
             "hasKey" to row.has("apiKey"), "noAuth" to row.optBoolean("noAuth"), "account" to row.optBoolean("account"),
+            "awaitingDsh" to row.has("scopeRevision"),
             "linked" to row.optBoolean("linked"), "agents" to row.getJSONArray("agents").strings(),
             "choices" to choices.keys().asSequence().associateWith { choices.getString(it) },
             "modelAccess" to access.keys().asSequence().associateWith { access.getJSONArray(it).strings().filter(models::contains) },

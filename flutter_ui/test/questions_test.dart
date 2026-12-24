@@ -84,6 +84,80 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  List<Wire> fullHistory() => [
+    for (var i = 0; i < 18; i++) {'seq': i, 'text': '之前的消息 $i', 'user': true},
+    {'seq': 18, 'text': '请帮我选主题', 'user': true},
+    {
+      'seq': 19,
+      'stepKey': 19,
+      'steps': [
+        {'name': 'ask_user_question', 'status': 'SUCCESS'},
+      ],
+    },
+  ];
+
+  testWidgets('贴底时选项卡平滑收成回执，上一条消息不突然跳到底部', (t) async {
+    await mount(t, [
+      {
+        ...request([single]),
+        'step': 19,
+      },
+    ]);
+    chat.apply({'history': fullHistory()});
+    await t.pumpAndSettle();
+    await t.tap(find.text('深色'));
+    await t.pumpAndSettle();
+    final prompt = find.text('请帮我选主题');
+    final start = t.getTopLeft(prompt).dy;
+    await t.tap(find.text('提交'));
+    await t.pump();
+    final first = t.getTopLeft(prompt).dy;
+    await t.pump(const Duration(milliseconds: 76));
+    final middle = t.getTopLeft(prompt).dy;
+    await t.pumpAndSettle();
+    final end = t.getTopLeft(prompt).dy;
+    expect(find.text('已回答'), findsOneWidget);
+    expect(end, greaterThan(start + 60));
+    expect(first, closeTo(start, 1));
+    expect(middle, greaterThan(first));
+    expect(middle, lessThan(end));
+  });
+
+  testWidgets('提问先到、工具行稍后补齐，选中项不会被重置', (t) async {
+    await mount(t, [
+      {
+        ...request([single]),
+        'step': 19,
+      },
+    ]);
+    await tap(t, '深色');
+    chat.apply({'history': fullHistory()});
+    await t.pumpAndSettle();
+    await tap(t, '提交');
+    expect(writes, hasLength(1));
+    expect((writes.single['answers'] as List).single['checked'], [1]);
+    expect(find.text('已回答'), findsOneWidget);
+  });
+
+  testWidgets('首个回答和占用的高度同时出现，已有对话不会先弹出整段空白', (t) async {
+    await mount(t, []);
+    chat.apply({'history': fullHistory()});
+    await t.pumpAndSettle();
+    final prompt = find.text('请帮我选主题');
+    final start = t.getTopLeft(prompt).dy;
+    chat.apply({'stream': '第一行\n\n第二行\n\n第三行', 'running': true});
+    await t.pump();
+    final first = t.getTopLeft(prompt).dy;
+    await t.pump(const Duration(milliseconds: 60));
+    final middle = t.getTopLeft(prompt).dy;
+    await t.pump(const Duration(milliseconds: 500));
+    final end = t.getTopLeft(prompt).dy;
+    expect(end, lessThan(start - 40));
+    expect((first - start).abs(), lessThan((end - start).abs() * .45));
+    expect(middle, lessThan(first));
+    expect(middle, greaterThan(end));
+  });
+
   testWidgets('待确认筛选区分助手问题和授权请求，运行中也能定位到待回答会话', (t) async {
     await mount(t, []);
     chat.apply({

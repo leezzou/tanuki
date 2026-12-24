@@ -357,6 +357,8 @@ class _AgentBindings extends StatelessWidget {
             : chooseDsh,
         detail: chat.has('cli')
             ? '切回 DSH 后选模'
+            : chat.text('modelStatus').isNotEmpty
+            ? chat.text('modelStatus')
             : chat.text('currentModel').isEmpty
             ? '选择模型'
             : _modelLabel(chat.text('currentModel')),

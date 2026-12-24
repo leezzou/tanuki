@@ -50,6 +50,7 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 
 /** 除显式同步至本机 DSH 外，配置只用于新建本机 CLI 进程。读回给界面的投影不含密钥。 */
 internal class AccountProfiles(private val vault: SecretVault) {
+    val waiting = WaitingDshModels(vault)
     companion object {
         val compatible = mapOf(
             "openai" to listOf("CODEX", "QWEN"), "anthropic" to listOf("CLAUDE"),
@@ -64,6 +65,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
     private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
     private fun write(rows: List<JSONObject>) = vault.put("profiles", JSONArray(rows).toString())
     fun get(id: String) = records().single { it.getString("id") == id }
+    fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map(ChannelAccess::projection)
     fun findAccount(provider: String) = records().singleOrNull { it.optBoolean("account") && it.optString("provider") == provider }
 
@@ -131,11 +133,38 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
 
     fun accessPreview(id: String, values: Frame) = get(id).also { ChannelAccess.apply(it,values) }
-    fun changeAccess(id: String, values: Frame) {
-        val rows=records()
-        val row=rows.single { it.getString("id")==id }
-        ChannelAccess.apply(row,values)
+
+    // 停机时也先收紧本机授权。状态和同步标记一次写入，只保留最新范围。
+    fun changeAccess(id: String, values: Frame): JSONObject {
+        val rows = records()
+        val row = rows.single { it.getString("id") == id }
+        val before = JSONObject(row.toString())
+        ChannelAccess.apply(row, values)
+        markScope(before, row)
         write(rows)
+        return row
+    }
+
+    private fun markScope(before: JSONObject, row: JSONObject) {
+        if (!row.optBoolean("linked") || row.optBoolean("account")) return
+        if (ChannelAccess.dshScopeChanged(before, row) || before.has("scopeRevision")) {
+            row.put("scopeRevision", UUID.randomUUID().toString())
+        }
+    }
+
+    fun pendingScopes(id: String? = null): List<JSONObject> = records().filter {
+        it.optBoolean("linked") && !it.optBoolean("account") && it.has("scopeRevision") &&
+            (id == null || it.getString("id") == id)
+    }
+
+    fun scopeApplied(applied: JSONObject): Boolean {
+        if (!applied.has("scopeRevision")) return false
+        val rows = records()
+        val current = rows.singleOrNull { it.getString("id") == applied.getString("id") } ?: return false
+        if (current.optString("scopeRevision") != applied.getString("scopeRevision")) return false
+        current.remove("scopeRevision")
+        write(rows)
+        return true
     }
 
     fun preview(values: Frame): JSONObject = update(values, false)
@@ -193,6 +222,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
         record.put("revision", revision?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString())
         if (!persist) return record
         if (sameEndpoint) {
+            markScope(old, record)
             if (usedByDsh) record.put("usedByDsh", true)
             val choices = old.optJSONObject("choices") ?: JSONObject()
             if (old.optString("model") != model) choices.remove("DSH")
@@ -253,13 +283,16 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
     fun linked(id: String, linked: Boolean) {
         val all = records()
-        all.single { it.getString("id") == id }.put("linked", linked).put("usedByDsh", true)
+        val channel = all.single { it.getString("id") == id }
+        channel.put("linked", linked).put("usedByDsh", true)
+        if (!linked) channel.remove("scopeRevision")
         write(all)
     }
     fun remove(id: String) {
         require(!get(id).let { it.optBoolean("linked") || it.optBoolean("account") })
         require(id.isNotBlank())
         write(records().filterNot { it.getString("id") == id })
+        waiting.drop(id)
     }
     fun binding(program: AgentProgram): ChannelBinding? {
         val row = records().singleOrNull { program.name in it.getJSONArray("agents").strings() } ?: return null
