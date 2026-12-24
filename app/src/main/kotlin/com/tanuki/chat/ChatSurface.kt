@@ -24,7 +24,6 @@ import com.tanuki.web.DshAttachmentKind
 import com.tanuki.web.DshTransport
 import io.flutter.embedding.android.FlutterTextureView
 import io.flutter.embedding.android.FlutterView
-import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.platform.PlatformPlugin
@@ -39,11 +38,13 @@ internal fun ChatSurface(
     onBrowser: () -> Unit, onLink: (String) -> Unit, onHosts: () -> Unit,
     onStart: () -> Unit, onNavigate: (String) -> Unit = {},
     hub: WorkspaceHub? = null, overview: Frame = emptyMap(), forwardIme: Boolean = false,
+    retained: WorkbenchEngine? = null,
     onHubCommand: (String) -> Unit = {}
 ) = key(transport, agents) {
-    val engine = remember { FlutterEngine(activity, null, false) }
+    val holder = retained ?: rememberWorkbenchEngine(activity, agents, transport)
+    val engine = holder.engine
     val view = remember { FlutterView(activity, FlutterTextureView(activity)) }
-    val channel = remember { MethodChannel(engine.dartExecutor.binaryMessenger, "tanuki/chat") }
+    val channel = holder.channel
     val scope = rememberCoroutineScope()
     val s by controller.state.collectAsState()
     val c by composer.state.collectAsState()
@@ -54,7 +55,7 @@ internal fun ChatSurface(
     LaunchedEffect(hub, s.selectedId, online, thread == null) {
         if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online })
     }
-    var ready by remember { mutableStateOf(false) }
+    val ready = holder.ready
     var edit by remember(s.selectedId) { mutableIntStateOf(0) }
     var showApproval by remember(id) { mutableStateOf(false) }
     var voiceState by remember { mutableStateOf<Frame>(emptyMap()) }
@@ -111,6 +112,9 @@ internal fun ChatSurface(
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
     val history = remember(s.messages, s.tools) { chatHistory(s) }
     val awaiting = remember(approvals.pending) { approvals.pending.map { it.request.sessionId }.toSet() }
+    LaunchedEffect(composer, c.sessionId, awaiting) {
+        c.sessionId?.let { composer.setAwaitingApproval(it, it in awaiting) }
+    }
     val sessions = remember(s.sessions, version, awaiting) {
         agents.threads.map {
             mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title,
@@ -129,12 +133,14 @@ internal fun ChatSurface(
         "codexInUse" to agents.codexInUse,
         "parallelRevision" to agents.rounds.revision, "parallelToken" to agents.rounds.token, "parallelRounds" to agents.rounds.frames,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
+        "checkingAgents" to agents.setup.checking,
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
     // 在组合阶段订阅握手状态。仅在 SideEffect 中读取会漏发静止会话的第一帧。
     if (ready) SideEffect {
+        val first = delta.initial
         val changes = delta.next(frame)
-        if (changes.isNotEmpty()) channel.invokeMethod("state", changes)
+        if (changes.isNotEmpty()) channel.invokeMethod(if (first) "snapshot" else "state", changes)
     }
     // 输入法动画只改变 Flutter 内部可用高度。逐帧缩放 TextureView 会拉伸上一帧的文字和按钮。
     // 单独传像素，不重新投影历史、草稿或协作状态。系统已负责缩窗的独立 Activity 不重复扣减。
@@ -155,7 +161,7 @@ internal fun ChatSurface(
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
             if (call.method == "ready") {
-                ready = true
+                holder.ready = true
                 result.success(null)
             } else scope.launch {
                 try {
@@ -197,6 +203,7 @@ internal fun ChatSurface(
                     val message = when (call.method) {
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
+                        "trustGemini" -> "本次请求已失效，请检查 Gemini 会话或等待协作结束"
                         "shareReply" -> "无法分享这条回答，请尝试复制"
                         "forkReply" -> "无法创建分支，请检查连接、对话长度和空闲会话名额"
                         "retryReply" -> "未能重发，请检查这条消息和对话状态"
@@ -215,7 +222,16 @@ internal fun ChatSurface(
             }
         }
         view.attachToFlutterEngine(engine)
-        engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
+        if (!engine.dartExecutor.isExecutingDart) {
+            engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
+        } else if (!holder.ready) {
+            // 冷启动首帧前被通知导航打断时，重新对齐已经启动的 Dart 通道。
+            channel.invokeMethod("rebind", null, object : MethodChannel.Result {
+                override fun success(result: Any?) { if (result == true) holder.ready = true }
+                override fun error(code: String, message: String?, details: Any?) = Unit
+                override fun notImplemented() = Unit
+            })
+        }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> { engine.lifecycleChannel.appIsResumed(); voice.resume() }
@@ -238,7 +254,8 @@ internal fun ChatSurface(
                 try { activity.onBackPressedDispatcher.onBackPressed() } finally { isEnabled = true }
             }
             override fun handleOnBackPressed() {
-                if (!ready) return parent()
+                // 回调在首帧之前就会安装，按键到达时再读取当前握手结果。
+                if (!holder.ready) return parent()
                 channel.invokeMethod("back", null, object : MethodChannel.Result {
                     override fun success(result: Any?) { if (result != true) parent() }
                     override fun error(code: String, message: String?, details: Any?) = parent()
@@ -250,13 +267,14 @@ internal fun ChatSurface(
         onDispose {
             back.release()
             activity.lifecycle.removeObserver(observer)
+            if (holder.ready) channel.invokeMethod("covered", null)
             channel.setMethodCallHandler(null)
             login?.close()
             tools?.close()
             platform.destroy()
+            engine.lifecycleChannel.appIsInactive()
+            engine.lifecycleChannel.appIsPaused()
             view.detachFromFlutterEngine()
-            engine.lifecycleChannel.appIsDetached()
-            engine.destroy()
         }
     }
     if (showApproval) DshApprovalSheet(

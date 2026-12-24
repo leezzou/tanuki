@@ -111,6 +111,20 @@ class DshApprovalControllerTest {
         assertEquals("e2" to DshApprovalOutcome.ALLOWED_ONCE, transport.answers[1])
     }
 
+    @Test fun missingArgumentsBlockAllowAndNeverCreateAChoice() {
+        val harness = Harness()
+        harness.controller.start()
+        val transport = harness.transports.single()
+        harness.toolLookupResult = null
+        transport.listener.onApproval(request("e1"))
+        harness.controller.answer("e1", DshApprovalOutcome.ALLOWED_ONCE, remember = true)
+        assertTrue(transport.answers.isEmpty())
+        assertTrue(harness.controller.state.value.pending.single().error!!.contains("未读取"))
+        harness.controller.answer("e1", DshApprovalOutcome.REJECTED, remember = true)
+        assertEquals(listOf("e1" to DshApprovalOutcome.REJECTED), transport.answers)
+        assertTrue(harness.controller.state.value.remembered.isEmpty())
+    }
+
     @Test fun unknownApprovalCanOnlyBeRejected() {
         val harness = Harness()
         harness.controller.start()

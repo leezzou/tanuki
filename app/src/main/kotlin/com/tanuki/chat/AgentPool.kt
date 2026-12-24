@@ -34,6 +34,8 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var error = ""
     var draft = ""
     var attempt = 0
+    var trustMarker = ""
+        private set
     var response = 0
     var latest = ""
     // 已归档且末轮没有回复时，预览回退到历史正文。协作不会读取预览来生成汇总。
@@ -72,10 +74,23 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     fun begin(text: String) {
         if (history.isEmpty()) title = text.lineSequence().first().take(60)
         append(mapOf("user" to true, "text" to text, "time" to System.currentTimeMillis()))
+        startTurn()
+    }
+    private fun startTurn() {
+        trustMarker = ""
         error = ""
         running = true
         latest = ""
         attempt++
+    }
+
+    fun trustRetry(request: String): String {
+        require(request.isNotBlank() && request == trustMarker && request == marker &&
+            live && !loading && !running && program == AgentProgram.GEMINI && error.isNotEmpty())
+        val text = history.last().takeIf { it["user"] == true }?.get("text") as? String
+        require(!text.isNullOrBlank())
+        startTurn()
+        return text
     }
     private fun commit(partial: Boolean = false) {
         if (stream.isEmpty()) return
@@ -111,6 +126,8 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "session" -> continuation = event["id"] as String
             "done", "error" -> {
                 commit(partial = event["type"] == "error" || event["reason"] == "cancelled")
+                trustMarker = if (running && event["type"] == "error" && event["reason"] == "workspaceTrust" &&
+                    program == AgentProgram.GEMINI && history.lastOrNull()?.get("user") == true) marker else ""
                 running = false
                 if (event["type"] == "error") error = event["message"] as? String ?: "Agent 未完成本轮"
                 if (event["reason"] != "cancelled") response++
@@ -140,6 +157,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     fun finishConnection(owner: Job, failure: String?, remote: Boolean = false): Boolean {
         if (job !== owner) return false
         loading = false
+        trustMarker = ""
         session = null
         stream.clear()
         running = false
@@ -155,7 +173,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         "program" to program.name, "currentModel" to activeModel,
         "live" to live, "loading" to loading, "running" to running, "attempt" to attempt,
         "draft" to draft, "edit" to edit, "stream" to stream.toString(), "history" to history.toList(),
-        "approval" to "", "error" to error
+        "approval" to "", "error" to error, "trustMarker" to trustMarker
     )
 }
 
@@ -251,7 +269,7 @@ internal class AgentPool(
     fun loginCodex() {
         check(!relayOnly)
         check(runtime.state.value.remote.usingPhone)
-        check(!remote && loginJob == null && setup.active == null)
+        check(!remote && loginJob == null && setup.active == null && !setup.checking)
         check(!codexInUse)
         codexLogin = "pending"
         changed()
@@ -297,6 +315,11 @@ internal class AgentPool(
 
     val setup = AgentSetup(scope, ::changed) { program, install ->
         runtime.openAgentSetup(program, install, connectionId)
+    }
+
+    suspend fun refreshPrograms() {
+        check(!relayOnly)
+        setup.refresh { runtime.openAgentInventory(connectionId) }
     }
 
     fun prepare(program: AgentProgram, install: Boolean) {
@@ -406,12 +429,23 @@ internal class AgentPool(
         val session = checkNotNull(thread.session) { "Agent 未连接" }
         check(thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
         thread.begin(text)
-        val attempt = thread.attempt
         if (clearDraft && thread.draft == message) thread.draft = ""
+        return submit(thread, session, text, clearDraft, trustWorkspace = false)
+    }
+
+    fun trustGemini(thread: AgentThread, marker: String) {
+        check(!remote && sameHost() && current === thread && !rounds.active)
+        val session = checkNotNull(thread.session)
+        val text = thread.trustRetry(marker)
+        submit(thread, session, text, clearDraft = false, trustWorkspace = true)
+    }
+
+    private fun submit(thread: AgentThread, session: CliSession, text: String, clearDraft: Boolean, trustWorkspace: Boolean): Job {
+        val attempt = thread.attempt
         save(thread)
         val sending = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                session.prompt(text)
+                session.prompt(text, trustWorkspace)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 if (thread.session !== session || thread.attempt != attempt) return@launch

@@ -609,6 +609,49 @@ class DshComposerControllerTest {
         assertFalse(controller.state.value.generationRunning)
     }
 
+    @Test fun freshEventsAndIdleRetireOnlyTheWatchdogNotice() {
+        val controller = controller(FakeRemote(), runningStaleTimeoutMillis = 80)
+        controller.setSession("s1")
+        controller.setGenerationRunning(true)
+        awaitState(controller) { it.runStateStale }
+        controller.setGenerationRunning(true)
+        assertFalse(controller.state.value.runStateStale)
+        assertNull(controller.state.value.notice)
+        awaitState(controller) { it.runStateStale }
+        controller.setGenerationRunning(false)
+        assertFalse(controller.state.value.generationRunning)
+        assertFalse(controller.state.value.runStateStale)
+        assertNull(controller.state.value.notice)
+
+        controller.setGenerationRunning(true)
+        awaitState(controller) { it.runStateStale }
+        controller.showNotice("提问已放回草稿")
+        controller.setGenerationRunning(false)
+        assertEquals("提问已放回草稿", controller.state.value.notice)
+    }
+
+    @Test fun approvalPausesStaleTimerWithoutInferringAnIdleTurn() {
+        val controller = controller(FakeRemote(), runningStaleTimeoutMillis = 60)
+        controller.setSession("s1")
+        controller.setGenerationRunning(true)
+        awaitState(controller) { it.runStateStale }
+        controller.setAwaitingApproval("other", true)
+        assertTrue(controller.state.value.runStateStale)
+        controller.setAwaitingApproval("s1", true)
+        assertNull(controller.state.value.notice)
+        controller.setGenerationRunning(true)
+        Thread.sleep(180)
+        assertFalse(controller.state.value.runStateStale)
+        assertTrue(controller.state.value.generationRunning)
+        controller.setAwaitingApproval("s1", false)
+        awaitState(controller) { it.runStateStale }
+        controller.setAwaitingApproval("s1", true)
+        controller.setSession("s2")
+        controller.setGenerationRunning(true)
+        awaitState(controller) { it.runStateStale }
+        controller.setGenerationRunning(false)
+    }
+
     @Test fun runningWatchdogRestoresSendAfterNoEvents() {
         val remote = FakeRemote()
         val controller = controller(remote, runningStaleTimeoutMillis = 40)

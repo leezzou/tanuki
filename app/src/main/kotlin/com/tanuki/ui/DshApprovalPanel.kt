@@ -22,7 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,10 +50,11 @@ fun DshApprovalPanel(
     onAnswer: (eventId: String, outcome: DshApprovalOutcome, remember: Boolean) -> Unit,
     onRetry: () -> Unit,
     onClearRemembered: () -> Unit,
+    modifier: Modifier = Modifier,
     sessionTitle: String? = null,
     onForgetRemembered: ((DshRememberedChoice) -> Unit)? = null,
     onDismissNotice: () -> Unit = {},
-    modifier: Modifier = Modifier
+    arrival: Boolean = false
 ) {
     val pending = state.pendingFor(sessionId)
     val others = state.otherPendingCount(sessionId)
@@ -66,23 +67,22 @@ fun DshApprovalPanel(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("审批请求", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            if (pending.size > 0) {
-                Spacer(Modifier.width(8.dp))
-                StatusPill("${pending.size} 条待处理", true)
-            }
-            Spacer(Modifier.width(8.dp))
-            StatusPill(
-                when {
-                    state.ready -> "审批通道已连接"
-                    state.connecting -> "审批通道连接中"
-                    else -> "审批通道未连接"
-                },
-                state.ready
+            Text(
+                if (pending.isEmpty()) "工具权限" else "审批请求",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
             )
             Spacer(Modifier.weight(1f))
-            if (state.remembered.isNotEmpty()) {
-                TextButton(onClick = onClearRemembered) { Text("清除记住的选择") }
+            if (!state.ready || pending.size > 1 || arrival) {
+                Text(
+                    when {
+                        !state.ready -> if (state.connecting) "连接中" else "已断开"
+                        arrival -> "有新请求 · ${pending.size} 项"
+                        else -> "${pending.size} 项待处理"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
         state.error?.let { message ->
@@ -98,7 +98,7 @@ fun DshApprovalPanel(
                         SelectionContainer { Text(message, style = MaterialTheme.typography.bodySmall) }
                         if (state.pending.isNotEmpty()) {
                             Text(
-                                "待审批项仍保留；恢复连接后可继续回答。",
+                                "重新连接后可继续审批",
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
@@ -132,21 +132,11 @@ fun DshApprovalPanel(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    "其他会话还有 $others 个待审批；切换会话后可处理。",
+                    "其他会话还有 $others 项待处理",
                     Modifier.padding(12.dp),
                     style = MaterialTheme.typography.bodySmall
                 )
             }
-        }
-        if (state.remembered.isNotEmpty()) {
-            RememberedChoices(state.remembered, onForgetRemembered, onClearRemembered)
-        }
-        if (pending.size > 1) {
-            Text(
-                "待审批共 ${pending.size} 条；每张卡片独立回答，允许/拒绝只作用于本卡片。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
         pending.forEachIndexed { index, item ->
             key(item.request.eventId) {
@@ -160,6 +150,9 @@ fun DshApprovalPanel(
                 )
             }
         }
+        if (state.remembered.isNotEmpty()) {
+            RememberedChoices(state.remembered, onForgetRemembered, onClearRemembered)
+        }
         if (state.connecting) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -167,7 +160,7 @@ fun DshApprovalPanel(
             ) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 Text(
-                    "正在连接官方审批通道…",
+                    "正在连接…",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -202,7 +195,7 @@ private fun RememberedChoices(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "仅本次原生运行有效；撤销后相同审批不会自动回答。",
+                        "仅本次运行有效，撤销后恢复询问",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -250,209 +243,128 @@ private fun ApprovalCard(
     sessionLabel: String,
     onAnswer: (String, DshApprovalOutcome, Boolean) -> Unit
 ) {
-    var remember by rememberSaveable(item.request.eventId) { mutableStateOf(false) }
-    var argumentsExpanded by rememberSaveable(item.request.eventId) { mutableStateOf(false) }
-    var confirmHighRisk by rememberSaveable(item.request.eventId) { mutableStateOf(false) }
+    // 参数补齐、风险变化或切换连接时，取消已经点过的确认。二次确认不跨页面恢复。
+    var keep by remember(item.request, item.arguments, item.risk, ready) { mutableStateOf(false) }
+    var details by remember(item.request, item.arguments) { mutableStateOf(false) }
+    var confirming by remember(item, ready, keep) { mutableStateOf(false) }
     val highRisk = item.risk.level == DshRiskLevel.HIGH
+    val canAnswer = ready && !item.answering
+    val canAllow = canAnswer && item.approvalBlocked == null
+    val colors = MaterialTheme.colorScheme
     val reason = item.request.displayReason ?: item.request.reason
-    val source = item.request.source?.takeIf { it.isNotBlank() }
+    val summary = remember(item.arguments) { DshApprovalPresentation.summarize(item.arguments) }
+    val command = remember(item.arguments) { DshToolArguments.command(item.arguments) }
+    val directory = remember(item.arguments) { DshToolArguments.cwd(item.arguments) }
+    val escalation = remember(item.arguments) { DshApprovalPresentation.requestsFullAccess(item.arguments) }
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(16.dp),
+        color = colors.surfaceContainerHigh,
+        contentColor = colors.onSurface,
+        shape = RoundedCornerShape(18.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Surface(
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        buildString {
-                            if (total > 1) {
-                                append("第 ")
-                                append(ordinal)
-                                append("/")
-                                append(total)
-                                append(" 条 · ")
-                            }
-                            append(
-                                when {
-                                    item.answering -> "正在回传官方审批…"
-                                    item.automatic -> "按记住的选择自动回答"
-                                    else -> "等待审批"
-                                }
-                            )
-                        },
-                        style = MaterialTheme.typography.labelMedium
+                        (if (total > 1) "$ordinal/$total · " else "") + item.request.toolName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "来源：${source ?: "官方工具调用"} · $sessionLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        listOfNotNull(item.request.source?.takeIf { it.isNotBlank() }, sessionLabel).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
                 }
+                DshRiskPill(item.risk.level, item.risk.summary)
             }
-            Column(
-                Modifier.padding(start = 14.dp, end = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Text(
+                when {
+                    item.request.unknownTool -> "无法识别该工具，只能拒绝"
+                    item.lookupPending -> "正在读取工具参数…"
+                    item.lookupError != null -> "未能读取参数，暂时只能拒绝"
+                    escalation -> "请求在沙箱外执行，命令可访问豆芽有权读写的文件。"
+                    else -> item.risk.summary
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (highRisk || item.lookupError != null) colors.error else colors.onSurface
+            )
+            if (summary != null) {
+                Surface(
+                    color = colors.surfaceContainerLow,
+                    shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        item.request.toolName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    DshRiskPill(item.risk.level, item.risk.summary)
-                }
-                Text(
-                    "风险等级：${item.risk.level.label} · ${item.risk.summary}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (highRisk) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    reason ?: "工具 ${item.request.toolName} 请求权限；请确认是否允许。",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                if (item.request.unknownTool) {
-                    Text(
-                        "官方未提供可识别的工具类型；只能拒绝，不能按记忆自动允许。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                if (item.lookupPending) {
-                    Text(
-                        "正在按该审批所属会话读取工具参数与风险…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                item.lookupError?.let { lookupError ->
-                    Text(
-                        lookupError,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                DshApprovalPresentation.summarize(item.arguments)?.let { summary ->
-                    Text(
-                        "参数摘要（${summary.field}）：${summary.headline}",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                val arguments = DshToolArguments.pretty(item.arguments)
-                if (arguments != null) {
-                    val collapsed = !argumentsExpanded && arguments.length > MAX_COLLAPSED_ARGUMENTS
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        SelectionContainer {
                             Text(
-                                "完整参数",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                command ?: summary.headline,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace
                             )
-                            SelectionContainer {
-                                Text(
-                                    if (collapsed) arguments.take(MAX_COLLAPSED_ARGUMENTS) + "…" else arguments,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                        }
+                        if (directory != null && directory != summary.headline) {
+                            Text(directory, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                }
+            } else if (!reason.isNullOrBlank()) {
+                Text(reason, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (!item.arguments.isNullOrBlank() || (reason != null && summary != null)) {
+                TextButton(onClick = { details = !details }) {
+                    Text(if (details) "收起详情" else "查看原因和参数")
+                }
+                if (details) {
+                    SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (summary != null && !reason.isNullOrBlank()) {
+                                Text(reason, style = MaterialTheme.typography.bodySmall)
                             }
-                            if (arguments.length > MAX_COLLAPSED_ARGUMENTS) {
-                                TextButton(onClick = { argumentsExpanded = !argumentsExpanded }) {
-                                    Text(if (argumentsExpanded) "收起参数" else "展开完整参数")
-                                }
+                            DshToolArguments.pretty(item.arguments)?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                             }
                         }
                     }
-                } else {
-                    Text(
-                        "官方请求未附带参数；可在对应工具卡片中查看调用详情。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = remember,
-                        onCheckedChange = { remember = it },
-                        enabled = ready && !item.answering && !item.lookupPending && !item.request.unknownTool
-                    )
-                    Text(
-                        "本次运行内记住此工具与风险等级",
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                }
-                if (remember && highRisk) {
-                    Text(
-                        "高风险工具被记住后，相同会话/工具/风险等级会自动允许；请确认这是有意选择。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                if (highRisk && confirmHighRisk) {
-                    Text(
-                        "这是高风险操作。再次点击“确认允许高风险”才会回传官方；点“拒绝”不会执行。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                item.error?.let { error ->
-                    Text(
-                        error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                if (item.automatic) {
-                    Text(
-                        "已按记住的选择自动回答；若失败会保留此卡片并显示错误。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
-            Row(
-                Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            if (item.approvalBlocked == null && !item.automatic) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = keep, onCheckedChange = { keep = it }, enabled = canAllow)
+                    Text("本次运行记住选择", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (keep) {
+                Text(
+                    "此会话中，同一工具和风险等级将自动沿用本次选择，即使命令内容不同。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (highRisk) colors.error else colors.onSurfaceVariant
+                )
+            }
+            if (item.automatic || item.answering) {
+                Text(if (item.automatic) "正在沿用已记住的选择…" else "正在提交…",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            item.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
-                    enabled = ready && !item.answering,
-                    onClick = { onAnswer(item.request.eventId, DshApprovalOutcome.REJECTED, remember) }
+                    modifier = Modifier.weight(1f), enabled = canAnswer,
+                    onClick = { onAnswer(item.request.eventId, DshApprovalOutcome.REJECTED, keep && canAllow) }
                 ) { Text("拒绝") }
                 Button(
-                    enabled = ready && !item.answering && !item.lookupPending && !item.request.unknownTool,
+                    modifier = Modifier.weight(1.3f), enabled = canAllow,
                     onClick = {
-                        if (highRisk && !confirmHighRisk) {
-                            confirmHighRisk = true
-                        } else {
-                            onAnswer(item.request.eventId, DshApprovalOutcome.ALLOWED_ONCE, remember)
+                        if (highRisk && !confirming) confirming = true
+                        else {
+                            confirming = false
+                            onAnswer(item.request.eventId, DshApprovalOutcome.ALLOWED_ONCE, keep)
                         }
                     }
                 ) {
-                    Text(
-                        when {
-                            highRisk && !confirmHighRisk -> "允许一次"
-                            highRisk -> "确认允许高风险"
-                            else -> "允许一次"
-                        }
-                    )
+                    Text(when {
+                        confirming -> "确认允许高风险"
+                        keep -> "允许并记住"
+                        else -> "允许一次"
+                    })
                 }
             }
         }
@@ -463,5 +375,3 @@ private fun ApprovalCard(
 object DshApprovalActions {
     fun canForget(onForget: ((DshRememberedChoice) -> Unit)?): Boolean = onForget != null
 }
-
-private const val MAX_COLLAPSED_ARGUMENTS = 1_200

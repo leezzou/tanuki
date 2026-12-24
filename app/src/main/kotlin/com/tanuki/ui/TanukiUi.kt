@@ -187,10 +187,16 @@ data class TanukiUiCallbacks(
 internal val Snapshot.tanukiBusy: Boolean get() = operationActive
 internal val Snapshot.tanukiIdle: Boolean get() = !tanukiBusy &&
     service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)
-internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File, Browser, Back, Refresh, Stop, Chevron, Download, Expand, Contract }
+internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File, Browser, Back, Refresh, Stop, Chevron, Download, Expand, Contract, Desktop, Scan, Paste, Photo }
 
 /** 宿主只保留最近一次尚未处理的请求，避免退出引导时重新跳到旧页面。 */
 enum class PageDestination { WORKSPACE, CHAT, FILES, BROWSER, REMOTE }
+
+/** 同一设置页只入栈一次。子页面相互跳转时回到已存在的那一层。 */
+internal fun nextSettingsPath(path: List<String>, section: String): ArrayList<String> {
+    val index = path.indexOf(section)
+    return ArrayList(if (index < 0) path + section else path.take(index + 1))
+}
 
 @Composable
 fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
@@ -225,16 +231,16 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
     val pageStates = rememberSaveableStateHolder()
     var browserFullscreen by rememberSaveable { mutableStateOf(false) }
     var settingsReturn by rememberSaveable { mutableIntStateOf(1) }
-    var settingsSection by rememberSaveable { mutableStateOf<String?>(null) }
-    var settingsParent by rememberSaveable { mutableStateOf<String?>(null) }
+    // 仅显式打开原生设置目录时保留空标题。直接入口返回实际来源，避免多出一套设置首页。
+    var sections by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    val settingsSection = sections.lastOrNull()?.ifEmpty { null }
     var query by rememberSaveable { mutableStateOf("") }
     var searchTarget by rememberSaveable { mutableStateOf<String?>(null) }
     fun navigate(index: Int) {
         if (index == 3) callbacks.openBrowser()
         if (index == 4 || tab == 4) {
             settingsReturn = 1
-            settingsSection = null
-            settingsParent = null
+            sections = emptyList()
             searchTarget = null
             query = ""
         }
@@ -247,21 +253,23 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
     LaunchedEffect(activeFullscreen) { callbacks.setFullscreen(activeFullscreen) }
     DisposableEffect(Unit) { onDispose { callbacks.setFullscreen(false) } }
     fun openSection(section: String? = null) {
-        val previous = tab
-        navigate(4)
-        settingsReturn = previous.takeUnless { it == 4 } ?: 1
-        settingsSection = section
+        if (tab != 4) {
+            val previous = tab
+            navigate(4)
+            settingsReturn = previous
+        }
+        sections = nextSettingsPath(sections, section.orEmpty())
+        searchTarget = null
     }
     fun openSettings() = openSection()
     fun openStorageSettings() = openSection("存储与空间")
     fun settingsBack() {
         when {
-            settingsSection != null -> {
-                settingsSection = settingsParent
-                settingsParent = null
+            sections.size > 1 -> {
+                sections = sections.dropLast(1)
                 searchTarget = null
             }
-            query.isNotEmpty() -> query = ""
+            settingsSection == null && query.isNotEmpty() -> query = ""
             else -> navigate(settingsReturn)
         }
     }
@@ -318,11 +326,14 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
             onCancel = { callbacks.command("CANCEL") }, onCancelTransfer = callbacks.cancelTransfer,
             onRetry = { command ->
                 if (command == "OPEN_COMPONENTS") {
-                    openSettings(); settingsSection = "组件维护与诊断"
+                    openSection("组件维护与诊断")
                 } else callbacks.command(command)
             }, modifier = modifier.widthIn(max = 360.dp))
     }
-    Scaffold(modifier = Modifier.fillMaxSize(), containerColor = MaterialTheme.colorScheme.background,
+    val management = tab == 0 || tab == 4
+    val container = if (management) Color.Transparent else MaterialTheme.colorScheme.background
+    Scaffold(modifier = Modifier.fillMaxSize().then(if (management) Modifier.workbenchBackground() else Modifier),
+        containerColor = container,
         contentWindowInsets = if (activeFullscreen) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         topBar = {
             Column {
@@ -360,7 +371,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
         // 外壳统一预留系统栏，子页不重复叠加同一 inset。
         val bottomInset = 0.dp
         val pageModifier = Modifier.fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(container)
             .padding(padding)
             .consumeWindowInsets(padding)
             // Flutter 保持固定纹理大小，自行避让输入法。其他原生页面仍由 Compose 避让。
@@ -394,11 +405,11 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                         }
                     }
                     3 -> pageStates.SaveableStateProvider("browser") {
-                        agentBrowserPage(pageContentModifier, browserFullscreen, { browserFullscreen = it }, ::openSettings, bottomInset)
+                        agentBrowserPage(pageContentModifier, browserFullscreen, { browserFullscreen = it }, { openSection("浏览器设置") }, bottomInset)
                     }
                     else -> pageStates.SaveableStateProvider("content-$tab-${settingsSection.takeIf { tab == 4 }}") {
                         val bottomSpace = 32.dp + bottomInset
-                        Box(pageContentModifier.background(tanukiPageBrush())) {
+                        Box(pageContentModifier) {
                             // 远程页自带滚动与下拉刷新；放进外层 verticalScroll 会嵌套滚动并让手势失效。
                             if (tab == 4 && settingsSection == "远程主机") {
                                 Box(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize()) {
@@ -422,14 +433,9 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                                     else SettingsPage(model, callbacks, settingsSection, ::openStorageSettings,
                                         query, { query = it }, SettingsTarget.fromSavedName(searchTarget),
                                         onSearch = { target ->
+                                            openSection(target.section)
                                             searchTarget = target.name
-                                            settingsParent = null
-                                            settingsSection = target.section
-                                        }) { section ->
-                                        settingsParent = settingsSection
-                                        searchTarget = null
-                                        settingsSection = section
-                                    }
+                                        }, select = { openSection(it) })
                                 }
                             }
                         }
@@ -453,13 +459,22 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
 }
 
 @Composable
-private fun TanukiHeader(title: String, nested: Boolean, back: () -> Unit, actions: @Composable RowScope.() -> Unit) {
-    Row(Modifier.statusBarsPadding().fillMaxWidth().heightIn(min = 56.dp)
-        .padding(start = 4.dp, end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = back) { TanukiIcon(TanukiGlyph.Back, if (nested) "返回上一页" else "返回聊天") }
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-        actions()
+internal fun TanukiHeader(
+    title: String, nested: Boolean, back: () -> Unit,
+    description: String = if (nested) "返回上一页" else "返回聊天",
+    actions: @Composable RowScope.() -> Unit = {}
+) {
+    Box(Modifier.statusBarsPadding().fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp)) {
+        IconButton(onClick = back, modifier = Modifier.align(Alignment.CenterStart)) {
+            TanukiIcon(TanukiGlyph.Back, description)
+        }
+        Text(
+            title, modifier = Modifier.align(Alignment.Center).padding(horizontal = 60.dp),
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold, maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+        )
+        Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically, content = actions)
     }
 }
 
@@ -1062,10 +1077,16 @@ private fun ReadOnlyRow(title: String, value: String) {
 
 @Composable
 internal fun ActionRow(title: String, detail: String? = null, enabled: Boolean = true,
-                      contentPadding: PaddingValues = PaddingValues(vertical = TanukiSpace.MD_DP.dp), onClick: () -> Unit) {
+                      contentPadding: PaddingValues = PaddingValues(vertical = TanukiSpace.MD_DP.dp),
+                      glyph: TanukiGlyph? = null, onClick: () -> Unit) {
     val contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else tanukiDisabledContentColor()
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .padding(contentPadding), verticalAlignment = Alignment.CenterVertically) {
+        if (glyph != null) {
+            TanukiIcon(glyph, tint = if (enabled) MaterialTheme.colorScheme.primary else tanukiDisabledContentColor(),
+                modifier = Modifier.size(21.dp))
+            Spacer(Modifier.width(14.dp))
+        }
         Column(Modifier.weight(1f).padding(end = TanukiSpace.MD_DP.dp), verticalArrangement = Arrangement.spacedBy(TanukiSpace.XS_DP.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = contentColor)
             if (detail != null) Caption(detail)
@@ -1165,6 +1186,47 @@ internal fun TanukiIcon(glyph: TanukiGlyph, description: String? = null, modifie
                     path.moveTo(5f, 3f); path.lineTo(14f, 3f); path.lineTo(20f, 9f); path.lineTo(20f, 21f)
                     path.lineTo(5f, 21f); path.close(); path.moveTo(14f, 3f); path.lineTo(14f, 9f); path.lineTo(20f, 9f)
                     path.moveTo(9f, 13f); path.lineTo(16f, 13f); path.moveTo(9f, 17f); path.lineTo(16f, 17f)
+                }
+                TanukiGlyph.Desktop -> {
+                    drawRoundRect(tint, Offset(2f, 3f), Size(20f, 14f), CornerRadius(2f), style = stroke)
+                    path.moveTo(12f, 17f)
+                    path.lineTo(12f, 21f)
+                    path.moveTo(8f, 21f)
+                    path.lineTo(16f, 21f)
+                }
+                TanukiGlyph.Scan -> {
+                    for (corner in listOf(Offset(3f, 3f), Offset(3f, 15f), Offset(15f, 3f))) {
+                        drawRoundRect(tint, corner, Size(6f, 6f), CornerRadius(1f), style = stroke)
+                    }
+                    path.moveTo(15f, 14f)
+                    path.lineTo(15f, 17f)
+                    path.lineTo(18f, 17f)
+                    path.lineTo(18f, 21f)
+                    path.lineTo(21f, 21f)
+                    drawCircle(tint, 1.2f, Offset(21f, 14f))
+                    drawCircle(tint, 1.2f, Offset(14f, 21f))
+                }
+                TanukiGlyph.Paste -> {
+                    drawRoundRect(tint, Offset(8f, 2f), Size(8f, 5f), CornerRadius(2f), style = stroke)
+                    path.moveTo(8f, 4f)
+                    path.lineTo(4f, 4f)
+                    path.lineTo(4f, 21f)
+                    path.lineTo(20f, 21f)
+                    path.lineTo(20f, 4f)
+                    path.lineTo(16f, 4f)
+                    for (y in listOf(12f, 16f)) {
+                        path.moveTo(8f, y)
+                        path.lineTo(16f, y)
+                    }
+                }
+                TanukiGlyph.Photo -> {
+                    drawRoundRect(tint, Offset(3f, 3f), Size(18f, 18f), CornerRadius(3f), style = stroke)
+                    drawCircle(tint, 1.7f, Offset(8f, 8f))
+                    path.moveTo(4f, 18f)
+                    path.lineTo(9f, 13f)
+                    path.lineTo(12f, 16f)
+                    path.lineTo(17f, 10f)
+                    path.lineTo(21f, 14f)
                 }
                 TanukiGlyph.Browser -> {
                     drawCircle(tint, 9f, Offset(12f, 12f), style = stroke)

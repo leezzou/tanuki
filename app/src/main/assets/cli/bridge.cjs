@@ -23,6 +23,19 @@ const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const error = message => send({type:'error',message});
 let config, active, sessionId, binary, closing = false;
 let history = [];
+let trustRequest, trustedFolder;
+
+// 只为本机启动器指定的工作区生成临时规则，不替代用户已有的 Gemini 目录决策。
+function workspaceIdentity() {
+  try {
+    const cwd = fs.realpathSync(process.cwd());
+    if (path.basename(cwd) !== 'workspaces') return;
+    const current = path.join(process.env.HOME,'.gemini','trustedFolders.json');
+    if (fs.lstatSync(current,{throwIfNoEntry:false})) return;
+    const stat = fs.statSync(cwd,{bigint:true});
+    if (stat.isDirectory()) return {cwd,id:[cwd,stat.dev,stat.ino].join(':')};
+  } catch {}
+}
 
 function check(ok) {
   if (!ok) throw new Error('无效请求');
@@ -198,6 +211,14 @@ function environment(settings,turn) {
           JSON.stringify({security:{auth:{selectedType:'gemini-api-key'}}}));
         // 自定义网关同样遵守用户在交互界面做出的工作区信任选择。
         env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = path.join(process.env.HOME,'.gemini','trustedFolders.json');
+      }
+      if (turn && trustedFolder) {
+        const folder = workspaceIdentity();
+        check(folder && folder.id === trustedFolder);
+        turn.temp = fs.mkdtempSync(path.join(fs.realpathSync(env.HOME),'gemini-turn-'));
+        const file = path.join(turn.temp,'trustedFolders.json');
+        fs.writeFileSync(file,JSON.stringify({[folder.cwd]:'TRUST_FOLDER'}),{mode:0o600,flag:'wx'});
+        env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = file;
       }
       set('GEMINI_API_KEY',apiKey);
       set('GOOGLE_GEMINI_BASE_URL',sdkRoot(baseUrl,'/v1beta'));
@@ -468,6 +489,11 @@ function finish(turn,code) {
   if (closing) return;
   if (turn.cancelled) return send({type:'done',reason:'cancelled'});
   try { consume(turn,'',true); } catch { turn.failed = true; }
+  if (program === 'GEMINI' && code === 55 && !turn.failed && !turn.answer && !turn.id && !trustedFolder) {
+    const folder = workspaceIdentity();
+    if (folder && folder.id === turn.workspace) trustRequest = {id:folder.id,text:turn.text};
+    return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
+  }
   if (turn.failed || code !== 0 || !turn.answer.trim()) return error(failure);
   if (turn.pending) send({type:'text',text:turn.pending});
   if (turn.id && turn.id !== sessionId) {
@@ -526,10 +552,18 @@ function forward(turn,req,res) {
   req.pipe(outbound);
 }
 
-function prompt(text) {
+function prompt(text,approve) {
+  const pending = trustRequest;
+  trustRequest = undefined;
+  const workspace = program === 'GEMINI' ? workspaceIdentity()?.id : undefined;
+  if (trustedFolder && trustedFolder !== workspace) trustedFolder = undefined;
+  if (approve !== undefined) {
+    check(approve === true && pending && pending.text === text && pending.id === workspace);
+    trustedFolder = workspace;
+  }
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
   const request = invocation(text);
-  const turn = active = {text,id:request.id,buffer:'',answer:'',pending:''};
+  const turn = active = {text,workspace,id:request.id,buffer:'',answer:'',pending:''};
   if (!config.baseUrl || (program !== 'PI' && program !== 'OPENCODE')) return launch(turn,request);
   turn.token = randomUUID();
   const server = turn.server = http.createServer((req,res)=>{
@@ -582,7 +616,7 @@ function handle(line) {
       return;
     }
     check(frame.type === 'prompt' && !active);
-    prompt(frame.text);
+    prompt(frame.text,frame.trustWorkspace);
   } catch {
     if (config) error('无法执行此请求，请检查消息与会话状态');
     else {

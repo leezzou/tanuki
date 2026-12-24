@@ -8,9 +8,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
+import com.tanuki.ui.TanukiGlyph
+import com.tanuki.ui.TanukiHeader
+import com.tanuki.ui.TanukiIcon
+import com.tanuki.ui.workbenchBackground
+import com.tanuki.ui.design.TanukiButton
+import com.tanuki.ui.design.TanukiOutlinedButton
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -119,41 +123,48 @@ internal fun PairingPage(onBack: () -> Unit, onConnect: (String) -> Unit) {
     LaunchedEffect(hosts) { PairedHosts.invalidations.collect { reload++ } }
     BackHandler(enabled = flow == null) { onBack() }
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("DSH Remote") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                }
-            )
-        }
+        modifier = Modifier.fillMaxSize().workbenchBackground(),
+        containerColor = Color.Transparent,
+        topBar = { TanukiHeader("DSH Remote", nested = true, back = onBack, description = "返回") }
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("我的电脑", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
             if (entries == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (entries?.isEmpty() == true) {
-                Text("在电脑上打开 DSH Remote 的设备配对码，用手机扫描。",
-                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 36.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.primaryContainer) {
+                        TanukiIcon(TanukiGlyph.Desktop, tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(22.dp).size(42.dp))
+                    }
+                    Text("配对电脑", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text("在电脑上打开 DSH Remote 的设备配对码",
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else if (!entries.isNullOrEmpty()) {
+                Text("我的电脑", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             }
-            Button(onClick = ::scan, enabled = flow == null && !deleting && !decoding, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.Add, contentDescription = null)
+            TanukiButton(onClick = ::scan, enabled = flow == null && !deleting && !decoding, modifier = Modifier.fillMaxWidth()) {
+                TanukiIcon(TanukiGlyph.Scan, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("扫码配对")
             }
-            OutlinedButton(onClick = {
+            TanukiOutlinedButton(onClick = {
                 failure = null
                 try { imagePicker.launch("image/*") }
                 catch (_: Exception) { failure = "无法打开图片选择器，请改用扫码" }
             }, enabled = flow == null && !deleting && !decoding, modifier = Modifier.fillMaxWidth()) {
                 if (decoding) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
+                } else {
+                    TanukiIcon(TanukiGlyph.Photo, modifier = Modifier.size(20.dp))
                 }
+                Spacer(Modifier.width(8.dp))
                 Text(if (decoding) "正在识别配对码" else "从图片识别")
             }
             failure?.let { message ->

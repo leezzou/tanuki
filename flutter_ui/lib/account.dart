@@ -52,10 +52,12 @@ class _AccountsState extends State<_Accounts> {
     }
   }
 
-  Future<void> _edit([Wire? profile]) async {
+  Future<void> _edit([Wire? profile, String? target]) async {
     if (data == null || working) return;
     final saved = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(builder: (_) => _ProfileEditor(chat, data!, profile)),
+      MaterialPageRoute(
+        builder: (_) => _ProfileEditor(chat, data!, profile, target: target),
+      ),
     );
     if (mounted && saved == true) await _load();
   }
@@ -266,15 +268,20 @@ class _AccountsState extends State<_Accounts> {
                     _HubRow(Icons.refresh_rounded, error!, _load)
                   else if (data == null)
                     const Center(child: CircularProgressIndicator())
-                  else if (rows.isNotEmpty) ...[
+                  else if (!remote || rows.isNotEmpty) ...[
                     _ViewSwitch(
                       const ['按渠道', '按 Agent'],
                       _view,
                       (v) => setState(() => _view = v),
                     ),
                     if (_view == 1)
-                      _AgentBindings(chat, data!, _load, () => _edit())
-                    else
+                      _AgentBindings(
+                        chat,
+                        data!,
+                        _load,
+                        (agent) => _edit(null, agent),
+                      )
+                    else if (rows.isNotEmpty)
                       _HubGroup('', [
                         for (final row in rows)
                           _HubRow(
@@ -477,7 +484,8 @@ class _DeepSeekLoginState extends State<_DeepSeekLogin>
 }
 
 class _ProfileEditor extends StatefulWidget {
-  const _ProfileEditor(this.chat, this.data, this.profile);
+  const _ProfileEditor(this.chat, this.data, this.profile, {this.target});
+  final String? target;
   final ChatModel chat;
   final Wire data;
   final Wire? profile;
@@ -497,10 +505,32 @@ class _ProfileEditorState extends State<_ProfileEditor>
     text: widget.profile?['baseUrl'] as String?,
   );
   final secret = TextEditingController();
-  late String provider = widget.profile?['provider'] as String? ?? 'openai';
+  // 从具体 Agent 进入时仅列出它能使用的协议，避免保存后才发现所选 Agent 不可用。
+  late final providers = _channelNames.entries.where((item) {
+    final target = widget.target;
+    return target == null ||
+        ((widget.data['compatible'] as Map?)?[item.key] as List?)?.contains(
+              target,
+            ) ==
+            true;
+  }).toList();
+  late String provider =
+      widget.profile?['provider'] as String? ?? _defaultProvider();
+  String _defaultProvider() {
+    final preferred = switch (widget.target) {
+      'CLAUDE' => 'anthropic',
+      'GEMINI' => 'google',
+      _ => 'openai',
+    };
+    return providers.any((item) => item.key == preferred)
+        ? preferred
+        : providers.firstOrNull?.key ?? 'openai';
+  }
+
   late bool noAuth = widget.profile?['noAuth'] == true;
   bool clear = false, working = false;
   late bool useDsh =
+      widget.target == null &&
       !widget.chat.has('cli') &&
       !widget.chat.has('remote') &&
       (widget.profile == null || widget.profile?['linked'] == true);
@@ -509,6 +539,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
       !widget.chat.has('cli') &&
       provider != 'google';
   late final assigned = <String>{
+    if (widget.target case final String target) target,
     ...?(widget.profile?['agents'] as List?)?.cast<String>(),
   };
   List<String> get allowed =>
@@ -533,6 +564,12 @@ class _ProfileEditorState extends State<_ProfileEditor>
     if (working) return;
     if (reveal) setState(() => reveal = false);
     final chat = widget.chat;
+    if (widget.target != null &&
+        assigned.contains(widget.target) &&
+        !allowed.contains(widget.target)) {
+      chat.message('${_sourceName(widget.target!)} 不支持此地址，请改用兼容的协议');
+      return;
+    }
     if (provider == 'magpie' && base.text.trim().isEmpty) {
       chat.message('请填写手机可访问的 Magpie 地址');
       return;
@@ -711,7 +748,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
       }
       noAuth = reveal = false;
       fetchError = null;
-      assigned.removeWhere((id) => !allowed.contains(id));
+      assigned.removeWhere(
+        (id) => !allowed.contains(id) && id != widget.target,
+      );
       secret.clear();
     });
   }
@@ -787,7 +826,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         decoration: _field('供应商 / 协议'),
         borderRadius: BorderRadius.circular(18),
         items: [
-          for (final e in _channelNames.entries)
+          for (final e in providers)
             DropdownMenuItem(
               value: e.key,
               child: Text(e.value, overflow: TextOverflow.ellipsis),
@@ -822,7 +861,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
           reveal = false;
           fetchError = null;
           if (v.trim().isEmpty) noAuth = false;
-          assigned.removeWhere((id) => !allowed.contains(id));
+          assigned.removeWhere(
+            (id) => !allowed.contains(id) && id != widget.target,
+          );
         }),
         decoration: _field(
           '自定义 API 地址',
@@ -950,6 +991,17 @@ class _ProfileEditorState extends State<_ProfileEditor>
     ]);
   }
 
+  String get _saveLabel {
+    if (canDsh && useDsh) return '保存并使用';
+    if (widget.target == null) return '保存';
+    final programs = assigned.where(allowed.contains).toList();
+    return switch (programs.length) {
+      0 => '保存',
+      1 => '保存并分配给 ${_sourceName(programs.single)}',
+      _ => '保存并分配给 ${programs.length} 个 Agent',
+    };
+  }
+
   Widget _sharing() {
     final linked = widget.profile?['linked'] == true;
     final theme = Theme.of(context);
@@ -1009,7 +1061,11 @@ class _ProfileEditorState extends State<_ProfileEditor>
           toolbarHeight: compact ? 44 : 60,
           centerTitle: true,
           title: Text(
-            widget.profile == null ? '填写 API Key' : '编辑渠道',
+            widget.target != null
+                ? '为 ${_sourceName(widget.target!)} 添加渠道'
+                : widget.profile == null
+                ? '填写 API Key'
+                : '编辑渠道',
             style: theme.textTheme.titleMedium,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -1083,9 +1139,10 @@ class _ProfileEditorState extends State<_ProfileEditor>
                                 Text('正在保存'),
                               ],
                             )
-                          : Text(
-                              canDsh && useDsh ? '保存并使用' : '保存',
-                              key: ValueKey(canDsh && useDsh),
+                          : FittedBox(
+                              key: ValueKey(_saveLabel),
+                              fit: BoxFit.scaleDown,
+                              child: Text(_saveLabel),
                             ),
                     ),
                   ),
@@ -1159,8 +1216,18 @@ class _ModelPickerState extends State<_ModelPicker> {
 
   Future<void> _add() async {
     if (data == null) return;
+    final program = cli ? chat.text('program') : '';
+    final compatible = data!['compatible'] as Map?;
+    final target =
+        program.isNotEmpty &&
+            compatible != null &&
+            compatible.values.any((v) => v is List && v.contains(program))
+        ? program
+        : null;
     final saved = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(builder: (_) => _ProfileEditor(chat, data!, null)),
+      MaterialPageRoute(
+        builder: (_) => _ProfileEditor(chat, data!, null, target: target),
+      ),
     );
     if (saved == true && mounted) await _load();
   }
@@ -1432,12 +1499,20 @@ class _ModelPickerState extends State<_ModelPicker> {
                       '使用 CLI 自带设置',
                       disabled ? null : () => _choose({'id': ''}),
                     ),
-                  _HubRow(
-                    Icons.add_rounded,
-                    '填写 API Key',
-                    data == null || working ? null : _add,
-                    detail: '添加渠道并从供应商获取模型',
-                  ),
+                  if (cli && chat.text('program') == 'ANTIGRAVITY')
+                    _HubRow(
+                      Icons.account_circle_outlined,
+                      'Antigravity 官方账号',
+                      working ? null : () => showAccounts(context, chat),
+                      detail: '在「其他 CLI 登录」中授权',
+                    )
+                  else
+                    _HubRow(
+                      Icons.add_rounded,
+                      '填写 API Key',
+                      data == null || working ? null : _add,
+                      detail: '添加渠道并从供应商获取模型',
+                    ),
                 ]),
               if (cli && remote) const Text('远程 CLI 使用目标主机的模型配置。'),
               if (!cli && !online)

@@ -70,8 +70,8 @@ class OfficialCliTest {
         isolated()
         assumeTrue(args.containsKey("prepareMissing"))
         val program = AgentProgram.valueOf(requireNotNull(args.getString("prepareMissing")))
-        require(program in setOf(AgentProgram.PI, AgentProgram.OPENCODE))
-        suspend fun setup(install: Boolean) = withTimeout(660_000L) {
+        require(program != AgentProgram.CUSTOM)
+        suspend fun setup(install: Boolean) = withTimeout(760_000L) {
             runtime.openAgentSetup(program, install, null).use { pipe ->
                 val cancel = launch(start = CoroutineStart.UNDISPATCHED) {
                     try { awaitCancellation() } finally { pipe.close() }
@@ -89,14 +89,71 @@ class OfficialCliTest {
         }
     }
 
+    /** 读取安装状态时不启动任何 CLI。只核对隔离设备中主动指定的已装程序。 */
+    @Test fun installedProgramInventory(): Unit = runBlocking(Dispatchers.IO) {
+        isolated()
+        val names = args.getString("installedPrograms").orEmpty()
+        assumeTrue(names.isNotBlank())
+        check(runtime.awaitInitialized())
+        val results = withTimeout(40_000L) {
+            runtime.openAgentInventory(null).use { pipe ->
+                val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try { awaitCancellation() } finally { pipe.close() }
+                }
+                try { readAgentInventory(pipe.input) } finally { closer.cancel() }
+            }
+        }
+        assertEquals(AgentProgram.entries.toSet(), results.keys)
+        names.split(',').forEach { assertEquals(it, "INSTALLED", results[AgentProgram.valueOf(it)]) }
+    }
+
     @Test fun localGatewayTurn(): Unit = runBlocking(Dispatchers.IO) {
         isolated()
         assumeTrue(args.containsKey("gatewayAgent"))
         val agent = AgentProgram.valueOf(requireNotNull(args.getString("gatewayAgent")))
-        check(agent in setOf(AgentProgram.QWEN, AgentProgram.CODEX, AgentProgram.PI, AgentProgram.OPENCODE))
-        val config = JSONObject().put("provider", "openai").put("baseUrl", "http://127.0.0.1:3425/v1")
+        // 仅在隔离测试显式要求时记录累计耗时，不收集网关地址、请求、响应或命令行。
+        val started = android.os.SystemClock.elapsedRealtime()
+        fun measure(stage: String) {
+            if (args.getString("measureStages") != "true") return
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("timing", "$stage=${android.os.SystemClock.elapsedRealtime() - started}ms")
+            })
+        }
+        val provider = when (agent) {
+            AgentProgram.GEMINI -> "google"
+            AgentProgram.CLAUDE -> "anthropic"
+            AgentProgram.QWEN, AgentProgram.CODEX, AgentProgram.PI, AgentProgram.OPENCODE, AgentProgram.GOOSE -> "openai"
+            else -> error("此用例不允许登录或执行自定义程序")
+        }
+        val suffix = if (provider == "google") "/v1beta" else "/v1"
+        val config = if (args.getString("sharedGateway") == "magpie") {
+            // 独立的内存后端只保留本次合成记录。复用真实 Keystore、协议选择和凭据投影路径。
+            val encrypted = mutableMapOf<String, String>()
+            val backing = object : KeyValueStore {
+                override fun getString(key: String) = encrypted[key]
+                override fun putString(key: String, value: String) { encrypted[key] = value }
+                override fun remove(key: String) { encrypted.remove(key) }
+                override fun clear() = encrypted.clear()
+            }
+            val vault = AndroidKeystoreVault(backing, "douya.instrumentation.magpie")
+            val profiles = AccountProfiles(vault)
+            val programs = listOf("CODEX", "CLAUDE", "GEMINI", "QWEN", "OPENCODE", "PI", "GOOSE")
+            val model = "deepseek/deepseek-flash"
+            profiles.save(mapOf("name" to "合成共享网关", "provider" to "magpie", "model" to model,
+                "baseUrl" to "http://127.0.0.1:3425/v1", "noAuth" to true, "agents" to programs))
+            assertFalse(encrypted.values.single().contains(model))
+            val restored = AccountProfiles(vault)
+            assertEquals(programs.toSet(), (restored.list().single()["agents"] as List<*>).toSet())
+            restored.connection(agent).second.also {
+                assertEquals(provider, it.getString("provider"))
+                assertEquals(model, it.getString("model"))
+                assertTrue(it.getBoolean("noAuth"))
+            }
+        } else JSONObject().put("provider", provider).put("baseUrl", "http://127.0.0.1:3425$suffix")
             .put("noAuth", true).put("model", "deepseek/deepseek-flash")
+        measure("config")
         assertTrue(config.getString("model") in ModelChannel.models(config))
+        measure("catalog")
         val request = AgentSetupRequest.launch(context, agent)
         val leases = LocalAgentLeases(Mutex(), this) {}
         withTimeout(150000L) {
@@ -104,23 +161,40 @@ class OfficialCliTest {
             var selected = EngineLaunchMode.PROOT
             leases.open({}, { runtime.launcher.spawnSelectedAgent(agent.argv, request, mode) { selected = it } }).use { pipe ->
                 assertEquals(mode, selected)
+                measure("launch")
                 var text = ""
                 val done = CompletableDeferred<Boolean>()
+                val prompt = "Reply with DOUYA_OK only. Do not use any tools."
+                val trustFixture = agent == AgentProgram.GEMINI && args.getString("trustTestWorkspace") == "true"
+                var approved = false
                 lateinit var session: CliSession
                 session = CliSession(agent, pipe, false) { event ->
                     when (event["type"]) {
-                        "ready" -> session.prompt("Reply with DOUYA_OK only. Do not use any tools.")
-                        "chunk" -> text += event["text"]
-                        "done", "error" -> done.complete(event["type"] == "done")
+                        "ready" -> {
+                            measure("ready")
+                            session.prompt(prompt)
+                        }
+                        "chunk" -> {
+                            if (text.isEmpty()) measure("firstReply")
+                            text += event["text"]
+                        }
+                        "error" -> if (trustFixture && !approved && event["reason"] == "workspaceTrust") {
+                            approved = true
+                            session.prompt(prompt, trustWorkspace = true)
+                        } else done.complete(false)
+                        "done" -> done.complete(true)
                     }
                 }
                 val reader = launch { session.run(config) }
                 try {
                     assertTrue("CLI 未成功结束", done.await())
+                    measure("completed")
                     assertTrue("未收到合成回复", text.contains("DOUYA_OK"))
+                    if (trustFixture) assertTrue("未验证首次拒绝及明确重试", approved)
                 } finally { reader.cancelAndJoin() }
             }
             while (leases.count > 0) delay(100)
+            measure("released")
         }
     }
 }

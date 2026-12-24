@@ -47,6 +47,77 @@ void main() {
     }
   });
 
+  testWidgets('Gemini 只确认本机当前连接这一轮，取消和过期确认不触发重试', (tester) async {
+    final chat = await open(tester, {
+      'agent': 'Gemini CLI',
+      'program': 'GEMINI',
+      'cli': true,
+      'error': '需要确认工作区',
+      'trustMarker': 'a:1',
+      'history': [
+        {'seq': 1, 'user': true, 'text': '请求'},
+      ],
+      'draft': '未发送的新消息',
+    });
+    Future<void> show() async {
+      await tester.tap(find.text('查看权限'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('/workspaces'), findsOneWidget);
+    }
+
+    final input = find.byWidgetPredicate(
+      (w) => w is EditableText && w.controller == chat.input,
+    );
+    await tester.showKeyboard(input);
+    expect(tester.widget<EditableText>(input).focusNode.hasFocus, isTrue);
+    await show();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(input).focusNode.hasFocus, isFalse);
+    expect(calls, isEmpty);
+    await show();
+    chat.apply({'trustMarker': 'a:2'});
+    await tester.tap(find.text('信任并重试'));
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await show();
+    await tester.tap(find.text('信任并重试'));
+    await tester.pumpAndSettle();
+    expect(calls, ['trustGemini']);
+    expect(chat.input.text, '未发送的新消息');
+    chat.apply({'remote': true});
+    await tester.pumpAndSettle();
+    expect(find.text('查看权限'), findsNothing);
+  });
+
+  testWidgets('工具失败显示本机沙箱原因，保留原始错误与用户拒绝结果', (tester) async {
+    await open(tester, {
+      'history': [
+        {
+          'seq': 1,
+          'steps': [
+            {
+              'name': 'bash',
+              'status': 'FAILED',
+              'command': 'pwd',
+              'error': '工具返回错误（SANDBOX_UNAVAILABLE）',
+            },
+            {
+              'name': 'bash',
+              'status': 'FAILED',
+              'command': 'pwd',
+              'error': '工具返回错误（SANDBOX_ESCALATION_REJECTED）',
+            },
+          ],
+        },
+      ],
+    });
+    await tester.tap(find.text('已拒绝提升权限，命令未执行'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前环境无法启动沙箱，命令未执行'), findsOneWidget);
+    expect(find.textContaining('SANDBOX_ESCALATION_REJECTED'), findsOneWidget);
+  });
+
   testWidgets('首条问题未保存时可取回原文，保留新编辑且不会自动重发', (tester) async {
     final chat = await open(tester, {'draft': '第一条提问'});
     await chat.action('send', {'text': chat.input.text});
@@ -191,12 +262,12 @@ void main() {
     await create();
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    expect(calls, isEmpty);
+    expect(calls, ['agentInventory']);
     expect(find.byTooltip('对话列表').hitTestable(), findsOneWidget);
     await create();
     await tester.tap(find.text('Codex'));
     await tester.pumpAndSettle();
-    expect(calls, ['agent']);
+    expect(calls, ['agentInventory', 'agentInventory', 'agent']);
     chat.apply({
       'id': 'first',
       'title': '首个远程对话',

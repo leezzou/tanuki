@@ -443,7 +443,7 @@ private fun LanDiscoveryCard(
                     Text(
                         when {
                             access == DiscoveryAccess.REQUEST -> "查找同一 Wi-Fi 下的电脑"
-                            access == DiscoveryAccess.DEGRADED -> "未开启权限"
+                            access == DiscoveryAccess.DEGRADED -> "需要附近设备权限"
                             state.scanning -> "正在查找同一 Wi-Fi 下的电脑…"
                             state.hosts.isEmpty() -> "未发现电脑"
                             else -> "已发现 ${state.hosts.size} 台 · 每 5 秒自动刷新"
@@ -543,15 +543,15 @@ private fun ConnectionActions(enabled: Boolean, onUseQr: () -> Unit, onPaste: ()
     val context = LocalContext.current
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp)) {
-            ActionRow("DSH Remote", "扫码配对电脑 · 无需公网 IP", enabled = enabled, onClick = {
+            ActionRow("DSH Remote", "扫码配对电脑 · 无需公网 IP", enabled = enabled, glyph = TanukiGlyph.Desktop, onClick = {
                 context.startActivity(android.content.Intent(context, com.tanuki.relay.RelayActivity::class.java))
             })
             androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow(LanDiscoveryCopy.USE_MANUAL, "SSH · 已有服务或自动托管", enabled = enabled, onClick = onUseManual)
+            ActionRow(LanDiscoveryCopy.USE_MANUAL, "SSH · 已有服务或自动托管", enabled = enabled, glyph = TanukiGlyph.Terminal, onClick = onUseManual)
             androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("扫码连接", "SSH 配对码", enabled = enabled, onClick = onUseQr)
+            ActionRow("扫码连接", "SSH 配对码", enabled = enabled, glyph = TanukiGlyph.Scan, onClick = onUseQr)
             androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("粘贴配对链接", enabled = enabled, onClick = onPaste)
+            ActionRow("粘贴配对链接", enabled = enabled, glyph = TanukiGlyph.Paste, onClick = onPaste)
         }
     }
 }

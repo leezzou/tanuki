@@ -28,6 +28,7 @@ class RelayActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             TanukiTheme {
+                TanukiSystemBars(window)
                 var selected by remember { mutableStateOf<String?>(null) }
                 val id = selected
                 if (id == null) PairingPage(onBack = ::finish, onConnect = { selected = it })

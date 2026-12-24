@@ -10,7 +10,9 @@ List<Wire> records(dynamic value) => value is List
     ? value.whereType<Map>().map((row) => Wire.from(row)).toList()
     : const [];
 
-/// 会话与输入框共用的视图状态。仅传增量，原文、历史和命令仍以 Kotlin 宿主为准。
+const localHubRoute = 'douya/hub';
+
+/// 重新挂载接收全量快照，日常只接收变化的字段。
 class ChatModel extends ChangeNotifier {
   static const channel = MethodChannel('tanuki/chat');
   final Dispatch _dispatch;
@@ -78,8 +80,16 @@ class ChatModel extends ChangeNotifier {
 
   Future<void> attach() async {
     channel.setMethodCallHandler((call) async {
-      if (call.method == 'state') {
-        apply(Wire.from(call.arguments as Map));
+      if (call.method == 'state' || call.method == 'snapshot') {
+        apply(
+          Wire.from(call.arguments as Map),
+          replace: call.method == 'snapshot',
+        );
+      } else if (call.method == 'rebind') {
+        return !_disposed;
+      } else if (call.method == 'covered' && !_disposed) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        keyboardPixels.value = 0;
       } else if (call.method == 'keyboardPixels' && !_disposed) {
         keyboardPixels.value = call.arguments as int;
       } else if (call.method == 'back') {
@@ -90,20 +100,40 @@ class ChatModel extends ChangeNotifier {
     await action('ready');
   }
 
-  void apply(Wire delta) {
+  void apply(Wire delta, {bool replace = false}) {
     if (_disposed) return;
-    if (delta.containsKey('host') && text('host') != delta['host'] ||
-        delta.containsKey('remote') && has('remote') != delta['remote']) {
+    final changedHost =
+        delta.containsKey('host') &&
+            text('host').isNotEmpty &&
+            text('host') != delta['host'] ||
+        delta.containsKey('remote') && has('remote') != delta['remote'];
+    if (changedHost) {
       _unconfirmed = null;
     }
     if (delta.containsKey('id') && id != (delta['id'] ?? '')) {
-      if (id.isNotEmpty)
-        navigator.currentState?.popUntil((route) => route.isFirst);
+      if (id.isNotEmpty || changedHost) {
+        // 本机服务停止时只保留不依赖具体会话的工作台页面。跨主机不得保留。
+        final keepHub =
+            !changedHost &&
+            !has('remote') &&
+            delta['id'] == '' &&
+            delta['online'] == false;
+        navigator.currentState?.popUntil(
+          (route) =>
+              route.isFirst ||
+              (keepHub && route.settings.name == localHubRoute),
+        );
+      }
       _unconfirmed = null;
       _state.clear();
       history = const [];
       _edit = 0;
       input.clear();
+    }
+    if (replace) {
+      _state.clear();
+      sessions = const [];
+      history = const [];
     }
     _state.addAll(delta);
     if (delta.containsKey('sessions')) sessions = records(delta['sessions']);

@@ -88,8 +88,9 @@ void main() {
             ],
             'compatible': {
               'openai': ['CODEX'],
-              'magpie': ['PI', 'OPENCODE'],
+              'magpie': ['PI', 'OPENCODE', 'CLAUDE', 'GEMINI'],
               'google': ['GEMINI'],
+              'anthropic': ['CLAUDE'],
             },
             'defaults': {},
           };
@@ -454,6 +455,72 @@ void main() {
       'profileId': 'channel-one',
       'model': 'local/second',
     });
+  });
+
+  for (final (program, label, provider, title) in [
+    ('GEMINI', 'Gemini CLI', 'google', 'Google Gemini'),
+    ('CLAUDE', 'Claude Code', 'anthropic', 'Anthropic'),
+    ('CODEX', 'Codex', 'openai', 'OpenAI 兼容'),
+  ]) {
+    testWidgets('从 $label 添加渠道会带上对应的协议，只分配给目标程序', (tester) async {
+      await mount(tester, {'id': '', 'online': false});
+      await tap(tester, account);
+      await tap(tester, '按 Agent');
+      await tap(tester, label);
+      await tap(tester, '添加渠道');
+      expect(find.text('为 $label 添加渠道'), findsOneWidget);
+      expect(find.text(title).hitTestable(), findsOneWidget);
+      expect(writes, isEmpty);
+      for (final (field, value) in [
+        ('API Key', 'test-only'),
+        ('模型 ID', 'local/second'),
+      ]) {
+        final input = find.byWidgetPredicate(
+          (w) => w is TextField && w.decoration?.labelText == field,
+        );
+        await tester.ensureVisible(input);
+        await tester.enterText(input, value);
+        await tester.pumpAndSettle();
+      }
+      await tap(tester, '保存并分配给 $label');
+      expect(writes.single['profile']['agents'], [program]);
+      expect(writes.single['profile']['provider'], provider);
+      expect(writes.single['useDsh'], isFalse);
+    });
+  }
+
+  testWidgets('从 Gemini 进入并共享 Magpie 时显示实际人数和保存范围', (tester) async {
+    await mount(tester, {'id': '', 'online': false});
+    for (final step in [
+      account,
+      '按 Agent',
+      'Gemini CLI',
+      '添加渠道',
+      'Google Gemini',
+      'Magpie 多协议网关',
+      '无鉴权网关',
+    ]) {
+      await tap(tester, step);
+    }
+    final input = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.labelText == '模型 ID',
+    );
+    await tester.enterText(input, 'vendor/model');
+    await tester.pumpAndSettle();
+    expect(find.text('保存并分配给 Gemini CLI'), findsOneWidget);
+    for (final label in ['Claude Code', 'Pi']) {
+      final chip = find.widgetWithText(FilterChip, label);
+      await tester.ensureVisible(chip);
+      await tester.pumpAndSettle();
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+    }
+    expect(writes, isEmpty);
+    await tap(tester, '保存并分配给 3 个 Agent');
+    final profile = writes.single['profile'];
+    expect(profile['agents'], unorderedEquals(['GEMINI', 'CLAUDE', 'PI']));
+    expect(profile['provider'], 'magpie');
+    expect(writes.single['useDsh'], isFalse);
   });
 
   testWidgets('在账号页按 Agent 配置不需要启动对话，也不重填凭据', (tester) async {

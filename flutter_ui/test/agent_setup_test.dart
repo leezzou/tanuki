@@ -8,11 +8,19 @@ import 'package:tanuki_ui/main.dart';
 void main() {
   late ChatModel chat;
   late List<(String, Wire)> calls;
+  late int inspections;
 
   Future<void> open(WidgetTester tester, [Wire? state]) async {
     calls = [];
+    inspections = 0;
     chat = ChatModel(
-      dispatch: (method, args) async => calls.add((method, args)),
+      dispatch: (method, args) async {
+        if (method == 'agentInventory') {
+          inspections++;
+          return;
+        }
+        calls.add((method, args));
+      },
     );
     chat.apply(state ?? {'id': 'one', 'host': '开发机', 'sshOnly': true});
     await tester.pumpWidget(
@@ -40,7 +48,75 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('安装明确告知主机、来源与登录，确认前没有请求', (tester) async {
+  testWidgets('打开列表只读取一次安装状态，未安装与已安装的操作区分开', (tester) async {
+    await open(tester, {'id': 'one', 'agentReady': true});
+    expect(inspections, 1);
+    chat.apply({'checkingAgents': true});
+    await tester.pump();
+    expect(find.text('正在检测'), findsOneWidget);
+    expect(find.byTooltip('安装 Claude Code'), findsNothing);
+    chat.apply({
+      'checkingAgents': false,
+      'agentSetup': [
+        {'program': 'CLAUDE', 'state': 'INSTALLED'},
+        {'program': 'GOOSE', 'state': 'MISSING'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('安装 Claude Code'), findsNothing);
+    expect(find.byTooltip('安装 Goose'), findsOneWidget);
+    expect(find.text('已安装'), findsOneWidget);
+    expect(find.text('未安装'), findsOneWidget);
+    expect(find.byTooltip('检测 Claude Code'), findsNothing);
+    expect(find.byTooltip('检测 Goose'), findsNothing);
+    expect(inspections, 1);
+    await tap(tester, find.byTooltip('重新检测全部 Agent'));
+    expect(inspections, 2);
+    await tap(tester, find.text('Claude Code'));
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2['program'], 'CLAUDE');
+  });
+
+  testWidgets('没有环境或维护中不发起检测', (tester) async {
+    await open(tester, {'id': '', 'installed': false});
+    expect(inspections, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await open(tester, {'id': '', 'agentReady': true, 'agentBusy': true});
+    expect(inspections, 0);
+  });
+
+  testWidgets('归档下载按实测字节显示进度，失败提供具体原因', (tester) async {
+    await open(tester);
+    chat.apply({
+      'agentSetup': [
+        {
+          'program': 'GOOSE',
+          'state': 'DOWNLOAD',
+          'received': 25,
+          'total': 100,
+          'elapsed': 8,
+        },
+      ],
+    });
+    await tester.pump();
+    expect(
+      tester
+          .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+          .value,
+      .25,
+    );
+    expect(find.textContaining('25%'), findsOneWidget);
+    chat.apply({
+      'agentSetup': [
+        {'program': 'GOOSE', 'state': 'HASH_MISMATCH'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('校验不一致'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+  });
+
+  testWidgets('安装明确告知主机、来源与登录，确认前不发出安装请求', (tester) async {
     await open(tester);
     await tap(tester, find.byTooltip('安装 Codex'));
     expect(find.textContaining('将在「远程主机 开发机」上'), findsOneWidget);

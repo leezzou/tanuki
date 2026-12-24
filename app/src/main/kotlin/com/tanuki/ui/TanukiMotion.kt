@@ -14,6 +14,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -80,9 +83,20 @@ internal fun TanukiExpandVisibility(
     }
 }
 
-/** 纯色背景和内容表面沿用同一调色板，页面切换时保持颜色稳定。 */
-@Composable
-internal fun tanukiPageBrush(): Brush = SolidColor(MaterialTheme.colorScheme.background)
+/** 和 Flutter 工作台使用同一组位置和颜色。渐变留在页面外壳，切换子页时保持不动。 */
+internal fun Modifier.workbenchBackground(): Modifier = composed {
+    val dark = TanukiDesign.tokens.isDark
+    drawWithCache {
+        val background = Brush.linearGradient(
+            0f to if (dark) Color(0xff112f29) else Color(0xffd3ede4),
+            .56f to if (dark) Color(0xff151e20) else Color(0xfff0f7f5),
+            1f to if (dark) Color(0xff19252b) else Color(0xffe1eff4),
+            start = Offset(size.width * .85f, 0f),
+            end = Offset(size.width * .225f, size.height)
+        )
+        onDrawBehind { drawRect(background) }
+    }
+}
 
 @Composable
 internal fun tanukiHeroBrush(): Brush = SolidColor(MaterialTheme.colorScheme.surface)

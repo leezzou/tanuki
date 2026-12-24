@@ -152,33 +152,84 @@ function currentVersion(base) {
   requireValid(/^\d+\.\d+\.\d+$/.test(version) && directory(join(base,version),false));
   return version;
 }
-async function unpackArchive(project,scratch,program) {
-  const [url,expected] = program.archive[system];
-  const archive = join(scratch,'package.tar.gz');
+// 下载或解包异常只回传固定分类，服务响应和临时签名地址不进入界面。
+class SetupFailure extends Error {
+  constructor(code, transient = false) {
+    super(code);
+    this.transient = transient;
+  }
+}
+function downloadFailure(error) {
+  if (error instanceof SetupFailure) return error;
+  const code = String(error?.cause?.code || error?.code || '');
+  if (code === 'ENOSPC' || code === 'EDQUOT') return new SetupFailure('NO_SPACE');
+  if (/CERT|TLS|SSL|UNABLE_TO_VERIFY|SELF_SIGNED/.test(code)) return new SetupFailure('TLS_ERROR');
+  if (error?.name === 'TimeoutError' || /TIMEOUT|TIMEDOUT/.test(code))
+    return new SetupFailure('DOWNLOAD_TIMEOUT',true);
+  if (/^E(ACCES|PERM|ROFS|EXIST|ISDIR|NOTDIR)$/.test(code)) return new SetupFailure('FAILED');
+  return new SetupFailure('NETWORK_ERROR',true);
+}
+
+async function downloadFile(url,archive,expected,signal) {
   const hash = crypto.createHash(expected.length === 128 ? 'sha512' : 'sha256');
-  const signal = AbortSignal.timeout(600000);
   const reply = await fetch(url,{signal,redirect:'follow'});
-  requireValid(reply.ok && reply.url.startsWith('https://') && reply.body);
-  let bytes = 0;
+  if (!reply.ok || !reply.url.startsWith('https://') || !reply.body) {
+    await reply.body?.cancel?.().catch(() => {});
+    throw new SetupFailure('SERVER_ERROR',reply.status >= 500 || reply.status === 408 || reply.status === 429);
+  }
+  const limit = 512 * 1024 * 1024;
+  const length = Number(reply.headers?.get('content-length'));
+  const total = !reply.headers?.get('content-encoding') && Number.isSafeInteger(length) && length > 0 ? length : 0;
+  if (total > limit) {
+    await reply.body?.cancel?.().catch(() => {});
+    throw new SetupFailure('SERVER_ERROR');
+  }
+  let bytes = 0, percent = -1;
   await require('stream/promises').pipeline(reply.body, async function* (body) {
     for await (const part of body) {
       bytes += part.length;
-      requireValid(bytes <= 512 * 1024 * 1024);
+      if (bytes > (total || limit)) throw new SetupFailure('SERVER_ERROR');
       hash.update(part);
+      // 至多每个整数百分比发一次。解压和校验仍以各自阶段为准。
+      if (total && Math.floor(bytes * 100 / total) > percent) {
+        percent = Math.floor(bytes * 100 / total);
+        say('BYTES ' + bytes + ' ' + total);
+      }
       yield part;
     }
   },fs.createWriteStream(archive,{flags:'wx',mode:0o600}),{signal});
+  if (total && total !== bytes) throw new SetupFailure('NETWORK_ERROR',true);
   say('VERIFY');
-  requireValid(hash.digest('hex') === expected);
-  // 仅解压通过固定哈希核验的官方归档，不运行下载的安装脚本。
+  if (hash.digest('hex') !== expected) throw new SetupFailure('HASH_MISMATCH');
+}
+
+async function unpackArchive(project,scratch,program) {
+  const [url,expected] = program.archive[system];
+  const archive = join(scratch,'package.tar.gz');
+  const signal = AbortSignal.timeout(600000);
+  // 瞬时断网只重试下载，绝不在完整性失败后继续解包或激活。
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await downloadFile(url,archive,expected,signal);
+      break;
+    } catch (error) {
+      if (signal.aborted) throw new SetupFailure('DOWNLOAD_TIMEOUT');
+      const reason = downloadFailure(error);
+      if (!reason.transient || attempt >= 2) throw reason;
+      fs.rmSync(archive,{force:true});
+      say('RETRY');
+      await new Promise(resolve => setTimeout(resolve,1000 * (attempt + 1)));
+    }
+  }
   const modules = join(project,'node_modules');
   directory(modules,true);
   const tar = executable('/usr/bin/tar') ? '/usr/bin/tar' : '/bin/tar';
   const unpack = cp.spawnSync(tar,['-xzf',archive,'--no-same-owner'],{
     cwd:modules, env:{HOME:scratch,PATH:'/usr/bin:/bin',LANG:'C'},stdio:'ignore',timeout:120000
   });
-  requireValid(unpack.status === 0 && !unpack.error);
+  if (unpack.status !== 0 || unpack.error) throw new SetupFailure('UNPACK_FAILED');
 }
+
 function releaseVersion(program) {
   return program.version || pins[program.main][0];
 }
@@ -207,7 +258,7 @@ async function install(base,program,npm) {
           env:{HOME:scratch,PATH:search.join(':'),TMPDIR:scratch,LANG:'C.UTF-8'},
           stdio:'ignore',cwd:project,timeout:600000,killSignal:'SIGKILL'
         });
-        requireValid(download.status === 0 && !download.error);
+        if (download.status !== 0 || download.error) throw new SetupFailure('NPM_FAILED');
         say('VERIFY');
       }
       verify(project,program,true);
@@ -228,6 +279,14 @@ async function install(base,program,npm) {
   }
 }
 async function run(args) {
+  if (args.length === 1 && args[0] === 'INVENTORY') {
+    // 一次只读检查。某一安装目录损坏不会隐藏其他程序，也不执行程序或访问网络。
+    for (const key of Object.keys(programs)) {
+      const status = await run(['CHECK',key]).catch(() => 'FAILED');
+      say(key+' '+status);
+    }
+    return 'DONE';
+  }
   const [action,key] = args;
   if (args.length !== 2 || !['CHECK','INSTALL'].includes(action) ||
       !Object.prototype.hasOwnProperty.call(programs,key)) return 'UNSUPPORTED';
@@ -280,4 +339,5 @@ run(args).then(async status => {
     const dir = join(fs.realpathSync(process.env.HOME),'.local/share/douya-cli/CODEX',programs.CODEX.version,'node_modules');
     await loginCodex(fileInside(dir,programs.CODEX.entry));
   }
-}).catch(() => say('FAILED'));
+}).catch(error => say(error instanceof SetupFailure ? error.message :
+  (error?.code === 'ENOSPC' || error?.code === 'EDQUOT') ? 'NO_SPACE' : 'FAILED'));

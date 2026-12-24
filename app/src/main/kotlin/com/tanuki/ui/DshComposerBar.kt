@@ -676,7 +676,7 @@ fun DshComposerBar(
                     state.stopOutcome == DshStopOutcome.FAILED -> "停止失败，可重试"
                     state.sendFailed -> "发送失败，内容已保留，可重发"
                     state.sending -> "发送中…"
-                    state.runStateStale -> "回复较久没有更新，可继续发送或结束本次回复"
+                    state.runStateStale -> STALE_REPLY_NOTICE
                     state.generationRunning -> "助手正在回复；可排队、插话或停止"
                     else -> "Ctrl/⌘+Enter 发送"
                 }

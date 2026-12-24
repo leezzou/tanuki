@@ -1,18 +1,14 @@
 package com.tanuki.ui
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import com.tanuki.ui.design.TanukiDesign
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -175,30 +171,13 @@ fun DshApprovalSheet(
         onDismissRequest = onDismiss,
     ) { shown ->
         Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
-            // 固定预留槽：提示切换不参与滚动内容排版，审批卡和按钮位置不会上下跳。
-            Box(Modifier.fillMaxWidth().height(40.dp)) {
-                androidx.compose.animation.AnimatedVisibility(visible = arrival.visible,
-                    enter = fadeIn(TanukiDesign.motion.toggle()),
-                    exit = fadeOut(TanukiDesign.motion.toggle())) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text(
-                            "有新的审批请求，计数已更新；当前处理项不会跳转。",
-                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                }
-            }
+            // 新审批只更新标题右侧的计数，保留正在阅读的位置。
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 600.dp).verticalScroll(scroll)
             ) {
                 DshApprovalPanel(
                     state = shown.first,
+                    arrival = arrival.visible,
                     sessionId = shown.second,
                     onAnswer = { id, outcome, remember -> if (visible && hasContent) onAnswer(id, outcome, remember) },
                     onRetry = { if (visible && hasContent) onRetry() },

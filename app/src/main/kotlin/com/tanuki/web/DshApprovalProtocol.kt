@@ -282,6 +282,12 @@ data class DshApprovalSummary(val headline: String, val field: String)
 object DshApprovalPresentation {
     const val MAX_HEADLINE_CHARS = 180
 
+    fun requestsFullAccess(arguments: String?): Boolean {
+        if (arguments.isNullOrBlank()) return false
+        val fields = runCatching { JSONObject(arguments) }.getOrNull() ?: return false
+        return listOf("sandbox_permissions", "sandboxPermissions").any { fields.optString(it) == "danger-full-access" }
+    }
+
     fun summarize(arguments: String?): DshApprovalSummary? {
         val raw = arguments?.trim().orEmpty()
         if (raw.isEmpty()) return null

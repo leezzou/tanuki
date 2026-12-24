@@ -18,6 +18,9 @@ class AgentRoutes extends StatefulWidget {
   State<AgentRoutes> createState() => _AgentRoutesState();
 }
 
+String _shortChannel(String name) =>
+    name == _channelNames['magpie'] ? 'Magpie' : name;
+
 String _sourceName(String id) =>
     _agentPrograms.where((p) => p.$1 == id).firstOrNull?.$2 ?? id;
 
@@ -232,6 +235,7 @@ class _AgentRoutesState extends State<AgentRoutes> {
                       height: agentStep - 8,
                       child: _RoutingNode(
                         title: _sourceName(id),
+                        program: id,
                         active: id == source,
                         duration: duration,
                         color: _sourceColor(id, colors),
@@ -352,7 +356,9 @@ class _RoutingNode extends StatelessWidget {
     required this.color,
     required this.onTap,
     this.detail,
-  });
+    this.program,
+  }) : assert((program == null) != (detail == null));
+  final String? program;
   final String title;
   final String? detail;
   final bool active;
@@ -367,7 +373,8 @@ class _RoutingNode extends StatelessWidget {
     final agent = detail == null;
     final radius = BorderRadius.circular(agent ? 12 : 10);
     final titleText = Text(
-      title,
+      _shortChannel(title),
+      semanticsLabel: title,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: theme.textTheme.labelMedium?.copyWith(
@@ -411,7 +418,7 @@ class _RoutingNode extends StatelessWidget {
                 ? Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Icon(Icons.terminal_rounded, color: color, size: 18),
+                      Icon(_agentGlyph(program!), color: color, size: 18),
                       const SizedBox(height: 2),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -434,7 +441,8 @@ class _RoutingNode extends StatelessWidget {
                           children: [
                             titleText,
                             Text(
-                              detail!,
+                              _modelLabel(detail!),
+                              semanticsLabel: detail,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.bodySmall?.copyWith(

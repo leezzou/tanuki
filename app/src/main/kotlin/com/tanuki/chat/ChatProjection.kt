@@ -82,6 +82,7 @@ internal fun dshFrame(s: DshNativeState, composer: DshComposerState, approval: D
 /** 高频输出只发变化的字段。会话切换后发送完整快照，包括相同的空草稿。 */
 internal class ChatDeltas {
     private var previous: Frame? = null
+    val initial get() = previous == null
     fun next(frame: Frame): Frame {
         val old = previous
         previous = frame

@@ -32,6 +32,40 @@ class LocalEnginesTest {
         }
     }
 
+    /** 该程序使用官方账号，额外检查实际 ARM64 可执行文件。只执行版本查询，不读取登录态或启动对话。 */
+    @Test fun installedAntigravityVersion(): Unit = runBlocking {
+        requireFixture()
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("douyaAgents") == "prepared")
+        val mode = EngineLaunchMode.valueOf(args.getString("bridgeMode") ?: "PROOT")
+        val program = """
+            const fs = require('node:fs')
+            const path = require('node:path')
+            const root = path.join(fs.realpathSync(process.env.HOME), '.local/share/douya-cli/ANTIGRAVITY')
+            const version = fs.readlinkSync(path.join(root, 'current'))
+            if (!/^\d+\.\d+\.\d+$/.test(version)) process.exit(2)
+            const modules = path.join(root, version, 'node_modules')
+            const command = fs.realpathSync(path.join(modules, '.bin', 'agy'))
+            if (!command.startsWith(modules + '/')) process.exit(3)
+            const home = fs.mkdtempSync('/tmp/douya-version-')
+            try {
+              const env = {HOME: home, PATH: process.env.PATH, LANG: 'C.UTF-8', TMPDIR: home}
+              const result = require('node:child_process').spawnSync(command, ['--version'], {
+                env, cwd: home, encoding: 'utf8', timeout: 18000, maxBuffer: 65536
+              })
+              if (result.status !== 0) process.exitCode = 4
+              else if (!(result.stdout + result.stderr).includes(version)) process.exitCode = 5
+              else console.log('AGY_VERSION_OK')
+            } finally { fs.rmSync(home, {recursive: true, force: true}) }
+        """.trimIndent()
+        val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node", "-e", program),
+            phoneFiles = true, launchMode = mode)
+        val result = withTimeout(30_000) { runtime.launcher.collect(child) }
+        assertEquals(mode, child.launchMode)
+        assertEquals(0, result.exitCode)
+        assertEquals("AGY_VERSION_OK", result.stdout.trim())
+    }
+
     /** 单独准备官方 CLI后，验证 APK 入口、受管 PATH 和真实握手，不登录、不新建模型任务。 */
     @Test fun installedAgentHandshake(): Unit = runBlocking {
         requireFixture()

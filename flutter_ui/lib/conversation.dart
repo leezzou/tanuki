@@ -85,6 +85,45 @@ class _ConversationState extends State<Conversation> {
     }
   }
 
+  Future<void> _trustGemini() async {
+    final marker = chat.text('trustMarker');
+    final id = chat.id;
+    if (marker.isEmpty || chat.has('remote')) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      animationStyle: panelMotion(context),
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('信任本机工作区？'),
+        content: const Text(
+          'Gemini 可加载 /workspaces 及其子目录的项目配置和工具。只在你信任这里的文件时继续。\n\n仅本次连接有效，确认后会重试上一条消息。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('信任并重试'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true ||
+        !mounted ||
+        id != chat.id ||
+        marker != chat.text('trustMarker') ||
+        chat.has('remote') ||
+        !chat.has('live') ||
+        chat.has('running') ||
+        chat.text('error').isEmpty) {
+      return;
+    }
+    await chat.action('trustGemini', {'marker': marker});
+  }
+
   @override
   void dispose() {
     chat.removeListener(_changed);
@@ -304,7 +343,16 @@ class _ConversationState extends State<Conversation> {
                           ),
                         ],
                       ),
-                    if (problem.isNotEmpty)
+                    if (problem.isNotEmpty &&
+                        !chat.has('remote') &&
+                        chat.has('live') &&
+                        chat.text('trustMarker').isNotEmpty)
+                      _Notice(
+                        message: problem,
+                        label: '查看权限',
+                        onTap: _trustGemini,
+                      )
+                    else if (problem.isNotEmpty)
                       _Notice(
                         message: problem,
                         label: chat.canRecover
@@ -794,6 +842,15 @@ class _Steps extends StatefulWidget {
   State<_Steps> createState() => _StepsState();
 }
 
+String? _sandboxNotice(Wire step) {
+  if (step['status'] != 'FAILED') return null;
+  return switch (step['error']) {
+    '工具返回错误（SANDBOX_UNAVAILABLE）' => '当前环境无法启动沙箱，命令未执行',
+    '工具返回错误（SANDBOX_ESCALATION_REJECTED）' => '已拒绝提升权限，命令未执行',
+    _ => null,
+  };
+}
+
 class _StepsState extends State<_Steps> {
   bool expanded = false;
   @override
@@ -802,6 +859,9 @@ class _StepsState extends State<_Steps> {
     final steps = widget.steps;
     final busy = steps.any((item) => item['status'] == 'RUNNING');
     final errors = steps.where((item) => item['status'] == 'FAILED').length;
+    final reason = !busy && errors == steps.length && steps.isNotEmpty
+        ? _sandboxNotice(steps.last)
+        : null;
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 160);
@@ -844,7 +904,8 @@ class _StepsState extends State<_Steps> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
+                            reason ??
+                                '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
                             style: TextStyle(
                               fontSize: 14,
                               color: errors > 0
@@ -885,6 +946,17 @@ class _StepsState extends State<_Steps> {
                             ].join(' · '),
                             style: const TextStyle(fontWeight: FontWeight.w600),
                           ),
+                          if (_sandboxNotice(step) case final String notice)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                notice,
+                                style: TextStyle(
+                                  color: colors.error,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
                           if (step['command'] != null ||
                               step['output'] != null ||
                               step['error'] != null ||

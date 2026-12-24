@@ -181,7 +181,7 @@ private fun SourceSpeedRow(
                 SourceSpeedDetail(result,running)
             }
             if(canSelect)OutlinedButton(onClick={onSource(option.id)},modifier=Modifier.heightIn(min=48.dp)
-                .semantics { contentDescription="使用此下载源" }) { Text(if(selected)"选定" else "使用") }
+                .semantics { contentDescription="使用${option.title}" }) { Text(if(selected)"选定" else "使用") }
         }
     }
 }
