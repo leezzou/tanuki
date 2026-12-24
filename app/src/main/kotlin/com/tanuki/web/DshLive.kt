@@ -11,11 +11,12 @@ sealed interface DshLiveEvent {
         val hasMore: Boolean,
         val liveText: String,
         val tools: List<DshToolItem> = emptyList(),
-        val coordination: DshCoordination = DshCoordination()
+        val coordination: DshCoordination = DshCoordination(),
+        val thinking: Boolean = false
     ) : DshLiveEvent
     data class Timeline(val tools: List<DshToolItem>) : DshLiveEvent
     data class Message(val message: DshMessage) : DshLiveEvent
-    data class Streaming(val text: String) : DshLiveEvent
+    data class Streaming(val text: String, val thinking: Boolean = false) : DshLiveEvent
     data class Finished(val committed: Boolean) : DshLiveEvent
     data class Running(val running: Boolean) : DshLiveEvent
     /** terminal只用于连接/逻辑流不可继续，普通Agent业务错误不使follow失效。 */

@@ -67,6 +67,12 @@ void main() {
     expect(find.text('交互式终端'), findsNothing);
     for (final (key, label) in [
       ('API Key', '账号与模型'),
+      ('Codex login', '账号与模型'),
+      ('ChatGPT sign in', '账号与模型'),
+      ('Claude api_key', '账号与模型'),
+      ('Qwen install', '安装与切换 Agent'),
+      ('DSH model', '账号与模型'),
+      ('Antigravity 登录', '账号与模型'),
       ('Skills', 'MCP 与技能'),
       ('shizuku', '手机控制'),
       ('SSH', '远程主机'),
@@ -149,6 +155,23 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('新建 DSH 对话'), findsNothing);
     expect(find.text('主机已切换，请重新打开'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('服务停止时不会展示就绪状态，工具不可进入旧连接', (t) async {
+    await open(t);
+    chat.apply({'busy': true, 'serviceStopping': true, 'online': true});
+    await t.pumpAndSettle();
+    expect(find.textContaining('正在停止'), findsOneWidget);
+    await t.ensureVisible(find.text('DSH 团队'));
+    await t.tap(find.text('DSH 团队'));
+    await t.pumpAndSettle();
+    expect(find.text('进入团队'), findsNothing);
+    expect(find.text('查看停止进度'), findsOneWidget);
+    expect(find.textContaining('团队需要'), findsNothing);
+    chat.apply({'busy': false, 'serviceStopping': false, 'online': true});
+    await t.pumpAndSettle();
+    expect(find.text('进入团队'), findsOneWidget);
     expect(actions, isEmpty);
   });
 

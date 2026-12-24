@@ -153,6 +153,7 @@ Future<void> _prepareTool(
       !chat.has('sshOnly') &&
       const {'START', ''}.contains(chat.text('prepare'));
   bool ready() =>
+      !chat.has('serviceStopping') &&
       chat.id.isNotEmpty &&
       (voice || chat.has('online') && !chat.has('sshOnly') && !chat.has('cli'));
   final action = await showModalBottomSheet<String>(
@@ -172,7 +173,9 @@ Future<void> _prepareTool(
             );
           }
           final remote = chat.has('remote') || chat.has('sshOnly');
-          final online = chat.has('online') && !chat.has('sshOnly');
+          final stopping = chat.has('serviceStopping');
+          final online =
+              chat.has('online') && !chat.has('sshOnly') && !stopping;
           final busy = chat.has('busy') || starting;
           final available = ready();
           final selected = session();
@@ -198,64 +201,75 @@ Future<void> _prepareTool(
           }
 
           return SingleChildScrollView(
-            // 启动或安装时，给宿主的进度条留出可操作空间。
-            padding: EdgeInsets.fromLTRB(16, 0, 16, busy ? 80 : 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(12, 0, 12, 14),
-                  child: Text(
-                    available ? name : '${name}需要${voice ? '一个' : ' DSH '}对话',
-                    style: Theme.of(ctx).textTheme.titleLarge,
+            // 宿主进度出现或退出时保持按钮在原来的顺序，并同步过渡底部留白。
+            child: AnimatedPadding(
+              duration: panelMotion(context).duration ?? Duration.zero,
+              curve: Curves.easeOutCubic,
+              padding: EdgeInsets.fromLTRB(16, 0, 16, busy ? 80 : 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(
+                      12,
+                      0,
+                      12,
+                      14,
+                    ),
+                    child: Text(
+                      name,
+                      style: Theme.of(ctx).textTheme.titleLarge,
+                    ),
                   ),
-                ),
-                if (available)
-                  _HubRow(
-                    Icons.arrow_forward_rounded,
-                    '打开$name',
-                    () => choose('open'),
-                    detail: _hostLabel(chat),
-                  )
-                else if (online)
-                  if (chat.has('cli'))
+                  if (available)
                     _HubRow(
-                      Icons.eco_outlined,
-                      '切换到 DSH',
-                      () => choose('dsh'),
-                      detail: '保留 ${chat.text('agent')} 对话',
+                      Icons.arrow_forward_rounded,
+                      tool == 'team' ? '进入团队' : '打开$name',
+                      () => choose('open'),
+                      detail: _hostLabel(chat),
                     )
-                  else
+                  else if (online)
+                    if (chat.has('cli'))
+                      _HubRow(
+                        Icons.eco_outlined,
+                        '切换到 DSH',
+                        () => choose('dsh'),
+                        detail: '保留 ${chat.text('agent')} 对话',
+                      )
+                    else
+                      _HubRow(
+                        Icons.add_comment_outlined,
+                        '新建 DSH 对话',
+                        () => choose('create'),
+                        detail: _hostLabel(chat),
+                      )
+                  else if (!remote)
                     _HubRow(
-                      Icons.add_comment_outlined,
-                      '新建 DSH 对话',
-                      () => choose('create'),
-                      detail: '${_hostLabel(chat)} · 创建后打开$name',
-                    )
-                else if (!remote)
+                      Icons.memory_outlined,
+                      stopping
+                          ? '查看停止进度'
+                          : busy
+                          ? '查看准备进度'
+                          : canStart()
+                          ? '启动本机引擎'
+                          : '准备本机环境',
+                      !busy && canStart() ? start : () => choose('local'),
+                    ),
                   _HubRow(
-                    Icons.memory_outlined,
-                    busy
-                        ? '查看准备进度'
-                        : canStart()
-                        ? '启动本机引擎'
-                        : '准备本机环境',
-                    !busy && canStart() ? start : () => choose('local'),
+                    Icons.dns_outlined,
+                    remote ? '管理远程主机' : '选择远程主机',
+                    () => choose('remote'),
+                    detail: chat.has('sshOnly') ? '当前仅连接 SSH，可选择托管 DSH' : null,
                   ),
-                _HubRow(
-                  Icons.dns_outlined,
-                  remote ? '管理远程主机' : '选择远程主机',
-                  () => choose('remote'),
-                  detail: chat.has('sshOnly') ? '当前仅连接 SSH，可选择托管 DSH' : null,
-                ),
-                if (voice && !chat.has('relayOnly'))
-                  _HubRow(
-                    Icons.smart_toy_outlined,
-                    '选择 Agent',
-                    () => choose('agent'),
-                  ),
-              ],
+                  if (voice && !chat.has('relayOnly'))
+                    _HubRow(
+                      Icons.smart_toy_outlined,
+                      '选择 Agent',
+                      () => choose('agent'),
+                    ),
+                ],
+              ),
             ),
           );
         },

@@ -9,6 +9,21 @@
 - Browser RPC：**17 个方法**，见 `app/src/main/kotlin/com/tanuki/browser/AgentBrowserController.kt`、`app/src/main/assets/browser/tanuki-browser.mjs`。
 - Phone RPC：**11 个方法**，见 `app/src/main/kotlin/com/tanuki/storage/PhoneFileService.kt`、`PhoneFileAccess.kt`、`app/src/main/assets/phone/tanuki-phone.mjs`。
 
+## 0.1.30 原生交互式提问
+
+- 官方 DSH 的 $events 瀑布事件 'user-questions/request' 与 'approval/request' 分开处理。前者使用 eventId、agentId、request.questions 和可选 wait.callId。仅处理可完整呈现的一组问题，未识别的请求沿用 next，绝不代选或授予权限。单选补充文本替代选项，多选可附加文字。回传严格使用主机给出的 id 与选项 label。
+- 当前 DSH 会话通过 tanuki/chat 的 questions 接收待答列表。每项含 key、items、sending、continued、timed、error。每题含 title、detail、header、type、intent 和 choices，选项附带 label、description、action。标识仅在当前连接和请求有效，不向 Flutter 公开 clientId。切换主机、断开连接或请求撤销后禁止旧页面答题。
+- questionReply 只接受当前会话、key、decline、confirmed 和按题目原序的 answers 数组。每题为 {checked: 整数索引数组, custom: 字符串, skipped?: 布尔值}。skipped 只允许多题普通问答中的显式跳过，不能同时提交勾选或文本。必须明确提交，计划或授权类答复另需确认。拒答走 rejected，正常答复通过 $events/result 的 result.value.answers。调试日志和系统通知不包含问题正文或答案。
+- 使用主机管理的前台等待时限。若主机在 session/projections 的 values.userQuestions.active 中返回 state=continued，提交前重新核对 agentId、callId 和完整题目，再调用 userQuestions/answer。其返回值为 true 才算送达。此入口只支持补答，不能假装撤销已经结束的工具调用。连接异常不重放答案。
+
+## 0.1.30 本机启动与模型渠道
+
+- 前台启动遵守 EarlyRuntimeStart.PREFERENCE（默认开启）。serviceStarting、serviceStopping、serviceFailed、autoStart 来自 Kotlin 快照。hubOption 设置 autoStart。只有本机已准备好、普通模式、无互斥维护和活动进程且未停止中才会尝试启动。
+- 输入在等待本机引擎时仅由当前 Flutter 实例保留。服务连接后需有同一主机的会话 ID 且 draftReady 为真，才合并本次文字与原有草稿。只发 edit，不触发 send。更换主机或转入 CLI 取消交接。
+- hubProfiles 返回 profiles、compatible、defaults 和 accessClients。每个渠道包含 models、默认 model、全局 enabled、可用性 available、可见助手 visible、按助手限制的 modelAccess 和默认分配 agents、choices。账号渠道只有标识、可用模型和状态等公开元数据。hubAccess 接收 profileId 和 access，后者可包含 enabled、visible、modelAccess。未设范围时开放全部模型，空列表禁止使用。
+- hubCatalog 返回 models、failures 和 profiles。每个模型保留供应商名、ID、显示名和可选推理等级。hubAccountState 在登录后附加 modelCount 或 modelIssue。hubBindAgent 只改新建会话的默认选择，hubSelectCli 从当前助手另起对话。hubApplyDsh 校验可见性，只对本机执行。DSH 在发送前重读会话投影，已撤销的渠道无法用旧的选择继续提交。
+- 官方 CLI 的内置桥在每个受管请求前向宿主核对渠道版本、助手、模型和权限。DSH 账号通过同 UID 的 Android 抽象套接字交换短期单次许可。豆芽的 DSH 扩展只允许该许可请求指定模型生成回复，不提供任意 RPC。MCP 扩展在普通本机服务中按需启动，工具继续经过各自的授权检查。
+
 ## 0.1.29 工作台界面与团队模式
 
 - `tanuki/chat` 通过 `appearanceMode`、`accent`、`textPercent`、`accents`、`appearanceBusy` 与 `appearanceError` 传输宿主的显示偏好。`hubAppearance` 只接受 `mode`、`accent`、`text` 和 `reset`、`reload` 这五种操作。`reduceMotion` 体现用户选择，`effectiveReduceMotion` 同时计入系统状态。
@@ -314,19 +329,19 @@ Android 13+ 首次申请 `NEARBY_WIFI_DEVICES`（`neverForLocation`），请求�
 - 共享 transport：`DshTransport` 冻结 `connection: StateFlow<DshConnectionState>`、`suspend call(method,args): Any?`、`live(sessionId): Flow<DshLiveEvent>`、`reset()`；`DshNativeComposerRemote` 只转发 call/reset。聊天、输入、会话管理共用同一连接/认证，不各自建 HTTP/WS。
 - 安全：token/Cookie 只在内存与精确 loopback origin 使用，不写日志/状态，不交给网页脚本；WebSocket 校验 `Sec-WebSocket-Accept`、客户端帧掩码、拒绝服务端掩码、单帧上限 1 MiB；WebView 同源与 Cookie 策略不变。
 - **临时实现**：`DshWebSocketClient.kt` 是审批切片保留的最小 RFC6455 客户端，`DshApprovalController` 只依赖 `DshApprovalTransport`；后续可替换为 42 的 `DshWebSocket.kt`/transport，不需要改审批 UI。不要再扩展它。
-- 用户提问：`DshQuestionParser.parse(eventId, sessionId, request)` 只解析 `questions[]` 的单选/多选/文本、选项、自定义与必填；`DshQuestionCard` 与 `DshQuestionDraft` 可独立测试。回答 RPC 未确认，`onSubmit` 可空，未接线时界面明确显示“回答入口待协议确认”，不伪造提交。
-- 缺口：目标暂停/恢复/编辑/清除 RPC、排队卡片、模型/推理强度、用户提问的完整回答、自动重连、工具卡与审批的实时关联仍未实现；计划与提问 UI 组件/解析已就绪，但 `DshNativePage`/状态接线由集成方完成；工具卡来自 page/follow 事件，不读取图片字节。
+- 旧 Compose 展示协议使用 DshQuestionParser 与 DshQuestionCard。当前原生工作台由 DshUserQuestions、DshQuestionInbox 与 Flutter 提问组件负责解析、渲染和回答，见上文 0.1.30 的接口。
+- 旧实现的待办只适用于当时的 Compose 原型。当前能力与回归清单见 WORKBENCH 和 TEST-REPORT。
 
-#### 用户提问官方生产证据（0.2.1-rc.5，已查证但尚未接线）
+#### 用户提问官方生产证据（0.2.1-rc.5，历史实现依据）
 
-以下仅固定后续接线必须遵守的官方协议，不代表本次输入栏改动已实现提问提交：
+当时的上游协议记录如下。0.1.30 的验证使用 0.3.0-rc.4。
 
 - 官方 [问题与答案类型](https://unpkg.com/@deepseek-ai/dsh-user-questions@0.2.1-rc.5/lib/types/types.d.ts) 声明 `questions[]` 的 `id/question/detail?/header?/options?/multiSelect?/intent?`；选项只有 `label/description?`，答案是 `{answers:[{id,selected:[选项标签],custom?}]}`，不能把客户端合成选项 id 当成标签发送。每题一项，包括 `selected:[]` 的跳过项。
 - 官方 [服务说明](https://unpkg.com/@deepseek-ai/dsh-user-questions@0.2.1-rc.5/README.md) 与 [生产实现](https://unpkg.com/@deepseek-ai/dsh-user-questions@0.2.1-rc.5/lib/index.js) 区分 `open` 和 `continued`：open 通过当前 waterfall 回答，沿用当前 Peer 的 `$events/result` 并以 `outcome.kind=result,value=<答案批次>` 回传；只有 continued 使用 `userQuestions/answer`，不得混用。单选 `custom` 覆盖选择，多选可同时带选择和补充文本。
 - 官方 [生成的 Remote 声明](https://unpkg.com/@deepseek-ai/dsh-user-questions@0.2.1-rc.5/lib/typert.remote-client.d.ts) 固定 `userQuestions/answer` args 为 `{agentId,callId,answer}`，返回 boolean；true 表示回答已排入接纳队列，不能宣称原工具调用已恢复或完成。`BAD_ANSWER` 表示答案未逐一对应所有题目，`REPLY_QUEUED` 表示该题已有待接纳回答。
 - `wait.timed=true` 的 open 请求需通过 `userQuestions/attachWait` 业务流（args `{agentId,callId}`）取得 Host `remainingMs`，不能本地猜倒计时。流关闭释放 claim，超时可转 continued；收起面板不发送取消或伪造答案。持久问题来自官方 `userQuestions.active/settled` projection，草稿不属于 Host 问题持久化。
 - 官方网关[客户端事件实现](https://unpkg.com/@deepseek-ai/dsh-api-gateway@0.2.1-rc.5/lib/types/client/remote-events.js) 确认拒绝使用 `{kind:"rejected",error:<投影后的错误>}`，不是审批的 `value:"rejected"`。timed 本地等待结束时回传 `UserQuestionError/ASK_TIMED_OUT`，由服务端映射为 pending；ready/clientId 必须属于仍有效的同一回答 Peer，断线退休后不得复用旧回答身份。
-- 现有 `DshQuestionParser` 是历史宽松展示解析，尚不能作为生产回答编码依据；下一阶段必须核对完整题目/标签、不截断后回传，不复用过期 eventId/clientId，分别验证断线、撤回、timed/continued 和跨会话结果。
+- 生产界面从完整问题保存选项与意图。旧展示解析不参与回传，断线、切换和撤回后不再沿用事件 ID。
 
 #### 1.9.1 原生输入与附件组件
 

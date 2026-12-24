@@ -18,6 +18,7 @@ import java.util.UUID
 
 /** 仅限隔离模拟器。默认只检查合成配置。需显式指定单独的回环测试才发出一次模型请求。 */
 class ModelChannelDeviceTest {
+    @Test fun localQuestionRoundTrip() = isolated("questions")
     @Test fun localTeamModeRoundTrip() = isolated("team")
     @Test fun localModelChannelRoundTrip() = isolated("synthetic")
     @Test fun localDshGatewayTurn() = isolated("gateway")
@@ -44,7 +45,7 @@ class ModelChannelDeviceTest {
                 for (name in listOf("home", "dsh", "work")) check(File(dir, name).mkdir())
                 val original = checkNotNull(DshStartup.prepare(context, runtime.paths))
                 val harness = File(dir, "tools").apply { check(mkdir()) }
-                for (name in DshStartup.components) {
+                for (name in DshStartup.components + "channel-address") {
                     File(original.parentFile, name).copyTo(File(harness, name))
                 }
                 val startup = File(harness, DshStartup.SCRIPT_NAME)
@@ -56,12 +57,13 @@ class ModelChannelDeviceTest {
                     if (require('node:worker_threads').isMainThread) process.chdir(process.env.PWD);
                 """.trimIndent())
                 val selected = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.TAWCROOT
+                var runningEndpoint: DshEndpoint? = null
                 suspend fun withEngine(engine: EngineLaunchMode, block: suspend (DshNativeClient) -> Unit) {
                     val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node") + entry,
                         phoneFiles = true, startupTools = startup, startupConfig = DshStartupConfig(), launchMode = engine)
                     process = child
                     check(child.launchMode == engine)
-                    exercise(child, block)
+                    exercise(child, block) { runningEndpoint = it }
                     check(!child.process.isAlive)
                 }
                 if (mode == "gateway") {
@@ -70,6 +72,8 @@ class ModelChannelDeviceTest {
                     // 关闭原服务后再读，防止只验证了进程内的缓存。
                     val next = args.getString("readMode")?.let(EngineLaunchMode::valueOf) ?: selected
                     withEngine(next) { client -> sessions.forEach { verifyMessages(client, it) } }
+                } else if (mode == "questions") {
+                    withEngine(selected) { client -> exerciseQuestion(client, requireNotNull(runningEndpoint)) }
                 } else if (mode == "team") {
                     lateinit var first: String
                     lateinit var second: String
@@ -98,7 +102,9 @@ class ModelChannelDeviceTest {
         } finally { runtime.mutation.unlock() }
     }
 
-    private suspend fun exercise(child: Child, block: suspend (DshNativeClient) -> Unit) = coroutineScope {
+    private suspend fun exercise(
+        child: Child, block: suspend (DshNativeClient) -> Unit, connected: (DshEndpoint) -> Unit,
+    ) = coroutineScope {
         val endpoint = CompletableDeferred<DshEndpoint>()
         val address = Regex("""(http://127\.0\.0\.1:\d+)/[^\s\u001B]+""")
         // 只在内存中解析本次子进程的入口，原始输出不进入运行日志或断言文本。
@@ -124,6 +130,7 @@ class ModelChannelDeviceTest {
                 assertTrue("DSH 未启动", endpoint.isCompleted)
                 endpoint.await()
             }
+            connected(target)
             val client = DshNativeClient { target.takeIf { child.process.isAlive } }
             try {
                 block(client)

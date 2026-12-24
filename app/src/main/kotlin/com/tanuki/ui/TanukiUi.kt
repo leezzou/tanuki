@@ -322,7 +322,9 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
     BackHandler(tab == 4) { settingsBack() }
     val hasRuntimeProgress = fileProgressHost(s, false) == FileProgressHost.RUNTIME
     val progressEntry: @Composable (Modifier) -> Unit = { modifier ->
+        // 聊天页用标题显示连接状态，底部只保留可以取消的准备任务和文件传输。
         if (tab != 1 || !s.preparingComponents) OperationProgressEntry(snapshot = s, transfers = model.transfers,
+            showRuntime = tab != 1 || s.service !in setOf(ServiceState.STARTING, ServiceState.STOPPING),
             onCancel = { callbacks.command("CANCEL") }, onCancelTransfer = callbacks.cancelTransfer,
             onRetry = { command ->
                 if (command == "OPEN_COMPONENTS") {
@@ -353,7 +355,10 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                         TextButton(onClick = { navigate(3) }) { Text("查看请求") }
                     }
                 }
-                visibleFailure?.let { failure ->
+                visibleFailure?.takeUnless {
+                    tab == 1 && it.domain == FailureDomain.RUNTIME &&
+                        s.service in setOf(ServiceState.STARTING, ServiceState.STOPPING)
+                }?.let { failure ->
                     GlobalFailureBar(
                         failure = failure,
                         onOpen = { failureDetail = failure },
@@ -906,7 +911,7 @@ private fun NotificationAndBackgroundSettings(model: TanukiUiModel, c: TanukiUiC
     }
     SettingsGroup("后台与启动") {
         ToggleRow("打开应用时启动助手", model.earlyStart, c.toggleEarlyStart)
-        Caption("上次正常停止后，打开应用会自动启动助手；忙碌或上次任务中断时需手动启动。")
+        Caption("从桌面或最近任务打开豆芽时，自动启动本机 DSH。")
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         ActionRow("电池与应用设置", "管理后台与锁屏行为", onClick = c.appSettings)
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

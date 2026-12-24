@@ -22,6 +22,7 @@ sealed interface DshEventFrame {
         val request: JSONObject
     ) : DshEventFrame
     data class Approval(val request: DshApprovalRequest) : DshEventFrame
+    data class Question(val request: DshUserRequest) : DshEventFrame
     data class Cancelled(val eventId: String) : DshEventFrame
     data class StreamError(val code: String) : DshEventFrame
     data class UnsupportedWaterfall(val eventId: String) : DshEventFrame
@@ -49,10 +50,11 @@ sealed interface DshFollowFrame {
         val hasMore: Boolean,
         val liveText: String,
         val tools: List<DshToolItem> = emptyList(),
-        val coordination: DshCoordination = DshCoordination()
+        val coordination: DshCoordination = DshCoordination(),
+        val thinking: Boolean = false
     ) : DshFollowFrame
     data class Message(val message: DshMessage) : DshFollowFrame
-    data class Streaming(val text: String) : DshFollowFrame
+    data class Streaming(val text: String, val thinking: Boolean = false) : DshFollowFrame
     data class Finished(val committed: Boolean, val seq: Int?) : DshFollowFrame
     data class Coordination(val update: DshCoordination) : DshFollowFrame
 }
@@ -224,6 +226,8 @@ object DshMuxProtocol {
  */
 class DshFollowParser {
     private val textByIndex = TreeMap<Int, StringBuilder>()
+    // 只传递状态信号，不取出、不缓存推理片段。
+    private var thinking = false
 
     fun accept(value: JSONObject): List<DshFollowFrame> = when (value.optString("type")) {
         "snapshot" -> {
@@ -238,7 +242,8 @@ class DshFollowParser {
                     tools = DshToolTimeline.parse(records)
                         .filterIsInstance<DshTimelineItem.Tool>()
                         .map { it.tool },
-                    coordination = DshCoordinationParser.parse(records)
+                    coordination = DshCoordinationParser.parse(records),
+                    thinking = thinking
                 )
             )
         }
@@ -276,7 +281,7 @@ class DshFollowParser {
             "chunk" -> {
                 val chunk = frame.optJSONObject("chunk") ?: return emptyList()
                 appendChunk(chunk)
-                listOf(DshFollowFrame.Streaming(liveText()))
+                listOf(DshFollowFrame.Streaming(liveText(), thinking))
             }
             "end" -> {
                 val outcome = frame.optJSONObject("outcome")
@@ -296,7 +301,9 @@ class DshFollowParser {
         for (index in 0 until stream.length()) {
             val record = stream.optJSONObject(index) ?: continue
             when (record.optString("type")) {
+                "reasoning-chunks" -> thinking = true
                 "text-chunks" -> {
+                    thinking = false
                     val target = record.optInt("index", 0)
                     val texts = record.optJSONArray("texts") ?: continue
                     for (position in 0 until texts.length()) {
@@ -309,7 +316,13 @@ class DshFollowParser {
     }
 
     private fun appendChunk(chunk: JSONObject) {
-        if (chunk.optString("type") != "text-delta") return
+        when (chunk.optString("type")) {
+            "reasoning-delta" -> { thinking = true; return }
+            "block-start" -> { thinking = chunk.optString("blockType") == "reasoning"; return }
+            "tool-call-delta", "block-end", "finish" -> { thinking = false; return }
+            "text-delta" -> thinking = false
+            else -> return
+        }
         appendText(chunk.optInt("index", 0), chunk.optString("text"))
     }
 
@@ -323,5 +336,6 @@ class DshFollowParser {
 
     private fun resetStream() {
         textByIndex.clear()
+        thinking = false
     }
 }

@@ -15,6 +15,8 @@ class DshAccountTest {
         var url = "https://platform.deepseek.com/dsh/authorize?authorize_id=synthetic"
         var opens = 0
         var starts = 0
+        var initializations = 0
+        var rejectInit = false
         var cancels = 0
         var calls = 0
         var afterStart: () -> Unit = {}
@@ -38,6 +40,10 @@ class DshAccountTest {
                     assertEquals(id, args.getString("attemptId"))
                     cancels++
                     phase = "cancelled"
+                }
+                "models/initializeDefaultModel" -> {
+                    initializations++
+                    if (rejectInit) error("synthetic-private-do-not-echo")
                 }
                 else -> error("不允许访问其余接口")
             }
@@ -136,5 +142,21 @@ class DshAccountTest {
             assertEquals(0, host.opens)
             assertEquals(1, host.cancels)
         }
+    }
+
+    @Test fun storedLoginInitializesModelsOnlyOncePerConnectionAndRetriesAfterFailure() = runBlocking {
+        val host = Host().apply { stored=true; rejectInit=true }
+        val account=host.account()
+        val first=account.state()
+        assertEquals("signedIn",first["status"])
+        assertNotNull(first["modelIssue"])
+        assertFalse(first.toString().contains("synthetic-private"))
+        host.rejectInit=false
+        assertEquals(mapOf("status" to "signedIn"),account.state())
+        account.state()
+        assertEquals(2,host.initializations)
+        host.target=host.origin to 2L
+        account.state()
+        assertEquals(3,host.initializations)
     }
 }

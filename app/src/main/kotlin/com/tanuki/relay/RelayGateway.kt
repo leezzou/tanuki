@@ -20,7 +20,7 @@ internal class RelayGateway(private val client: RelayCalls) : DshRemotePeer {
         "session/projections", "session/page", "session/updateQueue", "session/attachment",
         "fileReferences/list", "fileUploads/upload", "session/prompt", "session/cancel", "session/selectModel", "session/modelCatalog",
         "workspace/archiveSession", "models/catalog", "permissionPresets/catalog",
-        "commands/list", "commands/execute", "sessionReferenceResolver/candidates", "\$events/result"
+        "userQuestions/answer", "commands/list", "commands/execute", "sessionReferenceResolver/candidates", "\$events/result"
     )
     private var modern: Boolean? = null
     private var archiveFilter = false
@@ -99,6 +99,7 @@ internal class RelayGateway(private val client: RelayCalls) : DshRemotePeer {
                                     listener.onReady()
                                 }
                                 is DshEventFrame.Approval -> if (owner != null) listener.onApproval(frame.request)
+                                is DshEventFrame.Question -> if (owner != null) listener.onQuestion(frame.request)
                                 is DshEventFrame.Cancelled -> listener.onCancel(frame.eventId)
                                 is DshEventFrame.UnsupportedWaterfall -> if (owner != null) {
                                     listener.onUnsupportedWaterfall(frame.eventId)
@@ -126,6 +127,10 @@ internal class RelayGateway(private val client: RelayCalls) : DshRemotePeer {
 
         override fun answer(eventId: String, outcome: DshApprovalOutcome) = respond { id ->
             DshApprovalProtocol.answerBody(relayId(), id, eventId, outcome)
+        }
+
+        override fun answerQuestion(eventId: String, answer: DshUserAnswer) = respond { id ->
+            DshApprovalProtocol.questionBody(relayId(), id, eventId, answer)
         }
 
         override fun answerNext(eventId: String) = respond { id ->

@@ -111,6 +111,51 @@ class ModelChannelTest {
         }
     }
 
+    @Test fun unrelatedAgentSelectionNeverDetachesTheActiveDshRoute() {
+        val before=profile("openai","https://demo.invalid/v1").put("linked",true)
+            .put("models",JSONArray(listOf("model-a","model-b")))
+        val other=JSONObject(before.toString())
+        ChannelAccess.apply(other,mapOf("modelAccess" to mapOf("CODEX" to listOf("model-b"))))
+        assertFalse(ChannelAccess.dshScopeChanged(before,other))
+        ChannelAccess.apply(other,mapOf("modelAccess" to mapOf("DSH" to listOf("model-b"))))
+        assertTrue(ChannelAccess.dshScopeChanged(before,other))
+        assertEquals("model-b",ChannelAccess.selected(other,"DSH"))
+        val paused=JSONObject(other.toString()).put("enabled",false)
+        assertTrue(ChannelAccess.dshScopeChanged(other,paused))
+        assertFalse(ChannelAccess.dshScopeChanged(paused,JSONObject(paused.toString()).put("model","model-b")))
+        assertTrue(ChannelAccess.dshScopeChanged(paused,other))
+    }
+
+    @Test fun scopeChangeOnlySyncsTheRouteWithoutSelectingInOtherSessions() = runBlocking {
+        val base="https://example.org/v1"
+        val profile=profile("openai",base).put("models",JSONArray(listOf("model-a","model-b")))
+            .put("modelAccess",JSONObject().put("DSH",JSONArray(listOf("model-b"))))
+        val entry = JSONObject().put("baseURL", base).put("api", "openai-completions")
+            .put("apiKeyEnv", "DOUYA_DEMO_API_KEY").put("models", JSONArray().put(
+                JSONObject().put("id", "model-a")))
+        val calls=mutableListOf<String>()
+        val transport=object : DshTransport {
+            override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
+            override suspend fun call(method:String,args:JSONObject):Any? {
+                calls+=method
+                when(method) {
+                    "settings/describe" -> return describe(entry)
+                    "settings/mutate" -> {
+                        val models=args.getJSONArray("ops").getJSONObject(0).getJSONArray("value")
+                        assertEquals(listOf("model-b"),models.objects().map { it.getString("id") })
+                    }
+                    "credentials/set" -> Unit
+                    else -> fail("更新渠道权限不能重定向对话")
+                }
+                return null
+            }
+            override fun live(sessionId:String) = emptyFlow<DshLiveEvent>()
+            override fun reset() = Unit
+        }
+        ModelChannel.syncScope(transport, profile)
+        assertEquals(listOf("settings/describe","settings/mutate","credentials/set"), calls)
+    }
+
     @Test fun staleRevisionDoesNotOverwriteOrClearCredentials() = runBlocking {
         val calls = mutableListOf<String>()
         val transport = object : DshTransport {

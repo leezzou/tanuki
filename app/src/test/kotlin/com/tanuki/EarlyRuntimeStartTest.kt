@@ -106,14 +106,28 @@ class EarlyRuntimeStartTest {
         assertFalse(EarlyRuntimeStart.shouldStart(conditions(environment = EnvironmentState.REPAIR)))
     }
 
+    @Test fun reopeningRestartsAnInterruptedEngineOnlyOncePerGeneration() {
+        val gate = EarlyStartGate()
+        var starts = 0
+        assertTrue(gate.request(conditions(service = ServiceState.INTERRUPTED), 0) { starts++ })
+        assertFalse(gate.request(conditions(service = ServiceState.INTERRUPTED), 0) { starts++ })
+        assertTrue(gate.request(conditions(service = ServiceState.FAILED), 1) { starts++ })
+        assertTrue(gate.request(conditions(), 3) { starts++ })
+        assertFalse(gate.request(conditions(), 1) { starts++ })
+        assertEquals(3,starts)
+        val snapshot=Snapshot(environment = EnvironmentState.READY)
+        assertFalse(EarlyRuntimeStart.shouldStart(snapshotConditions(snapshot.copy(
+            recovery=snapshot.recovery.copy(mode=com.tanuki.runtime.RecoveryMode.SAFE)))))
+        assertFalse(EarlyRuntimeStart.shouldStart(snapshotConditions(snapshot.copy(
+            remote=snapshot.remote.copy(agentConnectionId=123)))))
+    }
+
     @Test fun everyNonIdleServiceStateIsSkipped() {
-        // 启动中/运行中/停止中不能重复拉起；失败或上次中断也不自动重试，避免掩盖真实问题。
+        // 启动中、运行中和停止中不能重复拉起。
         for (state in listOf(
             ServiceState.STARTING,
             ServiceState.RUNNING,
             ServiceState.STOPPING,
-            ServiceState.FAILED,
-            ServiceState.INTERRUPTED,
         )) {
             assertFalse("service=$state", EarlyRuntimeStart.shouldStart(conditions(service = state)))
         }
@@ -143,7 +157,7 @@ class EarlyRuntimeStartTest {
         assertFalse(EarlyRuntimeStart.launchedFromLauncher("com.tanuki.OPEN_BROWSER", true))
     }
 
-    @Test fun gateStartsAtMostOncePerProcess() {
+    @Test fun gateStartsAtMostOncePerGeneration() {
         val gate = EarlyStartGate()
         var starts = 0
         assertTrue(gate.request(conditions()) { starts++ })

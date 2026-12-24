@@ -8,7 +8,8 @@ upstream software; no endorsement is implied.
 Douya (豆芽) chat and terminal:
   Flutter 3.50.4, engine 9cd60c2018612c4602571f959abc20236181c996.
   BSD-3-Clause. See licenses/Flutter-BSD.txt and https://github.com/flutter/flutter.
-  Dart dependencies include flutter_markdown_plus and xterm. Versions and
+  Dart dependencies include gpt_markdown, val_highlight, val_highlight_flutter
+  and xterm. Versions and
   hashes are locked in flutter_ui/pubspec.lock. See the Flutter license page
   in the chat menu or the bundled flutter_assets/NOTICES.Z for full notices.
   The APK does not redistribute DSH Go or embed external agent binaries.

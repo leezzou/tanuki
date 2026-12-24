@@ -144,6 +144,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('停止本机服务'), findsOneWidget);
     expect(tester.getTopLeft(next), position);
+    chat.apply({'busy': true, 'serviceStopping': true, 'stage': '正在停止本机服务'});
+    await tester.pump();
+    expect(find.text('正在停止本机服务'), findsOneWidget);
+    expect(tester.getTopLeft(next), position);
+    chat.apply({'busy': false, 'online': false, 'serviceStopping': false});
+    await tester.pumpAndSettle();
+    expect(find.text('启动 DSH'), findsOneWidget);
+    expect(tester.getTopLeft(next), position);
   });
 
   testWidgets('从本机引擎查看真实安装阶段并能取消', (tester) async {
@@ -189,6 +197,7 @@ void main() {
     await tap(tester, '无鉴权网关');
     await tap(tester, '获取模型');
     await tap(tester, 'local/test');
+    await tap(tester, '确定（1）');
     await tap(tester, 'Qwen Code');
     await tap(tester, '保存并使用');
     final profile =

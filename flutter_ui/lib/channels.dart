@@ -1,0 +1,367 @@
+part of 'main.dart';
+
+// 入口、渠道分配与当前会话共用同一份可见范围。宿主仍会独立校验每次变更。
+List<String> _channelModels(Wire row) {
+  final models = row['models'];
+  if (models is List) return models.whereType<String>().toList();
+  return [if (row['model'] case final String m when m.isNotEmpty) m];
+}
+
+List<String> _scopeModels(Wire row, String program) {
+  final all = _channelModels(row);
+  final limit = (row['modelAccess'] as Map?)?[program];
+  if (limit is! List) return all;
+  final allowed = limit.toSet();
+  return all.where(allowed.contains).toList();
+}
+
+bool _canChoose(Wire row, String program) {
+  if (row['enabled'] == false || row['available'] == false) return false;
+  if (row['visible'] case final List visible when !visible.contains(program))
+    return false;
+  if (row['shared'] == true || (row['modelAccess'] as Map?)?[program] != null) {
+    return _scopeModels(row, program).isNotEmpty;
+  }
+  return true;
+}
+
+String _choiceFor(Wire row, String program) {
+  final preferred = (row['choices'] as Map?)?[program];
+  final fallback = row['model'] as String? ?? '';
+  final ids = _scopeModels(row, program);
+  if (preferred is String &&
+      preferred.isNotEmpty &&
+      (row['shared'] != true || ids.contains(preferred)))
+    return preferred;
+  return ids.contains(fallback) ? fallback : ids.firstOrNull ?? '';
+}
+
+String _channelRoute(Wire row) =>
+    row['account'] == true ? row['provider'] as String : 'douya-${row['id']}';
+
+Future<List<String>?> _pickModels(
+  BuildContext context, {
+  required String title,
+  required List<String> catalog,
+  required Iterable<String> initial,
+  bool allowEmpty = false,
+}) => showModalBottomSheet<List<String>>(
+  context: context,
+  sheetAnimationStyle: panelMotion(context),
+  useSafeArea: true,
+  isScrollControlled: true,
+  builder: (context) => _MultiModelList(title, catalog, initial, allowEmpty),
+);
+
+class _MultiModelList extends StatefulWidget {
+  const _MultiModelList(
+    this.title,
+    this.catalog,
+    this.initial,
+    this.allowEmpty,
+  );
+  final String title;
+  final List<String> catalog;
+  final Iterable<String> initial;
+  final bool allowEmpty;
+  @override
+  State<_MultiModelList> createState() => _MultiModelListState();
+}
+
+class _MultiModelListState extends State<_MultiModelList> {
+  late final selected = widget.initial.toSet();
+  late final models = {...widget.catalog, ...widget.initial}.toList();
+  String query = '';
+  @override
+  Widget build(BuildContext context) {
+    final shown = models.where((id) => _modelMatches(id, query)).toList();
+    final all = shown.isNotEmpty && shown.every(selected.contains);
+    final theme = Theme.of(context);
+    final inset = MediaQuery.viewInsetsOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: inset),
+      child: SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .83,
+          ),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final compact = box.maxHeight < 288;
+              return Column(
+                children: [
+                  if (!compact)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              widget.title,
+                              style: theme.textTheme.titleMedium,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '已选 ${selected.length} / ${models.length}',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (box.maxHeight > 126)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+                      child: TextField(
+                        autocorrect: false,
+                        textInputAction: TextInputAction.search,
+                        onChanged: (value) =>
+                            setState(() => query = value.trim().toLowerCase()),
+                        decoration: const InputDecoration(
+                          hintText: '搜索模型',
+                          isDense: true,
+                          prefixIcon: Icon(Icons.search_rounded),
+                        ),
+                      ),
+                    ),
+                  Expanded(
+                    child: shown.isEmpty
+                        ? const Center(child: Text('没有匹配的模型'))
+                        : ListView.builder(
+                            key: ValueKey(query),
+                            keyboardDismissBehavior:
+                                ScrollViewKeyboardDismissBehavior.onDrag,
+                            itemCount: shown.length,
+                            itemBuilder: (context, index) {
+                              final id = shown[index];
+                              final added = selected.contains(id);
+                              final known = _modelLabel(id);
+                              return CheckboxListTile(
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                value: added,
+                                selected: added,
+                                title: Text(
+                                  known,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: known == id
+                                    ? null
+                                    : Text(
+                                        id,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                onChanged: (v) => setState(() {
+                                  if (v == true) {
+                                    selected.add(id);
+                                  } else {
+                                    selected.remove(id);
+                                  }
+                                }),
+                              );
+                            },
+                          ),
+                  ),
+                  const Divider(height: 1),
+                  Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: compact ? 0 : 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: TextButton(
+                            onPressed: shown.isEmpty
+                                ? null
+                                : () => setState(() {
+                                    if (all) {
+                                      selected.removeAll(shown);
+                                    } else {
+                                      selected.addAll(shown);
+                                    }
+                                  }),
+                            child: Text(
+                              all
+                                  ? '取消全选'
+                                  : query.isEmpty
+                                  ? '全选'
+                                  : '全选结果',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        FilledButton(
+                          onPressed:
+                              (!widget.allowEmpty && selected.isEmpty) ||
+                                  selected.length > 1000
+                              ? null
+                              : () => Navigator.pop(context, selected.toList()),
+                          child: Text('确定（${selected.length}）'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChannelScope extends StatefulWidget {
+  const _ChannelScope(this.row, this.clients);
+  final Wire row;
+  final List<String> clients;
+  @override
+  State<_ChannelScope> createState() => _ChannelScopeState();
+}
+
+class _ChannelScopeState extends State<_ChannelScope> {
+  late final active =
+      ((widget.row['visible'] as List?)?.cast<String>() ?? widget.clients)
+          .toSet();
+  late final catalog = _channelModels(widget.row);
+  late final limits = <String, List<String>>{
+    for (final id in widget.clients)
+      if ((widget.row['modelAccess'] as Map?)?[id] is List)
+        id: _scopeModels(widget.row, id),
+  };
+
+  Future<void> _models(String id) async {
+    final result = await _pickModels(
+      context,
+      title: '${_sourceName(id)} 可用模型',
+      catalog: catalog,
+      initial: limits[id] ?? catalog,
+      allowEmpty: true,
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      if (result.length == catalog.length) {
+        limits.remove(id);
+      } else {
+        limits[id] = result;
+      }
+      if (result.isEmpty) {
+        active.remove(id);
+      } else {
+        active.add(id);
+      }
+    });
+  }
+
+  void _enable(String id, bool value) {
+    if (value) {
+      active.add(id);
+      if (limits[id]?.isEmpty == true) limits.remove(id);
+    } else {
+      active.remove(id);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = active.containsAll(widget.clients);
+    final theme = Theme.of(context);
+    return StudioBackdrop(
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          title: const Text('可见范围'),
+          centerTitle: true,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(<String, dynamic>{
+                'visible': widget.clients.where(active.contains).toList(),
+                'modelAccess': limits,
+              }),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 620),
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  Text(
+                    widget.row['name'] as String,
+                    style: theme.textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '${catalog.length} 个模型 · 已开放给 ${active.length} 个助手',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _HubGroup('', [
+                    SwitchListTile.adaptive(
+                      value: all,
+                      onChanged: (v) => setState(() {
+                        for (final id in widget.clients) {
+                          _enable(id, v);
+                        }
+                      }),
+                      title: const Text('全部助手'),
+                    ),
+                    for (final id in widget.clients)
+                      ListTile(
+                        leading: _AgentMark(id),
+                        title: Text(_sourceName(id)),
+                        onTap: catalog.isEmpty ? null : () => _models(id),
+                        subtitle: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                !active.contains(id)
+                                    ? '已隐藏'
+                                    : limits.containsKey(id)
+                                    ? '${limits[id]!.length} / ${catalog.length} 个模型'
+                                    : '全部模型',
+                                style: TextStyle(
+                                  color: active.contains(id)
+                                      ? theme.colorScheme.primary
+                                      : null,
+                                ),
+                              ),
+                            ),
+                            if (catalog.isNotEmpty)
+                              const Icon(Icons.expand_more_rounded, size: 16),
+                          ],
+                        ),
+                        trailing: Semantics(
+                          label: '向${_sourceName(id)}开放',
+                          child: Switch.adaptive(
+                            value: active.contains(id),
+                            onChanged: (value) =>
+                                setState(() => _enable(id, value)),
+                          ),
+                        ),
+                      ),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

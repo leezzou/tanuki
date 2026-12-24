@@ -10,7 +10,8 @@ class _ConfirmationLayer extends StatefulWidget {
 }
 
 class _ConfirmationLayerState extends State<_ConfirmationLayer> {
-  late final StreamSubscription<String> subscription;
+  late final StreamSubscription<(String, bool)> subscription;
+  bool success = true;
   Timer? hide;
   String? text;
 
@@ -19,9 +20,13 @@ class _ConfirmationLayerState extends State<_ConfirmationLayer> {
     super.initState();
     subscription = widget.chat.confirmations.listen((value) {
       hide?.cancel();
-      setState(() => text = value);
+      setState(() {
+        text = value.$1.isEmpty ? null : value.$1;
+        success = value.$2;
+      });
+      if (text == null) return;
       hide = Timer(
-        const Duration(milliseconds: 2200),
+        Duration(milliseconds: success ? 2200 : 3600),
         () => setState(() => text = null),
       );
     });
@@ -67,7 +72,9 @@ class _ConfirmationLayerState extends State<_ConfirmationLayer> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Icon(
-                              Icons.check_circle_rounded,
+                              success
+                                  ? Icons.check_circle_rounded
+                                  : Icons.info_outline_rounded,
                               size: 18,
                               color: colors.inversePrimary,
                             ),

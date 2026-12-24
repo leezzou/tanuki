@@ -9,6 +9,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WorkbenchTest {
+    @Test fun stoppingOverridesPreviousStartupLabel() {
+        val ready = com.tanuki.runtime.Snapshot(service = com.tanuki.runtime.ServiceState.RUNNING,
+            stage = "DSH 本机服务已就绪")
+        assertEquals(ready.stage, currentLocalStage(ready))
+        assertEquals("正在停止本机服务", currentLocalStage(ready.copy(service = com.tanuki.runtime.ServiceState.STOPPING)))
+    }
+
     @Test fun loginChangeDoesNotInvalidateAnIsolatedCustomProvider() {
         val isolated = JSONObject().put("baseUrl", "https://example.org/v1")
         assertEquals(cliRoute("account", isolated, "login-a"), cliRoute("account", isolated, "login-b"))

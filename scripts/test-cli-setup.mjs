@@ -12,7 +12,7 @@ import {once} from 'node:events';
 import {createHash} from 'node:crypto';
 const asset = name => fs.readFileSync(new URL('../app/src/main/assets/cli/'+name+'.cjs',import.meta.url),'utf8');
 const source = asset('setup');
-const bridge = asset('bridge');
+const bridge = asset('model-gateway')+'\n'+asset('bridge');
 const login = asset('codex-login');
 
 const programs = {
@@ -619,7 +619,7 @@ test('Pi 取消和断开均清理临时模型文件与回环监听，保留重�
   const {home,send,read,child}=harness(t,'PI','pi',[
     "const env=process.env,fs=require('node:fs');fs.readFileSync(0);",
     "const url=JSON.parse(fs.readFileSync(env.PI_CODING_AGENT_DIR+'/models.json','utf8')).providers.douya.baseUrl;",
-    "console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:url}}));",
+    "console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:url+'!'}}));",
     "setInterval(()=>{},1000);"
   ].join('\n'));
   send({type:'init',provider:'openai',model:'vendor/model',baseUrl:'https://test.invalid/v1',apiKey:'synthetic-secret'});
@@ -630,7 +630,10 @@ test('Pi 取消和断开均清理临时模型文件与回环监听，保留重�
   assert.deepEqual(await read(),{type:'done',reason:'cancelled'});
   for (const cancel of [true,false]) {
     send({type:'prompt',text:'retry'});
-    const url=(await read()).text;
+    // 凭据防回显会暂存与随机令牌开头重叠的片段，用分隔符明确标记地址结束。
+    const part=(await read()).text;
+    assert.ok(part.endsWith('!'));
+    const url=part.slice(0,-1);
     assert.match(url,/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
     if(cancel) {
       send({type:'cancel'});
@@ -643,4 +646,43 @@ test('Pi 取消和断开均清理临时模型文件与回环监听，保留重�
     assert.deepEqual(fs.readdirSync(home,{recursive:true}).filter(f=>f.includes('pi-turn-')),[]);
     await assert.rejects(fetch(url,{signal:AbortSignal.timeout(800)}));
   }
+});
+
+test('受管 Gemini 每次取用授权且不重叠 API 版本，暂停后同一进程不能再使用额度',{timeout:18000},async t=>{
+  let calls=0;
+  const service = createServer((req,res)=>{
+    req.resume();
+    assert.equal(req.url,'/v1/chat/completions');
+    assert.equal(req.headers.authorization,'Bearer synthetic-secret');
+    calls++;
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  service.listen(0,'127.0.0.1');
+  t.after(()=>service.close());
+  await once(service,'listening');
+  const {send,read}=harness(t,'GEMINI','gemini',[
+    "const base=process.env.GOOGLE_GEMINI_BASE_URL;",
+    "if(!base || new URL(base).pathname!=='/' || JSON.stringify(process.env).includes('synthetic-secret'))process.exit(2);",
+    "const headers={'x-goog-api-key':process.env.GEMINI_API_KEY};",
+    "const body=JSON.stringify({contents:[{role:'user',parts:[{text:'ping'}]}]});",
+    "fetch(base+'/v1beta/models/vendor/pro:streamGenerateContent?alt=sse',{method:'POST',headers,body}).then(async r=>{",
+    " if(!r.ok||!(await r.text()).includes('hello'))process.exit(3);",
+    " console.log(JSON.stringify({type:'message',role:'assistant',content:'hello',delta:true}));",
+    "});"
+  ].join('\n'));
+  send({type:'init',managed:true,profileRevision:'revision-v1',model:'vendor/pro'});
+  assert.equal((await read()).type,'ready');
+  for (const enabled of [true,false]) {
+    send({type:'prompt',text:'ping'});
+    const next=await read();
+    assert.equal(next.type,'channel');
+    const route=enabled?{provider:'openai',baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'}:null;
+    send({type:'access',request:next.request,route});
+    if (enabled) {
+      assert.equal((await read()).text,'hello');
+      assert.equal((await read()).type,'done');
+    } else assert.deepEqual(await read(),{type:'error',reason:'channel'});
+  }
+  assert.equal(calls,1);
 });

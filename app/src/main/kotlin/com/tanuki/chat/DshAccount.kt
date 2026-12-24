@@ -51,6 +51,7 @@ internal class LocalDshSignIn(
     private enum class Action { STATE, START, CANCEL }
     private class Attempt(val target: Pair<String, Long>, val id: String, var opened: Boolean = false)
     private var mine: Attempt? = null
+    private var initialized: Pair<String, Long>? = null
 
     suspend fun state() = update(Action.STATE)
     suspend fun cancel() = update(Action.CANCEL)
@@ -84,8 +85,25 @@ internal class LocalDshSignIn(
                 mine = null
                 return mapOf("status" to name)
             }
+            suspend fun signedIn(): Frame {
+                val loggedIn=status("signedIn")
+                if (initialized==target) return loggedIn
+                try {
+                    check(local()==target)
+                    // 仅让官方接口判断能否初始化，已有供应商 Key 或有效默认值由 DSH 自行保留。
+                    call("models/initializeDefaultModel", JSONObject())
+                    check(local()==target)
+                    initialized=target
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) {
+                    check(local()==target)
+                    return loggedIn + ("modelIssue" to "已登录，模型尚未就绪，请刷新模型")
+                }
+                return loggedIn
+            }
             var view = request("getState")
-            if (view.getString("status") == "credential-stored") return@withLock status("signedIn")
+            if (view.getString("status") == "credential-stored") return@withLock signedIn()
+            initialized=null
             val previous = if (view.isNull("attempt")) null else view.getJSONObject("attempt")
             val phase = previous?.getString("phase")
             require(phase == null || phase in active || phase in setOf("failed", "expired", "cancelled"))
@@ -106,7 +124,7 @@ internal class LocalDshSignIn(
             } else if (action == Action.CANCEL && phase in active && phase != "committing" && mine != null) {
                 view = request("cancelSignIn", JSONObject().put("attemptId", mine!!.id))
             }
-            if (view.getString("status") == "credential-stored") return@withLock status("signedIn")
+            if (view.getString("status") == "credential-stored") return@withLock signedIn()
             val attempt = view.optJSONObject("attempt") ?: return@withLock status("ready")
             // 只允许当前窗口取消自己创建、仍在相同本机进程中且尚未提交的尝试。
             if (attempt.optString("id") != mine?.id) mine = null

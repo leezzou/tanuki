@@ -178,6 +178,28 @@ class MainActivity : ComponentActivity() {
             }
         } else phoneStoragePermission.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE)
     }
+    private var launchRequest: Job? = null
+
+    private fun startOnOpen(source: Intent?) {
+        if (!EarlyRuntimeStart.launchedFromLauncher(source?.action,source?.hasCategory(Intent.CATEGORY_LAUNCHER) == true)) return
+        if (launchRequest?.isActive == true) return
+        val preferences = getSharedPreferences("runtime", MODE_PRIVATE)
+        launchRequest = lifecycleScope.launch {
+            manager.requestForegroundStart { preferences.getBoolean(EarlyRuntimeStart.PREFERENCE,true) }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        startOnOpen(intent)
+    }
+
+    override fun onStop() {
+        launchRequest?.cancel()
+        launchRequest = null
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         (application as TanukiApp).updates.onForeground()
@@ -269,16 +291,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 首帧前提前拉起：只走既有前台服务 START 链路，条件和幂等由 RuntimeManager 判定。
-        // 仅 Launcher 冷启动触发；仪器测试/通知/内部显式启动不会意外拉起。
-        manager.requestEarlyStart(
-            getSharedPreferences("runtime", MODE_PRIVATE)
-                .getBoolean(EarlyRuntimeStart.PREFERENCE, true) &&
-                EarlyRuntimeStart.launchedFromLauncher(
-                    intent?.action,
-                    intent?.categories?.contains(Intent.CATEGORY_LAUNCHER) == true,
-                )
-        )
         // 系统栏占位始终交给Compose，避免全屏往返后窗口与页面重复避让。
         WindowCompat.setDecorFitsSystemWindows(window, false)
         consumeBrowserIntent(intent)
@@ -554,7 +566,7 @@ class MainActivity : ComponentActivity() {
                         toggleEarlyStart = { enabled ->
                             earlyStart = enabled
                             getSharedPreferences("runtime", MODE_PRIVATE).edit().putBoolean(EarlyRuntimeStart.PREFERENCE, enabled).apply()
-                            manager.event(if (enabled) "已开启：下次启动应用时自动运行上次正常停止的 DSH" else "已关闭：启动应用后需手动运行 DSH")
+                            manager.event(if (enabled) "已开启：打开应用时自动启动本机 DSH" else "已关闭：启动应用后需手动运行 DSH")
                         },
                         showNotices = {
                             lifecycleScope.launch {
@@ -1092,6 +1104,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        startOnOpen(intent)
         consumeBrowserIntent(intent)
         consumeChatIntent(intent)
         consumeExternalDocumentIntent(intent, restored = false)

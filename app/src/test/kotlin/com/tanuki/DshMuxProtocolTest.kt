@@ -254,7 +254,7 @@ class DshMuxProtocolTest {
         )
         assertEquals("", (start.single() as DshFollowFrame.Streaming).text)
 
-        parser.accept(
+        val phase = parser.accept(
             JSONObject().put("type", "assistant-stream")
                 .put(
                     "frame",
@@ -262,6 +262,7 @@ class DshMuxProtocolTest {
                         .put("chunk", JSONObject().put("type", "reasoning-delta").put("index", 0).put("text", "思考"))
                 )
         )
+        assertEquals(DshFollowFrame.Streaming("",true),phase.single())
         val text = parser.accept(
             JSONObject().put("type", "assistant-stream")
                 .put(
@@ -270,7 +271,7 @@ class DshMuxProtocolTest {
                         .put("chunk", JSONObject().put("type", "text-delta").put("index", 0).put("text", "回答"))
                 )
         )
-        assertEquals("回答", (text.single() as DshFollowFrame.Streaming).text)
+        assertEquals(DshFollowFrame.Streaming("回答",false),text.single())
 
         val finished = parser.accept(
             JSONObject().put("type", "assistant-stream")

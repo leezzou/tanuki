@@ -75,6 +75,14 @@ function validSession(value) {
 }
 
 function init(frame) {
+  const managed=frame.managed===true;
+  if (managed) {
+    check(typeof managedGateway!=='undefined' && program!=='ANTIGRAVITY' &&
+      frame.model && frame.profileRevision && !frame.apiKey && !frame.baseUrl && !frame.noAuth);
+    const provider=program==='CLAUDE'?'anthropic':program==='GEMINI'?'google':'openai';
+    // 初始配置不含真实地址或密钥。这里的占位值只用于生成 CLI 参数，启动前一定替换。
+    frame={...frame,provider,apiKey:randomUUID(),baseUrl:'http://127.0.0.1:1/v1'};
+  }
   const model = frame.model ?? '', baseUrl = frame.baseUrl ?? '';
   const noAuth = frame.noAuth === true;
   if (noAuth) check(baseUrl && !frame.apiKey);
@@ -106,8 +114,8 @@ function init(frame) {
   binary = findBinary();
   const profileRevision = frame.profileRevision ?? '';
   check(typeof profileRevision === 'string' && profileRevision.length <= 256 && !/[\x00-\x1f\x7f]/.test(profileRevision));
-  const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision};
-  environment(result);
+  const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision,managed};
+  if (!managed) environment(result);
   config = result;
   send({type:'ready'});
 }
@@ -174,6 +182,10 @@ function gatewayProfile(env,{model,apiKey,provider,baseUrl},turn) {
 }
 
 function environment(settings,turn) {
+  if (settings.managed) {
+    check(turn?.origin && turn.token);
+    settings={...settings,apiKey:turn.token,baseUrl:turn.origin+(settings.provider==='google'?'':'/v1')};
+  }
   const {model,apiKey,baseUrl,provider,noAuth,profileRevision} = settings;
   // 只继承运行所需变量，避免宿主或其他工具的模型凭据混入当前命令。
   const env = {LANG:'C.UTF-8',NO_COLOR:'1'};
@@ -186,9 +198,11 @@ function environment(settings,turn) {
   const separate = (program === 'PI' || program === 'OPENCODE') && apiKey;
   if (separate && program === 'OPENCODE') env.OPENCODE_DISABLE_PROJECT_CONFIG = env.OPENCODE_PURE = '1';
   if (baseUrl || separate) {
-    env.HOME = isolatedHome(baseUrl,provider,separate ? [profileRevision,model] : []);
+    env.HOME = settings.managed ? isolatedHome('managed',provider,[profileRevision,model])
+      : isolatedHome(baseUrl,provider,separate ? [profileRevision,model] : []);
     for (const k of Object.keys(env)) if (k.startsWith('XDG_')) delete env[k];
   }
+  if (settings.managed) env.NO_PROXY=env.no_proxy='127.0.0.1';
   switch (program) {
     case 'CODEX':
       if (baseUrl) {
@@ -347,7 +361,7 @@ function invocation(text) {
 function readEvent(turn,event) {
   if (!event || typeof event !== 'object') return;
   function remember(id) {
-    if (validSession(id) && (!config.apiKey || !id.includes(config.apiKey))) turn.id = id;
+    if (validSession(id) && !secrets(turn).some(value=>id.includes(value))) turn.id = id;
   }
   function append(value) {
     if (typeof value !== 'string' || !value) return;
@@ -355,12 +369,11 @@ function readEvent(turn,event) {
     check(turn.answer.length <= 4 * 1024 * 1024);
     // 留下与密钥前缀重合的尾部，防止一次回显被分散在相邻帧中。
     turn.pending += value;
-    const secret = config.apiKey;
     let keep = 0;
-    if (secret) {
+    for (const secret of secrets(turn)) {
       turn.pending = turn.pending.split(secret).join('[已隐藏]');
       for (let n = Math.min(secret.length-1,turn.pending.length); n > 0; n--) {
-        if (turn.pending.endsWith(secret.slice(0,n))) { keep = n; break; }
+        if (turn.pending.endsWith(secret.slice(0,n))) { keep = Math.max(keep,n); break; }
       }
     }
     const ready = turn.pending.length - keep;
@@ -471,7 +484,12 @@ function stop(turn) {
   },1500);
 }
 
+function secrets(turn) {
+  return [config.apiKey,turn.token,turn.secret].filter(Boolean);
+}
+
 function cleanup(turn) {
+  if(turn.access) for(const done of turn.access.values()) done(null);
   if (turn.server) {
     turn.server.close();
     turn.server.closeAllConnections();
@@ -494,6 +512,7 @@ function finish(turn,code) {
     if (folder && folder.id === turn.workspace) trustRequest = {id:folder.id,text:turn.text};
     return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
   }
+  if (turn.denied) return send({type:'error',reason:'channel'});
   if (turn.failed || code !== 0 || !turn.answer.trim()) return error(failure);
   if (turn.pending) send({type:'text',text:turn.pending});
   if (turn.id && turn.id !== sessionId) {
@@ -501,7 +520,7 @@ function finish(turn,code) {
     send({type:'session',id:sessionId});
   }
   if (!sessionId || program === 'CUSTOM') {
-    const answer = config.apiKey ? turn.answer.split(config.apiKey).join('[已隐藏]') : turn.answer;
+    const answer = secrets(turn).reduce((text,s)=>text.split(s).join('[已隐藏]'),turn.answer);
     history.push({role:'user',text:turn.text},{role:'assistant',text:answer});
     trimHistory();
   } else history = [];
@@ -552,6 +571,22 @@ function forward(turn,req,res) {
   req.pipe(outbound);
 }
 
+// 仅内置桥可使用本机宿主的标准管道。CLI 子进程不能指定渠道、改写目标地址或取得保存的 Key。
+function authorize(turn) {
+  return new Promise(resolve=>{
+    if(active!==turn || turn.stopping || turn.access.size>=16)return resolve(null);
+    const request=randomUUID();
+    const timer=setTimeout(()=>turn.access.get(request)?.(null),12000);
+    turn.access.set(request,route=>{
+      clearTimeout(timer);
+      turn.access.delete(request);
+      if(route?.apiKey)turn.secret=route.apiKey;
+      resolve(route);
+    });
+    send({type:'channel',request});
+  });
+}
+
 function prompt(text,approve) {
   const pending = trustRequest;
   trustRequest = undefined;
@@ -564,11 +599,20 @@ function prompt(text,approve) {
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
   const request = invocation(text);
   const turn = active = {text,workspace,id:request.id,buffer:'',answer:'',pending:''};
-  if (!config.baseUrl || (program !== 'PI' && program !== 'OPENCODE')) return launch(turn,request);
+  if (!config.managed && (!config.baseUrl || (program !== 'PI' && program !== 'OPENCODE'))) return launch(turn,request);
   turn.token = randomUUID();
-  const server = turn.server = http.createServer((req,res)=>{
-    try { forward(turn,req,res); } catch { res.destroy(); }
+  turn.access = new Map();
+  const server = turn.server = http.createServer({maxHeaderSize:32768},(req,res)=>{
+    if (config.managed) {
+      managedGateway.handle({req,res,token:turn.token,model:config.model,authorize:()=>authorize(turn),
+        live:()=>active===turn && !turn.stopping,onDenied:()=>{turn.denied=true;}});
+    } else {
+      try { forward(turn,req,res); } catch { res.destroy(); }
+    }
   });
+  server.maxConnections=24;
+  server.headersTimeout=10000;
+  server.requestTimeout=30000;
   server.once('error',()=>{ if (turn.child) stop(turn); else finish(turn,1); });
   server.listen(0,'127.0.0.1',()=>{
     if (active !== turn) return server.close();
@@ -607,6 +651,10 @@ function handle(line) {
     if (!config) {
       check(frame.type === 'init');
       return init(frame);
+    }
+    if (config.managed && frame.type==='access') {
+      active?.access?.get(frame.request)?.(frame.route);
+      return;
     }
     if (frame.type === 'cancel') {
       if (active) {

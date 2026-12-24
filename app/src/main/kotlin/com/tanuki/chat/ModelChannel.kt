@@ -63,7 +63,7 @@ internal object ModelChannel {
             val root = JSONObject(text)
             val rows = root.optJSONArray("data") ?: root.getJSONArray("models")
             return rows.objects().map { it.optString("id").ifEmpty { it.optString("name").removePrefix("models/") } }
-                .filter { it.isNotBlank() && it.length <= 180 && it.none(Char::isISOControl) }
+                .filter(ChannelAccess::valid)
                 // 自定义服务返回的标识会展示在界面并可另存，不接受凭据回显。
                 .filterNot { it == key || key.length >= 8 && it.contains(key) }.distinct().take(1000)
         } finally { connection.disconnect() }
@@ -86,15 +86,27 @@ internal object ModelChannel {
     }
     private val channelWrites = Mutex()
 
+    // 收窄范围时只同步供应商目录，不更改任一会话的选择。暂停期间移除 DSH 侧凭据。
+    suspend fun syncScope(transport: DshTransport, profile: JSONObject) {
+        val remove = !ChannelAccess.allowed(profile, ChannelAccess.DSH)
+        val config = JSONObject(profile.toString())
+        if (!remove) config.put("model", ChannelAccess.selected(profile, ChannelAccess.DSH))
+        syncDsh(transport, config, null, remove)
+    }
+
+    suspend fun applyDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean) {
+        require(remove || !session.isNullOrBlank())
+        syncDsh(transport, profile, session, remove)
+    }
+
     /** 所有会话共享同一个供应商目录。只改豆芽创建的条目，保留其他会话选择过的模型。 */
-    suspend fun applyDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean): Unit =
+    private suspend fun syncDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean): Unit =
         channelWrites.withLock {
             val route = "douya-" + profile.getString("id")
             val ref = route.uppercase().replace('-', '_') + "_API_KEY"
             val provider = profile.getString("provider")
             val model = profile.getString("model")
             if (!remove) {
-                require(provider != "google" && !session.isNullOrBlank())
                 require(profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
             }
             val ns = "llm-pi-ai"
@@ -116,19 +128,26 @@ internal object ModelChannel {
             if (remove) {
                 if (existing != null) edit()
             } else {
-                val api = if (provider == "anthropic") "anthropic-messages" else "openai-completions"
-                val base = serviceRoot(profile)
+                val api = when (provider) {
+                    "google" -> "google-generative-ai"
+                    "anthropic" -> "anthropic-messages"
+                    else -> "openai-completions"
+                }
+                val base = serviceRoot(profile) + if (provider == "google") "/v1beta" else ""
                 val name = profile.getString("name")
-                val addition = JSONObject().put("id", model)
+                require(ChannelAccess.allowed(profile,ChannelAccess.DSH,model))
+                val permitted = if (profile.has("models")) ChannelAccess.filter(profile,ChannelAccess.DSH) else listOf(model)
+                val additions = permitted.map { JSONObject().put("id",it) }
                 if (existing == null) {
                     edit(value = JSONObject().put("api", api).put("apiKeyEnv", ref).put("displayName", name)
-                        .put("baseURL", base).put("models", JSONArray().put(addition)))
+                        .put("baseURL", base).put("models", JSONArray(additions)))
                 } else {
                     // 若地址或协议在 DSH 侧另被修改，不能向它写入本机凭据。
                     check(existing.getString("api") == api && existing.getString("baseURL") == base)
-                    val models = existing.getJSONArray("models")
-                    if (models.objects().none { it.getString("id") == model }) models.put(addition)
-                    edit("models", models)
+                    val existingModels = existing.getJSONArray("models").objects()
+                    val kept = if (profile.has("models")) existingModels.filter { it.optString("id") in permitted } else existingModels
+                    val ids = kept.map { it.optString("id") }.toSet()
+                    edit("models", JSONArray(kept + additions.filterNot { it.optString("id") in ids }))
                     if (existing.optString("displayName") != name) edit("displayName", name)
                 }
             }
@@ -144,7 +163,7 @@ internal object ModelChannel {
             } else {
                 val key = if (profile.optBoolean("noAuth")) "douya-local" else profile.getString("apiKey")
                 transport.call("credentials/set", reference.put("value", key))
-                transport.call("session/selectModel", JSONObject().put("request", JSONObject()
+                if (session != null) transport.call("session/selectModel", JSONObject().put("request", JSONObject()
                     .put("sessionId", session).put("provider", route).put("model", model)))
             }
         }

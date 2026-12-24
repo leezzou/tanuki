@@ -12,6 +12,8 @@ import com.tanuki.web.DshApprovalRequest
 import com.tanuki.web.DshApprovalRisk
 import com.tanuki.web.DshApprovalSession
 import com.tanuki.web.DshApprovalTransport
+import com.tanuki.web.DshQuestionInbox
+import com.tanuki.web.DshUserRequest
 import com.tanuki.web.DshEndpoint
 import com.tanuki.web.DshRememberedChoice
 import com.tanuki.web.DshRiskAssessment
@@ -97,8 +99,9 @@ class DshApprovalController(
     private val _state = MutableStateFlow(DshApprovalState())
     val state: StateFlow<DshApprovalState> = _state.asStateFlow()
     private val memory = DshApprovalMemory()
-    private var session: DshApprovalTransport? = null
-    private var generation = 0
+    internal val questions = DshQuestionInbox(ioDispatcher)
+    @Volatile private var session: DshApprovalTransport? = null
+    @Volatile private var generation = 0
     private val signalSource = java.util.UUID.randomUUID().toString()
     private var beforeFirstList: MutableSet<String>? = mutableSetOf()
     private var connectJob: Job? = null
@@ -144,6 +147,7 @@ class DshApprovalController(
         session?.close()
         session = null
         val token = ++generation
+        questions.close(token)
         connectJob?.cancel()
         _state.update { it.copy(connecting = true, error = null, errorRetryable = false) }
         val created = sessionFactory(object : DshApprovalSession.Listener {
@@ -158,6 +162,7 @@ class DshApprovalController(
 
             override fun onReady() {
                 if (token != generation) return
+                questions.open(token, session ?: return)
                 _state.update {
                     it.copy(connecting = false, connected = true, ready = true, error = null, errorRetryable = false)
                 }
@@ -170,8 +175,14 @@ class DshApprovalController(
                 onApprovalRequest(request)
             }
 
+            override fun onQuestion(request: DshUserRequest) {
+                if (token != generation) return
+                if (!questions.offer(token, request)) onUnsupportedWaterfall(requireNotNull(request.event))
+            }
+
             override fun onCancel(eventId: String) {
                 if (token != generation) return
+                questions.remove(token, eventId)
                 _state.update { state -> state.copy(pending = state.pending.filterNot { it.request.eventId == eventId }) }
                 synchronized(answering) { answering.remove(eventId) }
                 synchronized(lookupTokens) { lookupTokens.remove(eventId) }
@@ -197,6 +208,7 @@ class DshApprovalController(
 
             override fun onDisconnected(message: String) {
                 if (token != generation) return
+                questions.close(token)
                 val current = session
                 session = null
                 connectedOrigin = null
@@ -237,6 +249,7 @@ class DshApprovalController(
                 }
             }.onFailure { error ->
                 created.close()
+                questions.close(token)
                 if (session === created) {
                     session = null
                     connectedOrigin = null
@@ -261,6 +274,7 @@ class DshApprovalController(
         session?.close()
         session = null
         generation++
+        questions.close(generation)
         // 旧代次在途回答/参数查询的标记必须清掉，否则同一 eventId 重连后会被当成仍在提交。
         val interrupted = synchronized(answering) { answering.keys.toSet() }
         synchronized(answering) { answering.clear() }
@@ -363,6 +377,7 @@ class DshApprovalController(
     /** 页面销毁或服务停止；默认同时清空本次运行的记忆。 */
     fun close(clearMemory: Boolean = true) {
         generation++
+        questions.close(generation)
         connectJob?.cancel()
         connectJob = null
         session?.close()

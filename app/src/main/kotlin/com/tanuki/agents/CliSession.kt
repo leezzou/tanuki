@@ -16,7 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** 每个 CLI 有独立的标准管道，密钥只在本机首帧发送，禁止作为进程参数或错误内容回传。 */
 internal class CliSession(
     private val program: AgentProgram, private val pipe: AgentPipe,
-    private val remote: Boolean, private val emit: suspend (Map<String, Any?>) -> Unit
+    private val remote: Boolean,
+    private val authorize: (suspend () -> JSONObject)? = null,
+    private val emit: suspend (Map<String, Any?>) -> Unit
 ) : Closeable {
     internal class Failure(message: String) : IllegalStateException(message)
     private val closed = AtomicBoolean()
@@ -53,6 +55,8 @@ internal class CliSession(
     }
 
     suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
+        require((authorize != null) == config.optBoolean("managed"))
+        require(!remote || authorize == null)
         require(!remote || config.keys().asSequence().all { it == "history" || it == "sessionId" })
         val closer = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { close() }
@@ -75,6 +79,14 @@ internal class CliSession(
                 }
                 check(waiting.get())
                 when (kind) {
+                    "channel" -> {
+                        check(!remote && authorize != null)
+                        val request = frame.getString("request")
+                        check(request.matches(Regex("[a-f0-9-]{36}")))
+                        val access = try { authorize.invoke() } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { JSONObject.NULL }
+                        write(JSONObject().put("type","access").put("request",request).put("route",access))
+                    }
                     "text" -> emit(mapOf("type" to "chunk", "text" to frame.getString("text")))
                     "session" -> {
                         val id = frame.getString("id")
@@ -89,6 +101,8 @@ internal class CliSession(
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
                         val request = gemini && !remote && reason == "workspaceTrust"
                         val message = when {
+                            !remote && authorize != null && reason == "channel" ->
+                                "此渠道不可用，请检查账号、模型和可见范围"
                             request -> "Gemini 需要确认本机工作区的信任设置"
                             gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
                                 "请在${if (remote) "远程主机" else "本机"}终端运行 gemini，检查目录信任设置"

@@ -260,7 +260,9 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         val startupEnvironment = if (startupBinding.isNotEmpty())
             startupConfig?.environment().orEmpty() + "TANUKI_DSH_SESSION_LOG=1" else emptyList()
         val effectiveArgs = if (startupBinding.isNotEmpty() && args.firstOrNull()?.endsWith("/node") == true) {
-            listOf(args.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + args.drop(1)
+            val withTools = DshStartup.overlay(args, !agent && phoneFiles && dshHome == paths.dshData &&
+                File(startupTools?.parentFile, DshStartup.OVERLAY).isFile)
+            listOf(args.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + withTools.drop(1)
         } else args
         val binds = browserBinding + phoneBinding + startupBinding + listOf(
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "${paths.guestTmp.absolutePath}:/tmp",

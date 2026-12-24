@@ -81,45 +81,42 @@ class _AccountsState extends State<_Accounts> {
     if (mounted) await _load();
   }
 
-  Future<void> _login() async {
-    if (!chat.has('installed')) {
-      await _pushHub(context, _RuntimePage(chat));
-      return;
+  List<String> get clients =>
+      (data?['accessClients'] as List?)?.cast<String>() ?? const [];
+
+  Future<void> _access(Wire row, [bool? enabled]) async {
+    if (working || chat.has('remote')) return;
+    final values = enabled == null
+        ? await Navigator.of(context).push<Wire>(
+            MaterialPageRoute(builder: (_) => _ChannelScope(row, clients)),
+          )
+        : <String, dynamic>{'enabled': enabled};
+    if (!mounted || values == null || chat.has('remote')) return;
+    setState(() => working = true);
+    try {
+      final saved = await chat.tryAction('hubAccess', {
+        'profileId': row['id'],
+        'access': values,
+      });
+      if (!mounted) return;
+      if (saved)
+        chat.confirmed(
+          enabled == null
+              ? '已更新可见范围'
+              : enabled
+              ? '渠道已启用'
+              : '渠道已暂停',
+        );
+      await _load();
+    } finally {
+      if (mounted) setState(() => working = false);
     }
-    final result = await showModalBottomSheet<(String, String)>(
-      context: context,
-      showDragHandle: true,
-      sheetAnimationStyle: panelMotion(context),
-      builder: (context) => ListView(
-        shrinkWrap: true,
-        children: [
-          const ListTile(
-            title: Text('本机 CLI 登录'),
-            subtitle: Text('先安装对应的 Agent，再打开它的登录终端。退出页面会结束登录进程。'),
-          ),
-          for (final (id, label, _, _) in _agentPrograms)
-            if (id != 'CODEX' && id != 'CUSTOM')
-              _HubRow(
-                Icons.terminal_rounded,
-                label,
-                () => Navigator.pop(context, (id, label)),
-                detail: switch (id) {
-                  'GEMINI' || 'QWEN' => '在终端中输入 /auth',
-                  'PI' => '在终端中输入 /login',
-                  _ => null,
-                },
-              ),
-        ],
-      ),
-    );
-    if (!mounted || result == null || chat.has('remote')) return;
-    await _pushHub(
-      context,
-      LoginTerminal(program: result.$1, label: result.$2),
-    );
   }
 
   Future<void> _change(String method, Wire row) async {
+    if (method == 'scope') return _access(row);
+    if (method == 'edit') return _edit(row);
+
     if (working) return;
     final remove = method == 'hubDelete';
     final sync = method == 'hubApplyDsh';
@@ -136,7 +133,7 @@ class _AccountsState extends State<_Accounts> {
         ),
         content: Text(
           remove
-              ? '已启动的 CLI 将在结束会话后停止使用这份配置。'
+              ? '删除后使用此渠道的对话需要重新选择模型。'
               : sync
               ? '将「${row['name']}」的地址、模型${row['noAuth'] == true ? '' : '和凭据'}写入本机 DSH，并在${source.isEmpty ? '新对话' : '当前对话'}中使用。'
               : '移除这条渠道${row['noAuth'] == true ? '' : '及关联凭据'}。可在豆芽中继续使用。',
@@ -248,7 +245,13 @@ class _AccountsState extends State<_Accounts> {
                         ),
                       ),
                     );
-                    if (edit != null && mounted) await _edit(edit);
+                    if (edit != null && mounted) {
+                      if (edit['account'] == true) {
+                        await _access(edit);
+                      } else {
+                        await _edit(edit);
+                      }
+                    }
                   },
                 ),
             ],
@@ -303,6 +306,7 @@ class _AccountsState extends State<_Accounts> {
                         data!,
                         _load,
                         (agent) => _edit(null, agent),
+                        _chooseModel,
                       )
                     else if (view == _AccountView.channels && rows.isEmpty)
                       _HubGroup('', [
@@ -317,61 +321,91 @@ class _AccountsState extends State<_Accounts> {
                       _HubGroup('', [
                         for (final row in rows)
                           _HubRow(
-                            Icons.route_outlined,
+                            row['account'] == true
+                                ? Icons.account_circle_outlined
+                                : Icons.key_outlined,
                             row['name'] as String,
-                            working ? null : () => _edit(row),
+                            working
+                                ? null
+                                : () => clients.isEmpty
+                                      ? _edit(row)
+                                      : _access(row),
                             detail: [
-                              _modelLabel(row['model'] as String),
-                              if (row['linked'] == true) 'DSH',
-                              for (final (id, name, _, _) in _agentPrograms)
-                                if ((row['agents'] as List?)?.contains(id) ==
-                                    true)
-                                  name,
+                              if (row['available'] == false)
+                                row['issue'] as String? ?? '暂不可用'
+                              else if (row['enabled'] == false)
+                                '已暂停'
+                              else if (clients.isNotEmpty) ...[
+                                '${_channelModels(row).length} 个模型',
+                                '${clients.where((id) => _canChoose(row, id)).length} 个助手可见',
+                              ] else ...[
+                                _modelLabel(row['model'] as String),
+                                if (row['linked'] == true) 'DSH',
+                                for (final (id, name, _, _) in _agentPrograms)
+                                  if ((row['agents'] as List?)?.contains(id) ==
+                                      true)
+                                    name,
+                              ],
                             ].join(' · '),
                             end: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Tooltip(
-                                  message: row['noAuth'] == true
-                                      ? '无鉴权网关'
-                                      : row['hasKey'] == true
-                                      ? '已保存 Key'
-                                      : '未保存 Key',
-                                  child: _StatusDot(
+                                if (clients.isNotEmpty && !remote)
+                                  Semantics(
+                                    label: '启用${row['name']}',
+                                    child: Switch.adaptive(
+                                      onChanged: working
+                                          ? null
+                                          : (v) => _access(row, v),
+                                      value: row['enabled'] != false,
+                                    ),
+                                  )
+                                else
+                                  _StatusDot(
                                     row['hasKey'] == true ||
                                         row['noAuth'] == true,
                                   ),
-                                ),
                                 PopupMenuButton<String>(
                                   enabled: !working,
                                   tooltip: '渠道操作',
                                   onSelected: (v) => _change(v, row),
                                   itemBuilder: (_) => [
-                                    if (row['provider'] != 'google')
+                                    if (clients.isNotEmpty && !remote)
+                                      const PopupMenuItem(
+                                        value: 'scope',
+                                        child: Text('可见范围'),
+                                      ),
+                                    if (row['account'] != true) ...[
+                                      const PopupMenuItem(
+                                        value: 'edit',
+                                        child: Text('编辑渠道'),
+                                      ),
                                       PopupMenuItem(
                                         value: 'hubApplyDsh',
                                         enabled:
                                             online &&
                                             !chat.has('cli') &&
+                                            _canChoose(row, 'DSH') &&
                                             (row['hasKey'] == true ||
                                                 row['noAuth'] == true),
                                         child: const Text('应用到本机 DSH'),
                                       ),
-                                    if (row['linked'] == true)
+                                      if (row['linked'] == true)
+                                        PopupMenuItem(
+                                          value: 'hubRemoveDsh',
+                                          enabled: online,
+                                          child: const Text('从本机 DSH 移除'),
+                                        ),
                                       PopupMenuItem(
-                                        value: 'hubRemoveDsh',
-                                        enabled: online,
-                                        child: const Text('从本机 DSH 移除'),
+                                        value: 'hubDelete',
+                                        enabled: row['linked'] != true,
+                                        child: Text(
+                                          row['linked'] == true
+                                              ? '请先从 DSH 移除'
+                                              : '删除渠道',
+                                        ),
                                       ),
-                                    PopupMenuItem(
-                                      value: 'hubDelete',
-                                      enabled: row['linked'] != true,
-                                      child: Text(
-                                        row['linked'] == true
-                                            ? '请先从 DSH 移除'
-                                            : '删除渠道',
-                                      ),
-                                    ),
+                                    ],
                                   ],
                                 ),
                               ],
@@ -387,6 +421,7 @@ class _AccountsState extends State<_Accounts> {
                         chat,
                         online,
                         _chooseModel,
+                        _load,
                         key: ValueKey(online),
                       ),
                       _HubRow(
@@ -399,14 +434,21 @@ class _AccountsState extends State<_Accounts> {
                           _ => '在手机上使用设备码登录',
                         },
                       ),
-                      _HubRow(
-                        Icons.login_rounded,
-                        '其他 CLI 登录',
-                        _login,
-                        detail: chat.has('installed')
-                            ? 'Claude Code、Gemini、Qwen 等'
-                            : '先准备本机环境',
-                      ),
+                      if (!_agentReady(chat))
+                        _HubRow(
+                          Icons.login_rounded,
+                          '其他 CLI 登录',
+                          () => _pushHub(context, _RuntimePage(chat)),
+                          detail: '先准备本机环境',
+                        )
+                      else
+                        for (final (id, label, _, _) in _agentPrograms)
+                          if (id != 'CODEX' && id != 'CUSTOM')
+                            _HubRow(
+                              _agentGlyph(id),
+                              '登录 $label',
+                              () => _officialLogin(context, chat, id),
+                            ),
                     ]),
                 ],
               ),
@@ -419,7 +461,14 @@ class _AccountsState extends State<_Accounts> {
 }
 
 class _DeepSeekLogin extends StatefulWidget {
-  const _DeepSeekLogin(this.chat, this.online, this.chooseModel, {super.key});
+  const _DeepSeekLogin(
+    this.chat,
+    this.online,
+    this.chooseModel,
+    this.reload, {
+    super.key,
+  });
+  final Future<void> Function() reload;
   final VoidCallback chooseModel;
   final ChatModel chat;
   final bool online;
@@ -431,6 +480,8 @@ class _DeepSeekLogin extends StatefulWidget {
 class _DeepSeekLoginState extends State<_DeepSeekLogin>
     with WidgetsBindingObserver {
   String status = 'ready';
+  String? issue;
+  int? modelCount;
   bool canCancel = false;
   bool busy = false;
   Timer? poll;
@@ -457,11 +508,19 @@ class _DeepSeekLoginState extends State<_DeepSeekLogin>
       final response = await widget.chat.query(method);
       if (!mounted) return;
       final next = response is Map ? response['status'] as String? : null;
+      final previous = status;
       setState(() {
+        issue = response is Map ? response['modelIssue'] as String? : null;
+        modelCount = response is Map ? response['modelCount'] as int? : null;
         status = next ?? 'ready';
         canCancel = response is Map && response['canCancel'] == true;
       });
-      if (status == 'pending') {
+      if (status == 'signedIn' &&
+          modelCount != null &&
+          (previous != 'ready' || issue?.isNotEmpty == true)) {
+        await widget.reload();
+      }
+      if (status == 'pending' && mounted) {
         poll = Timer(
           const Duration(seconds: 2),
           () => _request('hubAccountState'),
@@ -497,6 +556,8 @@ class _DeepSeekLoginState extends State<_DeepSeekLogin>
               if (!widget.online) {
                 Navigator.of(context).popUntil((route) => route.isFirst);
                 chat.action('start');
+              } else if (signedIn && issue?.isNotEmpty == true) {
+                _request('hubAccountState');
               } else if (signedIn && chat.has('cli')) {
                 Navigator.of(context).popUntil((route) => route.isFirst);
                 chat.action('agent', {'program': 'DSH'});
@@ -511,10 +572,24 @@ class _DeepSeekLoginState extends State<_DeepSeekLogin>
           : switch (status) {
               'opening' => '正在连接本机 DSH',
               'pending' => canCancel ? '等待授权，点此取消' : '请在原窗口中完成授权',
-              'signedIn' => chat.has('cli') ? '切换到 DSH' : '选择 DSH 模型',
+              'signedIn' =>
+                issue?.isNotEmpty == true
+                    ? '$issue · 点此刷新'
+                    : chat.has('cli')
+                    ? '切换到 DSH'
+                    : modelCount != null
+                    ? '$modelCount 个模型 · 选择模型'
+                    : '选择 DSH 模型',
               'failed' => '未完成登录，点此重试',
               _ => '在豆芽内授权本机 DSH',
             },
+      end: signedIn
+          ? IconButton(
+              tooltip: '刷新账号模型',
+              onPressed: () => _request('hubAccountState'),
+              icon: const Icon(Icons.refresh_rounded),
+            )
+          : null,
     );
   }
 }
@@ -537,6 +612,28 @@ class _ProfileEditorState extends State<_ProfileEditor>
   late final model = TextEditingController(
     text: widget.profile?['model'] as String?,
   );
+  late final extras = <String>{
+    if (widget.profile != null) ..._channelModels(widget.profile!),
+  }..remove(widget.profile?['model']);
+  Iterable<String> get selectedModels => <String>{
+    if (model.text.trim().isNotEmpty) model.text.trim(),
+    ...extras,
+  };
+  void _clearList() {
+    extras.clear();
+    model.clear();
+  }
+
+  void _useList(List<String> ids) {
+    if (ids.isEmpty) return;
+    setState(() {
+      model.text = ids.first;
+      extras
+        ..clear()
+        ..addAll(ids.skip(1));
+    });
+  }
+
   late final base = TextEditingController(
     text: widget.profile?['baseUrl'] as String?,
   );
@@ -573,7 +670,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
   bool get canDsh =>
       !widget.chat.has('remote') &&
       !widget.chat.has('cli') &&
-      provider != 'google';
+      (widget.profile == null || _canChoose(widget.profile!, 'DSH'));
   late final assigned = <String>{
     if (widget.target case final String target) target,
     ...?(widget.profile?['agents'] as List?)?.cast<String>(),
@@ -582,7 +679,10 @@ class _ProfileEditorState extends State<_ProfileEditor>
       ((widget.data['compatible'] as Map)[provider] as List)
           .cast<String>()
           .where(
-            (agent) => _supportsEndpoint(agent, provider, base.text.trim()),
+            (agent) =>
+                (widget.data['accessClients'] != null ||
+                    _supportsEndpoint(agent, provider, base.text.trim())) &&
+                (widget.profile == null || _canChoose(widget.profile!, agent)),
           )
           .toList();
   @override
@@ -662,11 +762,20 @@ class _ProfileEditorState extends State<_ProfileEditor>
             : name.text.trim(),
         'provider': provider,
         'model': model.text.trim(),
+        'models': selectedModels.toList(),
         'baseUrl': base.text.trim(),
         'apiKey': secret.text.trim(),
         'noAuth': noAuth,
         'clearKey': clear,
-        'agents': assigned.where(allowed.contains).toList(),
+        'agents': assigned
+            .where(
+              (id) =>
+                  ((widget.data['compatible'] as Map)[provider] as List)
+                      .contains(id) &&
+                  (allowed.contains(id) ||
+                      widget.data['accessClients'] != null),
+            )
+            .toList(),
       },
     };
     FocusScope.of(context).unfocus();
@@ -689,11 +798,13 @@ class _ProfileEditorState extends State<_ProfileEditor>
           working = false;
           fetching = false;
         });
-        final result = await _selectSavedModel(context, models, {
-          'name': _channelNames[provider],
-          'model': model.text,
-        }, '选择模型');
-        if (mounted && result != null) model.text = result;
+        final result = await _pickModels(
+          context,
+          title: _channelNames[provider]!,
+          catalog: models,
+          initial: selectedModels,
+        );
+        if (mounted && result != null) _useList(result);
       } else {
         if (canDsh && useDsh && chat.has('online') && chat.id.isEmpty) {
           if (!await _openFirstSession(chat) || !mounted) return;
@@ -781,6 +892,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         base.clear();
       }
       provider = next;
+      _clearList();
       if (provider == 'magpie' && base.text.trim().isEmpty) {
         base.text = 'http://127.0.0.1:3425/v1';
       }
@@ -896,6 +1008,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         onChanged: (v) => setState(() {
           // 已输入的密钥不能跟随地址变动，避免误发给其他服务。
           secret.clear();
+          _clearList();
           reveal = false;
           fetchError = null;
           if (v.trim().isEmpty) noAuth = false;
@@ -993,6 +1106,39 @@ class _ProfileEditorState extends State<_ProfileEditor>
     ]);
   }
 
+  Future<void> _addModel() async {
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        String value = '';
+        return AlertDialog(
+          title: const Text('添加模型'),
+          scrollable: true,
+          content: TextField(
+            autofocus: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(labelText: '新模型 ID'),
+            onChanged: (v) => value = v.trim(),
+            onSubmitted: (v) => Navigator.pop(context, v.trim()),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, value),
+              child: const Text('添加'),
+            ),
+          ],
+        );
+      },
+    );
+    if (mounted && result != null && result.isNotEmpty)
+      _useList({...selectedModels, result}.toList());
+  }
+
   Widget _model() {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -1003,9 +1149,17 @@ class _ProfileEditorState extends State<_ProfileEditor>
         autocorrect: false,
         enableSuggestions: false,
         onChanged: (_) {
-          if (fetchError != null) setState(() => fetchError = null);
+          setState(() => fetchError = null);
         },
-        decoration: _field('模型 ID', hint: '手动输入或从列表选择'),
+        decoration: _field(
+          '模型 ID',
+          hint: '手动输入或从列表选择',
+          action: IconButton(
+            tooltip: '添加其他模型',
+            icon: const Icon(Icons.add_rounded),
+            onPressed: _addModel,
+          ),
+        ),
       ),
       const SizedBox(height: 6),
       TextButton.icon(
@@ -1021,6 +1175,41 @@ class _ProfileEditorState extends State<_ProfileEditor>
           backgroundColor: colors.primaryContainer.withValues(alpha: .58),
         ),
       ),
+      if (extras.isNotEmpty) ...[
+        const SizedBox(height: 10),
+        Text(
+          '共 ${selectedModels.length} 个模型 · 点按设为默认',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            for (final id in selectedModels.take(6))
+              InputChip(
+                label: Text(_modelLabel(id), overflow: TextOverflow.ellipsis),
+                selected: model.text.trim() == id,
+                onPressed: () => _useList({id, ...selectedModels}.toList()),
+                onDeleted: () =>
+                    _useList(selectedModels.where((m) => m != id).toList()),
+              ),
+            if (selectedModels.length > 6)
+              ActionChip(
+                label: const Text('管理全部'),
+                onPressed: () async {
+                  final result = await _pickModels(
+                    context,
+                    title: '已选模型',
+                    catalog: selectedModels.toList(),
+                    initial: selectedModels,
+                  );
+                  if (mounted && result != null) _useList(result);
+                },
+              ),
+          ],
+        ),
+      ],
       if (fetchError != null)
         Text(
           fetchError!,
@@ -1043,7 +1232,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
   Widget _sharing() {
     final linked = widget.profile?['linked'] == true;
     final theme = Theme.of(context);
-    return _group('共享给本机 Agent', [
+    return _group('默认使用此渠道', [
       if (canDsh) ...[
         SwitchListTile.adaptive(
           contentPadding: EdgeInsets.zero,
@@ -1061,7 +1250,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         const Divider(),
         const SizedBox(height: 12),
       ],
-      Text('勾选的 Agent 会在下次连接时使用此渠道。', style: theme.textTheme.bodySmall),
+      Text('勾选后，将此渠道设为助手的新对话默认值。', style: theme.textTheme.bodySmall),
       const SizedBox(height: 8),
       Wrap(
         spacing: 8,
@@ -1235,6 +1424,7 @@ class _ModelPickerState extends State<_ModelPicker> {
   ChatModel get chat => widget.chat;
   Wire? data;
   List<Wire> catalog = [];
+  List<Wire> failures = [];
   bool loading = true, working = false;
   String? problem;
   String query = '';
@@ -1248,18 +1438,33 @@ class _ModelPickerState extends State<_ModelPicker> {
   }
 
   Future<void> _load() async {
+    final source = (chat.id, cli, remote, chat.text('program'));
+    bool active() =>
+        mounted && source == (chat.id, cli, remote, chat.text('program'));
+    setState(() {
+      loading = true;
+      catalog = [];
+      failures = [];
+    });
     try {
       final channels = remote
           ? <String, dynamic>{}
           : Wire.from(await chat.query('hubProfiles') as Map);
-      if (!mounted) return;
+      if (!active()) return;
       setState(() {
         data = channels;
         problem = null;
       });
       if (!cli && online) {
-        final models = records(await chat.query('hubCatalog'));
-        if (mounted) setState(() => catalog = models);
+        final response = await chat.query('hubCatalog');
+        final models = records(response is Map ? response['models'] : response);
+        if (active())
+          setState(() {
+            catalog = models;
+            failures = response is Map ? records(response['failures']) : [];
+            if (response is Map && response['profiles'] is List)
+              data?['profiles'] = response['profiles'];
+          });
       }
     } on PlatformException {
       if (mounted) setState(() => problem = '无法读取模型，请检查主机与账号');
@@ -1287,15 +1492,18 @@ class _ModelPickerState extends State<_ModelPicker> {
   }
 
   bool _compatible(Wire row) {
+    final program = cli ? chat.text('program') : 'DSH';
+    if (!_canChoose(row, program)) return false;
     if (!cli)
-      return row['provider'] != 'google' &&
-          (row['hasKey'] == true || row['noAuth'] == true);
-    final program = chat.text('program');
-    if (!_supportsEndpoint(
-      program,
-      row['provider'],
-      row['baseUrl'] as String? ?? '',
-    ))
+      return row['account'] == true ||
+          row['hasKey'] == true ||
+          row['noAuth'] == true;
+    if (row['shared'] != true &&
+        !_supportsEndpoint(
+          program,
+          row['provider'],
+          row['baseUrl'] as String? ?? '',
+        ))
       return false;
     return ((data?['compatible'] as Map?)?[row['provider']] as List? ?? [])
         .contains(program);
@@ -1308,7 +1516,11 @@ class _ModelPickerState extends State<_ModelPicker> {
     List<String> models;
     try {
       models =
-          (await chat.query('hubSavedModels', {'profileId': row['id']}) as List)
+          (await chat.query('hubSavedModels', {
+                    'profileId': row['id'],
+                    'program': cli ? chat.text('program') : 'DSH',
+                  })
+                  as List)
               .cast<String>();
     } on PlatformException catch (error) {
       chat.message(error.message ?? '获取模型失败');
@@ -1362,7 +1574,7 @@ class _ModelPickerState extends State<_ModelPicker> {
       );
       if (effort == null || !mounted || chat.id != source) return;
     }
-    if (cli || saved) {
+    if (cli || (saved && row['account'] != true && row['linked'] != true)) {
       final allowed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -1438,34 +1650,48 @@ class _ModelPickerState extends State<_ModelPicker> {
         'model',
         'label',
       ].any((k) => _modelMatches(row[k]?.toString() ?? '', query));
-      final channels = records(data?['profiles']).where(_compatible).map((row) {
-        final choice =
-            (row['choices'] as Map?)?[cli ? chat.text('program') : 'DSH'];
-        return choice is String
-            ? {...row, 'model': choice, 'override': true}
-            : row;
-      }).toList();
-      // 同步过的渠道会同时出现在 DSH 目录。仅折叠供应商标识和模型都相同的记录。
-      final localModels = {
-        for (final row in channels) ('douya-${row['id']}', row['model']): row,
-      };
-      final duplicate = <Object?, Wire>{};
+      final program = cli ? chat.text('program') : 'DSH';
+      final channels = records(data?['profiles']).where(_compatible).toList();
+      final localModels = <(Object?, Object?), Wire>{};
+      final options = <Object?, List<Wire>>{};
+      for (final row in channels) {
+        final preferred = _choiceFor(row, program);
+        final managed = row['shared'] == true;
+        final list = <Wire>[];
+        for (final model in {
+          preferred,
+          if (managed) ..._scopeModels(row, program),
+        }) {
+          if (model.isEmpty) continue;
+          final item = <String, dynamic>{
+            ...row,
+            'model': model,
+            'override': managed || (row['choices'] as Map?)?[program] is String,
+          };
+          list.add(item);
+          localModels[(_channelRoute(row), model)] = item;
+        }
+        options[row['id']] = list;
+      }
+      // 账号与本机目录常常包含同一个模型。按渠道和模型两项去重并保留各自的推理强度。
+      final duplicate = <(Object?, Object?), Wire>{};
       final hostModels = <Wire>[];
       for (final model in catalog) {
         final local = localModels[(model['provider'], model['model'])];
         if (local == null) {
           hostModels.add(model);
         } else {
-          duplicate[local['id']] = model;
+          duplicate[(local['id'], model['model'])] = model;
         }
       }
+      for (final list in options.values) {
+        list.removeWhere((row) {
+          final host = duplicate[(row['id'], row['model'])];
+          return !matches(row) && (host == null || !matches(host));
+        });
+      }
       final saved = channels
-          .where(
-            (row) =>
-                matches(row) ||
-                (duplicate[row['id']] != null &&
-                    matches(duplicate[row['id']]!)),
-          )
+          .where((row) => options[row['id']]!.isNotEmpty)
           .toList();
       final current = chat.text('currentModel');
       final disabled = working || chat.has('running') || chat.has('sending');
@@ -1480,14 +1706,14 @@ class _ModelPickerState extends State<_ModelPicker> {
                         provider ==
                             (row['id'] == null
                                 ? row['provider']
-                                : 'douya-${row['id']}'))
+                                : _channelRoute(row)))
           ? Icon(
               Icons.check_circle_rounded,
               color: Theme.of(context).colorScheme.primary,
             )
           : null;
       final searchable =
-          hostModels.length + channels.length > 6 || query.isNotEmpty;
+          hostModels.length + localModels.length > 6 || query.isNotEmpty;
       return StudioBackdrop(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1518,6 +1744,14 @@ class _ModelPickerState extends State<_ModelPicker> {
                 children: [
                   if (loading || working) const LinearProgressIndicator(),
                   if (problem != null) Text(problem!),
+                  for (final issue in failures)
+                    _HubRow(
+                      Icons.info_outline_rounded,
+                      issue['label'] as String,
+                      loading ? null : _load,
+                      detail: issue['issue'] as String,
+                      end: const Icon(Icons.refresh_rounded),
+                    ),
                   if (current.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 16),
@@ -1561,47 +1795,59 @@ class _ModelPickerState extends State<_ModelPicker> {
                                   ).textTheme.titleMedium,
                                 ),
                               ),
-                              Tooltip(
-                                message: '获取${row['name']}的更多模型',
-                                child: TextButton(
-                                  onPressed: disabled ? null : () => _more(row),
-                                  child: Text(
-                                    saved.length > 1 ? '更多模型' : '获取更多模型',
+                              if (row['shared'] != true ||
+                                  options[row['id']]!.length > 5)
+                                Tooltip(
+                                  message: '获取${row['name']}的更多模型',
+                                  child: TextButton(
+                                    onPressed: disabled
+                                        ? null
+                                        : () => _more(row),
+                                    child: Text(
+                                      row['shared'] == true
+                                          ? '全部 ${_scopeModels(row, program).length} 个'
+                                          : saved.length > 1
+                                          ? '更多模型'
+                                          : '获取更多模型',
+                                    ),
                                   ),
                                 ),
-                              ),
                             ],
                           ),
                         ),
-                        _HubRow(
-                          Icons.auto_awesome_outlined,
-                          _modelLabel(row['model'] as String),
-                          disabled
-                              ? null
-                              : () => _choose(
-                                  row,
-                                  saved: true,
-                                  model: row['override'] == true
-                                      ? row['model'] as String
-                                      : null,
-                                ),
-                          detail:
-                              _modelLabel(row['model'] as String) ==
-                                  row['model']
-                              ? null
-                              : row['model'] as String,
-                          end: check(row),
-                        ),
-                        if (records(
-                          duplicate[row['id']]?['efforts'],
-                        ).isNotEmpty)
+                        for (final item in options[row['id']]!.take(5)) ...[
                           _HubRow(
-                            Icons.tune_rounded,
-                            '推理强度',
+                            Icons.auto_awesome_outlined,
+                            _modelLabel(item['model'] as String),
                             disabled
                                 ? null
-                                : () => _choose(duplicate[row['id']]!),
+                                : () => _choose(
+                                    item,
+                                    saved: true,
+                                    model: item['override'] == true
+                                        ? item['model'] as String
+                                        : null,
+                                  ),
+                            detail:
+                                _modelLabel(item['model'] as String) ==
+                                    item['model']
+                                ? null
+                                : item['model'] as String,
+                            end: check(item),
                           ),
+                          if (records(
+                            duplicate[(item['id'], item['model'])]?['efforts'],
+                          ).isNotEmpty)
+                            _HubRow(
+                              Icons.tune_rounded,
+                              '推理强度',
+                              disabled
+                                  ? null
+                                  : () => _choose(
+                                      duplicate[(item['id'], item['model'])]!,
+                                    ),
+                            ),
+                        ],
                       ]),
                   if (!remote)
                     _HubGroup('', [
@@ -1615,8 +1861,14 @@ class _ModelPickerState extends State<_ModelPicker> {
                         _HubRow(
                           Icons.account_circle_outlined,
                           'Antigravity 官方账号',
-                          working ? null : () => showAccounts(context, chat),
-                          detail: '在「其他 CLI 登录」中授权',
+                          working
+                              ? null
+                              : () => _officialLogin(
+                                  context,
+                                  chat,
+                                  'ANTIGRAVITY',
+                                ),
+                          detail: '在本机登录终端中授权',
                         )
                       else
                         _HubRow(

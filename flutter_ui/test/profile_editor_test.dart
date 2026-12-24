@@ -8,6 +8,7 @@ import 'package:tanuki_ui/main.dart';
 void main() {
   late ChatModel chat;
   late List<String> calls;
+  late Map saved;
   Finder input(String label) => find.byWidgetPredicate(
     (w) => w is TextField && w.decoration?.labelText == label,
   );
@@ -26,6 +27,7 @@ void main() {
     chat = ChatModel(
       dispatch: (method, args) async {
         calls.add(method);
+        if (method == 'hubSave') saved = args['profile'] as Map;
         if (method == 'hubProfiles')
           return {
             'profiles': [],
@@ -96,6 +98,7 @@ void main() {
     await tester.enterText(search, 'model-8');
     await tester.pumpAndSettle();
     await tap(tester, find.text('demo/model-8'));
+    await tap(tester, find.text('确定（1）'));
     expect(
       tester.widget<TextField>(input('模型 ID')).controller!.text,
       'demo/model-8',
@@ -112,6 +115,27 @@ void main() {
     }
   });
 
+  testWidgets('同一个 Key 多选模型，搜索后保留已选，可添加手动模型并设为默认', (tester) async {
+    await open(tester);
+    await tester.enterText(input('API Key'), 'demo-fake');
+    await tap(tester, find.text('获取模型'));
+    await tap(tester, find.text('demo/model-0'));
+    final search = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.hintText == '搜索模型',
+    );
+    await tester.enterText(search, 'model-7');
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('全选结果'));
+    await tap(tester, find.text('确定（2）'));
+    await tap(tester, find.byTooltip('添加其他模型'));
+    await tester.enterText(input('新模型 ID'), 'local/manual');
+    await tap(tester, find.text('添加'));
+    await tap(tester, find.text('demo/model-7'));
+    await tap(tester, find.text('保存并使用'));
+    expect(saved['models'], ['demo/model-7', 'demo/model-0', 'local/manual']);
+    expect(saved['model'], 'demo/model-7');
+    expect(saved['apiKey'], 'demo-fake');
+  });
   testWidgets('模型发现失败可以手填继续，首次保存只有一个提交入口', (tester) async {
     await open(tester, offline: true);
     await tester.enterText(input('API Key'), 'fake-key');

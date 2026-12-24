@@ -33,6 +33,7 @@ internal object DshChatProtocol {
             "waterfall" -> {
                 val kind = when {
                     frame is DshEventFrame.Approval -> ChatSignalKind.APPROVAL
+                    frame is DshEventFrame.Question -> ChatSignalKind.QUESTION
                     frame is DshEventFrame.UnsupportedWaterfall && value.opt("event") == "user-questions/request" ->
                         ChatSignalKind.QUESTION
                     else -> return null

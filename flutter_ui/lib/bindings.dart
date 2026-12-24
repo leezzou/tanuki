@@ -87,20 +87,29 @@ class _ViewSwitch extends StatelessWidget {
 }
 
 class _AgentBindings extends StatelessWidget {
-  const _AgentBindings(this.chat, this.data, this.reload, this.add);
+  const _AgentBindings(
+    this.chat,
+    this.data,
+    this.reload,
+    this.add,
+    this.chooseDsh,
+  );
+  final Future<void> Function() chooseDsh;
   final ChatModel chat;
   final Wire data;
   final Future<void> Function() reload;
   final ValueChanged<String> add;
 
   List<Wire> _options(String program) => records(data['profiles']).where((p) {
+    if (!_canChoose(p, program)) return false;
     final kind = p['provider'];
     if (!(((data['compatible'] as Map? ?? {})[kind] as List?)?.contains(
           program,
         ) ??
         false))
       return false;
-    return _supportsEndpoint(program, kind, p['baseUrl'] as String? ?? '');
+    return p['shared'] == true ||
+        _supportsEndpoint(program, kind, p['baseUrl'] as String? ?? '');
   }).toList();
 
   Future<void> _choose(
@@ -110,7 +119,9 @@ class _AgentBindings extends StatelessWidget {
     Wire? current, {
     bool clear = false,
   }) async {
-    final options = _options(id);
+    final options = _options(id).map((row) {
+      return <String, dynamic>{...row, 'model': _choiceFor(row, id)};
+    }).toList();
     final source = chat.id;
     final pick = await showModalBottomSheet<(String, String?)>(
       context: context,
@@ -146,12 +157,28 @@ class _AgentBindings extends StatelessWidget {
                   selected: current?['id'] == row['id'],
                   onTap: () => Navigator.pop(ctx, (row['id'] as String, null)),
                 ),
+              if ((current?['choices'] as Map?)?[id] is String &&
+                  _scopeModels(current!, id).contains(current['model']))
+                ListTile(
+                  leading: const Icon(Icons.restore_rounded),
+                  title: const Text('使用渠道默认模型'),
+                  subtitle: Text(_modelLabel(current['model'] as String)),
+                  onTap: () =>
+                      Navigator.pop(ctx, (current['id'] as String, 'default')),
+                ),
               ListTile(
                 leading: const Icon(Icons.add_rounded),
                 title: const Text('添加渠道'),
                 onTap: () => Navigator.pop(ctx, ('add', null)),
               ),
             ],
+            if (!clear && id != 'CUSTOM' && !chat.has('remote'))
+              ListTile(
+                leading: const Icon(Icons.login_rounded),
+                title: Text('登录 $name'),
+                subtitle: current == null ? null : const Text('登录不会更改已选渠道'),
+                onTap: () => Navigator.pop(ctx, ('login', null)),
+              ),
             if (current != null)
               ListTile(
                 leading: const Icon(Icons.link_off_rounded),
@@ -167,20 +194,29 @@ class _AgentBindings extends StatelessWidget {
         chat.id != source ||
         chat.has('remote'))
       return;
+    if (pick.$1 == 'login') {
+      await _officialLogin(context, chat, id);
+      return;
+    }
     if (pick.$1 == 'add') {
       add(id);
       return;
     }
+    if (pick.$1 == current?['id'] && pick.$2 == null) return;
     String? model;
-    if (pick.$2 == 'more') {
+    if (pick.$2 == 'default') {
+      if (pick.$1 != current?['id']) return;
+      model = current!['model'] as String;
+    } else if (pick.$2 == 'more') {
       final channel = options.firstWhere((row) => row['id'] == pick.$1);
       try {
         chat.message('正在获取模型…');
         final result = await chat.query('hubSavedModels', {
           'profileId': pick.$1,
+          'program': id,
         });
         if (!context.mounted || chat.id != source || chat.has('remote')) return;
-        chat.scaffold.currentState?.clearSnackBars();
+        chat.message('');
         final models = (result as List).cast<String>();
         if (models.isEmpty) {
           chat.message('此渠道没有返回模型');
@@ -214,7 +250,7 @@ class _AgentBindings extends StatelessWidget {
       id,
     ).where((p) => (p['agents'] as List?)?.contains(id) ?? false).firstOrNull;
     final assigned = profile != null;
-    final model = (profile?['choices'] as Map?)?[id] ?? profile?['model'];
+    final model = profile == null ? null : _choiceFor(profile, id);
     final isRemote = chat.has('remote');
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
@@ -280,7 +316,7 @@ class _AgentBindings extends StatelessWidget {
                 children: [
                   Flexible(
                     child: Text(
-                      _modelLabel(model as String? ?? '选择渠道'),
+                      _modelLabel(model ?? '选择渠道'),
                       maxLines: 2,
                       textAlign: TextAlign.center,
                       semanticsLabel: model,
@@ -310,8 +346,29 @@ class _AgentBindings extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => _HubGroup('', [
+    if (!chat.has('remote'))
+      _HubRow(
+        _agentGlyph('DSH'),
+        'DSH',
+        chat.has('cli')
+            ? () => chat.action('agent', {'program': 'DSH'})
+            : chooseDsh,
+        detail: chat.has('cli')
+            ? '切回 DSH 后选模'
+            : chat.text('currentModel').isEmpty
+            ? '选择模型'
+            : _modelLabel(chat.text('currentModel')),
+      ),
     for (final (id, name, _, _) in _agentPrograms)
-      if (id != 'ANTIGRAVITY') _row(context, id, name),
+      if (id != 'ANTIGRAVITY')
+        _row(context, id, name)
+      else if (!chat.has('remote'))
+        _HubRow(
+          _agentGlyph(id),
+          name,
+          () => _officialLogin(context, chat, id),
+          detail: '官方账号登录',
+        ),
     _HubRow(
       Icons.manage_accounts_outlined,
       '安装与登录',
