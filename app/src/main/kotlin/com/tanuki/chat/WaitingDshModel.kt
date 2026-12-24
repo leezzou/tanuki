@@ -6,12 +6,14 @@ import org.json.JSONObject
 /** 没有使用权的名称不作为「当前模型」发往界面。限制原因和请求失败分开处理。 */
 internal enum class DshModelStatus(val label: String) {
     READY(""), PAUSED("渠道已暂停"), HIDDEN("未向 DSH 开放"), UNAVAILABLE("模型不可用"),
-    SYNCING("等待同步 DSH");
+    UNSELECTED("请选择模型"), SYNCING("等待同步 DSH");
 
     fun frame(model: String, provider: String): Frame = mapOf(
         "currentModel" to if (this == READY) model else "",
         "currentProvider" to if (this == READY) provider else "",
-        "modelStatus" to label
+        "modelStatus" to label,
+        // 等待同步的渠道仍须允许宿主在发送前重试同步。
+        "modelBlocked" to (this != READY && this != SYNCING)
     )
 
     companion object {

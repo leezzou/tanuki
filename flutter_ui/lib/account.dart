@@ -104,7 +104,13 @@ class _AccountsState extends State<_Accounts> {
   }
 
   Future<void> _chooseModel() async {
-    await showModelPicker(context, chat);
+    await showModelPicker(
+      context,
+      chat,
+      onAccounts: (view) {
+        if (mounted) setState(() => _view = view);
+      },
+    );
     if (mounted) await _load();
   }
 
@@ -1443,18 +1449,27 @@ Future<void> showModelPicker(
   BuildContext context,
   ChatModel chat, {
   String? profileId,
-}) => showModalBottomSheet<void>(
-  context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  showDragHandle: false,
-  clipBehavior: Clip.antiAlias,
-  sheetAnimationStyle: panelMotion(context),
-  builder: (ctx) => ConstrainedBox(
-    constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
-    child: _ModelPicker(chat, profileId),
-  ),
-);
+  ValueChanged<_AccountView>? onAccounts,
+}) async {
+  final destination = await showModalBottomSheet<_AccountView>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: false,
+    clipBehavior: Clip.antiAlias,
+    sheetAnimationStyle: panelMotion(context),
+    builder: (ctx) => ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
+      child: _ModelPicker(chat, profileId),
+    ),
+  );
+  if (destination == null || !context.mounted || chat.has('remote')) return;
+  if (onAccounts != null) {
+    onAccounts(destination);
+  } else {
+    await _pushHub(context, _Accounts(chat, initial: destination));
+  }
+}
 
 double _modelPanelHeight(BuildContext context) {
   final height = MediaQuery.sizeOf(context).height;
@@ -1531,6 +1546,7 @@ class _ModelPickerState extends State<_ModelPicker> {
       void publish() {
         data = {
           ...channels,
+          'hasProfiles': other.isNotEmpty || saved.any(_isPlan),
           'profiles': [...other, ...plans],
         };
       }
@@ -1838,6 +1854,19 @@ class _ModelPickerState extends State<_ModelPicker> {
           ? (remote ? _hostLabel(chat) : '本机 DSH')
           : '';
       final status = chat.text('modelStatus');
+      final emptyLocal =
+          !remote &&
+          !loading &&
+          widget.profileId == null &&
+          query.isEmpty &&
+          saved.isEmpty &&
+          visible.isEmpty;
+      final manage =
+          widget.profileId == null &&
+          !remote &&
+          data?['hasProfiles'] == true &&
+          query.isEmpty &&
+          (chat.needsModel || emptyLocal);
       Widget? check(Wire row) => selected(row)
           ? Icon(
               Icons.check_circle_rounded,
@@ -2012,6 +2041,27 @@ class _ModelPickerState extends State<_ModelPicker> {
                     ]),
                   if (!remote)
                     _HubGroup('', [
+                      if (manage)
+                        _HubRow(
+                          Icons.tune_rounded,
+                          '管理渠道',
+                          working
+                              ? null
+                              : () => Navigator.pop(
+                                  context,
+                                  _AccountView.channels,
+                                ),
+                          detail: '启用渠道或调整可见范围',
+                        ),
+                      if (emptyLocal && chat.text('program') != 'ANTIGRAVITY')
+                        _HubRow(
+                          Icons.login_rounded,
+                          '账号登录',
+                          working
+                              ? null
+                              : () =>
+                                    Navigator.pop(context, _AccountView.signIn),
+                        ),
                       if (cli)
                         _HubRow(
                           Icons.account_circle_outlined,
@@ -2053,7 +2103,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                       visible.isEmpty &&
                       saved.isEmpty &&
                       problem == null &&
-                      (query.isNotEmpty || (!cli && online)))
+                      (query.isNotEmpty || (remote && !cli && online)))
                     Padding(
                       padding: const EdgeInsets.only(bottom: 20),
                       child: Text(query.isEmpty ? '主机暂未返回可选模型' : '没有找到匹配项'),

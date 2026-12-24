@@ -1,5 +1,6 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
@@ -16,7 +17,12 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> mount(WidgetTester tester, {bool cli = false}) async {
+  Future<void> mount(
+    WidgetTester tester, {
+    bool cli = false,
+    bool emptyCatalog = false,
+    bool rejectSend = false,
+  }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(352, 780);
     addTearDown(tester.view.reset);
@@ -68,6 +74,12 @@ void main() {
               'openai': ['CLAUDE', 'CODEX'],
             },
           };
+        if (rejectSend && method == 'send') {
+          chat.apply({'modelIssue': '渠道已暂停，请切换模型', 'modelBlocked': true});
+          throw PlatformException(code: 'channel_unavailable', message: '重复提示');
+        }
+        if (emptyCatalog && method == 'hubCatalog')
+          return {'models': <Wire>[], 'failures': <Wire>[]};
         if (method == 'hubCatalog')
           return {
             'models': [
@@ -102,6 +114,107 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('当前渠道暂停时转到模型选择，恢复后仍由用户发送草稿', (tester) async {
+    await mount(tester, emptyCatalog: true);
+    rows.removeWhere((row) => row['id'] != 'off');
+    chat.apply({
+      'currentModel': '',
+      'modelStatus': '渠道已暂停',
+      'modelBlocked': true,
+      'draft': '先保留这段文字',
+    });
+    await tester.pumpAndSettle();
+    expect(await chat.tryAction('send', {'text': chat.input.text}), isFalse);
+    await tester.tap(find.byTooltip('选择可用模型'));
+    await tester.pumpAndSettle();
+    expect(find.text('渠道已暂停'), findsOneWidget);
+    expect(find.text('已停用的测试渠道'), findsNothing);
+    expect(find.text('x/pause'), findsNothing);
+    expect(find.text('主机暂未返回可选模型'), findsNothing);
+    expect(find.text('填写 API Key'), findsOneWidget);
+    expect(chat.input.text, '先保留这段文字');
+    expect(writes, isEmpty);
+    await tap(tester, '管理渠道');
+    expect(find.text('已停用的测试渠道'), findsOneWidget);
+    await tester.tap(find.byType(Switch).first);
+    await tester.pumpAndSettle();
+    expect(writes.single.$1, 'hubAccess');
+    expect(writes.single.$2['access'], {'enabled': true});
+    chat.apply({
+      'currentModel': 'x/pause',
+      'modelStatus': '',
+      'modelBlocked': false,
+    });
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(chat.input.text, '先保留这段文字');
+    expect(find.byTooltip('发送'), findsOneWidget);
+    expect(writes.length, 1);
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(writes.last.$1, 'send');
+    expect(writes.last.$2['text'], '先保留这段文字');
+  });
+
+  testWidgets('缺少可用模型时键盘选模可进入账号登录，不先发消息', (tester) async {
+    await mount(tester, emptyCatalog: true);
+    rows.clear();
+    chat.apply({
+      'modelStatus': '模型不可用',
+      'modelBlocked': true,
+      'draft': '等待我确认',
+    });
+    await tester.pumpAndSettle();
+    await tester.showKeyboard(find.byType(TextField).first);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('填写 API Key'), findsOneWidget);
+    expect(find.text('主机暂未返回可选模型'), findsNothing);
+    await tap(tester, '账号登录');
+    expect(find.text('账号与模型'), findsOneWidget);
+    expect(chat.input.text, '等待我确认');
+    expect(writes.where((item) => item.$1 == 'send'), isEmpty);
+  });
+
+  testWidgets('渠道在提交时才失效时只显示宿主的恢复提示', (tester) async {
+    await mount(tester, rejectSend: true);
+    chat.apply({'draft': '保留内容'});
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 240));
+    expect(find.text('渠道已暂停，请切换模型'), findsOneWidget);
+    expect(find.text('重复提示'), findsNothing);
+    expect(chat.input.text, '保留内容');
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('本机渠道状态不阻断远程主机或其他 CLI', (tester) async {
+    await mount(tester);
+    chat.apply({'modelBlocked': true, 'remote': true, 'draft': '远程'});
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送'), findsOneWidget);
+    await tap(tester, '切换模型');
+    expect(find.text('管理渠道'), findsNothing);
+    expect(find.text('账号登录'), findsNothing);
+    expect(find.text('填写 API Key'), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    chat.apply({
+      'cli': true,
+      'live': true,
+      'remote': false,
+      'program': 'CODEX',
+      'draft': '另一个助手',
+    });
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送'), findsOneWidget);
+    expect(await chat.tryAction('send', {'text': chat.input.text}), isTrue);
+    expect(writes.last.$1, 'send');
+  });
+
   testWidgets('暂停渠道后选模页不再显示当前模型，恢复时显示渠道和同名模型', (tester) async {
     await mount(tester);
     chat.apply({
@@ -128,6 +241,50 @@ void main() {
     expect(find.text('渠道已暂停'), findsNothing);
   });
 
+  testWidgets('账号页内选模直接切回渠道页，不再压入第二个账号页面', (tester) async {
+    await mount(tester, emptyCatalog: true);
+    rows.removeWhere((row) => row['id'] != 'off');
+    chat.apply({'modelStatus': '未向 DSH 开放', 'modelBlocked': true});
+    await tester.pumpAndSettle();
+    await tap(tester, '登录 / API Key');
+    await tap(tester, '按 Agent');
+    await tap(tester, '切换模型');
+    await tap(tester, '管理渠道');
+    expect(find.text('已停用的测试渠道'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('账号与模型'), findsNothing);
+    expect(find.text('登录 / API Key'), findsOneWidget);
+  });
+  testWidgets('重答与分支先选可用模型，分享仍可直接使用', (tester) async {
+    await mount(tester, emptyCatalog: true);
+    rows.clear();
+    chat.apply({
+      'modelStatus': '请选择模型',
+      'modelBlocked': true,
+      'draft': '不替我发送',
+      'history': [
+        {'seq': 1, 'user': true, 'text': '你好'},
+        {'seq': 4, 'text': '你好呀'},
+      ],
+    });
+    await tester.pumpAndSettle();
+    for (final name in ['重新回答', '从这里继续']) {
+      await tester.tap(find.byTooltip('回答操作'));
+      await tester.pumpAndSettle();
+      await tap(tester, name);
+      expect(find.text('请选择模型'), findsOneWidget);
+      expect(find.text('账号登录'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+    expect(chat.input.text, '不替我发送');
+    expect(writes, isEmpty);
+    await tester.tap(find.byTooltip('回答操作'));
+    await tester.pumpAndSettle();
+    await tap(tester, '分享文字');
+    expect(writes.single.$1, 'shareReply');
+  });
   testWidgets('两个渠道使用同一模型时只标明当前渠道，不猜测来源', (tester) async {
     await mount(tester);
     rows.insert(0, {

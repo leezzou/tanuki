@@ -1,5 +1,28 @@
 # 测试现状
 
+## 豆芽 0.1.35 渠道恢复与发送前选模（2026-12-25）
+
+基线为 main 7b9d29e01a328ae222e76ad18fa7d9a4eacb9db0，详见[交接](handoffs/20261225-0617-channel-entry.md)。
+
+### 0.1.34 上传后验证
+
+- [v0.1.34](https://github.com/leezzou/tanuki/releases/tag/v0.1.34) 对应 c925c2fc3ee56751b2709c11b763eb53dff5fc0e。六项附件摘要一致，PR #125 的三个工作流和合并后的主分支检查通过。从 GitHub 下载开发签名包，与候选 APK 逐字节相同，安装后再次核对摘要。
+- Android 14 ARM64，既有 Pixel_7_API_34_arm64 测试设备 emulator-5582 和同型号临时隔离实例 emulator-5590，均由 0.1.33 覆盖到 0.1.34。保留不同助手的选模，前者 Codex 使用 Flash，Qwen Code 使用 Pro。后者 DSH 用 Magpie 的 Pro，切到 Flash 继续对话，渠道选择器同时列出两个模型。
+- 从桌面进入已经安装本机环境的应用，顶部显示启动进度。连接期间输入的草稿、键盘和光标都在，接通后手动发送，实际收到 UPGRADE OK。手动停止后前台保持停止。关闭「打开豆芽时启动 DSH」后冷启动未启动服务。重新启用并从桌面返回后自动启动。Direct、PRoot 和默认 tawcroot 依次接回同一会话，分别收到 DIRECT OK、PROOT OK、TAWCROOT OK。复测桌面图标启动，先输入后手动发送，收到 STARTED。这些回复来自用户指定的测试网关。耗时受模拟器并发负载和环境影响。
+- 复用 DSH Go 实测的茶或咖啡问题。0.1.34 录屏 11.489 秒仍有原选项，11.570 秒选项淡出与答案一起绘制，11.770 秒回执已稳定。没有看到 0.1.33 的空白帧。打开「减少动效」时改选蓝色后提交，直接出现蓝色回执，模型按最终选择回答。临时完全权限仅用于隔离测试会话，实际运行 pwd 和 uname -m，输出 /workspaces 和 aarch64。助手列出六项手机工具，与 douya-mcp.mjs 对照后把会话权限调回工作区内修改。该问答未执行系统授权和屏幕点击，也没有账号切换权限。
+- 同一修订的调试版 Android 仪器共 98 项通过。除下面已记录的 13 项，还完成 21 项核心测试、7 个官方 CLI 分别对接 Magpie 和协议转换的 14 项实际模型测试，以及设置搜索 5 项、浏览器控制 14 项、输入 6 项、收藏历史 3 项、安装界面 22 项。
+- 在临时实例暂停唯一渠道后点发送，原文可以恢复，页面出现短暂的待发消息和重叠的两条提示。选模页只提供新增 Key，无法直接恢复渠道。通过账号页重启该渠道后恢复正常，再暂停并保留未发送的草稿用于升级验证。
+
+### 0.1.35 候选验证
+
+- 先在旧实现新增回归，三项失败，分别是已知渠道阻断仍发送、快捷键未转入选模、渠道在提交时失效重复提示。修复后 channel_scope_test.dart 共 15 项通过。另覆盖账户页只返回一层、选择可用模型、恢复后保留原稿、重答与分支、独立分享、远程与独立 CLI 不受本机状态影响。
+- Flutter 3.50.4 / Dart 3.14.4，格式和分析通过，236 项测试通过。Node 9 组，计数 112 项通过。Python 15 组含 235 项单元测试、RPC 契约和 166 行功能对照表检查。依赖锁模拟检查 737 项 HTTPS/SHA-512、658 个目标归档和 3 个负例通过，未执行额外下载。
+- assembleModernDebug 与 assembleModernDebugAndroidTest 成功，JVM 1,752 项通过，0 失败、0 错误、0 跳过。lint 0 错误、115 警告、2 提示。调试包 com.tanuki.modern.rewrite.workspacecheck / 40 的 SHA-256 为 d118586ec08d0138ce1c7e22b09d49e338ff36c48048fb47af5425c984562040。
+- Android 14，Pixel_7_API_34_arm64，emulator-5582，用户 0，合成测试数据。AndroidJUnitRunner 的 ModelChannelDeviceTest#localPlanRoundTrip 和 localQuestionRoundTrip 在 tawcroot、Direct 和 PRoot 下分别通过。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi 和 Goose 分别运行 OfficialCliTest#localGatewayTurn，使用模拟方案授权和上游通过，共 13 项。
+- assembleModernRelease 成功。检查签名、包名、启动 Activity、原生运行文件、脚本及许可。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.35 / 40，minSdk 26、targetSdk 28，ARM64。APK 28,653,299 字节，SHA-256 为 3696b8481c056227f52a66bcdcecb1f76e495eb98debc60f9c561a67214c8800，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。
+
+本文记录到上传前。上传后的公开包下载升级、草稿恢复、补充设备测试和 CI 结果见[0.1.35 预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.35)。尚未验证真机、真实个人授权和方案额度、公网与弱网、实际通话与 Antigravity 厂商会话。
+
 ## 豆芽 0.1.34 提问卡片与启动验收（2026-12-25）
 
 基线为 main 489cc56e810fd5be5b5687cf6a4e3a65a16df73f，详见[交接](handoffs/20261225-0540-answer-transition.md)。
@@ -92,7 +115,7 @@
 
 ## 豆芽 0.1.30 自动启动、对话与模型渠道（2026-12-24）
 
-基线为合并 0.1.29 的 main bb7dab3f9efa66440be8fe02e217f7a40da5d9d5，详见[交接](handoffs/20261224-1619-interactive-questions.md)。0.1.29 的 GitHub 附件中，APK 已下载核对并覆盖安装，两个助手的配置仍各自保留。下列结果仅代表本次所列构建。
+基线为合并 0.1.29 的 main bb7dab3f9efa66440be8fe02e217f7a40da5d9d5，详见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-自动启动对话与模型渠道)。0.1.29 的 GitHub 附件中，APK 已下载核对并覆盖安装，两个助手的配置仍各自保留。下列结果仅代表本次所列构建。
 
 ### 构建与主机测试
 

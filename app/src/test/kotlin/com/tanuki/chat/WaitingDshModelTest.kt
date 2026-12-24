@@ -72,6 +72,10 @@ class WaitingDshModelTest {
             assertEquals(if (status == DshModelStatus.READY) "demo/first" else "", frame["currentModel"])
             assertEquals(if (status == DshModelStatus.READY) "douya-$id" else "", frame["currentProvider"])
             assertEquals(status.label, frame["modelStatus"])
+            val blocked = status in setOf(
+                DshModelStatus.UNSELECTED, DshModelStatus.PAUSED, DshModelStatus.HIDDEN, DshModelStatus.UNAVAILABLE
+            )
+            assertEquals(blocked, frame["modelBlocked"])
         }
     }
 
