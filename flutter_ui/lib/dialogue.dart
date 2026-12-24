@@ -222,7 +222,7 @@ class _ArrivalState extends State<_Arrival>
     } else if (entrance == null && widget.animate) {
       entrance = AnimationController(
         vsync: this,
-        duration: Duration(milliseconds: widget.outgoing ? 360 : 215),
+        duration: Duration(milliseconds: widget.outgoing ? 245 : 215),
       )..forward();
     }
   }
@@ -248,17 +248,34 @@ class _ArrivalState extends State<_Arrival>
       ],
     );
     if (animation == null) return body;
-    // 首帧保留非零高度，富文本可以立即挂载。贴底列表只按实际露出的高度上移。
+    // 发出时输入框已清空，立刻给气泡完整高度，第一帧就能读到全部文字。
+    if (widget.outgoing) {
+      return AnimatedBuilder(
+        animation: animation,
+        child: body,
+        builder: (context, child) {
+          final t = Curves.easeOutCubic.transform(animation.value);
+          return Opacity(
+            opacity: .88 + .12 * t,
+            child: Transform.translate(
+              offset: Offset(0, 6 * (1 - t)),
+              child: Transform.scale(
+                alignment: Alignment.topRight,
+                scale: .985 + .015 * t,
+                child: child,
+              ),
+            ),
+          );
+        },
+      );
+    }
+    // 助手回复按已展开的高度推移列表，首帧先挂载富文本。
     return SizeTransition(
       alignment: Alignment.topCenter,
       sizeFactor: animation
           .drive(
             CurveTween(
-              curve: Interval(
-                0,
-                widget.outgoing ? .68 : .85,
-                curve: Curves.easeOutCubic,
-              ),
+              curve: const Interval(0, .85, curve: Curves.easeOutCubic),
             ),
           )
           .drive(Tween<double>(begin: .024, end: 1)),
@@ -270,17 +287,12 @@ class _ArrivalState extends State<_Arrival>
           final fade = Curves.easeOutCubic.transform(
             (progress * 1.55).clamp(0.0, 1.0),
           );
-          final t = (widget.outgoing ? Curves.easeOutBack : Curves.easeOutCubic)
-              .transform(progress);
+          final t = Curves.easeOutCubic.transform(progress);
           return Opacity(
             opacity: fade,
             child: Transform.translate(
-              offset: Offset(0, (widget.outgoing ? 32.0 : 7.0) * (1 - t)),
-              child: Transform.scale(
-                alignment: Alignment.bottomRight,
-                scale: widget.outgoing ? .955 + .045 * t : 1,
-                child: child,
-              ),
+              offset: Offset(0, 7 * (1 - t)),
+              child: child,
             ),
           );
         },

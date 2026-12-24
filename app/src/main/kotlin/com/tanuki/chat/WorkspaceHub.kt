@@ -317,10 +317,11 @@ internal class WorkspaceHub(
         }
     }
 
-    fun modelFrame(session: String?): Frame = modelStatus.frame(currentModel, currentProvider) + mapOf(
-        "modelIssue" to modelIssue,
-        "currentPermission" to permission.second.takeIf { permission.first == session }.orEmpty()
-    )
+    fun modelFrame(session: String?, checking: Boolean): Frame =
+        modelStatus.frame(currentModel, currentProvider, checking) + mapOf(
+            "modelIssue" to if (checking) "" else modelIssue,
+            "currentPermission" to permission.second.takeIf { !checking && permission.first == session }.orEmpty()
+        )
 
     fun frame(s: Snapshot, guide: Boolean, space: Long, preparation: String): Frame {
         val mode = EngineLaunchPreferences.read(runtime.context)

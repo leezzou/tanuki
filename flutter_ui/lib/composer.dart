@@ -286,7 +286,7 @@ class Composer extends StatelessWidget {
     final attachments = chat.rows('attachments');
     final hasText = chat.input.text.trim().isNotEmpty || attachments.isNotEmpty;
     final busy = chat.has('running');
-    final waiting = chat.preparingDraft;
+    final waiting = chat.waitingToSend;
     final locked =
         waiting ||
         chat.tooLong ||

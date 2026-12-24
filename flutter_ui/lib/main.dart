@@ -466,7 +466,7 @@ class _WorkbenchState extends State<Workbench> {
             '启动未完成'
           else if (chat.has('running'))
             chat.has('thinking') ? '正在思考' : '回复中'
-          else if (chat.has('loading'))
+          else if (chat.has('loading') || chat.checkingModel)
             '连接中'
           else
             host,
@@ -590,6 +590,7 @@ class _WorkbenchState extends State<Workbench> {
                         child:
                             starting ||
                                 chat.has('loading') ||
+                                chat.checkingModel ||
                                 chat.has('creating')
                             ? const LinearProgressIndicator()
                             : null,

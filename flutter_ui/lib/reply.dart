@@ -65,6 +65,7 @@ class _ReplyMenu extends StatelessWidget {
     final busy =
         chat.has('sending') ||
         chat.has('running') ||
+        chat.waitingToSend ||
         chat.has('loading') ||
         chat.has('stopping') ||
         chat.has('creating');

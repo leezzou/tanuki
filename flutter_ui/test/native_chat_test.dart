@@ -5,8 +5,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
 
+import 'frame_pixels.dart';
+
 void main() {
   final calls = <String>[];
+  final screen = GlobalKey();
 
   Future<ChatModel> open(WidgetTester tester, [Wire state = const {}]) async {
     calls.clear();
@@ -21,7 +24,12 @@ void main() {
       'customTheme': true,
       ...state,
     });
-    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: screen,
+        child: DouyaApp(chat: chat),
+      ),
+    );
     await tester.pumpAndSettle();
     return chat;
   }
@@ -146,6 +154,106 @@ void main() {
     await tester.tap(find.byTooltip('分享回答'));
     await tester.pumpAndSettle();
     expect(calls.where((name) => name == 'shareReply'), hasLength(1));
+  });
+
+  for (final previous in [false, true]) {
+    testWidgets(previous ? '再次发送时首帧可读，前一条不反跳' : '第一条消息在清空输入的同一帧可读，键盘收起后仍然保持', (
+      tester,
+    ) async {
+      final text = previous
+          ? '这一行应当现在就显示'
+          : '第一行已经发出\\n第二行随第一行出现\\n最后一行同样不能被裁掉';
+      final chat = await open(tester, {
+        'draft': text,
+        if (previous)
+          'history': [
+            {'seq': 1, 'user': true, 'text': '刚才那条'},
+          ],
+      });
+      await tester.tap(find.byKey(chat.composerField));
+      chat.keyboardPixels.value = 256;
+      await tester.pumpAndSettle();
+      final old = previous ? tester.getTopLeft(find.text('刚才那条')) : null;
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(chat.input.text, isEmpty);
+      final label = find.byWidgetPredicate(
+        (w) => w is SelectableText && w.data == text,
+      );
+      expect(label, findsOneWidget);
+      final element = tester.element(label);
+      final first = tester.getRect(label);
+      final topInk = await textInk(
+        tester,
+        screen,
+        Rect.fromLTWH(first.left, first.top, first.width, 20),
+      );
+      final bottomInk = await textInk(
+        tester,
+        screen,
+        Rect.fromLTWH(first.left, first.bottom - 20, first.width, 20),
+      );
+      expect(topInk, greaterThan(40), reason: '首帧第一行必须真的绘制');
+      expect(bottomInk, greaterThan(40), reason: '首帧最后一行必须真的绘制');
+      chat.apply({'sending': true, 'draft': text, 'attempt': 1});
+      var before = first.top;
+      for (final inset in [245, 195, 122, 63, 0]) {
+        chat.keyboardPixels.value = inset;
+        await tester.pump(const Duration(milliseconds: 37));
+        final r = tester.getRect(label);
+        expect(r.top, lessThanOrEqualTo(before + .5));
+        before = r.top;
+        if (previous) expect(tester.getTopLeft(find.text('刚才那条')), old);
+      }
+      chat.apply({
+        'running': true,
+        'sending': false,
+        'draft': '',
+        'history': [
+          if (previous) {'seq': 1, 'user': true, 'text': '刚才那条'},
+          {'seq': 2, 'user': true, 'text': text},
+        ],
+      });
+      await tester.pump();
+      expect(tester.element(label), same(element));
+      expect(calls.where((m) => m == 'send'), hasLength(1));
+      await tester.pump(const Duration(milliseconds: 340));
+      final landed = tester.getRect(label);
+      expect(first.top - landed.top, inInclusiveRange(1, 12));
+      expect((first.right - landed.right).abs(), lessThan(2));
+      expect(
+        topInk,
+        greaterThan(
+          await textInk(
+                tester,
+                screen,
+                Rect.fromLTWH(landed.left, landed.top, landed.width, 20),
+              ) *
+              .55,
+        ),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('减少动效下发送首帧和确认帧绘制一致', (tester) async {
+    const text = '立即显示文字';
+    final chat = await open(tester, {'draft': text, 'reduceMotion': true});
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    final bubble = find.byType(SelectableText);
+    final original = tester.getRect(bubble);
+    final first = await textInk(tester, screen, original);
+    expect(first, greaterThan(40));
+    chat.apply({
+      'draft': '',
+      'history': [
+        {'seq': 1, 'user': true, 'text': text},
+      ],
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.getRect(bubble), original);
+    expect(await textInk(tester, screen, original), first);
   });
 
   testWidgets('点发送立即显示用户消息，宿主确认后原位保留且不复制', (tester) async {

@@ -114,6 +114,64 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('恢复草稿早于会话模型时禁用提交，阻断与恢复分别进入选模和发送', (tester) async {
+    await mount(tester, emptyCatalog: true);
+    chat.apply({
+      'online': true,
+      'draftReady': true,
+      'loading': true,
+      'checkingModel': true,
+      'draft': '重启前的草稿',
+    });
+    await tester.pump();
+    for (final patch in <Wire>[
+      {},
+      {'loading': false},
+      {'checkingModel': false, 'draftReady': false},
+    ]) {
+      chat.apply(patch);
+      await tester.pump();
+      expect(find.byTooltip('发送'), findsNothing);
+      final wait = find.byWidgetPredicate(
+        (w) => w is IconButton && w.tooltip == '等待连接',
+      );
+      expect(tester.widget<IconButton>(wait).onPressed, isNull);
+      expect(await chat.tryAction('send', {'text': chat.input.text}), isFalse);
+      expect(chat.input.text, '重启前的草稿');
+      expect(writes, isEmpty);
+    }
+    chat.apply({
+      'draftReady': true,
+      'checkingModel': false,
+      'modelBlocked': true,
+    });
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('选择可用模型'), findsOneWidget);
+    chat.apply({'modelBlocked': false, 'currentModel': 'local/fast'});
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送'), findsOneWidget);
+    expect(writes, isEmpty);
+  });
+  testWidgets('本机绑定过程不影响外部 CLI 或远程', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'checkingModel': true,
+      'draftReady': false,
+      'remote': true,
+      'draft': '远程输入',
+    });
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送'), findsOneWidget);
+    chat.apply({
+      'remote': false,
+      'cli': true,
+      'program': 'CODEX',
+      'live': true,
+    });
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('发送'), findsOneWidget);
+  });
+
   testWidgets('当前渠道暂停时转到模型选择，恢复后仍由用户发送草稿', (tester) async {
     await mount(tester, emptyCatalog: true);
     rows.removeWhere((row) => row['id'] != 'off');
