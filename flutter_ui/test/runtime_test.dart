@@ -22,12 +22,19 @@ void main() {
     await t.pumpAndSettle();
   }
 
-  Future<void> show(WidgetTester t, {double scale = 1}) async {
+  Future<void> show(
+    WidgetTester t, {
+    double scale = 1,
+    bool su = false,
+    bool allow = false,
+    bool full = false,
+  }) async {
     t.view.physicalSize = const Size(360, 780);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     calls.clear();
     var engine = 'TAWCROOT';
+    var root = 'UNASKED';
     var stopped = false;
     var background = false;
     String? mapped;
@@ -39,6 +46,14 @@ void main() {
         final action = args['action'];
         if (action == 'select' && refuse) return {'error': '请先关闭本机 Agent 和终端'};
         if (action == 'select') engine = args['value'] as String;
+        if (action == 'root') {
+          root = args['enabled'] != true
+              ? 'DISABLED'
+              : allow
+              ? 'AVAILABLE'
+              : 'DENIED';
+          if (root != 'AVAILABLE') engine = 'TAWCROOT';
+        }
         if (action == 'stop') stopped = true;
         if (action == 'start') stopped = false;
         if (action == 'background') background = args['enabled'] as bool;
@@ -47,11 +62,24 @@ void main() {
             'projects': ['示例'],
           };
         if (action == 'mount') mapped = args['value'] as String?;
+        final options = [
+          if (root == 'AVAILABLE') ...[
+            if (full)
+              {
+                'id': 'DROIDSPACES',
+                'label': 'DroidSpaces',
+                'available': true,
+                'ms': 86,
+              },
+            {'id': 'CHROOT', 'label': 'chroot', 'available': true, 'ms': 61},
+          ],
+          ...engines,
+        ];
         return {
           'ready': true,
           'stopped': stopped,
-          'title': engines.firstWhere((e) => e['id'] == engine)['label'],
-          'engines': engines,
+          'title': options.firstWhere((e) => e['id'] == engine)['label'],
+          'engines': options,
           'active': engine,
           'recommended': 'DIRECT',
           'online': true,
@@ -63,7 +91,11 @@ void main() {
           'android': 'Android 14',
           'ns': ['mnt', 'uts'],
           'abi': 'arm64-v8a',
-          'root': '未申请',
+          'root': root == 'DENIED' ? '未获授权，已使用免 Root' : '未申请',
+          'canAskRoot': su,
+          'rootStatus': root,
+          'rootEnabled': root == 'AVAILABLE',
+          'rootContainer': root == 'AVAILABLE' && full,
           'cgroups': 'v2',
           'selinux': 'Enforcing',
           'kernel': '6.1',
@@ -114,7 +146,9 @@ void main() {
 
   testWidgets('不安装 DSH 可以检测、切换、停止和启动，失败保留原选择', (t) async {
     await show(t);
+    expect(find.text('检测 Root 环境'), findsNothing);
     await tap(t, 'tawcroot · 已就绪');
+    expect(find.text('检测 Root 环境'), findsNothing);
     expect(find.text('未通过检查'), findsOneWidget);
     await tap(t, '重新检测');
     expect(calls.any((e) => e['action'] == 'inspect'), isTrue);
@@ -134,6 +168,45 @@ void main() {
     expect(find.text('打开豆芽时启动 DSH'), findsNothing);
     await t.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('Root 检测必须用户主动确认，拒绝后不重试', (t) async {
+    await show(t, su: true, scale: 1.25);
+    await tap(t, '检测 Root 环境');
+    await tap(t, '取消');
+    expect(calls.where((e) => e['action'] == 'root'), isEmpty);
+    await tap(t, '检测 Root 环境');
+    await tap(t, '继续检测');
+    expect(find.text('未获授权，已使用免 Root'), findsOneWidget);
+    await t.pump(const Duration(seconds: 5));
+    await tap(t, 'tawcroot · 已就绪');
+    expect(find.text('chroot'), findsNothing);
+    await tap(t, '重新检测');
+    expect(calls.where((e) => e['action'] == 'root').single['enabled'], isTrue);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final full in [false, true]) {
+    testWidgets('Root 只显示通过内核检查的方式并可停用 · 完整容器 $full', (t) async {
+      await show(t, su: true, allow: true, full: full);
+      await tap(t, '检测 Root 环境');
+      await tap(t, '继续检测');
+      await tap(t, 'tawcroot · 已就绪');
+      expect(find.text('DroidSpaces'), full ? findsOneWidget : findsNothing);
+      expect(find.text('chroot'), findsOneWidget);
+      final label = full ? 'DroidSpaces' : 'chroot';
+      await tap(t, label);
+      expect(find.text('$label · 已就绪'), findsOneWidget);
+      await tap(t, '停用 Root 环境');
+      expect(
+        calls.where((e) => e['action'] == 'root').last['enabled'],
+        isFalse,
+      );
+      expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('窄屏大字号下映射已授权项目和后台开关互不影响', (t) async {
     await show(t, scale: 1.38);

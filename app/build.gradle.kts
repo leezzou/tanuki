@@ -15,8 +15,8 @@ android {
         minSdk = 26
         // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 46
-        versionName = requestedVersion ?: "0.1.41"
+        versionCode = configuredCode ?: 47
+        versionName = requestedVersion ?: "0.1.42"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -47,7 +47,7 @@ android {
         jniLibs {
             useLegacyPackaging = true
             // 运行时工具是独立可执行文件，保留原始字节。引擎和 Dart AOT 库按常规流程剥离调试符号。
-            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libsupervisor.so", "**/libtawcroot.so")
+            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libsupervisor.so", "**/libtawcroot.so", "**/libdouya-runtime.so")
             // Vulkan 校验层只供图形调试使用，不随应用分发。
             excludes += "**/libVkLayer_khronos_validation.so"
         }
@@ -94,6 +94,7 @@ val nativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
     workingDir(rootProject.projectDir)
     commandLine("bash", "runtime/build-native-runtime.sh")
     inputs.files(rootProject.file("runtime/build-native-runtime.sh"), rootProject.file("runtime/build-tawcroot.py"),rootProject.file("runtime/patches/proot-exitkill.patch"),file("src/main/cpp/supervisor.c"))
+    inputs.dir(file("src/main/cpp/douya-root"))
     outputs.dir(file("src/main/jniLibs/arm64-v8a"))
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncNotices, nativeRuntime, directRuntime, sessionRuntime) }

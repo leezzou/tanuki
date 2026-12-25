@@ -47,6 +47,35 @@ class RuntimeBackendDeviceTest {
         catch (_: IllegalStateException) { }
     }
 
+    /** 只在 su 明确不可用的隔离 AVD 中模拟先前允许。实际执行 APK 的管理组件，确认撤权后不重试。 */
+    @Test fun rootUnavailableAndRevoked() = checked {
+        check(android.os.Build.TYPE == "userdebug" && !RootPermission.canAsk(context))
+        check(!owner.rootAccess.allowed)
+        check(File(context.applicationInfo.nativeLibraryDir, RootLaunch.TOOL).canExecute())
+        assertTrue(owner.backends.none { it.getCapabilities().privileged })
+        val regular = owner.current.id
+        for (id in listOf(RootLaunch.CONTAINER, RootLaunch.COMPAT)) {
+            assertFalse(owner.find(id).probe().available)
+            rejected { owner.select(id) }
+        }
+        val denied = manager.control.handle("root", null, true)
+        assertEquals("DENIED", denied["rootStatus"])
+        assertEquals(regular, owner.current.id)
+        assertEquals("DENIED", manager.control.handle("read", null, null)["rootStatus"])
+        assertEquals("DENIED", manager.control.handle("sample", null, null)["rootStatus"])
+        owner.rootAccess.complete(RootKernel(8179))
+        try {
+            assertEquals(listOf(RootLaunch.COMPAT), owner.backends.filter { it.getCapabilities().privileged }.map { it.id })
+            assertFalse(owner.find(RootLaunch.COMPAT).healthCheck())
+            assertEquals(RootSession.Status.REVOKED, owner.rootAccess.status)
+            assertTrue(owner.backends.none { it.getCapabilities().privileged })
+            assertFalse(owner.find(RootLaunch.COMPAT).probe().available)
+            assertTrue(owner.current.healthCheck())
+            assertEquals(regular, owner.current.id)
+            assertEquals(RootSession.Status.REVOKED, owner.rootAccess.status)
+        } finally { owner.rootAccess.disable() }
+    }
+
     @Test fun lifecycleAndExclusion() = checked {
         val folder = File(manager.paths.workspaces,"douya-test-${UUID.randomUUID()}")
         check(folder.mkdir())

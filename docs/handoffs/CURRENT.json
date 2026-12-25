@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-1640-runtime-backend.md",
-  "recordSha256": "315f4825e116ddf81233129adc6df1eecbc80a4cf17172bcfcd31085a506826f",
-  "sourceFingerprint": "a1a051f4af0315a1969c06ed442fb13402c8be04fbf82bb88e67e7b028b66ca3",
-  "evidenceFingerprint": "5e4925af36624ededcd5b75ebc6639da124e4713105471814174a0a7f7f74a1c",
-  "fileCount": 1209
+  "record": "docs/handoffs/20261225-1740-root-runtime.md",
+  "recordSha256": "22321ce44effe61b5d2ae12346924303f79d38b34c2b9789f9c06e84109fbd45",
+  "sourceFingerprint": "5c0531d430b0f655ae4816fbeca4f44b308a93a79e839bfdae738e6e33223ac9",
+  "evidenceFingerprint": "d7fa72911179c4112d62629e115bfeb40fc56e07717c87acac55772baaa31e58",
+  "fileCount": 1226
 }

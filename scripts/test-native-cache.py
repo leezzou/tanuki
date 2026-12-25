@@ -26,7 +26,7 @@ class NativeCacheTests(unittest.TestCase):
         self.root.mkdir()
         for filename in ("app/build.gradle.kts", "build.gradle.kts", "settings.gradle.kts", "gradle.properties",
                          "scripts/native-cache.init.gradle", "scripts/native-cache-identity.py", "gradle/wrapper/gradle-wrapper.properties",
-                         "app/src/main/cpp/supervisor.c", "runtime/dependency.lock"):
+                         "app/src/main/cpp/supervisor.c", "app/src/main/cpp/douya-root/monitor.c", "runtime/dependency.lock"):
             path = self.root / filename
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("synthetic-native-input\n")
@@ -69,7 +69,7 @@ class NativeCacheTests(unittest.TestCase):
 
     def test_native_source_lock_abi_config_and_wrapper_changes_invalidate(self):
         value = self.identity()
-        for filename in ("app/src/main/cpp/supervisor.c", "runtime/dependency.lock", "app/build.gradle.kts",
+        for filename in ("app/src/main/cpp/supervisor.c", "app/src/main/cpp/douya-root/monitor.c", "runtime/dependency.lock", "app/build.gradle.kts",
                          "gradle/wrapper/gradle-wrapper.properties"):
             path = self.root / filename
             original = path.read_bytes()

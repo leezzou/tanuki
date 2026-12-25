@@ -1,4 +1,4 @@
-# 豆芽 0.1.41 功能对照
+# 豆芽 0.1.42 功能对照
 
 本机运行环境可独立初始化和打开终端。DeepSeek 账号和 API Key 均可单独供 Codex 选择。Android 上官方 CLI 的 Linux 沙箱可能拒绝本地命令。MCP 与技能还保留 DSH 路径。后续拆分见[架构和验证范围](RUNTIME-ARCHITECTURE.md)。
 
@@ -15,4 +15,4 @@
 | 语音 | 默认与当前 Agent 通话，边播边听和打断依赖 Android 识别与朗读服务。本机也可明确选择「实时语音」，双向传输音频。 | 实时语音为独立模型通话，不带 Agent 工作区。协议、插话、静音与生命周期有合成回归，未使用付费账号和真机麦克风测试。 |
 | 远程 | 远程主机页支持 DSH Remote 扫码或图片配对。SSH 直连和自建中继可接入已有 DSH、启动或自动安装最新版 DSH、仅 SSH 运行 CLI。 | SSH 已实测本机隔离服务器下载、启动、复用与停止。DSH Remote 用官方协议库和合成对端验过聊天，未跑真实公网账号、相机和 WebRTC。终端等工具需本机或 SSH。 |
 | 扩展 | 本机 DSH 默认加载豆芽工具。访问手机和操作浏览器仍需对应授权。MCP 支持 HTTP 和命令服务的增删、检测、启停和重启。技能可列出，管理由豆芽创建的本地文件。 | 已验文件读写和合成表单。未覆盖所有连接器的导入及 OAuth 配置。 |
-| 架构 | Flutter 工作台、Kotlin 宿主、RuntimeBackend、Ubuntu ARM64 与独立 Agent。targetSdk 28。无障碍、Shizuku rish、ADB 按需授权。 | 首次按兼容性和实测选择 tawcroot、Direct 或 PRoot，保留手动选择。本版未启用 Root 后端。 |
+| 架构 | Flutter 工作台、Kotlin 宿主、RuntimeBackend、Ubuntu ARM64 与独立 Agent。targetSdk 28。 | 免 Root 按本机中位耗时推荐。主动授权后可使用内置 DroidSpaces 容器运行路径或 chroot。Android 模拟器单测和 ARM64 容器测试通过，Root 实机未验收。 |

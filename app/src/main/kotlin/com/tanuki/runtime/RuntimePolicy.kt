@@ -17,11 +17,22 @@ internal data class BackendProbe(
     val privileged: Boolean = id in setOf("DROIDSPACES", "CHROOT")
 )
 
+internal fun medianProbe(samples: List<BackendProbe>): BackendProbe {
+    val sample = samples.first()
+    require(samples.all { it.id == sample.id })
+    samples.firstOrNull { !it.available }?.let { return it }
+    val times = samples.mapNotNull { it.elapsedMillis }.sorted()
+    return sample.copy(elapsedMillis = times.getOrNull(times.size / 2))
+}
+
 internal fun recommendBackend(results: List<BackendProbe>, rootAllowed: Boolean): String? {
     val available = results.filter { it.available && (rootAllowed || !it.privileged) }
     val verified = available.filter { it.elapsedMillis != null }
     val candidates = verified.ifEmpty { available }
     // 已获授权时优先有完整命名空间的容器，其次为兼容后端。免 Root 同级使用实测延迟。
+    for (id in listOf(RootLaunch.CONTAINER, RootLaunch.COMPAT)) {
+        if (candidates.any { it.id == id && it.privileged }) return id
+    }
     candidates.firstOrNull { it.privileged }?.let { return it.id }
     val fastest = candidates.mapNotNull { it.elapsedMillis }.minOrNull() ?: return candidates.firstOrNull()?.id
     // 计时包含进程调度和管道读取。相差不超过一成时按注册顺序优先使用原生装载器。
@@ -32,8 +43,10 @@ internal fun recommendBackend(results: List<BackendProbe>, rootAllowed: Boolean)
  * 从执行计划创建前占用到进程实际退出。Direct 内部的兼容进程仍归属同一运行方式。
  * 只允许同一实例共享根目录，停机、换后端及移除目录期间拒绝新的写入。
  */
-internal class FilesystemLeases {
-    private class Holder(val owner: String, var count: Int)
+internal class FilesystemLeases(
+    private val lock: (String, String?) -> Closeable = { _, _ -> Closeable {} }
+) {
+    private class Holder(val owner: String, var count: Int, val guard: Closeable)
     private val live = mutableMapOf<String, Holder>()
     private val changing = mutableSetOf<String>()
 
@@ -43,14 +56,17 @@ internal class FilesystemLeases {
     @Synchronized
     fun acquire(root: String, owner: String): Closeable {
         check(root !in changing) { "正在切换运行方式，请稍后重试" }
-        val slot = live.getOrPut(root) { Holder(owner, 0) }
+        val slot = live.getOrPut(root) { Holder(owner, 0, lock(root, owner)) }
         check(slot.owner == owner) { "当前文件系统已有其他运行方式占用，请先停止" }
         slot.count++
         val released = AtomicBoolean()
         return Closeable {
             if (released.compareAndSet(false, true)) synchronized(this) {
                 check(live[root] === slot && slot.count > 0)
-                if (--slot.count == 0) live.remove(root)
+                if (--slot.count == 0) {
+                    live.remove(root)
+                    slot.guard.close()
+                }
             }
         }
     }
@@ -59,7 +75,7 @@ internal class FilesystemLeases {
         synchronized(this) {
             check(root !in live && changing.add(root)) { "运行环境正在使用，请先关闭进程并等待文件操作结束" }
         }
-        return try { change() } finally { synchronized(this) { changing.remove(root) } }
+        return try { lock(root, null).use { change() } } finally { synchronized(this) { changing.remove(root) } }
     }
 }
 

@@ -1,5 +1,37 @@
 # 测试现状
 
+## 2026-12-25 · 豆芽 0.1.42 · 受控 Root 与运行环境
+
+- 代码起点 main 11be0e46ef342e6885c962d4f5d7cbcbfdea7157。Flutter 3.50.4 静态检查无问题、267 项通过。Gradle assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest、lintModernDebug、assembleModernRelease 通过。JVM 1,807 项，无跳过。lint 0 错误、124 警告、2 提示。Node 120 项、Python 235 项、独立 PTY 4 项、官方依赖锁 737 项与三组拒绝回归通过。
+- 两台 Android 14 ARM64 模拟器均从 0.1.41 原地升级调试包。APK SHA-256 为 af6ad843f00ab288f2b74368486efdb272a1be6565461f362f25bc42031defd9。emulator-5584 没有安装 DSH，8 项通过。包含开发工具、官方 Codex 与 Claude Code 的合成 DeepSeek 渠道、Codex 工具回传、取消 Root 资格后真正调用 APK 启动器并收到拒绝、三种后端切换与项目保留、终端和命令性能。emulator-5582 上生命周期与更新 2 项、DSH 三种方式各 2 项、7 个官方 CLI 的模拟方案渠道、核心 21 项及获准的测试模型 14 项通过。个人真实授权、消费额度与外部 CLI 使用内置浏览器未据此验收。
+- 脱离应用的测试程序由 shell 调试权限启动同一份 C 管理组件。Android 14 ARM64、Linux 6.1.23、SELinux Enforcing 返回标记 8179。PID 和 IPC 命名空间不支持，强制尝试容器在隔离阶段拒绝。chroot 可用，普通 UID 10192、网络组 3003，Node.js 24.24.0、Python、Git、PTY 和只读系统目录实测通过。隔离网络对保留测试地址返回 ENETUNREACH。退出后监护和挂载未残留。应用 UID 本身没有 su 许可。
+- 独立 ARM64 Linux 7.2.12 使用无外网的临时容器验证。默认 Docker 策略禁止 pivot_root。测试专用配置只为该临时容器在已有 CAP_SYS_ADMIN 规则中准许 pivot_root，保留其他系统调用限制。完整标记 8191，容器内 hostname 为 douya、客体 PID 2，CapEff 和 CapBnd 为零、NoNewPrivs 为 1。两种模式分别验证挂载、用户、只读目录、Node 子进程、参数原样传递、分离子进程清理。chroot 占用同一目录期间容器被拒绝，同后端可以并用，退出后切换保留文件。
+- 早期夹具出现挂载命名空间变化后目录描述符失效、绑定后重挂载指向旧对象、无用户映射、测试二进制 TLS 对齐和终端数据先于退出帧到达等问题。已分别重新打开并核对 inode、改用只读身份映射、对齐生产构建链接选项并按帧读取退出结果。使用脚本从头复测通过。
+- 开发签名预发布 com.tanuki.modern.workspacecheck，0.1.42 / 47，minSdk 26、targetSdk 28，ARM64。28968307 字节，SHA-256 为 e45f187742ad5cd8a6b6544a2dffbc1aee5aa529b39524dd7ba475c24d32e525，证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。aapt、apksigner、APK 内的 ELF、授权说明和脚本核对通过。后续设备测试及公开附件见[预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.42)。
+
+### ARM64 模拟器复测
+
+RuntimeBackendDeviceTest 和 scripts/test-root-runtime.py --benchmark 使用相同的 Node 命令负载。shell 检查 /dev/null，文件为写入和读回 128 个 384 字节文件，Git 为 init、add、status，npm 安装本地目录且禁用脚本和网络。数值为三次运行的中位数，单位为毫秒。免 Root 从应用计时，chroot 外层包括 ADB 调试夹具，内部工作负载计时不含传输。编译与其他任务可能影响本组数据。
+
+| 运行方式 | 总计 | shell | 小文件 | Git | 离线 npm | 总计三次 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| tawcroot | 579 | 3.8 | 13.1 | 31.9 | 446.5 | 1284、555、579 |
+| Direct | 4104 | 63.2 | 33.6 | 680.7 | 3051 | 6698、4104、3905 |
+| PRoot | 4606 | 22 | 168.9 | 473 | 3398 | 4444、4814、4606 |
+| chroot 经 ADB | 417.4 | 2.2 | 13.5 | 13.6 | 287 | 512.5、417.4、389.7 |
+| DroidSpaces 在此 AVD | 未测 | 未测 | 未测 | 未测 | 未测 | 缺少 PID、IPC 命名空间 |
+
+30 次 PTY 输入回显，含建立终端、调整尺寸、确认 1 MiB 全量内容与退出码 7。单位为毫秒。直接装载 Node 的 Direct 采用 PRoot 终端。chroot 数据包含 ADB 管道。未测 Flutter 逐帧显示与触屏端到端延迟。
+
+| 方式 | 开启 | 回显中位数 | P95 | 1 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| tawcroot | 95 | 2.615 | 4.545 | 545 |
+| Direct | 299 | 3.13 | 5.86 | 261 |
+| PRoot | 335 | 3.371 | 9.607 | 277 |
+| chroot 经 ADB | 76.1 | 2.389 | 3.225 | 125.1 |
+
+Root 真机首次安装、Root 管理器弹窗与撤权、独立 cgroup 分配、断网续传、开机自启、耗电和长时间稳定性未验收。上述环境无真实个人账户，未对真实账号发起登录或消费。
+
 ## 豆芽 0.1.41 运行环境与本机终端（2026-12-25）
 
 基线 main e5aa1fa3e1b55c6bdeefb572c937f56796195e34，对应[上一版](https://github.com/leezzou/tanuki/releases/tag/v0.1.40)合入后的源码。[本轮交接](handoffs/20261225-1640-runtime-backend.md)和[运行环境架构](RUNTIME-ARCHITECTURE.md)说明范围。0.1.40 的六项公开附件核对通过，候选与 GitHub APK 一致。同签名覆盖 0.1.39 保留用户数据，PR #131 和合入后的 CI 均已通过。
@@ -113,7 +145,7 @@
 
 ## 豆芽 0.1.37 在对话中更新和关闭 Agent（2026-12-25）
 
-从 main 46a8da16997665b121ddafb64f15e71754fcf3a6 开始，见[本次交接](handoffs/20261225-1016-agent-lifecycle.md)。使用合成测试数据，未登录真实用户账号。
+从 main 46a8da16997665b121ddafb64f15e71754fcf3a6 开始，见[研发历史](DEVELOPMENT-HISTORY.md)与[发布说明](https://github.com/leezzou/tanuki/releases/tag/v0.1.37)。使用合成测试数据，未登录真实用户账号。
 
 ### 更新与关闭实测
 

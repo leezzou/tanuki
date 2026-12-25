@@ -1,0 +1,132 @@
+package com.tanuki.runtime
+
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+
+class RootRuntimeTest {
+    @Test fun probesRequireTheHostAndFunctionalKernelSupport() {
+        assertNull(RootKernel.decode("uid=0(root)"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 8191\nuntrusted"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 0"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 8192"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 8190"))
+        val full = RootKernel.decode("DOUYA_ROOT_V1 8191\n")!!
+        assertTrue(full.container)
+        assertTrue(full.chroot)
+        assertTrue(full.network)
+        val android = RootKernel.decode("DOUYA_ROOT_V1 8179")!!
+        assertTrue(android.chroot)
+        assertFalse(android.container)
+        assertFalse(RootKernel(8191 xor 512).container)
+        for (flag in listOf(1,2,128,256,1024,4096)) {
+            assertFalse(RootKernel(8191 xor flag).chroot)
+            assertFalse(RootKernel(8191 xor flag).container)
+        }
+    }
+
+    @Test fun explicitConsentIsNotRestoredOrRetriedByProbe() {
+        val access=RootSession()
+        assertNull(access.kernel)
+        assertFalse(access.allowed)
+        access.complete(null)
+        assertFalse(access.allowed)
+        assertEquals(RootSession.Status.DENIED,access.status)
+        val full=RootKernel(8191)
+        access.complete(full)
+        assertTrue(access.allowed)
+        access.lost()
+        assertFalse(access.allowed)
+        assertNull(access.kernel)
+        assertEquals(RootSession.Status.REVOKED,access.status)
+        access.complete(full)
+        access.disable()
+        assertFalse(access.allowed)
+        assertNull(access.kernel)
+        access.complete(RootKernel(1))
+        assertFalse(access.allowed)
+        assertEquals(RootSession.Status.INCOMPATIBLE,access.status)
+        assertFalse(RootSession().allowed)
+    }
+
+    @Test fun selectionIsDeterministicAndRequiresAnActualTiming() {
+        fun ok(id:String,ms:Long?)=BackendProbe(id,true,ms)
+        val items=listOf(ok("CHROOT",40L),ok("TAWCROOT",30L),ok("DROIDSPACES",300L))
+        assertEquals("DROIDSPACES",recommendBackend(items,true))
+        assertEquals("CHROOT",recommendBackend(items.take(2),true))
+        assertEquals("TAWCROOT",recommendBackend(items,false))
+        assertEquals("TAWCROOT",recommendBackend(listOf(ok("DROIDSPACES",null),items[1]),true))
+        assertNull(recommendBackend(listOf(items[0]),false))
+        assertEquals(74L,medianProbe(listOf(802L,70L,74L).map { ok("DIRECT",it) }).elapsedMillis)
+        assertFalse(medianProbe(listOf(ok("PROOT",32L),BackendProbe("PROOT",false,null))).available)
+    }
+
+    @Test fun onlySupervisorAndTheFollowingRootStatusCanBeRead() {
+        val supervisor = "TANUKI_IDENTITY pid=42"
+        val root = "DOUYA_ROOT_V1 ready 124"
+        fun lines(raw: String, enabled: Boolean) = mutableListOf<String>().also { seen ->
+            AgentProcess.drain(raw.byteInputStream(), enabled, seen::add)
+        }
+        assertEquals(listOf(supervisor, root), lines("$supervisor\n$root\nDOUYA_ROOT_V1 denied\n", true))
+        assertEquals(listOf(supervisor), lines("$supervisor\n$root\n", false))
+        assertEquals(listOf(supervisor), lines("$supervisor\ninfo\n$root\n", true))
+        assertTrue(lines("$root\n$supervisor\n", true).isEmpty())
+        assertEquals(listOf(supervisor), lines("$supervisor\n" + "x".repeat(5000) + "\n$root\n", true))
+    }
+
+    @Test fun lockLivesThroughTheLastProcessAndClosesAfterFailure() {
+        val dir = java.nio.file.Files.createTempDirectory("runtime-lock").toFile()
+        val root = File(dir,"runtime/ubuntu").absolutePath
+        val active = mutableListOf<String?>()
+        val gate = FilesystemLeases { id, name ->
+            val guard = RuntimeLock.acquire(id,name)
+            active.add(name)
+            java.io.Closeable { guard.close(); active.remove(name) }
+        }
+        try {
+            val first = gate.acquire(root,RootLaunch.COMPAT)
+            val second = gate.acquire(root,RootLaunch.COMPAT)
+            first.close()
+            assertEquals(listOf(RootLaunch.COMPAT),active)
+            assertThrows(IllegalStateException::class.java) { gate.acquire(root,RootLaunch.CONTAINER) }
+            second.close()
+            assertTrue(active.isEmpty())
+            assertThrows(IllegalStateException::class.java) {
+                gate.transition(root) { check(active.size == 1 && active[0] == null); error("\u6a21\u62df\u5931\u8d25") }
+            }
+            assertTrue(active.isEmpty())
+            gate.acquire(root,RootLaunch.CONTAINER).use { assertEquals(listOf(RootLaunch.CONTAINER),active) }
+            gate.acquire(root,"DIRECT").use { assertEquals(listOf("DIRECT"),active) }
+            val lock = File(dir,".runtime.lock")
+            assertTrue(lock.delete())
+            val marker = File(dir,"marker").apply { writeText("unchanged") }
+            java.nio.file.Files.createSymbolicLink(lock.toPath(), marker.toPath())
+            assertThrows(IllegalStateException::class.java) { gate.acquire(root,"PROOT") }
+            assertEquals("unchanged",marker.readText())
+            java.nio.file.Files.delete(lock.toPath())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun onlyGeneratedMappingsAndCommandsPassThrough() {
+        val base = File("/data/user/0/com.tanuki.modern.rewrite.workspacecheck/files")
+        val root = File(base,"runtime/ubuntu")
+        val args = listOf("/opt/node/bin/node","-e","console.log('do not expand')","; touch literal")
+        val env = listOf("TERM=xterm-256color","PATH=/opt/node/bin:/bin")
+        fun layout(vararg extra:String)=GuestLayout("/data/app/example/lib/arm64",base,root,
+            File(base,"workspaces"),listOf("-b","/dev","-b","/proc","-b","/sys","-b","$base/runtime/cli-data:/dsh-data",
+                "-b","$base/workspaces:/workspaces")+extra,env,args)
+        fun plan(l:GuestLayout)=RootLaunch.plan(l,"com.tanuki.modern.rewrite.workspacecheck",true,false)
+        val result=plan(layout("-b","$base/workspaces/项目 A:/mnt/project"))
+        assertEquals(listOf("/data/app/example/lib/arm64/libsupervisor.so","/data/app/example/lib/arm64/libdouya-runtime.so",
+            "com.tanuki.modern.rewrite.workspacecheck","2","0","项目 A","2")+env+args,result.command)
+        assertTrue(result.environment.isEmpty())
+        for (bad in listOf("/data/adb:/root","/proc:/workspaces","$base/workspaces/../state:/mnt/project",
+            "$base/state:/opt/node","$base/shared_prefs:/mnt/project","$base/workspaces/.:/mnt/project",
+            "$base/userdata/dsh:/dsh-data","$base/userdata/home:/mnt/project","/dev/binder","$base/browser-tools:/opt/tanuki"))
+            assertThrows(IllegalArgumentException::class.java) { plan(layout("-b",bad)) }
+        assertThrows(IllegalArgumentException::class.java) { plan(layout().copy(argv=listOf("/system/bin/su","-c","id"))) }
+        assertThrows(IllegalArgumentException::class.java) { plan(layout().copy(root=File("/data"))) }
+    }
+}

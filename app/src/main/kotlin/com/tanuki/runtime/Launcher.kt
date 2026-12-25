@@ -62,8 +62,16 @@ class EventLog(private val paths: Paths, scope: CoroutineScope) {
     }.getOrDefault("日志暂时无法读取")
 }
 data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
-class Child(val process: java.lang.Process, private val log: EventLog, val label: String, val launchMode: EngineLaunchMode = EngineLaunchMode.PROOT) {
-    internal var backendId = launchMode.name
+class Child(val process: java.lang.Process, private val log: EventLog, val label: String, val launchMode: EngineLaunchMode? = EngineLaunchMode.PROOT) {
+    internal var backendId = launchMode?.name.orEmpty()
+    private var onRootDenied: (() -> Unit)? = null
+    @Volatile private var guest: Pair<Int, Long>? = null
+
+    /** 仅限特权启动器的第二行。得到的 PID 只用于统计，停止流程始终验证宿主进程组。 */
+    internal fun watchRoot(denied: () -> Unit): Child = apply { onRootDenied = denied }
+    internal fun metricIdentity(): Pair<Int, Long>? = if (launchMode != null) identity() else
+        guest?.takeIf { (id, stamp) -> process.isAlive && birth(id)?.toLongOrNull() == stamp }
+
     @Volatile var stopping: Boolean = false
         private set
     private val pid = AtomicInteger(0)
@@ -78,7 +86,20 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
         File("/proc/$id/stat").readText().substringAfterLast(") ").split(' ')[19]
     }.getOrNull()
     @Synchronized fun observe(line: String) {
-        if (!line.startsWith("TANUKI_IDENTITY ") || pid.get()!=0) return
+        if (pid.get()!=0) {
+            val revoked = onRootDenied ?: return
+            onRootDenied = null
+            when {
+                line == "DOUYA_ROOT_V1 denied" || line == "DOUYA_ROOT_V1 disconnect" -> revoked()
+                line.startsWith("DOUYA_ROOT_V1 ready ") -> {
+                    val id = line.substringAfterLast(' ').toIntOrNull()?.takeIf { it > 1 } ?: return
+                    val stamp = birth(id)?.toLongOrNull() ?: return
+                    guest = id to stamp
+                }
+            }
+            return
+        }
+        if (!line.startsWith("TANUKI_IDENTITY ")) return
         val fields=line.substringAfter(' ').split(' ').mapNotNull { field ->
             field.indexOf('=').takeIf { it>0 }?.let { field.take(it) to field.substring(it+1) }
         }.toMap()
@@ -173,7 +194,7 @@ class Launcher(private val manager: RuntimeManager) {
         val backend = verifiedBackend(selected, backends.compatible, selected.restriction()) { selected.healthCheck() }
         currentCoroutineContext().ensureActive()
         if (backend !== selected) log.append("${selected.title} 未通过 CLI 检查，本次使用 ${backend.title}")
-        if (backend is LinuxBackend) report(backend.mode)
+        if (backend is LinuxBackend) backend.mode?.let(report)
         return spawnAgent(args, setup, backend)
     }
 
@@ -205,7 +226,7 @@ class Launcher(private val manager: RuntimeManager) {
             val registered = CountDownLatch(1)
             Thread({
                 try {
-                    AgentProcess.drain(child.process.errorStream) {
+                    AgentProcess.drain(child.process.errorStream, child.launchMode == null) {
                         child.observe(it)
                         registered.countDown()
                     }
@@ -325,15 +346,21 @@ class Launcher(private val manager: RuntimeManager) {
                 put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
             }
         }
-        if (agent) return Child(spawn(pb), log, "CLI", launchMode)
+        fun child(label: String): Child = Child(spawn(pb), log, label, launchMode).also {
+            if (loader is PrivilegedBackend) it.watchRoot(backends::rootLost)
+        }
+        if (agent) return child("CLI")
         // argv 可能含脚本、用户路径与授权参数，仅保留可执行文件名及参数数量。
         val executable = effectiveArgs.firstOrNull()?.substringAfterLast('/')
             ?.takeIf { it.matches(Regex("[A-Za-z0-9_.+-]{1,64}")) } ?: "child"
         log.append("launch [$executable, argc=${effectiveArgs.size}] root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
-        return Child(spawn(pb), log, executable, launchMode)
+        return child(executable)
     }
     /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
-    internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false, workload: Boolean = false): Boolean {
+    internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false, workload: Boolean = false): Boolean =
+        probeBackend(backends.find(mode.name), cli, workload)
+
+    internal suspend fun probeBackend(backend: RuntimeBackend, cli: Boolean = false, workload: Boolean = false): Boolean {
         val ioCheck = if (!workload) "" else """
             for (let i = 0; i < 48; i++) {
                 const name=dir + '/probe-' + i
@@ -394,11 +421,11 @@ class Launcher(private val manager: RuntimeManager) {
         val probe = if (cli) {
             val data = File(paths.runtime, "cli-data")
             check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
-            backends.find(mode.name).spawn(GuestCommand(paths.root, args, paths.home, data, paths.workspaces,
+            backend.spawn(GuestCommand(paths.root, args, paths.home, data, paths.workspaces,
                 paths.engines, kind = CommandKind.PROBE))
-        } else start(paths.root, args, phoneFiles = true, launchMode = mode,
-            startupTools = DshStartup.prepare(context, paths) ?: return false,
-            startupConfig = DshStartupConfig(enabled = false))
+        } else backend.spawn(GuestCommand(paths.root, args, paths.home, paths.dshData, paths.workspaces,
+            paths.engines, phoneFiles = true, startupTools = DshStartup.prepare(context, paths) ?: return false,
+            startupConfig = DshStartupConfig(enabled = false), kind = CommandKind.SESSION))
         return try {
             val result = withCommandDeadline(12_000) { collect(probe) }
             result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"
