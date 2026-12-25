@@ -146,7 +146,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         val metadataExists=File(paths.state,"installed.json").exists()
         val selectedVersion=meta.optString("dsh")
         val selectedEngine=if(selectedVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))File(paths.engines,selectedVersion) else null
-        val installed = components.installedUbuntuVersion()!=null && components.installedNodeVersion()!=null && meta.optBoolean("ready") && meta.has("dsh") && meta.has("node") && meta.has("ubuntu") && File(paths.root, ".base-verified").isFile &&
+        val installed = components.installedUbuntuVersion()!=null && components.installedNodeVersion()!=null &&
+            File(paths.root, ".base-verified").isFile && File(paths.node, "bin/node").isFile
+        val dshInstalled = installed && meta.optBoolean("ready") && meta.has("dsh") && meta.has("node") && meta.has("ubuntu") && File(paths.root, ".base-verified").isFile &&
             selectedEngine!=null &&
             File(selectedEngine,".installed").isFile && File(selectedEngine,"node_modules/@deepseek-ai/dsh/lib/bin.js").isFile
         val previous = paths.read("service")
@@ -157,11 +159,11 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         if (restoredRecovery != persistedRecovery) runCatching { paths.atomic("failure-state", failurePolicy.encode(restoredRecovery)) }
         val processLossNote = restoredRecovery.mode == RecoveryMode.SAFE && persistedRecovery.mode == RecoveryMode.PROBATION
         val restoredSnapshot = Snapshot(environment = if (installed) EnvironmentState.READY else if (metadataExists || paths.stage.exists() || paths.read("transaction") != null) EnvironmentState.REPAIR else EnvironmentState.ABSENT,
-            service = when(previous){"running","starting","interrupted"->ServiceState.INTERRUPTED;"failed"->ServiceState.FAILED;else->ServiceState.STOPPED},
+            service = if (!dshInstalled) ServiceState.STOPPED else when(previous){"running","starting","interrupted"->ServiceState.INTERRUPTED;"failed"->ServiceState.FAILED;else->ServiceState.STOPPED},
             error = if (processLossNote) "上次正常模式试用期间进程中断，已回到安全模式" else paths.read("last-error") ?: "",
             confinement = runCatching { Confinement.valueOf(paths.read("confinement") ?: "UNKNOWN") }.getOrDefault(Confinement.UNKNOWN),
-            stage = if (installed) "环境已安装，健康状态待检查" else "首次联网准备 Ubuntu、Node.js 和官方 DSH",
-            ubuntu = components.installedUbuntuVersion() ?: meta.optString("ubuntu", "未安装"), node = components.installedNodeVersion() ?: meta.optString("node", "未安装"), dsh = meta.optString("dsh", "未安装"),
+            stage = if (installed) "基础环境已安装" else "准备 Ubuntu、Node.js 和开发工具",
+            ubuntu = components.installedUbuntuVersion() ?: meta.optString("ubuntu", "未安装"), node = components.installedNodeVersion() ?: meta.optString("node", "未安装"), dsh = if (dshInstalled) selectedVersion else "未安装",
             recovery = restoredRecovery)
         // 本地磁盘恢复不能覆盖期间已建立的远程连接或其渲染失败状态。
         state.update { current -> restoredSnapshot.copy(remote = current.remote, web = current.web, events = current.events) }
@@ -416,16 +418,33 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
     fun initialize(baseOnly: Boolean = false) = launchExclusive("initialize") {
-        val existing = if (File(paths.state, "installed.json").exists()) paths.metadata() else null
-        // 重新准备现有会话先修复原版，后续升级走单独的快照、隔离启动与切换流程。
-        val selected = initializationDshVersion(existing, DshVersions.installedVersions(paths.engines), DSH)
         ensureBase()
         configureMinimalUbuntu()
         val probe = launcher.run(paths.root, listOf("/bin/bash", "-c", "cat /etc/os-release; uname -m; printf 'LINUX_APP_OK\\n'"))
         check(probe.exitCode == 0 && probe.stdout.contains("LINUX_APP_OK")) { "App 内 Linux 启动失败 exit=${probe.exitCode}: ${probe.stderr}" }
-        if (baseOnly) { state.update { it.copy(stage = "Ubuntu 基础启动实验通过；尚未安装 Node.js 和 DSH", environment = EnvironmentState.ABSENT) }; return@launchExclusive }
+        if (baseOnly) {
+            components.refresh()
+            state.update { it.copy(stage = "Ubuntu 启动检查通过") }
+            return@launchExclusive
+        }
         ensureUbuntuTools()
         installNode()
+        phase("验证 Node.js、npm 与豆芽 Bridge", EnvironmentState.VERIFYING)
+        val result = diagnostics(baseOnly = true)
+        check(result.exitCode == 0) { "基础环境检查失败：${result.stderr.takeLast(1200)}" }
+        components.refresh()
+        check(components.baseReady() && requiredTools.value.passed)
+        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY,
+            stage = "基础环境已就绪", error = "", failure = null) }
+    }
+
+    /** 只有用户单独确认安装 DSH 才会访问它的发行清单或写入版本元数据。 */
+    fun installDsh() = launchExclusive("component-install-dsh") {
+        check(components.baseReady()) { "请先准备基础环境" }
+        check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复" }
+        val existing = if (File(paths.state, "installed.json").exists()) paths.metadata() else null
+        val selected = initializationDshVersion(existing, DshVersions.installedVersions(paths.engines), DSH)
+        if (!requiredTools.value.passed) ensureUbuntuTools()
         val latest = if (selected == null) {
             phase("获取官方 npm 最新版 DSH", EnvironmentState.CHECKING)
             OfficialDsh.latest()
@@ -441,7 +460,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         val ubuntuVersion=components.installedUbuntuVersion() ?: error("Ubuntu 镜像版本信息缺失")
         val nodeVersion=components.installedNodeVersion() ?: error("Node.js 版本信息缺失")
         paths.atomic("installed.json", JSONObject().put("ready", true).put("ubuntu", ubuntuVersion).put("node", nodeVersion).put("dsh", selectedDsh).toString())
-        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = ubuntuVersion, node = nodeVersion, dsh = selectedDsh, stage = "初始化完成，可在「账号与模型」中配置渠道", error = "", failure = null) }
+        components.refresh()
+        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = ubuntuVersion, node = nodeVersion, dsh = selectedDsh, stage = "DSH 已安装", error = "", failure = null) }
         start()
     }
     internal fun publishRequiredTools(missing: List<String>) {
@@ -455,7 +475,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(components.baseReady()) { "请先完成 Ubuntu 和 Node.js 安装" }
         val before = state.value.environment
         ensureUbuntuTools()
-        ensurePnpm()
+        if (components.state.value.dshInstalled) ensurePnpm()
         check(requiredTools.value.passed) { "基础工具检查尚未通过" }
         state.update { it.copy(stage="基础工具已检查，缺失项已补齐",environment=before,download=null,phasePercent=null) }
     }
@@ -547,7 +567,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
     fun slimUbuntu() = launchExclusive("ubuntu-cache") {
-        check(paths.metadata().optBoolean("ready") && File(paths.root,".base-verified").exists()) { "请先完成 Ubuntu 初始化" }
+        check(components.baseReady()) { "请先完成 Ubuntu 初始化" }
         phase("整理 Ubuntu 可重建安装缓存",EnvironmentState.VERIFYING)
         configureMinimalUbuntu()
         cleanUbuntuCache()
@@ -719,7 +739,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(it.exitCode == 0) { "${args.first()} 失败 exit=${it.exitCode}: ${it.stderr.takeLast(5000)}" }
     }
     fun backgroundProbe() = launchExclusive("background-probe") {
-        check(paths.metadata().optBoolean("ready")) { "请先完成环境初始化" }
+        check(components.baseReady()) { "请先完成环境初始化" }
         state.update { it.copy(health = HealthState.CHECKING, stage = "后台自检运行中：0/60", bytes = 0, total = -1) }
         File(paths.state,"background-diagnostics.json").delete()
         val workspace=File(paths.runtime,"background-workspace")
@@ -755,7 +775,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         event(detail)
                     })
             }, checkStopped = {
-                ensurePnpm()
+                if (components.state.value.dshInstalled) ensurePnpm()
                 state.update { it.copy(health = HealthState.CHECKING) }
                 val r = diagnostics(checkNetwork = true)
                 state.update { it.copy(health = if (r.exitCode == 0) HealthState.HEALTHY else HealthState.FAILED) }
@@ -798,26 +818,30 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             Confinement.UNKNOWN -> "命令沙箱能力尚未确认，可在运行检查中重试"
         })
     }
-    suspend fun diagnostics(checkNetwork: Boolean = false, engineVersion: String? = null): CommandResult {
+    suspend fun diagnostics(checkNetwork: Boolean = false, engineVersion: String? = null,
+                            baseOnly: Boolean = engineVersion == null && !components.state.value.dshInstalled): CommandResult {
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
+        // 以只编译不执行的方式验证 APK 内的桥和网关，避免读取工作目录或发起登录。
+        val bridge = if (baseOnly) AgentSetupRequest.bridgeProbe(context) else null
         val script = """
             set -e
             cat /etc/os-release
             uname -m
             node --version
             npm --version
-            pnpm --version
+            ${if (baseOnly) "python3 -I -m pip --version && gcc --version" else "pnpm --version"}
             git --version
             python3 --version
             node -e 'console.log(JSON.stringify({platform:process.platform,arch:process.arch,execPath:process.execPath,cwd:process.cwd()}));const fs=require("fs");fs.writeFileSync(".tanuki-probe","persistent-file");if(fs.readFileSync(".tanuki-probe","utf8")!=="persistent-file")process.exit(2);const r=require("child_process").spawnSync("/bin/sh",["-c","exit 17"]);console.log("child_exit="+r.status);if(r.status!==17)process.exit(3)'
             node --input-type=module -e "${'$'}2" "${'$'}1"
         """.trimIndent()
-        val engine = engineVersion ?: paths.metadata().optString("dsh", DSH)
-        require(engine.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))
+        val engine = if (baseOnly) "" else engineVersion ?: paths.metadata().optString("dsh", DSH)
+        require(baseOnly || engine.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))
         val isolated=File(paths.runtime,"diagnostics-data")
         val result = runRuntimeDiagnostics(
             local = {
-                launcher.run(paths.root, listOf("/bin/bash", "-c", script, "diagnostics", "/opt/engines/$engine/node_modules/@deepseek-ai/dsh/lib/bin.js", sandboxProbeProgram),
+                launcher.run(paths.root, listOf("/bin/bash", "-c", script, "diagnostics",
+                    if (baseOnly) "" else "/opt/engines/$engine/node_modules/@deepseek-ai/dsh/lib/bin.js", bridge ?: sandboxProbeProgram),
                     home=File(isolated,"home"),dshHome=File(isolated,"dsh"),workspace=File(isolated,"workspace"))
             },
             network = if (checkNetwork) suspend {
@@ -901,7 +925,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     private fun earlyConditions(enabled: Boolean): EarlyRuntimeStart.Conditions {
         val snapshot = state.value
         return EarlyRuntimeStart.conditionsFrom(
-            enabled = enabled,
+            enabled = enabled && components.state.value.dshInstalled,
             snapshot = snapshot,
             runtimeOperationActive = job?.isActive == true || serverJob?.isActive == true,
             independentOperationActive = externalBusyActive(),
@@ -1021,7 +1045,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             }
             return
         }
-        if (!initialization.succeeded) return
+        if (!initialization.succeeded || !components.state.value.dshInstalled) return
         withStartAdmission(this, generation, { runtimeGeneration }, { stopping }) {
             // 服务端收到 START_EARLY 时重新校验，避免请求后环境变化或已被安装/手动启动占用。
             if (early && !EarlyRuntimeStart.shouldStart(earlyConditions(

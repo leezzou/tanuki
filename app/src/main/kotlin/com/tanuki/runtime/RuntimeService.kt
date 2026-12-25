@@ -58,7 +58,9 @@ class RuntimeService : Service() {
     private fun notification(text: String, snapshot: Snapshot = manager.state.value,
         transfers: List<FileTransferProgress> = manager.fileTransfers.state.value,
         apk: com.tanuki.update.AppUpdateState = appUpdates.state.value): Notification {
-        val content = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val target = Intent(this, MainActivity::class.java)
+        if (apk.busy && !snapshot.operationActive) target.action = com.tanuki.update.UpdateNotifier.OPEN_APP_UPDATE
+        val content = PendingIntent.getActivity(this, 0, target, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1, Intent(this, RuntimeService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val active = snapshot.operationActive || apk.busy || transfers.isNotEmpty()
         val first = transfers.firstOrNull()
@@ -87,6 +89,7 @@ class RuntimeService : Service() {
         lastStartId=startId
         when (intent?.action) {
             "INIT" -> manager.initialize()
+            "DSH_INSTALL" -> manager.installDsh()
             "BASE" -> manager.initialize(true)
             "START", "START_EARLY" -> {
                 if (intent.hasExtra(START_REQUEST_GENERATION)) {

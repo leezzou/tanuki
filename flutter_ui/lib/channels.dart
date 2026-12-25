@@ -1,6 +1,19 @@
 part of 'main.dart';
 
 // 入口、渠道分配与当前会话共用同一份可见范围。宿主仍会独立校验每次变更。
+List<Wire> _agentOptions(Wire data, String program) =>
+    records(data['profiles']).where((p) {
+      if (!_canChoose(p, program)) return false;
+      final kind = p['provider'];
+      if (!(((data['compatible'] as Map? ?? {})[kind] as List?)?.contains(
+            program,
+          ) ??
+          false))
+        return false;
+      return p['shared'] == true ||
+          _supportsEndpoint(program, kind, p['baseUrl'] as String? ?? '');
+    }).toList();
+
 List<String> _channelModels(Wire row) {
   final models = row['models'];
   if (models is List) return models.whereType<String>().toList();
@@ -36,7 +49,8 @@ String _choiceFor(Wire row, String program) {
   return ids.contains(fallback) ? fallback : ids.firstOrNull ?? '';
 }
 
-String _channelRoute(Wire row) => row['account'] == true && !_isPlan(row)
+String _channelRoute(Wire row) =>
+    row['account'] == true && !_isPlan(row) && !_isDeepSeek(row)
     ? row['provider'] as String
     : 'douya-${row['id']}';
 

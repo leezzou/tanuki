@@ -42,6 +42,7 @@ class _AccountsState extends State<_Accounts> {
   _AccountView? _view;
   Wire? data;
   Wire _planState = const {};
+  Wire _deepSeekState = const {};
   int _request = 0;
   String? error;
   bool working = false;
@@ -79,7 +80,11 @@ class _AccountsState extends State<_Accounts> {
           data = result;
           final plan = result['planState'];
           _planState = plan is Map ? Wire.from(plan) : const {};
-          if (_planState['welcome'] == true || _pendingPlan(_planState)) {
+          final deepSeek = result['deepSeekState'];
+          _deepSeekState = deepSeek is Map ? Wire.from(deepSeek) : const {};
+          if (_planState['welcome'] == true ||
+              _pendingPlan(_planState) ||
+              _pendingPlan(_deepSeekState)) {
             _view = _AccountView.signIn;
           }
           error = null;
@@ -240,7 +245,11 @@ class _AccountsState extends State<_Accounts> {
       final enabled = data != null && !working;
       final theme = Theme.of(context);
       final current = chat.text('currentModel');
-      final target = chat.text('agent').isEmpty ? 'DSH' : chat.text('agent');
+      final target = !chat.has('cli') && !remote && !_dshInstalled(chat)
+          ? '按 Agent 分配'
+          : chat.text('agent').isEmpty
+          ? 'DSH'
+          : chat.text('agent');
       return StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
@@ -417,10 +426,15 @@ class _AccountsState extends State<_Accounts> {
                                         value: 'scope',
                                         child: Text('可见范围'),
                                       ),
-                                    if (_isPlan(row) && !remote)
-                                      const PopupMenuItem(
+                                    if ((_isPlan(row) || _isDeepSeek(row)) &&
+                                        !remote)
+                                      PopupMenuItem(
                                         value: 'plan',
-                                        child: Text('管理 ChatGPT 账号'),
+                                        child: Text(
+                                          _isDeepSeek(row)
+                                              ? '管理 DeepSeek 账号'
+                                              : '管理 ChatGPT 账号',
+                                        ),
                                       ),
                                     if (row['account'] != true) ...[
                                       const PopupMenuItem(
@@ -464,46 +478,81 @@ class _AccountsState extends State<_Accounts> {
                       ((data != null && view == _AccountView.signIn) ||
                           error != null))
                     _HubGroup('', [
-                      _DeepSeekLogin(
+                      for (final row in rows.where(
+                        (r) =>
+                            r['provider'] == 'deepseek-account' &&
+                            r['signedIn'] == true,
+                      ))
+                        _HubRow(
+                          Icons.account_circle_outlined,
+                          '已登录 DeepSeek',
+                          () async {
+                            final target = chat.has('cli')
+                                ? chat.text('program')
+                                : 'DSH';
+                            if (!_canChoose(row, target)) return _access(row);
+                            await showModelPicker(
+                              context,
+                              chat,
+                              profileId: row['id'] as String,
+                            );
+                            if (mounted) await _load();
+                          },
+                          detail:
+                              '来自本机 DSH · ${_channelModels(row).length} 个模型',
+                        ),
+                      _AccountControls(
                         chat,
-                        online,
-                        _chooseModel,
+                        rows.where(_isDeepSeek).toList(),
+                        _deepSeekState,
                         _load,
-                        key: ValueKey(online),
+                        (row) => _access(row),
+                        deepSeek: true,
                       ),
                       if (data != null)
-                        _PlanControls(
+                        _AccountControls(
                           chat,
                           rows.where(_isPlan).toList(),
                           _planState,
                           _load,
                           (row) => _access(row),
                         ),
-                      _HubRow(
-                        Icons.account_circle_outlined,
-                        '仅登录 Codex',
-                        () => showCodexLogin(context, chat),
-                        detail: switch (chat.text('codexLogin')) {
-                          'pending' => '正在等待授权',
-                          'success' => '已登录 ChatGPT',
-                          _ => '使用官方 CLI 设备码',
-                        },
-                      ),
-                      if (!_agentReady(chat))
-                        _HubRow(
-                          Icons.login_rounded,
-                          '其他 CLI 登录',
-                          () => _pushHub(context, _RuntimePage(chat)),
-                          detail: '先准备本机环境',
-                        )
-                      else
-                        for (final (id, label, _, _) in _agentPrograms)
-                          if (id != 'CODEX' && id != 'CUSTOM')
+                    ]),
+                  if (!remote && data != null && view == _AccountView.signIn)
+                    _HubGroup('', [
+                      ExpansionTile(
+                        shape: const Border(),
+                        collapsedShape: const Border(),
+                        leading: const Icon(Icons.terminal_rounded),
+                        title: const Text('CLI 专用登录'),
+                        children: [
+                          _HubRow(
+                            Icons.account_circle_outlined,
+                            '仅登录 Codex',
+                            () => showCodexLogin(context, chat),
+                            detail: switch (chat.text('codexLogin')) {
+                              'pending' => '正在等待授权',
+                              'success' => '已登录 ChatGPT',
+                              _ => '使用官方 CLI 设备码',
+                            },
+                          ),
+                          if (!_agentReady(chat))
                             _HubRow(
-                              _agentGlyph(id),
-                              '登录 $label',
-                              () => _officialLogin(context, chat, id),
-                            ),
+                              Icons.login_rounded,
+                              '其他 CLI 登录',
+                              () => _pushHub(context, _RuntimePage(chat)),
+                              detail: '先准备本机环境',
+                            )
+                          else
+                            for (final (id, label, _, _) in _agentPrograms)
+                              if (id != 'CODEX' && id != 'CUSTOM')
+                                _HubRow(
+                                  _agentGlyph(id),
+                                  '登录 $label',
+                                  () => _officialLogin(context, chat, id),
+                                ),
+                        ],
+                      ),
                     ]),
                 ],
               ),
@@ -513,140 +562,6 @@ class _AccountsState extends State<_Accounts> {
       );
     },
   );
-}
-
-class _DeepSeekLogin extends StatefulWidget {
-  const _DeepSeekLogin(
-    this.chat,
-    this.online,
-    this.chooseModel,
-    this.reload, {
-    super.key,
-  });
-  final Future<void> Function() reload;
-  final VoidCallback chooseModel;
-  final ChatModel chat;
-  final bool online;
-
-  @override
-  State<_DeepSeekLogin> createState() => _DeepSeekLoginState();
-}
-
-class _DeepSeekLoginState extends State<_DeepSeekLogin>
-    with WidgetsBindingObserver {
-  String status = 'ready';
-  String? issue;
-  int? modelCount;
-  bool canCancel = false;
-  bool busy = false;
-  Timer? poll;
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    if (widget.online) _request('hubAccountState');
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && widget.online) {
-      _request('hubAccountState');
-    }
-  }
-
-  Future<void> _request(String method) async {
-    if (busy || !mounted || widget.chat.has('remote')) return;
-    poll?.cancel();
-    busy = true;
-    if (method != 'hubAccountState') setState(() => status = 'opening');
-    try {
-      final response = await widget.chat.query(method);
-      if (!mounted) return;
-      final next = response is Map ? response['status'] as String? : null;
-      final previous = status;
-      setState(() {
-        issue = response is Map ? response['modelIssue'] as String? : null;
-        modelCount = response is Map ? response['modelCount'] as int? : null;
-        status = next ?? 'ready';
-        canCancel = response is Map && response['canCancel'] == true;
-      });
-      if (status == 'signedIn' &&
-          modelCount != null &&
-          (previous != 'ready' || issue?.isNotEmpty == true)) {
-        await widget.reload();
-      }
-      if (status == 'pending' && mounted) {
-        poll = Timer(
-          const Duration(seconds: 2),
-          () => _request('hubAccountState'),
-        );
-      }
-    } on PlatformException {
-      if (mounted) setState(() => status = 'failed');
-    } finally {
-      busy = false;
-    }
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    poll?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final chat = widget.chat;
-    final signedIn = status == 'signedIn';
-    final waiting = status == 'pending';
-    return _HubRow(
-      Icons.person_outline_rounded,
-      signedIn ? '已登录 DeepSeek' : '登录 DeepSeek',
-      status == 'opening' ||
-              (waiting && !canCancel) ||
-              (!widget.online && chat.has('busy'))
-          ? null
-          : () {
-              if (!widget.online) {
-                Navigator.of(context).popUntil((route) => route.isFirst);
-                chat.action('start');
-              } else if (signedIn && issue?.isNotEmpty == true) {
-                _request('hubAccountState');
-              } else if (signedIn && chat.has('cli')) {
-                Navigator.of(context).popUntil((route) => route.isFirst);
-                chat.action('agent', {'program': 'DSH'});
-              } else if (signedIn) {
-                widget.chooseModel();
-              } else {
-                _request(waiting ? 'hubAccountCancel' : 'hubAccountStart');
-              }
-            },
-      detail: !widget.online
-          ? (chat.has('installed') ? '先启动本机 DSH' : '先准备本机环境')
-          : switch (status) {
-              'opening' => '正在连接本机 DSH',
-              'pending' => canCancel ? '等待授权，点此取消' : '请在原窗口中完成授权',
-              'signedIn' =>
-                issue?.isNotEmpty == true
-                    ? '$issue · 点此刷新'
-                    : chat.has('cli')
-                    ? '切换到 DSH'
-                    : modelCount != null
-                    ? '$modelCount 个模型 · 选择模型'
-                    : '选择 DSH 模型',
-              'failed' => '未完成登录，点此重试',
-              _ => '在豆芽内授权本机 DSH',
-            },
-      end: signedIn
-          ? IconButton(
-              tooltip: '刷新账号模型',
-              onPressed: () => _request('hubAccountState'),
-              icon: const Icon(Icons.refresh_rounded),
-            )
-          : null,
-    );
-  }
 }
 
 class _ProfileEditor extends StatefulWidget {
@@ -719,10 +634,12 @@ class _ProfileEditorState extends State<_ProfileEditor>
   bool clear = false, working = false;
   late bool useDsh =
       widget.target == null &&
+      _dshInstalled(widget.chat) &&
       !widget.chat.has('cli') &&
       !widget.chat.has('remote') &&
       (widget.profile == null || widget.profile?['linked'] == true);
   bool get canDsh =>
+      (_dshInstalled(widget.chat) || widget.profile?['linked'] == true) &&
       !widget.chat.has('remote') &&
       !widget.chat.has('cli') &&
       (widget.profile == null || _canChoose(widget.profile!, 'DSH'));
@@ -1501,6 +1418,82 @@ class _ModelPickerState extends State<_ModelPicker> {
   bool get cli => chat.has('cli');
   bool get remote => chat.has('remote');
   bool get online => chat.has('online');
+  bool get independent => !cli && !remote && !_dshInstalled(chat);
+
+  List<String> _clients(Wire row) {
+    final compatible = (data?['compatible'] as Map?)?[row['provider']];
+    if (compatible is! List ||
+        row['shared'] != true ||
+        row['provider'] == 'deepseek-account')
+      return [];
+    return compatible
+        .whereType<String>()
+        .where((id) => _canChoose(row, id))
+        .toList();
+  }
+
+  List<String> _modelsFor(Wire row) => [
+    ...{for (final name in _clients(row)) ..._scopeModels(row, name)},
+  ];
+
+  Future<void> _assign(Wire row) async {
+    final scope = chat.text('agentScope');
+    final source = chat.id;
+    final model = row['model'] as String;
+    final clients = _clients(
+      row,
+    ).where((id) => _scopeModels(row, id).contains(model));
+    final name = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      sheetAnimationStyle: panelMotion(context),
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * .76,
+      ),
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        children: [
+          ListTile(
+            title: Text(
+              '用于哪个 Agent？',
+              style: Theme.of(ctx).textTheme.titleLarge,
+            ),
+            subtitle: Text("${row['name']} · ${_channelLabel(row, model)}"),
+          ),
+          for (final (id, title, _, _) in _agentPrograms)
+            if (clients.contains(id))
+              ListTile(
+                leading: _AgentMark(id),
+                title: Text(title),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.pop(ctx, id),
+              ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        name == null ||
+        !independent ||
+        chat.id != source ||
+        scope != chat.text('agentScope'))
+      return;
+    setState(() => working = true);
+    final ok = await chat.tryAction('hubBindAgent', {
+      'program': name,
+      'profileId': row['id'],
+      'model': model,
+      'scope': scope,
+      'revision': row['revision'],
+    });
+    if (!mounted) return;
+    setState(() => working = false);
+    if (ok) {
+      Navigator.pop(context);
+      chat.confirmed('${_sourceName(name)} 将使用 ${_channelLabel(row, model)}');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -1541,6 +1534,13 @@ class _ModelPickerState extends State<_ModelPicker> {
           })
           .map((row) => row['id'])
           .toSet();
+      if (independent) {
+        setState(() {
+          data = {...channels, 'hasProfiles': saved.isNotEmpty};
+          problem = null;
+        });
+        return;
+      }
       List<Wire> plans = [];
       var other = saved.where((row) => !_isPlan(row)).toList();
       void publish() {
@@ -1620,6 +1620,7 @@ class _ModelPickerState extends State<_ModelPicker> {
   bool _compatible(Wire row) {
     final program = cli ? chat.text('program') : 'DSH';
     if (widget.profileId != null && widget.profileId != row['id']) return false;
+    if (independent) return _clients(row).isNotEmpty;
     if (!_canChoose(row, program)) return false;
     if (!cli)
       return row['account'] == true ||
@@ -1639,6 +1640,13 @@ class _ModelPickerState extends State<_ModelPicker> {
   Future<void> _more(Wire row) async {
     if (working) return;
     final source = chat.id;
+    if (independent) {
+      final id = await _selectSavedModel(context, _modelsFor(row), row, '选择模型');
+      if (id != null && mounted && independent && source == chat.id) {
+        await _assign({...row, 'model': id});
+      }
+      return;
+    }
     setState(() => working = true);
     List<String> models;
     try {
@@ -1673,6 +1681,10 @@ class _ModelPickerState extends State<_ModelPicker> {
   Future<void> _choose(Wire row, {bool saved = false, String? model}) async {
     if (working) return;
     final source = chat.id;
+    if (independent) {
+      if (saved) await _assign(row);
+      return;
+    }
     final deferDsh = !cli && saved && !online;
     String? effort;
     final levels = records(row['efforts']);
@@ -1791,8 +1803,11 @@ class _ModelPickerState extends State<_ModelPicker> {
         final managed = row['shared'] == true;
         final list = <Wire>[];
         for (final model in {
-          preferred,
-          if (managed) ..._scopeModels(row, program),
+          if (!independent) preferred,
+          if (independent)
+            ..._modelsFor(row)
+          else if (managed)
+            ..._scopeModels(row, program),
         }) {
           if (model.isEmpty) continue;
           final item = <String, dynamic>{
@@ -1984,7 +1999,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                                         : () => _more(row),
                                     child: Text(
                                       row['shared'] == true
-                                          ? '全部 ${_scopeModels(row, program).length} 个'
+                                          ? '全部 ${independent ? _modelsFor(row).length : _scopeModels(row, program).length} 个'
                                           : saved.length > 1
                                           ? '更多模型'
                                           : '获取更多模型',
@@ -2090,7 +2105,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                         ),
                     ]),
                   if (cli && remote) const Text('远程 CLI 使用目标主机的模型配置。'),
-                  if (!cli && !online)
+                  if (!cli && !online && !independent)
                     _HubGroup('DSH', [
                       _HubRow(
                         Icons.play_circle_outline_rounded,

@@ -1,6 +1,8 @@
 package com.tanuki.update
 
 import android.content.Context
+import android.os.Build
+import kotlinx.coroutines.async
 import com.tanuki.BuildConfig
 import com.tanuki.runtime.Paths
 import kotlinx.coroutines.CancellationException
@@ -28,7 +30,9 @@ internal object UpdateCheckHttp {
         allowedHosts: Set<String>,
         maxBytes: Int,
         followRedirects: Boolean,
-        userAgent: String
+        userAgent: String,
+        deadline: Long? = null,
+        onAddress: (String) -> Unit = {}
     ): String {
         var url = URL(initial)
         val attempts = if (followRedirects) 6 else 1
@@ -38,12 +42,13 @@ internal object UpdateCheckHttp {
                 uri.scheme == "https" && uri.host in allowedHosts && uri.port in setOf(-1, 443) &&
                     uri.rawUserInfo == null && uri.rawFragment == null
             ) { "更新元数据地址不可信" }
+            onAddress(url.toString())
             val connection = url.openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = false
-                connection.connectTimeout = BackgroundUpdateChecks.CONNECT_TIMEOUT_MS
-                connection.readTimeout = BackgroundUpdateChecks.READ_TIMEOUT_MS
-                connection.setRequestProperty("Accept", "application/json")
+                connection.connectTimeout = if (deadline == null) BackgroundUpdateChecks.CONNECT_TIMEOUT_MS else remaining(deadline)
+                connection.readTimeout = if (deadline == null) BackgroundUpdateChecks.READ_TIMEOUT_MS else remaining(deadline)
+                connection.setRequestProperty("Accept", if (deadline == null) "application/json" else "application/atom+xml, application/json")
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 connection.setRequestProperty("User-Agent", userAgent)
                 val code = connection.responseCode
@@ -53,10 +58,10 @@ internal object UpdateCheckHttp {
                     url = URL(url, location)
                     return@repeat
                 }
-                require(code == 200) { "更新元数据 HTTP $code" }
+                if (code != 200) throw UpdateHttpError(code)
                 val length = connection.contentLengthLong
                 require(length <= 0L || length <= maxBytes) { "更新元数据超过大小限制" }
-                return connection.inputStream.use { it.readLimited(maxBytes) }.toString(Charsets.UTF_8)
+                return connection.inputStream.use { it.readLimited(maxBytes,deadline) }.toString(Charsets.UTF_8)
             } finally {
                 connection.disconnect()
             }
@@ -64,10 +69,17 @@ internal object UpdateCheckHttp {
         error("更新元数据重定向过多")
     }
 
-    private fun InputStream.readLimited(limit: Int): ByteArray {
+    private fun remaining(deadline: Long): Int {
+        val remaining = (deadline - System.nanoTime()) / 1_000_000L
+        if (remaining <= 0) throw java.net.SocketTimeoutException()
+        return remaining.coerceAtMost(4_000L).toInt()
+    }
+
+    private fun InputStream.readLimited(limit: Int, deadline: Long?): ByteArray {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(65536)
         while (true) {
+            if (deadline != null) remaining(deadline)
             val read = read(buffer)
             if (read < 0) break
             require(out.size() + read <= limit) { "更新元数据超过大小限制" }
@@ -77,90 +89,73 @@ internal object UpdateCheckHttp {
     }
 }
 
-/**
- * Tanuki APK 的后台检查入口。
- *
- * 只读取 GitHub Release 的 app-update.json 并写入 state/apk-update-check.json；
- * 不触碰 ApplicationUpdateManager 的下载/安装状态，也不自动下载或安装。
- */
+/** 手动、前台和定时检查共用请求和快照，只有用户点击下载才交给安装管理器。 */
 class ApkUpdateCheckRepository(private val context: Context, private val paths: Paths) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Mutex()
-    private val mutable = MutableStateFlow(
-        BackgroundUpdateChecks.rebaseApkSnapshot(
-            saved = BackgroundUpdateChecks.decodeApk(paths.read(FILE_NAME)),
-            installedVersion = BuildConfig.VERSION_NAME,
-            installedCode = BuildConfig.VERSION_CODE.toLong()
-        )
-    )
+    private val refresh = ApkRefresh(scope)
+    private val mutable = MutableStateFlow(ApkUpdateCheckState())
     val state: StateFlow<ApkUpdateCheckState> = mutable.asStateFlow()
-    private var job: Job? = null
-
-    /** 界面触发的非阻塞检查；已有请求进行中时直接复用，不排队第二次请求。 */
-    fun startCheck(force: Boolean = false) {
-        if (job?.isActive == true) return
-        job = scope.launch { checkNow(force) }
-    }
-
-    suspend fun checkNow(force: Boolean = false): ApkUpdateCheckState = gate.withLock {
-        val now = System.currentTimeMillis()
-        val previous = mutable.value
-        if (!BackgroundUpdateChecks.shouldQuery(now, previous.lastCheckedAt, force)) return@withLock previous
-        mutable.value = previous.copy(status = UpdateCheckStatus.CHECKING)
-        val installedVersion = BuildConfig.VERSION_NAME
-        val installedCode = BuildConfig.VERSION_CODE.toLong()
-        val result = try {
-            withContext(Dispatchers.IO) {
-                val raw = UpdateCheckHttp.fetch(
-                    initial = "https://github.com/${AppUpdatePolicy.REPOSITORY}/releases/latest/download/app-update.json",
-                    allowedHosts = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"),
-                    maxBytes = BackgroundUpdateChecks.MAX_APK_METADATA_BYTES,
-                    followRedirects = true,
-                    userAgent = "Tanuki-Update-Check/${BuildConfig.VERSION_NAME}"
-                )
-                BackgroundUpdateChecks.evaluateApk(
-                    manifest = raw,
-                    installedPackage = context.packageName,
-                    installedVersion = installedVersion,
-                    installedCode = installedCode,
-                    now = System.currentTimeMillis(),
-                    previous = previous
-                )
-            }
-        } catch (cancelled: CancellationException) {
-            mutable.value = previous
-            throw cancelled
-        } catch (error: Throwable) {
-            BackgroundUpdateChecks.apkFailure(
-                previous = previous,
-                installedVersion = installedVersion,
-                installedCode = installedCode,
-                now = System.currentTimeMillis(),
-                error = error.message ?: "GitHub 发布页不可用"
-            )
+    private val restored = scope.async {
+        runCatching {
+            val previous = BackgroundUpdateChecks.decodeApk(paths.read(FILE_NAME))
+            mutable.value = ApkReleaseLookup.restore(previous,installedIdentity(context),Build.VERSION.SDK_INT)
         }
-        mutable.value = result
-        persist(result)
-        result
     }
 
-    /**
-     * 手动检查已经拿到候选时同步后台快照，避免同一张卡片出现两套相反结论。
-     * 只接受不早于现有后台快照的检查；开始时间更早的旧结果（Activity 回放或慢请求）被丢弃。
-     */
-    suspend fun recordManual(candidate: AppUpdateAsset?, startedAt: Long) = gate.withLock {
-        val installedVersion = BuildConfig.VERSION_NAME
-        val installedCode = BuildConfig.VERSION_CODE.toLong()
-        val updated = BackgroundUpdateChecks.applyManualApk(
-            candidateVersion = candidate?.versionName,
-            candidateCode = candidate?.versionCode,
-            startedAt = startedAt,
-            previous = mutable.value,
-            installedVersion = installedVersion,
-            installedCode = installedCode
-        )
-        mutable.value = updated
-        persist(updated)
+    fun startCheck(force: Boolean = false) {
+        scope.launch { checkNow(force) }
+    }
+
+    suspend fun checkNow(force: Boolean = false): ApkUpdateCheckState {
+        restored.await()
+        return refresh.run {
+            gate.withLock {
+                val previous = mutable.value
+                if (!ApkReleaseLookup.due(previous,System.currentTimeMillis(),force)) return@withLock previous
+                mutable.value = previous.copy(status = UpdateCheckStatus.CHECKING)
+                val result = try {
+                    val identity = installedIdentity(context)
+                    val deadline = System.nanoTime() + 9_000_000_000L
+                    val preview = context.packageName.endsWith(".workspacecheck") || BuildConfig.DEBUG
+                    val candidate = ApkReleaseLookup.lookup(identity,Build.VERSION.SDK_INT,preview) { url ->
+                        var tag: String? = null
+                        val body = UpdateCheckHttp.fetch(
+                            initial = url,
+                            allowedHosts = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"),
+                            maxBytes = BackgroundUpdateChecks.MAX_APK_METADATA_BYTES,
+                            followRedirects = true,
+                            userAgent = "Douya-Update/${BuildConfig.VERSION_NAME}",
+                            deadline = deadline,
+                            onAddress = { address -> AppReleaseManifest.manifestTag(address)?.let { tag = it } }
+                        )
+                        ReleaseDocument(body,tag)
+                    }
+                    ApkReleaseLookup.success(identity,candidate,System.currentTimeMillis(),previous)
+                } catch (cancelled: CancellationException) {
+                    mutable.value = previous
+                    throw cancelled
+                } catch (_: NoAppRelease) {
+                    ApkUpdateCheckState(
+                        status = UpdateCheckStatus.SUCCEEDED, installedVersion = BuildConfig.VERSION_NAME,
+                        installedCode = BuildConfig.VERSION_CODE.toLong(), noRelease = true,
+                        lastCheckedAt = System.currentTimeMillis()
+                    )
+                } catch (error: Exception) {
+                    val message = when (error) {
+                        is java.net.SocketTimeoutException -> "连接超时，请重试"
+                        is java.io.IOException -> "暂时无法连接更新服务"
+                        is UpdateHttpError -> "更新服务暂不可用"
+                        else -> "未能验证发布信息"
+                    }
+                    BackgroundUpdateChecks.apkFailure(previous, BuildConfig.VERSION_NAME,
+                        BuildConfig.VERSION_CODE.toLong(), System.currentTimeMillis(), message)
+                }
+                mutable.value = result
+                persist(result)
+                result
+            }
+        }
     }
 
     /** 同一版本只允许后台通知一次；持久化后进程重启也不会重复提示。 */
@@ -220,9 +215,17 @@ class DshUpdateCheckRepository(private val paths: Paths) {
     suspend fun checkNow(force: Boolean = false): DshUpdateCheckState = gate.withLock {
         val now = System.currentTimeMillis()
         val previous = mutable.value
+        val installedVersion = installedVersion()
+        if (installedVersion.isEmpty()) {
+            val inactive = BackgroundUpdateChecks.rebaseDshSnapshot(previous, installedVersion)
+            if (inactive != previous) {
+                mutable.value = inactive
+                persist(inactive)
+            }
+            return@withLock inactive
+        }
         if (!BackgroundUpdateChecks.shouldQuery(now, previous.lastCheckedAt, force)) return@withLock previous
         mutable.value = previous.copy(status = UpdateCheckStatus.CHECKING)
-        val installedVersion = installedVersion()
         val result = try {
             withContext(Dispatchers.IO) {
                 BackgroundUpdateChecks.evaluateDsh(installedVersion, System.currentTimeMillis(), previous) { registry ->

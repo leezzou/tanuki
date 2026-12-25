@@ -35,7 +35,9 @@ internal class PlanBroker(
     private val second: () -> Long = { System.currentTimeMillis() / 1000L },
     private val retry: suspend (Long) -> Unit = { delay(it) },
     private val changed: () -> Unit = {},
+    deepSeekApi: DeepSeekApi = OfficialDeepSeekApi,
 ) {
+    val deepSeek = DeepSeekBroker(vault, deepSeekApi, changed)
     private val profiles = AccountProfiles(vault)
     private val locks = ConcurrentHashMap<String, Mutex>()
 
@@ -287,6 +289,7 @@ internal class PlanBroker(
         output: OutputStream,
     ) =
         withContext(Dispatchers.IO) {
+            if (validDeepSeekId(choice.id)) return@withContext deepSeek.stream(choice,data,started,output)
             val checked = planRequest(choice.model, data)
             val session =
                 lock(choice.id).withLock {
@@ -308,11 +311,11 @@ internal class PlanBroker(
         withContext(agentStorageIo) {
             profiles
                 .list()
-                .filter { it["provider"] == PLAN_PROVIDER }
+                .filter { it["provider"] == PLAN_PROVIDER || it["provider"] == DEEPSEEK_PROVIDER }
                 .mapNotNull { entry ->
                     val row = profiles.get(entry["id"] as String)
                     if (
-                        !row.isPlan() ||
+                        !row.isHosted() ||
                             !row.optBoolean("signedIn") ||
                             !ChannelAccess.allowed(row, ChannelAccess.DSH)
                     ) {

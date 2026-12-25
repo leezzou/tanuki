@@ -29,7 +29,7 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
     var step by rememberSaveable { mutableIntStateOf(complete.indexOfFirst { !it }.takeIf { it>=0 } ?: 3) }
     var showSteps by rememberSaveable { mutableStateOf(false) }
     var showPermissions by rememberSaveable { mutableStateOf(false) }
-    val ready=complete.all { it } && s.environment==EnvironmentState.READY
+    val ready=complete.take(3).all { it } && s.environment==EnvironmentState.READY
     if (!showSteps) {
         val journey = rememberSetupJourney(s, comp, model.tools)
         val report = model.onboarding?.device?.let { com.tanuki.onboarding.OnboardingEnvironment.evaluate(it) }
@@ -103,7 +103,7 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
     }
     SetupGuide(steps,step,onStep={step=it},busy=s.setupBusy,
         isReady=ready,
-        onOpenDsh={if(s.service!=ServiceState.RUNNING)c.command("START");openDsh()}) {
+        onOpenDsh={if(comp.dshInstalled && s.service!=ServiceState.RUNNING)c.command("START");openDsh()}) {
         if(s.service==ServiceState.RUNNING)SetupCaption("请先停止助手再安装或更换组件；停止会中断当前任务。")
         if(prerequisite!=null)SetupPanel {
             Text("先完成 ${steps[prerequisite].title}",style=MaterialTheme.typography.titleMedium)

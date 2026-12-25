@@ -18,6 +18,7 @@ import com.tanuki.MainActivity
  * 不弹出错误、不阻塞检查，也不触发下载或安装。
  */
 object UpdateNotifier {
+    const val OPEN_APP_UPDATE = "com.tanuki.action.OPEN_APP_UPDATE"
     const val CHANNEL_ID = "updates"
     const val APK_NOTIFICATION_ID = 3
     const val DSH_NOTIFICATION_ID = 4
@@ -36,7 +37,7 @@ object UpdateNotifier {
             context = context,
             id = APK_NOTIFICATION_ID,
             title = "豆芽有可用更新",
-            text = "发现 $version，请到设置的“引擎与更新 → 应用更新”查看；由你选择下载和安装。"
+            text = "豆芽 $version 已发布，点此查看更新"
         )
     }
 
@@ -60,7 +61,8 @@ object UpdateNotifier {
             context,
             id,
             Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                .apply { if (id == APK_NOTIFICATION_ID) action = OPEN_APP_UPDATE }
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification = Notification.Builder(context, CHANNEL_ID)

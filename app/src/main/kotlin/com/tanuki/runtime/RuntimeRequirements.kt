@@ -4,7 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.update
 
-// 固定白名单的轻量 DSH 开发工具；仅补缺失项，不安装服务端/桌面或后台守护进程。
+// 固定白名单的 Linux 开发工具；仅补缺失项，不安装服务端/桌面或后台守护进程。
 // 调用方持有 manager.mutation；Node/pnpm 探测由外部既有管线负责，此处不涉及。
 internal class RuntimeRequirements(private val manager: RuntimeManager) {
     private val ids = packages
@@ -19,6 +19,9 @@ internal class RuntimeRequirements(private val manager: RuntimeManager) {
             /usr/bin/curl -q --version >/dev/null 2>&1 || echo curl
             /usr/bin/python3 -I -c 'import ssl; import sys' >/dev/null 2>&1 || echo python3
             /usr/bin/python3 -I -c 'import venv, ensurepip; ensurepip.version()' >/dev/null 2>&1 || echo python3-venv
+            /usr/bin/python3 -I -m pip --version >/dev/null 2>&1 || echo python3-pip
+            /usr/bin/gcc --version >/dev/null 2>&1 && /usr/bin/g++ --version >/dev/null 2>&1 &&
+              [ -e /usr/include/stdio.h ] || echo build-essential
             /usr/bin/ssh -V >/dev/null 2>&1 || echo openssh-client
             /usr/bin/openssl version >/dev/null 2>&1 || echo openssl
             /usr/bin/rg --version >/dev/null 2>&1 || echo ripgrep
@@ -53,18 +56,20 @@ internal class RuntimeRequirements(private val manager: RuntimeManager) {
         manager.configureMinimalUbuntu()
         manager.phase("补齐必要组件：" + missing.joinToString("、"), EnvironmentState.INSTALLING)
         val configure = manager.launcher.run(manager.paths.root, listOf("/usr/bin/dpkg", "--configure", "-a"), 600000)
-        val onStatus: (String) -> Unit = { line ->
-            aptProgress(line)?.let { progress ->
-                manager.state.update { it.copy(stage=progress.first,phasePercent=progress.second,download=null) }
+        fun report(line: String, stage: String? = null) {
+            aptProgress(line)?.let { (label, value) ->
+                manager.state.update { it.copy(stage = stage ?: label, phasePercent = value, download = null) }
             }
         }
+        val onStatus: (String) -> Unit = { report(it) }
         if (configure.exitCode != 0) {
             val repair=manager.launcher.run(manager.paths.root, listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2", "install", "--fix-broken", "-y"), 600000,onLine=onStatus)
             check(repair.exitCode==0) { "依赖配置修复失败："+Redact.text(repair.stderr).takeLast(1200) }
             val retried=manager.launcher.run(manager.paths.root, listOf("/usr/bin/dpkg", "--configure", "-a"), 600000)
             check(retried.exitCode == 0) { "dpkg 配置修复失败：" + Redact.text(retried.stderr).takeLast(1200) }
         }
-        check(manager.launcher.run(manager.paths.root, listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2", "update"), 900000,onLine=onStatus).exitCode == 0) { "apt update 失败，已保留原环境" }
+        check(manager.launcher.run(manager.paths.root, listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2", "update"), 900000,
+            onLine = { report(it, "更新软件包目录") }).exitCode == 0) { "apt update 失败，已保留原环境" }
         val pkgs = missing.joinToString(" ")
         val install = manager.launcher.run(
             manager.paths.root,
@@ -78,8 +83,8 @@ internal class RuntimeRequirements(private val manager: RuntimeManager) {
         manager.event("补齐完成：$pkgs")
     }
     companion object {
-        const val PROFILE = 2
-        internal val packages = listOf("ca-certificates", "curl", "git", "python3", "python3-venv", "xz-utils",
+        const val PROFILE = 3
+        internal val packages = listOf("ca-certificates", "curl", "git", "python3", "python3-venv", "python3-pip", "build-essential", "xz-utils",
             "xdg-user-dirs", "libatomic1", "libstdc++6", "openssh-client", "openssl", "ripgrep", "jq", "zip", "unzip",
             "rsync", "file", "less", "patch", "make", "pkg-config")
         internal fun aptProgress(line: String): Pair<String,Int>? {

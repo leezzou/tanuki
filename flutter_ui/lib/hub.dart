@@ -69,8 +69,10 @@ class _HubRow extends StatelessWidget {
     this.detail,
     this.end,
     this.singleLine = false,
+    this.updateDot = false,
   });
   final bool singleLine;
+  final bool updateDot;
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
@@ -82,7 +84,7 @@ class _HubRow extends StatelessWidget {
     child: ListTile(
       minTileHeight: 56,
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-      leading: _HubIcon(icon),
+      leading: _UpdateMark(_HubIcon(icon), updateDot),
       title: Text(
         label,
         maxLines: singleLine ? 1 : null,
@@ -176,6 +178,7 @@ class _HubPageState extends State<_HubPage> {
     '语音通话' => '实时语音 全双工 语音识别 朗读 通话',
     '文件管理器' => '工作区 浏览文件 上传 下载 导出 导入',
     '并行协作' => '多 agent',
+    '应用更新' => '检查更新 更新豆芽 升级豆芽 新版本 检查版本 APK 下载更新 安装更新 app update',
     '开源许可' => 'license 许可证',
     _ => '',
   };
@@ -256,7 +259,7 @@ class _HubPageState extends State<_HubPage> {
           ? '准备中'
           : !remote && chat.has('online')
           ? '运行中'
-          : chat.has('installed')
+          : chat.has('agentReady') || chat.has('installed')
           ? '已安装'
           : [
               'ubuntu',
@@ -337,7 +340,21 @@ class _HubPageState extends State<_HubPage> {
         ),
       ];
       final model = chat.text('currentModel');
+      final latest = _appUpdate(chat);
+      final installed = chat.text('appVersion');
+      final appUpdate = _HubRow(
+        Icons.system_update_rounded,
+        '应用更新',
+        () => chat.action('appUpdate'),
+        updateDot: latest.isNotEmpty,
+        detail: latest.isNotEmpty
+            ? '发现新版本 $latest'
+            : installed.isNotEmpty
+            ? '当前版本 $installed'
+            : null,
+      );
       final groups = <String, List<_HubRow>>{
+        if (latest.isNotEmpty) '': [appUpdate],
         '账号与助手': [
           _HubRow(
             Icons.manage_accounts_outlined,
@@ -415,11 +432,7 @@ class _HubPageState extends State<_HubPage> {
             Navigator.popUntil(context, (route) => route.isFirst);
             chat.action('hubGuide');
           }),
-          _HubRow(
-            Icons.system_update_rounded,
-            '应用更新',
-            () => chat.action('appUpdate'),
-          ),
+          if (latest.isEmpty) appUpdate,
           _HubRow(
             Icons.info_outline_rounded,
             '关于与诊断',
@@ -549,7 +562,8 @@ class _RuntimePage extends StatelessWidget {
     listenable: chat,
     builder: (context, _) {
       final busy = chat.has('busy');
-      final next = chat.has('updateAvailable');
+      final hasDsh = _dshInstalled(chat);
+      final next = hasDsh && chat.has('updateAvailable');
       final checking = chat.has('dshChecking');
       final local =
           !chat.has('remote') && !chat.has('sshOnly') && !chat.has('relayOnly');
@@ -588,15 +602,16 @@ class _RuntimePage extends StatelessWidget {
             children: [
               if (local) _RunningAgents(chat),
               _HubGroup('运行环境', [
-                _HubRow(
-                  Icons.power_settings_new_rounded,
-                  '打开豆芽时启动 DSH',
-                  () => toggleStart(!autoStart),
-                  end: Switch.adaptive(
-                    value: autoStart,
-                    onChanged: toggleStart,
+                if (hasDsh)
+                  _HubRow(
+                    Icons.power_settings_new_rounded,
+                    '打开豆芽时启动 DSH',
+                    () => toggleStart(!autoStart),
+                    end: Switch.adaptive(
+                      value: autoStart,
+                      onChanged: toggleStart,
+                    ),
                   ),
-                ),
                 if (chat.has('serviceFailed') && !busy && !online)
                   _HubRow(
                     Icons.info_outline_rounded,
@@ -618,25 +633,26 @@ class _RuntimePage extends StatelessWidget {
                   null,
                   detail: chat.text('node'),
                 ),
-                _HubRow(
-                  Icons.bolt_rounded,
-                  'DSH · ${chat.text('dsh')}',
-                  null,
-                  detail: updateInfo,
-                  end: !local
-                      ? const SizedBox.shrink()
-                      : checking
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : TextButton(
-                          onPressed: busy
-                              ? null
-                              : () => chat.action('hubCheck'),
-                          child: const Text('检查更新'),
-                        ),
-                ),
+                if (hasDsh)
+                  _HubRow(
+                    Icons.bolt_rounded,
+                    'DSH · ${chat.text('dsh')}',
+                    null,
+                    detail: updateInfo,
+                    end: !local
+                        ? const SizedBox.shrink()
+                        : checking
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : TextButton(
+                            onPressed: busy
+                                ? null
+                                : () => chat.action('hubCheck'),
+                            child: const Text('检查更新'),
+                          ),
+                  ),
                 if (busy && chat.has('preparingComponents')) ...[
                   _PreparationStatus(chat),
                   _HubRow(
@@ -656,6 +672,12 @@ class _RuntimePage extends StatelessWidget {
                       dimension: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
+                  )
+                else if (local && !hasDsh && chat.has('agentReady'))
+                  _HubRow(
+                    Icons.add_circle_outline_rounded,
+                    '选择 Agent',
+                    () => chooseAgent(context, chat),
                   )
                 else if (!chat.has('remote'))
                   _HubRow(

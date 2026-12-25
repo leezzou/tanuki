@@ -16,6 +16,48 @@ class AccountProfilesTest {
     private val profile = mapOf("name" to "测试", "baseUrl" to "http://127.0.0.1:3425/v1", "provider" to "openai",
         "model" to "test/model", "apiKey" to "hidden-example", "agents" to listOf("CODEX", "QWEN"))
 
+    @Test fun accountBeforeInstallingAnyAgentThenCodexAndClaudeWithoutDsh() {
+        val id = "deepseek-" + "a".repeat(32)
+        store.deepSeek(id, mapOf("ds-a" to "A", "ds-b" to "B"))
+        val row = store.launchOptions().single()
+        assertTrue((row["agents"] as List<*>).isEmpty())
+        assertNull(store.binding(AgentProgram.CODEX))
+        val pick = AgentModelChoice(id, row["revision"] as String, "ds-b")
+        val codex = store.bindChoice(AgentProgram.CODEX, pick)
+        assertTrue(codex.hosted)
+        assertFalse(codex.plan)
+        assertEquals("ds-b", codex.model)
+        assertEquals("ds-a", store.bindChoice(AgentProgram.CLAUDE, pick.copy(model = "ds-a")).model)
+        assertEquals(codex, store.binding(AgentProgram.CODEX))
+        assertFalse(store.get(id).optBoolean("linked"))
+        assertFalse(codex.config().has("apiKey"))
+        assertTrue(codex.config().optBoolean("managed"))
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("ds-a"))))
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CODEX, pick) }.isFailure)
+        assertEquals("模型不可用", codex.issue(store))
+        store.changeAccess(id, mapOf("visible" to listOf("CLAUDE")))
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CODEX, pick.copy(model = "ds-a")) }.isFailure)
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CLAUDE, pick.copy(revision = "stale")) }.isFailure)
+        assertEquals("ds-a", store.binding(AgentProgram.CLAUDE)?.model)
+        store.changeAccess(id, mapOf("enabled" to false))
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CLAUDE, pick) }.isFailure)
+        assertTrue(runCatching { store.binding(AgentProgram.CLAUDE) }.isFailure)
+    }
+
+    @Test fun launchDoesNotExposeOrSilentlyChangeAnApiKey() {
+        val id = store.save(profile + mapOf("agents" to listOf("QWEN"), "models" to listOf("test/model", "test/b")))
+        val row = store.launchOptions().single()
+        val choice = AgentModelChoice(id, row["revision"] as String, "test/b")
+        assertFalse(row.toString().contains("hidden-example"))
+        assertFalse(row.containsKey("apiKey"))
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CODEX, choice.copy(model = "other")) }.isFailure)
+        assertNull(store.binding(AgentProgram.CODEX))
+        store.save(profile + mapOf("id" to id, "agents" to listOf("QWEN"), "apiKey" to "changed-example",
+            "models" to listOf("test/model", "test/b")))
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CODEX, choice) }.isFailure)
+        assertNull(store.binding(AgentProgram.CODEX))
+    }
+
     @Test fun explicitGatewaySharesOneCredentialAcrossProtocols() {
         val agents = listOf("CODEX", "QWEN", "GEMINI", "CLAUDE", "GOOSE")
         val config = profile + mapOf("provider" to "magpie", "agents" to agents, "baseUrl" to "https://example.test/proxy")

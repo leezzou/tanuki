@@ -245,7 +245,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val inventory=ComponentInventory(
             File(paths.root,".base-verified").isFile,
             File(paths.node,"bin/node").isFile,
-            engine!=null && version in installedDshVersions,
+            meta.optBoolean("ready") && engine!=null && version in installedDshVersions,
             sourceFor(RuntimeComponent.UBUNTU).id,sourceFor(RuntimeComponent.NODE).id,
             installedDshVersions,installedUbuntuVersion() ?: "未知镜像",installedNodeVersion() ?: "未安装",
             selected(RuntimeComponent.UBUNTU).version,selected(RuntimeComponent.NODE).version,
@@ -256,10 +256,10 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         }
         state.value=inventory
         if(updateEnvironment) manager.state.update { it.copy(
-            environment=if(inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null && inventory.dshInstalled && meta.optBoolean("ready")) EnvironmentState.READY else EnvironmentState.ABSENT,
+            environment=if(baseReady()) EnvironmentState.READY else EnvironmentState.ABSENT,
             ubuntu=if(inventory.ubuntuInstalled) inventory.ubuntuVersion else "未安装",
             node=if(inventory.nodeInstalled) inventory.nodeVersion else "未安装",
-            dsh=meta.optString("dsh","未安装")) }
+            dsh=if(inventory.dshInstalled) version else "未安装") }
     }
     /** Reject redirected component roots before rename or recursive deletion. */
     private fun owned(file: File) {
@@ -429,7 +429,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             val result=manager.launcher.run(paths.root,listOf("/opt/node/bin/node","--version"),nodeHome=candidate)
             check(result.exitCode==0 && result.stdout.trim()=="v${artifact.version}") { "Node.js 候选启动检查失败：${result.stderr}" }
             if(currentDsh.matches(VERSION))checkDshNodeCompatibility(currentDsh,candidate)
-            manager.ensurePnpm(candidate)
+            if (currentDsh.matches(VERSION)) manager.ensurePnpm(candidate)
             if (!reuseTools) manager.ensureUbuntuTools()
             probeInstalledDsh(candidate)
             File(candidate,".component-version").writeText(artifact.version)

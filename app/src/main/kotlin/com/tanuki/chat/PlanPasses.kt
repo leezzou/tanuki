@@ -12,7 +12,7 @@ internal class PlanPasses(private val now: () -> Long) {
     fun issue(choice: PlanSelection): String {
         val at = now()
         items.entries.removeAll { it.value.until <= at }
-        require(items.size < 128 && choice.agent in ChannelAccess.clients && validPlanId(choice.id))
+        require(items.size < 128 && choice.agent in ChannelAccess.clients && validHostedId(choice.id))
         require(ChannelAccess.valid(choice.model) && choice.revision.isNotEmpty())
         val id = UUID.randomUUID().toString()
         items[id] = Entry(choice, at + 15000)

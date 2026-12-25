@@ -85,7 +85,7 @@ internal object ChannelAccess {
         val access = row.optJSONObject("modelAccess") ?: JSONObject()
         val models = catalog(row)
         return mapOf(
-            "id" to row.getString("id"), "name" to row.getString("name"), "provider" to row.getString("provider"),
+            "id" to row.getString("id"), "revision" to row.getString("revision"), "name" to row.getString("name"), "provider" to row.getString("provider"),
             "model" to row.optString("model"), "models" to models, "baseUrl" to row.optString("baseUrl"),
             "hasKey" to row.has("apiKey"), "noAuth" to row.optBoolean("noAuth"), "account" to row.optBoolean("account"),
             "awaitingDsh" to row.has("scopeRevision"),

@@ -9,17 +9,23 @@ void main() {
   late ChatModel chat;
   late List<(String, Wire)> calls;
   late int inspections;
+  Wire? launchOptions;
+  setUp(() => launchOptions = null);
 
   Future<void> open(WidgetTester tester, [Wire? state]) async {
     calls = [];
     inspections = 0;
     chat = ChatModel(
       dispatch: (method, args) async {
+        if (method == 'hubLaunchOptions') {
+          return launchOptions ?? <String, dynamic>{'profiles': []};
+        }
         if (method == 'agentInventory') {
           inspections++;
-          return;
+          return null;
         }
         calls.add((method, args));
+        return null;
       },
     );
     chat.apply(state ?? {'id': 'one', 'host': '开发机', 'sshOnly': true});
@@ -105,6 +111,65 @@ void main() {
     chat.apply({'agentScope': 'another'});
     await tester.pumpAndSettle();
     expect(find.textContaining('已切换'), findsOneWidget);
+  });
+
+  testWidgets('Codex 启动时选可见的 DeepSeek 模型，不要求 ChatGPT 登录', (tester) async {
+    final channel = <String, dynamic>{
+      'id': 'deepseek-local',
+      'provider': 'deepseek-login',
+      'name': 'DeepSeek',
+      'revision': 'r1',
+      'shared': true,
+      'account': true,
+      'agents': <String>[],
+      'visible': ['CODEX'],
+      'model': 'ds-a',
+      'models': ['ds-a', 'ds-b', 'ds-c'],
+      'modelAccess': {
+        'CODEX': ['ds-a', 'ds-b'],
+      },
+    };
+    launchOptions = {
+      'profiles': [
+        channel,
+        {...channel, 'id': 'paused', 'name': '已暂停渠道', 'enabled': false},
+        {
+          ...channel,
+          'id': 'hidden',
+          'name': '其他用户',
+          'visible': ['CLAUDE'],
+        },
+      ],
+      'compatible': {
+        'deepseek-login': ['CODEX', 'CLAUDE'],
+      },
+    };
+    await open(tester, {
+      'id': '',
+      'host': '本机',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'installed': false,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, find.text('Codex'));
+    expect(find.text('已暂停渠道'), findsNothing);
+    expect(find.text('其他用户'), findsNothing);
+    expect(find.text('ds-c'), findsNothing);
+    expect(find.text('ds-a'), findsOneWidget);
+    await tap(tester, find.text('ds-b'));
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2, {
+      'id': '',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'profileId': 'deepseek-local',
+      'revision': 'r1',
+      'model': 'ds-b',
+    });
   });
 
   testWidgets('没有环境或维护中不发起检测', (tester) async {

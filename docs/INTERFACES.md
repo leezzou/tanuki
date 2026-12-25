@@ -1,5 +1,12 @@
 # 豆芽接口契约
 
+## 0.1.40 环境、授权与更新
+
+- RuntimeManager.initialize 只安装 Ubuntu、开发工具、Node.js 并校验 Bridge。基础健康与具体 CLI 的安装版本分开，CHOOSE_AGENT 为基础检查通过后的可选步骤。用户确认 DSH_INSTALL 才进入 installDsh。登录终端调用客体 Python PTY，逐行传 open、resize、write，输出只含 data 或 ok。
+- hubLaunchOptions 必须匹配当前手机和 agentScope，只提供渠道、模型、版本和适用范围。agent 和 parallelAdd 可原子指定 profileId、revision、model、scope。启动和请求时均复核授权。引导传 finishGuide 时，宿主成功执行 agent 后收起引导，不让 Flutter 再用旧会话标识提交一次退出。
+- 独立 DeepSeek 授权由 hubDeepSeek 系列方法发起，DeepSeekAccounts、DeepSeekBroker 和宿主一次性票据分别负责交互、凭据和分发。模型目录由 DeepSeek 官方接口返回，旧 DSH 账号不提取迁移。共享渠道不得隐式切换到其他付费账号。
+- 前台、后台和手动检查使用同一 APK 仓库与 ApkRefresh。候选影响 appUpdateVersion 和更新入口。下载、复核及打开安装器由 ApplicationUpdateManager 单独处理。
+
 ## 0.1.39 渠道状态和发送确认
 
 - 已打开的本机受管 CLI 固定使用建立对话时的渠道、版本和模型。修改账号、访问范围、模型或启用状态时，宿主重新检查打开的会话。界面字段 agentChannelBlocked 和 modelStatus 驱动选模提示，不提供授权。输入区暂停时不触发发送。

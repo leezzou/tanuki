@@ -100,17 +100,7 @@ class _AgentBindings extends StatelessWidget {
   final Future<void> Function() reload;
   final ValueChanged<String> add;
 
-  List<Wire> _options(String program) => records(data['profiles']).where((p) {
-    if (!_canChoose(p, program)) return false;
-    final kind = p['provider'];
-    if (!(((data['compatible'] as Map? ?? {})[kind] as List?)?.contains(
-          program,
-        ) ??
-        false))
-      return false;
-    return p['shared'] == true ||
-        _supportsEndpoint(program, kind, p['baseUrl'] as String? ?? '');
-  }).toList();
+  List<Wire> _options(String program) => _agentOptions(data, program);
 
   Future<void> _choose(
     BuildContext context,
@@ -348,7 +338,7 @@ class _AgentBindings extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => _HubGroup('', [
-    if (!chat.has('remote'))
+    if (!chat.has('remote') && _dshInstalled(chat))
       _HubRow(
         _agentGlyph('DSH'),
         'DSH',

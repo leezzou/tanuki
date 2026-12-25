@@ -48,6 +48,9 @@ internal fun checkedServiceUrl(value: String): String {
 internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 
+/** 在选择器打开后更换密钥、删除模型或收紧范围时，不得借旧选择启动新的付费连接。 */
+internal data class AgentModelChoice(val id: String, val revision: String, val model: String)
+
 /** 除显式同步至本机 DSH 外，配置只用于新建本机 CLI 进程。读回给界面的投影不含密钥。 */
 internal class AccountProfiles(private val vault: SecretVault) {
     val waiting = WaitingDshModels(vault)
@@ -59,7 +62,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
             "magpie" to listOf("CODEX", "CLAUDE", "GEMINI", "QWEN")
         ).mapValues { it.value + listOf("PI", "GOOSE", "OPENCODE", "CUSTOM") }
 
-        val shared = (compatible.keys + ChannelAccess.accounts + PLAN_PROVIDER).associateWith { ChannelAccess.clients }
+        val shared = (compatible.keys + ChannelAccess.accounts + PLAN_PROVIDER + DEEPSEEK_PROVIDER).associateWith { ChannelAccess.clients }
         private fun validModel(model: String) = ChannelAccess.valid(model)
     }
     private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
@@ -67,6 +70,21 @@ internal class AccountProfiles(private val vault: SecretVault) {
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map(ChannelAccess::projection)
+
+    // 仅输出托管渠道的公开信息。旧版 DSH 登录单独管理，不能在启动 CLI 时隐式唤醒 DSH。
+    fun launchOptions(): List<Frame> = records().filter {
+        it.has("models") && (!it.optBoolean("account") || it.isHosted())
+    }.map(ChannelAccess::projection)
+
+    fun bindChoice(program: AgentProgram, pick: AgentModelChoice): ChannelBinding {
+        val row = get(pick.id)
+        check(row.has("models") && row.getString("revision") == pick.revision &&
+            (!row.optBoolean("account") || row.isHosted()) && ChannelAccess.allowed(row, program.name, pick.model))
+        assign(program, pick.id, pick.model)
+        return checkNotNull(binding(program)).also {
+            check(it.id == pick.id && it.revision == pick.revision && it.model == pick.model)
+        }
+    }
     fun findAccount(provider: String) = records().singleOrNull { it.optBoolean("account") && it.optString("provider") == provider }
 
     /** 仅保存账号渠道的公开目录。授权由对应的官方宿主持有。 */
@@ -95,16 +113,26 @@ internal class AccountProfiles(private val vault: SecretVault) {
         id:String, models:Map<String,String>?, issue:String="", renewed:Boolean=false, signedIn:Boolean=true
     ) {
         require(validPlanId(id))
+        hosted(id,PLAN_PROVIDER,"ChatGPT",models,issue,renewed,signedIn)
+    }
+
+    fun deepSeek(id:String, models:Map<String,String>?, issue:String="", signedIn:Boolean=true) {
+        require(validDeepSeekId(id))
+        hosted(id,DEEPSEEK_PROVIDER,"DeepSeek",models,issue,false,signedIn)
+    }
+
+    private fun hosted(id:String,provider:String,title:String,models:Map<String,String>?,
+                       issue:String,renewed:Boolean,signedIn:Boolean) {
         val rows=records()
         val previous=rows.singleOrNull { it.getString("id")==id }
         val original = previous?.toString()
-        val count=rows.count { it.optString("provider")==PLAN_PROVIDER }
+        val count=rows.count { it.optString("provider")==provider }
         require(previous!=null || count<32)
-        require(previous==null || previous.isPlan())
-        val name=generateSequence(1) { it+1 }.map { if (it==1) "ChatGPT" else "ChatGPT $it" }
+        require(previous==null || previous.isHosted() && previous.getString("provider")==provider)
+        val name=generateSequence(1) { it+1 }.map { if (it==1) title else "$title $it" }
             .first { candidate -> rows.none { it.optString("name")==candidate } }
         val current=previous ?: JSONObject().put("id",id).put("account",true).put("name",name)
-            .put("provider",PLAN_PROVIDER).put("agents",JSONArray()).put("choices",JSONObject())
+            .put("provider",provider).put("agents",JSONArray()).put("choices",JSONObject())
             .put("models",JSONArray()).put("model","")
         if (models!=null) {
             require(models.size<=1000 && models.keys.all(ChannelAccess::valid))
@@ -123,9 +151,17 @@ internal class AccountProfiles(private val vault: SecretVault) {
         else if (original != current.toString()) write(rows)
     }
 
+    fun removeSignedOut(id: String) {
+        val rows = records()
+        val row = rows.single { it.getString("id") == id }
+        check(row.isDeepSeek() && !row.optBoolean("signedIn"))
+        write(rows.filterNot { it === row })
+        waiting.drop(id)
+    }
+
     fun renamePlan(id:String,name:String) {
         val rows=records()
-        val row=rows.single { it.getString("id")==id && it.isPlan() }
+        val row=rows.single { it.getString("id")==id && it.isHosted() }
         require(name.length in 1..48 && name.none(Char::isISOControl) &&
             rows.none { it!==row && it.optString("name")==name })
         row.put("name",name)

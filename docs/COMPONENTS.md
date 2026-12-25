@@ -1,11 +1,12 @@
 # 组件安装与管理
 
-首次选择本机时，应用按以下顺序准备运行环境。组件页可手动查看版本和下载源。
+首次本机准备只安装基础开发环境。
 
-1. **Ubuntu**：选择 ARM64 Ubuntu Base 镜像，保留默认的「自动择优」下载源即可。应用自动测速、下载、校验并准备基础系统。
-2. **Node.js**：选择版本并安装。应用检查 DSH 声明的 Node 兼容范围，并实际启动候选程序。需要先完成 Ubuntu。
-3. **基础工具**：点击「检查并补齐」，执行21项检查，覆盖Git/SSH客户端、curl、Python SSL/venv、CA、xz、xdg-user-dirs、OpenSSL、ripgrep、jq、ZIP、rsync、file、less、patch、make、pkg-config等。仅补缺失/损坏组件，不安装SSH服务端或桌面。已有工具通过时直接进入下一步，Ubuntu/Node安装也会准备其必需项。
-4. **DSH**：首次安装从[官方 npm latest](https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest) 读取当前版本、归档和校验值。后续回到前台时异步检查更新，只有在服务停止、没有本机 Agent、没有文件传输且无需恢复时才自动升级。详见[更新与恢复](UPDATE-RECOVERY.md)。
+1. Ubuntu ARM64 Base 下载并校验归档，在单独目录解包和自检。
+2. 补齐 Git、curl、Python、pip、venv、编译工具、证书等依赖。软件源目录更新、下载与安装分阶段显示真实进度。
+3. 安装 Node.js 与 npm。实际运行 Node、Python 等检查并验证豆芽 Bridge。基础环境就绪不要求 DSH、pnpm 或任何助手。
+
+在「选择 Agent」单独确认安装 DSH 时，从[官方 npm latest](https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest) 读取当前版本、归档和校验值。后续回到前台时异步检查更新，只有在服务停止、没有本机 Agent、没有文件传输且无需恢复时才自动升级。详见[更新与恢复](UPDATE-RECOVERY.md)。
 
 组件已经就绪后，概览以运行状态和启动操作为主。重装、卸载、缓存整理等维护入口仍可使用；操作前需要停止 DSH。
 

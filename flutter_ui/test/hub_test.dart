@@ -104,6 +104,73 @@ void main() {
     expect(chat.input.text, '已保存草稿');
   });
 
+  testWidgets('只完成基础环境时可跳过 Agent 和登录，不会隐式安装或启动 DSH', (tester) async {
+    chat.apply({
+      'id': '',
+      'agentScope': 'phone',
+      'agentReady': true,
+      'baseReady': true,
+      'installed': false,
+      'needsGuide': true,
+      'guideStep': 'ENVIRONMENT',
+      'online': false,
+      'prepare': 'CHOOSE_AGENT',
+      'dsh': '未安装',
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    expect(find.text('选择你的助手'), findsOneWidget);
+    expect(find.text('启动 DSH'), findsNothing);
+    await tap(tester, '暂不安装');
+    expect(find.text('账号与模型'), findsOneWidget);
+    await tap(tester, '下一步');
+    expect(find.text('准备就绪'), findsOneWidget);
+    await tap(tester, '进入工作台');
+    expect(calls.map((e) => e.$1), ['hubDone']);
+  });
+
+  testWidgets('引导选用 Codex 后同一请求进入新会话，不带旧会话编号二次退出', (tester) async {
+    chat.apply({
+      'id': '',
+      'agentReady': true,
+      'baseReady': true,
+      'installed': false,
+      'needsGuide': true,
+      'guideStep': 'ENVIRONMENT',
+      'online': false,
+      'prepare': 'CHOOSE_AGENT',
+      'dsh': '未安装',
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tap(tester, '安装或选择 Agent');
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, '选用');
+    await tap(tester, '下一步');
+    await tap(tester, '开始对话');
+    expect(calls.map((e) => e.$1), ['agentInventory', 'agent']);
+    expect(calls.last.$2, {'id': '', 'program': 'CODEX', 'finishGuide': true});
+  });
+
+  testWidgets('无 DSH 的工作台新建入口只打开 Agent 选择器', (tester) async {
+    chat.apply({
+      'id': '',
+      'online': false,
+      'installed': false,
+      'agentReady': true,
+      'dsh': '未安装',
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    expect(find.text('准备本机环境'), findsNothing);
+    await tap(tester, '选择 Agent');
+    expect(find.text('DeepSeek Harness'), findsOneWidget);
+    expect(find.text('Codex'), findsOneWidget);
+    expect(calls.map((e) => e.$1), ['agentInventory']);
+    await tap(tester, 'DeepSeek Harness');
+    expect(calls.last.$1, 'hubInstallDsh');
+  });
+
   testWidgets('引导先选择位置，本机准备独立于远程', (tester) async {
     chat.apply({'needsGuide': true, 'online': false});
     await tester.pumpWidget(DouyaApp(chat: chat));
@@ -219,7 +286,7 @@ void main() {
   testWidgets('自定义渠道仅在主动请求时发现模型，分配给选中的 CLI', (tester) async {
     await open(tester, showAccounts);
     await tap(tester, '填写 API Key');
-    expect(calls.map((e) => e.$1), ['hubProfiles', 'hubAccountState']);
+    expect(calls.map((e) => e.$1), ['hubProfiles']);
     await tester.enterText(
       find.byType(TextField).at(1),
       'http://127.0.0.1:3425/v1',

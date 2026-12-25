@@ -331,6 +331,7 @@ class _ConversationState extends State<Conversation> {
       final ssh = chat.has('sshOnly');
       final online = chat.has('online');
       final preparing = chat.has('busy') && !online && !ssh;
+      final selectAgent = ssh || _chooseAgentFirst(chat);
       final setup =
           !failed && needsSession && !chat.has('remote') && !_agentReady(chat);
       if (!failed && !needsSession) {
@@ -378,6 +379,8 @@ class _ConversationState extends State<Conversation> {
                           : '暂时无法载入对话'
                     : setup
                     ? '在哪里运行？'
+                    : needsSession && selectAgent && !ssh
+                    ? '基础环境已就绪'
                     : needsSession
                     ? '开始对话'
                     : '今天想做点什么？',
@@ -438,7 +441,7 @@ class _ConversationState extends State<Conversation> {
                         : () => widget.open(
                             failed
                                 ? 'refresh'
-                                : ssh
+                                : selectAgent
                                 ? 'agents'
                                 : 'create',
                           ),
@@ -452,7 +455,7 @@ class _ConversationState extends State<Conversation> {
                     label: Text(
                       failed
                           ? '重试'
-                          : ssh
+                          : selectAgent && !preparing
                           ? '选择 Agent'
                           : online
                           ? '新建对话'
@@ -467,7 +470,7 @@ class _ConversationState extends State<Conversation> {
                 Wrap(
                   alignment: WrapAlignment.center,
                   children: [
-                    if (!chat.has('relayOnly') && (!ssh || failed))
+                    if (!chat.has('relayOnly') && (!selectAgent || failed))
                       TextButton.icon(
                         onPressed: () => widget.open('agents'),
                         icon: const Icon(Icons.swap_horiz_rounded),

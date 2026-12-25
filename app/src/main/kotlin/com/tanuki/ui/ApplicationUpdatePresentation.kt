@@ -14,7 +14,24 @@ internal object ApplicationUpdatePresentation {
     const val details = "仅接收本项目同包名、同签名且版本更高的 APK；下载后校验大小和 SHA-256，安装前再次核对。Android 安装器会继续校验签名并等待你的确认。"
     const val dataNotice = "覆盖更新保留已安装的 Ubuntu、Node.js、DSH 和项目。不要卸载旧应用，也不要清除数据；正式签名与开发签名不能相互覆盖。"
 
+    fun resolve(transfer: AppUpdateState, catalog: ApkUpdateCheckState): AppUpdateState {
+        if (transfer.busy || (transfer.phase != AppUpdatePhase.IDLE && transfer.candidate == catalog.candidate)) return transfer
+        catalog.candidate?.let { return AppUpdateState(AppUpdatePhase.AVAILABLE, candidate = it) }
+        return when {
+            catalog.checking -> AppUpdateState(AppUpdatePhase.CHECKING)
+            catalog.status == UpdateCheckStatus.FAILED -> AppUpdateState(message = catalog.lastError)
+            catalog.noRelease -> AppUpdateState(AppUpdatePhase.NO_RELEASE)
+            catalog.status == UpdateCheckStatus.SUCCEEDED -> AppUpdateState(AppUpdatePhase.CURRENT)
+            else -> AppUpdateState()
+        }
+    }
+
     fun status(state: AppUpdateState, background: ApkUpdateCheckState): AppVersionStatus = when {
+        state.phase == AppUpdatePhase.READY -> AppVersionStatus("待安装", TanukiStatusTone.Success)
+        state.phase == AppUpdatePhase.DOWNLOADING -> AppVersionStatus("下载中", TanukiStatusTone.Info)
+        state.phase == AppUpdatePhase.VERIFYING -> AppVersionStatus("校验中", TanukiStatusTone.Info)
+        state.phase == AppUpdatePhase.CANCELLED && state.candidate != null -> AppVersionStatus("已暂停", TanukiStatusTone.Neutral)
+        state.phase == AppUpdatePhase.FAILED && state.candidate != null -> AppVersionStatus("更新未完成", TanukiStatusTone.Warning)
         state.phase == AppUpdatePhase.CHECKING -> AppVersionStatus("正在检查", TanukiStatusTone.Info)
         state.phase == AppUpdatePhase.CURRENT -> AppVersionStatus("已是最新", TanukiStatusTone.Success)
         state.candidate != null || background.available -> AppVersionStatus("有新版本", TanukiStatusTone.Info)

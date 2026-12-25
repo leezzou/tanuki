@@ -22,6 +22,7 @@ import com.tanuki.tools.ToolsBridge
 import com.tanuki.ui.*
 import com.tanuki.ui.design.TanukiDesign
 import com.tanuki.web.DshAttachmentKind
+import com.tanuki.runtime.usingPhone
 import com.tanuki.web.DshTransport
 import io.flutter.embedding.android.FlutterSurfaceView
 import io.flutter.embedding.android.FlutterView
@@ -254,12 +255,16 @@ internal fun ChatSurface(
                             connected && agents.current == null && active.selectedId == selected &&
                                 !active.running && !active.sending && !active.stopping && !active.loading
                         }
-                        if (call.method in setOf("hubAccess", "hubSave", "hubDelete", "hubAccountState",
+                        if (call.method.startsWith("hubDeepSeek") || call.method in setOf("hubAccess", "hubSave", "hubDelete", "hubAccountState",
                                 "hubAccountCancel", "hubProfiles")) agents.refreshChannels()
                         result.success(response)
                     } else {
                         if (call.method == "call") reader.stop()
+                        val finishGuide = call.method == "agent" && call.argument<Boolean>("finishGuide") == true
+                        if (finishGuide) require(!agents.remote && (activity.application as com.tanuki.TanukiApp).runtime.state.value.remote.usingPhone)
                         actions.dispatch(call)
+                        // 会话在此处已切换，新编号下一帧才抵达 Flutter。只在创建成功后原子退出引导。
+                        if (finishGuide) hubCommand("hubDone")
                         result.success(null)
                     }
                 } catch (e: CancellationException) { throw e }

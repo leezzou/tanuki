@@ -24,7 +24,7 @@ internal data class SetupJourneyPresentation(
 )
 
 internal fun setupComponentsComplete(components: ComponentInventory, tools: RequiredToolsStatus): Boolean =
-    components.ubuntuInstalled && components.nodeInstalled && components.dshInstalled &&
+    components.ubuntuInstalled && components.nodeInstalled &&
         tools.passed && tools.ubuntuMarker.startsWith("${components.ubuntuVersion} ")
 
 /** 只消费后端快照；页面重建不会触发安装、启动或自动跳转。 */
@@ -52,6 +52,10 @@ internal fun setupJourney(
     if (snapshot.update == UpdateState.RECOVERY_REQUIRED) return SetupJourneyPresentation(
         SetupJourneyPhase.RECOVERY, "先确认上次更新", "当前版本需要检查后才能启动。已有项目和对话会保留。",
         "检查当前版本", "RESUME_UPDATE", progress, complete,
+    )
+    if (complete && !components.dshInstalled && snapshot.failedOperation == null) return SetupJourneyPresentation(
+        SetupJourneyPhase.READY, "基础环境已就绪", "可在工作台选择 Agent，或直接使用终端和文件。",
+        "进入工作台", componentsComplete = true,
     )
     val failure = snapshot.displayFailure()
     // 获取新版本失败不影响已经安装的版本；保留错误提示，但不阻断本机启动与对话。
@@ -95,7 +99,7 @@ internal fun setupJourney(
         "启动助手", "START", componentsComplete = true,
     )
     return SetupJourneyPresentation(
-        SetupJourneyPhase.PREPARE, "准备本机环境", "自动检查并补齐系统、运行组件、基础工具和助手。已有组件会保留。",
+        SetupJourneyPhase.PREPARE, "准备本机环境", "安装 Ubuntu、Node.js 和开发工具，保留已有组件。",
         "开始准备",
     )
 }

@@ -56,6 +56,18 @@ bool _agentReady(ChatModel chat) =>
     chat.has('installed') ||
     chat.has('online');
 
+bool _dshInstalled(ChatModel chat) =>
+    chat.has('installed') ||
+    chat.has('online') ||
+    RegExp(r'^\d+\.\d+\.\d+').hasMatch(chat.text('dsh'));
+bool _chooseAgentFirst(ChatModel chat) =>
+    !chat.has('cli') &&
+    !chat.has('remote') &&
+    !chat.has('sshOnly') &&
+    !chat.has('relayOnly') &&
+    _agentReady(chat) &&
+    !_dshInstalled(chat);
+
 bool _inProgress(Wire row) =>
     const {'START', 'DOWNLOAD', 'VERIFY', 'RETRY'}.contains(row['state']);
 
@@ -133,6 +145,7 @@ Future<void> chooseAgent(
   String? loginProgram,
   String? updateProgram,
   bool forParallel = false,
+  ValueChanged<String>? onPrepared,
 }) async {
   (String, String, bool, bool, String) currentTarget() => (
     chat.id,
@@ -169,6 +182,7 @@ Future<void> chooseAgent(
     changed = true;
   }
 
+  Wire? selectedModel;
   chat.addListener(observe);
   try {
     final result = await showModalBottomSheet<String>(
@@ -181,6 +195,8 @@ Future<void> chooseAgent(
       ),
       builder: (ctx) => _AgentPicker(
         chat: chat,
+        onSelect: (selection) => selectedModel = selection,
+        preparing: onPrepared != null,
         current: () => !changed,
         loginProgram: loginProgram,
         updateProgram: updateProgram,
@@ -214,14 +230,26 @@ Future<void> chooseAgent(
         !chat.has('sshOnly')) {
       _pushHub(context, _RuntimePage(chat));
       if (!chat.has('busy')) await chat.action('hubCheck');
+    } else if (result == 'installDsh') {
+      if (!chat.has('remote') && chat.has('agentReady') && !chat.has('busy')) {
+        await chat.action('hubInstallDsh');
+      }
     } else if (result == 'accounts') {
       await showAccounts(context, chat);
     } else if (result == 'hosts' || result == 'start') {
       await chat.action(result);
+    } else if (onPrepared != null && _agentReady(chat)) {
+      onPrepared(result);
     } else if (forParallel && result != 'DSH' && _agentReady(chat)) {
-      await chat.tryAction('parallelAdd', {'program': result});
+      await chat.tryAction('parallelAdd', {
+        'program': result,
+        ...?selectedModel,
+      });
     } else if (result == 'DSH' || _agentReady(chat)) {
-      final launched = await chat.tryAction('agent', {'program': result});
+      final launched = await chat.tryAction('agent', {
+        'program': result,
+        ...?selectedModel,
+      });
       if (launched && context.mounted) {
         Navigator.of(context).popUntil((route) => route.isFirst);
       }
@@ -231,16 +259,129 @@ Future<void> chooseAgent(
   }
 }
 
+// 首次使用须明确选中计费渠道。多个账号即使有同名模型，也各自列出。
+Future<(Wire, String)?> _pickLaunchModel(
+  BuildContext context,
+  String label,
+  String program,
+  List<Wire> options,
+) {
+  var query = '';
+  final models = [
+    for (final row in options)
+      for (final id in _scopeModels(row, program)) (row, id),
+  ];
+  return showModalBottomSheet<(Wire, String)>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    sheetAnimationStyle: panelMotion(context),
+    useSafeArea: true,
+    builder: (ctx) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
+      child: StatefulBuilder(
+        builder: (ctx, refresh) {
+          final results = query.isEmpty
+              ? models
+              : models
+                    .where(
+                      (entry) =>
+                          _modelMatches(entry.$2, query) ||
+                          _modelMatches(
+                            _channelLabel(entry.$1, entry.$2),
+                            query,
+                          ) ||
+                          _modelMatches(entry.$1['name'] as String, query),
+                    )
+                    .toList();
+          return ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * .74,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '$label · 选择模型',
+                      style: Theme.of(ctx).textTheme.titleLarge,
+                    ),
+                  ),
+                ),
+                if (models.length > 7)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: TextField(
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(Icons.search),
+                        hintText: '搜索模型或渠道',
+                      ),
+                      onChanged: (value) => refresh(() => query = value.trim()),
+                    ),
+                  ),
+                if (results.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(20),
+                    child: Text('没有匹配的模型'),
+                  ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: results.length,
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    itemBuilder: (context, index) {
+                      final (row, id) = results[index];
+                      final selected =
+                          (row['agents'] as List?)?.contains(program) == true &&
+                          _choiceFor(row, program) == id;
+                      final name = _channelLabel(row, id);
+                      return ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                        ),
+                        leading: Icon(
+                          selected
+                              ? Icons.check_circle
+                              : Icons.auto_awesome_outlined,
+                        ),
+                        title: Text(name),
+                        subtitle: Text(
+                          [row['name'], if (id != name) id].join(' · '),
+                        ),
+                        selected: selected,
+                        onTap: () => Navigator.pop(ctx, (row, id)),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+            ),
+          );
+        },
+      ),
+    ),
+  );
+}
+
 class _AgentPicker extends StatefulWidget {
   const _AgentPicker({
     required this.chat,
     required this.current,
     required this.loginProgram,
     required this.updateProgram,
+    required this.onSelect,
+    required this.preparing,
     required this.forParallel,
   });
   final String? loginProgram;
   final String? updateProgram;
+  final ValueChanged<Wire> onSelect;
+  final bool preparing;
   bool get updateOnly => updateProgram != null;
   bool get loginOnly => loginProgram != null;
   bool get codexOnly => loginProgram == 'CODEX';
@@ -255,6 +396,70 @@ class _AgentPickerState extends State<_AgentPicker> {
   ChatModel get chat => widget.chat;
   bool sending = false;
   bool scanning = false;
+  bool loadingOptions = false;
+  bool optionsFailed = false;
+  Wire options = const {};
+
+  Future<void> _readOptions() async {
+    final scope = chat.text('agentScope');
+    if (remote || widget.loginOnly || widget.updateOnly || scope.isEmpty)
+      return;
+    setState(() {
+      loadingOptions = true;
+      optionsFailed = false;
+    });
+    try {
+      final response = await chat.query('hubLaunchOptions', {'scope': scope});
+      if (!mounted || !widget.current() || scope != chat.text('agentScope'))
+        return;
+      options = response is Map ? Wire.from(response) : const {};
+    } on PlatformException {
+      optionsFailed = true;
+    } finally {
+      if (mounted) setState(() => loadingOptions = false);
+    }
+  }
+
+  Future<void> _launch(
+    BuildContext ctx,
+    String program,
+    String label,
+    List<Wire> channels, {
+    Wire? bound,
+  }) async {
+    if (loadingOptions || busy || !widget.current()) return;
+    if (widget.preparing) {
+      Navigator.pop(ctx, program);
+      return;
+    }
+    if (optionsFailed) {
+      await _readOptions();
+      if (!mounted || !widget.current()) return;
+      if (optionsFailed) chat.message('账号读取失败，请重试');
+      return;
+    }
+    if (channels.isNotEmpty) {
+      final selected = bound == null
+          ? await _pickLaunchModel(ctx, label, program, channels)
+          : (bound, _choiceFor(bound, program));
+      if (selected == null ||
+          !ctx.mounted ||
+          !mounted ||
+          !widget.current() ||
+          busy ||
+          remote)
+        return;
+      final row = selected.$1;
+      widget.onSelect({
+        'profileId': row['id'],
+        'revision': row['revision'],
+        'model': selected.$2,
+        'scope': chat.text('agentScope'),
+      });
+    }
+    if (ctx.mounted && widget.current()) Navigator.pop(ctx, program);
+  }
+
   bool get busy =>
       chat.has('agentBusy') ||
       chat.has('checkingAgents') ||
@@ -328,7 +533,7 @@ class _AgentPickerState extends State<_AgentPicker> {
           if (widget.updateOnly) 'program': widget.updateProgram,
         });
       } else {
-        await chat.action('agentInventory');
+        await Future.wait([chat.action('agentInventory'), _readOptions()]);
       }
     } finally {
       if (mounted) setState(() => scanning = false);
@@ -453,9 +658,11 @@ class _AgentPickerState extends State<_AgentPicker> {
               ),
               const SizedBox(height: 12),
               Text(
-                !remote && program == 'CODEX'
-                    ? '安装后可用 ChatGPT 登录。请勿在对话中发送凭证。'
-                    : '安装后需在「$host」上登录。请勿在对话中发送凭证。',
+                remote
+                    ? '可在「$host」上登录。请勿在对话中发送凭证。'
+                    : program == 'CODEX'
+                    ? '可使用已配置的 DeepSeek、API Key 或 ChatGPT 账号。'
+                    : '安装后可选择兼容的模型渠道或使用官方登录。',
               ),
             ],
           ),
@@ -495,6 +702,7 @@ class _AgentPickerState extends State<_AgentPicker> {
       }
       final ready = _agentReady(chat);
       final ssh = chat.has('sshOnly');
+      final installDsh = ready && !remote && !_dshInstalled(chat);
       final colors = Theme.of(ctx).colorScheme;
       final states = {
         for (final row in chat.rows('agentSetup')) row['program']: row,
@@ -594,10 +802,19 @@ class _AgentPickerState extends State<_AgentPicker> {
                 contentPadding: EdgeInsets.zero,
                 leading: const _Sprout(size: 26),
                 title: Text(ready ? 'DSH' : '准备本机环境'),
-                subtitle: ready
+                subtitle: installDsh
+                    ? const Text('DeepSeek Harness')
+                    : ready
                     ? Text(chat.has('online') ? '返回已有对话' : '启动本机服务')
                     : null,
-                trailing: ready && !remote && chat.text('dsh').isNotEmpty
+                trailing: installDsh
+                    ? TextButton(
+                        onPressed: locked
+                            ? null
+                            : () => Navigator.pop(ctx, 'installDsh'),
+                        child: const Text('安装'),
+                      )
+                    : ready && !remote && chat.text('dsh').isNotEmpty
                     ? TextButton(
                         onPressed: () => Navigator.pop(ctx, 'dshUpdate'),
                         child: Text(
@@ -605,9 +822,16 @@ class _AgentPickerState extends State<_AgentPicker> {
                         ),
                       )
                     : null,
-                onTap: !ready && chat.has('busy')
+                onTap: !ready && chat.has('busy') || installDsh && locked
                     ? null
-                    : () => Navigator.pop(ctx, ready ? 'DSH' : 'start'),
+                    : () => Navigator.pop(
+                        ctx,
+                        installDsh
+                            ? 'installDsh'
+                            : ready
+                            ? 'DSH'
+                            : 'start',
+                      ),
               ),
             if (ready)
               for (final (program, label, command, package) in _agentPrograms)
@@ -668,17 +892,33 @@ class _AgentPickerState extends State<_AgentPicker> {
     final checking =
         scanning || chat.has('checkingAgents') || chat.has('agentBusy');
     final ok = installed || state['state'] == 'AVAILABLE';
-    final localCodex = program == 'CODEX' && !remote && !widget.updateOnly;
+    final channels = _agentOptions(options, program);
+    final selected = channels
+        .where((p) => (p['agents'] as List?)?.contains(program) == true)
+        .firstOrNull;
     final auth = chat.text('codexLogin');
-    final waiting = localCodex && installed && auth == 'pending';
+    final waiting =
+        program == 'CODEX' && !remote && installed && auth == 'pending';
+    final localCodex =
+        program == 'CODEX' &&
+        !remote &&
+        !widget.updateOnly &&
+        (widget.loginOnly ||
+            waiting ||
+            (!widget.preparing &&
+                !loadingOptions &&
+                !optionsFailed &&
+                channels.isEmpty));
+    final model = selected == null ? '' : _choiceFor(selected, program);
     final launch =
         locked ||
             widget.updateOnly ||
             waiting ||
             (widget.loginOnly && (!widget.codexOnly || auth != 'success')) ||
-            missing
+            missing ||
+            (widget.preparing && !ok)
         ? null
-        : () => Navigator.pop(ctx, program);
+        : () => _launch(ctx, program, label, channels, bound: selected);
     return Column(
       children: [
         Row(
@@ -695,8 +935,14 @@ class _AgentPickerState extends State<_AgentPicker> {
                     children: [
                       Text(label, style: Theme.of(ctx).textTheme.titleMedium),
                       Text(
-                        (localCodex || widget.loginOnly) &&
-                                state['state'] == 'AVAILABLE'
+                        ok && optionsFailed
+                            ? '账号读取失败，点按重试'
+                            : ok && channels.isNotEmpty
+                            ? selected == null
+                                  ? '选择模型 · ${channels.length} 个渠道'
+                                  : "${selected['name']} · ${_channelLabel(selected, model)}"
+                            : (localCodex || widget.loginOnly) &&
+                                  state['state'] == 'AVAILABLE'
                             ? localCodex
                                   ? '检测到外部命令，安装内置版后可用 ChatGPT 登录'
                                   : '检测到外部命令，安装内置版后可登录'
@@ -715,6 +961,14 @@ class _AgentPickerState extends State<_AgentPicker> {
                 ),
               ),
             ),
+            if (ok && selected != null)
+              IconButton(
+                tooltip: '切换 $label 模型',
+                onPressed: launch == null
+                    ? null
+                    : () => _launch(ctx, program, label, channels),
+                icon: const Icon(Icons.tune_rounded, size: 20),
+              ),
             if (_hasUpgrade(state) && !widget.loginOnly && !widget.forParallel)
               Tooltip(
                 message: '更新 $label',
@@ -766,7 +1020,10 @@ class _AgentPickerState extends State<_AgentPicker> {
               )
             else if (!widget.updateOnly &&
                 (!widget.loginOnly || auth == 'success'))
-              TextButton(onPressed: launch, child: const Text('启动')),
+              TextButton(
+                onPressed: launch,
+                child: Text(widget.preparing ? '选用' : '启动'),
+              ),
           ],
         ),
         SizedBox(

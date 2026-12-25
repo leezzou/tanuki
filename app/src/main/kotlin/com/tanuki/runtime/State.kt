@@ -91,4 +91,4 @@ class Paths(context: Context) {
 
 /** 引导和本机引擎页提供同一套阶段、取消和耗时信息，不再叠加遮住控件的宿主进度条。 */
 internal val Snapshot.preparingComponents: Boolean
-    get() = operation == "initialize" || operation == "component-tools"
+    get() = operation == "initialize" || operation == "component-tools" || operation == "component-install-dsh"

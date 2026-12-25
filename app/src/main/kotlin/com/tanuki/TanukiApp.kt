@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 class TanukiApp : Application() {
     lateinit var runtime: RuntimeManager
         private set
+    internal val deepSeekAccounts by lazy { com.tanuki.chat.DeepSeekAccounts(runtime,planAccounts.broker.deepSeek) }
     internal val planAccounts by lazy { com.tanuki.chat.PlanAccounts(runtime) }
     /** 设备温控/省电状态；应用启动时开始采样，进程重启后先恢复上次状态。 */
     val deviceConditions by lazy { DeviceConditionMonitor(this, runtime.paths) }
@@ -18,12 +19,8 @@ class TanukiApp : Application() {
             dshUpdateChecks.recordManualLatest(latest, startedAt)
         }
     }
-    val appUpdates by lazy {
-        com.tanuki.update.ApplicationUpdateManager(this) { candidate, startedAt ->
-            apkUpdateChecks.recordManual(candidate, startedAt)
-        }
-    }
-    /** Tanuki APK 的后台检查状态，独立于 ApplicationUpdateManager 的下载/安装流程。 */
+    val appUpdates by lazy { com.tanuki.update.ApplicationUpdateManager(this) }
+    /** 主页面、更新页与定时检查使用同一份经过校验的发布信息。 */
     val apkUpdateChecks by lazy { com.tanuki.update.ApkUpdateCheckRepository(this, runtime.paths) }
     /** DSH 引擎的后台检查状态，独立于 UpdateManager 的版本列表与安装事务。 */
     val dshUpdateChecks by lazy { com.tanuki.update.DshUpdateCheckRepository(runtime.paths) }

@@ -10,7 +10,7 @@ object AppReleaseManifest {
     /** 不执行 XML 实体，也不请求 GitHub API；只提取本仓库的有界发布 tag。 */
     fun releaseTags(feed: String): List<String> {
         require(feed.length <= 1_048_576 && feed.contains("<feed") && feed.contains("http://www.w3.org/2005/Atom")) { "GitHub 未返回有效的公开发布 Feed" }
-        return Regex("""https://github\.com/${Regex.escape(AppUpdatePolicy.REPOSITORY)}/releases/tag/($tagPattern)(?=["'<>\s])""")
+        return Regex("""<link\s+[^<>]*?\bhref=["']https://github\.com/${Regex.escape(AppUpdatePolicy.REPOSITORY)}/releases/tag/($tagPattern)(?=["'])""")
             .findAll(feed).map { it.groupValues[1] }.distinct().take(10).toList()
     }
 

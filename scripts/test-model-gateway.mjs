@@ -182,3 +182,16 @@ test('账号桥断开后重新登记，卸载时取消重试且不保留旧许�
   requests[2].action();
   assert.equal(links.length,3);
 });
+
+test('DeepSeek 登录只从宿主账号端口取得 Messages 流，Codex 使用 Responses，不要求 ChatGPT 登录',async()=>{
+  const route={provider:'deepseek-login',address:'douya-host-'+randomUUID(),ticket:randomUUID()};
+  const protocol=gateway.sourceFor(route,'responses');
+  assert.equal(protocol,'messages');
+  const request=gateway.outgoing(protocol,gateway.requestOf('responses',sample('responses'),model));
+  assert.equal(request.messages[0].role,'user');
+  assert.equal(request.tools[0].name,'weather');
+  assert.equal(request.model,model);
+  assert.ok(!JSON.stringify(request).includes(route.ticket));
+  assert.throws(()=>gateway.destination(route,'messages',model,true));
+  await assert.rejects(gateway.planStream({...route,address:'invalid'},request));
+});

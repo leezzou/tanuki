@@ -152,6 +152,75 @@ class _KeyboardViewport extends StatelessWidget {
   );
 }
 
+// 应用更新只读本机 APK 的可用版本。它与 DSH 引擎、CLI 升级分开。
+String _appUpdate(ChatModel chat) =>
+    chat.has('relayOnly') ? '' : chat.text('appUpdateVersion');
+
+class _UpdateMark extends StatelessWidget {
+  const _UpdateMark(this.child, this.visible);
+  final Widget child;
+  final bool visible;
+  @override
+  Widget build(BuildContext context) {
+    if (!visible) return child;
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      label: '豆芽有新版本',
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          child,
+          PositionedDirectional(
+            end: -3,
+            top: -3,
+            child: DecoratedBox(
+              key: const ValueKey('app-update-dot'),
+              decoration: BoxDecoration(
+                color: colors.brightness == Brightness.dark
+                    ? const Color(0xffff716a)
+                    : const Color(0xffe43c43),
+                shape: BoxShape.circle,
+                border: Border.all(color: colors.surface, width: 1.5),
+              ),
+              child: const SizedBox.square(dimension: 11),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _UpdateLink extends StatelessWidget {
+  const _UpdateLink(this.version, this.onTap);
+  final String version;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    if (version.isEmpty) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Material(
+        color: theme.colorScheme.primary.withValues(alpha: .075),
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          minTileHeight: 48,
+          horizontalTitleGap: 8,
+          minLeadingWidth: 20,
+          leading: const Icon(Icons.system_update_rounded, size: 20),
+          title: Text('豆芽 $version 可更新', style: theme.textTheme.labelLarge),
+          trailing: const Icon(Icons.chevron_right_rounded, size: 20),
+          onTap: onTap,
+        ),
+      ),
+    );
+  }
+}
+
 const _files = ('files', Icons.folder_open_rounded, '文件');
 const _browser = ('openBrowser', Icons.language_rounded, '浏览器');
 const _navigation = [
@@ -162,11 +231,18 @@ const _navigation = [
 ];
 
 class _Shortcut extends StatelessWidget {
-  const _Shortcut(this.icon, this.label, this.onTap, {this.compact = false});
+  const _Shortcut(
+    this.icon,
+    this.label,
+    this.onTap, {
+    this.compact = false,
+    this.updateDot = false,
+  });
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final bool compact;
+  final bool updateDot;
 
   @override
   Widget build(BuildContext context) {
@@ -186,10 +262,13 @@ class _Shortcut extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  icon,
-                  color: theme.colorScheme.primary,
-                  size: compact ? 21 : 23,
+                _UpdateMark(
+                  Icon(
+                    icon,
+                    color: theme.colorScheme.primary,
+                    size: compact ? 21 : 23,
+                  ),
+                  updateDot,
                 ),
                 SizedBox(height: compact ? 4 : 7),
                 FittedBox(
@@ -227,7 +306,9 @@ class _WorkbenchState extends State<Workbench> {
     if (method == 'model') {
       showModelPicker(context, chat);
     } else if (method == 'agents' ||
-        (method == 'create' && chat.has('sshOnly') && !chat.has('cli'))) {
+        (method == 'create' &&
+            (chat.has('sshOnly') || _chooseAgentFirst(chat)) &&
+            !chat.has('cli'))) {
       chooseAgent(context, chat);
     } else if (method == 'closeCurrent') {
       final active = _currentAgent(chat);
@@ -319,7 +400,7 @@ class _WorkbenchState extends State<Workbench> {
             if (!chat.has('cli') &&
                 !chat.has('remote') &&
                 !chat.has('sshOnly') &&
-                chat.text('dsh').isNotEmpty) ...[
+                _dshInstalled(chat)) ...[
               ('dshUpdate', Icons.system_update_alt_rounded, '更新 DSH'),
               if (nativeDsh)
                 ('hubStop', Icons.power_settings_new_rounded, '关闭 DSH'),
@@ -368,6 +449,14 @@ class _WorkbenchState extends State<Workbench> {
                 ),
                 if (!chat.flag('simple'))
                   Text(_hostLabel(chat), style: theme.textTheme.bodySmall),
+                if (!relay)
+                  ListenableBuilder(
+                    listenable: chat,
+                    builder: (_, _) => _UpdateLink(
+                      _appUpdate(chat),
+                      () => Navigator.pop(ctx, 'appUpdate'),
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 LayoutBuilder(
                   builder: (context, bounds) {
@@ -482,7 +571,7 @@ class _WorkbenchState extends State<Workbench> {
             _open(method);
           },
         );
-        final agent = chat.text('agent');
+        final agent = _chooseAgentFirst(chat) ? '豆芽' : chat.text('agent');
         final name = chat.text('title');
         final host = _hostLabel(chat);
         final detail = [
@@ -539,7 +628,10 @@ class _WorkbenchState extends State<Workbench> {
                                 if (!wide)
                                   IconButton(
                                     tooltip: '对话列表',
-                                    icon: const Icon(Icons.menu_rounded),
+                                    icon: _UpdateMark(
+                                      const Icon(Icons.menu_rounded),
+                                      _appUpdate(chat).isNotEmpty,
+                                    ),
                                     onPressed: () =>
                                         _scaffold.currentState?.openDrawer(),
                                   ),
@@ -1006,10 +1098,13 @@ class _SessionsState extends State<_Sessions> {
                     label,
                     () => widget.onOpen(method),
                     compact: true,
+                    updateDot:
+                        method == 'settings' && _appUpdate(chat).isNotEmpty,
                   ),
                 ),
             ],
           ),
+          _UpdateLink(_appUpdate(chat), () => widget.onOpen('appUpdate')),
           const SizedBox(height: 12),
           TextField(
             controller: _search,

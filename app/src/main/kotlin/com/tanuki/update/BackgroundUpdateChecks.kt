@@ -17,7 +17,9 @@ data class ApkUpdateCheckState(
     val lastCheckedAt: Long = 0L,
     val lastErrorAt: Long = 0L,
     val lastError: String = "",
-    val notifiedVersion: String = ""
+    val notifiedVersion: String = "",
+    val candidate: AppUpdateAsset? = null,
+    val noRelease: Boolean = false
 ) {
     val checking: Boolean get() = status == UpdateCheckStatus.CHECKING
 
@@ -344,6 +346,8 @@ object BackgroundUpdateChecks {
     fun encodeApk(state: ApkUpdateCheckState): String = JSONObject()
         .put("schema", 1)
         .put("kind", "apk")
+        .put("candidate", state.candidate?.let(ApkReleaseLookup::encode))
+        .put("noRelease", state.noRelease)
         .put("status", persistedStatus(state.status))
         .put("installedVersion", state.installedVersion)
         .put("installedCode", state.installedCode)
@@ -384,6 +388,8 @@ object BackgroundUpdateChecks {
                 status = decodeStatus(json.optString("status")),
                 installedVersion = installedVersion,
                 installedCode = installedCode,
+                candidate = json.optJSONObject("candidate")?.let(ApkReleaseLookup::decode),
+                noRelease = json.optBoolean("noRelease"),
                 latestVersion = latestVersion,
                 latestCode = latestCode,
                 // 与 evaluateApk 保持一致：APK 只用 versionCode 判定，不额外比较 SemVer。

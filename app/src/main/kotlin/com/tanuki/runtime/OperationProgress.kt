@@ -46,6 +46,7 @@ internal fun operationLabel(command: String): String = when (command) {
     "component-uninstall-node" -> "准备卸载 Node.js"
     "component-uninstall-dsh" -> "准备卸载 DSH"
     "initialize" -> "准备运行环境"
+    "component-install-dsh" -> "安装 DSH"
     "health" -> "检查运行环境"
     "service-http-check" -> "检查助手连接"
     "background-probe" -> "正在检查后台运行"

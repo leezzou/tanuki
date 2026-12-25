@@ -376,6 +376,7 @@ object FailureCatalog {
         domain == FailureDomain.RUNTIME -> "START"
         cause == FailureCause.COMPATIBILITY -> null
         operation == "initialize" -> "INIT"
+        operation == "component-install-dsh" -> "DSH_INSTALL"
         operation == "health" -> "HEALTH"
         operation == "background-probe" -> "BACKGROUND"
         operation == "component-tools" -> "TOOLS"

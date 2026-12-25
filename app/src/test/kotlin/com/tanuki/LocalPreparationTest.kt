@@ -37,6 +37,16 @@ class LocalPreparationTest {
     private val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 synthetic-hash", 123)
     private val ready = Snapshot(environment = EnvironmentState.READY)
 
+    @Test fun baseInstallCanFinishWithNoAgentAndNoDshMetadata() {
+        val noDsh = components.copy(dshInstalled = false)
+        assertEquals(LocalPreparationAction.CHOOSE_AGENT, localPreparationAction(ready, noDsh, tools))
+        assertEquals(LocalPreparationAction.TOOLS, localPreparationAction(ready, noDsh, RequiredToolsStatus()))
+        assertEquals(LocalPreparationAction.CHOOSE_AGENT,
+            localPreparationAction(ready.copy(service = ServiceState.FAILED), noDsh, tools))
+        assertTrue(RuntimeRequirements.packages.containsAll(listOf("python3-pip", "python3-venv", "build-essential", "git", "curl")))
+        assertFalse(RuntimeRequirements.packages.any { "dsh" in it || "codex" in it })
+    }
+
     @Test fun remoteSessionsCannotEnterLocalChatFromGuide() {
         val running = ready.copy(service = ServiceState.RUNNING, webHealthy = true)
         for (phase in RemotePhase.entries) {

@@ -92,6 +92,9 @@ internal class WorkspaceHub(
         return withContext(agentStorageIo) {
             mapOf("profiles" to profiles.list(), "compatible" to AccountProfiles.shared, "defaults" to ModelChannel.defaults,
                 "accessClients" to ChannelAccess.all,
+                "deepSeekState" to if (!agents.remote && runtime.state.value.remote.usingPhone)
+                    (runtime.context.applicationContext as com.tanuki.TanukiApp).deepSeekAccounts.frame()
+                    else emptyMap<String,Any>(),
                 "planState" to if (!agents.remote && runtime.state.value.remote.usingPhone)
                     (runtime.context.applicationContext as com.tanuki.TanukiApp).planAccounts.frame()
                     else emptyMap<String,Any>())
@@ -115,7 +118,7 @@ internal class WorkspaceHub(
             val profile = when {
                 provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(provider) ?: return@withContext DshModelStatus.READY
                 provider.startsWith("douya-") -> profiles.find(provider.removePrefix("douya-"))
-                    ?.takeIf { it.optBoolean("linked") || it.isPlan() }
+                    ?.takeIf { it.optBoolean("linked") || it.isHosted() }
                 else -> return@withContext DshModelStatus.READY
             }
             DshModelStatus.of(profile, model)
@@ -233,7 +236,7 @@ internal class WorkspaceHub(
     private fun channelRoute(profile: JSONObject): String {
         val id = profile.getString("id")
         return when {
-            profile.isPlan() -> planProviderId(id)
+            profile.isHosted() -> "douya-$id"
             profile.optBoolean("account") -> profile.getString("provider")
             else -> "douya-$id"
         }
@@ -261,7 +264,7 @@ internal class WorkspaceHub(
         val id = profile.getString("id")
         val official = profile.optBoolean("account")
         val route = channelRoute(profile)
-        if (official) require(!remove && (route == ChannelAccess.DEEPSEEK || profile.isPlan()))
+        if (official) require(!remove && (route == ChannelAccess.DEEPSEEK || profile.isHosted()))
         if (!remove) {
             require(official || profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
             if (session.isNullOrBlank()) {
@@ -274,7 +277,7 @@ internal class WorkspaceHub(
             if (!official) withContext(agentStorageIo) { profiles.linked(id, true) }
         }
         if (official) {
-            if (profile.isPlan()) {
+            if (profile.isHosted()) {
                 // 登录刚结束时先同步宿主可见模型，再切换该对话的模型。
                 ChannelHost.refreshPlans()
                 check(kotlinx.coroutines.withTimeoutOrNull(6000) {
@@ -349,6 +352,10 @@ internal class WorkspaceHub(
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
                        permissionAvailable: () -> Boolean): Any? {
+        if (call.method.startsWith("hubDeepSeek")) {
+            check(!agents.remote && runtime.state.value.remote.usingPhone)
+            return (runtime.context.applicationContext as com.tanuki.TanukiApp).deepSeekAccounts.perform(activity,call)
+        }
         if (call.method.startsWith("hubPlan")) {
             check(!agents.remote && runtime.state.value.remote.usingPhone)
             val plans = (runtime.context.applicationContext as com.tanuki.TanukiApp).planAccounts
@@ -410,7 +417,7 @@ internal class WorkspaceHub(
                 command(call.method)
                 null
             }
-            "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubCancel", "hubRemote" -> {
+            "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubInstallDsh", "hubCancel", "hubRemote" -> {
                 command(call.method)
                 null
             }
@@ -454,7 +461,12 @@ internal class WorkspaceHub(
                 val program = AgentProgram.valueOf(arg("program"))
                 val id = arg("profileId")
                 val model = call.argument<String>("model")
-                withContext(agentStorageIo) { profiles.assign(program, id, model) }
+                val revision = call.argument<String>("revision")
+                if (revision != null) require(arg("scope") == agents.scopeId)
+                withContext(agentStorageIo) {
+                    if (revision != null) profiles.bindChoice(program, AgentModelChoice(id, revision, requireNotNull(model)))
+                    else profiles.assign(program, id, model)
+                }
                 null
             }
             "hubSelectCli" -> mutations.withLock {
@@ -468,6 +480,12 @@ internal class WorkspaceHub(
                 agents.start(thread.program)
                 null
             }
+            "hubLaunchOptions" -> {
+                require(!agents.remote && runtime.state.value.remote.usingPhone && arg("scope") == agents.scopeId)
+                val options = withContext(agentStorageIo) { profiles.launchOptions() }
+                check(runtime.state.value.remote.usingPhone)
+                mapOf("profiles" to options, "compatible" to AccountProfiles.shared)
+            }
             "hubProfiles" -> profileView()
             "hubAccess" -> mutations.withLock {
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
@@ -478,7 +496,7 @@ internal class WorkspaceHub(
                     syncScopes(id)
                     withContext(agentStorageIo) { profiles.get(id) }
                 } else saved
-                if (preview.isPlan()) ChannelHost.refreshPlans()
+                if (preview.isHosted()) ChannelHost.refreshPlans()
                 // 暂停不是删除。保存原始选择，恢复时仍要核对本机、目标会话和模型权限。
                 val waiting = if (agents.current == null) waitingFor(selected) else null
                 if (waiting?.id == id) {
