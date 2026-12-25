@@ -330,6 +330,8 @@ internal class WorkspaceHub(
         val mode = runtime.backends.current
         return mapOf(
             "channelRevision" to channelRevision,
+            "localExtensions" to (!agents.remote && s.remote.usingPhone),
+            "localDshExtensions" to (!agents.remote && s.remote.usingPhone && s.service == ServiceState.RUNNING),
             "agentToolsAvailable" to (!agents.remote && s.remote.usingPhone &&
                 agents.current?.program?.let { it in com.tanuki.agents.DeviceToolPolicy.supported } == true),
             "preferences" to revision, "simple" to prefs.getBoolean("simple", true),
@@ -357,6 +359,16 @@ internal class WorkspaceHub(
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
                        permissionAvailable: () -> Boolean): Any? {
+        if (call.method == "hubExtDecision") {
+            check(!agents.remote && runtime.state.value.remote.usingPhone)
+            val thread = requireNotNull(agents.current)
+            return runtime.extensions.approvals.decide(thread.id,requireNotNull(call.argument<String>("request")),
+                call.argument<Boolean>("allow") == true)
+        }
+        if (call.method.startsWith("hubExtLocal")) {
+            check(!agents.remote && runtime.state.value.remote.usingPhone)
+            return runtime.extensions.manage(call.method, call.arguments as? Map<*, *> ?: emptyMap<String,Any>())
+        }
         if (call.method == "hubExtDevices" || call.method == "hubExtAccess") return withContext(agentStorageIo) {
             check(!agents.remote && runtime.state.value.remote.usingPhone)
             val registry = runtime.deviceTools
@@ -395,6 +407,10 @@ internal class WorkspaceHub(
         }
         if (call.method.startsWith("hubExt")) return extensions.handle(call, selected)
         fun arg(key: String) = requireNotNull(call.argument<String>(key))
+        fun selection() = CliSelection.checked(
+            call.argument("scope"), agents.scopeId, arg("profileId"),
+            call.argument("revision"), call.argument("model"), call.argument<Boolean>("useDefault") == true
+        )
         return when (call.method) {
             "hubAccountState", "hubAccountStart", "hubAccountCancel" -> {
                 check(!agents.remote && runtime.state.value.remote.usingPhone)
@@ -480,25 +496,24 @@ internal class WorkspaceHub(
             "hubBindAgent" -> mutations.withLock {
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val program = AgentProgram.valueOf(arg("program"))
-                val id = arg("profileId")
-                val model = call.argument<String>("model")
-                val revision = call.argument<String>("revision")
-                if (revision != null) require(arg("scope") == agents.scopeId)
+                val choice = selection()
                 withContext(agentStorageIo) {
-                    if (revision != null) profiles.bindChoice(program, AgentModelChoice(id, revision, requireNotNull(model)))
-                    else profiles.assign(program, id, model)
+                    check(runtime.state.value.remote.usingPhone)
+                    profiles.applySelection(program, choice)
                 }
                 null
             }
             "hubSelectCli" -> mutations.withLock {
                 val thread = requireNotNull(agents.current)
-                require(!agents.remote && !thread.running && !thread.loading)
-                val id = arg("profileId")
-                val model = call.argument<String>("model")
-                withContext(agentStorageIo) { profiles.assign(thread.program, id, model) }
-                require(agents.current === thread && !thread.running)
+                require(!agents.remote && runtime.state.value.remote.usingPhone && !thread.running && !thread.loading)
+                val choice = selection()
+                withContext(agentStorageIo) {
+                    check(runtime.state.value.remote.usingPhone)
+                    profiles.applySelection(thread.program, choice)
+                }
+                require(agents.current === thread && !thread.running && !thread.loading && runtime.state.value.remote.usingPhone)
                 agents.archive(thread)
-                agents.start(thread.program)
+                agents.start(thread.program, confirmed = choice)
                 null
             }
             "hubLaunchOptions" -> {
@@ -551,10 +566,14 @@ internal class WorkspaceHub(
             "hubSavedModels" -> {
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id = arg("profileId")
+                val program = call.argument<String>("program") ?: agents.current?.program?.name ?: ChannelAccess.DSH
                 val profile = withContext(agentStorageIo) { profiles.get(id) }
-                val program=call.argument<String>("program") ?: agents.current?.program?.name ?: "DSH"
-                require(ChannelAccess.allowed(profile,program))
-                if (profile.has("models")) ChannelAccess.filter(profile,program)
+                if (program != ChannelAccess.DSH) {
+                    require(arg("scope") == agents.scopeId && arg("revision") == profile.getString("revision"))
+                }
+                require(ChannelAccess.allowed(profile, program))
+                if (profile.has("models") || profile.optJSONObject("modelAccess")?.has(program) == true)
+                    ChannelAccess.filter(profile, program)
                 else withContext(Dispatchers.IO) { ModelChannel.models(profile) }
             }
             "hubModels" -> {

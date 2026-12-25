@@ -41,7 +41,7 @@ internal class CliSession(
         check(ready && waiting.compareAndSet(false, true))
         try {
             stopping.set(false)
-            permitted = if (remote) emptySet() else tools?.names().orEmpty()
+            permitted = if (remote) emptySet() else tools?.beginTurn().orEmpty()
             val frame = JSONObject().put("type", "prompt").put("text", text)
             if (permitted.isNotEmpty()) frame.put("deviceTools", org.json.JSONArray(permitted))
             if (trustWorkspace) frame.put("trustWorkspace", true)
@@ -112,8 +112,11 @@ internal class CliSession(
                     "tool" -> emit(mapOf("type" to kind, "callId" to frame.getString("callId").take(100),
                         "name" to frame.optString("name").take(80), "status" to frame.optString("status").take(24)))
                     "error", "done" -> {
+                        val limited = !remote && kind == "error" && !authorized && program == AgentProgram.CLAUDE &&
+                            frame.optString("reason") == "workspaceProc"
                         authorized = false
                         permitted = emptySet()
+                        tools?.finishTurn()
                         waiting.set(false)
                         val reason = frame.optString("reason")
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
@@ -121,12 +124,14 @@ internal class CliSession(
                         val message = when {
                             !remote && authorize != null && reason == "channel" ->
                                 "此渠道不可用，请检查账号、模型和可见范围"
+                            limited -> "Claude Code 无法打开工作区，当前环境缺少进程目录。请在设置 → 运行环境选择免 Root 方式"
                             request -> "Gemini 需要确认本机工作区的信任设置"
                             gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
                                 "请在${if (remote) "远程主机" else "本机"}终端运行 gemini，检查目录信任设置"
                             else -> "本轮未完成，请检查 ${program.title} 的登录、模型或网络"
                         }
                         emit(mapOf("type" to kind, "reason" to when {
+                            limited -> "workspaceProc"
                             request -> "workspaceTrust"
                             !remote && authorize != null && reason == "channel" -> reason
                             reason == "cancelled" -> reason
@@ -143,6 +148,7 @@ internal class CliSession(
         } finally {
             timer.cancel()
             closer.cancel()
+            tools?.finishTurn()
         }
     }
     /** 回包只交还原请求，不进入聊天、历史、诊断或模型渠道。截图分段转交，允许取消打断。 */

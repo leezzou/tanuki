@@ -15,6 +15,7 @@ void main() {
   const route = 'douya-$id';
   Wire profile() => {
     'id': id,
+    'revision': 'plan-revision',
     'provider': 'chatgpt',
     'name': '工作账号',
     'model': 'gpt-demo-a',
@@ -107,6 +108,7 @@ void main() {
     );
     chat.apply({
       'id': 's',
+      'agentScope': 'phone',
       'online': true,
       'cli': cli,
       'remote': remote,
@@ -225,6 +227,8 @@ void main() {
       'id': 's',
       'profileId': id,
       'model': 'gpt-demo-a',
+      'revision': 'plan-revision',
+      'scope': 'phone',
     });
   });
 

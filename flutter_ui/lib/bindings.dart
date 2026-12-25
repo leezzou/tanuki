@@ -102,6 +102,11 @@ class _AgentBindings extends StatelessWidget {
 
   List<Wire> _options(String program) => _agentOptions(data, program);
 
+  // 暂停或撤销可见范围并没有解除绑定。仅显示不可用状态，不透露受限渠道的名称或模型。
+  bool _assigned(String program) => records(
+    data['profiles'],
+  ).any((row) => (row['agents'] as List?)?.contains(program) == true);
+
   Future<void> _choose(
     BuildContext context,
     String id,
@@ -113,6 +118,12 @@ class _AgentBindings extends StatelessWidget {
       return <String, dynamic>{...row, 'model': _choiceFor(row, id)};
     }).toList();
     final source = chat.id;
+    final scope = chat.text('agentScope');
+    bool currentHost() =>
+        context.mounted &&
+        chat.id == source &&
+        !chat.has('remote') &&
+        scope == chat.text('agentScope');
     final pick = await showModalBottomSheet<(String, String?)>(
       context: context,
       showDragHandle: true,
@@ -168,10 +179,10 @@ class _AgentBindings extends StatelessWidget {
               ListTile(
                 leading: const Icon(Icons.login_rounded),
                 title: Text('登录 $name'),
-                subtitle: current == null ? null : const Text('登录不会更改已选渠道'),
+                subtitle: _assigned(id) ? const Text('登录不会更改已选渠道') : null,
                 onTap: () => Navigator.pop(ctx, ('login', null)),
               ),
-            if (current != null)
+            if (_assigned(id))
               ListTile(
                 leading: const Icon(Icons.link_off_rounded),
                 title: const Text('恢复 CLI 自带设置'),
@@ -181,11 +192,7 @@ class _AgentBindings extends StatelessWidget {
         ),
       ),
     );
-    if (pick == null ||
-        !context.mounted ||
-        chat.id != source ||
-        chat.has('remote'))
-      return;
+    if (pick == null || !currentHost()) return;
     if (pick.$1 == 'login') {
       await _officialLogin(context, chat, id);
       return;
@@ -195,19 +202,27 @@ class _AgentBindings extends StatelessWidget {
       return;
     }
     if (pick.$1 == current?['id'] && pick.$2 == null) return;
-    String? model;
+    final channel = options.where((row) => row['id'] == pick.$1).firstOrNull;
+    final restore = pick.$1.isEmpty;
+    if (scope.isEmpty || (!restore && channel?['revision'] is! String)) {
+      chat.message('渠道已变更，请刷新后重试');
+      return;
+    }
+    String? model = channel?['model'] as String?;
     if (pick.$2 == 'default') {
       if (pick.$1 != current?['id']) return;
       model = current!['model'] as String;
     } else if (pick.$2 == 'more') {
-      final channel = options.firstWhere((row) => row['id'] == pick.$1);
+      if (channel == null) return;
       try {
         chat.message('正在获取模型…');
         final result = await chat.query('hubSavedModels', {
           'profileId': pick.$1,
           'program': id,
+          'scope': scope,
+          'revision': channel['revision'],
         });
-        if (!context.mounted || chat.id != source || chat.has('remote')) return;
+        if (!currentHost()) return;
         chat.message('');
         final models = (result as List).cast<String>();
         if (models.isEmpty) {
@@ -215,18 +230,20 @@ class _AgentBindings extends StatelessWidget {
           return;
         }
         model = await _selectSavedModel(context, models, channel, name);
-        if (model == null ||
-            !context.mounted ||
-            chat.id != source ||
-            chat.has('remote'))
-          return;
+        if (model == null || !currentHost()) return;
       } on PlatformException catch (e) {
         chat.message(e.message ?? '读取模型失败');
         return;
       }
     }
     final ok = await chat.tryAction('hubBindAgent', {
-      if (model != null) 'model': model,
+      'scope': scope,
+      if (restore)
+        'useDefault': true
+      else ...{
+        'revision': channel!['revision'],
+        'model': model,
+      },
       'program': id,
       'profileId': pick.$1,
     });
@@ -241,7 +258,7 @@ class _AgentBindings extends StatelessWidget {
     final profile = _options(
       id,
     ).where((p) => (p['agents'] as List?)?.contains(id) ?? false).firstOrNull;
-    final assigned = profile != null;
+    final assigned = _assigned(id);
     final model = profile == null ? null : _choiceFor(profile, id);
     final isRemote = chat.has('remote');
     return Padding(
@@ -270,13 +287,14 @@ class _AgentBindings extends StatelessWidget {
                   Row(
                     children: [
                       if (assigned) ...[
-                        _StatusDot(true),
+                        _StatusDot(profile != null),
                         const SizedBox(width: 6),
                       ],
                       Flexible(
                         child: Text(
                           _shortChannel(
-                            profile?['name'] as String? ?? '使用自带设置',
+                            profile?['name'] as String? ??
+                                (assigned ? '渠道不可用' : '使用自带设置'),
                           ),
                           semanticsLabel: profile?['name'] as String?,
                           style: theme.textTheme.bodySmall,

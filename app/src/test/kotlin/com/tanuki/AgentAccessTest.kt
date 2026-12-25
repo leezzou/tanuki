@@ -3,7 +3,7 @@ package com.tanuki
 import com.tanuki.runtime.*
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -12,6 +12,39 @@ class AgentAccessTest {
         override val input = ByteArrayInputStream(byteArrayOf())
         override val output = ByteArrayOutputStream()
         override fun close() = Unit
+    }
+
+    @Test fun installationWaitsForAnAlreadyClosedInventoryPipe() = runBlocking {
+        val access = AgentAccess()
+        val previous = object : Pipe(), TrackedLocalPipe {
+            lateinit var exited: () -> Unit
+            override fun onStopped(callback: () -> Unit) { exited = callback }
+        }
+        val inspection = access.open(null, AgentProgram.GEMINI, false) { previous }
+        suspend fun install() = access.open(null, AgentProgram.GEMINI, true) { Pipe() }
+        assertTrue(runCatching { install() }.exceptionOrNull() is AgentBusy)
+        inspection.close()
+        val next = async(start=CoroutineStart.UNDISPATCHED) { runCatching { install() } }
+        assertFalse("进程退出前不能让安装器启动或误报繁忙", next.isCompleted)
+        previous.exited()
+        next.await().getOrThrow().close()
+    }
+
+    @Test fun cancelledFollowupNeverStartsTheNextCommand() = runBlocking {
+        val access = AgentAccess()
+        val previous = object : Pipe(), TrackedLocalPipe {
+            lateinit var exited: () -> Unit
+            override fun onStopped(callback: () -> Unit) { exited = callback }
+        }
+        access.open(null, AgentProgram.GOOSE, false) { previous }.close()
+        var opened = false
+        val next = async(start=CoroutineStart.UNDISPATCHED) {
+            runCatching { access.open(null,AgentProgram.QWEN,true) { opened=true; Pipe() } }
+        }
+        next.cancelAndJoin()
+        previous.exited()
+        assertFalse(opened)
+        access.open(null,AgentProgram.QWEN,true) { Pipe() }.close()
     }
 
     @Test fun oneSetupPerHostAndNoInstallingIntoLiveProgram() = runBlocking {

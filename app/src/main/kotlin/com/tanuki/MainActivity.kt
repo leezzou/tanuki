@@ -119,8 +119,10 @@ class MainActivity : ComponentActivity() {
             check(!environmentBlocksFileWrites(manager.state.value, updates.hasActiveOperation)) {
                 "环境操作正在进行，文件可继续浏览；请等待操作完成后再写入。"
             }
-            check(!manager.hasLiveChild && manager.state.value.service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)) {
-                "请先停止 DSH，再管理文件；避免与 Agent 同时修改文件。"
+            val idleServices = setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)
+            check(!manager.hasLiveChild && manager.state.value.service in idleServices) {
+                com.tanuki.ui.FileAccessPresentation.writeNotice(
+                    manager.state.value.service !in idleServices, manager.localAgentCount > 0)
             }
         }, manager.workspaceStorage, phoneRoots = { PhoneStorageAccess.roots(this) }, requirePhoneWrite = {
             check(PhoneStorageAccess.isWriteGranted(this)) { "手机存储写权限已撤销，源文件未删除" }
@@ -755,6 +757,7 @@ class MainActivity : ComponentActivity() {
                             onReselectExternal = { openExternalDocument.launch(arrayOf("*/*")) },
                             onExport = { confirmation = "EXPORT" }, modifier = modifier, bottomInset = bottomInset,
                             runtimeRunning = s.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING),
+                            localClients = agentLeases > 0,
                             environmentBusy = environmentBlocksFileWrites(s, updates.hasActiveOperation),
                             onStop = { confirmation = "STOP" },
                             fullscreen = fileViewerFullscreen,

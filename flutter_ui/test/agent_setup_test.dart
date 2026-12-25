@@ -10,7 +10,13 @@ void main() {
   late List<(String, Wire)> calls;
   late int inspections;
   Wire? launchOptions;
-  setUp(() => launchOptions = null);
+  void Function(String)? refreshAccount;
+  bool parallel = false;
+  setUp(() {
+    launchOptions = null;
+    refreshAccount = null;
+    parallel = false;
+  });
 
   Future<void> open(WidgetTester tester, [Wire? state]) async {
     calls = [];
@@ -25,6 +31,11 @@ void main() {
           return null;
         }
         calls.add((method, args));
+        if (method == 'hubDeepSeekRefresh' || method == 'hubPlanRefresh') {
+          refreshAccount?.call(args['profileId'] as String);
+          return {'issue': ''};
+        }
+        if (method == 'hubProfiles') return launchOptions;
         return null;
       },
     );
@@ -35,7 +46,8 @@ void main() {
         home: Scaffold(
           body: Builder(
             builder: (context) => TextButton(
-              onPressed: () => chooseAgent(context, chat),
+              onPressed: () =>
+                  chooseAgent(context, chat, forParallel: parallel),
               child: const Text('打开'),
             ),
           ),
@@ -170,6 +182,175 @@ void main() {
       'revision': 'r1',
       'model': 'ds-b',
     });
+  });
+
+  Wire unavailable({bool assigned = true}) => {
+    'id': 'ds-local',
+    'provider': 'deepseek-login',
+    'revision': 'before',
+    'shared': true,
+    'account': true,
+    'name': 'DeepSeek',
+    'agents': [if (assigned) 'CODEX'],
+    'enabled': true,
+    'signedIn': true,
+    'available': false,
+    'visible': ['CODEX'],
+    'models': <String>[],
+    'model': '',
+  };
+
+  Future<void> openChannels(WidgetTester tester, List<Wire> profiles) async {
+    launchOptions = {
+      'profiles': profiles,
+      'compatible': {
+        'deepseek-login': ['CODEX', 'CLAUDE'],
+        'chatgpt': ['CODEX'],
+      },
+    };
+    await open(tester, {
+      'id': '',
+      'host': '本机',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'installed': false,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+  }
+
+  testWidgets('空目录直接刷新，跳过暂停、隐藏和已退出账号，点击后仍要选择具体模型', (tester) async {
+    final channel = unavailable(assigned: false);
+    refreshAccount = (id) {
+      expect(id, 'ds-local');
+      channel.addAll({
+        'available': true,
+        'revision': 'fresh',
+        'model': 'ds-fast',
+        'models': ['ds-fast', 'ds-pro'],
+      });
+    };
+    await openChannels(tester, [
+      channel,
+      {...channel, 'id': 'paused', 'enabled': false},
+      {
+        ...channel,
+        'id': 'hidden',
+        'visible': ['CLAUDE'],
+      },
+      {...channel, 'id': 'expired', 'signedIn': false},
+      {
+        ...channel,
+        'id': 'denied',
+        'modelAccess': {'CODEX': <String>[]},
+      },
+    ]);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    expect(find.text('账号与渠道'), findsOneWidget);
+    await tap(tester, find.text('刷新模型'));
+    expect(calls.single.$1, 'hubDeepSeekRefresh');
+    expect(calls.single.$2['profileId'], 'ds-local');
+    expect(find.text('刷新模型'), findsNothing);
+    await tap(tester, find.text('Codex'));
+    await tap(tester, find.text('ds-pro'));
+    expect(calls.last.$1, 'agent');
+    expect(calls.last.$2, {
+      'id': '',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'profileId': 'ds-local',
+      'revision': 'fresh',
+      'model': 'ds-pro',
+    });
+  });
+
+  testWidgets('多个计费账号互相独立，仍能刷新空目录而不覆盖可用账号', (tester) async {
+    final current = unavailable()
+      ..addAll({
+        'id': 'working',
+        'available': true,
+        'model': 'ds-current',
+        'models': ['ds-current'],
+      });
+    await openChannels(tester, [current, unavailable(assigned: false)]);
+    await tap(tester, find.text('刷新模型'));
+    expect(calls.single.$2['profileId'], 'ds-local');
+    await tap(tester, find.text('Codex'));
+    expect(calls.last.$2['profileId'], 'working');
+    expect(calls.last.$2['model'], 'ds-current');
+  });
+
+  testWidgets('有账号但没有可用模型时，点程序名不会按 CLI 默认账号计费', (tester) async {
+    await openChannels(tester, [unavailable(assigned: false)]);
+    expect(find.text('自带设置'), findsOneWidget);
+    await tap(tester, find.text('Codex'));
+    expect(calls.single.$1, 'hubProfiles');
+  });
+
+  for (final member in [false, true]) {
+    testWidgets('明确选自带设置要锁定主机和空绑定，协作成员 $member', (tester) async {
+      parallel = member;
+      await openChannels(tester, [unavailable(assigned: false)]);
+      await tap(tester, find.text('自带设置'));
+      expect(calls.single.$1, member ? 'parallelAdd' : 'agent');
+      expect(calls.single.$2, {
+        'id': '',
+        'program': 'CODEX',
+        'scope': 'phone',
+        'useDefault': true,
+      });
+    });
+  }
+
+  testWidgets('渠道数据异常时不退回官方登录', (tester) async {
+    launchOptions = {'profiles': null};
+    await open(tester, {
+      'id': '',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+    expect(find.textContaining('账号读取失败，点按重试'), findsOneWidget);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, find.text('Codex'));
+    expect(calls, isEmpty);
+  });
+
+  testWidgets('已选账号不可用时点 Agent 直达账号管理，不擅自启动或登录', (tester) async {
+    await openChannels(tester, [unavailable()]);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, find.text('Codex'));
+    expect(calls.map((item) => item.$1), ['hubProfiles']);
+    expect(find.text('按 Agent'), findsOneWidget);
+  });
+
+  testWidgets('刷新途中切换主机时停止后续账号请求', (tester) async {
+    final row = unavailable();
+    refreshAccount = (id) => chat.apply({'agentScope': 'changed'});
+    await openChannels(tester, [
+      row,
+      {...row, 'id': 'second'},
+    ]);
+    await tap(tester, find.text('刷新模型'));
+    expect(calls.single.$1, 'hubDeepSeekRefresh');
+    expect(find.textContaining('已切换'), findsOneWidget);
+  });
+
+  testWidgets('已暂停并撤销可见范围后刷新只读本机列表', (tester) async {
+    final row = unavailable()
+      ..addAll({
+        'enabled': false,
+        'visible': ['CLAUDE'],
+      });
+    await openChannels(tester, [row]);
+    expect(find.text('用 ChatGPT 登录'), findsNothing);
+    await tap(tester, find.text('刷新模型'));
+    expect(calls, isEmpty);
+    await tap(tester, find.text('账号与渠道'));
+    expect(calls.single.$1, 'hubProfiles');
   });
 
   testWidgets('没有环境或维护中不发起检测', (tester) async {

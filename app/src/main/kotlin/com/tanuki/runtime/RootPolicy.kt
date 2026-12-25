@@ -6,16 +6,20 @@ import java.io.File
 internal data class RootKernel(val bits: Int) {
     fun supports(mask: Int) = bits and mask == mask
     val chroot get() = supports(1 or 2 or 128 or 256 or 1024 or 4096)
-    val container get() = chroot && supports(4 or 8 or 16 or 512)
+    // PID 命名空间和挂载私有 proc 是两个独立检查。没有后者时绝不挂入宿主进程目录。
+    val privateProc get() = supports(2 or 4 or 128 or 8192)
+    val container get() = chroot && privateProc && supports(8 or 16 or 512)
     val network get() = supports(32)
     val cgroupV2 get() = supports(2048)
     val namespaces get() = listOf(2 to "mnt",4 to "pid",8 to "ipc",16 to "uts",32 to "net",64 to "cgroup")
         .mapNotNull { (flag,name) -> name.takeIf { supports(flag) } }
     companion object {
         fun decode(raw: String): RootKernel? {
-            val flag = Regex("""DOUYA_ROOT_V1 ([1-9]\d{0,3})""").matchEntire(raw.trim())
+            val flag = Regex("""DOUYA_ROOT_V1 ([1-9]\d{0,4})""").matchEntire(raw.trim())
                 ?.groupValues?.get(1)?.toIntOrNull() ?: return null
-            return RootKernel(flag).takeIf { flag <= 8191 && it.supports(1) }
+            return RootKernel(flag).takeIf {
+                flag <= 16383 && it.supports(1) && (!it.supports(8192) || it.privateProc)
+            }
         }
     }
 }
@@ -35,8 +39,11 @@ internal class RootSession {
             else -> Grant(Status.INCOMPATIBLE,result)
         }
     }
-    @Synchronized fun lost() {
-        if (allowed) grant=Grant(Status.REVOKED,null)
+    /** 只撤回启动此请求的授权。相同内核位图下的新授权也不能被旧进程迟到的拒绝撤回。 */
+    @Synchronized fun lost(expected: RootKernel? = kernel): Boolean {
+        if (!allowed || expected == null || grant.kernel !== expected) return false
+        grant = Grant(Status.REVOKED, null)
+        return true
     }
     @Synchronized fun disable() { grant=Grant(Status.DISABLED,null) }
 }
@@ -52,7 +59,10 @@ internal object RootLaunch {
         "/opt/engines" to "engines","/tmp" to "guest-tmp","/opt/tanuki" to "browser-tools",
         "/opt/tanuki-phone" to "phone-tools","/opt/tanuki-startup" to "dsh-startup-tools")
 
-    fun plan(layout: GuestLayout, packageName: String, container: Boolean, offline: Boolean): EngineLaunchPlan = with(layout) {
+    fun plan(
+        layout: GuestLayout, packageName: String, container: Boolean, offline: Boolean, privatePid: Boolean = container
+    ): EngineLaunchPlan = with(layout) {
+        require(!container || privatePid)
         require(root==File(base,"runtime/ubuntu") && workspace==File(base,"workspaces"))
         require(packageName.matches(Regex("""com\.tanuki\.modern(?:\.rewrite)?(?:\.workspacecheck)?""")))
         require(base.parentFile?.name==packageName && base.name=="files")
@@ -60,6 +70,7 @@ internal object RootLaunch {
         require(binds.size%2==0 && binds.size<=64 && environment.size<=512 && argv.size<=512)
         require((environment+argv).all { '\u0000' !in it } && environment.all { it.indexOf('=')>0 })
         var flags = if (offline) 16 else 0
+        if (!container && privatePid) flags = flags or 32
         val targets = mutableSetOf<String>()
         var project=""
         val store=File(base,"link-store").absolutePath

@@ -13,6 +13,9 @@ const commands = {
   ANTIGRAVITY:'agy', QWEN:'qwen', GOOSE:'goose', PI:'pi', CUSTOM:'douya-agent'
 };
 const program = process.argv[1];
+// 本机 Goose 会把 --with-extension 写入会话，并在 --resume 时自动重启旧命令。
+// 只由豆芽持久化已确认的文字上下文。SSH 没有本机工具，继续使用官方命名会话。
+const localGoose = program === 'GOOSE' && typeof douyaToolHost !== 'undefined';
 const providerKeys = {
   openai:'OPENAI_API_KEY', anthropic:'ANTHROPIC_API_KEY', google:'GEMINI_API_KEY',
   deepseek:'DEEPSEEK_API_KEY', openrouter:'OPENROUTER_API_KEY', groq:'GROQ_API_KEY', mistral:'MISTRAL_API_KEY'
@@ -105,7 +108,7 @@ function init(frame) {
   }
   if (frame.sessionId) {
     check(validSession(frame.sessionId));
-    sessionId = frame.sessionId;
+    if (!localGoose) sessionId = frame.sessionId;
   }
   // 受管会话还需保留已确认的文字。首个渠道请求被拒绝时，厂商会话可能已在本地写下提问。
   if (frame.history != null && (!sessionId || managed)) {
@@ -243,6 +246,8 @@ function environment(settings,turn) {
       set('GOOGLE_GEMINI_BASE_URL',sdkRoot(baseUrl,'/v1beta'));
       break;
     case 'QWEN':
+      // 豆芽已用首条消息生成标题。不要在回答后再请求一次计费模型生成标题。
+      if (apiKey) set('QWEN_DISABLE_AUTO_TITLE','1');
       set('OPENAI_API_KEY',apiKey);
       set('OPENAI_BASE_URL',baseUrl);
       break;
@@ -268,6 +273,7 @@ function environment(settings,turn) {
       }
       if (program === 'GOOSE') {
         env.GOOSE_MODE = 'approve';
+        if (localGoose) env.GOOSE_DISABLE_SESSION_NAMING = 'true';
         if (provider || apiKey) env.GOOSE_PROVIDER = p;
         set('GOOSE_MODEL',model);
         if (baseUrl) {
@@ -325,7 +331,8 @@ function invocation(text) {
       break;
     case 'QWEN':
       args = ['--output-format','stream-json','--include-partial-messages',...modelArgs,...resume];
-      if (apiKey) args.push('--auth-type','openai');
+      // 只为豆芽明确配置的渠道启用最小模式，禁用额外的后台记忆提取；保留显式 MCP 与会话参数。
+      if (apiKey) args.push('--bare','--auth-type','openai');
       break;
     case 'OPENCODE':
       args = ['run','--format','json'];
@@ -342,10 +349,13 @@ function invocation(text) {
       text = JSON.stringify({event:'user',message:{content:text}});
       break;
     case 'GOOSE':
-      // goose 的流式输出不含会话 ID，使用本连接生成的唯一命名会话。
-      id = sessionId || 'douya-' + randomUUID();
-      args = ['run','--instructions','-','--output-format','stream-json','--name',id];
-      if (sessionId) args.push('--resume');
+      args = ['run','--instructions','-','--output-format','stream-json'];
+      if (localGoose) args.push('--no-session');
+      else {
+        id = sessionId || 'douya-' + randomUUID();
+        args.push('--name',id);
+        if (sessionId) args.push('--resume');
+      }
       break;
     case 'PI':
       // 非交互模式没有工具审批入口，禁用会直接执行的内置工具。
@@ -524,6 +534,8 @@ function finish(turn,code) {
     return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
   }
   if (turn.denied) return send({type:'error',reason:'channel'});
+  if (code>0 && turn.workspaceProc && !turn.answer && !turn.id && !turn.authorized && limitedWorkspace())
+    return send({type:'error',reason:'workspaceProc'});
   if (incomplete) return error(failure);
   if (turn.pending) send({type:'text',text:turn.pending});
   if (turn.id && turn.id !== sessionId) {
@@ -639,6 +651,35 @@ function prompt(text,approve,tools) {
   });
 }
 
+// 只在本机工作区可读但没有进程目录时检查一种已复现的 CLI 启动错误。
+// 远端桥不含本机网关。正常会话继续忽略标准错误，诊断绝不进入历史或日志。
+function limitedWorkspace() {
+  if (program!=='CLAUDE' || typeof managedGateway==='undefined' || process.platform!=='linux') return false;
+  try {
+    if (process.cwd()!=='/workspaces' || fs.lstatSync('/proc/self',{throwIfNoEntry:false})) return false;
+    const fd=fs.openSync('/workspaces',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+    try {
+      const here=fs.statSync('.',{bigint:true}), opened=fs.fstatSync(fd,{bigint:true});
+      if (here.dev!==opened.dev || here.ino!==opened.ino) return false;
+      try { fs.readlinkSync('/proc/self/fd/'+fd); }
+      catch (e) { return e.code==='ENOENT'; }
+    } finally { fs.closeSync(fd); }
+  } catch {}
+  return false;
+}
+
+function checkWorkspaceError(stream,turn) {
+  const expected=Buffer.from('Error: Can\'t access working directory /workspaces: Path "/workspaces" does not exist\n');
+  // 只保留匹配位置，不拼接或保存任何子进程输出。其他报错及附加内容一律不判为该问题。
+  let at=0;
+  stream.on('error',()=>{ at=-1; });
+  stream.on('data',bytes=>{
+    if (at<0) return;
+    for (const byte of bytes) if (byte!==expected[at++]) { at=-1; break; }
+  });
+  stream.on('end',()=>{ turn.workspaceProc=at===expected.length || at===expected.length-1; });
+}
+
 function launch(turn,{args,input}) {
   let child;
   try {
@@ -652,7 +693,9 @@ function launch(turn,{args,input}) {
     }
     const env=environment(config,turn);
     if (turn.device) douyaToolHost.configure(turn,program,args,env);
-    child = spawn(binary,args,{env,stdio:['pipe','pipe','ignore'],detached:true});
+    const inspect=limitedWorkspace();
+    child = spawn(binary,args,{env,stdio:['pipe','pipe',inspect?'pipe':'ignore'],detached:true});
+    if (inspect) checkWorkspaceError(child.stderr,turn);
   } catch { return finish(turn,1); }
   turn.child = child;
   child.once('error',() => { turn.failed = true; });

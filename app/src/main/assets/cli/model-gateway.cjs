@@ -18,7 +18,11 @@ const managedGateway = (() => {
   const txt = text => ({type:'text',text:clean(text)});
   const call = (key,name,args) => ({type:'tool-call',id:key || id('call'),name:clean(name),arguments:serialize(args)});
   const functionInfo = c => ({name:c.name,arguments:c.arguments});
-  const argumentsFor = c => object(JSON.parse(c.arguments || '{}'));
+  const argumentsFor = c => {
+    const args=JSON.parse(c.arguments || '{}');
+    ensure(args && typeof args==='object' && !Array.isArray(args));
+    return args;
+  };
   const img = (mime,data)=>{
     ensure(/^image\/(png|jpeg|gif|webp)$/.test(mime) && typeof data==='string' && /^[a-zA-Z0-9+/=]+$/.test(data));
     return {type:'image',mime,data};
@@ -81,6 +85,11 @@ const managedGateway = (() => {
     return {entries,names,alias:item=>aliases.get(key(item.namespace??'',item.name))};
   }
 
+  function toolsOff(body) {
+    const config=body.toolConfig??body.tool_config;
+    return body.tool_choice==='none'||body.tool_choice?.type==='none'||
+      (config?.functionCallingConfig??config?.function_calling_config)?.mode==='NONE';
+  }
   function requestOf(protocol,body,model) {
     const messages=[], tools=[], system=[];
     const add = (role,content,extra={})=>{
@@ -150,8 +159,10 @@ const managedGateway = (() => {
             content.push(item);
           } else if (fr) {
             add(role,content);content=[];
-            const prior = byName.get(fr.name)?.shift();
-            result(fr.id || prior,[txt(serialize(fr.response))]);
+            const ids=byName.get(fr.name);
+            const index=fr.id ? ids?.indexOf(fr.id) : 0;
+            ensure(ids?.length && index>=0);
+            result(ids.splice(index,1)[0],[txt(serialize(fr.response))]);
           } else if (b.inlineData || b.inline_data) {
             const image=b.inlineData ?? b.inline_data;
             content.push(img(image.mimeType ?? image.mime_type,image.data));
@@ -164,6 +175,7 @@ const managedGateway = (() => {
         tools.push(tool(c.name,c.description,c.parametersJsonSchema ?? c.parameters));
     } else throw Error('unsupported_protocol');
     ensure(messages.length && messages.length<=4096 && tools.length<=1024);
+    if (toolsOff(body)) out.tools=[];
     const gen = body.generationConfig ?? body.generation_config ?? body;
     if (system.length) out.system=system.join('\n\n');
     const max=gen.max_output_tokens ?? gen.max_completion_tokens ?? gen.max_tokens ?? gen.maxOutputTokens;
@@ -185,6 +197,7 @@ const managedGateway = (() => {
       }
       // DSH 将系统指令和开发者更新作为独立消息发送，按原顺序交给 Responses。
       ensure(['user','assistant','system','developer'].includes(m.role));
+      const first=input.length;
       let parts=[];
       const flush=()=>{ if (parts.length) input.push({role:m.role,content:parts}); parts=[]; };
       for (const b of m.content) {
@@ -201,6 +214,7 @@ const managedGateway = (() => {
         }
       }
       flush();
+      for(const [i,item] of m[replay]?.opaque??[])input.splice(first+i,0,item);
     }
     ensure(input.length);
     return {model,input,stream:true,store:false,instructions:system||undefined,
@@ -263,7 +277,7 @@ const managedGateway = (() => {
     });
   }
 
-  async function* responseEvents(response) {
+  async function* responseEvents(response,record) {
     let output=false,terminal=false;
     const calls=new Map(), delivered=new Set();
     const key=(index)=>String(index ?? 0);
@@ -298,6 +312,8 @@ const managedGateway = (() => {
         ensure(final && !final.error && (!cut || final.incomplete_details?.reason==='max_output_tokens'));
         for (const [i,b] of array(final.output).entries()) {
           const name=key(i);
+          if (record && b.type==='reasoning' && typeof b.encrypted_content==='string')
+            (record.opaque??=[]).push([i,{type:'reasoning',id:b.id,summary:[],encrypted_content:b.encrypted_content}]);
           if (b.type==='function_call') calls.set(name,call(b.call_id,b.name,b.arguments));
           if (b.type==='message' && !delivered.has(name)) {
             for (const part of array(b.content)) {
@@ -306,7 +322,7 @@ const managedGateway = (() => {
             }
           }
         }
-        ensure(output || calls.size);
+        ensure((output || calls.size) && !(cut && calls.size));
         for (const c of calls.values()) {
           ensure(c.id && c.name && typeof c.arguments==='string');
           yield {call:call(c.id,c.name,c.arguments)};
@@ -320,32 +336,129 @@ const managedGateway = (() => {
     ensure(terminal);
   }
 
+  // 仅在当前 CLI 回合的回环服务内保存必要的上游续接字段。绑定授权、协议及完整消息前缀。
+  // 桥不把这些字段交给其他协议的客户端，也不写到磁盘或诊断日志。
+  const memories=new WeakMap(), replay=Symbol();
+  const digest=x=>require('node:crypto').createHash('sha256').update(JSON.stringify(x)).digest('hex');
+  function continuity(server,token,protocol,route,request) {
+    if (!server || !['google','deepseek','anthropic','plan'].includes(route.provider)) return;
+    const scope=digest([token,protocol,route.provider,route.baseUrl,route.address,route.apiKey,request.model]);
+    let cache=memories.get(server);
+    if (!cache) server.once('close',()=>memories.delete(server));
+    if (cache?.scope!==scope) {
+      cache={scope,entries:new Map(),size:0};
+      memories.set(server,cache);
+    }
+    let prefix=digest([scope,request.system]);
+    function advance(m) {
+      const parts=m.content.map(b=>b.type==='tool-call'?[b.id,b.name,argumentsFor(b)]:b);
+      return prefix=digest([prefix,m.role,m.toolCallId,m.isError===true,parts]);
+    }
+    for(const m of request.messages) {
+      const k=advance(m);
+      if (m.role==='assistant') m[replay]=cache.entries.get(k);
+    }
+    const record={};
+    function complete(text,calls) {
+      if (!record.blocks?.some(b=>b?.signature||b?.data)) delete record.blocks;
+      if (!Object.keys(record).length) return;
+      const k=advance({role:'assistant',content:[...(text?[txt(text)]:[]),...calls]});
+      const size=Buffer.byteLength(JSON.stringify(record));
+      if (size>524288 || cache.entries.has(k)) return;
+      while (cache.entries.size>=64 || cache.size+size>524288) {
+        const [old,value]=cache.entries.entries().next().value;
+        cache.size-=Buffer.byteLength(JSON.stringify(value));
+        cache.entries.delete(old);
+      }
+      cache.entries.set(k,record);
+      cache.size+=size;
+    }
+    return {record,complete};
+  }
+
+  // 签名块只能放回原位置。只缓存可见文本的长度和工具占位，正文、参数来自已经核对过的历史。
+  function keepBlock(record,i,b,d) {
+    if (!record||!Number.isInteger(i)||i<0||i>=4096) return;
+    const a=record.blocks??=[];
+    if (b?.type==='thinking') a[i]={type:b.type,thinking:b.thinking||'',signature:b.signature||''};
+    if (b?.type==='redacted_thinking') a[i]={type:b.type,data:b.data};
+    if (b?.type==='text') a[i]=b.text?.length||0;
+    if (b?.type==='tool_use') a[i]='tool';
+    if (d?.type==='text_delta') a[i]=(a[i]||0)+d.text.length;
+    if (d?.type==='thinking_delta') a[i].thinking+=d.thinking;
+    if (d?.type==='signature_delta') a[i].signature+=d.signature;
+  }
+  function restoreBlocks(m,blocks) {
+    const layout=m[replay]?.blocks;
+    if (!layout) return blocks;
+    const text=blocks.filter(b=>b.type==='text').map(b=>b.text).join('');
+    const tools=blocks.filter(b=>b.type==='tool_use');
+    let i=0;
+    const result=layout.map(x=>{
+      if (typeof x!=='number') return x==='tool'?tools.shift():x;
+      const part=txt(text.slice(i,i+x));
+      i+=x;
+      return part;
+    });
+    ensure(i===text.length && !tools.length && !result.includes(undefined));
+    return result;
+  }
+
   function outgoing(protocol,request) {
     if (protocol==='responses') return responseRequest(request);
     const {system,model,messages,tools,temperature,maxTokens,stop}=request;
     if (protocol==='dsh') return request;
     const modelTools = tools.length ? tools : undefined;
-    const fnNames = new Map();
-    const fn = c => {fnNames.set(c.id,c.name);return {name:c.name,args:argumentsFor(c)};};
     if (protocol==='gemini') {
-      const contents = messages.map(m=>({
-        role:m.role==='assistant'?'model':'user',
-        parts:m.role==='tool'?[{functionResponse:{name:fnNames.get(m.toolCallId),response:{output:plain(m.content)}}}]
-          :m.content.map(b=>b.type==='tool-call'?{functionCall:fn(b)}:b.type==='image'?
-            {inlineData:{mimeType:b.mime,data:b.data}}:{text:b.text})
-      }));
+      const contents=[], pending=new Map();
+      for(let i=0;i<messages.length;i++) {
+        const m=messages[i];
+        if (m.role==='tool') {
+          const results=new Map();
+          for(;;) {
+            const out=messages[i];
+            ensure(pending.has(out.toolCallId)&&!results.has(out.toolCallId));
+            results.set(out.toolCallId,plain(out.content));
+            if(messages[i+1]?.role!=='tool') break;
+            i++;
+          }
+          // 无 ID 的并行同名工具由顺序配对，必须先收齐再按原调用顺序回传。
+          ensure(pending.size===results.size);
+          contents.push({role:'user',parts:[...pending].map(([key,ref])=>({
+            functionResponse:{...ref,response:{output:results.get(key)}}
+          }))});
+          pending.clear();
+          continue;
+        }
+        let n=0;
+        const parts=m.content.map(b=>{
+          if (b.type==='image') return {inlineData:{mimeType:b.mime,data:b.data}};
+          if (b.type!=='tool-call') return {text:b.text};
+          const proof=m[replay]?.gemini?.[n++];
+          const ref={name:b.name,...(proof?.id?{id:b.id}:{})};
+          ensure(!pending.has(b.id));
+          pending.set(b.id,ref);
+          return {functionCall:{...ref,args:argumentsFor(b)},thoughtSignature:proof?.signature};
+        });
+        contents.push({role:m.role==='assistant'?'model':'user',parts});
+      }
       return {contents,systemInstruction:system?{parts:[{text:system}]}:undefined,
         tools:modelTools?[{functionDeclarations:modelTools}]:undefined,
         generationConfig:{maxOutputTokens:maxTokens,temperature,stopSequences:stop}};
     }
     if (protocol==='messages') {
       const value=b=>b.type==='image'?{type:'image',source:{type:'base64',media_type:b.mime,data:b.data}}:b;
+      const turns=[];
+      for(const m of messages) {
+        if(m.role==='tool') {
+          if (turns.at(-1)?.content[0]?.type!=='tool_result') turns.push({role:'user',content:[]});
+          turns.at(-1).content.push({type:'tool_result',tool_use_id:m.toolCallId,
+            content:m.content.map(value),is_error:m.isError});
+        } else turns.push({role:m.role,content:restoreBlocks(m,m.content.map(b=>b.type==='tool-call'?
+              {type:'tool_use',id:b.id,name:b.name,input:argumentsFor(b)}:value(b)))});
+      }
       return {model,system,stream:true,max_tokens:maxTokens ?? 8192,temperature,stop_sequences:stop,
-        tools:modelTools?.map(c=>({name:c.name,description:c.description,input_schema:c.parameters})),
-        messages:messages.map(m=>m.role==='tool'
-          ? {role:'user',content:[{type:'tool_result',tool_use_id:m.toolCallId,content:m.content.map(value),is_error:m.isError}]}
-          : {role:m.role,content:m.content.map(b=>b.type==='tool-call'?
-              {type:'tool_use',id:b.id,name:b.name,input:argumentsFor(b)}:value(b))})};
+        tools:modelTools?.map(c=>({name:c.name,description:c.description,input_schema:c.parameters})),messages:turns};
     }
     ensure(protocol==='chat');
     const rows = system?[{role:'system',content:system}]:[];
@@ -355,6 +468,7 @@ const managedGateway = (() => {
       const content=parts.some(b=>b.type==='image')?parts.map(b=>b.type==='image'?
         {type:'image_url',image_url:{url:'data:'+b.mime+';base64,'+b.data}}:b):plain(parts);
       rows.push({role:m.role,content:content || (calls.length?null:''),tool_call_id:m.toolCallId,
+        reasoning_content:m[replay]?.reason,
         tool_calls:calls.length?calls.map(c=>({id:c.id,type:'function',function:functionInfo(c)})):undefined});
     }
     return {model,stream:true,temperature,max_tokens:maxTokens,stop,messages:rows,
@@ -394,8 +508,8 @@ const managedGateway = (() => {
   }
 
   // 只在上游确认完成后发送结束帧。工具名和参数可能分散在任意多个 TCP 包里。
-  async function* translated(response,protocol) {
-    if (protocol==='responses') {yield* responseEvents(response);return;}
+  async function* translated(response,protocol,record) {
+    if (protocol==='responses') {yield* responseEvents(response,record);return;}
     const pending=new Map();
     let finish='',hasOutput=false,input=0,output=0;
     for await(const p of packets(response,protocol)) {
@@ -406,6 +520,10 @@ const managedGateway = (() => {
       } else if (protocol==='chat') {
         const first=p.choices?.[0];
         const d = first?.delta ?? first?.message;
+        if(record && record.reason!==null && typeof d?.reasoning_content==='string') {
+          const value=(record.reason??'')+d.reasoning_content;
+          record.reason=value.length>524288 ? null : value;
+        }
         if (typeof d?.content==='string' && d.content) {hasOutput=true;yield {text:d.content};}
         for(const [i,c] of array(d?.tool_calls).entries()){
           const index=c.index ?? i;
@@ -422,6 +540,8 @@ const managedGateway = (() => {
         if (p.usage) {input=p.usage.prompt_tokens;output=p.usage.completion_tokens;}
       } else if(protocol==='messages') {
         const b=p.content_block, d=p.delta;
+        keepBlock(record,p.index,b,d);
+        if (b?.type==='text' && b.text) {hasOutput=true;yield {text:b.text};}
         if (p.type==='content_block_start' && b?.type==='tool_use')
           pending.set(p.index,{id:b.id,name:b.name,arguments:'',initial:b.input});
         if (p.type==='content_block_delta' && d?.type==='input_json_delta')
@@ -434,6 +554,7 @@ const managedGateway = (() => {
         }
         if (p.type==='message') {
           for(const [index,item] of array(p.content).entries()){
+            keepBlock(record,index,item);
             if(item.type==='text'){hasOutput=true;yield {text:item.text};}
             if(item.type==='tool_use')pending.set(index,call(item.id,item.name,item.input));
           }
@@ -445,8 +566,11 @@ const managedGateway = (() => {
         for (const part of array(choice?.content?.parts)) {
           if (part.thought) continue;
           if (part.text) {hasOutput=true;yield {text:part.text};}
-          const fc=part.functionCall;
-          if (fc) pending.set(pending.size,call(fc.id,fc.name,fc.args));
+          const fc=part.functionCall ?? part.function_call;
+          if (fc) {
+            pending.set(pending.size,call(fc.id,fc.name,fc.args));
+            if(record) (record.gemini??=[]).push({id:!!fc.id,signature:part.thoughtSignature??part.thought_signature});
+          }
         }
         if (choice?.finishReason) {
           ensure(['STOP','MAX_TOKENS'].includes(choice.finishReason));
@@ -455,14 +579,14 @@ const managedGateway = (() => {
         if(p.usageMetadata){input=p.usageMetadata.promptTokenCount;output=p.usageMetadata.candidatesTokenCount;}
       }
     }
-    ensure(finish && (hasOutput || pending.size));
+    ensure(finish && (hasOutput || pending.size) && !(finish==='length' && pending.size));
     for (const c of pending.values()) yield {call:call(c.id,c.name,c.arguments||c.initial)};
     if (input || output) yield {usage:{input:input||0,output:output||0}};
     yield {finish};
   }
 
   // 保持各 CLI 原生的流式事件顺序。未要求流式时仅在结束后生成一份完整响应。
-  async function sendReply(res,events,protocol,stream,model,body,signal) {
+  async function sendReply(res,events,protocol,stream,model,body,signal,complete) {
     const key=id('msg'), rid=id('resp'), cid=id('chatcmpl'), created=Math.floor(Date.now()/1000);
     const calls=[], items=[];
     let text='', started=false, hasText=false, index=0, sequence=0, input=0, output=0;
@@ -519,8 +643,22 @@ const managedGateway = (() => {
       }
       if(!e.finish) continue;
       ensure(hasText || calls.length);
-      await start();
       const truncated=e.finish==='length';
+      const catalog=protocol==='responses'?responseCatalog(body):null;
+      if (calls.length) {
+        // 结束原因、调用标识和所有参数都确认后才能发出首个动作。
+        ensure(!truncated && !toolsOff(body) && new Set(calls.map(c=>c.id)).size===calls.length);
+        for (const c of calls) {
+          ensure(typeof c.id==='string' && c.name);
+          const args=argumentsFor(c);
+          if(catalog) {
+            const entry=catalog.names.get(c.name);
+            ensure(entry?.listed && (!entry.custom || typeof args.input==='string'));
+          }
+        }
+      }
+      if (!truncated && !signal.aborted) complete?.(text,calls);
+      await start();
       let final;
       if (protocol==='chat') {
         const tools=calls.map(c=>({type:'function',id:c.id,function:functionInfo(c)}));
@@ -559,10 +697,8 @@ const managedGateway = (() => {
           items.push(item);
           await emit({output_index:index++,item},'response.output_item.done');
         }
-        const catalog=responseCatalog(body);
         for (const c of calls) {
           const entry=catalog.names.get(c.name);
-          ensure(entry?.listed);
           const isCustom=entry.custom;
           const type=isCustom?'custom_tool_call':'function_call', field=isCustom?'input':'arguments';
           const item={id:id(isCustom?'ctc':'fc'),type,name:entry.name,namespace:entry.namespace,call_id:c.id,status:'in_progress',[field]:''};
@@ -692,7 +828,22 @@ const managedGateway = (() => {
       const hosted=route.provider==='plan' || route.provider==='deepseek-login';
       // DeepSeek 的账号调用由宿主发出。先归一化各个 CLI 的工具和历史记录，不转发厂商私有字段。
       const pass=source===protocol && (!hosted || stream && route.provider==='plan');
-      const value=pass?body:outgoing(source,requestOf(protocol,body,model));
+      const normalized=pass?null:requestOf(protocol,body,model);
+      const saved=pass?null:continuity(req.socket?.server,token,protocol,route,normalized);
+      const value=pass?body:outgoing(source,normalized);
+      if (route.provider==='plan' && !pass && value.tools) value.include=['reasoning.encrypted_content'];
+      if (route.provider==='deepseek') {
+        // 历史不完整时无法续接 DeepSeek 思考模式。只改变本次推理选项，不替换模型或渠道。
+        const effort=body.reasoning?.effort;
+        const missing=value.tools?.length && value.messages.some(m=>
+          m.role==='assistant' && typeof m.reasoning_content!=='string');
+        if(effort==='none'||missing||body.thinking?.type==='disabled') {
+          value.thinking={type:'disabled'};
+          for(const m of value.messages) delete m.reasoning_content;
+        } else if (!pass && ['minimal','low','medium','high','xhigh','max'].includes(effort))
+          value.reasoning_effort=effort;
+        if (!pass && !value.tools?.length) for (const m of value.messages) delete m.reasoning_content;
+      }
       let response;
       if (hosted) {
         response=await planStream(route,value,controller.signal);
@@ -704,7 +855,7 @@ const managedGateway = (() => {
       }
       if (response.statusCode!==200) {
         response.destroy();
-        if ([400,401,402,403,404,409,413,422,429].includes(response.statusCode)) {
+        if ([400,401,402,403,404,408,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
           res.writeHead(response.statusCode,{'content-type':'application/json'});
           res.end('{"error":{"message":"Channel unavailable"}}');
           return;
@@ -715,7 +866,8 @@ const managedGateway = (() => {
         const mime=String(response.headers['content-type'] ?? '');
         res.writeHead(200,{'content-type':mime.includes('event-stream')?'text/event-stream':'application/json','cache-control':'no-store'});
         response.once('error',()=>res.destroy()).pipe(res);
-      } else await sendReply(res,translated(response,source),protocol,stream,model,body,controller.signal);
+      } else await sendReply(res,translated(response,source,saved?.record),protocol,stream,model,body,
+        controller.signal,saved?.complete);
     } catch {
       controller.abort();
       if (res.destroyed || res.writableEnded) return;

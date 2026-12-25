@@ -12,6 +12,14 @@ import java.net.URI
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 
+/** 显式用自带设置仅允许无绑定时连接，绝不解除另一窗口刚选的渠道。 */
+internal fun requestedCliDefault(call: MethodCall, remote: Boolean, scope: String): CliSelection? {
+    if (!call.hasArgument("useDefault")) return null
+    require(!remote && call.argument<Boolean>("useDefault") == true)
+    require(listOf("profileId", "revision", "model").none(call::hasArgument))
+    return CliSelection.checked(call.argument("scope"), scope, "", null, null, true)
+}
+
 /** 语音只跟随发起时的目标和新的最终消息，迟到的识别结果及旧回复都不再朗读。 */
 internal class VoiceBinding(
     private val activity: ComponentActivity, private val scope: CoroutineScope,
@@ -222,9 +230,11 @@ internal class ChatActions(
                     require(!sshOnly)
                     agents.select(null)
                     if (!online) start() else if (s.selectedId == null) dsh.refresh()
-                } else agents.start(AgentProgram.valueOf(program), choice = requested())
+                } else agents.start(AgentProgram.valueOf(program), choice = requested(),
+                    confirmed = requestedCliDefault(call, agents.remote, agents.scopeId))
             }
-            "parallelAdd" -> agents.addMember(AgentProgram.valueOf(str("program")), requested())
+            "parallelAdd" -> agents.addMember(AgentProgram.valueOf(str("program")), requested(),
+                confirmed = requestedCliDefault(call, agents.remote, agents.scopeId))
             "parallel" -> {
                 agents.rounds.start(
                     str("token"), requireNotNull(call.argument<List<String>>("targets")), str("text"), str("mode"),

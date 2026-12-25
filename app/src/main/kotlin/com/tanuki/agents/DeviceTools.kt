@@ -15,11 +15,14 @@ import org.json.JSONObject
 /** 工具由本机宿主提供。远程会话、模型渠道与 CLI 自身均不持有手机浏览器的连接凭据。 */
 internal interface DeviceTools {
     fun names(): Set<String>
+    fun beginTurn(): Set<String> = names()
+    suspend fun finishTurn() {}
     suspend fun invoke(name: String, method: String, params: JSONObject, active: () -> Boolean): JSONObject
 }
 
 internal object DeviceToolPolicy {
-    val supported = setOf(AgentProgram.CLAUDE, AgentProgram.CODEX, AgentProgram.OPENCODE)
+    val supported = setOf(AgentProgram.CLAUDE, AgentProgram.CODEX, AgentProgram.OPENCODE,
+        AgentProgram.GEMINI, AgentProgram.QWEN, AgentProgram.PI, AgentProgram.GOOSE)
     val modes = mapOf(
         "browser" to listOf("control", "view", "off"),
         "files" to listOf("off", "view"),
@@ -77,7 +80,7 @@ internal class DeviceToolRegistry(
     fun list(): Map<String, Any> = synchronized(prefs) {
         mapOf("browserAvailable" to available, "items" to DeviceToolPolicy.supported.map { program ->
             mapOf("program" to program.name, "title" to program.title, "revision" to revision(program)) +
-                DeviceToolPolicy.modes.keys.associateWith { policy(program, it) }
+                DeviceToolPolicy.modes.keys.associateWith { policy(program, it) } + runtime.extensions.projectView(program)
         })
     }
 

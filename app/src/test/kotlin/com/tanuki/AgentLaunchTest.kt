@@ -12,6 +12,43 @@ class AgentLaunchTest {
         startup = StartupProgress(attempt, StartupStage.QUEUED, 1, 1)
     )
 
+    @Test fun staleDshRecoveryDoesNotOwnAStandaloneBase() {
+        val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true)
+        for (mode in listOf(RecoveryMode.SAFE, RecoveryMode.PROBATION)) {
+            val local = Snapshot(environment = EnvironmentState.READY,
+                recovery = RuntimeRecoveryState(mode = mode))
+            assertTrue(local.permitsLocalClient(installed))
+            assertTrue(local.copy(remote = RemoteHostStatus(phase = RemotePhase.FALLBACK)).permitsLocalClient(installed))
+            assertFalse(local.copy(remote = RemoteHostStatus(phase = RemotePhase.FALLBACK,
+                agentConnectionId = 7)).permitsLocalClient(installed))
+            assertFalse(local.permitsLocalClient(installed.copy(dshInstalled = true)))
+            assertFalse(local.permitsLocalClient(installed.copy(installedDshVersions = setOf("1.0.0"))))
+            assertFalse(local.permitsLocalClient(installed.copy(ubuntuInstalled = false)))
+            assertFalse(local.permitsLocalClient(installed.copy(nodeInstalled = false)))
+            for (state in EnvironmentState.entries - EnvironmentState.READY)
+                assertFalse(local.copy(environment = state).permitsLocalClient(installed))
+            for (service in ServiceState.entries - ServiceState.STOPPED)
+                assertFalse(local.copy(service = service).permitsLocalClient(installed))
+            for (phase in listOf(RemotePhase.CONNECTING, RemotePhase.SSH_ONLY, RemotePhase.REMOTE))
+                assertFalse(local.copy(remote = RemoteHostStatus(phase = phase)).permitsLocalClient(installed))
+            for (update in listOf(UpdateState.RECOVERY_REQUIRED, UpdateState.RESTORED_PENDING_CHECK,
+                UpdateState.RESTORING, UpdateState.SWITCHING, UpdateState.WAITING, UpdateState.STAGING,
+                UpdateState.CHECKING, UpdateState.TESTING, UpdateState.BACKUP))
+                assertFalse(local.copy(update = update).permitsLocalClient(installed))
+            assertFalse(local.copy(operation = "initialize").permitsLocalClient(installed))
+        }
+    }
+
+    @Test fun independentAdmissionStillHonoursHostAndRestoreBoundaries() {
+        val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true, dshInstalled = true)
+        val local = Snapshot(environment = EnvironmentState.READY, service = ServiceState.RUNNING)
+        assertTrue(local.permitsLocalClient(installed))
+        assertFalse(local.copy(update = UpdateState.RECOVERY_REQUIRED).permitsLocalClient(installed))
+        assertFalse(local.copy(update = UpdateState.RESTORED_PENDING_CHECK).permitsLocalClient(installed))
+        assertFalse(local.copy(environment = EnvironmentState.REPAIR).permitsLocalClient(installed))
+        assertFalse(local.copy(remote = RemoteHostStatus(phase = RemotePhase.REMOTE)).permitsLocalClient(installed))
+    }
+
     @Test fun waitsOnlyForCurrentLaunchThenResumes() = runBlocking {
         val state = MutableStateFlow(starting())
         val resumed = async(start = CoroutineStart.UNDISPATCHED) { awaitAgentLaunch(state) }

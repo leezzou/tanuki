@@ -12,6 +12,7 @@
 #include <linux/magic.h>
 #include <sys/signalfd.h>
 #include <sys/vfs.h>
+#include <time.h>
 
 struct subgroup { int parent,dir; char name[56]; };
 
@@ -87,16 +88,32 @@ static void reap_children(struct subgroup *g) {
     }
 }
 
+static int64_t elapsed_ms(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)<0) return -1;
+    return (int64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
+}
+
 static int monitor(int control,int signals,pid_t leader) {
     bool stopping=false;
+    int64_t deadline=0;
     for (;;) {
         int status;
         pid_t child=waitpid(-1,&status,WNOHANG);
         if (child==leader) return exit_status(status);
         if (child<0 && errno==ECHILD) return 125;
-        if (child>0) continue;
+        // 回收的子进程和信号可能源源不断。每次都检查控制连接，截止时间不受消息数量影响。
+        int timeout = child>0 ? 0 : -1;
+        if (stopping) {
+            int64_t now=elapsed_ms();
+            if (now<0 || now>=deadline) {
+                (void)kill(leader,SIGKILL);
+                return wait_child(leader);
+            }
+            if (timeout<0) timeout=(int)(deadline-now);
+        }
         struct pollfd watch[]={{.fd=stopping?-1:control,.events=POLLIN},{.fd=signals,.events=POLLIN}};
-        int n=poll(watch,2,stopping ? 120 : -1);
+        int n=poll(watch,2,timeout);
         if (n<0 && errno==EINTR) continue;
         bool end=watch[0].revents!=0 || n<0;
         if (watch[1].revents) {
@@ -104,8 +121,10 @@ static int monitor(int control,int signals,pid_t leader) {
             if (read(signals,&record,sizeof(record))!=(ssize_t)sizeof(record) || record.ssi_signo!=SIGCHLD)
                 end=true;
         }
-        if (end || (stopping && !n)) {
-            (void)kill(leader,stopping ? SIGKILL : SIGTERM);
+        if (end && !stopping) {
+            int64_t now=elapsed_ms();
+            deadline=now<0 ? 0 : now+120;
+            (void)kill(leader,SIGTERM);
             stopping=true;
         }
     }
@@ -144,14 +163,19 @@ int supervise(int control, struct paths *p, struct request *req, int fds[FD_COUN
     struct pollfd link={.fd=control,.events=POLLIN};
     if (lease<0 || poll(&link,1,0)!=0) return 17;
     if (isolate_namespaces(req)<0) return 13;
+    int lifetime[2];
+    if (pipe2(lifetime,O_CLOEXEC|O_NONBLOCK)<0) return 18;
     struct subgroup group;
     make_group(p->uid,&group);
     pid_t leader=fork();
     if (leader<0) {
+        close(lifetime[0]);
+        close(lifetime[1]);
         (void)release_group(&group);
         return 14;
     }
     if (!leader) {
+        close(lifetime[1]);
         close(lease);
         close(signals);
         if (group.parent>=0) close(group.parent);
@@ -162,11 +186,13 @@ int supervise(int control, struct paths *p, struct request *req, int fds[FD_COUN
             }
             close(group.dir);
         }
-        guest_init(control,p,req,fds);
+        guest_init(control,lifetime[0],p,req,fds);
     }
+    close(lifetime[0]);
     for (int i=0; i<FD_COUNT; i++) close(fds[i]);
     close(p->base_fd);
     int rc=monitor(control,signals,leader);
+    close(lifetime[1]);
     reap_children(&group);
     if (release_group(&group)<0) return 16;
     close(signals);

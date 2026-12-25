@@ -98,6 +98,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     @Volatile private var cookieIsolationFailed = false
     val fileTransfers = FileTransfers { android.os.SystemClock.elapsedRealtime() }
     val phoneFiles = com.tanuki.storage.PhoneFileService(context, paths, fileTransfers)
+    internal val extensions by lazy { com.tanuki.agents.LocalExtensions(this) }
     internal val deviceTools by lazy { com.tanuki.agents.DeviceToolRegistry(this) }
     val mutation = Mutex()
     private val localAgents = LocalAgentLeases(mutation, scope) {
@@ -185,6 +186,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         if(paths.read("transaction")=="background-probe")state.update { it.copy(stage="上次后台自检未完整结束，未自动重放") }
         componentRecovery.exceptionOrNull()?.let { error -> state.update { it.copy(environment=EnvironmentState.REPAIR,error=Redact.text(error.message ?: "组件恢复未完成")) } }
         components.refresh(false)
+        // 在首次终端、对话或后台自检之前恢复测量，打开设置不能改变当前运行方式。
+        runCatching { backends.restoreMeasurements() }
         runCatching {
             val marker = File(paths.root,".base-verified").takeIf { it.isFile }?.readText().orEmpty()
             val saved = JSONObject(paths.read("required-tools.json") ?: "{}")
@@ -303,6 +306,11 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
 
+    internal suspend fun openExtension(): AgentPipe = localPipe(false) {
+        check(!backends.stopped && state.value.remote.usingPhone)
+        launcher.extension(backends.current)
+    }
+
     internal suspend fun openTerminalPipe(backend: RuntimeBackend): AgentPipe =
         localPipe(false) {
             check(backends.current.id == backend.id) { "运行方式已切换" }
@@ -323,9 +331,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         fun checkReady() {
             val current = state.value
             if (stopping || current.operationActive || externalBusyActive()) throw AgentBusy()
-            check(current.environment in setOf(EnvironmentState.READY, EnvironmentState.ABSENT) &&
-                current.recovery.mode == RecoveryMode.NORMAL && current.remote.phase in setOf(RemotePhase.LOCAL, RemotePhase.FALLBACK) &&
-                current.update !in setOf(UpdateState.RECOVERY_REQUIRED, UpdateState.RESTORED_PENDING_CHECK)) {
+            check(current.permitsLocalClient(components.state.value)) {
                 "本机运行环境暂不可用"
             }
         }
@@ -801,11 +807,14 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         event(detail)
                     })
             }, checkStopped = {
-                if (components.state.value.dshInstalled) ensurePnpm()
-                state.update { it.copy(health = HealthState.CHECKING) }
-                val r = diagnostics(checkNetwork = true)
-                state.update { it.copy(health = if (r.exitCode == 0) HealthState.HEALTHY else HealthState.FAILED) }
-                check(r.exitCode == 0) { r.stderr }
+                val selected = backends.decision().active?.let(backends::find)
+                    ?: error("没有可用的运行方式，请重新检测或修复环境")
+                state.update { it.copy(health = HealthState.CHECKING, networkDiagnostic = NetworkDiagnostic(),
+                    stage = "检查 ${selected.title} 本机环境") }
+                check(selected.healthCheck() && backends.decision().active == selected.id) {
+                    "${selected.title} 本机检查未通过，请重新检测或修复环境"
+                }
+                state.update { it.copy(health = HealthState.HEALTHY, stage = "${selected.title} 本机检查通过") }
             })
         }
     }

@@ -35,8 +35,8 @@ async function listen(t,callback) {
   return 'http://127.0.0.1:'+server.address().port;
 }
 async function setup(t,provider='openai',mock) {
-  const token=randomUUID(), seen=[];
-  let enabled=true, denied=0,requests=0;
+  const seen=[];
+  let token=randomUUID(), key=apiKey, enabled=true, denied=0,requests=0;
   const upstream=await listen(t,async(req,res)=>{
     const pieces=[];
     for await(const b of req)pieces.push(b);
@@ -50,7 +50,7 @@ async function setup(t,provider='openai',mock) {
       {choices:[{delta:{content:'例'},finish_reason:'stop'}],usage:{prompt_tokens:2,completion_tokens:2}}]);
   });
   const local=await listen(t,(req,res)=>gateway.handle({req,res,token,model,live:()=>true,
-    authorize:async()=>{requests++;return enabled?{provider,apiKey,baseUrl:upstream+'/prefix/v1'}:null;},
+    authorize:async()=>{requests++;return enabled?{provider,apiKey:key,baseUrl:upstream+'/prefix/v1'}:null;},
     onDenied:()=>{denied++;}}));
   async function invoke(protocol,stream=true,patch={}) {
     const path={chat:'/v1/chat/completions',messages:'/v1/messages',responses:'/v1/responses',
@@ -58,12 +58,13 @@ async function setup(t,provider='openai',mock) {
     const auth=protocol==='messages'?{'x-api-key':token}:protocol==='gemini'?{'x-goog-api-key':token}:{authorization:'Bearer '+token};
     const response=await fetch(local+(patch.path || path),{method:patch.method || 'POST',
       headers:{'content-type':'application/json',cookie:'fixture=should-be-removed',...auth,...patch.headers},
-      body:JSON.stringify(patch.body ?? sample(protocol,stream))});
+      signal:patch.signal,body:JSON.stringify(patch.body ?? sample(protocol,stream))});
     const text=await response.text();
     assert.ok(!text.includes(apiKey) && !text.includes(token) && !text.includes('internal'));
     return {status:response.status,text};
   }
-  return {invoke,seen,disable:()=>{enabled=false;},counts:()=>({denied,requests})};
+  return {invoke,seen,disable:()=>{enabled=false;},rotateKey:()=>{key=randomUUID();},
+    newTurn:()=>{token=randomUUID();},counts:()=>({denied,requests})};
 }
 
 for (const [source,protocol] of [['openai','messages'],['openai','responses'],['openai','gemini'],
@@ -242,4 +243,229 @@ test('同名、超长工具与失效历史不能串到另一个命名空间',()=
   body.tools.pop();
   body.tools.push({type:'namespace',name:'x',tools:[{type:'mcp',name:'untrusted'}]});
   assert.throws(()=>gateway.requestOf('responses',body,model));
+});
+
+function chatTool(id,city) {
+  return {index:0,id,type:'function',function:{name:'weather',arguments:JSON.stringify({city})}};
+}
+function appendResult(body,reply,output) {
+  const items=JSON.parse(reply.text).output;
+  body.input.push(...items,{type:'function_call_output',call_id:items.at(-1).call_id,output});
+}
+function reasoningTurn(res) {
+  chunked(res,[{choices:[{delta:{reasoning_content:'internal-'}}]},
+    {choices:[{delta:{reasoning_content:'step',tool_calls:[chatTool('A','X')]},finish_reason:'tool_calls'}]}]);
+}
+
+test('DeepSeek 思考片段仅交还同一授权下匹配的上游，Codex 不收到私有字段',async t=>{
+  let index=0;
+  const {invoke,seen}=await setup(t,'deepseek',(_,res)=>{
+    if(index++===0)return reasoningTurn(res);
+    if(index===2)return chunked(res,[{choices:[{delta:{reasoning_content:'internal-finish',content:'晴'},finish_reason:'stop'}]}]);
+    chunked(res,[{choices:[{delta:{content:'好'},finish_reason:'stop'}]}]);
+  });
+  const body=sample('responses',false);
+  const first=await invoke('responses',false,{body});
+  appendResult(body,first,'晴');
+  const second=await invoke('responses',false,{body});
+  assert.equal(seen[1].payload.messages[1].reasoning_content,'internal-step');
+  assert.ok(!second.text.includes('reasoning'));
+  body.input.push(...JSON.parse(second.text).output,{role:'user',content:'下一个'});
+  body.stream=true;
+  assert.equal((await invoke('responses',true,{body})).status,200);
+  assert.equal(seen[2].payload.messages[1].reasoning_content,'internal-step');
+  assert.equal(seen[2].payload.messages[3].reasoning_content,'internal-finish');
+});
+
+for(const change of ['newTurn','rotateKey','input','arguments']) {
+  test('DeepSeek 无法完整续接时不回填私有数据或发出残缺的思考历史 '+change,async t=>{
+    const fixture=await setup(t,'deepseek',(_,res)=>reasoningTurn(res));
+    const body=sample('responses',false);
+    appendResult(body,await fixture.invoke('responses',false,{body}),'晴');
+    if(change==='input')body.input[0].content[0].text='另一个问题';
+    else if(change==='arguments')body.input[1].arguments='{"city":"Y"}';
+    else fixture[change]();
+    await fixture.invoke('responses',false,{body});
+    const next=fixture.seen[1].payload;
+    assert.ok(!JSON.stringify(next).includes('internal'));
+    assert.equal(next.thinking?.type,'disabled');
+  });
+}
+
+test('Gemini 并行同名工具保留签名与原始 ID，逆序回传仍按调用顺序分组',async t=>{
+  const parts=[{functionCall:{name:'weather',args:{city:'X'},id:'first'},thoughtSignature:'internal-signature'},
+    {functionCall:{name:'weather',args:{city:'Y'}}}];
+  const {invoke,seen}=await setup(t,'google',(_,res)=>chunked(res,[{candidates:[{content:{parts},finishReason:'STOP'}]}]));
+  const body=sample('responses',false);
+  const [a,b]=JSON.parse((await invoke('responses',false,{body})).text).output;
+  body.input.push(a,b,{type:'function_call_output',call_id:b.call_id,output:'Y'},
+    {type:'function_call_output',call_id:a.call_id,output:'X'});
+  assert.equal((await invoke('responses',false,{body})).status,200);
+  const next=seen[1].payload.contents;
+  assert.deepEqual(next[1].parts,parts);
+  assert.deepEqual(next.slice(2),[{role:'user',parts:[
+    {functionResponse:{name:'weather',id:'first',response:{output:'X'}}},
+    {functionResponse:{name:'weather',response:{output:'Y'}}}
+  ]}]);
+});
+
+test('Gemini 同名工具按显式 ID 消费，后续省略 ID 不会重复分配',()=>{
+  const body=sample('gemini');
+  body.contents.push({role:'model',parts:['A','B'].map(id=>({functionCall:{id,name:'weather',args:{}}}))},
+    {role:'user',parts:[{functionResponse:{id:'B',name:'weather',response:{city:'Y'}}},
+      {functionResponse:{name:'weather',response:{city:'X'}}}]});
+  const req=gateway.outgoing('chat',gateway.requestOf('gemini',body,model));
+  assert.deepEqual(req.messages.slice(-2).map(m=>m.tool_call_id),['B','A']);
+});
+
+test('截断、重复标识或非法参数的调用不会交给客户端执行',async t=>{
+  const invalid=[['length',[chatTool('A','X')]],['tool_calls',[chatTool('A','X'),{...chatTool('A','Y'),index:1}]],
+    ['tool_calls',[{id:'B',function:{name:'weather',arguments:'['}}]]];
+  const {invoke}=await setup(t,'openai',(_,res)=>{
+    const [finish_reason,tool_calls]=invalid.shift();
+    chunked(res,[{choices:[{delta:{tool_calls},finish_reason}]}]);
+  });
+  while(invalid.length){
+    const next=await invoke('responses',false);
+    assert.notEqual(next.status,200);
+    assert.ok(!next.text.includes('function_call'));
+  }
+});
+
+test('上游限流或服务故障保留 HTTP 状态，隐藏诊断且不换渠道',async t=>{
+  const codes=[429,503];
+  const {invoke,seen}=await setup(t,'deepseek',(_,res)=>{
+    res.writeHead(codes.shift(),{'set-cookie':'internal'}).end('internal');
+  });
+  for(const status of [429,503])assert.equal((await invoke('responses',false)).status,status);
+  assert.equal(seen.length,2);
+});
+
+test('客户端中止流式请求会关闭上游连接，不补发请求', {timeout:4000},async t=>{
+  let acknowledged,stopped;
+  const sent=new Promise(done=>{acknowledged=done}), closed=new Promise(done=>{stopped=done});
+  const {invoke,seen}=await setup(t,'openai',(_,res)=>{
+    res.once('close',stopped);
+    res.writeHead(200,{'content-type':'text/event-stream'}).write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
+    acknowledged();
+  });
+  const controller=new AbortController();
+  const pending=invoke('responses',true,{signal:controller.signal});
+  await sent;
+  controller.abort();
+  await assert.rejects(pending);
+  await closed;
+  assert.equal(seen.length,1);
+});
+
+test('缺少原生 Chat 历史思考片段时仍可用同一 DeepSeek 模型继续调用',async t=>{
+  const {invoke,seen}=await setup(t,'deepseek',(_,res)=>chunked(res,[
+    {choices:[{delta:{content:'可以'},finish_reason:'stop'}]}
+  ]));
+  const body=sample('chat');
+  body.messages.push({role:'assistant',content:null,tool_calls:[chatTool('A','X')]},
+    {role:'tool',tool_call_id:'A',content:'ok'});
+  assert.equal((await invoke('chat',true,{body})).status,200);
+  assert.equal(seen[0].payload.thinking?.type,'disabled');
+  assert.equal(seen[0].payload.model,model);
+});
+
+test('Anthropic 原始签名块只回给同一上游并保留在工具前后的相对位置',async t=>{
+  const thinking={type:'thinking',thinking:'internal-thought',signature:'internal-signature'};
+  const redacted={type:'redacted_thinking',data:'internal-redacted'};
+  const tool={type:'tool_use',id:'A',name:'weather',input:{city:'X'}};
+  const start=(index,content_block)=>({type:'content_block_start',index,content_block});
+  const delta=(index,delta)=>({type:'content_block_delta',index,delta});
+  const stop=index=>({type:'content_block_stop',index});
+  const {invoke,seen}=await setup(t,'anthropic',(_,res)=>chunked(res,[
+    start(0,{type:'thinking',thinking:''}),
+    delta(0,{type:'thinking_delta',thinking:thinking.thinking}),
+    delta(0,{type:'signature_delta',signature:thinking.signature}),stop(0),
+    start(1,{type:'text',text:''}),delta(1,{type:'text_delta',text:'先'}),stop(1),
+    start(2,{...tool,input:{}}),delta(2,{type:'input_json_delta',partial_json:'{"city":"X"}'}),stop(2),
+    start(3,redacted),stop(3),
+    start(4,{type:'text',text:''}),delta(4,{type:'text_delta',text:'查'}),stop(4),
+    {type:'message_delta',delta:{stop_reason:'tool_use'}},{type:'message_stop'}
+  ]));
+  const body=sample('responses',false);
+  appendResult(body,await invoke('responses',false,{body}),'晴');
+  await invoke('responses',false,{body});
+  assert.deepEqual(seen[1].payload.messages[1].content,[
+    thinking,{type:'text',text:'先'},tool,redacted,{type:'text',text:'查'}]);
+});
+
+test('Responses 账号转接仅给同一模型续接加密项，不回放原始或摘要文字',async t=>{
+  const net=(await import('node:net')).default;
+  const token=randomUUID(),address='douya-host-'+randomUUID(),seen=[];
+  const reasoning={type:'reasoning',id:'rs_fake',encrypted_content:'internal-item',summary:[]};
+  const host=net.createServer(socket=>{
+    let raw='';
+    socket.setEncoding('utf8');
+    socket.on('data',bytes=>{
+      raw+=bytes;
+      const i=raw.indexOf('\n');
+      if(i<0||Buffer.byteLength(raw.slice(i+1))<Number(raw.slice(0,i).split(' ').at(-1)))return;
+      seen.push(JSON.parse(raw.slice(i+1)));
+      const output=[{...reasoning,content:[{type:'reasoning_text',text:'internal-private'}],
+        summary:[{type:'summary_text',text:'internal-summary'}]},
+        {type:'function_call',call_id:'A',name:'weather',arguments:'{"city":"X"}'}];
+      socket.end('200\ndata: '+JSON.stringify({type:'response.completed',response:{output}})+'\n\n');
+    });
+  });
+  host.listen(0,'127.0.0.1');
+  await once(host,'listening');
+  t.after(()=>host.close());
+  const connect=net.createConnection;
+  t.mock.method(net,'createConnection',function(options,...args) {
+    if(options?.path==='\0'+address)return connect({host:'127.0.0.1',port:host.address().port,signal:options.signal});
+    return connect(options,...args);
+  });
+  const local=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>true,
+    authorize:async()=>({provider:'plan',address,ticket:randomUUID()}),onDenied:()=>assert.fail()}));
+  const body=sample('responses',false);
+  for(let i=0;i<2;i++) {
+    const response=await fetch(local+'/v1/responses',{method:'POST',headers:{authorization:'Bearer '+token},
+      body:JSON.stringify(body)});
+    assert.equal(response.status,200);
+    const text=await response.text();
+    assert.ok(!text.includes('internal'));
+    appendResult(body,{text},'晴');
+  }
+  assert.deepEqual(seen[1].input[1],reasoning);
+  assert.equal(seen[1].input[2].type,'function_call');
+  assert.deepEqual(seen[0].include,['reasoning.encrypted_content']);
+});
+
+test('超过回合内存上限时丢弃整个私有状态，不能发送部分思考记录',async t=>{
+  const {invoke,seen}=await setup(t,'deepseek',(_,res)=>chunked(res,[
+    {choices:[{delta:{reasoning_content:'internal'.repeat(65537),
+      tool_calls:[chatTool('A','X')]},finish_reason:'tool_calls'}]}
+  ]));
+  const body=sample('responses',false);
+  body.reasoning={effort:'high'};
+  appendResult(body,await invoke('responses',false,{body}),'晴');
+  await invoke('responses',false,{body});
+  assert.equal(seen[0].payload.reasoning_effort,'high');
+  assert.equal(seen[1].payload.thinking?.type,'disabled');
+  assert.ok(!JSON.stringify(seen[1].payload).includes('internal'));
+});
+
+test('关闭工具时转换不会重新开放工具，意外返回的调用也不执行',async t=>{
+  const {invoke,seen}=await setup(t,'deepseek',(_,res)=>reasoningTurn(res));
+  for(const [protocol,fields] of [['responses',{tool_choice:'none'}],['messages',{tool_choice:{type:'none'}}],
+    ['gemini',{toolConfig:{functionCallingConfig:{mode:'NONE'}}}]]) {
+    const body={...sample(protocol,false),...fields};
+    const answer=await invoke(protocol,false,{body});
+    assert.notEqual(answer.status,200);
+    assert.ok(!seen.at(-1).payload.tools);
+  }
+});
+
+test('Messages 汇总并行结果为同一用户消息，按标识保留对应关系',()=>{
+  const body=sample('responses');
+  body.input.push(...['A','B'].map(call_id=>({type:'function_call',name:'weather',call_id,arguments:'{}'})),
+    ...['B','A'].map(call_id=>({type:'function_call_output',call_id,output:'for-'+call_id})));
+  const {messages}=gateway.outgoing('messages',gateway.requestOf('responses',body,model));
+  assert.equal(messages.length,3);
+  assert.deepEqual(messages[2].content.map(c=>[c.tool_use_id,c.content[0].text]),[['B','for-B'],['A','for-A']]);
 });

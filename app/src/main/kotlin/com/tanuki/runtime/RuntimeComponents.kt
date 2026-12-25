@@ -17,6 +17,10 @@ import java.util.concurrent.atomic.AtomicLong
 /** User-selected mode: AUTO re-measures and adopts the fastest source; MANUAL is never overwritten. */
 private const val AUTO = "auto"
 private const val MANUAL = "manual"
+/** 只有当前清单和实际安装标记、入口文件均有效时，组件维护才检查 DSH 和它需要的工具。 */
+internal fun installedDshForMaintenance(engines: File, metadata: JSONObject): String? =
+    metadata.optString("dsh").takeIf { metadata.optBoolean("ready") && DshVersions.isInstalled(engines, it) }
+
 /** A completed speed sample older than this is re-measured before an automatic download. */
 private const val SAMPLE_FRESH_MS = 10L * 60 * 1000
 /** Never start another mirror attempt when the device is already at the download reserve. */
@@ -367,8 +371,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         checkNodeRange(dshNodeRequirement(version),nodeHome,targetVersion,"DSH $version")
     }
     private suspend fun probeInstalledDsh(nodeHome:File?=null) {
-        val version=paths.metadata().optString("dsh")
-        if(!version.matches(VERSION) || !File(paths.engines,"$version/node_modules/@deepseek-ai/dsh/lib/bin.js").isFile)return
+        val version = installedDshForMaintenance(paths.engines, paths.metadata()) ?: return
         val isolated=File(paths.runtime,"component-probe")
         remove(isolated)
         try {
@@ -414,8 +417,9 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         check(paths.base.usableSpace >= artifact.size*6 + DOWNLOAD_DISK_RESERVE) {
             "Node.js 下载和解压空间不足，请先清理存储；当前组件保留"
         }
-        val currentDsh=paths.metadata().optString("dsh")
-        if(File(paths.node,"bin/node").isFile && currentDsh.matches(VERSION))checkDshNodeCompatibility(currentDsh,targetVersion=artifact.version)
+        val currentDsh = installedDshForMaintenance(paths.engines, paths.metadata())
+        if (File(paths.node, "bin/node").isFile && currentDsh != null)
+            checkDshNodeCompatibility(currentDsh, targetVersion = artifact.version)
         manager.phase("下载 Node.js ${artifact.version}",EnvironmentState.DOWNLOADING)
         val archive=downloadArtifact(RuntimeComponent.NODE,artifact)
         manager.phase("校验与解压 Node.js",EnvironmentState.INSTALLING)
@@ -428,8 +432,10 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             manager.phase("验证 Node.js ${artifact.version}",EnvironmentState.VERIFYING)
             val result=manager.launcher.run(paths.root,listOf("/opt/node/bin/node","--version"),nodeHome=candidate)
             check(result.exitCode==0 && result.stdout.trim()=="v${artifact.version}") { "Node.js 候选启动检查失败：${result.stderr}" }
-            if(currentDsh.matches(VERSION))checkDshNodeCompatibility(currentDsh,candidate)
-            if (currentDsh.matches(VERSION)) manager.ensurePnpm(candidate)
+            if (currentDsh != null) {
+                checkDshNodeCompatibility(currentDsh, candidate)
+                manager.ensurePnpm(candidate)
+            }
             if (!reuseTools) manager.ensureUbuntuTools()
             probeInstalledDsh(candidate)
             File(candidate,".component-version").writeText(artifact.version)
@@ -449,7 +455,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                 when(component) {
                     RuntimeComponent.NODE -> {
                         check(installedUbuntuVersion()!=null) { "请先安装已知版本的 Ubuntu，再安装 Node.js" }
-                        ensureNode(force);manager.ensurePnpm()
+                        ensureNode(force)
+                        if (installedDshForMaintenance(paths.engines, paths.metadata()) != null) manager.ensurePnpm()
                     }
                     RuntimeComponent.UBUNTU -> {
                         if(force || !File(paths.root,".base-verified").isFile) {

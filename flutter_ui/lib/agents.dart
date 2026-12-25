@@ -398,7 +398,87 @@ class _AgentPickerState extends State<_AgentPicker> {
   bool scanning = false;
   bool loadingOptions = false;
   bool optionsFailed = false;
+  bool refreshing = false;
+  String? refreshIssue;
   Wire options = const {};
+
+  bool _assigned(String program) => records(
+    options['profiles'],
+  ).any((row) => (row['agents'] as List?)?.contains(program) == true);
+
+  bool _refreshable(Wire row, String program) {
+    final visible = row['visible'];
+    final limit = (row['modelAccess'] as Map?)?[program];
+    return (_isDeepSeek(row) || _isPlan(row)) &&
+        row['signedIn'] == true &&
+        row['enabled'] != false &&
+        (row['available'] == false || _channelModels(row).isEmpty) &&
+        visible is List &&
+        visible.contains(program) &&
+        (limit is! List || limit.isNotEmpty);
+  }
+
+  // 区分从未配置渠道和已有账号暂时拿不到模型。后者不应引导用户重复登录 ChatGPT。
+  bool _needsModels(String program, Wire state) {
+    if (remote ||
+        widget.loginOnly ||
+        widget.updateOnly ||
+        widget.preparing ||
+        optionsFailed ||
+        !const {'INSTALLED', 'AVAILABLE'}.contains(state['state']))
+      return false;
+    final empty = _agentOptions(options, program).isEmpty;
+    if (empty && _assigned(program)) return true;
+    final compatible = options['compatible'] as Map?;
+    return records(options['profiles']).any(
+      (row) =>
+          (compatible?[row['provider']] as List?)?.contains(program) == true &&
+          (empty || _refreshable(row, program)),
+    );
+  }
+
+  Future<void> _refreshModels(Set<String> programs) async {
+    bool current() =>
+        mounted &&
+        widget.current() &&
+        !remote &&
+        !chat.has('relayOnly') &&
+        _agentReady(chat);
+    if (!current() || refreshing || busy || loadingOptions) return;
+    setState(() {
+      refreshing = true;
+      refreshIssue = null;
+    });
+    String? issue;
+    try {
+      // 先重读可见范围，再逐账号请求。刷新只更新目录，不分配模型和启动 Agent。
+      await _readOptions();
+      if (!current() || optionsFailed) return;
+      var requested = false;
+      for (final row in records(options['profiles'])) {
+        if (!programs.any((program) => _refreshable(row, program))) continue;
+        requested = true;
+        try {
+          final result = await chat.query(
+            _isDeepSeek(row) ? 'hubDeepSeekRefresh' : 'hubPlanRefresh',
+            {'profileId': row['id']},
+          );
+          if (result is Map &&
+              result['issue'] is String &&
+              result['issue'] != '') {
+            issue ??= result['issue'] as String;
+          }
+        } on PlatformException {
+          issue ??= '获取模型失败，请稍后重试';
+        }
+        if (!current()) return;
+      }
+      if (requested) await _readOptions();
+      if (current()) refreshIssue = issue ?? '请检查渠道开关与 Agent 可见范围';
+    } finally {
+      if (mounted) setState(() => refreshing = false);
+    }
+  }
 
   Future<void> _readOptions() async {
     final scope = chat.text('agentScope');
@@ -412,7 +492,11 @@ class _AgentPickerState extends State<_AgentPicker> {
       final response = await chat.query('hubLaunchOptions', {'scope': scope});
       if (!mounted || !widget.current() || scope != chat.text('agentScope'))
         return;
-      options = response is Map ? Wire.from(response) : const {};
+      if (response is! Map || response['profiles'] is! List) {
+        optionsFailed = true;
+        return;
+      }
+      options = Wire.from(response);
     } on PlatformException {
       optionsFailed = true;
     } finally {
@@ -426,8 +510,9 @@ class _AgentPickerState extends State<_AgentPicker> {
     String label,
     List<Wire> channels, {
     Wire? bound,
+    bool useDefault = false,
   }) async {
-    if (loadingOptions || busy || !widget.current()) return;
+    if (loadingOptions || refreshing || busy || !widget.current()) return;
     if (widget.preparing) {
       Navigator.pop(ctx, program);
       return;
@@ -438,7 +523,12 @@ class _AgentPickerState extends State<_AgentPicker> {
       if (optionsFailed) chat.message('账号读取失败，请重试');
       return;
     }
-    if (channels.isNotEmpty) {
+    if (useDefault) {
+      final scope = chat.text('agentScope');
+      if (scope.isEmpty || remote || channels.isNotEmpty || _assigned(program))
+        return;
+      widget.onSelect({'scope': scope, 'useDefault': true});
+    } else if (channels.isNotEmpty) {
       final selected = bound == null
           ? await _pickLaunchModel(ctx, label, program, channels)
           : (bound, _choiceFor(bound, program));
@@ -707,7 +797,12 @@ class _AgentPickerState extends State<_AgentPicker> {
       final states = {
         for (final row in chat.rows('agentSetup')) row['program']: row,
       };
-      final locked = busy || scanning;
+      final locked = busy || scanning || refreshing;
+      final missingModels = <String>{
+        if (ready)
+          for (final (program, _, _, _) in _agentPrograms)
+            if (_needsModels(program, states[program] ?? const {})) program,
+      };
       return SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
         child: Column(
@@ -731,7 +826,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                 if (!widget.loginOnly && !widget.updateOnly)
                   TextButton(
                     onPressed: () => Navigator.pop(ctx, 'accounts'),
-                    child: const Text('账号与模型'),
+                    child: Text(remote ? '账号与模型' : '账号与渠道'),
                   ),
               ],
             ),
@@ -784,6 +879,23 @@ class _AgentPickerState extends State<_AgentPicker> {
                   ),
               ],
             ),
+            if (missingModels.isNotEmpty || refreshing)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      refreshing ? '正在刷新模型…' : refreshIssue ?? '部分渠道暂无可用模型',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: locked || loadingOptions
+                        ? null
+                        : () => _refreshModels(missingModels),
+                    child: const Text('刷新模型'),
+                  ),
+                ],
+              ),
             const SizedBox(height: 4),
             if (!widget.forParallel && !widget.updateOnly)
               _RunningAgents(chat, filter: widget.loginProgram),
@@ -846,6 +958,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                     package,
                     states[program] ?? const {},
                     locked,
+                    missingModels.contains(program),
                   ),
             if (ready &&
                 !remote &&
@@ -884,6 +997,7 @@ class _AgentPickerState extends State<_AgentPicker> {
     String? package,
     Wire state,
     bool locked,
+    bool missingModels,
   ) {
     final colors = Theme.of(ctx).colorScheme;
     final active = _inProgress(state);
@@ -908,8 +1022,11 @@ class _AgentPickerState extends State<_AgentPicker> {
             (!widget.preparing &&
                 !loadingOptions &&
                 !optionsFailed &&
+                !missingModels &&
                 channels.isEmpty));
     final model = selected == null ? '' : _choiceFor(selected, program);
+    final unavailable = missingModels && channels.isEmpty;
+    final blocked = unavailable && _assigned(program);
     final launch =
         locked ||
             widget.updateOnly ||
@@ -918,7 +1035,16 @@ class _AgentPickerState extends State<_AgentPicker> {
             missing ||
             (widget.preparing && !ok)
         ? null
-        : () => _launch(ctx, program, label, channels, bound: selected);
+        : blocked
+        ? () => Navigator.pop(ctx, 'accounts')
+        : () => _launch(
+            ctx,
+            program,
+            label,
+            channels,
+            bound: selected,
+            useDefault: unavailable,
+          );
     return Column(
       children: [
         Row(
@@ -927,7 +1053,9 @@ class _AgentPickerState extends State<_AgentPicker> {
             const SizedBox(width: 12),
             Expanded(
               child: InkWell(
-                onTap: launch,
+                onTap: unavailable && launch != null
+                    ? () => Navigator.pop(ctx, 'accounts')
+                    : launch,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 10),
                   child: Column(
@@ -936,7 +1064,11 @@ class _AgentPickerState extends State<_AgentPicker> {
                       Text(label, style: Theme.of(ctx).textTheme.titleMedium),
                       Text(
                         ok && optionsFailed
-                            ? '账号读取失败，点按重试'
+                            ? '${_setupLabel(state, command)} · 账号读取失败，点按重试'
+                            : blocked
+                            ? '已选渠道不可用'
+                            : unavailable
+                            ? '点此配置渠道'
                             : ok && channels.isNotEmpty
                             ? selected == null
                                   ? '选择模型 · ${channels.length} 个渠道'
@@ -1022,7 +1154,15 @@ class _AgentPickerState extends State<_AgentPicker> {
                 (!widget.loginOnly || auth == 'success'))
               TextButton(
                 onPressed: launch,
-                child: Text(widget.preparing ? '选用' : '启动'),
+                child: Text(
+                  widget.preparing
+                      ? '选用'
+                      : blocked
+                      ? '管理'
+                      : unavailable
+                      ? '自带设置'
+                      : '启动',
+                ),
               ),
           ],
         ),

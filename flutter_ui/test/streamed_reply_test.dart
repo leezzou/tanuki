@@ -21,6 +21,28 @@ void main() {
     return chat;
   }
 
+  testWidgets('审批未通过的工具单列，只有执行错误标记失败', (t) async {
+    final chat = await mount(t);
+    Map<String, dynamic> step(int seq, String status) => {
+      'seq': seq,
+      'steps': [
+        {'name': '操作$seq', 'status': status},
+      ],
+    };
+    final steps = [first, step(2, 'SUCCESS'), step(3, 'DENIED')];
+    chat.apply({'cli': true, 'history': steps});
+    await t.pumpAndSettle();
+    expect(find.textContaining('失败'), findsNothing);
+    await t.tap(find.text('2 个步骤 · 1 项未授权'));
+    await t.pumpAndSettle();
+    expect(find.text('操作3 · 未授权'), findsOneWidget);
+    chat.apply({
+      'history': [...steps, step(4, 'FAILED'), step(5, 'CANCELLED')],
+    });
+    await t.pumpAndSettle();
+    expect(find.text('4 个步骤 · 已中断 · 1 项未授权 · 1 项失败'), findsOneWidget);
+  });
+
   testWidgets('外部助手的连续调用在同一张卡片里更新，跨文字分开并保留分支序号', (t) async {
     final chat = await mount(t);
     Map<String, dynamic> tool(int i) => {

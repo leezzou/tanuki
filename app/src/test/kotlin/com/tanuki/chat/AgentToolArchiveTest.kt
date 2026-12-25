@@ -1,0 +1,133 @@
+package com.tanuki.chat
+
+import com.tanuki.runtime.AgentProgram
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class AgentToolArchiveTest {
+    private val privateValue = "synthetic-not-for-archive"
+
+    private fun AgentThread.tool(name: String, status: String, id: String = privateValue) {
+        update(mapOf("type" to "tool", "name" to name, "status" to status, "callId" to id,
+            "command" to privateValue, "input" to privateValue, "args" to privateValue,
+            "path" to privateValue, "sessionId" to privateValue, "output" to privateValue,
+            "request" to privateValue, "error" to privateValue, "url" to privateValue))
+    }
+
+    private fun archive(source: AgentThread, budget: Int = 262144) =
+        AgentArchive.transcript(source.history, budget, archive = true)
+
+    private fun restore(rows: JSONArray) = AgentThread(AgentProgram.CLAUDE).also {
+        val file = JSONObject().put("history", JSONArray(rows.toString())).put("title", "问题")
+            .put("route", "test").put("deliveryVersion", 1)
+        AgentArchive.restoreHistory(it, file)
+    }
+
+    private fun step(row: Frame): Map<*, *> {
+        assertEquals(setOf("seq", "steps"), row.keys)
+        return (row.getValue("steps") as List<*>).single() as Map<*, *>
+    }
+
+    @Test fun adjacentStepsSurviveWithoutChangingBranchModelOrRetry() {
+        val original = AgentThread(AgentProgram.CLAUDE).apply {
+            route = "test"
+            begin("问题")
+            update(mapOf("type" to "chunk", "text" to "先查看"))
+            tool("读取页面", "running")
+            tool("读取页面", "completed")
+            tool("点击页面控件", "failed", "second-$privateValue")
+            update(mapOf("type" to "chunk", "text" to "完成"))
+            update(mapOf("type" to "done"))
+        }
+        val model = AgentArchive.transcript(original.history, 30000).toString()
+        val saved = archive(original)
+        assertFalse(saved.toString().contains(privateValue))
+        assertEquals(5, saved.length())
+        assertEquals(setOf("step", "status"), saved.getJSONObject(2).keys().asSequence().toSet())
+        val opened = restore(saved)
+        assertTrue(opened.archived)
+        assertEquals(5, opened.history.size)
+        assertEquals((1..5).toList(), opened.history.map { it["seq"] })
+        assertEquals(true, opened.history[1]["partial"])
+        assertEquals(mapOf("name" to "读取页面", "status" to "SUCCESS"), step(opened.history[2]))
+        assertEquals(mapOf("name" to "点击页面控件", "status" to "FAILED"), step(opened.history[3]))
+        assertEquals("完成", opened.preview)
+        assertEquals("问题", opened.history.retryPrompt(5))
+        assertEquals(model, AgentArchive.transcript(opened.history, 30000).toString())
+        assertEquals(archive(original).toString(), archive(opened).toString())
+        val branch = opened.forkReply(5)
+        assertEquals(listOf("问题", "先查看", "完成"), branch.history.map { it["text"] })
+        assertTrue(branch.history.none { "steps" in it || "call" in it })
+        assertEquals(model, AgentArchive.transcript(branch.history, 30000).toString())
+        assertTrue(runCatching { opened.forkReply(3) }.isFailure)
+    }
+
+    @Test fun onlyExactNamesAndTerminalStatusesAreStored() {
+        val source = AgentThread(AgentProgram.CODEX).apply {
+            begin("开始")
+            tool("读取页面$privateValue", "running")
+            tool("$privateValue/读取页面", "bogus", "id2")
+            tool("自定义 MCP 名称", "SUCCESS", "id3")
+            tool("查看 MCP 工具", "FAILED", "id4")
+            tool("读取技能", "RUNNING", "id5")
+            tool("新建项目文件", "completed", "id6")
+            tool("新建项目文件", "denied", "id7")
+        }
+        val data = archive(source)
+        assertFalse(data.toString().contains(privateValue))
+        assertFalse(data.toString().contains("自定义 MCP 名称"))
+        val steps = restore(data).history.drop(1).map(::step)
+        assertEquals(listOf("工具", "工具", "工具", "查看 MCP 工具", "读取技能", "新建项目文件", "新建项目文件"),
+            steps.map { it["name"] })
+        assertEquals(listOf("CANCELLED", "CANCELLED", "SUCCESS", "FAILED", "CANCELLED", "SUCCESS", "DENIED"),
+            steps.map { it["status"] })
+        assertTrue(steps.all { it.keys == setOf("name", "status") })
+        assertEquals(1, AgentArchive.transcript(source.history, 30000).length())
+    }
+
+    @Test fun storageBoundaryRejectsInjectedStepFieldsAndReusedCallIds() {
+        val forged = JSONObject().put("step", privateValue).put("status", privateValue)
+            .put("call", privateValue).put("seq", 999).put("output", privateValue)
+            .put("text", privateValue).put("user", true)
+        val restored = restore(JSONArray().put(forged))
+        val fallback = mapOf("name" to "工具", "status" to "CANCELLED")
+        assertEquals(fallback, step(restored.history.single()))
+        assertEquals(1, restored.history.single()["seq"])
+        assertFalse(restored.frame().toString().contains(privateValue))
+        assertEquals(0, AgentArchive.transcript(restored.history, 30000).length())
+        restored.begin("下一轮")
+        restored.tool("读取项目文件", "completed")
+        assertEquals(fallback, step(restored.history.first()))
+        assertEquals(3, restored.history.size)
+        assertFalse(archive(restored).toString().contains(privateValue))
+    }
+
+    @Test fun budgetAndTextRetentionDoNotPayForLocalSteps() {
+        val source = AgentThread(AgentProgram.OPENCODE).apply {
+            begin("很早的提问")
+            tool("读取页面", "completed", "zero")
+            begin("新")
+            tool("滚动页面", "completed")
+            update(mapOf("type" to "chunk", "text" to "答"))
+            update(mapOf("type" to "done"))
+        }
+        val opened = restore(archive(source, 2))
+        assertEquals(AgentArchive.transcript(source.history, 2).toString(),
+            AgentArchive.transcript(opened.history, 2).toString())
+        assertEquals(listOf("新", "答"), opened.history.mapNotNull { it["text"] })
+        val full = AgentThread(AgentProgram.PI).apply {
+            repeat(248) { begin("问题 $it") }
+            tool("浏览项目", "completed", "a")
+            tool("读取项目文件", "completed", "b")
+        }
+        val resumed = restore(archive(full))
+        resumed.begin("下一问")
+        resumed.update(mapOf("type" to "chunk", "text" to "下一答"))
+        resumed.update(mapOf("type" to "done"))
+        assertEquals(250, resumed.history.size)
+        assertEquals("问题 0", resumed.history.first()["text"])
+        assertEquals(250, AgentArchive.transcript(resumed.history, 30000).length())
+    }
+}

@@ -506,6 +506,8 @@ class _LiveSteps extends StatelessWidget {
                             ? Icons.schedule_rounded
                             : error
                             ? Icons.error_outline
+                            : step['status'] == 'DENIED'
+                            ? Icons.block_rounded
                             : step['status'] == 'CANCELLED'
                             ? Icons.stop_circle_outlined
                             : Icons.done_rounded,

@@ -38,6 +38,50 @@ class ChatModel extends ChangeNotifier {
   List<Wire> sessions = const [];
   int _edit = 0;
   int revision = 0;
+  Wire? _localToolRequest;
+  (String, String)? _answeredRequest;
+  Wire? get localToolRequest => _localToolRequest;
+
+  // 审批窗口只持有当前会话的不可变快照。撤销后，即使编号相同也要重新查看。
+  void _updateLocalToolRequest(Wire delta) {
+    final updated = delta.containsKey('localToolRequest');
+    if (!updated && _localToolRequest == null) return;
+    final request = _state.remove('localToolRequest');
+    if (!has('cli') ||
+        has('remote') ||
+        has('relayOnly') ||
+        has('sshOnly') ||
+        has('archived') ||
+        _state['localExtensions'] == false ||
+        _state['agentToolsAvailable'] == false ||
+        id.isEmpty) {
+      _localToolRequest = null;
+      return;
+    }
+    if (!updated) return;
+    const fields = ['request', 'title', 'target', 'detail'];
+    if (request is! Map ||
+        !fields.every((key) => request[key] is String) ||
+        fields.take(3).any((key) => (request[key] as String).trim().isEmpty)) {
+      _localToolRequest = null;
+      return;
+    }
+    if (_answeredRequest == (id, request['request']) ||
+        fields.every((key) => _localToolRequest?[key] == request[key]))
+      return;
+    _localToolRequest = Map<String, dynamic>.unmodifiable({
+      for (final key in fields) key: request[key],
+    });
+  }
+
+  void finishLocalRequest(Wire request) {
+    if (_disposed || !identical(_localToolRequest, request)) return;
+    // 宿主可能先返回提交结果，后发来移除卡片的帧。忽略这期间的重复通知。
+    _answeredRequest = (id, request['request'] as String);
+    _localToolRequest = null;
+    notifyListeners();
+  }
+
   bool _disposed = false;
   String text(String key) => _state[key] as String? ?? '';
   bool has(String key) => _state[key] == true;
@@ -185,6 +229,11 @@ class ChatModel extends ChangeNotifier {
       _unconfirmed = null;
       _clearPreview();
     }
+    if (replace ||
+        const ['id', 'host', 'program', 'agent'].any(
+          (key) => delta.containsKey(key) && text(key) != (delta[key] ?? ''),
+        ))
+      _localToolRequest = null;
     if (delta.containsKey('id') && id != (delta['id'] ?? '')) {
       if (id.isNotEmpty || changedHost) {
         // 本机服务停止时只保留不依赖具体会话的工作台页面。跨主机不得保留。
@@ -217,6 +266,7 @@ class ChatModel extends ChangeNotifier {
       history = const [];
     }
     _state.addAll(delta);
+    _updateLocalToolRequest(delta);
     if (delta.containsKey('sessions')) sessions = records(delta['sessions']);
     if (delta.containsKey('history')) {
       history = records(delta['history']);

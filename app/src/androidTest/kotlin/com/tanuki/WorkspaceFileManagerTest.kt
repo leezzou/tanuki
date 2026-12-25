@@ -3,6 +3,7 @@ package com.tanuki
 import android.content.ContextWrapper
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.runtime.Paths
+import com.tanuki.storage.FileLocation
 import com.tanuki.storage.WorkspaceFileManager
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -42,6 +43,36 @@ class WorkspaceFileManagerTest {
             rejected { manager.delete("read.txt") }
             rejected { manager.createText("", "blocked.txt", "不应写入") }
             assertFalse(File(paths.workspaces, "blocked.txt").exists())
+        }
+    }
+
+    @Test fun projectCreationRequiresIdleWorkspaceAndNeverFollowsLinksOrOverwrites(): Unit = runBlocking {
+        fixture { paths, manager ->
+            val existing = File(paths.workspaces, "demo").apply { check(mkdir()) }
+            File(existing, "readme").writeText("keep")
+            val link = File(paths.workspaces, "shortcut").toPath()
+            Files.createSymbolicLink(link, paths.home.toPath())
+            val busy = WorkspaceFileManager(paths, Mutex(), { error("本机终端占用") })
+            assertEquals("keep", busy.readTextPage("demo/readme").text)
+            rejected { busy.createProject("occupied") }
+            assertFalse(File(paths.workspaces, "occupied").exists())
+            for (name in listOf("demo", "shortcut", ".ssh", "private.key", "a/b", "../other")) {
+                rejected { manager.createProject(name) }
+            }
+            for (location in listOf(FileLocation.UBUNTU, FileLocation.HOME, FileLocation.PHONE)) {
+                rejected { manager.inLocation(location).createProject("wrong-root") }
+            }
+            assertEquals("keep", File(existing, "readme").readText())
+            assertTrue(Files.isSymbolicLink(link))
+            assertFalse(File(paths.base, "other").exists())
+            manager.createProject("豆芽项目-1")
+            assertEquals(setOf("demo", "shortcut", "豆芽项目-1"), paths.workspaces.list()!!.toSet())
+            assertTrue(manager.list("豆芽项目-1").isEmpty())
+            // 工作区本身被重定向时，创建必须在落盘前中止。
+            Files.move(paths.workspaces.toPath(), File(paths.base, "workspace-before").toPath())
+            Files.createSymbolicLink(paths.workspaces.toPath(), paths.home.toPath())
+            rejected { manager.createProject("outside") }
+            assertFalse(File(paths.home, "outside").exists())
         }
     }
 

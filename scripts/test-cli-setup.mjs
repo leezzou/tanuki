@@ -281,10 +281,10 @@ for (const [key,command,entry] of [['PI','pi','pi/pi'],['GOOSE','goose','goose']
   });
 }
 
-function harness(t,key,command,script,workspace) {
+function harness(t,key,command,script,workspace,adapter=bridge) {
   const {home,work,bin} = fixture(t,workspace);
   fs.writeFileSync(join(bin,command),'#!'+process.execPath+'\n'+script,{mode:0o700});
-  const child = spawn(process.execPath,['-e',bridge,'--',key],{
+  const child = spawn(process.execPath,['-e',adapter,'--',key],{
     cwd:work,env:{HOME:home,PATH:bin,OPENAI_API_KEY:'synthetic-inherited',OTHER_PRIVATE:'synthetic-parent'}
   });
   t.after(()=>child.kill());
@@ -307,6 +307,37 @@ function harness(t,key,command,script,workspace) {
   }
   return {home,work,send,read,turn,child};
 }
+
+test('工作区实际可读且缺少进程目录时仅识别本机 Claude 的完整错误行', {timeout:15000}, async t=>{
+  const exact = 'Error: Can\'t access working directory /workspaces: Path "/workspaces" does not exist';
+  for (const kind of ['exact','missing','mounted','login','extra','prefix','remote','other']) {
+    const supplied = kind === 'login' ? 'Login required' : kind === 'extra' ? exact+'\nsynthetic-private'
+      : kind === 'prefix' ? exact+' synthetic-secret' : exact;
+    const script = "process.stderr.write("+JSON.stringify(supplied.slice(0,10))+");"+
+      "setImmediate(()=>{process.stderr.write("+JSON.stringify(supplied.slice(10)+'\n')+");process.exitCode=1;});";
+    // 仅在测试桥进程中模拟没有 PID 命名空间的 Linux 视图，项目来自本轮临时目录。
+    const simulator = [
+      'const f=require("node:fs"),actual=process.cwd(),open=f.openSync,read=f.readlinkSync,lstat=f.lstatSync;',
+      'Object.defineProperty(process,"platform",{value:"linux"});process.cwd=()=>"/workspaces";',
+      'const absent=()=>{throw Object.assign(new Error(),{code:"ENOENT"})};',
+      'f.openSync=(p,...r)=>p==="/workspaces" ? '+
+        (kind==='missing' ? 'absent()' : 'open(actual,...r)')+' : open(p,...r);',
+      'f.lstatSync=(p,...r)=>p==="/proc/self" ? '+(kind==='mounted' ? '{}' : 'undefined')+' : lstat(p,...r);',
+      'f.readlinkSync=(p,...r)=>String(p).startsWith("/proc/self/fd/") ? '+
+        (kind==='mounted' ? 'actual' : 'absent()')+' : read(p,...r);',
+    ].join('\n')+'\n';
+    const key = kind==='other' ? 'GEMINI' : 'CLAUDE';
+    const h = harness(t,key,key.toLowerCase(),script,'workspaces',
+      simulator+(kind==='remote' ? asset('bridge') : bridge));
+    h.send({type:'init'});
+    assert.equal((await h.read()).type,'ready');
+    const [error] = await h.turn('检查');
+    assert.equal(error.type,'error');
+    assert.equal(error.reason==='workspaceProc',kind==='exact',kind);
+    assert.doesNotMatch(JSON.stringify(error),/\/workspaces|Login required|synthetic/);
+    h.child.stdin.end();
+  }
+});
 
 test('Gemini \u4fe1\u4efb\u53ea\u5728\u786e\u8ba4\u539f\u8bf7\u6c42\u540e\u751f\u6548\uff0c\u6bcf\u4e00\u8f6e\u90fd\u6e05\u9664\u4e34\u65f6\u6587\u4ef6', {timeout:15000}, async t=>{
   const {home,send,read,turn} = harness(t,'GEMINI','gemini',[
@@ -512,6 +543,7 @@ test('自定义网关按 CLI 适配版本路径，保留代理前缀与 OpenAI �
       "  if(!process.argv.includes('douya/selected')) process.exit(1);",
       "  console.log(JSON.stringify({type:'text',part:{text:'ok'}}));",
       "}else if(process.env[variable]!==expected)process.exit(1);",
+      "if(variable==='OPENAI_BASE_URL' && (process.env.QWEN_DISABLE_AUTO_TITLE!=='1'||!process.argv.includes('--bare')))process.exit(1);",
       "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));",
       "console.log(JSON.stringify({type:'assistant',message:{content:[{type:'text',text:'ok'}]}}));",
       "console.log(JSON.stringify({type:'message',role:'assistant',content:'ok',message:{role:'assistant',content:[{type:'text',text:'ok'}]}}));"

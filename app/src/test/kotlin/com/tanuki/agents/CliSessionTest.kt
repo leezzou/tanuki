@@ -100,6 +100,29 @@ class CliSessionTest {
         }
     }
 
+    @Test fun onlyLocalClaudeCanReportUnavailableProcessDirectory() = runBlocking {
+        withTimeout(5000) {
+            for ((remote, program) in listOf(false to AgentProgram.CLAUDE,
+                true to AgentProgram.CLAUDE, false to AgentProgram.CODEX)) {
+                val h = Harness(remote, program)
+                val reader = launch(Dispatchers.IO) { runCatching { h.cli.run() } }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("测试")
+                    h.client.receive()
+                    h.send("""{"type":"error","reason":"workspaceProc","message":"private"}""")
+                    val event = h.events.receive()
+                    val allowed = !remote && program == AgentProgram.CLAUDE
+                    assertEquals(allowed,event["reason"] == "workspaceProc")
+                    assertEquals(allowed,event["message"].toString().contains("运行环境"))
+                    assertFalse(event.toString().contains("private"))
+                } finally { h.cli.close(); reader.cancelAndJoin() }
+            }
+        }
+    }
+
     @Test fun immediateStopQueuesBehindThePromptBeingWritten() = runBlocking {
         withTimeout(5000) {
             val h = Harness(false)

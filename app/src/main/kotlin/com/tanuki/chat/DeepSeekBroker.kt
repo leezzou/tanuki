@@ -24,14 +24,17 @@ internal fun deepSeekModels(response: JSONObject): Map<String,String> {
     val models = linkedMapOf<String,String>()
     for (index in 0 until rows.length()) {
         val row = rows.optJSONObject(index) ?: continue
-        val id = row.optString("id")
+        val id = row.opt("id") as? String ?: continue
         if (!ChannelAccess.valid(id) || id in models) continue
         val capabilities = row.optJSONObject("api_capabilities")
         if (capabilities != null && capabilities.optJSONObject("anthropic_messages") == null) continue
+        // 有问题的条目只影响本行，不能使同一账号的其他授权模型全部消失。
         if (listOf("input_modalities","output_modalities").any { key ->
-                row.has(key) && row.optJSONArray(key)?.strings()?.contains("text") != true
+                row.has(key) && row.optJSONArray(key)?.let { items ->
+                    (0 until items.length()).any { items.opt(it) == "text" }
+                } != true
             }) continue
-        val name = row.optString("name").trim()
+        val name = (row.opt("name") as? String).orEmpty().trim()
         models[id] = name.takeIf { it.length in 1..180 && it.none(Char::isISOControl) } ?: id
         if (models.size == 1000) break
     }

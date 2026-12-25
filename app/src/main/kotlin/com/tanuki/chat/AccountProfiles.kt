@@ -51,6 +51,23 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 /** 在选择器打开后更换密钥、删除模型或收紧范围时，不得借旧选择启动新的付费连接。 */
 internal data class AgentModelChoice(val id: String, val revision: String, val model: String)
 
+/** 切换确认页的原始选择。只有主动恢复 CLI 自带设置才能传空渠道。 */
+internal class CliSelection private constructor(val pick: AgentModelChoice?) {
+    companion object {
+        fun launched(choice: AgentModelChoice) = CliSelection(choice)
+
+        fun checked(scope: String?, current: String, id: String, revision: String?, model: String?, useDefault: Boolean): CliSelection {
+            require(current.isNotBlank() && scope == current)
+            if (useDefault) {
+                require(id.isEmpty() && revision == null && model == null)
+                return CliSelection(null)
+            }
+            require(id.isNotBlank() && !revision.isNullOrBlank() && model != null && ChannelAccess.valid(model))
+            return CliSelection(AgentModelChoice(id, revision, model))
+        }
+    }
+}
+
 /** 除显式同步至本机 DSH 外，配置只用于新建本机 CLI 进程。读回给界面的投影不含密钥。 */
 internal class AccountProfiles(private val vault: SecretVault) {
     val waiting = WaitingDshModels(vault)
@@ -292,6 +309,13 @@ internal class AccountProfiles(private val vault: SecretVault) {
     fun selected(id: String, name: String): JSONObject = get(id).also { row ->
         row.put("model",ChannelAccess.selected(row,name))
     }
+    // 账号页还允许用户主动选择旧版 DSH 登录和自定义 CLI，安装引导仍只允许 bindChoice。
+    fun applySelection(program: AgentProgram, selection: CliSelection) {
+        val pick = selection.pick
+        if (pick != null) check(get(pick.id).getString("revision") == pick.revision)
+        assign(program, pick?.id.orEmpty(), pick?.model)
+    }
+
     fun assign(program: AgentProgram, id: String, model: String? = null) {
         val rows = records()
         if (id.isNotEmpty()) {
@@ -330,8 +354,22 @@ internal class AccountProfiles(private val vault: SecretVault) {
         write(records().filterNot { it.getString("id") == id })
         waiting.drop(id)
     }
-    fun binding(program: AgentProgram): ChannelBinding? {
-        val row = records().singleOrNull { program.name in it.getJSONArray("agents").strings() } ?: return null
+    private fun assigned(program: AgentProgram): JSONObject? {
+        val rows = records().filter { program.name in it.getJSONArray("agents").strings() }
+        check(rows.size <= 1) { "存在多个默认渠道，请重新选择" }
+        return rows.singleOrNull()
+    }
+
+    fun binding(program: AgentProgram, expected: CliSelection? = null): ChannelBinding? {
+        val row = assigned(program)
+        // 保存和异步连接之间可能发生改绑、撤销或换凭据。失配时停止，不能退回其他计费渠道。
+        if (expected != null) {
+            val actual = row?.let {
+                AgentModelChoice(it.getString("id"), it.getString("revision"), ChannelAccess.selected(it, program.name))
+            }
+            check(actual == expected.pick)
+        }
+        if (row == null) return null
         if (!row.optBoolean("account") && !row.optBoolean("noAuth") && !row.has("apiKey")) {
             check(!row.has("models") && ChannelAccess.allowed(row,program.name))
             return null
@@ -341,7 +379,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
 
     fun connection(program: AgentProgram): Pair<String, JSONObject> {
-        val profile = records().singleOrNull { program.name in it.getJSONArray("agents").strings() }
+        val profile = assigned(program)
         var revision = profile?.getString("revision") ?: "default"
         val result = JSONObject()
         if (profile != null) {

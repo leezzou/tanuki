@@ -64,7 +64,9 @@ internal abstract class PrivilegedBackend(
         }
     }
 
-    final override fun getCapabilities() = RuntimeCapabilities(true, true, false, title, owner.compatible.title)
+    final override fun getCapabilities() = RuntimeCapabilities(
+        true, true, false, title, owner.compatible.title, privateProc = owner.rootAccess.kernel?.privateProc == true
+    )
 
     // apt、安装器与登录适配器保留独立的无特权装载器。会话、终端、功能探测在所选客体运行。
     final override fun loader(command: GuestCommand): LinuxBackend = when (command.kind) {
@@ -73,13 +75,18 @@ internal abstract class PrivilegedBackend(
     }
 
     final override fun plan(layout: GuestLayout): EngineLaunchPlan {
+        // 保留本次探测的能力快照。操作期间的授权撤销不能使私有进程目录悄然降级。
+        val kernel = checkNotNull(owner.rootAccess.kernel) { "需要本次授权" }
         check(restriction() == null)
         // PRoot 的硬链接存储可能已创建该占位符。只允许使用客体根内的物理目录。
         val dir = File(layout.root, "data").toPath()
         check(!Files.isSymbolicLink(dir)) { "挂载入口被重定向" }
         Files.createDirectories(dir)
         check(Files.isDirectory(dir, NOFOLLOW_LINKS))
-        return RootLaunch.plan(layout, manager.context.packageName, id == RootLaunch.CONTAINER, offline = false)
+        // 完整容器要求独立 PID。兼容模式只使用已通过实测的增强路径，启动失败不降低隔离重试。
+        check(owner.rootAccess.allowed && owner.rootAccess.kernel === kernel) { "Root 授权已变化" }
+        return RootLaunch.plan(layout, manager.context.packageName, id == RootLaunch.CONTAINER,
+            offline = false, privatePid = kernel.privateProc)
     }
 }
 

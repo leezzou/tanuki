@@ -15,8 +15,8 @@ android {
         minSdk = 26
         // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 48
-        versionName = requestedVersion ?: "0.1.43"
+        versionCode = configuredCode ?: 49
+        versionName = requestedVersion ?: "0.1.44"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -90,6 +90,18 @@ val sessionRuntime = tasks.register<Exec>("buildSessionRuntime") {
     commandLine("bash", "runtime/build-session-publish.sh", sessionNdk.get().asFile, sessionAssets.get().asFile)
 }
 android.sourceSets.getByName("main").assets.srcDir(sessionAssets)
+// 工作区文件接口只在 Android 宿主内加载，不进入客体，也不依赖运行引擎缓存。
+val projectLibraries = layout.buildDirectory.dir("generated/project/jniLibs")
+val projectFilesRuntime = tasks.register<Exec>("buildProjectFiles") {
+    workingDir(rootProject.projectDir)
+    inputs.files(rootProject.file("runtime/build-project-files.sh"), file("src/main/cpp/project_files.c"))
+    inputs.file(sessionNdk.map { it.file("source.properties") })
+    outputs.dir(projectLibraries)
+    commandLine("bash", "runtime/build-project-files.sh", sessionNdk.get().asFile, projectLibraries.get().asFile)
+}
+android.sourceSets.getByName("main").jniLibs.srcDir(projectLibraries)
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(projectFilesRuntime) }
+
 val nativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
     workingDir(rootProject.projectDir)
     commandLine("bash", "runtime/build-native-runtime.sh")

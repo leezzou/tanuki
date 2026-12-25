@@ -46,6 +46,32 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
     fun delete(id: String) = vault.remove(prefix + id)
 
     companion object {
+        const val HISTORY_LIMIT = 250
+
+        // 仅保存宿主定义的固定中文动作。原始工具名、参数、输出和调用标识都不进入步骤摘要。
+        private val safeActions = setOf(
+            "浏览器权限", "查看标签页", "读取页面", "截取页面", "打开网页", "新建标签页",
+            "切换标签", "关闭标签", "点击页面控件", "填写页面内容", "滚动页面", "后退",
+            "前进", "刷新页面", "查找页面内容", "缩放页面", "浏览共享目录", "查看文件信息",
+            "读取共享文件", "请求读取屏幕", "请求点击控件", "查看 MCP 工具", "调用 MCP 工具",
+            "查看技能", "读取技能", "浏览项目", "读取项目文件", "新建项目文件",
+        )
+
+        private fun action(value: Any?) = (value as? String)?.takeIf { it in safeActions } ?: "工具"
+
+        // 旧进程无法续接半途的工具。未收到终态的步骤只能按中断展示。
+        private fun terminal(value: Any?) = when (value as? String) {
+            "SUCCESS" -> "SUCCESS"
+            "FAILED" -> "FAILED"
+            "DENIED" -> "DENIED"
+            else -> "CANCELLED"
+        }
+
+        fun restoredStep(row: JSONObject) = mapOf(
+            "name" to action(row.opt("step")),
+            "status" to terminal(row.opt("status")),
+        )
+
         fun restoreHistory(thread: AgentThread, obj: JSONObject) {
             thread.loading = false
             thread.route = obj.optString("route")
@@ -67,8 +93,17 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
 
         fun transcript(history: List<Frame>, budget: Int, archive: Boolean = false): JSONArray {
             var remaining = budget
+            var stepSlots = HISTORY_LIMIT
             val result = ArrayList<JSONObject>()
             for (item in history.asReversed()) {
+                // 模型重连和对话分支只消费正文，不携带本机工具进度，也不为其削减上下文。
+                if (archive && "steps" in item) {
+                    val step = (item["steps"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: continue
+                    if (stepSlots == 0) continue
+                    stepSlots--
+                    result += JSONObject().put("step", action(step["name"])).put("status", terminal(step["status"]))
+                    continue
+                }
                 val text = item["text"] as? String ?: continue
                 if (text.length > remaining) break
                 remaining -= text.length

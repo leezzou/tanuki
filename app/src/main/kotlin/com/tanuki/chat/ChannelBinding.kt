@@ -18,7 +18,8 @@ internal data class ChannelBinding(
 
     // 状态只用于引导选模。真正向上游请求时仍按相同规则重新读账号。
     fun issue(row: JSONObject?): String = when {
-        row == null || row.optString("revision") != revision -> "渠道已变更"
+        row == null || row.optString("revision") != revision ||
+            row.has("id") && row.optString("id") != id -> "渠道已变更"
         !ChannelAccess.enabled(row) -> "渠道已暂停"
         !ChannelAccess.available(row) -> "渠道不可用"
         agent.name !in ChannelAccess.visible(row) -> "渠道未开放"

@@ -32,13 +32,15 @@ cp runtime/build-native-runtime.sh runtime/build-tawcroot.py runtime/build-direc
 python3 -B runtime/build-direct.py --sources "$TANUKI_STAGE/direct"
 (cd "$TANUKI_STAGE/direct" && shasum -a 256 -c SHA256SUMS >/dev/null)
 cp runtime/patches/proot-exitkill.patch "$TANUKI_STAGE/runtime/patches/"
-cp app/src/main/cpp/supervisor.c "$TANUKI_STAGE/app/src/main/cpp/"
+cp app/src/main/cpp/supervisor.c app/src/main/cpp/project_files.c "$TANUKI_STAGE/app/src/main/cpp/"
+cp runtime/build-project-files.sh "$TANUKI_STAGE/runtime/"
 cp -R app/src/main/cpp/douya-root "$TANUKI_STAGE/app/src/main/cpp/"
 cp LICENSE THIRD_PARTY_NOTICES "$TANUKI_STAGE/"
 cp -R licenses/. "$TANUKI_STAGE/licenses/"
 cat > "$TANUKI_STAGE/NATIVE-SOURCE-README.txt" <<'README'
 只解压到全新目录。在 Apple Silicon macOS 设置 ANDROID_SDK_ROOT 指向含 NDK 27.2.12479018 的 SDK，
 再运行 bash runtime/build-native-runtime.sh。完整对应的 PRoot/talloc 源码和补丁已包含。
+项目文件工具用 bash runtime/build-project-files.sh <Android NDK 目录> <输出目录> 单独构建。
 同一脚本构建豆芽的管理组件。app/src/main/cpp/douya-root 包含适配 DroidSpaces 的全部源码和修改说明。
 tawcroot 为 MIT 组件，首次按构建脚本固定版本联网下载并校验。SDK/JDK 需自行提供。
 

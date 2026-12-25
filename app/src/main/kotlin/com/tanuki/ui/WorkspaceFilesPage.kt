@@ -60,6 +60,7 @@ import com.tanuki.storage.TransferConflictPolicy
 import com.tanuki.storage.WorkspaceConflict
 import com.tanuki.storage.WorkspaceDocument
 import com.tanuki.storage.WorkspaceFileManager
+import com.tanuki.storage.WorkspaceProjectName
 import com.tanuki.storage.WorkspaceTransferMode
 import com.tanuki.storage.WorkspaceTransferReport
 import com.tanuki.ui.design.TanukiGlassPill
@@ -131,6 +132,7 @@ internal fun WorkspaceFilesPage(
     ) -> WorkspaceTransferReport = { _, _, _, _, _ -> error("文件传输尚未连接，请返回后重试") },
     previewMaxDimension: Int = PdfRenderPolicy.MAX_DIMENSION,
     previewMaxPixels: Int = PdfRenderPolicy.MAX_PIXELS,
+    localClients: Boolean = false,
     onClosePage: (() -> Unit)? = null,
 ) {
     var writePermissionDialog by remember { mutableStateOf(false) }
@@ -193,9 +195,17 @@ internal fun WorkspaceFilesPage(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val workspaceFiles = remember(manager) { manager.inLocation(FileLocation.WORKSPACE) }
-    // chip 的只读/可写是“当前是否可操作”，DSH 运行或手机写入撤销都会立即反映。
-    val access = remember(location, runtimeRunning, environmentBusy, phoneStorageGranted, phoneWriteAllowed, phoneWritingAvailable) {
-        FileAccessPresentation.state(location, runtimeRunning, phoneStorageGranted, phoneWriteAllowed, phoneWritingAvailable, environmentBusy)
+    // 终端和其他本机任务只影响修改权限，不因计数变化重新加载目录或清空选择。
+    val atProjectRoot = location == FileLocation.WORKSPACE && directory.isEmpty()
+    val writePause = when {
+        environmentBusy -> FILE_INSTALL_WRITE_NOTICE
+        runtimeRunning || localClients -> FileAccessPresentation.writeNotice(runtimeRunning, localClients)
+        else -> null
+    }
+    val access = remember(location, runtimeRunning, localClients, environmentBusy, phoneStorageGranted,
+        phoneWriteAllowed, phoneWritingAvailable) {
+        FileAccessPresentation.state(location, runtimeRunning, phoneStorageGranted, phoneWriteAllowed,
+            phoneWritingAvailable, environmentBusy, localClients)
     }
     val snackbarHostState = remember { SnackbarHostState() }
     val searchFocus = remember { FocusRequester() }
@@ -265,7 +275,8 @@ internal fun WorkspaceFilesPage(
     }
     fun begin(kind: String, targets: List<WorkspaceFileManager.Entry> = emptyList()) {
         if (environmentBusy) { feedbackTarget = null; error = null; feedback = FILE_INSTALL_WRITE_NOTICE; menu = false; return }
-        if (runtimeRunning) { error = "请先停止 DSH，再修改文件。浏览、导入和导出不受影响。"; menu = false; return }
+        if (writePause != null) { error = writePause; menu = false; return }
+        if (kind == "新建项目" && !atProjectRoot) return
         actionEntries = targets; name = targets.singleOrNull()?.name.orEmpty(); content = ""; draftOriginal = ""
         error = null; action = kind; menu = false
         destinationPicker = kind == "复制" || kind == "移动"
@@ -329,6 +340,10 @@ internal fun WorkspaceFilesPage(
     fun startPhoneTransfer(draft: PhoneTransfer, scanConflicts: Boolean) {
         if (environmentBusy) {
             phoneTransfer = null; feedbackTarget = null; error = null; feedback = FILE_INSTALL_WRITE_NOTICE
+            return
+        }
+        if (writePause != null) {
+            phoneTransfer = null; feedbackTarget = null; error = null; feedback = writePause
             return
         }
         if (busy) return
@@ -517,7 +532,7 @@ internal fun WorkspaceFilesPage(
             WorkspaceFileViewer(document = document, modifier = Modifier.fillMaxSize(), bottomInset = bottomInset,
                 actionError = error, fullscreen = fullscreen, onFullscreen = onFullscreen,
                 onActionBarHeightChanged = { viewerActionBarHeight = it },
-                canEdit = location.writable && !runtimeRunning && !entry.linked,
+                canEdit = location.writable && writePause == null && !entry.linked,
                 previewMaxDimension = previewMaxDimension, previewMaxPixels = previewMaxPixels,
                 initialReaderState = readerView,
                 onReaderStateChange = { next ->
@@ -530,7 +545,7 @@ internal fun WorkspaceFilesPage(
                 },
                 onClose = { closeReader() },
                 onExport = { onExportFile(files, entry.path, entry.name) },
-                onEdit = { if (environmentBusy) error = FILE_INSTALL_WRITE_NOTICE else runTask {
+                onEdit = { if (writePause != null) error = writePause else runTask {
                     val editable = files.preview(entry.path)
                     check(editable.text != null) { "此文件不能直接编辑，请使用其他应用打开。" }
                     begin("编辑文本", listOf(entry)); content = editable.text
@@ -593,7 +608,7 @@ internal fun WorkspaceFilesPage(
                             HorizontalDivider()
                             if (location.writable) {
                                 listOf("新建文件夹", "新建文本文件").forEach { label ->
-                                    DropdownMenuItem(text = { Text(label) }, enabled = !runtimeRunning,
+                                    DropdownMenuItem(text = { Text(label) }, enabled = writePause == null,
                                         onClick = { begin(label) })
                                 }
                                 DropdownMenuItem(text = { Text("导出整个工作区") },
@@ -649,7 +664,7 @@ internal fun WorkspaceFilesPage(
                         if (location.writable) listOf("复制", "移动", "删除").forEach { label ->
                             TextButton(
                                 onClick = { begin(label, entries.filter { it.path in selected }) },
-                                enabled = !busy && !runtimeRunning,
+                                enabled = !busy && writePause == null,
                                 modifier = Modifier.heightIn(min = 48.dp),
                             ) { Text(label) }
                         }
@@ -665,7 +680,7 @@ internal fun WorkspaceFilesPage(
                                         target = lastWorkspaceDirectory,
                                     )
                                 },
-                                enabled = !busy && !runtimeRunning && selected.isNotEmpty() &&
+                                enabled = !busy && writePause == null && selected.isNotEmpty() &&
                                     entries.filter { it.path in selected }.all {
                                         it.path.contains('/') && !it.linked &&
                                             (mode == WorkspaceTransferMode.COPY || !phoneMoveGranted || it.deletable)
@@ -720,6 +735,11 @@ internal fun WorkspaceFilesPage(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        if (atProjectRoot && entries.isNotEmpty()) TextButton(
+                            onClick = { begin("新建项目") },
+                            enabled = !busy && writePause == null,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("新建项目", maxLines = 1) }
                         PermissionChip(access, onClick = { permissionSheet = true })
                     }
                 }
@@ -764,12 +784,12 @@ internal fun WorkspaceFilesPage(
                                         DropdownMenuItem(text = { Text(if (location == FileLocation.PHONE) "复制手机工具路径" else "复制 Agent 路径") }, onClick = { expanded = false; copyPath(entry.path) })
                                         if (!entry.directory) DropdownMenuItem(text = { Text("导出此文件") }, onClick = { expanded = false; onExportFile(files, entry.path, entry.name) })
                                         DropdownMenuItem(text = { Text("选择") }, onClick = { expanded = false; toggle(entry.path) })
-                                        if (location.writable) listOf("重命名", "复制", "移动", "删除").forEach { label -> DropdownMenuItem(text = { Text(label) }, enabled = !runtimeRunning, onClick = { expanded = false; begin(label, listOf(entry)) }) }
+                                        if (location.writable) listOf("重命名", "复制", "移动", "删除").forEach { label -> DropdownMenuItem(text = { Text(label) }, enabled = writePause == null, onClick = { expanded = false; begin(label, listOf(entry)) }) }
                                         if (location == FileLocation.PHONE) listOf(
                                             "复制到工作区" to WorkspaceTransferMode.COPY,
                                             "移动到工作区" to WorkspaceTransferMode.MOVE,
                                         ).forEach { (label, mode) ->
-                                            DropdownMenuItem(text = { Text(label) }, enabled = !runtimeRunning && entry.path.contains('/') && !entry.linked &&
+                                            DropdownMenuItem(text = { Text(label) }, enabled = writePause == null && entry.path.contains('/') && !entry.linked &&
                                                 (mode == WorkspaceTransferMode.COPY || !phoneMoveGranted || entry.deletable), onClick = {
                                                 expanded = false
                                                 phoneTransfer = PhoneTransfer(mode, listOf(entry), target = lastWorkspaceDirectory)
@@ -829,7 +849,10 @@ internal fun WorkspaceFilesPage(
                                         onClearQuery = { query = "" },
                                         onImport = ::requestImport,
                                         onCreateFolder = { begin("新建文件夹") },
-                                        canCreateFolder = !runtimeRunning,
+                                        projectRoot = atProjectRoot,
+                                        onCreateProject = { begin("新建项目") },
+                                        onCreateText = { begin("新建文本文件") },
+                                        canCreate = writePause == null && !busy,
                                         transfers = transfers,
                                         onCancelTransfer = onCancelTransfer,
                                     )
@@ -900,7 +923,7 @@ internal fun WorkspaceFilesPage(
         visible = permissionSheet,
         state = access,
         location = location,
-        runtimeRunning = runtimeRunning,
+        runtimeRunning = runtimeRunning || localClients,
         phoneStorageGranted = phoneStorageGranted,
         phoneWritingAvailable = phoneWritingAvailable,
         onDismiss = { permissionSheet = false },
@@ -917,7 +940,11 @@ internal fun WorkspaceFilesPage(
         busy = busy,
         destinationLabel = "文件夹",
         onDismiss = { if (!busy) { destinationPicker = false; action = null } },
-        onChoose = { target ->
+        onChoose = choose@ { target ->
+            if (writePause != null) {
+                destinationPicker = false; action = null; error = writePause
+                return@choose
+            }
             runTask {
                 val operation = action.orEmpty()
                 val total = actionEntries.size
@@ -941,20 +968,40 @@ internal fun WorkspaceFilesPage(
             }
         })
     else action?.let { kind ->
+        val projectNameValid = kind != "新建项目" || WorkspaceProjectName.visible(name)
         AlertDialog(onDismissRequest = ::dismissEditor, title = { Text(if (kind == "编辑文本") "编辑 ${actionEntries.single().name}" else kind) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (kind == "删除") Text("删除 ${actionEntries.size} 项${if (actionEntries.any { it.directory }) "及其中的内容" else ""}？无法撤销；链接只删除条目本身。\n\n${actionEntries.take(6).joinToString("\n") { it.name }}")
                 else {
-                    if (kind != "编辑文本") OutlinedTextField(name, { name = it }, label = { Text("名称") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                    if (kind != "编辑文本") OutlinedTextField(
+                        name, { name = it; error = null },
+                        label = { Text(if (kind == "新建项目") "项目名称" else "名称") },
+                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                        isError = name.isNotEmpty() && !projectNameValid,
+                    )
                     if (kind == "新建文本文件" || kind == "编辑文本") OutlinedTextField(content, { if (it.length <= WorkspaceFileManager.TEXT_LIMIT) content = it },
                         label = { Text("UTF-8 文本 · 最多 256 KiB") }, textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         enabled = !busy, minLines = 5, maxLines = 14, modifier = Modifier.fillMaxWidth())
-                    Text(if (kind == "编辑文本") "保存前会检查原文件是否被修改，避免覆盖他人的更改。" else "同名文件不会被覆盖。", style = MaterialTheme.typography.bodySmall)
+                    Text(when {
+                        name.isNotEmpty() && !projectNameValid -> "项目名无效或属于保留名称"
+                        kind == "新建项目" -> "创建在 /workspaces 下"
+                        kind == "编辑文本" -> "保存前会检查原文件是否被修改，避免覆盖他人的更改。"
+                        else -> "同名文件不会被覆盖。"
+                    }, style = MaterialTheme.typography.bodySmall)
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                (writePause ?: error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }, dismissButton = { TextButton(onClick = ::dismissEditor, enabled = !busy) { Text("取消") } }, confirmButton = {
-            TextButton(enabled = !busy && !runtimeRunning && (kind == "删除" || kind == "编辑文本" || name.isNotBlank()), onClick = { runTask {
+            TextButton(enabled = !busy && writePause == null && projectNameValid &&
+                (kind == "删除" || kind == "编辑文本" || name.isNotBlank()), onClick = { runTask {
+                if (kind == "新建项目") {
+                    check(atProjectRoot) { "请返回工作区根目录" }
+                    val project = name
+                    files.createProject(project)
+                    action = null; selected = emptySet(); searching = false; query = ""
+                    pendingOpenProject = project
+                    return@runTask
+                }
                 when (kind) {
                     "新建文件夹" -> files.createFolder(directory, name)
                     "新建文本文件" -> files.createText(directory, name, content)
@@ -971,7 +1018,12 @@ internal fun WorkspaceFilesPage(
                     }
                 }
                 action = null; selected = emptySet(); entries = files.list(directory); feedback = if (kind == "编辑文本") "已保存" else "操作完成"
-            } }) { Text(if (busy) "处理中…" else if (kind == "删除") "确认删除" else "保存") }
+            } }) { Text(when {
+                busy -> "处理中…"
+                kind == "删除" -> "确认删除"
+                kind == "新建项目" -> "创建并打开"
+                else -> "保存"
+            }) }
         })
     }
     // 手机存储到工作区：先选目标目录，再逐项处理同名冲突，最后才启动复制/移动。
@@ -1031,13 +1083,16 @@ private fun FileListState(
     onClearQuery: () -> Unit,
     onImport: () -> Unit,
     onCreateFolder: () -> Unit,
-    canCreateFolder: Boolean,
+    projectRoot: Boolean,
+    onCreateProject: () -> Unit,
+    onCreateText: () -> Unit,
+    canCreate: Boolean,
     transfers: StateFlow<List<FileTransferProgress>>,
     onCancelTransfer: (Long) -> Unit,
 ) {
     val modifier = Modifier.fillMaxWidth()
         .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 24.dp + bottomInset)
-    val copy = TanukiFileVisuals.emptyCopy(query = query, hasEntries = hasEntries, writable = writable)
+    val copy = TanukiFileVisuals.emptyCopy(query, hasEntries, writable, projectRoot)
     when (kind) {
         TanukiStateKind.LOADING -> TanukiStateView(
             kind = kind,
@@ -1079,7 +1134,7 @@ private fun FileListState(
                     }
                 }
             } else {
-                val actions = TanukiFileVisuals.emptyActions(query, hasEntries, writable)
+                val actions = TanukiFileVisuals.emptyActions(query, hasEntries, writable, projectRoot)
                 TanukiStateView(
                     kind = kind,
                     modifier = modifier,
@@ -1088,17 +1143,18 @@ private fun FileListState(
                     detail = copy.detail,
                     icon = Icons.Default.FolderOpen,
                     actionLabel = actions.primaryLabel,
-                    actionFilled = actions.primary == FileEmptyCommand.IMPORT,
+                    actionFilled = actions.secondary != null,
+                    primaryActionEnabled = actions.secondary == null || canCreate,
                     onAction = {
-                        dispatchFileEmptyCommand(actions.primary, onImport, onCreateFolder,
+                        dispatchFileEmptyCommand(actions.primary, onImport, onCreateFolder, onCreateProject, onCreateText,
                             onClearQuery, onShowHidden, onReload)
                     },
                     secondaryActionLabel = actions.secondaryLabel,
                     secondaryAsButton = actions.secondary != null,
-                    secondaryActionEnabled = canCreateFolder,
+                    secondaryActionEnabled = actions.secondary == FileEmptyCommand.IMPORT || canCreate,
                     onSecondaryAction = actions.secondary?.let { secondary ->
                         {
-                            dispatchFileEmptyCommand(secondary, onImport, onCreateFolder,
+                            dispatchFileEmptyCommand(secondary, onImport, onCreateFolder, onCreateProject, onCreateText,
                                 onClearQuery, onShowHidden, onReload)
                         }
                     },
@@ -1307,11 +1363,11 @@ private fun PermissionSheet(
             }
             if (state.canStopRuntime) {
                 HorizontalDivider()
-                Text("停止助手会中断当前任务。",
+                Text("停止 DSH 会中断当前任务。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TanukiPillButton(
-                    text = "停止助手",
+                    text = "停止 DSH",
                     onClick = { if (visible) onStopDsh() },
                     tone = TanukiPillButtonTone.Outline,
                     modifier = Modifier.fillMaxWidth(),

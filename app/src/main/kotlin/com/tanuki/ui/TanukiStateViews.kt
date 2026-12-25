@@ -99,6 +99,7 @@ fun TanukiStateView(
     actionFilled: Boolean = false,
     secondaryAsButton: Boolean = false,
     secondaryActionEnabled: Boolean = true,
+    primaryActionEnabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit = {},
 ) {
     val copy = TanukiStateText.of(kind, subject, detail, actionLabel)
@@ -153,6 +154,7 @@ fun TanukiStateView(
                             label = copy.actionLabel ?: "重试",
                             onClick = onAction,
                             outlined = !actionFilled,
+                            enabled = primaryActionEnabled,
                             contentDescription = copy.actionLabel ?: "重试",
                         )
                     }
@@ -170,6 +172,7 @@ fun TanukiStateView(
                         label = copy.actionLabel ?: "重试",
                         onClick = onAction,
                         outlined = kind == TanukiStateKind.EMPTY && !actionFilled,
+                        enabled = primaryActionEnabled,
                         contentDescription = copy.actionLabel ?: "重试",
                     )
                 }

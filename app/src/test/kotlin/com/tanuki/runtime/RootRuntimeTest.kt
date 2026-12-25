@@ -10,19 +10,48 @@ class RootRuntimeTest {
         assertNull(RootKernel.decode("DOUYA_ROOT_V1 8191\nuntrusted"))
         assertNull(RootKernel.decode("DOUYA_ROOT_V1 0"))
         assertNull(RootKernel.decode("DOUYA_ROOT_V1 8192"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 8193"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 16385"))
+        assertNull(RootKernel.decode("DOUYA_ROOT_V1 65535"))
         assertNull(RootKernel.decode("DOUYA_ROOT_V1 8190"))
-        val full = RootKernel.decode("DOUYA_ROOT_V1 8191\n")!!
+        val full = RootKernel.decode("DOUYA_ROOT_V1 16383\n")!!
         assertTrue(full.container)
         assertTrue(full.chroot)
         assertTrue(full.network)
+        assertTrue(full.privateProc)
         val android = RootKernel.decode("DOUYA_ROOT_V1 8179")!!
         assertTrue(android.chroot)
         assertFalse(android.container)
-        assertFalse(RootKernel(8191 xor 512).container)
-        for (flag in listOf(1,2,128,256,1024,4096)) {
-            assertFalse(RootKernel(8191 xor flag).chroot)
-            assertFalse(RootKernel(8191 xor flag).container)
+        assertFalse(android.privateProc)
+        // 有独立 PID 不等于可以挂载受限的私有 proc。位不一致时拒绝信任授权回包。
+        assertFalse(RootKernel(8191).privateProc)
+        assertFalse(RootKernel(8191).container)
+        for (flag in listOf(2,4,128)) {
+            assertNull(RootKernel.decode("DOUYA_ROOT_V1 ${16383 xor flag}"))
+            assertFalse(RootKernel(16383 xor flag).privateProc)
         }
+        for (flag in listOf(8,16,512)) {
+            val partial = RootKernel.decode("DOUYA_ROOT_V1 ${16383 xor flag}")!!
+            assertTrue(partial.chroot)
+            assertTrue(partial.privateProc)
+            assertFalse(partial.container)
+        }
+        assertFalse(RootKernel(16383 xor 512).container)
+        for (flag in listOf(1,2,128,256,1024,4096)) {
+            assertFalse(RootKernel(16383 xor flag).chroot)
+            assertFalse(RootKernel(16383 xor flag).container)
+        }
+    }
+
+    @Test fun onlyPrivilegedProbesCheckNamespaceAndDescriptorContracts() {
+        val ordinary = RuntimeCapabilities(true, false, false, "local", "local")
+        assertEquals("", ordinary.processFileProbe())
+        val limited = ordinary.copy(privileged = true)
+        assertTrue(limited.processFileProbe().contains("fs.existsSync('/proc/self')"))
+        val isolated = limited.copy(privateProc = true).processFileProbe()
+        assertTrue("process.ppid !== 1" in isolated)
+        assertTrue("/proc/self/fd/" in isolated)
+        assertTrue("first.ino !== second.ino" in isolated)
     }
 
     @Test fun explicitConsentIsNotRestoredOrRetriedByProbe() {
@@ -32,7 +61,7 @@ class RootRuntimeTest {
         access.complete(null)
         assertFalse(access.allowed)
         assertEquals(RootSession.Status.DENIED,access.status)
-        val full=RootKernel(8191)
+        val full=RootKernel(16383)
         access.complete(full)
         assertTrue(access.allowed)
         access.lost()
@@ -122,6 +151,15 @@ class RootRuntimeTest {
         assertEquals(listOf("/data/app/example/lib/arm64/libsupervisor.so","/data/app/example/lib/arm64/libdouya-runtime.so",
             "com.tanuki.modern.rewrite.workspacecheck","2","0","项目 A","2")+env+args,result.command)
         assertTrue(result.environment.isEmpty())
+        val pkg="com.tanuki.modern.rewrite.workspacecheck"
+        fun chroot(pid:Boolean,offline:Boolean=false) =
+            RootLaunch.plan(layout(),pkg,container=false,offline=offline,privatePid=pid).command
+        assertEquals(listOf("1","0"),chroot(false).slice(3..4))
+        assertEquals(listOf("1","32"),chroot(true).slice(3..4))
+        assertEquals(listOf("1","48"),chroot(true,true).slice(3..4))
+        assertThrows(IllegalArgumentException::class.java) {
+            RootLaunch.plan(layout(),pkg,container=true,offline=false,privatePid=false)
+        }
         for (bad in listOf("/data/adb:/root","/proc:/workspaces","$base/workspaces/../state:/mnt/project",
             "$base/state:/opt/node","$base/shared_prefs:/mnt/project","$base/workspaces/.:/mnt/project",
             "$base/userdata/dsh:/dsh-data","$base/userdata/home:/mnt/project","/dev/binder","$base/browser-tools:/opt/tanuki"))

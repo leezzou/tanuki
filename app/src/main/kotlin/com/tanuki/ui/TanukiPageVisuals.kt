@@ -17,7 +17,7 @@ internal data class TanukiFileEmptyCopy(
 )
 
 /** 文件空态能触发的真实动作；界面只负责把命令接到对应回调。 */
-internal enum class FileEmptyCommand { IMPORT, CREATE_FOLDER, CLEAR_QUERY, SHOW_HIDDEN, RELOAD }
+internal enum class FileEmptyCommand { IMPORT, CREATE_PROJECT, CREATE_TEXT, CREATE_FOLDER, CLEAR_QUERY, SHOW_HIDDEN, RELOAD }
 
 /** 空态主/次按钮的文案与命令；没有次级按钮时为 null。 */
 internal data class FileEmptyActions(
@@ -32,12 +32,16 @@ internal fun dispatchFileEmptyCommand(
     command: FileEmptyCommand,
     onImport: () -> Unit,
     onCreateFolder: () -> Unit,
+    onCreateProject: () -> Unit,
+    onCreateText: () -> Unit,
     onClearQuery: () -> Unit,
     onShowHidden: () -> Unit,
     onReload: () -> Unit,
 ) {
     when (command) {
         FileEmptyCommand.IMPORT -> onImport()
+        FileEmptyCommand.CREATE_PROJECT -> onCreateProject()
+        FileEmptyCommand.CREATE_TEXT -> onCreateText()
         FileEmptyCommand.CREATE_FOLDER -> onCreateFolder()
         FileEmptyCommand.CLEAR_QUERY -> onClearQuery()
         FileEmptyCommand.SHOW_HIDDEN -> onShowHidden()
@@ -64,7 +68,7 @@ internal object TanukiFileVisuals {
      * 三种空态共用同一套三态组件，因此标题必须能独立成立：搜索无结果时
      * 不说“暂无文件”，只有隐藏文件时直接给出显示隐藏文件的动作。
      */
-    fun emptyCopy(query: String, hasEntries: Boolean, writable: Boolean): TanukiFileEmptyCopy = when {
+    fun emptyCopy(query: String, hasEntries: Boolean, writable: Boolean, projectRoot: Boolean = false): TanukiFileEmptyCopy = when {
         query.isNotEmpty() -> TanukiFileEmptyCopy(
             title = "暂无匹配文件",
             detail = "试试更短的文件名。",
@@ -75,10 +79,15 @@ internal object TanukiFileVisuals {
             detail = "此处只有隐藏文件。",
             actionLabel = "显示隐藏文件",
         )
+        writable && projectRoot -> TanukiFileEmptyCopy(
+            title = "暂无项目",
+            detail = "创建空项目，或导入手机里的文件。",
+            actionLabel = "新建项目",
+        )
         writable -> TanukiFileEmptyCopy(
             title = "暂无文件",
-            detail = "导入会创建新项目，也可以新建文件夹。",
-            actionLabel = "从手机导入",
+            detail = "在当前目录写一个文件，或新建文件夹。",
+            actionLabel = "新建文本文件",
         )
         else -> TanukiFileEmptyCopy(
             title = "暂无文件",
@@ -90,15 +99,20 @@ internal object TanukiFileVisuals {
     /**
      * 空态按钮。
      *
-     * 只有“可写目录且确实为空”同时给出导入与新建文件夹；搜索、隐藏文件、
-     * 只读位置仍只保留一个真实可执行的动作，不显示无法完成的假按钮。
+     * 导入总会在工作区创建项目。只有工作区根目录给出导入入口，子目录只展示就地操作。
      */
-    fun emptyActions(query: String, hasEntries: Boolean, writable: Boolean): FileEmptyActions = when {
+    fun emptyActions(query: String, hasEntries: Boolean, writable: Boolean, projectRoot: Boolean = false): FileEmptyActions = when {
         query.isNotEmpty() -> FileEmptyActions("清除搜索", FileEmptyCommand.CLEAR_QUERY)
         hasEntries -> FileEmptyActions("显示隐藏文件", FileEmptyCommand.SHOW_HIDDEN)
+        writable && projectRoot -> FileEmptyActions(
+            primaryLabel = "新建项目",
+            primary = FileEmptyCommand.CREATE_PROJECT,
+            secondaryLabel = "从手机导入",
+            secondary = FileEmptyCommand.IMPORT,
+        )
         writable -> FileEmptyActions(
-            primaryLabel = "从手机导入",
-            primary = FileEmptyCommand.IMPORT,
+            primaryLabel = "新建文本文件",
+            primary = FileEmptyCommand.CREATE_TEXT,
             secondaryLabel = "新建文件夹",
             secondary = FileEmptyCommand.CREATE_FOLDER,
         )

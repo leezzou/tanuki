@@ -31,6 +31,8 @@ void main() {
     bool switchToCli = false,
     bool signedIn = false,
     bool independent = false,
+    bool emptyDeepSeek = false,
+    bool restrictCodex = false,
     List<Wire>? models,
     List<String>? discovered,
   }) async {
@@ -39,6 +41,7 @@ void main() {
     addTearDown(tester.view.reset);
     calls.clear();
     bool authorizing = false;
+    bool refreshed = false;
     writes.clear();
     chat = ChatModel(
       dispatch: (method, args) async {
@@ -69,6 +72,11 @@ void main() {
         }
         if (method == 'hubDeepSeekStart')
           return {'stage': 'pending', 'canCancel': true};
+        if (method == 'hubDeepSeekRefresh') {
+          expect(args['profileId'], 'deepseek-independent');
+          refreshed = true;
+          return {'stage': 'connected', 'issue': ''};
+        }
         if (method == 'hubSavedModels')
           return discovered ?? ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
@@ -85,8 +93,11 @@ void main() {
                   'account': true,
                   'shared': true,
                   'enabled': true,
-                  'available': true,
-                  'models': ['ds-coding', 'ds-other', 'ds-hidden'],
+                  'available': !emptyDeepSeek || refreshed,
+                  'signedIn': true,
+                  'models': emptyDeepSeek && !refreshed
+                      ? <String>[]
+                      : ['ds-coding', 'ds-other', 'ds-hidden'],
                   'model': 'ds-coding',
                   'visible': ['CLAUDE', 'CODEX'],
                   'modelAccess': {
@@ -110,10 +121,12 @@ void main() {
               if (hasProfiles) ...[
                 {
                   'id': 'channel-one',
+                  'revision': 'first-revision',
                   'provider': gateway ? 'magpie' : 'openai',
                   if (gateway) 'baseUrl': 'http://127.0.0.1:3425/v1',
                   'model': 'local/demo',
                   'name': '本地渠道',
+                  if (restrictCodex) 'visible': ['QWEN'],
                   if (overrideModel) ...{
                     'agents': ['CODEX'],
                     'choices': {'CODEX': 'local/second'},
@@ -122,6 +135,7 @@ void main() {
                 },
                 {
                   'id': 'channel-two',
+                  'revision': 'second-revision',
                   'provider': twoChannels ? 'openai' : 'google',
                   'model': twoChannels ? 'local/demo' : 'google/demo',
                   'name': '另一渠道',
@@ -164,7 +178,7 @@ void main() {
         return null;
       },
     );
-    chat.apply(values);
+    chat.apply({'agentScope': 'phone', ...values});
     await tester.pumpWidget(DouyaApp(chat: chat));
   }
 
@@ -551,8 +565,130 @@ void main() {
     await tap(tester, 'local/demo');
     await tap(tester, '确认切换');
     expect(calls, ['hubProfiles', 'hubSelectCli']);
-    expect(writes.single, {'id': 'cli1', 'profileId': 'channel-one'});
+    expect(writes.single, {
+      'id': 'cli1',
+      'scope': 'phone',
+      'profileId': 'channel-one',
+      'revision': 'first-revision',
+      'model': 'local/demo',
+    });
     expect(find.byType(Composer), findsOneWidget);
+  });
+
+  testWidgets('模型页确认前主机变更，不能向新主机应用旧渠道', (tester) async {
+    await mount(tester, {
+      'id': 'cli',
+      'cli': true,
+      'program': 'CODEX',
+      'agent': 'Codex',
+    }, hasProfiles: true);
+    await tap(tester, picker);
+    await tap(tester, 'local/demo');
+    chat.apply({'agentScope': 'other'});
+    await tap(tester, '确认切换');
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('只有主动确认才能恢复 CLI 自带设置', (tester) async {
+    await mount(tester, {
+      'id': 'cli',
+      'cli': true,
+      'program': 'CODEX',
+      'agent': 'Codex',
+    }, hasProfiles: true);
+    await tap(tester, picker);
+    await tap(tester, '使用 CLI 自带设置');
+    expect(writes, isEmpty);
+    await tap(tester, '确认切换');
+    expect(writes.single, {
+      'id': 'cli',
+      'scope': 'phone',
+      'profileId': '',
+      'useDefault': true,
+    });
+  });
+
+  testWidgets('独立 DeepSeek 空目录时用户刷新能重新拉取，Codex 只看到授权模型', (tester) async {
+    await mount(
+      tester,
+      {'id': 'cli', 'cli': true, 'program': 'CODEX', 'agent': 'Codex'},
+      independent: true,
+      emptyDeepSeek: true,
+    );
+    await tap(tester, picker);
+    expect(calls, ['hubProfiles']);
+    expect(find.text('ds-coding'), findsNothing);
+    await tester.tap(find.byTooltip('刷新模型'));
+    await tester.pumpAndSettle();
+    expect(calls, [
+      'hubProfiles',
+      'hubProfiles',
+      'hubDeepSeekRefresh',
+      'hubProfiles',
+    ]);
+    expect(find.text('ds-coding'), findsOneWidget);
+    expect(find.text('ds-hidden'), findsNothing);
+    expect(find.text('ds-other'), findsNothing);
+    await tap(tester, 'ds-coding');
+    await tap(tester, '确认切换');
+    expect(writes.single, {
+      'id': 'cli',
+      'profileId': 'deepseek-independent',
+      'revision': 'local-revision',
+      'model': 'ds-coding',
+      'scope': 'phone',
+    });
+  });
+
+  testWidgets('按 Agent 直接点渠道也必须提交展示出的模型和版本', (tester) async {
+    await mount(tester, {'id': ''}, hasProfiles: true);
+    await tap(tester, account);
+    await tap(tester, '按 Agent');
+    await tap(tester, 'Codex');
+    await tap(tester, '本地渠道');
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'profileId': 'channel-one',
+      'revision': 'first-revision',
+      'program': 'CODEX',
+      'model': 'local/demo',
+    });
+  });
+
+  testWidgets('渠道撤销可见范围后保留解除入口，隐藏渠道与模型并拦截换主机后的操作', (tester) async {
+    await mount(
+      tester,
+      {'id': ''},
+      hasProfiles: true,
+      overrideModel: true,
+      restrictCodex: true,
+    );
+    await tap(tester, account);
+    await tap(tester, '按 Agent');
+    expect(find.text('渠道不可用'), findsOneWidget);
+    expect(find.text('本地渠道'), findsNothing);
+    expect(find.text('local/second'), findsNothing);
+    await tap(tester, 'Codex');
+    expect(find.text('恢复 CLI 自带设置'), findsOneWidget);
+    chat.apply({'agentScope': 'elsewhere'});
+    await tap(tester, '恢复 CLI 自带设置');
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('按 Agent 恢复 CLI 自带设置须明确解除绑定', (tester) async {
+    await mount(tester, {'id': ''}, hasProfiles: true, overrideModel: true);
+    await tap(tester, account);
+    await tap(tester, '按 Agent');
+    await tap(tester, 'Codex');
+    await tap(tester, '恢复 CLI 自带设置');
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'profileId': '',
+      'program': 'CODEX',
+      'useDefault': true,
+    });
   });
 
   testWidgets('复用已保存凭据只给当前 CLI 选择另一个模型', (tester) async {
@@ -589,6 +725,8 @@ void main() {
     expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli', 'edit']);
     expect(writes.single, {
       'id': 'cli1',
+      'scope': 'phone',
+      'revision': 'first-revision',
       'profileId': 'channel-one',
       'model': 'local/second',
     });
@@ -699,6 +837,8 @@ void main() {
     expect(writes.single, {
       'id': '',
       'program': 'CODEX',
+      'scope': 'phone',
+      'revision': 'first-revision',
       'profileId': 'channel-one',
       'model': 'local/second',
     });
@@ -726,6 +866,8 @@ void main() {
       expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli']);
       expect(writes.single, {
         'id': 'active',
+        'scope': 'phone',
+        'revision': 'first-revision',
         'profileId': 'channel-one',
         'model': 'local/second',
       });
@@ -746,6 +888,8 @@ void main() {
       expect(writes.single, {
         'id': '',
         'program': program,
+        'scope': 'phone',
+        'revision': 'first-revision',
         'profileId': 'channel-one',
         'model': 'local/second',
       });
