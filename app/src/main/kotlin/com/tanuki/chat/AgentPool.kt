@@ -126,7 +126,19 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             }
             "session" -> continuation = event["id"] as String
             "done", "error" -> {
-                commit(partial = event["type"] == "error" || event["reason"] == "cancelled")
+                val interrupted = event["type"] == "error" || event["reason"] == "cancelled"
+                if (interrupted) {
+                    for (i in history.indices.reversed()) {
+                        val row = history[i]
+                        if (row["user"] == true) break
+                        val step = (row["steps"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: continue
+                        if (step["status"] == "RUNNING") {
+                            val ended = step.entries.associate { it.key to it.value } + ("status" to "CANCELLED")
+                            history[i] = row + ("steps" to listOf(ended))
+                        }
+                    }
+                }
+                commit(partial = interrupted)
                 trustMarker = if (running && event["type"] == "error" && event["reason"] == "workspaceTrust" &&
                     program == AgentProgram.GEMINI && history.lastOrNull()?.get("user") == true) marker else ""
                 running = false
@@ -152,6 +164,18 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             rounds.tool(id, connection, attempt,
                 event["status"] !in setOf("completed", "failed", "SUCCESS", "FAILED"))
         }
+    }
+
+    // 手动关闭保留已经可见的回复。先撤销本轮标识，避免迟到的按钮作用于续聊后的进程。
+    fun endConnection() {
+        if (running || stream.isNotEmpty()) update(mapOf("type" to "done", "reason" to "cancelled"))
+        connection = UUID.randomUUID().toString()
+        trustMarker = ""
+        job?.cancel()
+        live = false
+        loading = false
+        channel = null
+        session = null
     }
 
     // 旧连接取消和管道退出是异步的，不能把旧连接的清理结果写到刚刚恢复的会话里。
@@ -180,11 +204,22 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     )
 }
 
+/** 先核对整组再关闭。弹窗打开之后新接入、重连或开始新任务的成员不属于旧确认。 */
+internal fun checkedClosures(threads: Collection<AgentThread>, expected: Map<String, String>, all: Boolean): List<AgentThread> {
+    require(expected.isNotEmpty() && expected.size <= 5)
+    val targets = threads.filter { it.id in expected }
+    require(targets.size == expected.size && targets.all { !it.archived && expected[it.id] == it.marker })
+    if (all) require(threads.filter { it.live || it.loading }.map { it.id }.toSet() == expected.keys)
+    return targets
+}
+
 internal class AgentPool(
     private val runtime: RuntimeManager, private val connectionId: Int?, val relayOnly: Boolean = false
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val all = linkedMapOf<String, AgentThread>()
+    // 每个主机连接有独立的界面身份，不向 Flutter 传递 SSH 或认证信息。
+    val scopeId = UUID.randomUUID().toString()
     val changes = MutableStateFlow(0L)
     var current: AgentThread? = null
         private set
@@ -320,13 +355,18 @@ internal class AgentPool(
         runtime.openAgentSetup(program, install, connectionId)
     }
 
-    suspend fun refreshPrograms() {
-        check(!relayOnly)
-        setup.refresh { runtime.openAgentInventory(connectionId) }
+    suspend fun refreshPrograms(online: Boolean = false, only: AgentProgram? = null) {
+        check(sameHost())
+        setup.refresh(online) { runtime.openAgentInventory(connectionId, online, only) }
+    }
+
+    fun upgrade(program: AgentProgram, version: AgentUpgrade, scope: String) {
+        check(sameHost() && scope == scopeId && loginJob == null)
+        setup.upgrade(program, version) { runtime.openAgentUpdate(program, version, connectionId) }
     }
 
     fun prepare(program: AgentProgram, install: Boolean) {
-        check(!relayOnly)
+        check(sameHost())
         if (install) check(all.values.none { it.program == program && (it.live || it.loading) })
         setup.begin(program, install)
     }
@@ -396,7 +436,7 @@ internal class AgentPool(
                 if (sessionId.isNotBlank()) config.put("sessionId", sessionId)
                 if (history.isNotEmpty()) config.put("history", AgentArchive.transcript(history, 30000))
                 withContext(Dispatchers.Main) {
-                    if (thread.job !== owner) throw CancellationException()
+                    if (thread.job !== owner || !owner.isActive) throw CancellationException()
                     thread.route = route
                     thread.channel = channel
                     thread.activeModel = config.optString("model")
@@ -411,13 +451,13 @@ internal class AgentPool(
                     }
                     CliSession(program, pipe, connectionId != null, authorize) { event ->
                         withContext(Dispatchers.Main) {
-                            if (thread.job !== owner) throw CancellationException()
+                            if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }
                             changed()
                         }
                     }.use { session ->
                         withContext(Dispatchers.Main) {
-                            if (thread.job !== owner) throw CancellationException()
+                            if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.session = session
                         }
                         session.run(config)
@@ -497,19 +537,35 @@ internal class AgentPool(
             throw e
         }
     }
+    fun closeSessions(targets: Map<String,String>, allRunning: Boolean = false) {
+        check(sameHost())
+        val selected = checkedClosures(all.values, targets, allRunning)
+        rounds.closing(targets.keys)
+        selected.forEach { thread ->
+            rounds.finish(thread.id, thread.connection, thread.attempt, "cancelled")
+            preserve(thread)
+        }
+    }
+
     fun archive(thread: AgentThread) {
         check(!thread.running)
+        preserve(thread)
+    }
+
+    private fun preserve(thread: AgentThread) {
+        thread.endConnection()
         save(thread)
-        thread.job?.cancel()
-        // 关闭后立即腾出会话名额，避免满五个会话时切换模型被旧进程阻挡。
-        thread.live = false
-        thread.loading = false
-        thread.session = null
-        thread.stream.clear()
         if (current === thread) select(null)
         if (thread.history.isEmpty() && thread.draft.isEmpty()) remove(thread)
         changed()
     }
+    fun deleteArchive(id: String, marker: String) {
+        check(sameHost())
+        val thread = all.getValue(id)
+        require(thread.archived && thread.marker == marker)
+        remove(thread)
+    }
+
     fun remove(thread: AgentThread) {
         if (current === thread) current = null
         rounds.forget(thread.id)

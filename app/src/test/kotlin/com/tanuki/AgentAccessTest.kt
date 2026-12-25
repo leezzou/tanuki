@@ -33,6 +33,22 @@ class AgentAccessTest {
         start(1, true).close()
     }
 
+    @Test fun versionSwitchSharesOnlyWithChatAndStillExcludesInstallAndLogin() = runBlocking {
+        val gate = AgentAccess()
+        suspend fun change() = gate.update(null, AgentProgram.QWEN) { Pipe() }
+        val live = gate.open(null, AgentProgram.QWEN, null) { Pipe() }
+        val staged = change()
+        assertTrue(runCatching { change() }.exceptionOrNull() is AgentBusy)
+        assertTrue(runCatching { gate.open(null, AgentProgram.CODEX, true) { Pipe() } }.exceptionOrNull() is AgentBusy)
+        gate.open(4, AgentProgram.QWEN, true) { Pipe() }.close()
+        staged.close()
+        live.close()
+        val login = gate.open(null, AgentProgram.QWEN, true) { Pipe() }
+        assertTrue(runCatching { change() }.exceptionOrNull() is AgentBusy)
+        login.close()
+        assertTrue(runCatching { gate.update(null, AgentProgram.CUSTOM) { Pipe() } }.isFailure)
+    }
+
     @Test fun leaseHeldUntilExitAndRestoredAfterFailure() = runBlocking {
         val access = AgentAccess()
         val child = object : Pipe(), TrackedLocalPipe {

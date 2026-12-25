@@ -103,7 +103,7 @@ void main() {
     expect(calls.last, {'id': '', 'key': 'reset'});
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.text('安装与切换 Agent'), findsOneWidget);
+    expect(find.text('Agent 管理'), findsOneWidget);
     expect(
       Theme.of(
         tester.element(find.byType(Workbench, skipOffstage: false)),

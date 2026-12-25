@@ -152,7 +152,7 @@ internal fun ChatSurface(
     val sessions = remember(s.sessions, version, awaiting, questions.pending) {
         val questionsBySession = questions.pending.groupBy { it.request.session }
         agents.threads.map {
-            mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title,
+            mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title, "program" to it.program.name,
                 "connection" to it.marker, "model" to it.activeModel, "error" to it.error,
                 "external" to true, "live" to it.live, "preview" to it.preview,
                 "running" to it.running, "pending" to false, "archived" to it.archived, "loading" to it.loading)
@@ -180,7 +180,7 @@ internal fun ChatSurface(
         "codexInUse" to agents.codexInUse,
         "parallelRevision" to agents.rounds.revision, "parallelToken" to agents.rounds.token, "parallelRounds" to agents.rounds.frames,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
-        "checkingAgents" to agents.setup.checking,
+        "agentScope" to agents.scopeId, "checkingUpdates" to agents.setup.onlineCheck, "checkingAgents" to agents.setup.checking,
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
     // 在组合阶段订阅握手状态。仅在 SideEffect 中读取会漏发静止会话的第一帧。
@@ -267,7 +267,9 @@ internal fun ChatSurface(
                         "shareReply" -> "无法分享这条回答，请尝试复制"
                         "forkReply" -> "无法创建分支，请检查连接、对话长度和空闲会话名额"
                         "retryReply" -> "未能重发，请检查这条消息和对话状态"
-                        "checkAgent", "installAgent" -> "请等待其他操作完成，并关闭要安装的 Agent 会话"
+                        "checkAgent", "installAgent" -> "请先完成检测，安装前关闭同名 Agent"
+                        "agentUpdates", "updateAgent" -> "版本或主机已变化，请重新检查更新"
+                        "archiveAgent", "archiveAgents", "closeAgent" -> "会话已变化，请重新确认"
                         "agent", "create" -> "无法新建，请检查环境或关闭闲置的 Agent 会话"
                         "link" -> "无法在浏览器中打开这个链接"
                         "hubPermissions" -> "暂时无法读取权限，请检查主机连接和会话状态"

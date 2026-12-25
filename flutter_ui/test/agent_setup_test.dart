@@ -77,6 +77,36 @@ void main() {
     expect(calls.single.$2['program'], 'CLAUDE');
   });
 
+  testWidgets('启动途中打开选择器，首次恢复本机 DSH 对话后自动检测一次', (tester) async {
+    await open(tester, {
+      'id': '',
+      'agentReady': true,
+      'host': '本机',
+      'agentScope': 'local',
+      'serviceStarting': true,
+      'agentBusy': true,
+    });
+    expect(inspections, 0);
+    chat.apply({
+      'id': 'restored',
+      'agentReady': true,
+      'online': true,
+      'host': '本机',
+      'agentScope': 'local',
+      'serviceStarting': false,
+      'agentBusy': false,
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已切换'), findsNothing);
+    expect(inspections, 1);
+    chat.apply({'running': true});
+    await tester.pumpAndSettle();
+    expect(inspections, 1);
+    chat.apply({'agentScope': 'another'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已切换'), findsOneWidget);
+  });
+
   testWidgets('没有环境或维护中不发起检测', (tester) async {
     await open(tester, {'id': '', 'installed': false});
     expect(inspections, 0);
@@ -273,7 +303,7 @@ void main() {
       ],
     });
     await tester.pumpAndSettle();
-    expect(find.textContaining('结束并保留历史'), findsOneWidget);
+    expect(find.textContaining('关闭已打开的 Codex'), findsOneWidget);
     expect(find.text('用 ChatGPT 登录'), findsNothing);
     chat.apply({'codexInUse': false});
     await tester.pumpAndSettle();

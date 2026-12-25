@@ -89,7 +89,8 @@ String _setupLabel(Wire row, String command) {
     'NO_SPACE' => '存储不足，请先清理空间',
     'UNPACK_FAILED' => '解压失败，请检查存储空间和 tar 命令',
     'VERIFY' => '正在校验',
-    'INSTALLED' => '已安装',
+    'INSTALLED' => _managedVersion(row),
+    'CHANGED' => '版本已变化，请重新检查更新',
     'AVAILABLE' => '已找到命令',
     'MISSING' => command == 'douya-agent' ? '未找到 $command' : '未安装',
     'NO_NODE' || 'OLD_NODE' =>
@@ -130,15 +131,42 @@ Future<void> chooseAgent(
   BuildContext context,
   ChatModel chat, {
   String? loginProgram,
+  String? updateProgram,
   bool forParallel = false,
 }) async {
-  (String, String, bool, bool) currentTarget() =>
-      (chat.id, chat.text('host'), chat.has('sshOnly'), chat.has('remote'));
-  final target = currentTarget();
-  // 即使切回同名主机，也不能继续执行旧弹窗里的操作。
+  (String, String, bool, bool, String) currentTarget() => (
+    chat.id,
+    chat.text('host'),
+    chat.has('sshOnly'),
+    chat.has('remote'),
+    chat.text('agentScope'),
+  );
+  var target = currentTarget();
+  // 本机冷启动先展示空会话，慢一些才恢复上次 DSH 对话。只接纳本次启动的首次绑定。
+  final restoring =
+      target.$1.isEmpty &&
+      !target.$3 &&
+      !target.$4 &&
+      target.$5.isNotEmpty &&
+      !chat.has('cli') &&
+      (chat.has('serviceStarting') || chat.has('agentBusy'));
   var changed = false;
   void observe() {
-    if (target != currentTarget()) changed = true;
+    final now = currentTarget();
+    if (changed || target == now) return;
+    if (restoring &&
+        target.$1.isEmpty &&
+        now.$1.isNotEmpty &&
+        now.$2 == target.$2 &&
+        now.$5 == target.$5 &&
+        !now.$3 &&
+        !now.$4 &&
+        !chat.has('cli') &&
+        chat.has('online')) {
+      target = now;
+      return;
+    }
+    changed = true;
   }
 
   chat.addListener(observe);
@@ -155,6 +183,7 @@ Future<void> chooseAgent(
         chat: chat,
         current: () => !changed,
         loginProgram: loginProgram,
+        updateProgram: updateProgram,
         forParallel: forParallel,
       ),
     );
@@ -180,6 +209,11 @@ Future<void> chooseAgent(
         context,
         LoginTerminal(program: loginProgram, label: _sourceName(loginProgram)),
       );
+    } else if (result == 'dshUpdate' &&
+        !chat.has('remote') &&
+        !chat.has('sshOnly')) {
+      _pushHub(context, _RuntimePage(chat));
+      if (!chat.has('busy')) await chat.action('hubCheck');
     } else if (result == 'accounts') {
       await showAccounts(context, chat);
     } else if (result == 'hosts' || result == 'start') {
@@ -202,9 +236,12 @@ class _AgentPicker extends StatefulWidget {
     required this.chat,
     required this.current,
     required this.loginProgram,
+    required this.updateProgram,
     required this.forParallel,
   });
   final String? loginProgram;
+  final String? updateProgram;
+  bool get updateOnly => updateProgram != null;
   bool get loginOnly => loginProgram != null;
   bool get codexOnly => loginProgram == 'CODEX';
   final bool forParallel;
@@ -229,24 +266,41 @@ class _AgentPickerState extends State<_AgentPicker> {
   @override
   void initState() {
     super.initState();
-    // 从账号页登录时先检测本机，避免已安装的用户再次手动寻找检测按钮。
-    if (!widget.loginOnly && _agentReady(chat) && !chat.has('relayOnly')) {
-      scanning = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        if (!widget.current() ||
-            busy ||
-            !_agentReady(chat) ||
-            chat.text('codexLogin') == 'pending') {
-          setState(() => scanning = false);
-          return;
-        }
-        _inspect();
-      });
-    } else if (widget.loginOnly && !remote && _agentReady(chat)) {
-      final target = widget.loginProgram!;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || busy || remote || !widget.current()) return;
+    // 初次进入可能仍在启动 DSH。只等到可用时检测一次，不随对话帧重复发请求。
+    chat.addListener(_whenReady);
+    _whenReady();
+  }
+
+  bool scheduled = false;
+  void _whenReady() {
+    if (!mounted ||
+        scheduled ||
+        busy ||
+        !widget.current() ||
+        !_agentReady(chat) ||
+        chat.has('relayOnly') ||
+        chat.text('codexLogin') == 'pending' ||
+        (widget.loginOnly && remote))
+      return;
+    scheduled = true;
+    scanning = !widget.loginOnly;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (busy ||
+          !widget.current() ||
+          !_agentReady(chat) ||
+          chat.text('codexLogin') == 'pending') {
+        setState(() {
+          scheduled = false;
+          scanning = false;
+        });
+        return;
+      }
+      chat.removeListener(_whenReady);
+      if (!widget.loginOnly) {
+        _inspect(online: widget.updateOnly);
+      } else if (!remote) {
+        final target = widget.loginProgram!;
         if (!chat
             .rows('agentSetup')
             .any(
@@ -254,17 +308,100 @@ class _AgentPickerState extends State<_AgentPicker> {
             )) {
           setup(target, _sourceName(target));
         }
-      });
-    }
+      }
+    });
   }
 
-  Future<void> _inspect() async {
+  @override
+  void dispose() {
+    chat.removeListener(_whenReady);
+    super.dispose();
+  }
+
+  Future<void> _inspect({bool online = false}) async {
     if (!mounted || !widget.current() || busy || !_agentReady(chat)) return;
     setState(() => scanning = true);
     try {
-      await chat.action('agentInventory');
+      if (online) {
+        await chat.action('agentUpdates', {
+          'scope': chat.text('agentScope'),
+          if (widget.updateOnly) 'program': widget.updateProgram,
+        });
+      } else {
+        await chat.action('agentInventory');
+      }
     } finally {
       if (mounted) setState(() => scanning = false);
+    }
+  }
+
+  Future<void> updateProgram(Wire row, String label) async {
+    final program = row['program'];
+    bool valid() =>
+        mounted &&
+        widget.current() &&
+        !busy &&
+        !scanning &&
+        _agentReady(chat) &&
+        chat.text('codexLogin') != 'pending' &&
+        program != 'CUSTOM' &&
+        chat
+            .rows('agentSetup')
+            .any(
+              (now) =>
+                  now['program'] == program &&
+                  _hasUpgrade(now) &&
+                  now['version'] == row['version'] &&
+                  now['targetVersion'] == row['targetVersion'],
+            );
+    if (!valid()) return;
+    final count = _openAgents(
+      chat,
+    ).where((s) => s['program'] == program).length;
+    final ok = await showDialog<bool>(
+      context: context,
+      animationStyle: panelMotion(context),
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: Text('更新 $label？'),
+        content: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '$host · ${row['version']} → ${row['targetVersion']}',
+              style: Theme.of(ctx).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              count == 0
+                  ? '下载并校验官方发布包。登录和模型设置会保留。'
+                  : '$count 个已打开的对话会在下一条消息使用新版。正在生成的回复不会中断。',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认更新'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !valid()) return;
+    setState(() => sending = true);
+    try {
+      await chat.action('updateAgent', {
+        'scope': chat.text('agentScope'),
+        'program': program,
+        'version': row['version'],
+        'targetVersion': row['targetVersion'],
+      });
+    } finally {
+      if (mounted) setState(() => sending = false);
     }
   }
 
@@ -373,7 +510,9 @@ class _AgentPickerState extends State<_AgentPicker> {
               children: [
                 Expanded(
                   child: Text(
-                    widget.loginOnly
+                    widget.updateOnly
+                        ? '更新 ${_sourceName(widget.updateProgram!)}'
+                        : widget.loginOnly
                         ? '${_sourceName(widget.loginProgram!)} 登录'
                         : widget.forParallel
                         ? '添加成员'
@@ -381,7 +520,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                     style: Theme.of(ctx).textTheme.titleLarge,
                   ),
                 ),
-                if (!widget.loginOnly)
+                if (!widget.loginOnly && !widget.updateOnly)
                   TextButton(
                     onPressed: () => Navigator.pop(ctx, 'accounts'),
                     child: const Text('账号与模型'),
@@ -405,6 +544,16 @@ class _AgentPickerState extends State<_AgentPicker> {
                     style: Theme.of(ctx).textTheme.bodySmall,
                   ),
                 ),
+                if (ready &&
+                    !widget.loginOnly &&
+                    !widget.forParallel &&
+                    !locked)
+                  TextButton(
+                    onPressed: chat.text('codexLogin') == 'pending'
+                        ? null
+                        : () => _inspect(online: true),
+                    child: const Text('检查更新'),
+                  ),
                 if (ready && !widget.loginOnly)
                   SizedBox(
                     height: 44,
@@ -412,7 +561,9 @@ class _AgentPickerState extends State<_AgentPicker> {
                       child: chat.has('agentBusy')
                           ? const Text('维护中')
                           : scanning || chat.has('checkingAgents')
-                          ? const Text('正在检测')
+                          ? Text(
+                              chat.has('checkingUpdates') ? '正在检查更新' : '正在检测',
+                            )
                           : IconButton(
                               tooltip: '重新检测全部 Agent',
                               icon: const Icon(Icons.refresh_rounded, size: 20),
@@ -426,6 +577,8 @@ class _AgentPickerState extends State<_AgentPicker> {
               ],
             ),
             const SizedBox(height: 4),
+            if (!widget.forParallel && !widget.updateOnly)
+              _RunningAgents(chat, filter: widget.loginProgram),
             if (widget.loginOnly && remote)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 14),
@@ -434,6 +587,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                 ),
               ),
             if (!ssh &&
+                !widget.updateOnly &&
                 !(widget.forParallel && ready) &&
                 (!widget.loginOnly || (!ready && !remote)))
               ListTile(
@@ -443,14 +597,23 @@ class _AgentPickerState extends State<_AgentPicker> {
                 subtitle: ready
                     ? Text(chat.has('online') ? '返回已有对话' : '启动本机服务')
                     : null,
+                trailing: ready && !remote && chat.text('dsh').isNotEmpty
+                    ? TextButton(
+                        onPressed: () => Navigator.pop(ctx, 'dshUpdate'),
+                        child: Text(
+                          chat.has('updateAvailable') ? '更新 DSH' : '管理 DSH',
+                        ),
+                      )
+                    : null,
                 onTap: !ready && chat.has('busy')
                     ? null
                     : () => Navigator.pop(ctx, ready ? 'DSH' : 'start'),
               ),
             if (ready)
               for (final (program, label, command, package) in _agentPrograms)
-                if (!widget.loginOnly ||
-                    (program == widget.loginProgram && !remote))
+                if ((!widget.updateOnly || program == widget.updateProgram) &&
+                    (!widget.loginOnly ||
+                        (program == widget.loginProgram && !remote)))
                   _option(
                     ctx,
                     program,
@@ -473,7 +636,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                   _ => '退出登录终端会结束登录进程。',
                 }, style: Theme.of(ctx).textTheme.bodySmall),
               ),
-            if (!widget.loginOnly || remote) ...[
+            if (!widget.updateOnly && (!widget.loginOnly || remote)) ...[
               const Divider(),
               ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -502,13 +665,15 @@ class _AgentPickerState extends State<_AgentPicker> {
     final active = _inProgress(state);
     final installed = state['state'] == 'INSTALLED';
     final missing = state['state'] == 'MISSING';
-    final checking = scanning || chat.has('checkingAgents');
+    final checking =
+        scanning || chat.has('checkingAgents') || chat.has('agentBusy');
     final ok = installed || state['state'] == 'AVAILABLE';
-    final localCodex = program == 'CODEX' && !remote;
+    final localCodex = program == 'CODEX' && !remote && !widget.updateOnly;
     final auth = chat.text('codexLogin');
     final waiting = localCodex && installed && auth == 'pending';
     final launch =
         locked ||
+            widget.updateOnly ||
             waiting ||
             (widget.loginOnly && (!widget.codexOnly || auth != 'success')) ||
             missing
@@ -550,6 +715,16 @@ class _AgentPickerState extends State<_AgentPicker> {
                 ),
               ),
             ),
+            if (_hasUpgrade(state) && !widget.loginOnly && !widget.forParallel)
+              Tooltip(
+                message: '更新 $label',
+                child: TextButton(
+                  onPressed: locked || chat.text('codexLogin') == 'pending'
+                      ? null
+                      : () => updateProgram(state, label),
+                  child: const Text('更新'),
+                ),
+              ),
             if (!checking &&
                 !active &&
                 !installed &&
@@ -589,7 +764,8 @@ class _AgentPickerState extends State<_AgentPicker> {
                 onPressed: locked ? null : () => Navigator.pop(ctx, 'login'),
                 child: const Text('登录终端'),
               )
-            else if (!widget.loginOnly || auth == 'success')
+            else if (!widget.updateOnly &&
+                (!widget.loginOnly || auth == 'success'))
               TextButton(onPressed: launch, child: const Text('启动')),
           ],
         ),
@@ -599,12 +775,24 @@ class _AgentPickerState extends State<_AgentPicker> {
               ? LinearProgressIndicator(value: _fraction(state))
               : null,
         ),
-        if (localCodex && installed && chat.has('codexInUse') && !waiting)
-          const Padding(
-            padding: EdgeInsets.only(bottom: 12),
-            child: Text('登录前，请先到对话列表为本机 Codex 选择「结束并保留历史」。'),
-          )
-        else if (localCodex && installed) ...[
+        if (state['updateError'] case final String code)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                _setupLabel({'state': code}, command),
+                style: TextStyle(color: colors.error),
+              ),
+            ),
+          ),
+        if (localCodex && installed && chat.has('codexInUse') && !waiting) ...[
+          if (widget.loginOnly || _openAgents(chat).isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: Text('请先关闭已打开的 Codex，再登录。'),
+            ),
+        ] else if (localCodex && installed) ...[
           Container(
             decoration: BoxDecoration(
               color: colors.primaryContainer,
@@ -749,53 +937,3 @@ class CodexDeviceCode extends StatelessWidget {
 Future<void> reviewPermission(BuildContext context, ChatModel chat) async {
   if (!chat.has('cli')) await chat.action('approval');
 }
-
-Future<void> closeExternal(
-  BuildContext context,
-  ChatModel chat,
-  Wire item,
-) async {
-  final archived = item['archived'] == true;
-  final origin = chat.id;
-  final action = await showDialog<String>(
-    context: context,
-    animationStyle: panelMotion(context),
-    builder: (ctx) => AlertDialog(
-      scrollable: true,
-      title: Text(archived ? '删除归档？' : '结束会话？'),
-      content: Text(
-        archived
-            ? '彻底删除「${item['title']}」的对话记录后无法恢复。主机上的文件会保留。'
-            : '「${item['title']}」的进程将停止。保留历史后可以从对话列表继续，彻底删除后无法恢复。',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: const Text('取消'),
-        ),
-        TextButton(
-          style: TextButton.styleFrom(
-            foregroundColor: Theme.of(ctx).colorScheme.error,
-          ),
-          onPressed: () => Navigator.pop(ctx, 'closeAgent'),
-          child: const Text('彻底删除'),
-        ),
-        if (!archived)
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, 'archiveAgent'),
-            child: const Text('结束并保留历史'),
-          ),
-      ],
-    ),
-  );
-  if (action != null &&
-      context.mounted &&
-      chat.id == origin &&
-      chat.sessions.any(
-        (row) => row['id'] == item['id'] && row['archived'] == item['archived'],
-      )) {
-    await chat.action(action, {'target': item['id']});
-  }
-}
-
-/// 只把本次填写的任务发给勾选的 Agent，不共享历史或工具输出。

@@ -311,6 +311,8 @@ class MainActivity : ComponentActivity() {
             TanukiTheme {
                 val s by manager.state.collectAsState()
                 val versions by updates.releases.collectAsState()
+                val checkingLatest by updates.checkingLatest.collectAsState(initial = false)
+                val agentLeases by manager.localAgentCounts.collectAsState()
                 val components by manager.components.state.collectAsState()
                 val workspaceStorage by manager.workspaceStorage.state.collectAsState()
                 val ubuntuSpeed by manager.components.sourceTests.getValue(RuntimeComponent.UBUNTU).state.collectAsState()
@@ -513,7 +515,7 @@ class MainActivity : ComponentActivity() {
                         components=components,ubuntuSources=ubuntuSources,nodeSources=nodeSources,
                         ubuntuSpeed=ubuntuSpeed,nodeSpeed=nodeSpeed,nodeRequirement=nodeRequirement,workspaceStorage=workspaceStorage,
                         tools=tools,npmSelection=npmSelection,npmSources=npmSources,npmSpeed=npmSpeed,transfers=manager.fileTransfers.state,
-                        appUpdate=appUpdate,appInstallAllowed=appUpdates.installAllowed(),fileFullscreen=fileViewerFullscreen,
+                        appUpdate=appUpdate,appInstallAllowed=agentLeases == 0 && appUpdates.installAllowed(),fileFullscreen=fileViewerFullscreen,
                         apkUpdateCheck=apkUpdateCheck,dshUpdateCheck=dshUpdateCheck,
                         remoteHost=remoteHost.saved,remote=remoteHost.status,remoteBusy=remoteHost.busy,
                         remoteMessage=remoteHost.message,remoteError=remoteHost.error,
@@ -608,6 +610,11 @@ class MainActivity : ComponentActivity() {
                         downloadAppUpdate = appUpdates::download,
                         installAppUpdate = ::confirmApplicationUpdate,
                         cancelAppUpdate = appUpdates::cancel,
+                        agentControls = { includeService ->
+                            com.tanuki.ui.UpdateAgentControls(agents, agentLeases,
+                                includeService && s.service == ServiceState.RUNNING,
+                                onStopService = { confirmation = "STOP" })
+                        },
                         cancelTransfer = { manager.fileTransfers.cancel(it) },
                         testRemoteHost = manager.remoteHost::test,
                         connectRemoteHost = manager.remoteHost::connect,
@@ -663,7 +670,7 @@ class MainActivity : ComponentActivity() {
                             hub = hub,
                             overview = hub.frame(s, onboardingPresentation.open, onboardingPresentation.device.usableStorageBytes,
                                 localPreparationAction(s, components, tools).name) +
-                                ("guideStep" to onboardingPresentation.step.name),
+                                ("guideStep" to onboardingPresentation.step.name) + ("dshChecking" to checkingLatest),
                             onHubCommand = { method ->
                                 when (method) {
                                     "hubGuide" -> onboarding.open()

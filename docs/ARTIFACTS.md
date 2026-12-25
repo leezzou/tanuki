@@ -1,6 +1,14 @@
 # 豆芽构建产物
 
+## 豆芽 0.1.37
+
+Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 42，可覆盖安装同签名的 0.1.36。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.37) 中的 [豆芽 0.1.37 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.37/Tanuki-0.1.37-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。
+
+本机完整产物目录为 artifacts/releases/0.1.37/。包括 APK、app-update.json、源码 ZIP、原生对应源码和两份校验清单。构建和签名说明见[发布流程](RELEASE.md)，实测边界见[测试记录](TEST-REPORT.md)。
+
 ## 豆芽 0.1.36
+
+如需在对话打开时更新 Agent，或从应用更新页关闭本机进程，请覆盖安装 0.1.37。
 
 Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 41，可覆盖安装同签名的 0.1.35。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.36) 中的 [豆芽 0.1.36 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.36/Tanuki-0.1.36-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。
 

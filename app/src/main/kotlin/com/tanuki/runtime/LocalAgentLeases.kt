@@ -11,7 +11,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /** 先将原始进程交给运行时，再等身份握手。握手失败仍由同一个所有者负责回收。 */
 internal class LocalAgentChild(
@@ -29,8 +31,9 @@ internal class LocalAgentLeases(
     private val scope: CoroutineScope,
     private val onStopFailure: () -> Unit
 ) {
-    private val leases = AtomicInteger()
-    val count get() = leases.get()
+    private val leases = MutableStateFlow(0)
+    val counts = leases.asStateFlow()
+    val count get() = leases.value
 
     fun requireIdle() {
         check(count == 0) { "请先关闭本机 Agent 会话，等待进程退出后再修改环境" }
@@ -44,13 +47,13 @@ internal class LocalAgentLeases(
                     scope.ensureActive()
                     admit()
                     ensureActive()
-                    leases.incrementAndGet()
+                    leases.update { it + 1 }
                 }
                 val child = try {
                     ensureActive()
                     spawn()
                 } catch (error: Throwable) {
-                    leases.decrementAndGet()
+                    leases.update { it - 1 }
                     throw error
                 }
                 val pipe = Pipe(child)
@@ -91,7 +94,7 @@ internal class LocalAgentLeases(
                         // 停止失败仍保留租约，后台重试，不能让组件卸载抢在进程退出之前。
                         if (child.process.isAlive) delay(1_000)
                     }
-                    leases.decrementAndGet()
+                    leases.update { it - 1 }
                 }
             }
         }

@@ -32,7 +32,8 @@ import java.util.Locale
 internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String, installAllowed: Boolean,
     onCheck: () -> Unit, onDownload: () -> Unit, onInstall: () -> Unit, onCancel: () -> Unit,
     background: ApkUpdateCheckState = ApkUpdateCheckState(),
-    onCleanCache: () -> Unit = {}, onOpenStorage: () -> Unit = {}, onOpenSettings: () -> Unit = {}) {
+    onCleanCache: () -> Unit = {}, onOpenStorage: () -> Unit = {}, onOpenSettings: () -> Unit = {},
+    agentControls: @Composable () -> Unit = {}) {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var details by rememberSaveable { mutableStateOf(false) }
     val versionStatus = ApplicationUpdatePresentation.status(state, background)
@@ -54,6 +55,10 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                     Text(versionStatus.label, style = MaterialTheme.typography.labelLarge)
                 }
             }
+            TanukiPillButton(text = "检查更新", onClick = onCheck, enabled = !state.busy,
+                tone = TanukiPillButtonTone.Filled, modifier = Modifier.fillMaxWidth())
+            // 检查结果和下载进度会改变高度，关闭及停止入口始终留在它们上方。
+            agentControls()
             Text(ApplicationUpdatePresentation.summary, style = MaterialTheme.typography.bodyMedium)
             val failure = AppUpdateFailure.from(state)
             if (failure != null) {
@@ -73,8 +78,6 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                 Text(ApplicationUpdatePresentation.message(state), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface)
             }
-            TanukiPillButton(text = "检查更新", onClick = onCheck, enabled = !state.busy,
-                tone = TanukiPillButtonTone.Filled, modifier = Modifier.fillMaxWidth())
             Text("联网时约每 30 分钟自动检查 · 上次 $lastChecked", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (background.status == UpdateCheckStatus.FAILED) {
@@ -91,7 +94,7 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                 }
                 if (state.phase == AppUpdatePhase.READY) {
                     Button(onClick = onInstall, enabled = installAllowed, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("安装更新") }
-                    if (!installAllowed) Text("请先停止助手，等待运行环境和文件操作结束；已下载的更新会保留。", style = MaterialTheme.typography.bodySmall)
+                    if (!installAllowed) Text("已保留下载。关闭本机 Agent、停止 DSH 并等待文件操作完成后即可安装。", style = MaterialTheme.typography.bodySmall)
                 }
             }
             if (state.busy) {

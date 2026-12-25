@@ -202,6 +202,14 @@ internal class ParallelRounds(
         refresh()
     }
 
+    // 明确关闭成员时，仍在等待的汇总不能再向其他成员派发新任务。
+    fun closing(ids: Set<String>) {
+        val round = current ?: return
+        if (round.slots.none { it.owner.id in ids }) return
+        round.summary?.takeIf { it.state == "waiting" }?.state = "skipped"
+        refresh()
+    }
+
     fun forget(id: String) {
         // 删除会话也删除本机协作副本，取消尚未开始的转发。其余正在运行的成员仍可停止。
         for (round in rounds) {

@@ -4,10 +4,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AgentBusy : IllegalStateException("请等待当前操作完成或关闭对应的 Agent 会话")
 
-/** 同一个应用进程的所有窗口共用。检查可与运行共存，安装不能切换正在运行的程序。 */
+/** 同一个应用进程的所有窗口共用。首次安装和登录独占对应程序，已校验的分版本更新可与对话共存。 */
 internal class AgentAccess {
     private class Use(val host: Int?, val program: AgentProgram, val install: Boolean?)
     private val uses = mutableSetOf<Use>()
+
+    // 安装器只在全新目录准备版本，按轮次切换链接。仍独占同一主机的维护通道。
+    suspend fun update(host: Int?, program: AgentProgram, create: suspend () -> AgentPipe): AgentPipe {
+        require(program != AgentProgram.CUSTOM)
+        return open(host, program, false, create)
+    }
 
     suspend fun open(host: Int?, program: AgentProgram, install: Boolean?, create: suspend () -> AgentPipe): AgentPipe {
         val use = Use(host, program, install)

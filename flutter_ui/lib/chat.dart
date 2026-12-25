@@ -191,8 +191,13 @@ class ChatModel extends ChangeNotifier {
         final keepHub =
             !changedHost &&
             !has('remote') &&
-            delta['id'] == '' &&
-            delta['online'] == false;
+            ((delta['id'] == '' && delta['online'] == false) ||
+                (has('cli') &&
+                    delta['cli'] != true &&
+                    delta.containsKey('sessions') &&
+                    !records(delta['sessions']).any(
+                      (row) => row['id'] == id && row['archived'] != true,
+                    )));
         navigator.currentState?.popUntil(
           (route) =>
               route.isFirst ||

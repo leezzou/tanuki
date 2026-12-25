@@ -154,6 +154,7 @@ data class TanukiUiCallbacks(
     val downloadAppUpdate: () -> Unit = {},
     val installAppUpdate: () -> Unit = {},
     val cancelAppUpdate: () -> Unit = {},
+    val agentControls: @Composable (Boolean) -> Unit = {},
     val testRemoteHost: (RemoteHostConfig, String?) -> Boolean = { _, _ -> false },
     val connectRemoteHost: (RemoteHostConfig, String?) -> Unit = { _, _ -> },
     val confirmRemoteHostKey: () -> Unit = {},
@@ -876,12 +877,14 @@ private fun SettingsPage(
         ApplicationUpdateCard(model.appUpdate, model.versionName, model.appInstallAllowed,
             c.checkAppUpdates, c.downloadAppUpdate, c.installAppUpdate, c.cancelAppUpdate,
             background = model.apkUpdateCheck,
+            agentControls = { c.agentControls(true) },
             onCleanCache = { c.command("CACHE") },
             onOpenStorage = onOpenStorage,
             onOpenSettings = c.appSettings)
         return
     }
     if (section == "组件维护与诊断") {
+        c.agentControls(false)
         SettingsGroup("运行方式") { EngineLaunchSettings() }
         EnvironmentSection(model, c, onOpenStorage = onOpenStorage)
         return

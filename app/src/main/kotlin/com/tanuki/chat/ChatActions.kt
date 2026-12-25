@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.activity.ComponentActivity
 import com.tanuki.device.PhoneControlActivity
 import com.tanuki.runtime.AgentProgram
+import com.tanuki.runtime.AgentUpgrade
 import com.tanuki.ui.*
 import com.tanuki.web.DshAttachmentKind
 import io.flutter.plugin.common.MethodCall
@@ -201,6 +202,14 @@ internal class ChatActions(
             "mute" -> voice.mute()
             "interrupt" -> voice.interrupt()
             "agentInventory" -> agents.refreshPrograms()
+            "agentUpdates" -> {
+                require(str("scope") == agents.scopeId)
+                val only = call.argument<String>("program")?.let { AgentProgram.valueOf(it) }
+                if (only != null) require(only == agent?.program && only != AgentProgram.CUSTOM)
+                agents.refreshPrograms(online = true, only = only)
+            }
+            "updateAgent" -> agents.upgrade(AgentProgram.valueOf(str("program")),
+                AgentUpgrade(str("version"), str("targetVersion")), str("scope"))
             "checkAgent", "installAgent" -> agents.prepare(AgentProgram.valueOf(str("program")), call.method == "installAgent")
             "agent" -> {
                 val program = str("program")
@@ -224,9 +233,18 @@ internal class ChatActions(
                 agents.rounds.stop(str("roundId"))
                 agents.changed()
             }
-            "closeAgent" -> agents.remove(agents.threads.single { it.id == str("target") })
+            "closeAgent" -> {
+                require(str("scope") == agents.scopeId)
+                agents.deleteArchive(str("target"), str("connection"))
+            }
             "resumeAgent" -> agents.connect(agents.threads.single { it.id == str("target") })
-            "archiveAgent" -> agents.archive(agents.threads.single { it.id == str("target") })
+            "archiveAgent", "archiveAgents" -> {
+                require(str("scope") == agents.scopeId)
+                val group = call.method == "archiveAgents"
+                val targets = if (group) requireNotNull(call.argument<Map<String,String>>("connections"))
+                    else mapOf(str("target") to str("connection"))
+                agents.closeSessions(targets, allRunning = group)
+            }
             "select" -> {
                 val target = str("target")
                 if (agents.threads.any { it.id == target }) agents.select(target)

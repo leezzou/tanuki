@@ -1,5 +1,25 @@
 # 测试现状
 
+## 豆芽 0.1.37 在对话中更新和关闭 Agent（2026-12-25）
+
+从 main 46a8da16997665b121ddafb64f15e71754fcf3a6 开始，见[本次交接](handoffs/20261225-1016-agent-lifecycle.md)。使用合成测试数据，未登录真实用户账号。
+
+### 更新与关闭实测
+
+- 在 Android 14 ARM64 测试模拟器中把调试环境从 0.1.36 覆盖到先期候选。Qwen Code 0.31.0 先向获准的本机测试模型发一条短消息，打开「⋯ → 更新 Agent」，确认切换到 0.31.1。实测更新页显示耗时 75 秒，期间收起面板、输入草稿。原聊天桥进程持续存在，升级后直接发送草稿，第二条消息得到了回复。
+- 同时打开 Qwen Code 和 Codex。关闭后台 Qwen 后，只有对应进程退出，Codex 和 DSH 仍在。恢复后在应用更新页「关闭全部」，两个 CLI 进程均退出，DSH 继续运行。分别从侧栏恢复 Qwen 两轮对话和 Codex 未发送草稿，电源键可关闭当前进程。用 DSH 菜单停止本机服务后回到启动页。
+- 先期候选复现两个交互问题。冷启动时 DSH 首次绑定会话让已打开的选择器失效。检查应用更新后关闭按钮随进度区域移动。最终修订仅接纳同主机启动时第一次绑定，进程按钮置于可变状态上方。菜单单独更新只查询当前应用的上游。已中断工具显示中断状态。
+- 临时隔离目录中使用旧版脚本安装官方 Qwen Code 0.31.0，以相同旧条目运行 0.1.37 的官方检查及升级流程，查到 0.31.1。联网重新校验注册表签名、锁和入口，更新完成后验证旧目录仍在。另对八个 CLI 的本机平台元数据和内置摘要进行匹配。三段版本、降级、冒名、无效签名和回复轮次切换另有离线回归。
+
+### 最终候选
+
+- bash scripts/verify-flutter.sh 通过，61 个文件格式无变化，静态分析无问题，248 项测试通过。Node 9 组、Python 15 组均通过，分别含 116 和 235 个计数测试，另验证 737 个 DSH 锁定项及 3 个反例。
+- assembleModernDebug 与 assembleModernDebugAndroidTest 成功，JVM 1,758 项通过，0 失败、0 错误、0 跳过。lint 0 错误、115 警告、2 提示。调试包 com.tanuki.modern.rewrite.workspacecheck / 42 的 SHA-256 为 2ff67d35fbacf55ba47045d9b3e463c29c2a25f1f5d2fa15bb83905fb3397885。测试模拟器首次覆盖调试包时连续两次提示空间不足。清理可重建的 Node 编译缓存，将不用的测试版 Node 目录校验后移出设备，随后覆盖成功。保留当前 Node 环境与应用数据。
+- Android 14，Pixel_7_API_34_arm64，emulator-5582，用户 0，合成测试数据。AndroidJUnitRunner 的 ModelChannelDeviceTest#localPlanRoundTrip 和 localQuestionRoundTrip 在 tawcroot、Direct 和 PRoot 下分别通过。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi 和 Goose 分别运行 OfficialCliTest#localGatewayTurn，使用模拟方案授权和上游通过，共 13 项。另有 AgentLifecycleDeviceTest、ApplicationUpdatePresentationTest 共 2 项通过。两条管道同时打开时安装被拦截，进程依次退出后安装恢复，320dp 大字号下检查按钮可触及。
+- assembleModernRelease 成功。检查签名、包名、启动 Activity、原生运行文件、脚本及许可。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.37 / 42，minSdk 26、targetSdk 28，ARM64。APK 28,690,655 字节，SHA-256 为 f2fca3b3975c2700a3f1302f49d9dd5e6cffda185a773916f2b3aad85e31be77，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。
+
+本文记录到上传前。上传后的公开包下载升级、草稿恢复、补充设备测试和 CI 结果见[0.1.37 预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.37)。尚未验证真机、真实个人授权和方案额度、公网与弱网、实际通话与 Antigravity 厂商会话。
+
 ## 豆芽 0.1.36 发送首帧与启动状态（2026-12-25）
 
 基线为 main f1df981b11ea406a1f364bf2bd6d1eca8e77d957，详见[交接](handoffs/20261225-0652-first-frame.md)。
@@ -94,7 +114,7 @@
 
 ## 豆芽 0.1.32 账号渠道、对话和解包（2026-12-24）
 
-从 main c6a065077a88ae92bab38e641602c851c431443b 开始，详见[本次交接](handoffs/20261224-1906-plan-channels.md)。本次区分真实 CLI、合成授权与本机测试模型。
+从 main c6a065077a88ae92bab38e641602c851c431443b 开始，详见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-账号渠道与会话回执)。本次区分真实 CLI、合成授权与本机测试模型。
 
 ### 构建和脚本
 

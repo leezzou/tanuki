@@ -138,10 +138,10 @@ void main() {
       'sessions': [item],
     });
     await tester.pumpWidget(DouyaApp(chat: chat));
-    await tester.tap(find.byTooltip('结束会话'));
+    await tester.tap(find.byTooltip('关闭此 Agent'));
     await tester.pumpAndSettle();
-    expect(find.text('彻底删除'), findsOneWidget);
-    await tester.tap(find.text('结束并保留历史'));
+    expect(find.text('彻底删除'), findsNothing);
+    await tester.tap(find.text('确认关闭'));
     await tester.pumpAndSettle();
     expect(sent.single.$1, 'archiveAgent');
     chat.apply({
@@ -154,13 +154,18 @@ void main() {
     expect(sent.last.$1, 'resumeAgent');
     await tester.tap(find.byTooltip('删除归档'));
     await tester.pumpAndSettle();
-    expect(find.text('结束并保留历史'), findsNothing);
+    expect(find.text('确认关闭'), findsNothing);
     await tester.tap(find.text('彻底删除'));
     await tester.pumpAndSettle();
     expect(sent.last.$1, 'closeAgent');
     expect(sent.length, 3);
     for (final request in sent) {
-      expect(request.$2, {'id': 'dsh', 'target': 'agent'});
+      expect(request.$2, {
+        'id': 'dsh',
+        'target': 'agent',
+        if (request.$1 != 'resumeAgent') 'connection': '',
+        if (request.$1 != 'resumeAgent') 'scope': '',
+      });
     }
   });
 

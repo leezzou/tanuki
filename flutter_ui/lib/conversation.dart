@@ -1067,6 +1067,7 @@ class _StepsState extends State<_Steps> {
     final busy = steps.any((item) => item['status'] == 'RUNNING');
     final current = widget.live && !expanded;
     final errors = steps.where((item) => item['status'] == 'FAILED').length;
+    final stopped = steps.any((item) => item['status'] == 'CANCELLED');
     final reason = !busy && errors == steps.length && steps.isNotEmpty
         ? _sandboxNotice(steps.last)
         : null;
@@ -1112,6 +1113,8 @@ class _StepsState extends State<_Steps> {
                                     ? Icons.pending_outlined
                                     : errors > 0
                                     ? Icons.error_outline
+                                    : stopped
+                                    ? Icons.stop_circle_outlined
                                     : Icons.done_all_rounded,
                                 size: 19,
                                 color: errors > 0
@@ -1122,7 +1125,11 @@ class _StepsState extends State<_Steps> {
                               Expanded(
                                 child: Text(
                                   reason ??
-                                      '${steps.length} 个步骤${busy ? ' · 执行中' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
+                                      '${steps.length} 个步骤${busy
+                                          ? ' · 执行中'
+                                          : stopped
+                                          ? ' · 已中断'
+                                          : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
                                   style: TextStyle(
                                     fontSize: 14,
                                     color: errors > 0
@@ -1157,6 +1164,7 @@ class _StepsState extends State<_Steps> {
                               switch (step['status']) {
                                 'FAILED' => '失败',
                                 'SUCCESS' => '完成',
+                                'CANCELLED' => '已中断',
                                 _ => '进行中',
                               },
                               if (step['ms'] != null) '${step['ms']} ms',

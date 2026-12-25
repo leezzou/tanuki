@@ -19,22 +19,22 @@ const triple = (process.arch === 'arm64' ? 'aarch64' : 'x86_64') +
 // 只下载当前平台的 npm 发行包。禁止安装脚本和动态可选依赖。
 const pins = {
   '@google/gemini-cli': ['0.74.1', 'sha512-QeBEtT+qh/1nqv+MxV6gGlGNzitJ0X5B2cy77vmAz35vlcwxYYGua1H7KsSn38MUsEceL7IqV7Ok/kgoAb/ZJg=='],
-  '@qwen-code/qwen-code': ['0.31.0', 'sha512-cWogoA1lephhJqIN0DsEE1XXbI9pRQKY0MIcJWE6UISOe4fqR4CxwOlGP42cBXE5LI/Ts0qDob6//fqmHGSmGQ=='],
+  '@qwen-code/qwen-code': ['0.31.1', 'sha512-8pJ7lhaeu+T/1uMYBtdOqYoozdyFFnoicKNDKqcmq6X1UWhvuAmO/X0h0ZMVmOL34EHnMlmcbvfkii8IJJ9luw=='],
   '@openai/codex-linux-arm64': ['0.180.0-linux-arm64', 'sha512-8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA=='],
-  '@anthropic-ai/claude-code-linux-arm64': ['2.1.357', 'sha512-nlk6ddY0na3Gk3u70eyLv/kJPeAUZ+eJqGSY377alL2zvZ+3yJbCriHhmQGgBD9QsiAgLjrAqYufE8Di++14pg=='],
+  '@anthropic-ai/claude-code-linux-arm64': ['2.1.358', 'sha512-Ygp6cwBQruDgABJMGuNqU9vzBke06TY2XnS6TWr+7LgQfiKSBwqrrTFmKCICdVQRZIw1+Z8OToxAMqvUq+caEg=='],
   'opencode-linux-arm64': ['1.19.6', 'sha512-WnlZe6BgxKMeauniWrfiKNSq2tkz4FGwAdsBMeN5WPwsxURVu6Qm2eQuv1SvmJYGEmNKxyVfX3m1worvcP+c9Q=='],
-  '@anthropic-ai/claude-code-linux-arm64-musl': ['2.1.357', 'sha512-kFNalfFJDJbd71ACdGErKimAiMFTYO9hWmIT9+75GsPX7EheR26z77aFHq37r+2OOh90KV8+25nEcmU/+J/Ohw=='],
+  '@anthropic-ai/claude-code-linux-arm64-musl': ['2.1.358', 'sha512-5Pep2fW9+VIUCm02ZZGPMealGtbLFRvCQQFboxEml0q3SxGb4UXFzBtRb5LKW27aqBVRjmW40K/06P6ADmOGdA=='],
   'opencode-linux-arm64-musl': ['1.19.6', 'sha512-mEKapEaz3mYXj27b2qXQT0da7whVAMr0hojM1EO7O4wo63XiJnTUVnMj6C3B6vh8yo5Y7ONFwpFq/264+4FCyQ=='],
   '@openai/codex-linux-x64': ['0.180.0-linux-x64', 'sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg=='],
-  '@anthropic-ai/claude-code-linux-x64': ['2.1.357', 'sha512-J15D4dJr5UXTR8/wfz6nZYPaxizPnRlVGAeWnGrAhjxUjOzpt8tLeK41AXpTbH5XkxzvdhqcpxskewfLPh9kwg=='],
+  '@anthropic-ai/claude-code-linux-x64': ['2.1.358', 'sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA=='],
   'opencode-linux-x64-baseline': ['1.19.6', 'sha512-514i1cj8ZGcgQKXg3EqAe2YVV5ID7EK3u6LuIqsSPhpVnWDwWjiJejYzhOWHbRMYpfbVbt6DHabs9BUbwHn7zg=='],
-  '@anthropic-ai/claude-code-linux-x64-musl': ['2.1.357', 'sha512-Usmx4SJexu9aoA+tccecTJuzkQpfchHfAk+jFY25t6udNjRJ8c/KdUGoysnrvlzD3LthCdrfo20Rr2OxZRy7rw=='],
+  '@anthropic-ai/claude-code-linux-x64-musl': ['2.1.358', 'sha512-4tCEWyxuCRkLzTjMtkGpLcbHZPBKBbZ0Wv/EgXGQEln1CGYOmo1Vv6lJ50dzXUAMryX0qF7YQp/BMDDna7eqxA=='],
   'opencode-linux-x64-baseline-musl': ['1.19.6', 'sha512-qCdyZ7YMqwQ2KD7o9usUqA1B8B7pp4w/JozlN7NvVKHBIKE4t/hSYzVsovnsJK1zHkPY+yYa4qK5YQH333/+Yw=='],
   '@openai/codex-darwin-arm64': ['0.180.0-darwin-arm64', 'sha512-19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA=='],
-  '@anthropic-ai/claude-code-darwin-arm64': ['2.1.357', 'sha512-oiO8S5BKdb2Tg21ZLjBt03IaaZHLi0yjDXkEIbEjJ5nr2T5ZTy9YEQkiZFvYFvwMkZLmSs44T/YYfPveiep5Aw=='],
+  '@anthropic-ai/claude-code-darwin-arm64': ['2.1.358', 'sha512-ygAGn2BPSlrr3kACiuPG5P3keIb4MEJaUFVWIdquH2Y+3cTrIwWKCowp1HqBfQi3UUS+q0YCMK0v3LqucM0Q2A=='],
   'opencode-darwin-arm64': ['1.19.6', 'sha512-GZjEsOTlr/e8fUF+lsFtTJGNIyHfUZcN9+iN6uXAbsH6t1PJABZrWE+5Lu2raX7g/EUXXCCB9NJ9L0AyMcWkKA=='],
   '@openai/codex-darwin-x64': ['0.180.0-darwin-x64', 'sha512-ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA=='],
-  '@anthropic-ai/claude-code-darwin-x64': ['2.1.357', 'sha512-zRi1glWGlbMZnWpWQNP0TnSsX5UeVCPhHR6hgnUBpNYcPwCK4k9luNijjPjptmnjxHspi5Oe2qKb+byp803CSA=='],
+  '@anthropic-ai/claude-code-darwin-x64': ['2.1.358', 'sha512-4+KFh39Rxp5rUTftGUZS4abMb0rtfyhvRVd/6NWoktIBsE+lmfMMVMmGipq1NKS+oUIRRyvpqfkBM54PYA9quw=='],
   'opencode-darwin-x64-baseline': ['1.19.6', 'sha512-UkAI+p9HgDEnAlCOBLTAIqN4gW2+7yBEJxlNeioI1393n9RuMpJlHcOscvJG6yZn+wRRaFlSN2ct4sSLHGMhBQ=='],
 };
 
@@ -55,10 +55,10 @@ const archives = {
     'darwin-x64': ['https://github.com/earendil-works/pi/releases/download/v1.11.0/pi-darwin-x64.tar.gz', '7a3dd4a2cc6ff92cca33553004b7137ed085c014eb6df0e902f9d0fe046f72ef'],
   },
   ANTIGRAVITY: {
-    'linux-arm64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3-6436761342181376/linux-arm/cli_linux_arm64.tar.gz', '2dfabab22d081f94d9b6abfddd2a06dc2afacbd64fc13889d128f644c1cdc1742db510351c38925a12d1f5da2c7c9bab5ce88f938df62517d8205e4e25b741a6'],
-    'linux-x64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3-6436761342181376/linux-x64/cli_linux_x64.tar.gz', 'f54007ef7aaafea36535459780c4450f86bf37c402503a87d880363645400eab63fda19fcf2deb55e451bbf901968ece1590e648a91e43be3ac072314ce1104f'],
-    'darwin-arm64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3-6436761342181376/darwin-arm/cli_mac_arm64.tar.gz', '715a299e17b68ae6231e33f5759cc96d8f96294bee14b2774d62559e42a97e65cb9663bf8aeb79f50aaadf0277fc1a013a750a180f8fbe42e607bcf22f65e78d'],
-    'darwin-x64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3-6436761342181376/darwin-x64/cli_mac_x64.tar.gz', 'ddf391a886e021effcdbeee9eabaee4650c76c6211a42c7b0031596a04fe36709b34b8a626974e2b4c832851b6f92b8d6ab4487a7eeeb896bdd5bf5f478dd4b1'],
+    'linux-arm64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-arm/cli_linux_arm64.tar.gz', '4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265'],
+    'linux-x64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz', 'ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272'],
+    'darwin-arm64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/darwin-arm/cli_mac_arm64.tar.gz', 'e250fdfbb7203499e66f1516668378a42695ce4500808cfc2bed571579c0f567d66fd7918c60782021685642cf4ac1ccb371f8785e5b3c69b6ea97b6b43c31e9'],
+    'darwin-x64': ['https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/darwin-x64/cli_mac_x64.tar.gz', '722eef2cb110c311eda0ea161cc87234d87591f52c3af3c87f4f1c64071fd4cbcf273ac4f4670f06d2f17dfc2dfaa493c0eccf3b672d58e97453da4eddc68d3e'],
   },
 };
 const openBinary = 'opencode-' + platform + (process.arch === 'x64' ? '-baseline' : '') + (musl ? '-musl' : '');
@@ -72,7 +72,7 @@ const programs = {
   GEMINI: {command:'gemini', main:'@google/gemini-cli', entry:'@google/gemini-cli/bundle/gemini.js'},
   OPENCODE: {command:'opencode', main:openBinary, entry:openBinary + '/bin/opencode'},
   QWEN: {command:'qwen', main:'@qwen-code/qwen-code', entry:'@qwen-code/qwen-code/cli-entry.js'},
-  ANTIGRAVITY: {command:'agy', archive:archives.ANTIGRAVITY, version:'1.6.3', entry:'antigravity'},
+  ANTIGRAVITY: {command:'agy', archive:archives.ANTIGRAVITY, version:'1.6.4', entry:'antigravity'},
   GOOSE: {command:'goose', archive:archives.GOOSE, version:'1.64.0', entry:'goose'},
   PI: {command:'pi', archive:archives.PI, version:'1.11.0', entry:'pi/pi'},
   CUSTOM: {command:'douya-agent'}
@@ -118,7 +118,7 @@ function metadata(dir,name) {
 }
 function makeLock(project,program) {
   const name = program.main;
-  const [version,integrity] = pins[program.pin || name];
+  const [version,integrity] = program.lock || pins[program.pin || name];
   const resolved = registry + '/' + name + '/-/' + path.basename(name) + '-' + version + '.tgz';
   const root = {name:'douya-cli',version:'1.0.0',private:true,dependencies:{[name]:version}};
   const lock = {name:root.name,version:root.version,lockfileVersion:3,requires:true,
@@ -127,13 +127,13 @@ function makeLock(project,program) {
     fs.writeFileSync(join(project,name),JSON.stringify(doc),{flag:'wx',mode:0o600});
   }
 }
-function verify(project,program,write) {
+function verify(project,program,write,version = releaseVersion(program)) {
   requireValid(directory(project,false));
   const modules = join(project,'node_modules');
   requireValid(directory(modules,false));
   if (program.main) {
     const meta = metadata(modules,program.main+'/package.json');
-    requireValid(meta.name === program.main && meta.version === pins[program.pin || program.main][0]);
+    requireValid(meta.name === program.main && meta.version === (program.pin ? version+'-'+platform : version));
   }
   const entry = fileInside(modules,program.entry);
   if (write) fs.chmodSync(entry,0o700);
@@ -149,7 +149,7 @@ function currentVersion(base) {
   const current = join(base,'current');
   if (!stat(current)) return null;
   const version = fs.readlinkSync(current);
-  requireValid(/^\d+\.\d+\.\d+$/.test(version) && directory(join(base,version),false));
+  requireValid(validVersion(version) && directory(join(base,version),false));
   return version;
 }
 // 下载或解包异常只回传固定分类，服务响应和临时签名地址不进入界面。
@@ -230,10 +230,108 @@ async function unpackArchive(project,scratch,program) {
   if (unpack.status !== 0 || unpack.error) throw new SetupFailure('UNPACK_FAILED');
 }
 
+// 三段纯数字版本同时用于目录名和跨端确认。比较时禁止字符串排序或降级。
+const validVersion = value => typeof value === 'string' &&
+  /^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/.test(value);
+function newer(a,b) {
+  const lhs = a.split('.').map(Number), rhs = b.split('.').map(Number);
+  for (let i=0;i<3;i++) if (lhs[i] !== rhs[i]) return lhs[i] > rhs[i];
+  return false;
+}
+function authentic(test) { if (!test) throw new SetupFailure('HASH_MISMATCH'); }
+
+// 只访问内建的官方发布地址。点击检查更新时才联网，未安装的程序不发请求。
+async function manifest(url) {
+  try {
+    const reply = await fetch(url, {signal:AbortSignal.timeout(12000),redirect:'error'});
+    if (!reply.ok || !reply.body) {
+      await reply.body?.cancel?.().catch(() => {});
+      throw new SetupFailure('SERVER_ERROR');
+    }
+    const parts = [];
+    let bytes = 0;
+    for await (const part of reply.body) {
+      bytes += part.length;
+      authentic(bytes <= 1024*1024);
+      parts.push(part);
+    }
+    const result = JSON.parse(Buffer.concat(parts).toString('utf8'));
+    authentic(result && typeof result === 'object');
+    return result;
+  } catch (e) { throw downloadFailure(e); }
+}
+
+// npm 公开的 ECDSA 注册表签名公钥。更换密钥前拒绝新包，不回退到无签名安装。
+// https://registry.npmjs.org/-/npm/v1/keys
+const npmKey = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEY6Ya7W++7aUPzvMTrezH6Ycx3c+HOKYCcNGybJZSCJq/fd7Qa8uuAKtdIkUQtQiEKERhAmE5lMMJhP8OkDOa2g==';
+async function signedPackage(name,tag) {
+  const record = await manifest(registry+'/'+name+'/'+tag);
+  const {version,dist} = record;
+  authentic(record.name === name && (tag === 'latest' ? validVersion(version) : version === tag));
+  authentic(dist && dist.tarball === registry+'/'+name+'/-/'+path.basename(name)+'-'+version+'.tgz' &&
+    typeof dist.integrity === 'string' && /^sha512-[A-Za-z0-9+/]{86}==$/.test(dist.integrity));
+  const key = {key:Buffer.from(npmKey,'base64'),format:'der',type:'spki'};
+  authentic(Array.isArray(dist.signatures) && dist.signatures.length <= 8 &&
+    dist.signatures.some(row => typeof row?.sig === 'string' && row.sig.length <= 180 &&
+      crypto.verify('sha256', Buffer.from(name+'@'+version+':'+dist.integrity),key,Buffer.from(row.sig,'base64'))));
+  return record;
+}
+async function official(key,program) {
+  if (program.main) {
+    const name = program.main;
+    let data = await signedPackage(name,'latest');
+    const version = data.version;
+    if (key === 'CODEX') {
+      const tag = version+'-'+platform;
+      authentic(data.optionalDependencies?.[program.pin] === 'npm:'+name+'@'+tag);
+      data = await signedPackage(name,tag);
+    }
+    return {...program,version,lock:[data.version,data.dist.integrity]};
+  }
+  const [pinnedUrl] = program.archive[system];
+  if (key === 'ANTIGRAVITY') {
+    const ident = process.platform+'_'+(process.arch === 'x64' ? 'amd64' : 'arm64');
+    const data = await manifest('https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/'+ident+'.json');
+    const {version,url,sha512} = data;
+    authentic(validVersion(version) && typeof url === 'string' && typeof sha512 === 'string' && /^[a-f0-9]{128}$/.test(sha512));
+    const prefix = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/'+version+'-';
+    const suffix = pinnedUrl.slice(pinnedUrl.indexOf('/',pinnedUrl.indexOf('/antigravity-cli/')+'/antigravity-cli/'.length));
+    authentic(url.startsWith(prefix) && url.endsWith(suffix) && /^\d{1,24}$/.test(url.slice(prefix.length,-suffix.length)));
+    return {...program,version,archive:{[system]:[url,sha512]}};
+  }
+  const repo = key === 'PI' ? 'earendil-works/pi' : 'aaif-goose/goose';
+  const data = await manifest('https://api.github.com/repos/'+repo+'/releases/latest');
+  const version = data.tag_name?.slice(1);
+  authentic(validVersion(version) && data.tag_name === 'v'+version && data.draft === false && data.prerelease === false);
+  const name = path.basename(pinnedUrl);
+  const url = 'https://github.com/'+repo+'/releases/download/v'+version+'/'+name;
+  const asset = data.assets?.find(item=>item.name === name);
+  authentic(asset?.browser_download_url === url && typeof asset.digest === 'string' && /^sha256:[a-f0-9]{64}$/.test(asset.digest));
+  return {...program,version,archive:{[system]:[url,asset.digest.slice(7)]}};
+}
+
+async function inventoryItem(key,online) {
+  const info = {};
+  const state = await run(['CHECK',key],info).catch(() => 'FAILED');
+  if (state !== 'INSTALLED') return key+' '+state;
+  const program = programs[key];
+  const bundled = releaseVersion(program);
+  let target = newer(bundled,info.version) ? bundled : info.version;
+  let source = 'LOCAL';
+  if (online) {
+    try {
+      const latest = await official(key,program);
+      if (newer(latest.version,target)) target = latest.version;
+      source = 'ONLINE';
+    } catch { source = 'OFFLINE'; }
+  }
+  return [key,state,info.version,target,source].join(' ');
+}
+
 function releaseVersion(program) {
   return program.version || pins[program.main][0];
 }
-async function install(base,program,npm) {
+async function install(base,program,npm,expected) {
   const version = releaseVersion(program);
   const target = join(base,version);
   const staging = fs.mkdtempSync(join(base,'.setup-'));
@@ -269,7 +367,8 @@ async function install(base,program,npm) {
       say('VERIFY');
       verify(target,program,false);
     }
-    currentVersion(base);
+    // 下载期间可能有另一个窗口或 SSH 客户端更新，旧确认不能覆盖新版本。
+    if (currentVersion(base) !== expected) throw new SetupFailure('CHANGED');
     const next = join(staging,'next');
     fs.symlinkSync(version,next);
     fs.renameSync(next,join(base,'current'));
@@ -278,20 +377,25 @@ async function install(base,program,npm) {
     try { fs.rmSync(staging,{recursive:true,force:true,maxRetries:2}); } catch {}
   }
 }
-async function run(args) {
-  if (args.length === 1 && args[0] === 'INVENTORY') {
-    // 一次只读检查。某一安装目录损坏不会隐藏其他程序，也不执行程序或访问网络。
-    for (const key of Object.keys(programs)) {
-      const status = await run(['CHECK',key]).catch(() => 'FAILED');
-      say(key+' '+status);
-    }
+async function run(args,info = {}) {
+  if (args[0] === 'INVENTORY' || args[0] === 'UPDATES') {
+    const online = args[0] === 'UPDATES';
+    const only = args[1];
+    if (args.length !== 1 && (!online || args.length !== 2 || only === 'CUSTOM' ||
+        !Object.prototype.hasOwnProperty.call(programs,only))) return 'UNSUPPORTED';
+    const rows = await Promise.all(Object.keys(programs).map(key=>inventoryItem(key,online && (!only || key === only))));
+    for (const row of rows) say(row);
     return 'DONE';
   }
-  const [action,key] = args;
-  if (args.length !== 2 || !['CHECK','INSTALL'].includes(action) ||
-      !Object.prototype.hasOwnProperty.call(programs,key)) return 'UNSUPPORTED';
-  const program = programs[key];
-  const create = action === 'INSTALL';
+  const [action,key,from,to] = args;
+  const updating = action === 'UPDATE';
+  if (!Object.prototype.hasOwnProperty.call(programs,key)) return 'UNSUPPORTED';
+  if (updating) {
+    if (args.length !== 4 || key === 'CUSTOM' || !validVersion(from) || !validVersion(to)) return 'UNSUPPORTED';
+    if (!newer(to,from)) return 'CHANGED';
+  } else if (args.length !== 2 || !['CHECK','INSTALL'].includes(action)) return 'UNSUPPORTED';
+  let program = programs[key];
+  const create = updating || action === 'INSTALL';
   if (create && key === 'CUSTOM') return 'UNSUPPORTED';
   if (key === 'CUSTOM') return lookup(program.command) ? 'AVAILABLE' : 'MISSING';
   if (Number(process.versions.node.split('.')[0]) < (key === 'QWEN' ? 22 : 20)) return 'OLD_NODE';
@@ -309,8 +413,17 @@ async function run(args) {
     if (!directory(dir,false)) { present = false; break; }
   }
   const installed = present ? currentVersion(base) : null;
-  if (installed === releaseVersion(program)) {
-    verify(join(base,installed),program,false);
+  if (updating) {
+    if (installed !== from || newer(releaseVersion(program),to)) return 'CHANGED';
+    verify(join(base,installed),program,false,installed);
+    // 不接受界面提供的下载地址或校验值。在线更新重新取官方元数据并核对确认的精确版本。
+    if (to !== releaseVersion(program)) {
+      program = await official(key,program);
+      if (program.version !== to) return 'CHANGED';
+    }
+  } else if (installed && (!create || !newer(releaseVersion(program),installed))) {
+    verify(join(base,installed),program,false,installed);
+    info.version = installed;
     return 'INSTALLED';
   }
   if (!create) return lookup(program.command,base) ? 'AVAILABLE' : 'MISSING';
@@ -321,22 +434,23 @@ async function run(args) {
     dir = join(dir,part);
     directory(dir,true);
   }
-  await install(base,program,npm);
+  await install(base,program,npm,installed);
   return 'INSTALLED';
 }
 
 say('START');
-// SSH 可将脚本送入 node - 的标准输入，本机使用 node -e。两者只接受同一对枚举参数。
+// SSH 可将脚本送入 node - 的标准输入，本机使用 node -e。动作、程序及确认的纯数字版本均须通过白名单。
 const args = process.argv.slice(1);
 if (args[0] === '-') {
   args.shift();
   if (args[0] === '--') args.shift();
 }
-run(args).then(async status => {
+const checked = {};
+run(args,checked).then(async status => {
   say(status);
   // 登录仅由本机专用请求拼入，普通检查及远程检测均无登录代码。
   if (status === 'INSTALLED' && args[0] === 'CHECK' && args[1] === 'CODEX' && typeof loginCodex === 'function') {
-    const dir = join(fs.realpathSync(process.env.HOME),'.local/share/douya-cli/CODEX',programs.CODEX.version,'node_modules');
+    const dir = join(fs.realpathSync(process.env.HOME),'.local/share/douya-cli/CODEX',checked.version,'node_modules');
     await loginCodex(fileInside(dir,programs.CODEX.entry));
   }
 }).catch(error => say(error instanceof SetupFailure ? error.message :

@@ -1,12 +1,84 @@
 package com.tanuki.chat
 
 import com.tanuki.runtime.AgentProgram
+import com.tanuki.runtime.AgentUpgrade
 import com.tanuki.runtime.bin
 import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
 
 class AgentSetupTest {
+    @Test fun versionsAreBoundedOrderedAndNeverCommands() {
+        fun parse(row: String): Frame {
+            val text = AgentProgram.entries.joinToString("\n", "START\n", "\nDONE\n") {
+                if (it == AgentProgram.CODEX) "CODEX $row" else "${it.name} MISSING"
+            }
+            return readProgramInventory(text.byteInputStream()).getValue(AgentProgram.CODEX)
+        }
+        val valid = parse("INSTALLED 0.9.99 0.10.0 ONLINE")
+        assertEquals("0.9.99", valid["version"])
+        assertEquals("0.10.0", valid["targetVersion"])
+        assertEquals("ONLINE", valid["source"])
+        assertEquals("OFFLINE", parse("INSTALLED 1.0.0 1.0.0 OFFLINE")["source"])
+        for (bad in listOf("0.9.1 0.9.0 LOCAL", "01.0.0 2.0.0 ONLINE", "0.0.1 1.0.0 UNKNOWN",
+            "1.0.0 1.0.1 LOCAL EXTRA", "1.0.0 1.0.1;echo LOCAL", "0.0.1 1234567.0.0 ONLINE")) {
+            assertTrue(runCatching { parse("INSTALLED $bad") }.isFailure)
+        }
+        assertTrue(runCatching { parse("AVAILABLE 0.9.99 1.0.0 LOCAL") }.isFailure)
+        for (target in listOf("1.2.3", "1.1.9", "1.2.4 ", "1.2.4\n", "1.2.4;sh", "1.2.04")) {
+            assertTrue(runCatching { AgentUpgrade("1.2.3",target) }.isFailure)
+        }
+        assertEquals("10.0.0", AgentUpgrade("9.99.99", "10.0.0").target)
+    }
+
+    @Test fun closingWhileStreamingPreservesPartialReplyAndDraft() {
+        val agent = AgentThread(AgentProgram.CODEX).apply {
+            connection = "first"
+            update(mapOf("type" to "ready"))
+            begin("合成提问")
+            update(mapOf("type" to "chunk", "text" to "已收到的部分"))
+            draft = "下一条"
+        }
+        val marker = agent.marker
+        agent.endConnection()
+        assertTrue(agent.archived)
+        assertTrue(agent.stream.isEmpty())
+        assertFalse(agent.running || agent.loading || agent.live)
+        assertEquals("下一条",agent.draft)
+        assertEquals(true,agent.history.last()["partial"])
+        assertEquals("已收到的部分",agent.history.last()["text"])
+        assertNotEquals(marker,agent.marker)
+        agent.endConnection()
+        assertEquals(2,agent.history.size)
+    }
+
+    @Test fun closingStopsPendingToolsAndRetainsCompletedSteps() {
+        val agent = AgentThread(AgentProgram.CLAUDE)
+        agent.begin("读取示例")
+        agent.update(mapOf("type" to "tool", "callId" to "a","status" to "completed"))
+        agent.update(mapOf("type" to "tool", "callId" to "b"))
+        agent.endConnection()
+        fun status(index: Int) = ((agent.history[index]["steps"] as List<*>).first() as Map<*,*>)["status"]
+        assertEquals("SUCCESS", status(1))
+        assertEquals("CANCELLED", status(2))
+    }
+
+    @Test fun staleOrIncompleteGroupCannotCloseAReplacement() {
+        fun opened(label: String) = AgentThread(AgentProgram.CODEX).apply { connection = label }
+        val first = opened("first")
+        val second = opened("second")
+        val threads = listOf(first,second)
+        val markers = threads.associate { it.id to it.marker }
+        assertEquals(threads, checkedClosures(threads, markers, all = true))
+        assertTrue(runCatching { checkedClosures(threads, markers - second.id, all = true) }.isFailure)
+        second.begin("新任务")
+        assertTrue(runCatching { checkedClosures(threads, markers, all = true) }.isFailure)
+        assertEquals(listOf(first), checkedClosures(threads, markers - second.id, all = false))
+        first.connection = "changed"
+        assertTrue(runCatching { checkedClosures(threads, markers - second.id, all = false) }.isFailure)
+        assertTrue(threads.none { it.archived })
+    }
+
     @Test fun failedStartsOnlyReclaimEmptyPlaceholders() {
         val entry = AgentThread(AgentProgram.CODEX).apply { error = "未安装" }
         assertFalse(entry.emptyFailure())

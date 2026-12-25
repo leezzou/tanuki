@@ -1,5 +1,12 @@
 # 豆芽接口契约
 
+## 0.1.37 运行中的 Agent
+
+- agentInventory 只检查主机文件，agentUpdates 主动查询已安装受管 CLI 的官方发布。对话菜单带当前 program 时只查询该程序的上游，列表入口才批量联网。安装器 INVENTORY、UPDATES 均返回 START、每个枚举一次、DONE。受管程序可附三段数字的 version、targetVersion 和来源 LOCAL、ONLINE、OFFLINE。只有 ONLINE 表示已成功联网。自定义或外部命令无更新目标。
+- updateAgent 限当前 agentScope、程序和已展示的两个版本。宿主只传 UPDATE、程序枚举、原版本和目标版本。目标端重新核对原版、来源和单调版本，沿用安装阶段及下载进度，失败时 updateError 不覆盖原版的 INSTALLED。聊天桥每次启动下一轮时重新解析受管程序。检查与分版本更新可同聊天共存，维护通道仍然互斥。首次安装与登录独占同名程序。
+- archiveAgent 指定 target 和 connection。archiveAgents 提交全部活跃成员的 connections，批量先核对完整集合再执行。两者都保留历史。closeAgent 仅删除已归档项目。三者都要求当前主机的 agentScope、当前选中会话与目标连接代次有效。并行成员关闭时取消等待中的汇总。实际本机租约归零后重新计算应用和 DSH 安装条件。
+- dshChecking、dshUpdate、updateAvailable 区分联网检查、可更新与检查失败。hubCheck、hubStop 仅在本机执行。
+
 ## 0.1.36 启动与会话切换
 
 - 本机 DSH 在线并绑定会话时，宿主在开始读取模型前设置 checkingModel。读完前不显示旧会话的模型、供应商、阻断原因或权限。读取结束、失败或取消时只结束对应会话的等待，不能提前解锁新会话。

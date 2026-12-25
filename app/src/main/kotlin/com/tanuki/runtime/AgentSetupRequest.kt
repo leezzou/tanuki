@@ -2,6 +2,20 @@ package com.tanuki.runtime
 
 import android.content.Context
 
+/** 只传递两个经过顺序校验的版本号，禁止 URL、包名与命令进入远端参数。 */
+internal data class AgentUpgrade(val from: String, val target: String) {
+    init {
+        require(valid(from) && valid(target))
+        val parts = from.split('.').zip(target.split('.'))
+        val first = requireNotNull(parts.firstOrNull { (a, b) -> a != b })
+        require(first.first.toInt() < first.second.toInt())
+    }
+    companion object {
+        private val version = Regex("""(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}""")
+        fun valid(value: String) = version.matches(value)
+    }
+}
+
 internal fun AgentProgram.bin(home: String): String? = if (this == AgentProgram.CUSTOM) null
     else "$home/.local/share/douya-cli/$name/current/node_modules/.bin"
 
@@ -11,7 +25,8 @@ class AgentSetupRequest private constructor(
     private val action: String,
     private val source: String,
     private val localOnly: Boolean = false,
-    private val gateway: String = ""
+    private val gateway: String = "",
+    private val upgrade: AgentUpgrade? = null
 ) {
     /** 只有本 APK 的对话桥可以随启动设置切换。安装、检查和登录保持兼容环境。 */
     internal val chatBridge: Boolean get() = action.isEmpty() && !localOnly
@@ -20,6 +35,8 @@ class AgentSetupRequest private constructor(
     private fun arguments() = when (action) {
         "" -> listOf(program.name)
         "INVENTORY" -> listOf(action)
+        "UPDATES" -> if (program == AgentProgram.CUSTOM) listOf(action) else listOf(action, program.name)
+        "UPDATE" -> requireNotNull(upgrade).let { listOf(action, program.name, it.from, it.target) }
         else -> listOf(action, program.name)
     }
 
@@ -50,10 +67,17 @@ class AgentSetupRequest private constructor(
             return AgentSetupRequest(AgentProgram.CODEX, "CHECK", check.source + "\n" + login, localOnly = true)
         }
 
-        internal fun inventory(context: Context): AgentSetupRequest {
+        internal fun inventory(context: Context, online: Boolean = false, only: AgentProgram? = null): AgentSetupRequest {
+            require(only == null || (online && only != AgentProgram.CUSTOM))
             val source = context.assets.open("cli/setup.cjs").bufferedReader().use { it.readText() }
             // 不将任何程序的私有目录加入 PATH。这里只使用公共的安装检查租约。
-            return AgentSetupRequest(AgentProgram.CUSTOM, "INVENTORY", source)
+            return AgentSetupRequest(only ?: AgentProgram.CUSTOM, if (online) "UPDATES" else "INVENTORY", source)
+        }
+
+        internal fun update(context: Context, program: AgentProgram, upgrade: AgentUpgrade): AgentSetupRequest {
+            require(program != AgentProgram.CUSTOM)
+            val source = context.assets.open("cli/setup.cjs").bufferedReader().use { it.readText() }
+            return AgentSetupRequest(program, "UPDATE", source, upgrade = upgrade)
         }
 
         internal fun load(context: Context, program: AgentProgram, install: Boolean): AgentSetupRequest {
