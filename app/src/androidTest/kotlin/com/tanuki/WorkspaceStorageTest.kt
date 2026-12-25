@@ -201,7 +201,14 @@ class WorkspaceStorageTest {
     private suspend fun Fixture.native(manager: RuntimeManager): Native {
         val ready = CountDownLatch(1)
         val builder = ProcessBuilder("${context.applicationInfo.nativeLibraryDir}/libsupervisor.so", "/system/bin/sh", "-c", "while :; do /system/bin/sleep 1; done")
-        builder.environment().apply { clear(); put("PATH", "/system/bin") }
+        val lease = File(java.nio.file.Files.createTempDirectory(directory.toPath(),"owner-").toFile(),".runtime.lock")
+        check(lease.createNewFile())
+        builder.environment().apply {
+            clear()
+            put("PATH","/system/bin")
+            put("DOUYA_GUEST_LEASE", lease.absolutePath)
+            put("DOUYA_GUEST_BOOT","7")
+        }
         val child = Child(builder.start(), manager.log, "workspace-native-fixture")
         val collected = manager.scope.async(Dispatchers.IO) {
             manager.launcher.collect(child) { if (it.startsWith("TANUKI_IDENTITY ")) ready.countDown() }

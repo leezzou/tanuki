@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackendSelectionTest {
+    @Test fun newBackendsDeclareHandshakeAndWriterGroupWithoutAnEngineEnum() {
+        val regular = BackendRegistration("ANOTHER",RuntimeSupervisor.APP)
+        val next = BackendRegistration("NEW_HOST",RuntimeSupervisor.privileged(67))
+        validateRegistrations(listOf(regular,next))
+        assertTrue(regular.supervisor.guardForcedStop)
+        assertFalse(regular.privileged)
+        assertFalse(next.supervisor.guardForcedStop)
+        assertTrue(next.privileged)
+        assertEquals(67,next.leaseOwner(next).supervisor.slot)
+        assertEquals("ANOTHER",next.leaseOwner(regular).compatibilityLoader)
+        assertEquals(0,next.leaseOwner(regular).supervisor.slot)
+        assertTrue(runCatching { validateRegistrations(listOf(next,next.copy(id="DIFFERENT"))) }.isFailure)
+        assertTrue(runCatching { validateRegistrations(listOf(next,regular.copy(id=next.id))) }.isFailure)
+        assertTrue(runCatching { RuntimeSupervisor.privileged(0) }.isFailure)
+    }
+
     private fun probe(id: String, elapsed: Long? = null, available: Boolean = true) =
         BackendProbe(id, available, elapsed, privileged = id in setOf(RootLaunch.CONTAINER, RootLaunch.COMPAT))
     private val droid = probe("DROIDSPACES", 240)
@@ -60,7 +76,7 @@ class BackendSelectionTest {
     }
 
     @Test fun additionalPrivilegedBackendCannotBeRecommendedOrRememberedAsUnprivileged() {
-        val container = BackendRegistration("NEXT", privileged = true)
+        val container = BackendRegistration("NEXT", RuntimeSupervisor.privileged(7))
         val sample = container.checked(BackendProbe("NEXT", true, 7, privileged = false))
         assertTrue(sample.privileged)
         val options = listOf(sample, direct, proot)
@@ -72,7 +88,7 @@ class BackendSelectionTest {
         assertEquals("DIRECT", installationBackend(options, sample.id, false, true))
         assertEquals(sample.id, decideBackend(options, sample.id, true).active)
         assertThrows(IllegalArgumentException::class.java) { container.checked(direct) }
-        val regular = BackendRegistration("DIRECT", privileged = false)
+        val regular = BackendRegistration("DIRECT", RuntimeSupervisor.APP)
         assertFalse(regular.checked(direct.copy(privileged = true)).privileged)
     }
 

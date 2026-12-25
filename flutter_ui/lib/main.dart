@@ -27,6 +27,7 @@ part 'composer.dart';
 part 'questions.dart';
 part 'call.dart';
 part 'agents.dart';
+part 'custom_cli.dart';
 part 'agent_tools.dart';
 part 'local_tool_card.dart';
 part 'project_review.dart';
@@ -438,7 +439,10 @@ class _WorkbenchState extends State<Workbench> {
 
   void _open(String method) {
     FocusManager.instance.primaryFocus?.unfocus();
-    if (method == 'model') {
+    if ((method == 'create' || method == 'refresh') &&
+        _waitingComputerDsh(chat)) {
+      chat.action('hosts');
+    } else if (method == 'model') {
       showModelPicker(context, chat);
     } else if (method == 'agents' ||
         (method == 'create' &&
@@ -450,6 +454,8 @@ class _WorkbenchState extends State<Workbench> {
       if (active != null) closeExternal(context, chat, active);
     } else if (method == 'agentTools') {
       showAgentTools(context, chat);
+    } else if (method == 'customCli' && _localCustomAvailable(chat)) {
+      _pushHub(context, _CustomCliPage(chat));
     } else if (method == 'agentUpdate') {
       if (chat.has('cli') && !chat.has('relayOnly')) {
         chooseAgent(context, chat, updateProgram: chat.text('program'));
@@ -556,6 +562,10 @@ class _WorkbenchState extends State<Workbench> {
             chat.text('program').isNotEmpty &&
             chat.text('program') != 'CUSTOM')
           ('agentUpdate', Icons.system_update_alt_rounded, '更新 Agent'),
+        if (cli &&
+            chat.text('program') == 'CUSTOM' &&
+            _localCustomAvailable(chat))
+          ('customCli', Icons.terminal_rounded, '管理自定义 CLI'),
         if (_currentAgent(chat) != null)
           ('closeCurrent', Icons.power_settings_new_rounded, '关闭 Agent'),
         if (showDsh) ('dshUpdate', Icons.system_update_alt_rounded, '更新 DSH'),
@@ -667,10 +677,11 @@ class _WorkbenchState extends State<Workbench> {
         final starting =
             chat.has('serviceStarting') &&
             !chat.has('cli') &&
-            !chat.has('remote');
+            !_computerSession(chat);
         final failed =
             chat.has('serviceFailed') &&
             !chat.has('cli') &&
+            !_computerSession(chat) &&
             !chat.has('online') &&
             !chat.has('busy');
         final issue = starting ? '' : chat.text('modelIssue').trim();
@@ -717,16 +728,18 @@ class _WorkbenchState extends State<Workbench> {
             _open(method);
           },
         );
-        final agent =
-            _chooseAgentFirst(chat) ||
-                (chat.text('agent') == 'DSH' &&
-                    !chat.has('cli') &&
-                    !chat.has('remote') &&
-                    !chat.has('sshOnly') &&
-                    !chat.has('relayOnly') &&
-                    !_dshInstalled(chat))
+        final source = chat.text('agent');
+        final placeholder = source == 'DSH' && !chat.has('cli');
+        final idlePhone =
+            placeholder &&
+            !_computerSession(chat) &&
+            (!_dshInstalled(chat) ||
+                (_idleModelSelection(chat) && !starting && !failed));
+        final agent = placeholder && _chooseComputerAgent(chat)
+            ? 'SSH'
+            : _chooseAgentFirst(chat) || idlePhone
             ? '豆芽'
-            : chat.text('agent');
+            : source;
         final name = chat.text('title');
         final host = _hostLabel(chat);
         final detail = [

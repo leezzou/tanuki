@@ -79,10 +79,10 @@ class RuntimePolicyTest {
 
     @Test fun leasesExcludeOtherWritersEvenDuringCreationOrFailedTransitions() {
         val gate = FilesystemLeases()
-        val a = gate.acquire("/rootfs", "direct")
-        val b = gate.acquire("/rootfs", "direct")
-        gate.acquire("/other", "tawcroot").close()
-        assertThrows(IllegalStateException::class.java) { gate.acquire("/rootfs","chroot") }
+        val a = gate.acquire("/rootfs", RuntimeWriter("direct"))
+        val b = gate.acquire("/rootfs", RuntimeWriter("direct"))
+        gate.acquire("/other", RuntimeWriter("tawcroot")).close()
+        assertThrows(IllegalStateException::class.java) { gate.acquire("/rootfs",RuntimeWriter("chroot", RuntimeSupervisor.privileged(1))) }
         a.close()
         a.close()
         assertEquals(1,gate.count("/rootfs"))
@@ -90,11 +90,11 @@ class RuntimePolicyTest {
         b.close()
         assertThrows(IllegalArgumentException::class.java) {
             gate.transition("/rootfs") {
-                assertThrows(IllegalStateException::class.java) { gate.acquire("/rootfs","direct") }
+                assertThrows(IllegalStateException::class.java) { gate.acquire("/rootfs",RuntimeWriter("direct")) }
                 throw IllegalArgumentException("安装中断")
             }
         }
-        gate.acquire("/rootfs", "chroot").close()
+        gate.acquire("/rootfs", RuntimeWriter("chroot", RuntimeSupervisor.privileged(1))).close()
     }
 
     @Test fun concurrentClaimsHaveOnlyOneBackendOwner() {
@@ -104,7 +104,7 @@ class RuntimePolicyTest {
         val open = AtomicInteger()
         val tasks = (0..11).map { n ->
             thread {
-                val lease = runCatching { gate.acquire("/rootfs","engine$n") }.getOrNull()
+                val lease = runCatching { gate.acquire("/rootfs",RuntimeWriter("engine$n")) }.getOrNull()
                 if (lease != null) open.incrementAndGet()
                 ready.countDown()
                 complete.await()

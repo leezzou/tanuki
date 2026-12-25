@@ -66,7 +66,7 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
             Column(Modifier.padding(horizontal = 16.dp)) {
                 ActionRow("远程主机", s.remote.host.takeIf { s.remote.agentConnectionId != null }, onClick = onOpenHosts)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                ActionRow("管理对话", "会话、模型与权限", onClick = c.openSessionManager)
+                ActionRow("管理 DSH 对话", "会话、模型与权限", onClick = c.openSessionManager)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ActionRow("组件与下载设置", onClick = { showSteps = true })
                 if (ready) {
@@ -94,7 +94,7 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
         SetupGuideStep("ubuntu","系统组件","为助手准备系统组件，请先完成安装。",complete[0]),
         SetupGuideStep("node","运行组件","为助手准备运行组件，请继续安装。",complete[1]),
         SetupGuideStep("tools","基础工具","检查基础工具，只安装缺失的组件。",complete[2]),
-        SetupGuideStep("dsh","助手","安装后设置模型，即可开始对话。",complete[3]))
+        SetupGuideStep("dsh","DSH（可选）","其他助手可以单独安装。",complete[3]))
     val prerequisite=when {
         step>0 && !comp.ubuntuInstalled -> 0
         step>1 && !comp.nodeInstalled -> 1
@@ -104,7 +104,7 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
     SetupGuide(steps,step,onStep={step=it},busy=s.setupBusy,
         isReady=ready,
         onOpenDsh={if(comp.dshInstalled && s.service!=ServiceState.RUNNING)c.command("START");openDsh()}) {
-        if(s.service==ServiceState.RUNNING)SetupCaption("请先停止助手再安装或更换组件；停止会中断当前任务。")
+        if(s.service==ServiceState.RUNNING)SetupCaption("请先停止 DSH 再安装或更换组件。停止会中断当前任务。")
         if(prerequisite!=null)SetupPanel {
             Text("先完成 ${steps[prerequisite].title}",style=MaterialTheme.typography.titleMedium)
             SetupCaption("请先完成前一步安装；查看其他步骤不会中断安装。")

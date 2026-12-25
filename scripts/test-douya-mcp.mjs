@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {gzipSync} from 'node:zlib';
+import {bridgeArgument} from './cli-test-argument.mjs';
 import {invoke,respond,tools} from '../app/src/main/assets/tools/douya-mcp.mjs';
 
 test('工具集只通过本机接口操作，列出能力时不扫描手机',async()=>{
@@ -306,12 +306,7 @@ test('本机 Goose 仅使用豆芽已确认的历史，不执行归档中的旧�
   for(const mode of ['local','personal','managed','remote']){
     const local=mode!=='remote';
     const source=(local?asset('model-gateway')+'\n'+asset('local-tools')+'\n':'')+asset('bridge');
-    // 与 Android 本机桥一致，压缩后再传入单个启动参数，避免超过 Linux 的长度限制。
-    const packed=gzipSync(source).toString('base64');
-    const program="new Function('require','module',require('node:zlib').gunzipSync(Buffer.from('"+
-      packed+"','base64'),{maxOutputLength:"+Buffer.byteLength(source)+"}).toString('utf8'))(require,module);";
-    assert.ok(Buffer.byteLength(program)<125000);
-    const child=spawn(process.execPath,['-e',program,'--','GOOSE'],{cwd:home,env:{HOME:home,PATH:home}});
+    const child=spawn(process.execPath,['-e',bridgeArgument(source),'--','GOOSE'],{cwd:home,env:{HOME:home,PATH:home}});
     const reader=createInterface({input:child.stdout})[Symbol.asyncIterator]();
     const send=frame=>child.stdin.write(JSON.stringify(frame)+'\n');
     const read=async()=>JSON.parse((await reader.next()).value);

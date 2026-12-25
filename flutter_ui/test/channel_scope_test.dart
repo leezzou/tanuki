@@ -117,6 +117,44 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final linked in [false, true]) {
+    for (final changed in [false, true]) {
+      final menu = linked ? '从本机 DSH 移除' : '删除渠道';
+      final action = linked ? 'hubRemoveDsh' : 'hubDelete';
+      testWidgets('$menu 核对表单版本，主机变更 $changed', (tester) async {
+        await mount(tester);
+        rows = [
+          rows[1]..addAll({
+            'linked': linked,
+            'revision': 'auth',
+            'editRevision': 'saved',
+          }),
+        ];
+        showAccounts(tester.element(find.byType(Scaffold).first), chat);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('渠道操作'));
+        await tester.pumpAndSettle();
+        await tap(tester, menu);
+        if (changed) {
+          chat.apply({'agentScope': 'changed'});
+          await tester.pumpAndSettle();
+        }
+        await tap(tester, linked ? '移除' : '删除');
+        final calls = writes.where((call) => call.$1 == action).toList();
+        if (changed) {
+          expect(calls, isEmpty);
+        } else {
+          expect(calls.single.$2, {
+            'id': 's',
+            'profileId': 'x',
+            'scope': 'phone',
+            'revision': 'saved',
+          });
+        }
+      });
+    }
+  }
+
   testWidgets('恢复草稿早于会话模型时禁用提交，阻断与恢复分别进入选模和发送', (tester) async {
     await mount(tester, emptyCatalog: true);
     chat.apply({
@@ -454,6 +492,8 @@ void main() {
     expect(writes.single.$1, 'hubApplyDsh');
     expect(writes.single.$2['model'], 'local/extra');
     expect(writes.single.$2['profileId'], 'account-deepseek-account');
+    expect(writes.single.$2['scope'], 'phone');
+    expect(writes.single.$2['revision'], 'old-login');
   });
   testWidgets('可用模型少于渠道模型时从选模页直接调整范围，保留草稿和当前选择', (tester) async {
     await mount(tester, cli: true);
@@ -538,6 +578,20 @@ void main() {
     expect(find.text('已暂停'), findsOneWidget);
     expect(find.text('账号与模型'), findsOneWidget);
     expect(writes, isEmpty);
+  });
+
+  testWidgets('编辑授权使用最新表单版本，启动助手仍固定凭据版本', (tester) async {
+    await mount(tester, cli: true);
+    rows.first['editRevision'] = 'fresh-editor';
+    await tap(tester, '切换模型');
+    await tap(tester, '可选 1 / 3');
+    await tap(tester, 'Codex');
+    await tap(tester, 'local/extra');
+    await tap(tester, '确定（2）');
+    await tap(tester, '保存');
+    expect(writes.single.$1, 'hubAccess');
+    expect(writes.single.$2['revision'], 'fresh-editor');
+    expect(rows.first['revision'], 'old-login');
   });
 
   testWidgets('Antigravity 默认关闭，批量切换保留现状，单独开放须绑定版本和主机', (tester) async {

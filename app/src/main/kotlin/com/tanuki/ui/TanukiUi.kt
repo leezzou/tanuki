@@ -56,6 +56,7 @@ import com.tanuki.update.Release
 import com.tanuki.ui.design.TanukiMotion as TanukiMotionTokens
 import com.tanuki.ui.design.TanukiShapeTokens
 import com.tanuki.ui.design.TanukiSpace
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
@@ -154,7 +155,8 @@ data class TanukiUiCallbacks(
     val openBrowser: () -> Unit = {},
     val checkAppUpdates: () -> Unit = {},
     val downloadAppUpdate: () -> Unit = {},
-    val installAppUpdate: () -> Unit = {},
+    val installAppUpdate: (com.tanuki.update.AppUpdateAsset, () -> Boolean) -> Unit = { _, _ -> },
+    val allowAppUpdate: () -> Unit = {},
     val cancelAppUpdate: () -> Unit = {},
     val agentControls: @Composable (Boolean) -> Unit = {},
     val testRemoteHost: (RemoteHostConfig, String?) -> Long? = { _, _ -> null },
@@ -184,7 +186,9 @@ data class TanukiUiCallbacks(
     val onboardingRefreshDevice: () -> Unit = {},
     val onboardingComplete: (com.tanuki.onboarding.OnboardingFinish) -> Unit = {},
     val onboardingOpen: () -> Unit = {},
-    val onboardingDismissBanner: () -> Unit = {}
+    val onboardingDismissBanner: () -> Unit = {},
+    val computerVerified: () -> Unit = {},
+    val forgetChangedHostKey: suspend (HostKeyReview) -> Boolean = { false }
 )
 
 internal val Snapshot.tanukiBusy: Boolean get() = operationActive
@@ -401,6 +405,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                             "openBrowser" -> navigate(3)
                             "settings" -> openSettings()
                             "storage" -> openStorageSettings()
+                            "backups" -> openSection("项目与备份")
                             "maintenance" -> openSection("组件维护与诊断")
                             "notifications" -> openSection("通知与后台")
                             "appearance" -> openSection("外观与语言")
@@ -423,7 +428,10 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                             // 远程页自带滚动与下拉刷新；放进外层 verticalScroll 会嵌套滚动并让手势失效。
                             if (tab == 4 && settingsSection == "远程主机") {
                                 Box(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize()) {
-                                    RemoteHostSettingsPage(model, callbacks, bottomInset) { navigate(1) }
+                                    RemoteHostSettingsPage(model, callbacks, bottomInset) {
+                                        callbacks.computerVerified()
+                                        navigate(1)
+                                    }
                                 }
                             } else {
                                 Column(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize()
@@ -864,7 +872,7 @@ private fun SettingsPage(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("组件维护与诊断", "管理运行环境和助手版本，检查运行状态", onClick = { select("组件维护与诊断") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("管理对话", "会话、模型与权限", onClick = c.openSessionManager)
+            ActionRow("管理 DSH 对话", "会话、模型与权限", onClick = c.openSessionManager)
         }
         return
     }
@@ -887,9 +895,14 @@ private fun SettingsPage(
         return
     }
     if (section == "应用更新") {
-        ApplicationUpdateCard(ApplicationUpdatePresentation.resolve(model.appUpdate,model.apkUpdateCheck), model.versionName, model.appInstallAllowed,
-            c.checkAppUpdates, c.downloadAppUpdate, c.installAppUpdate, c.cancelAppUpdate,
+        val update = ApplicationUpdatePresentation.resolve(model.appUpdate,model.apkUpdateCheck)
+        val installAccess = update.phase == com.tanuki.update.AppUpdatePhase.READY && rememberInstallAccess()
+        val visit = rememberCoroutineScope()
+        ApplicationUpdateCard(update, model.versionName, model.appInstallAllowed,
+            c.checkAppUpdates, c.downloadAppUpdate,
+            { update.candidate?.let { candidate -> c.installAppUpdate(candidate) { visit.isActive } } }, c.cancelAppUpdate,
             background = model.apkUpdateCheck,
+            permissionGranted = installAccess, onPermission = c.allowAppUpdate,
             agentControls = { c.agentControls(true) },
             onCleanCache = { c.command("CACHE") },
             onOpenStorage = onOpenStorage,
@@ -926,14 +939,15 @@ private fun NotificationAndBackgroundSettings(model: TanukiUiModel, c: TanukiUiC
         ActionRow("更新通知权限", "允许后提醒新版本；拒绝仍可手动检查，可在系统通知设置修改", onClick = c.notifications)
     }
     SettingsGroup("后台与启动") {
-        ToggleRow("打开应用时启动助手", model.earlyStart, c.toggleEarlyStart)
-        Caption("从桌面或最近任务打开豆芽时，自动启动本机 DSH。")
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (model.components.dshInstalled) {
+            ToggleRow("打开豆芽时启动 DSH", model.earlyStart, c.toggleEarlyStart)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
         ActionRow("电池与应用设置", "管理后台与锁屏行为", onClick = c.appSettings)
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         DeviceConditionSettings(model.deviceCondition, c)
         TanukiDetails("后台运行说明") {
-            Caption("关闭自动启动后，需手动启动助手；后台和息屏运行仍受系统限制。")
+            Caption("后台和息屏运行受系统限制。")
             Caption("若后台提醒延迟，请在系统通知、电池或自启动设置中允许豆芽。")
         }
     }

@@ -45,6 +45,22 @@ class RuntimeBackendDeviceTest {
         }
     }
 
+    /** 已有 Ubuntu 升级时，不装 Agent、不访问软件源，完整复核通过后才保留准备回执。 */
+    @Test fun offlineReadinessAfterUpgrade() = checked {
+        val verification = manager.components.verification
+        withTimeout(12_000) {
+            while (manager.hasActiveOperation || verification.status.value == BaseStatus.CHECKING) delay(40)
+        }
+        verification.invalidate()
+        manager.checkExistingBase(retry = true)
+        val status = manager.control.handle("read", null, null)
+        assertEquals("缺失工具 ${manager.requiredTools.value.missing}", BaseStatus.VERIFIED, verification.status.value)
+        assertEquals("VERIFIED", status["baseStatus"])
+        verification.invalidate()
+        verification.restore(manager.components.toolsMatch())
+        assertEquals(BaseStatus.VERIFIED, verification.status.value)
+    }
+
     private suspend fun rejected(block: suspend () -> Unit) {
         try { block(); fail("占用中的环境不应允许变更") }
         catch (_: IllegalStateException) { }
@@ -79,6 +95,43 @@ class RuntimeBackendDeviceTest {
         } finally { owner.rootAccess.disable() }
     }
 
+    @Test fun automaticRestoresWorkingModeAfterManualRootBecomesUnavailable() = checked {
+        check(!owner.rootAccess.allowed)
+        val previous = owner.current.id
+        try {
+            // 模拟上次手动选择 chroot，本次未获授权。此用例不申请或伪造 Root。
+            EngineLaunchPreferences.store(context,RootLaunch.COMPAT,automatic = false)
+            val status = owner.rootAccess.status
+            assertTrue(owner.picker().fallback)
+            // 仅验证离线盘点，不写入程序、提交账号或发起公网请求。
+            val denied = runCatching { manager.openAgentInventory(null).close() }.exceptionOrNull()
+            assertTrue(denied is AgentBusy)
+            assertEquals(LAUNCH_SELECTION_REQUIRED,denied?.message)
+            assertEquals(0,manager.localAgentCount)
+            assertEquals(status,owner.rootAccess.status)
+            val stillOpen = owner.current.attach()
+            try {
+                val blocked = manager.control.handle("automatic",null,null)
+                assertNotNull(blocked["error"])
+                assertTrue(owner.picker().fallback)
+                assertTrue(EngineLaunchPreferences.manual(context))
+            } finally { stillOpen.close() }
+            val result = manager.control.handle("automatic",null,null)
+            assertNull(result["error"])
+            assertNull(result["requested"])
+            assertTrue(result["verified"] == true)
+            assertEquals(result["recommended"],result["active"])
+            assertEquals(status,owner.rootAccess.status)
+            assertFalse(EngineLaunchPreferences.manual(context))
+            assertEquals(owner.current.id,EngineLaunchPreferences.preferredId(context))
+            assertFalse(owner.current.getCapabilities().privileged)
+            assertFalse(owner.picker().fallback)
+            assertTrue(owner.current.healthCheck())
+        } finally {
+            owner.select(previous)
+        }
+    }
+
     @Test fun lifecycleAndExclusion() = checked {
         val folder = File(manager.paths.workspaces,"douya-test-${UUID.randomUUID()}")
         check(folder.mkdir())
@@ -91,6 +144,13 @@ class RuntimeBackendDeviceTest {
             assertEquals(3,options.filter { !it.privileged && it.available && it.elapsedMillis != null }.size)
             Log.i("DOUYA_BENCH","probes=" + options.joinToString { "${it.id}=${it.elapsedMillis}" })
             assertNotNull(owner.recommended)
+            val declared = owner.backends.filterNot { it.getCapabilities().privileged }
+            for (backend in declared) {
+                val caps = backend.getCapabilities()
+                assertEquals("终端检测应验证 " + caps.terminalEngine,true,caps.interactive)
+                assertTrue(caps.requiredNamespaces.isEmpty())
+            }
+            assertEquals(true,manager.control.handle("read",null,null)["ptyChecked"])
             val transfer = manager.fileTransfers.begin("合成文件传输")
             try { rejected { owner.select("DIRECT") } } finally { manager.fileTransfers.finish(transfer) }
             owner.current.attach().use {
@@ -212,53 +272,73 @@ class RuntimeBackendDeviceTest {
             workspaces, engines, kind = CommandKind.BRIDGE)
     }
 
-    /** 所有模式同一 JS 程序和本地离线小包。网络、仓库缓存、外部项目都不参与比较。 */
-    @Test fun commandBenchmarks() = checked {
+    /** APK、Android 夹具与隔离 ARM64 虚拟机共用。脚本提取点见 scripts/test-root-runtime.py。 */
+    @Test fun commandBenchmarks(): Unit = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("douyaFixture") == "isolated")
         val code = """
+            const started=performance.now();
             const fs=require('node:fs'), cp=require('node:child_process');
             const dir=fs.mkdtempSync('/workspaces/.douya-check-');
-            const env={PATH:process.env.PATH,HOME:dir,LANG:'C.UTF-8',TMPDIR:'/tmp',GIT_CONFIG_NOSYSTEM:'1'};
+            const identity=fs.lstatSync(dir,{bigint:true});
+            const env={PATH:process.env.PATH,HOME:dir,LANG:'C.UTF-8',TMPDIR:'/tmp',
+              GIT_CONFIG_NOSYSTEM:'1',npm_config_update_notifier:'false',npm_config_cache:dir+'/.npm'};
             function run(bin,args){
               const result=cp.spawnSync(bin,args,{cwd:dir,env,stdio:'pipe',timeout:30000});
               if (result.status!==0) throw Error(bin+' status '+result.status);
+              return result.stdout;
+            }
+            function ms(elapsed){ return Math.round(elapsed*1000)/1000; }
+            function bench(operation){
+              const before=performance.now();
+              operation();
+              return ms(performance.now()-before);
             }
             const summary={};
-            function bench(name,operation){
-              let before=performance.now();
-              operation();
-              summary[name]=Math.round(10*(performance.now()-before))/10;
-            }
             try {
-              bench('shell',()=>run('/bin/sh',['-c','test -c /dev/null']));
-              bench('files',()=>{
-                for(let i=0;i<128;i++) fs.writeFileSync(dir+'/'+i,'abc'.repeat(128),{flag:'wx'});
-                for(let i=0;i<128;i++) if(fs.readFileSync(dir+'/'+i).length!==384) throw Error('read');
+              const shell=()=>run('/bin/sh',['-c','test -c /dev/null']);
+              summary.shell=bench(shell);
+              summary.shellHot=Array.from({length:5},()=>bench(shell)).sort((a,b)=>a-b)[2];
+              const bytes=Buffer.from('abc'.repeat(128));
+              summary.files=bench(()=>{
+                for(let i=0;i<128;i++) fs.writeFileSync(dir+'/'+i,bytes,{flag:'wx'});
+                for(let i=0;i<128;i++) if(!fs.readFileSync(dir+'/'+i).equals(bytes)) throw Error('read');
               });
-              bench('git',()=>{
+              summary.git=bench(()=>{
                 run('/usr/bin/git',['init','-q']);
                 run('/usr/bin/git',['add','--all']);
-                run('/usr/bin/git',['status','--porcelain']);
+                const content=run('/usr/bin/git',['status','--porcelain','-z']).toString().split('\0');
+                if(content.length!==129 || content.pop()!=='') throw Error('git count');
+                const staged=new Set(content);
+                for(let i=0;i<128;i++) if(!staged.has('A  '+i)) throw Error('git status');
               });
               const pkg={name:'douya-fixture',version:'1.0.0'};
               fs.mkdirSync(dir+'/dep');
-              fs.writeFileSync(dir+'/dep/package.json',JSON.stringify(pkg));
-              fs.writeFileSync(dir+'/package.json',JSON.stringify({name:'sample',version:'1.0.0'}));
-              bench('npm',()=>run('/opt/node/bin/npm',['install','--no-fund','--no-audit','--ignore-scripts','--offline','./dep']));
-              console.log(JSON.stringify(summary));
-            } finally { fs.rmSync(dir,{force:true,recursive:true}) }
-        """.trimIndent()
-        for (backend in owner.backends.filter { !it.getCapabilities().privileged }) {
-            owner.select(backend.id)
-            repeat(3) { n ->
-                val before = System.nanoTime()
-                val result = backend.execute(command(code),65_000)
-                val total = (System.nanoTime()-before)/1_000_000
-                assertEquals(backend.id,0,result.exitCode)
-                val values = org.json.JSONObject(result.stdout)
-                val numbers = listOf("shell","files","git","npm").map { values.getDouble(it) }
-                Log.i("DOUYA_BENCH","run=$n engine=${backend.id} total=$total shell/files/git/npm=$numbers")
+              fs.writeFileSync(dir+'/dep/package.json',JSON.stringify(pkg),{flag:'wx'});
+              fs.writeFileSync(dir+'/package.json',JSON.stringify({name:'sample',version:'1.0.0'}),{flag:'wx'});
+              summary.npm=bench(()=>{
+                run('/opt/node/bin/npm',['install','--no-fund','--no-audit','--ignore-scripts','--offline','./dep']);
+                const actual=JSON.parse(fs.readFileSync(dir+'/node_modules/douya-fixture/package.json','utf8'));
+                if(actual.name!==pkg.name || actual.version!==pkg.version) throw Error('npm package');
+              });
+            } finally {
+              const current=fs.lstatSync(dir,{bigint:true});
+              if(!current.isDirectory() || current.dev!==identity.dev || current.ino!==identity.ino) throw Error('workdir');
+              fs.rmSync(dir,{recursive:true});
             }
-        }
+            // CPU 与峰值 RSS 仅为本次主 Node 进程，不能推算整个进程树。
+            summary.guestMs=ms(performance.now()-started);
+            const cpu=process.cpuUsage();
+            summary.nodeUserUs=cpu.user;
+            summary.nodeSystemUs=cpu.system;
+            summary.nodePeakKiB=null;
+            try {
+              const peak=process.resourceUsage().maxRSS;
+              if(Number.isSafeInteger(peak) && peak>0) summary.nodePeakKiB=peak;
+            } catch {}
+            console.log(JSON.stringify(summary));
+        """.trimIndent()
+        val startup = """process.stdout.write('DOUYA_NODE_READY\n')"""
+        RuntimePerformance(context,manager).run(command(startup),command(code))
     }
 
     private suspend fun until(feed: TerminalFeed, token: String, max: Int = 16_384): String = withTimeout(15_000) {

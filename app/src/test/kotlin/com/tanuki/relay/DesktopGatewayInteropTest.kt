@@ -17,6 +17,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -397,6 +398,64 @@ class DesktopGatewayInteropTest {
             assertEquals(1,done.getInt("attached"))
             assertEquals(1,done.getInt("submitted"))
             assertEquals(0,done.getInt("ended"))
+        }
+    }
+
+    @Test fun relinkKeepsOriginalSessionAndCannotReauthorizeAfterDesktopRevokes() = runBlocking {
+        computer().use { host ->
+            val memory = Memory()
+            val service = host.hosts(memory)
+            val paired = service.pair(checkNotNull(DesktopLink.parse(host.pairCode())))
+            // 只让已保存地址过时。扫码地址仍映射到本进程的真实网关，旧地址不会被转发。
+            fun move() {
+                val db = PairJson.parse(checkNotNull(memory.state))
+                db.objectAt(paired.id).put("addresses",JSONArray().put("192.168.20.18:4200"))
+                memory.state = db.toString()
+            }
+            suspend fun detached() = withTimeout(5000) {
+                while (host.request().getInt("clients") != 0) delay(30)
+            }
+            val original = service.connect(paired.id).use { connection ->
+                val slot = service.resumeSlot(connection)
+                connection.openAgent(DesktopAgent.CODEX,"/fixture",slot::save).use { chat ->
+                    chat.send("hello")
+                    checkNotNull(slot.previous())
+                }
+            }
+            detached()
+            move()
+            val hint = host.pairCode()
+            val update = service.reviewAddress(checkNotNull(DesktopLink.parse(hint))) as DesktopAddressReview
+            val refreshed = update.confirm()
+            assertEquals(paired.id,refreshed.id)
+            assertEquals(paired.addresses,refreshed.addresses)
+            assertEquals(1,host.request().getInt("devices"))
+            service.connect(paired.id).use { connection ->
+                val slot = service.resumeSlot(connection)
+                val retained = checkNotNull(slot.previous())
+                assertTrue(original.sameOwner(retained) && original.submissions == retained.submissions)
+                connection.resumeAgent(retained,slot::save).use { restored ->
+                    assertEquals(listOf("hello","answer"),restored.state.value.messages.map { it.text })
+                }
+            }
+            detached()
+            val state = host.request()
+            assertEquals(1,state.getInt("opened"))
+            assertEquals(1,state.getInt("submitted"))
+            assertEquals(0,state.getInt("starts"))
+
+            // 电脑在核对页打开后撤销本机。即使新码仍有效，旧身份应收到 unknown，不能转为新配对。
+            move()
+            val before = memory.state
+            val fresh = host.pairCode()
+            assertTrue(fresh == hint)
+            val blocked = service.reviewAddress(checkNotNull(DesktopLink.parse(fresh))) as DesktopAddressReview
+            assertEquals(0,host.request("remove").getInt("devices"))
+            val failure = runCatching { blocked.confirm() }.exceptionOrNull()
+            assertTrue(failure is PairProblem && failure.message.orEmpty().contains("不再授权"))
+            assertTrue(before == memory.state)
+            assertEquals(0,host.request().getInt("devices"))
+            assertTrue(host.pairCode() == fresh)
         }
     }
 

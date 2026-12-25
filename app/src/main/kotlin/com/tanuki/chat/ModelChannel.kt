@@ -1,6 +1,7 @@
 package com.tanuki.chat
 
 import com.tanuki.web.DshTransport
+import com.tanuki.web.DshModelSelection
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -113,13 +114,19 @@ internal object ModelChannel {
         syncDsh(transport, config, null, remove)
     }
 
-    suspend fun applyDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean) {
+    suspend fun applyDsh(
+        transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean,
+        verify: suspend () -> Unit = {}
+    ): DshModelProjection? {
         require(remove || !session.isNullOrBlank())
-        syncDsh(transport, profile, session, remove)
+        return syncDsh(transport, profile, session, remove, verify)
     }
 
     /** 所有会话共享同一个供应商目录。只改豆芽创建的条目，保留其他会话选择过的模型。 */
-    private suspend fun syncDsh(transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean): Unit =
+    private suspend fun syncDsh(
+        transport: DshTransport, profile: JSONObject, session: String?, remove: Boolean,
+        verify: suspend () -> Unit = {}
+    ): DshModelProjection? =
         channelWrites.withLock {
             val route = "douya-" + profile.getString("id")
             val ref = route.uppercase().replace('-', '_') + "_API_KEY"
@@ -129,6 +136,7 @@ internal object ModelChannel {
                 require(profile.optBoolean("noAuth") || profile.optString("apiKey").isNotBlank())
             }
             val ns = "llm-pi-ai"
+            verify()
             val settings = transport.call("settings/describe", JSONObject()) as JSONObject
             check(settings.getBoolean("writable"))
             val view = settings.getJSONArray("namespaces").objects().single { it.optString("ns") == ns }
@@ -172,6 +180,7 @@ internal object ModelChannel {
             }
             // 跨窗口串行化并校验宿主版本。更新冲突时保留旧凭据，禁止先置空再改写。
             if (ops.length() > 0) {
+                verify()
                 transport.call("settings/mutate", JSONObject().put("ns", ns)
                     .put("expectedRevision", view.getLong("revision")).put("ops", ops))
             }
@@ -181,9 +190,11 @@ internal object ModelChannel {
                 if (refs.getJSONObject(ref).getBoolean("configured")) transport.call("credentials/unset", reference)
             } else {
                 val key = if (profile.optBoolean("noAuth")) "douya-local" else profile.getString("apiKey")
+                verify()
                 transport.call("credentials/set", reference.put("value", key))
-                if (session != null) transport.call("session/selectModel", JSONObject().put("request", JSONObject()
-                    .put("sessionId", session).put("provider", route).put("model", model)))
+                if (session != null) return@withLock transport.selectAndConfirm(session,
+                    DshModelSelection(route, model), verify)
             }
+            null
         }
 }

@@ -20,6 +20,9 @@ import kotlinx.coroutines.withContext
 
 /** 将已校验的单个更新APK交给系统安装器，兼容安装器在Activity启动前的后台预读。 */
 internal object ApkInstallAccess {
+    fun allowed(context: Context): Boolean = android.os.Build.VERSION.SDK_INT < 26 ||
+        runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+
     private const val MIME = "application/vnd.android.package-archive"
     private const val PREFERENCES = "apk-install-read-lease"
     private const val MAX_LIFETIME = 10 * 60_000L

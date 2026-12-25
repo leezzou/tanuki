@@ -25,7 +25,7 @@ import org.json.JSONObject
 /** 依据 DSH Go docs/design/desktop.md 的公开网关 v1 线协议，与 DSH Remote 共用 Noise-Java。 */
 internal class DesktopTunnel private constructor(
     private val socket: Socket, private val secure: RelayNoise,
-    val name: String, private val authorization: ByteArray
+    val name: String, private val authorization: ByteArray, val address: String
 ) : Closeable {
     companion object {
         private val prologue = "dsh-go-gateway/1".toByteArray()
@@ -89,7 +89,7 @@ internal class DesktopTunnel private constructor(
                     pairRequire(reply.number("v") == 1L,"电脑网关版本不兼容")
                     if (reply.has("error")) throw PairProblem(when (reply.text("error")) {
                         "expired" -> "配对码已过期或已使用，请在电脑上刷新"
-                        "unknown" -> "电脑已不再授权本机，请移除记录后重新扫码"
+                        "unknown" -> "电脑已不再授权本机。如需重新配对，请核实后再移除旧记录并重新扫码"
                         "version" -> "电脑网关版本不兼容"
                         else -> "电脑未接受连接，请重新确认配对"
                     })
@@ -103,7 +103,8 @@ internal class DesktopTunnel private constructor(
                     val pong = noise.open(input.packet(128))
                     pairRequire(pong.contentEquals(byteArrayOf(PONG.toByte(),0,0,0,0)),"电脑尚未确认连接")
                     socket.soTimeout = 0
-                    val tunnel = DesktopTunnel(socket,noise,computer,token.toByteArray())
+                    val address = "${destination.address.hostAddress}:${destination.port}"
+                    val tunnel = DesktopTunnel(socket,noise,computer,token.toByteArray(),address)
                     keep = true
                     return tunnel
                 } catch (e: PairProblem) {

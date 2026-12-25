@@ -350,7 +350,9 @@ class _ConversationState extends State<Conversation> {
     _indexHistory(rows, stream, busy);
     final extra = stream.isEmpty ? 0 : 1;
     final starting =
-        chat.has('serviceStarting') && !chat.has('cli') && !chat.has('remote');
+        chat.has('serviceStarting') &&
+        !chat.has('cli') &&
+        !_computerSession(chat);
     final problem = starting ? '' : chat.text('error');
     final contextMarker = chat.text('contextMarker');
     final canRestart =
@@ -370,16 +372,31 @@ class _ConversationState extends State<Conversation> {
       final needsSession = chat.id.isEmpty;
       final ssh = chat.has('sshOnly');
       final online = chat.has('online');
-      final preparing = chat.has('busy') && !online && !ssh;
+      final computer = _computerSession(chat);
+      final preparing = chat.has('busy') && !online && !computer;
+      // 电脑端 DSH 未连接时，手机上的安装状态不能作为恢复入口。
+      final manageFirst =
+          _waitingComputerDsh(chat) && !canRestart && !chat.canRecover;
       final progress = preparing && chat.has('preparingComponents');
       final selectAgent = ssh || _chooseAgentFirst(chat);
-      final setup =
-          !failed &&
+      final terminalFirst =
           needsSession &&
-          !ssh &&
-          !chat.has('remote') &&
-          !_agentReady(chat);
-      if (!failed && !needsSession) {
+          !failed &&
+          !canRestart &&
+          !chat.canRecover &&
+          _hasSshTerminal(chat);
+      final sshScope = chat.text('agentScope');
+      void openTerminal() {
+        if (context.mounted &&
+            ModalRoute.of(context)?.isCurrent == true &&
+            _hasSshTerminal(chat) &&
+            chat.text('agentScope') == sshScope) {
+          widget.open('terminal');
+        }
+      }
+
+      final setup = !failed && needsSession && !computer && !_agentReady(chat);
+      if (!failed && !needsSession && !manageFirst) {
         return LayoutBuilder(
           builder: (context, bounds) {
             final factor = MediaQuery.textScalerOf(context).scale(14) / 14;
@@ -424,9 +441,14 @@ class _ConversationState extends State<Conversation> {
                           : '暂时无法载入对话'
                     : setup
                     ? (progress ? '正在准备本机环境' : '在哪里运行？')
+                    : manageFirst
+                    ? '电脑上的 DSH 尚未连接'
                     : needsSession && _hasSshTerminal(chat)
                     ? '已连接 ${chat.text("host")}'
-                    : needsSession && selectAgent && !ssh
+                    : needsSession &&
+                          selectAgent &&
+                          !computer &&
+                          chat.has('baseReady')
                     ? '基础环境已就绪'
                     : needsSession
                     ? '开始对话'
@@ -484,7 +506,7 @@ class _ConversationState extends State<Conversation> {
                     icon: const Icon(Icons.swap_horiz_rounded),
                     label: const Text('选择 Agent'),
                   ),
-              ] else if (failed || needsSession) ...[
+              ] else if (failed || needsSession || manageFirst) ...[
                 if (failed)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 16),
@@ -506,6 +528,18 @@ class _ConversationState extends State<Conversation> {
                     icon: const Icon(Icons.undo_rounded),
                     label: const Text('取回提问'),
                   )
+                else if (manageFirst)
+                  FilledButton.icon(
+                    onPressed: () => widget.open('hosts'),
+                    icon: const Icon(Icons.dns_outlined),
+                    label: Text(chat.has('relayOnly') ? '返回我的电脑' : '管理连接'),
+                  )
+                else if (terminalFirst)
+                  FilledButton.icon(
+                    onPressed: openTerminal,
+                    icon: const Icon(Icons.terminal_rounded),
+                    label: const Text('电脑终端'),
+                  )
                 else
                   FilledButton.icon(
                     onPressed: chat.has('creating')
@@ -513,7 +547,7 @@ class _ConversationState extends State<Conversation> {
                         : preparing
                         ? () => widget.open('runtime')
                         : () => widget.open(
-                            failed
+                            failed && !_chooseComputerAgent(chat)
                                 ? 'refresh'
                                 : selectAgent
                                 ? 'agents'
@@ -540,29 +574,36 @@ class _ConversationState extends State<Conversation> {
                           : '准备本机环境',
                     ),
                   ),
-                const SizedBox(height: 8),
-                Wrap(
-                  alignment: WrapAlignment.center,
-                  children: [
-                    if (_hasSshTerminal(chat))
-                      TextButton.icon(
-                        onPressed: () => widget.open('terminal'),
-                        icon: const Icon(Icons.terminal_rounded),
-                        label: const Text('电脑终端'),
-                      ),
-                    if (!chat.has('relayOnly') && (!selectAgent || failed))
-                      TextButton.icon(
-                        onPressed: () => widget.open('agents'),
-                        icon: const Icon(Icons.swap_horiz_rounded),
-                        label: const Text('选择 Agent'),
-                      ),
-                    TextButton.icon(
-                      onPressed: () => widget.open('hosts'),
-                      icon: const Icon(Icons.dns_outlined),
-                      label: Text(ssh || chat.has('remote') ? '管理连接' : '连接电脑'),
-                    ),
-                  ],
-                ),
+                if (!manageFirst ||
+                    (chat.has('agentReady') && !chat.has('relayOnly'))) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    children: [
+                      if (!terminalFirst && _hasSshTerminal(chat))
+                        TextButton.icon(
+                          onPressed: openTerminal,
+                          icon: const Icon(Icons.terminal_rounded),
+                          label: const Text('电脑终端'),
+                        ),
+                      if (!chat.has('relayOnly') &&
+                          (terminalFirst || !selectAgent || failed))
+                        TextButton.icon(
+                          onPressed: terminalFirst && chat.has('creating')
+                              ? null
+                              : () => widget.open('agents'),
+                          icon: const Icon(Icons.swap_horiz_rounded),
+                          label: const Text('选择 Agent'),
+                        ),
+                      if (!manageFirst)
+                        TextButton.icon(
+                          onPressed: () => widget.open('hosts'),
+                          icon: const Icon(Icons.dns_outlined),
+                          label: Text(computer ? '管理连接' : '连接电脑'),
+                        ),
+                    ],
+                  ),
+                ],
               ],
             ],
           ),

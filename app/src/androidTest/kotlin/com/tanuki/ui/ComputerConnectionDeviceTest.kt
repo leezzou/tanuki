@@ -52,8 +52,50 @@ class ComputerConnectionDeviceTest {
         remoteStage = stage, remoteCompletedStages = completedStages, remoteFailure = failure,
         remoteAttemptSucceeded = attemptSucceeded, remoteLocalPort = localPort,
         remoteAttemptConfig = attemptConfig, remoteAttemptProfileId = attemptProfileId,
-        remoteCancellableId = cancellableAttemptId
+        remoteCancellableId = cancellableAttemptId, remoteAttemptReceipt = attemptReceipt
     )
+
+    @Test fun visitNeedsVerifiedResultAndDoesNotShareCredentials() {
+        var verified = 0
+        var result = Activity.RESULT_CANCELED
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = object : ActivityResultRegistry() {
+                override fun <I,O> onLaunch(requestCode: Int, contract: ActivityResultContract<I,O>,
+                    input: I, options: ActivityOptionsCompat?) {
+                    val intent = input as Intent
+                    assertEquals(com.tanuki.relay.RelayActivity::class.java.name, intent.component?.className)
+                    assertNull(intent.data)
+                    assertEquals(1, intent.extras?.size())
+                    assertEquals("desktop:fixture", intent.getStringExtra("pairedComputer"))
+                    dispatchResult(requestCode, result, null)
+                }
+            }
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+                val visit = com.tanuki.relay.rememberComputerVisit { verified++ }
+                Button(onClick = { visit("desktop:fixture") }) { Text("打开合成电脑") }
+            }
+        }
+        compose.onNodeWithText("打开合成电脑").performClick()
+        compose.runOnIdle { assertEquals(0, verified); result = Activity.RESULT_OK }
+        compose.onNodeWithText("打开合成电脑").performClick()
+        compose.runOnIdle { assertEquals(1, verified) }
+    }
+
+    @Test fun addressCardExplainsFingerprintBeforeManualCommands() {
+        compose.setContent {
+            TanukiDesignTheme {
+                Column { HostKeyHelp(addressCard = true) }
+            }
+        }
+        compose.onNodeWithText("请在电脑二维码下方找到 SHA256，逐字核对上面的完整指纹。").assertIsDisplayed()
+        compose.onNodeWithText(HOST_KEY_COMMAND).assertDoesNotExist()
+        compose.onNodeWithText("电脑没有显示指纹？").performClick()
+        compose.onNodeWithText(HOST_KEY_COMMAND).assertIsDisplayed()
+        compose.onNodeWithText("查看 Windows 命令").performClick()
+        compose.onNodeWithText("Get-ChildItem", substring = true).assertIsDisplayed()
+    }
 
     @Test fun replacingPrivateKeyCannotReusePreviousFileOrPassphrase() {
         // 选择器只返回测试创建的临时文本文件。截取表单提交，不发起连接。
@@ -123,6 +165,82 @@ class ComputerConnectionDeviceTest {
             assertEquals(3,attempts.size)
         } finally {
             file.delete()
+        }
+    }
+
+    @Test fun changedKeyNeedsExplicitReviewAndThenFreshTrust() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val key = KeyGenerator.getInstance("AES").apply { init(128) }.generateKey()
+        val storage = RemoteHostStorage(Memory(), Memory(), AesGcmSecretVault(key, Memory()))
+        val old = HostKeyFingerprint.of(byteArrayOf(1))
+        val current = HostKeyFingerprint.of(byteArrayOf(2))
+        val other = HostKeyFingerprint.of(byteArrayOf(3))
+        storage.trustFingerprint("b.example", 2222, old)
+        storage.trustFingerprint("b.example", 22, other)
+        storage.trustFingerprint("a.example", 2222, other)
+        val opens = AtomicInteger()
+        val probes = AtomicInteger()
+        val transport = object : SshTransport {
+            override suspend fun probeHostKey(config: RemoteHostConfig): HostKeyProbe {
+                probes.incrementAndGet()
+                return HostKeyProbe(current)
+            }
+            override suspend fun open(config: RemoteHostConfig, expectedFingerprint: String): SshTunnel {
+                opens.incrementAndGet()
+                check(expectedFingerprint == old)
+                throw RemoteHostKeyChangedException(current)
+            }
+        }
+        val controller = RemoteHostController(storage, transport, scope, RemoteHostMachine())
+        val c = TanukiUiCallbacks(
+            command = {}, install = {}, checkUpdates = {}, importFiles = {},
+            measureStorage = {}, showNotices = {}, updateWebView = {}, webViewSettings = {},
+            appSettings = {}, notifications = {}, connectRemoteHost = controller::connect,
+            confirmRemoteAttempt = controller::confirmAttempt, cancelRemoteAttempt = controller::cancelAttempt,
+            forgetChangedHostKey = controller::forgetChangedHostKey
+        )
+        fun click(label: String) {
+            compose.onNodeWithText(label).performScrollTo().assertIsEnabled().performClick()
+        }
+        try {
+            compose.setContent {
+                val state by controller.ui.collectAsState()
+                TanukiDesignTheme {
+                    ComputerDialog("fixture@b.example:2222", state.render(), c, {}, { error("不能自动切换") })
+                }
+            }
+            compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+                .performScrollTo().performTextReplacement("synthetic")
+            click("连接")
+            compose.waitUntil(5_000) { controller.ui.value.failure?.changedKey != null }
+            compose.onNodeWithText("重新连接").assertDoesNotExist()
+            click("核对电脑身份")
+            compose.onNodeWithText("b.example:2222").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(old).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(current).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("仅忘记旧指纹").assertIsNotEnabled()
+            compose.onNode(isToggleable()).performScrollTo().assertIsOff().performClick()
+            click("暂不处理")
+            assertEquals(old, storage.knownFingerprint("b.example", 2222))
+            click("核对电脑身份")
+            compose.onNodeWithText("仅忘记旧指纹").assertIsNotEnabled()
+            compose.onNode(isToggleable()).performScrollTo().assertIsOff().performClick()
+            click("仅忘记旧指纹")
+            compose.waitUntil(5_000) { !controller.ui.value.busy && controller.ui.value.failure == null }
+            assertNull(storage.knownFingerprint("b.example", 2222))
+            assertEquals(other, storage.knownFingerprint("b.example", 22))
+            assertEquals(other, storage.knownFingerprint("a.example", 2222))
+            assertEquals(1, opens.get())
+            assertEquals(0, probes.get())
+            click("连接")
+            compose.waitUntil(5_000) { controller.ui.value.pendingFingerprint == current }
+            compose.onNodeWithText("信任并连接").assertIsNotEnabled()
+            assertEquals(1, opens.get())
+            assertEquals(1, probes.get())
+            assertNull(storage.knownFingerprint("b.example", 2222))
+        } finally {
+            controller.close()
+            scope.cancel()
         }
     }
 

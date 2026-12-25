@@ -22,6 +22,9 @@ internal object ProjectFiles {
     external fun identity(fd: Int): LongArray?
     external fun read(fd: Int): ByteArray?
     external fun list(fd: Int): ByteArray?
+    // 仅供本机用户导入自定义脚本，工具调用不走这两个接口。
+    external fun userScriptList(parent: Int): ByteArray?
+    external fun userScriptRead(parent: Int, name: ByteArray): ByteArray?
     external fun stage(base: Int, scratch: ByteArray, data: ByteArray): Int
     external fun receipt(base: Int, scratch: ByteArray, encrypted: ByteArray): Int
     external fun finishReceipt(base: Int, scratch: ByteArray, receipt: Int)

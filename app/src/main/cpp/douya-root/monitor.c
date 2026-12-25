@@ -131,7 +131,7 @@ static int monitor(int control,int signals,pid_t leader) {
 }
 
 // 与 Kotlin 的 RuntimeLock 使用同一份、位于映射之外的字节锁。即使宿主进程崩溃，
-// 后续实例也必须等待其他后端的孤儿进程和挂载清理完成。0 是免 Root，1/2 是两种特权模式。
+// 后续实例也必须等待其他后端的孤儿进程和挂载清理完成。0 是免 Root，正数为各特权后端的固定锁位。
 static int hold_lease(struct paths *p, int mode) {
     int fd=openat(p->base_fd,".runtime.lock",O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
     struct stat st;
@@ -139,10 +139,19 @@ static int hold_lease(struct paths *p, int mode) {
         st.st_uid!=p->uid || st.st_nlink!=1) return -1;
     struct flock lock={.l_type=F_RDLCK,.l_whence=SEEK_SET,.l_start=mode,.l_len=1};
     if (fcntl(fd,F_SETLK,&lock)<0) return -1;
-    for (int i=0;i<3;i++) {
-        if (mode==i) continue;
-        struct flock other={.l_type=F_WRLCK,.l_whence=SEEK_SET,.l_start=i,.l_len=1};
+    if (mode <= 0) return -1;
+    // 同时检查左侧和右侧到文件末尾。增加后端不需要修改现有装载器的常量。
+    for (int side=0;side<2;side++) {
+        struct flock other={.l_type=F_WRLCK,.l_whence=SEEK_SET,
+            .l_start=side ? (off_t)mode+1 : 0,.l_len=side ? 0 : mode};
         if (fcntl(fd,F_GETLK,&other)<0 || other.l_type!=F_UNLCK) return -1;
+    }
+    // 宿主失联时独立核对监护标记。只允许空文件或已确认仅剩共享 IPC 的状态。
+    if (fstat(fd,&st)<0) return -1;
+    if (st.st_size != 0) {
+        uint32_t tags[6];
+        if (st.st_size != (off_t)sizeof(tags) || pread(fd,tags,sizeof(tags),0) != (ssize_t)sizeof(tags) ||
+            tags[0] || tags[1] || tags[2] || tags[3] || tags[4] != ~tags[5]) return -1;
     }
     return fd;
 }

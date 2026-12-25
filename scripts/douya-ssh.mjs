@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// 豆芽 SSH 地址卡。只在本机生成二维码，不启动服务，不连接网络，不读取 SSH 文件。
+// 豆芽 SSH 地址卡。只在本机生成二维码，不启动服务、不联网、不读取用户 SSH 配置或私钥。
+import {createHash} from 'node:crypto';
+import {constants} from 'node:fs';
+import {lstat, open} from 'node:fs/promises';
 import {networkInterfaces, userInfo} from 'node:os';
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
 
-const usage = 'node douya-ssh.mjs [--host 192.168.1.8] [--port 22] [--user alice]';
+const usage = 'node douya-ssh.mjs [--host 192.168.1.8] [--port 22] [--user alice] [--address-only]';
 class Hint extends Error {}
 
 function options(args) {
@@ -78,14 +81,81 @@ export function terminalCode(link) {
   return rows;
 }
 
+// 仅读取操作系统公开的主机公钥。单独显示 SHA256，二维码和连接参数均不携带指纹。
+function publicDigest(kind, line) {
+  const fields=/^([a-z0-9-]+)[ \t]+([A-Za-z0-9+/]+={0,2})(?:[ \t]+[^\r\n]*)?\r?\n?$/.exec(line);
+  if (!fields) return;
+  const [,algorithm,encoded]=fields;
+  const blob=Buffer.from(encoded,'base64');
+  if (blob.toString('base64')!==encoded) return;
+  let pos=0;
+  function next() {
+    if (pos+4>blob.length) return;
+    const size=blob.readUInt32BE(pos);
+    pos+=4;
+    if (!size || pos+size>blob.length) return;
+    const item=blob.subarray(pos,pos+size);
+    pos+=size;
+    return item;
+  }
+  const type=next();
+  if (!type?.equals(Buffer.from(algorithm))) return;
+  if (kind==='ed25519' && algorithm==='ssh-ed25519') {
+    if (next()?.length!==32) return;
+  } else if (kind==='rsa' && algorithm==='ssh-rsa') {
+    const exponent=next(),modulus=next();
+    if (!exponent || !modulus || exponent.length>8 || modulus.length<128) return;
+  } else if (kind==='ecdsa' && /^ecdsa-sha2-nistp(256|384|521)$/.test(algorithm)) {
+    const curve=algorithm.slice(11);
+    if (!next()?.equals(Buffer.from(curve))) return;
+    const point=next();
+    if (!point || point[0]!==4 || point.length!==1+2*Math.ceil(Number(curve.slice(5))/8)) return;
+  } else return;
+  if (pos!==blob.length) return;
+  return 'SHA256:'+createHash('sha256').update(blob).digest('base64').replace(/=+$/,'');
+}
+
+export async function hostPublicFingerprints(platform, files, shared) {
+  let dir='/etc/ssh/';
+  if (platform==='win32') {
+    // Windows 禁止通过环境变量将本地检查重定向到共享文件夹。
+    if (typeof shared!=='string' || !/^[A-Za-z]:\\ProgramData$/i.test(shared)) return [];
+    dir=shared+'\\ssh\\';
+  } else if (!['linux','darwin','freebsd','openbsd'].includes(platform)) return [];
+  if (!files) return [];
+  const out=[];
+  for (const kind of ['ed25519','ecdsa','rsa']) {
+    const path=dir+'ssh_host_'+kind+'_key.pub';
+    let file;
+    try {
+      const before=await files.lstat(path);
+      if (!before.isFile() || before.size<1 || before.size>8192) continue;
+      file=await files.open(path,constants.O_RDONLY | (constants.O_NOFOLLOW??0) | (constants.O_NONBLOCK??0));
+      const after=await file.stat();
+      if (!after.isFile() || after.dev!==before.dev || after.ino!==before.ino || after.size!==before.size) continue;
+      const buffer=Buffer.alloc(before.size+1);
+      const {bytesRead}=await file.read(buffer,0,buffer.length,0);
+      if (bytesRead!==before.size) continue;
+      const digest=publicDigest(kind,buffer.toString('utf8',0,bytesRead));
+      if (digest) out.push(kind.toUpperCase()+'  '+digest);
+    } catch {
+      // 无权限、非默认目录或服务未开启时保留手动核对入口，不尝试提权。
+    } finally {
+      try { await file?.close(); } catch {}
+    }
+  }
+  return out;
+}
+
 export async function run(args, system) {
   const {write, columns, color, platform} = system;
   if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
-    write(usage + '\n请先在电脑开启 SSH。只生成地址，不检查连通性或更改系统设置。\n');
+    write(usage + '\n请先在电脑开启 SSH。交互终端会尝试显示默认端口的主机公钥指纹。\n只生成地址可加 --address-only。不会检查连通性或更改系统设置。\n');
     return 0;
   }
   try {
-    const link = await connectionLink(args, system);
+    const only=args.includes('--address-only');
+    const link = await connectionLink(only ? args.filter(x=>x!=='--address-only') : args, system);
     const rows = terminalCode(link);
     write('豆芽 → 连接电脑 → 扫码连接电脑\n');
     if (columns && columns <= rows[0].length) {
@@ -94,6 +164,15 @@ export async function run(args, system) {
       for (const row of rows) write((color ? '\x1b[30;107m' + row + '\x1b[0m' : row) + '\n');
     }
     write(link + '\n请确认手机与电脑在同一局域网，SSH 已开启。首次连接请核对主机指纹。\n');
+    if (system.interactive && !only && link.endsWith(':22')) {
+      const list=await hostPublicFingerprints(platform,system.files,system.shared);
+      if (list.length) {
+        write('本机 SSH 公钥指纹，请核对手机显示的完整 SHA256 与其中一条完全一致。\n');
+        for (const entry of list) write(entry+'\n');
+      } else {
+        write('未找到标准主机公钥，请按手机提示手动核对指纹。\n');
+      }
+    }
     if (platform === 'win32') write('Windows 请使用账户密码或 SSH 私钥，不能用 Windows Hello PIN。\n');
     return 0;
   } catch (error) {
@@ -969,6 +1048,9 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     write: text => process.stdout.write(text),
     columns: process.stdout.columns,
     color: process.stdout.isTTY,
+    interactive: Boolean(process.stdout.isTTY),
+    files: {lstat,open},
+    shared: process.platform==='win32' ? process.env.ProgramData : undefined,
     platform: process.platform
   });
 }

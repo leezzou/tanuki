@@ -3,6 +3,15 @@ part of 'main.dart';
 Future<void> showAccounts(BuildContext context, ChatModel chat) =>
     _pushHub(context, _Accounts(chat));
 
+// 空的本机会话也带有 DSH 占位名称。安装或缓存的版本号不能代替用户选择。
+bool _idleModelSelection(ChatModel chat) =>
+    chat.id.isEmpty &&
+    !chat.has('cli') &&
+    !chat.has('remote') &&
+    !chat.has('relayOnly') &&
+    !chat.has('sshOnly') &&
+    !chat.has('online');
+
 // 编辑渠道、按 Agent 分配和当前会话选模共用相同的自定义端点限制。
 bool _supportsEndpoint(String program, Object? provider, String base) =>
     base.isEmpty ||
@@ -19,6 +28,21 @@ const _channelNames = <String, String>{
   'groq': 'Groq',
   'mistral': 'Mistral',
 };
+
+// 普通 SSH 只提供电脑端 CLI。连接手机引擎或电脑 DSH 后才有可切换的主机模型。
+bool _computerSession(ChatModel chat) =>
+    chat.has('remote') || chat.has('sshOnly') || chat.has('relayOnly');
+
+bool _chooseComputerAgent(ChatModel chat) =>
+    chat.has('sshOnly') && !chat.has('cli') && !chat.has('relayOnly');
+
+bool _waitingComputerDsh(ChatModel chat) =>
+    _computerSession(chat) &&
+    !chat.has('sshOnly') &&
+    !chat.has('cli') &&
+    !chat.has('online');
+
+enum _ComputerModelAction { terminal, agent, hosts }
 
 enum _AccountView {
   signIn('账号登录'),
@@ -52,7 +76,7 @@ Future<bool> _saveVisibility(
   'profileId': row['id'],
   'access': values,
   'scope': scope,
-  'revision': row['revision'],
+  'revision': row['editRevision'] ?? row['revision'],
 });
 
 class _Accounts extends StatefulWidget {
@@ -80,7 +104,7 @@ class _AccountsState extends State<_Accounts> {
     _view = widget.initial;
     _channelRevision = chat.number('channelRevision');
     chat.addListener(_onChannelApplied);
-    _load();
+    _load(checkLinkedAccount: true);
   }
 
   // 连接恢复早于设置落盘。收到新回执才更新已打开的列表，不轮询或重置用户所在的页签。
@@ -97,7 +121,7 @@ class _AccountsState extends State<_Accounts> {
     super.dispose();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool checkLinkedAccount = false}) async {
     final request = ++_request;
     try {
       final result = Wire.from(await chat.query('hubProfiles') as Map);
@@ -121,6 +145,30 @@ class _AccountsState extends State<_Accounts> {
           }
           error = null;
         });
+      // 手机渠道先可用。只在进入本页且已连接本机 DSH 时补入它的账号目录。
+      if (checkLinkedAccount &&
+          mounted &&
+          request == _request &&
+          !chat.has('remote') &&
+          result['refreshDshAccount'] == true) {
+        try {
+          final linked = await chat.query('hubAccountState');
+          if (mounted &&
+              request == _request &&
+              !working &&
+              !chat.has('remote') &&
+              linked is Map &&
+              const {
+                'ready',
+                'pending',
+                'signedIn',
+              }.contains(linked['status'])) {
+            await _load();
+          }
+        } on PlatformException {
+          // 连接或会话变化只影响这次补充查询，保留本机可用渠道。
+        }
+      }
     } on PlatformException {
       if (mounted && request == _request)
         setState(() => error = '读取失败，请解锁设备后重试');
@@ -141,10 +189,11 @@ class _AccountsState extends State<_Accounts> {
     }
   }
 
-  Future<void> _chooseModel() async {
+  Future<void> _chooseModel({bool forDsh = false}) async {
     await showModelPicker(
       context,
       chat,
+      forDsh: forDsh,
       onAccounts: (view) {
         if (mounted) setState(() => _view = view);
       },
@@ -197,9 +246,19 @@ class _AccountsState extends State<_Accounts> {
     final remove = method == 'hubDelete';
     final sync = method == 'hubApplyDsh';
     final source = chat.id;
+    final origin = _pickerOrigin(chat);
+    final scope = chat.text('agentScope');
+    final pin = sync
+        ? _dshSelection(row, scope, _choiceFor(row, 'DSH'))
+        : _channelEdit(row, scope);
+    if (pin == null) {
+      chat.message('渠道已变更，请重新选择模型');
+      return;
+    }
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(
           remove
               ? '删除渠道？'
@@ -211,7 +270,7 @@ class _AccountsState extends State<_Accounts> {
           remove
               ? '删除后使用此渠道的对话需要重新选择模型。'
               : sync
-              ? '将「${row['name']}」的地址、模型${row['noAuth'] == true ? '' : '和凭据'}写入本机 DSH，并在${source.isEmpty ? '新对话' : '当前对话'}中使用。'
+              ? '将「${row['name']}」的地址、模型 ${pin['model']}${row['noAuth'] == true ? '' : ' 和凭据'}写入本机 DSH，并在${source.isEmpty ? '新对话' : '当前对话'}中使用。'
               : '移除这条渠道${row['noAuth'] == true ? '' : '及关联凭据'}。可在豆芽中继续使用。',
         ),
         actions: [
@@ -236,14 +295,25 @@ class _AccountsState extends State<_Accounts> {
     setState(() => working = true);
     try {
       if (sync) {
-        if (chat.id != source ||
+        if (_pickerOrigin(chat) != origin ||
             !chat.has('online') ||
             chat.has('remote') ||
             chat.has('cli'))
           return;
-        if (!await _openFirstSession(chat) || !mounted) return;
+        if (!await _openFirstSession(chat) ||
+            !mounted ||
+            scope != chat.text('agentScope'))
+          return;
       }
-      final ok = await chat.tryAction(method, {'profileId': row['id']});
+      if (!sync &&
+          (_pickerOrigin(chat) != origin ||
+              chat.has('remote') ||
+              chat.has('sshOnly') ||
+              chat.has('relayOnly'))) {
+        chat.message('主机或会话已变化，请重新核对渠道');
+        return;
+      }
+      final ok = await chat.tryAction(method, pin);
       if (!mounted) return;
       await _load();
       if (ok && mounted)
@@ -264,7 +334,7 @@ class _AccountsState extends State<_Accounts> {
     listenable: chat,
     builder: (context, _) {
       final rows = records(data?['profiles']);
-      final remote = chat.has('remote');
+      final remote = _computerSession(chat);
       final online = chat.has('online') && !remote;
       final views = [
         if (!remote) _AccountView.signIn,
@@ -277,8 +347,10 @@ class _AccountsState extends State<_Accounts> {
       final view = views.contains(_view) ? _view! : fallback;
       final enabled = data != null && !working;
       final theme = Theme.of(context);
-      final current = chat.text('currentModel');
-      final target = !chat.has('cli') && !remote && !_dshInstalled(chat)
+      final idle = _idleModelSelection(chat);
+      final ssh = _chooseComputerAgent(chat);
+      final current = idle || ssh ? '' : chat.text('currentModel');
+      final target = idle
           ? '按 Agent 分配'
           : chat.text('agent').isEmpty
           ? 'DSH'
@@ -291,7 +363,7 @@ class _AccountsState extends State<_Accounts> {
             backgroundColor: Colors.transparent,
             centerTitle: true,
             actions: [
-              if (rows.isNotEmpty)
+              if (!remote && rows.isNotEmpty)
                 IconButton(
                   tooltip: '渠道关联图',
                   icon: const Icon(Icons.hub_outlined),
@@ -347,12 +419,14 @@ class _AccountsState extends State<_Accounts> {
                   _HubGroup('', [
                     _HubRow(
                       Icons.tune_rounded,
-                      '切换模型',
+                      ssh ? '选择电脑助手' : '切换模型',
                       _chooseModel,
                       detail: [
-                        target,
+                        if (!ssh) target,
                         _hostLabel(chat),
-                        if (chat.text('modelStatus').isNotEmpty)
+                        if (!idle &&
+                            !ssh &&
+                            chat.text('modelStatus').isNotEmpty)
                           chat.text('modelStatus')
                         else if (current.isNotEmpty)
                           _modelLabel(current),
@@ -371,13 +445,33 @@ class _AccountsState extends State<_Accounts> {
                   if (remote)
                     const Padding(
                       padding: EdgeInsets.only(bottom: 16),
-                      child: Text('本机渠道不会传给远程主机。'),
+                      child: Text('以下渠道保存在手机上，电脑使用自己的账号和模型。'),
                     ),
                   if (error != null)
                     _HubRow(Icons.refresh_rounded, error!, _load)
                   else if (data == null)
                     const Center(child: CircularProgressIndicator())
-                  else if (!remote || rows.isNotEmpty) ...[
+                  else if (remote) ...[
+                    if (rows.isNotEmpty)
+                      _HubGroup('手机渠道', [
+                        for (final row in rows)
+                          _HubRow(
+                            row['account'] == true
+                                ? Icons.account_circle_outlined
+                                : Icons.key_outlined,
+                            row['name'] as String,
+                            working ||
+                                    row['account'] == true ||
+                                    row['linked'] == true
+                                ? null
+                                : () => _edit(row),
+                            detail:
+                                row['account'] == true || row['linked'] == true
+                                ? '切回手机后管理'
+                                : '编辑手机渠道',
+                          ),
+                      ]),
+                  ] else ...[
                     _ViewSwitch(
                       views.map((v) => v.label).toList(),
                       views.indexOf(view),
@@ -389,7 +483,7 @@ class _AccountsState extends State<_Accounts> {
                         data!,
                         _load,
                         (agent) => _edit(null, agent),
-                        _chooseModel,
+                        () => _chooseModel(forDsh: true),
                         () => setState(() => _view = _AccountView.channels),
                       )
                     else if (view == _AccountView.channels && rows.isEmpty)
@@ -536,6 +630,7 @@ class _AccountsState extends State<_Accounts> {
                               context,
                               chat,
                               profileId: row['id'] as String,
+                              forDsh: !chat.has('cli'),
                             );
                             if (mounted) await _load();
                           },
@@ -680,11 +775,11 @@ class _ProfileEditorState extends State<_ProfileEditor>
       widget.target == null &&
       _dshInstalled(widget.chat) &&
       !widget.chat.has('cli') &&
-      !widget.chat.has('remote') &&
+      !_computerSession(widget.chat) &&
       widget.profile?['linked'] == true;
   bool get canDsh =>
       (_dshInstalled(widget.chat) || widget.profile?['linked'] == true) &&
-      !widget.chat.has('remote') &&
+      !_computerSession(widget.chat) &&
       !widget.chat.has('cli') &&
       (widget.profile == null || _canChoose(widget.profile!, 'DSH'));
   bool get _creating => widget.profile == null;
@@ -828,7 +923,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
       'profile': {
         if (widget.profile != null) ...{
           'id': widget.profile!['id'],
-          if (!discover) 'revision': widget.profile!['revision'],
+          if (!discover)
+            'revision':
+                widget.profile!['editRevision'] ?? widget.profile!['revision'],
         },
         if (!discover && _creating) ...{
           'visible': [..._granted, if (canDsh && useDsh) 'DSH'],
@@ -897,7 +994,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         } else {
           chat.confirmed(
             !canDsh || !useDsh
-                ? '渠道已保存'
+                ? (_computerSession(chat) ? '渠道已保存到手机' : '渠道已保存')
                 : chat.has('online') && chat.id.isNotEmpty
                 ? '已应用到本机 DSH'
                 : '已保存，首次连接本机 DSH 时自动应用',
@@ -1314,7 +1411,10 @@ class _ProfileEditorState extends State<_ProfileEditor>
   Widget _sharing() {
     final linked = widget.profile?['linked'] == true;
     final theme = Theme.of(context);
-    return _group(_creating ? '允许使用的助手' : '默认使用此渠道', [
+    final title = _computerSession(widget.chat)
+        ? (_creating ? '允许使用的手机助手' : '手机助手默认渠道')
+        : (_creating ? '允许使用的助手' : '默认使用此渠道');
+    return _group(title, [
       if (widget.target == 'ANTIGRAVITY')
         const Text('保存后，在渠道的可见范围中单独开放 Antigravity。'),
       if (canDsh) ...[
@@ -1504,13 +1604,59 @@ class _ProfileEditorState extends State<_ProfileEditor>
   }
 }
 
+// 删除和解除关联只能操作打开对话框时的记录。
+Wire? _channelEdit(Wire row, String scope) {
+  final id = row['id'];
+  final version = row['editRevision'] ?? row['revision'];
+  if (scope.isEmpty ||
+      id is! String ||
+      id.isEmpty ||
+      version is! String ||
+      version.isEmpty)
+    return null;
+  return {'profileId': id, 'scope': scope, 'revision': version};
+}
+
+// 始终传用户看到的模型和授权版本。editRevision 只用于修改表单，不可代替授权。
+Wire? _dshSelection(Wire row, String scope, String model, {bool host = false}) {
+  final id = row[host ? 'profileId' : 'id'];
+  final version = row['revision'];
+  if (scope.isEmpty ||
+      id is! String ||
+      id.isEmpty ||
+      version is! String ||
+      version.isEmpty ||
+      model.isEmpty)
+    return null;
+  return {'scope': scope, 'profileId': id, 'revision': version, 'model': model};
+}
+
+// 在点击时固定使用对象，不能等到弹窗首帧再读。安装完成并不改变用户选择。
+Record _pickerOrigin(ChatModel chat) => (
+  session: chat.id,
+  program: chat.text('program'),
+  scope: chat.text('agentScope'),
+  host: chat.text('host'),
+  cli: chat.has('cli'),
+  remote: chat.has('remote'),
+  relay: chat.has('relayOnly'),
+  ssh: chat.has('sshOnly'),
+  online: !chat.has('cli') && chat.has('online'),
+);
+
 Future<void> showModelPicker(
   BuildContext context,
   ChatModel chat, {
   String? profileId,
+  bool forDsh = false,
   ValueChanged<_AccountView>? onAccounts,
 }) async {
-  final destination = await showModalBottomSheet<_AccountView>(
+  if (_chooseComputerAgent(chat)) {
+    await chooseAgent(context, chat);
+    return;
+  }
+  final origin = _pickerOrigin(chat);
+  final destination = await showModalBottomSheet<Object>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
@@ -1519,10 +1665,24 @@ Future<void> showModelPicker(
     sheetAnimationStyle: panelMotion(context),
     builder: (ctx) => ConstrainedBox(
       constraints: BoxConstraints(maxHeight: _modelPanelHeight(ctx)),
-      child: _ModelPicker(chat, profileId),
+      child: _ModelPicker(chat, profileId, forDsh, origin),
     ),
   );
-  if (destination == null || !context.mounted || chat.has('remote')) return;
+  if (destination == null || !context.mounted || origin != _pickerOrigin(chat))
+    return;
+  // 先收起模型面板再跳转。旧连接的回调不能打开新主机的终端。
+  if (_computerSession(chat)) {
+    if (destination == _ComputerModelAction.terminal && _hasSshTerminal(chat)) {
+      _computerTerminal(context, chat);
+    } else if (destination == _ComputerModelAction.agent &&
+        !chat.has('relayOnly')) {
+      await chooseAgent(context, chat);
+    } else if (destination == _ComputerModelAction.hosts) {
+      await chat.action('hosts');
+    }
+    return;
+  }
+  if (destination is! _AccountView) return;
   if (onAccounts != null) {
     onAccounts(destination);
   } else {
@@ -1541,7 +1701,9 @@ bool _modelMatches(String id, String filter) =>
     _modelLabel(id).toLowerCase().contains(filter);
 
 class _ModelPicker extends StatefulWidget {
-  const _ModelPicker(this.chat, this.profileId);
+  const _ModelPicker(this.chat, this.profileId, this.forDsh, this.origin);
+  final Record origin;
+  final bool forDsh;
   final String? profileId;
   final ChatModel chat;
   @override
@@ -1558,20 +1720,40 @@ class _ModelPickerState extends State<_ModelPicker> {
   String query = '';
   int _request = 0;
   bool get cli => chat.has('cli');
-  bool get remote => chat.has('remote');
+  bool get remote => _computerSession(chat);
   bool get online => chat.has('online');
-  bool get independent => !cli && !remote && !_dshInstalled(chat);
+  late bool _forDsh = widget.forDsh;
+  bool get independent => !_forDsh && _idleModelSelection(chat);
+
+  bool get _changed => _pickerOrigin(chat) != widget.origin;
+
+  void _leaveFor(_ComputerModelAction action) {
+    if (!mounted || _changed || ModalRoute.of(context)?.isCurrent != true)
+      return;
+    Navigator.pop(context, action);
+  }
+
+  Future<void> _chooseDsh() async {
+    if (loading || working || _changed || !independent || !_dshInstalled(chat))
+      return;
+    _forDsh = true;
+    query = '';
+    await _load();
+  }
 
   List<String> _clients(Wire row) {
     final compatible = (data?['compatible'] as Map?)?[row['provider']];
     if (compatible is! List ||
         row['shared'] != true ||
+        row['visible'] is! List ||
+        row['account'] == true && row['signedIn'] != true ||
         row['provider'] == 'deepseek-account')
       return [];
     return compatible
         .whereType<String>()
         .where(
           (id) =>
+              _agentPrograms.any((entry) => entry.$1 == id) &&
               (id != 'ANTIGRAVITY' || data?['managedAntigravity'] == true) &&
               _canChoose(row, id),
         )
@@ -1584,9 +1766,9 @@ class _ModelPickerState extends State<_ModelPicker> {
 
   // 用户主动调整当前账号的授权范围。选择更多模型并不意味着切换本轮模型。
   Future<void> _editModels(Wire row) async {
-    if (working || remote || loading) return;
+    if (working || remote || loading || _changed) return;
     final scope = chat.text('agentScope');
-    final entry = (chat.id, chat.text('program'), scope, _request);
+    final request = _request;
     final ids =
         (data?['accessClients'] as List?)?.whereType<String>() ??
         const <String>[];
@@ -1597,13 +1779,8 @@ class _ModelPickerState extends State<_ModelPicker> {
       if (!mounted ||
           values == null ||
           remote ||
-          entry !=
-              (
-                chat.id,
-                chat.text('program'),
-                chat.text('agentScope'),
-                _request,
-              ))
+          _changed ||
+          request != _request)
         return;
       final saved = await _saveVisibility(chat, scope, row, values);
       if (!mounted || remote || chat.text('agentScope') != scope) return;
@@ -1616,11 +1793,19 @@ class _ModelPickerState extends State<_ModelPicker> {
 
   Future<void> _assign(Wire row) async {
     final scope = chat.text('agentScope');
-    final source = chat.id;
+    if (_changed ||
+        !independent ||
+        scope.isEmpty ||
+        row['revision'] is! String ||
+        (row['revision'] as String).isEmpty) {
+      chat.message('渠道已变更，请刷新后重试');
+      return;
+    }
     final model = row['model'] as String;
     final clients = _clients(
       row,
-    ).where((id) => _scopeModels(row, id).contains(model));
+    ).where((id) => _scopeModels(row, id).contains(model)).toSet();
+    if (clients.isEmpty) return;
     final name = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -1644,6 +1829,7 @@ class _ModelPickerState extends State<_ModelPicker> {
               ListTile(
                 leading: _AgentMark(id),
                 title: Text(title),
+                subtitle: const Text('设为新对话默认模型'),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => Navigator.pop(ctx, id),
               ),
@@ -1653,8 +1839,8 @@ class _ModelPickerState extends State<_ModelPicker> {
     if (!mounted ||
         name == null ||
         !independent ||
-        chat.id != source ||
-        scope != chat.text('agentScope'))
+        _changed ||
+        !clients.contains(name))
       return;
     setState(() => working = true);
     final ok = await chat.tryAction('hubBindAgent', {
@@ -1668,7 +1854,9 @@ class _ModelPickerState extends State<_ModelPicker> {
     setState(() => working = false);
     if (ok) {
       Navigator.pop(context);
-      chat.confirmed('${_sourceName(name)} 将使用 ${_channelLabel(row, model)}');
+      chat.confirmed(
+        '${_sourceName(name)} 新对话将使用 ${_channelLabel(row, model)}',
+      );
     }
   }
 
@@ -1679,26 +1867,10 @@ class _ModelPickerState extends State<_ModelPicker> {
   }
 
   Future<void> _load({bool refreshAccounts = false}) async {
+    if (_changed) return;
     final request = ++_request;
-    final source = (
-      chat.id,
-      cli,
-      remote,
-      chat.text('program'),
-      chat.text('agentScope'),
-    );
     final program = cli ? chat.text('program') : 'DSH';
-    bool active() =>
-        mounted &&
-        request == _request &&
-        source ==
-            (
-              chat.id,
-              cli,
-              remote,
-              chat.text('program'),
-              chat.text('agentScope'),
-            );
+    bool active() => mounted && request == _request && !_changed;
     setState(() {
       loading = true;
       catalog = [];
@@ -1757,6 +1929,13 @@ class _ModelPickerState extends State<_ModelPicker> {
       }
       // 其他渠道可立即选择。账号模型以这次获取的列表为准，不显示宿主上次登记的目录。
       final saved = records(channels['profiles']);
+      if (independent) {
+        setState(() {
+          data = {...channels, 'hasProfiles': saved.isNotEmpty};
+          problem = accountIssue;
+        });
+        return;
+      }
       final requested = saved
           .where((row) {
             if (program == 'ANTIGRAVITY' &&
@@ -1773,13 +1952,6 @@ class _ModelPickerState extends State<_ModelPicker> {
           })
           .map((row) => row['id'])
           .toSet();
-      if (independent) {
-        setState(() {
-          data = {...channels, 'hasProfiles': saved.isNotEmpty};
-          problem = accountIssue;
-        });
-        return;
-      }
       List<Wire> plans = [];
       var other = saved.where((row) => !_isPlan(row)).toList();
       void publish() {
@@ -1858,7 +2030,6 @@ class _ModelPickerState extends State<_ModelPicker> {
 
   bool _compatible(Wire row) {
     final program = cli ? chat.text('program') : 'DSH';
-    if (widget.profileId != null && widget.profileId != row['id']) return false;
     if (independent) return _clients(row).isNotEmpty;
     if (program == 'ANTIGRAVITY' && data?['managedAntigravity'] != true)
       return false;
@@ -1884,12 +2055,13 @@ class _ModelPickerState extends State<_ModelPicker> {
   }
 
   Future<void> _more(Wire row) async {
-    if (working) return;
+    if (working || _changed) return;
     final source = chat.id;
     final ticket = chat.modelTicket;
     final scope = chat.text('agentScope');
     bool current() =>
         mounted &&
+        !_changed &&
         chat.id == source &&
         chat.modelTicket == ticket &&
         scope == chat.text('agentScope') &&
@@ -1908,7 +2080,8 @@ class _ModelPickerState extends State<_ModelPicker> {
           (await chat.query('hubSavedModels', {
                     'profileId': row['id'],
                     'program': cli ? chat.text('program') : 'DSH',
-                    if (cli) ...{'scope': scope, 'revision': row['revision']},
+                    'scope': scope,
+                    'revision': row['revision'],
                   })
                   as List)
               .cast<String>();
@@ -1934,7 +2107,7 @@ class _ModelPickerState extends State<_ModelPicker> {
   }
 
   Future<void> _choose(Wire row, {bool saved = false, String? model}) async {
-    if (working) return;
+    if (working || _changed) return;
     final source = chat.id;
     final wasCli = cli;
     final ticket = chat.modelTicket;
@@ -1953,6 +2126,20 @@ class _ModelPickerState extends State<_ModelPicker> {
       return;
     }
     final deferDsh = !cli && saved && !online;
+    if (saved && remote) return;
+    final managedDsh = !cli && !remote && (saved || row['profileId'] != null);
+    final pin = managedDsh
+        ? _dshSelection(
+            row,
+            scope,
+            model ?? row['model'] as String? ?? '',
+            host: !saved,
+          )
+        : null;
+    if (managedDsh && pin == null) {
+      chat.message('渠道已变更，请重新选择模型');
+      return;
+    }
     String? effort;
     final levels = records(row['efforts']);
     if (!cli && !saved && levels.isNotEmpty) {
@@ -2028,13 +2215,22 @@ class _ModelPickerState extends State<_ModelPicker> {
       );
       if (allowed != true || !mounted || chat.id != source) return;
     }
-    if (wasCli != cli ||
+    if (_changed ||
+        wasCli != cli ||
         cli && (remote || scope.isEmpty || scope != chat.text('agentScope')))
       return;
+    // 打开确认时的这条回复可能刚好生成完。仍交回最初的票据，由宿主核对会话和授权。
+    final completedHere =
+        cli &&
+        queued &&
+        keep &&
+        !chat.has('running') &&
+        ticket == chat.text('completedModelTicket');
     if (cli &&
         (ticket.isEmpty ||
-            ticket != chat.modelTicket ||
-            queued != chat.has('running') ||
+            (!completedHere &&
+                (ticket != chat.modelTicket ||
+                    queued != chat.has('running'))) ||
             keep && carry != chat.text('carryRevision'))) {
       chat.message('会话状态已变化，请重新选择模型');
       return;
@@ -2045,7 +2241,9 @@ class _ModelPickerState extends State<_ModelPicker> {
     }
     setState(() => working = true);
     if (!cli && online && chat.id.isEmpty) {
-      if (!await _openFirstSession(chat) || !mounted) {
+      if (!await _openFirstSession(chat) ||
+          !mounted ||
+          (pin != null && scope != chat.text('agentScope'))) {
         if (mounted) setState(() => working = false);
         return;
       }
@@ -2069,10 +2267,11 @@ class _ModelPickerState extends State<_ModelPicker> {
                 'useDefault': true,
             }
           : saved
-          ? {'profileId': row['id'], if (model != null) 'model': model}
+          ? pin!
           : {
               'provider': row['provider'],
               'model': row['model'],
+              ...?pin,
               if (effort != null) 'effort': effort,
             },
     );
@@ -2095,6 +2294,16 @@ class _ModelPickerState extends State<_ModelPicker> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: chat,
     builder: (context, _) {
+      if (_changed) {
+        if (working) return const SafeArea(child: LinearProgressIndicator());
+        return SafeArea(
+          child: ListTile(
+            leading: const BackButton(),
+            title: const Text('会话已变化，请重新选择模型'),
+            onTap: () => Navigator.pop(context),
+          ),
+        );
+      }
       bool matches(Wire row) =>
           [
             'name',
@@ -2106,7 +2315,35 @@ class _ModelPickerState extends State<_ModelPicker> {
             query,
           );
       final program = cli ? chat.text('program') : 'DSH';
-      final channels = records(data?['profiles']).where(_compatible).toList();
+      final profiles = records(data?['profiles']).where(
+        (row) => widget.profileId == null || widget.profileId == row['id'],
+      );
+      final channels = profiles.where(_compatible).toList();
+      final canAssign =
+          independent &&
+          query.isEmpty &&
+          chat.text('agentScope').isNotEmpty &&
+          (data?['accessClients'] as List?)?.isNotEmpty == true;
+      final unassigned = canAssign
+          ? profiles
+                .where(
+                  (row) =>
+                      row['shared'] == true &&
+                      row['visible'] is List &&
+                      row['provider'] != 'deepseek-account' &&
+                      row['enabled'] != false &&
+                      row['available'] != false &&
+                      (row['account'] != true || row['signedIn'] == true) &&
+                      _clients(row).isEmpty,
+                )
+                .toList()
+          : const <Wire>[];
+      final offerDsh =
+          independent &&
+          _dshInstalled(chat) &&
+          query.isEmpty &&
+          (widget.profileId == null ||
+              profiles.any((row) => _canChoose(row, 'DSH')));
       final localModels = <(Object?, Object?), Wire>{};
       final options = <Object?, List<Wire>>{};
       for (final row in channels) {
@@ -2142,7 +2379,9 @@ class _ModelPickerState extends State<_ModelPicker> {
               (model['provider'] as String? ?? '').startsWith('douya-plan-'))
             continue;
           hostModels.add(model);
-        } else {
+        } else if (model['profileId'] == local['id'] &&
+            model['revision'] == local['revision']) {
+          // 主机与账号目录并行返回。旧会话推理强度不能借同名新渠道的凭据重新提交。
           duplicate[(local['id'], model['model'])] = model;
         }
       }
@@ -2155,7 +2394,7 @@ class _ModelPickerState extends State<_ModelPicker> {
       final saved = channels
           .where((row) => options[row['id']]!.isNotEmpty)
           .toList();
-      final current = chat.text('currentModel');
+      final current = independent ? '' : chat.text('currentModel');
       final scheduled = chat.modelSwitch;
       final switching = scheduled != null && (scheduled['issue'] ?? '') == '';
       final disabled =
@@ -2185,13 +2424,14 @@ class _ModelPickerState extends State<_ModelPicker> {
           : !cli && provider.isNotEmpty && !provider.startsWith('douya-')
           ? (remote ? _hostLabel(chat) : '本机 DSH')
           : '';
-      final status = chat.text('modelStatus');
+      final status = independent ? '' : chat.text('modelStatus');
       final emptyLocal =
           !remote &&
           !loading &&
           widget.profileId == null &&
           query.isEmpty &&
           saved.isEmpty &&
+          unassigned.isEmpty &&
           visible.isEmpty;
       final manage =
           widget.profileId == null &&
@@ -2217,15 +2457,22 @@ class _ModelPickerState extends State<_ModelPicker> {
                 primary: false,
                 leading: const BackButton(),
                 centerTitle: true,
-                title: const Text('切换模型'),
+                title: Text(
+                  independent
+                      ? '分配模型'
+                      : _forDsh && !online
+                      ? '为 DSH 选择模型'
+                      : '切换模型',
+                ),
                 actions: [
-                  IconButton(
-                    tooltip: '刷新模型',
-                    onPressed: loading || working
-                        ? null
-                        : () => _load(refreshAccounts: true),
-                    icon: const Icon(Icons.refresh_rounded),
-                  ),
+                  if (!remote || (!cli && online))
+                    IconButton(
+                      tooltip: '刷新模型',
+                      onPressed: loading || working
+                          ? null
+                          : () => _load(refreshAccounts: true),
+                      icon: const Icon(Icons.refresh_rounded),
+                    ),
                 ],
               ),
             ),
@@ -2290,6 +2537,11 @@ class _ModelPickerState extends State<_ModelPicker> {
                             setState(() => query = v.trim().toLowerCase()),
                       ),
                     ),
+                  if (independent && saved.isNotEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 12),
+                      child: Text('选择模型后，再指定使用它的助手。'),
+                    ),
                   if (!remote && saved.isNotEmpty)
                     for (final row in saved)
                       _HubGroup(row == saved.first ? '已保存的渠道' : '', [
@@ -2312,6 +2564,13 @@ class _ModelPickerState extends State<_ModelPicker> {
                                   ).textTheme.titleMedium,
                                 ),
                               ),
+                              if (canAssign)
+                                TextButton(
+                                  onPressed: working || loading
+                                      ? null
+                                      : () => _editModels(row),
+                                  child: const Text('可见范围'),
+                                ),
                               if (!independent &&
                                   row['shared'] == true &&
                                   widget.profileId == null &&
@@ -2399,8 +2658,25 @@ class _ModelPickerState extends State<_ModelPicker> {
                           end: check(row),
                         ),
                     ]),
+                  if (unassigned.isNotEmpty)
+                    _HubGroup('授权后可分配模型', [
+                      for (final row in unassigned)
+                        _HubRow(
+                          Icons.group_add_outlined,
+                          '选择助手',
+                          working || loading ? null : () => _editModels(row),
+                          detail: row['name'] as String,
+                        ),
+                    ]),
                   if (!remote)
                     _HubGroup('', [
+                      if (offerDsh)
+                        _HubRow(
+                          _agentGlyph('DSH'),
+                          '为 DSH 选择模型',
+                          loading || working ? null : _chooseDsh,
+                          detail: '仅用于本机 DSH',
+                        ),
                       if (manage)
                         _HubRow(
                           Icons.tune_rounded,
@@ -2448,8 +2724,28 @@ class _ModelPickerState extends State<_ModelPicker> {
                         detail: '添加渠道并从供应商获取模型',
                       ),
                     ]),
-                  if (cli && remote) const Text('远程 CLI 使用目标主机的模型配置。'),
-                  if (!cli && !online && !independent)
+                  if (remote && (cli || !online))
+                    _HubGroup(cli ? '账号和模型由电脑上的助手管理' : '电脑上的 DSH 尚未连接', [
+                      if (_hasSshTerminal(chat))
+                        _HubRow(
+                          Icons.terminal_rounded,
+                          '打开电脑终端',
+                          () => _leaveFor(_ComputerModelAction.terminal),
+                          detail: '在电脑上登录或配置模型',
+                        ),
+                      if (cli && !chat.has('relayOnly'))
+                        _HubRow(
+                          Icons.swap_horiz_rounded,
+                          '选择电脑助手',
+                          () => _leaveFor(_ComputerModelAction.agent),
+                        ),
+                      _HubRow(
+                        Icons.dns_outlined,
+                        chat.has('relayOnly') ? '返回我的电脑' : '管理连接',
+                        () => _leaveFor(_ComputerModelAction.hosts),
+                      ),
+                    ]),
+                  if (!remote && !cli && !online && !independent)
                     _HubGroup('DSH', [
                       _HubRow(
                         Icons.play_circle_outline_rounded,

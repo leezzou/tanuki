@@ -58,7 +58,11 @@ internal class CliSession(
     private fun incompleteModel(cause: String, provider: String, navigated: Boolean): String? {
         val step = if (navigated) "浏览器已接收打开指令。" else ""
         val reason = when (cause) {
+            "localLimit" -> return "${step}后续请求过大，本机未发送给模型。请精简上下文或图片后重试"
+            "localFormat" -> return "${step}本机未发送这次请求，消息或工具结果格式不兼容，本轮未完成。请新建会话重试"
             "localChannel" -> return "${step}本机未能确认这次模型请求，本轮未完成。请核对渠道权限后重试"
+            "toolHistory" -> return if (provider == "deepseek-login")
+                "${step}工具调用与结果不匹配，本轮未完成。请新建会话继续" else null
             "toolReference" -> return "${step}本轮未完成，请检查工具权限或新建会话"
             "refusal" -> "模型拒绝继续生成"
             "pause_turn" -> "服务暂停了本轮生成"
@@ -77,6 +81,7 @@ internal class CliSession(
 
     private val agy get() = program == AgentProgram.ANTIGRAVITY
     private suspend fun allowedTools(): Boolean {
+        if (program == AgentProgram.CUSTOM) return false
         if (agy && (remote || authorize == null || verifyTools == null)) return false
         return verifyTools?.invoke() ?: true
     }
@@ -128,8 +133,13 @@ internal class CliSession(
 
     suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
         require((authorize != null) == config.optBoolean("managed"))
+        if (config.has("customScript"))
+            require(!remote && program == AgentProgram.CUSTOM && !config.has("apiKey") && tools == null)
         require(!remote || (authorize == null && tools == null))
         val requiresModelStart = !remote && authorize != null && program == AgentProgram.CODEX
+        // 自定义程序可以只处理本机输入。输出不代表发生过推理，访问网关仍逐次向宿主请求授权。
+        val waitForModelStart = !remote && program != AgentProgram.CUSTOM && authorize != null && config.optBoolean("managed")
+        if (waitForModelStart) config.put("waitForModelStart",true)
         canChooseEffort = requiresModelStart &&
             config.optString("model") in setOf("deepseek-flash", "deepseek-v4-pro")
         if (agy) {
@@ -158,12 +168,15 @@ internal class CliSession(
                 if (!ready && line == "START") throw Failure("请在主机上安装 Node.js")
                 val frame = parse(line)
                 val type = frame.getString("type")
-                // 只有本机网关确认模型请求，才可把 Codex 的本地输出视作一次已发送的回合。
-                val beforeModel = requiresModelStart && !authorized
+                // 本机网关完成请求校验之前，不得把 CLI 的本地输出视为已经发送的回合。
+                val beforeModel = (requiresModelStart || waitForModelStart) && !authorized
                 if (ready && beforeModel && (type == "text" || type == "tool" || type == "session")) continue
                 val kind = if (beforeModel && type == "done" && frame.optString("reason") != "cancelled") "error" else type
                 if (!ready) {
                     if (agyVersion(frame)) throw Failure(AGY_VERSION)
+                    if (kind != "ready" && program == AgentProgram.CUSTOM)
+                        throw Failure(if (config.has("customScript")) "无法启动自定义 CLI，请检查脚本副本和本机解释器"
+                            else "无法启动自定义 CLI，请检查 PATH 中的 douya-agent")
                     if (kind != "ready") throw Failure("无法启动 ${program.title}，请先检测或安装官方 CLI")
                     ready = true
                     timer.cancel()
@@ -191,8 +204,8 @@ internal class CliSession(
                         // 只通知第一次有效授权，绝不把临时凭据发给聊天界面。
                         if (granted) provider = route?.optString("provider").orEmpty()
                         if (!authorized && granted) {
-                            // 额度校验先于网关的思考续接校验。放行模型请求前不提交草稿或恢复标识。
-                            pendingModel = requiresModelStart
+                            // 网关获票后仍会核验思考续接和最终请求大小。旧桥没有声明等待时仍按原协议处理。
+                            pendingModel = pendingModel || requiresModelStart || (waitForModelStart && frame.optBoolean("pendingModel"))
                             if (!pendingModel) {
                                 authorized = true
                                 emit(mapOf("type" to "authorized"))
@@ -200,7 +213,7 @@ internal class CliSession(
                         }
                     }
                     "modelStarted" -> {
-                        check(pendingModel && !authorized && !remote && authorize != null && program == AgentProgram.CODEX)
+                        check(pendingModel && !authorized && (requiresModelStart || waitForModelStart))
                         pendingModel = false
                         authorized = true
                         emit(mapOf("type" to "authorized"))
@@ -221,7 +234,9 @@ internal class CliSession(
                         val failure = if (kind == "error" && !remote && authorize != null && authorized &&
                             frame.optString("reason") == "modelRequest" && frame.opt("status") is Int)
                             modelFailure(frame.getInt("status"),provider,navigated) else null
-                        val incomplete = if (kind == "error" && !remote && authorize != null && authorized &&
+                        // 本机工具历史检查先于 modelStarted，不能为显示原因而提交草稿。
+                        val invalidHistory = pendingModel && frame.optString("cause") in setOf("toolHistory","toolReference")
+                        val incomplete = if (kind == "error" && !remote && authorize != null && (authorized || invalidHistory) &&
                             frame.optString("reason") == "modelIncomplete")
                             incompleteModel(frame.optString("cause"),provider,navigated) else null
                         authorized = false
@@ -238,7 +253,7 @@ internal class CliSession(
                         val managedCodex = kind == "error" && program == AgentProgram.CODEX &&
                             !remote && authorize != null
                         val message = when {
-                            oversized -> "本机请求过大，请精简上下文或图片后重试"
+                            oversized -> "本机请求过大，未发送给模型。请精简上下文或图片后重试"
                             failure != null -> failure
                             incomplete != null -> incomplete
                             agyVersion(frame) -> AGY_VERSION
@@ -250,6 +265,7 @@ internal class CliSession(
                             request -> "Gemini 需要确认本机工作区的信任设置"
                             gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
                                 "请在${if (remote) "远程主机" else "本机"}终端运行 gemini，检查目录信任设置"
+                            program == AgentProgram.CUSTOM -> "本轮未完成，请检查自定义 CLI 的输出、运行环境和所选模型"
                             browserInterrupted -> interruptedPage(program)
                             else -> "${program.title} 的回复未完成，请查看会话详情"
                         }

@@ -1,6 +1,9 @@
 package com.tanuki.runtime
 
 import java.io.Closeable
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -43,14 +46,21 @@ internal fun recommendBackend(results: List<BackendProbe>, rootAllowed: Boolean)
  * 只允许同一实例共享根目录，停机、换后端及移除目录期间拒绝新的写入。
  */
 internal class FilesystemLeases(
-    private val lock: (String, String?) -> Closeable = { _, _ -> Closeable {} }
+    private val lock: (String, RuntimeWriter?) -> Closeable = { _, _ -> Closeable {} }
 ) {
-    private class Holder(val owner: String, var count: Int, val guard: Closeable)
+    private class Holder(val owner: RuntimeWriter, var count: Int, val guard: Closeable, var work: Boolean = false)
     private val live = mutableMapOf<String, Holder>()
     private val changing = mutableSetOf<String>()
 
     @Synchronized
     fun count(root: String): Int = live[root]?.count ?: 0
+
+    /** 会话、助手或终端开始后沿用同一批次，直至最后一份租约释放。探测本身不改变运行方式。 */
+    @Synchronized fun activeWork(root: String): RuntimeWriter? = live[root]?.takeIf { it.work }?.owner
+
+    /** 只读当前活跃租约；停机提交时仍重新申请独占租约。 */
+    @Synchronized fun inspectLive(root: String, inspect: (Closeable) -> Boolean): Boolean =
+        live[root]?.let { inspect(it.guard) } ?: false
 
     /** 只有本次持有者可借原来的文件描述符记账。归还租约后不能改动后来者的文件。 */
     class Lease(private val guard: Closeable, private val release: () -> Unit) : Closeable {
@@ -67,10 +77,11 @@ internal class FilesystemLeases(
     }
 
     @Synchronized
-    fun acquire(root: String, owner: String): Lease {
+    fun acquire(root: String, owner: RuntimeWriter, work: Boolean = false): Lease {
         check(root !in changing) { "正在切换运行方式，请稍后重试" }
         val slot = live.getOrPut(root) { Holder(owner, 0, lock(root, owner)) }
         check(slot.owner == owner) { "当前文件系统已有其他运行方式占用，请先停止" }
+        if (work) slot.work = true
         slot.count++
         return Lease(slot.guard) {
             synchronized(this) {
@@ -84,14 +95,27 @@ internal class FilesystemLeases(
     }
 
     fun <T> transition(root: String, change: () -> T): T =
-        exclusive(root) { lock(root, null).use { change() } }
+        reserveTransition(root).use { change() }
 
-    /** 锁状态核对也使用同一份进程内登记，避免在已有活动描述符时重复打开锁文件。 */
-    fun <T> exclusive(root: String, change: () -> T): T {
+    /** 文件操作可能挂起，租约跟随本次写入，关闭描述符后才释放进程内登记。 */
+    fun reserveTransition(root: String): Closeable = reserve(root) { lock(root, null) }
+
+    /** 核对启动计数也与所有持有者互斥。此路径由核对逻辑打开文件，不能提前再开同一份锁。 */
+    fun <T> exclusive(root: String, change: () -> T): T =
+        reserve(root) { Closeable {} }.use { change() }
+
+    private fun reserve(root: String, open: () -> Closeable): Closeable {
         synchronized(this) {
             check(root !in live && changing.add(root)) { "运行环境正在使用，请先关闭进程并等待文件操作结束" }
         }
-        return try { change() } finally { synchronized(this) { changing.remove(root) } }
+        fun release() = synchronized(this) { changing.remove(root) }
+        val guard = try { open() } catch (failure: Throwable) {
+            release()
+            throw failure
+        }
+        return Lease(guard) {
+            try { guard.close() } finally { release() }
+        }
     }
 }
 
@@ -116,4 +140,18 @@ internal fun diskUsage(directory: File, mountPlaceholder: File? = null): Long {
         }
     })
     return bytes
+}
+
+
+/** 停机时只有当前基础安装事务本身能运行维护命令。不能把持久停机偏好充当临时权限。 */
+internal class BaseInstallation {
+    private val context = ThreadLocal<Mutex?>()
+
+    suspend fun <T> during(mutation: Mutex, block: suspend () -> T): T {
+        check(mutation.holdsLock(this)) { "环境维护需要独占操作" }
+        return withContext(context.asContextElement(mutation)) { block() }
+    }
+
+    fun permits(mutation: Mutex, kind: CommandKind): Boolean =
+        kind == CommandKind.MAINTENANCE && context.get() === mutation && mutation.holdsLock(this)
 }

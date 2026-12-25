@@ -1,5 +1,7 @@
+import 'dart:async';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
@@ -37,6 +39,8 @@ void main() {
     WidgetTester tester, {
     Wire? row,
     bool codex = false,
+    Completer<void>? linked,
+    bool idle = false,
   }) async {
     tester.view.physicalSize = const Size(320, 620);
     tester.view.devicePixelRatio = 1;
@@ -50,12 +54,17 @@ void main() {
         if (method == 'hubProfiles' || method == 'hubLaunchOptions') {
           return {
             'profiles': rows,
+            if (linked != null) 'refreshDshAccount': true,
             'accessClients': ['DSH', 'CODEX', 'CLAUDE'],
             'deepSeekState': state,
             'compatible': {
               'deepseek-login': ['CODEX', 'CLAUDE'],
             },
           };
+        }
+        if (method == 'hubAccountState') {
+          await linked!.future;
+          return {'status': 'signedIn'};
         }
         if (method == 'hubDeepSeekStart') {
           state = {'stage': 'pending', 'canCancel': true};
@@ -73,10 +82,11 @@ void main() {
       },
     );
     chat.apply({
-      'id': 'fixture-session',
+      'id': idle ? '' : 'fixture-session',
+      if (idle) 'agent': 'DSH',
       'agentScope': 'phone',
       'agentReady': codex,
-      'installed': false,
+      'installed': idle,
       'online': false,
       'agentSetup': [
         if (codex) {'program': 'CODEX', 'state': 'INSTALLED'},
@@ -99,6 +109,43 @@ void main() {
     await tap(tester, '打开');
     if (!codex && row != null) await tap(tester, '账号登录');
   }
+
+  testWidgets('已有本机账号先显示，DSH 目录迟到或失败不会挡住编辑', (t) async {
+    final linked = Completer<void>();
+    await mount(t, row: account(), linked: linked);
+    expect(find.text('本机测试账号'), findsOneWidget);
+    expect(calls.where((c) => c.$1 == 'hubAccountState'), hasLength(1));
+    linked.completeError(PlatformException(code: 'catalog'));
+    await t.pumpAndSettle();
+    expect(find.text('本机测试账号'), findsOneWidget);
+    expect(find.textContaining('读取失败'), findsNothing);
+  });
+
+  testWidgets('DSH 只补一次目录，现有账号没有因此被改绑', (t) async {
+    final linked = Completer<void>();
+    await mount(t, row: account(), linked: linked);
+    expect(calls.where((c) => c.$1 == 'hubAccountState'), hasLength(1));
+    rows = [
+      {...account(), 'name': '目录已更新'},
+    ];
+    linked.complete();
+    await t.pumpAndSettle();
+    expect(find.text('目录已更新'), findsOneWidget);
+    expect(calls.where((c) => c.$1 == 'hubProfiles'), hasLength(2));
+    expect(calls.where((c) => c.$1 == 'hubAccountState'), hasLength(1));
+    expect(
+      calls.where(
+        (c) => {'hubAccess', 'agent', 'hubSave', 'start'}.contains(c.$1),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('没有 DSH 时账号列表只读手机目录', (t) async {
+    await mount(t, row: account());
+    expect(find.text('本机测试账号'), findsOneWidget);
+    expect(calls.map((c) => c.$1), ['hubProfiles']);
+  });
 
   testWidgets('仅登录 Codex 后回到助手列表，渠道仍以已有分配为准', (t) async {
     await mount(t, codex: true, row: account(assigned: true));
@@ -159,6 +206,162 @@ void main() {
       calls.where(
         (item) =>
             {'hubBindAgent', 'start', 'agent', 'hubApplyDsh'}.contains(item.$1),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('空会话已装 DSH，登录后只给 Codex 授权再单独设为新对话默认模型', (t) async {
+    await mount(t, idle: true);
+    await tap(t, '登录 DeepSeek');
+    rows = [
+      {...account(), 'editRevision': 'access-v2'},
+    ];
+    state = {'stage': 'connected', 'profileId': 'fixture-entry'};
+    await t.pump(const Duration(milliseconds: 900));
+    await t.pumpAndSettle();
+    await tap(t, '本机测试账号');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsOneWidget);
+    await t.tap(
+      find.descendant(
+        of: find.widgetWithText(ListTile, 'Codex'),
+        matching: find.byType(Switch),
+      ),
+    );
+    await t.pumpAndSettle();
+    await tap(t, '保存');
+    final access = calls.singleWhere((item) => item.$1 == 'hubAccess').$2;
+    expect(access['revision'], 'access-v2');
+    expect(access['access']['visible'], ['CODEX']);
+    await tap(t, '本机测试账号');
+    expect(find.text('example/another'), findsOneWidget);
+    await tap(t, 'example/another');
+    expect(find.text('Claude Code'), findsNothing);
+    expect(calls.where((e) => e.$1 == 'hubBindAgent'), isEmpty);
+    await tap(t, 'Codex');
+    expect(calls.singleWhere((e) => e.$1 == 'hubBindAgent').$2, {
+      'id': '',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'profileId': 'fixture-entry',
+      'model': 'example/another',
+      'revision': 'checked-version',
+    });
+    expect(
+      calls.where(
+        (e) => {
+          'agent',
+          'create',
+          'start',
+          'hubApplyDsh',
+          'hubSelectCli',
+        }.contains(e.$1),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('空会话内给未授权账号选择助手，只写可见范围，保留当前渠道', (t) async {
+    await mount(
+      t,
+      idle: true,
+      row: {...account(), 'editRevision': 'scope-only'},
+    );
+    await tap(t, '切换模型');
+    expect(find.text('example/model'), findsNothing);
+    await tap(t, '选择助手');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsOneWidget);
+    await t.tap(
+      find.descendant(
+        of: find.widgetWithText(ListTile, 'Claude Code'),
+        matching: find.byType(Switch),
+      ),
+    );
+    await t.pumpAndSettle();
+    await tap(t, '保存');
+    final access = calls.singleWhere((e) => e.$1 == 'hubAccess').$2;
+    expect(access['access']['visible'], ['CLAUDE']);
+    expect(access['revision'], 'scope-only');
+    await tap(t, 'example/another');
+    expect(find.text('Claude Code'), findsOneWidget);
+    expect(find.text('Codex'), findsNothing);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(
+      calls.where(
+        (e) => {
+          'hubApplyDsh',
+          'hubSelectCli',
+          'agent',
+          'hubBindAgent',
+        }.contains(e.$1),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('使用 Codex 点开仅 Claude 可见的登录账号，不会改用其他助手或账号', (t) async {
+    await mount(
+      t,
+      row: {
+        ...account(),
+        'visible': ['CLAUDE'],
+      },
+    );
+    chat.apply({
+      'program': 'CODEX',
+      'agent': 'Codex',
+      'cli': true,
+      'installed': true,
+    });
+    await t.pumpAndSettle();
+    await tap(t, '本机测试账号');
+    expect(find.text('2 个模型 · 已开放给 1 个助手'), findsOneWidget);
+    expect(find.text('example/model'), findsNothing);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(
+      calls.where(
+        (e) => {
+          'hubAccess',
+          'hubApplyDsh',
+          'hubSelectCli',
+          'hubBindAgent',
+        }.contains(e.$1),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('空会话从仅 DSH 可见账号选模，不能展示其他渠道或自动切换', (t) async {
+    await mount(
+      t,
+      idle: true,
+      row: {
+        ...account(),
+        'visible': ['DSH'],
+      },
+    );
+    rows.add({
+      ...account(id: 'other', assigned: true),
+      'name': '其他账号',
+      'model': 'wrong-model',
+      'models': ['wrong-model'],
+    });
+    await tap(t, '本机测试账号');
+    expect(find.text('wrong-model'), findsNothing);
+    expect(find.text('example/another'), findsNothing);
+    await tap(t, '为 DSH 选择模型');
+    expect(find.text('example/another'), findsOneWidget);
+    expect(find.text('wrong-model'), findsNothing);
+    expect(
+      calls.where(
+        (e) => {
+          'hubApplyDsh',
+          'hubSelectCli',
+          'hubAccess',
+          'hubBindAgent',
+        }.contains(e.$1),
       ),
       isEmpty,
     );

@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.work.WorkManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal enum class RuntimeBlocker(val text: String) {
@@ -110,6 +111,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             when (action) {
                 "read", "sample", "usage" -> Unit
                 "inspect" -> owner.inspect()
+                "automatic" -> owner.selectAutomatic(includeRoot = enabled == true)
                 "root" -> owner.authorizeRoot(requireNotNull(enabled))
                 "select" -> owner.select(requireNotNull(value))
                 "stop" -> current.stop()
@@ -117,13 +119,13 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 "restart" -> current.restart()
                 "repair" -> {
                     if (runtime.state.value.update == UpdateState.RECOVERY_REQUIRED)
-                        return@withContext mapOf("error" to "请先在运行状态与备份中完成数据恢复。")
+                        return@withContext mapOf("error" to "请先在运行状态与恢复中完成数据恢复。")
                     check(repairable(runtime.components.baseReady()))
                     check(!runtime.hasLiveChild && !runtime.busyForSwitch() && runtime.fileTransfers.state.value.isEmpty())
                     service("RUNTIME_REPAIR")
                 }
-                "mount" -> current.mount(RuntimeMount(value))
-                "projects" -> return@withContext mapOf("projects" to owner.projects())
+                "mount" -> current.mount(RuntimeMount(null, choice = requireNotNull(value)))
+                "projects" -> return@withContext owner.projectChoices(current)
                 "boot" -> configureBoot(requireNotNull(enabled))
                 "background" -> {
                     prefs.edit().putBoolean(action, requireNotNull(enabled)).apply()
@@ -133,16 +135,24 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 else -> throw IllegalArgumentException()
             }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) {
+        catch (failure: Exception) {
             val blocker = blocker(runtime.terminals.list().count { it["state"] == "running" })
             val error = blocker?.text ?: when {
+                failure is LaunchSaveFailed -> checkNotNull(failure.message)
                 action == "root" -> "Root 环境未通过检查，仍可使用免 Root 模式。"
                 action == "mount" -> "项目已变化，请重新选择。"
                 action == "select" -> "此运行方式未通过检查，已保留当前选择。"
+                action == "automatic" -> "未能自动选择运行方式，已保留原设置。请检查环境诊断。"
                 !runtime.components.baseReady() -> "请先安装基础环境。"
                 else -> "运行检查未通过，可在诊断中查看环境状态。"
             }
-            return@withContext mapOf("error" to error,"occupied" to (blocker != null), "blocker" to blocker?.name)
+            val mapping = if (action == "mount") owner.projectStatus(current) else emptyMap()
+            return@withContext mapping + mapOf("error" to error,"occupied" to (blocker != null), "blocker" to blocker?.name)
+        }
+        // 从停止或手动选择失效恢复时，页面仍在前台也应有一次离线复核机会。
+        if (action in setOf("start", "restart", "select", "automatic", "inspect") ||
+            (action == "read" && enabled == true)) {
+            runtime.scope.launch { runtime.checkExistingBase(retry = action == "inspect") }
         }
         val picker = owner.picker()
         val checks = picker.options
@@ -151,20 +161,23 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val metrics = selected.getMetrics(action == "usage")
         val terminals = runtime.terminals.list().count { it["state"] == "running" }
         val blocker = blocker(terminals)
-        val stats = mapOf("bootResult" to bootSummary(), "cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
+        val stats = mapOf("baseStatus" to runtime.components.verification.status.value.name,
+            "bootResult" to bootSummary(), "cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
             "memory" to metrics.memoryBytes, "occupied" to (blocker != null), "terminals" to terminals,
             "blocker" to blocker?.name, "blockerText" to blocker?.text)
         val rootStatus = owner.rootAccess.status
-        if (action == "sample") return@withContext stats + mapOf("rootStatus" to rootStatus.name, "active" to decision.active)
+        val mapping = owner.projectStatus(selected)
+        if (action == "sample") return@withContext stats + mapping +
+            mapOf("rootStatus" to rootStatus.name, "active" to decision.active)
         val root = owner.rootAccess.kernel
         val authorization = when (rootStatus) {
             RootSession.Status.UNASKED -> if (rootEntry) "未申请" else "未检测到可用授权入口"
             RootSession.Status.AVAILABLE -> "本次已授权"
-            RootSession.Status.INCOMPATIBLE -> "内核不兼容，已使用免 Root"
-            RootSession.Status.DENIED -> "未获授权，已使用免 Root"
+            RootSession.Status.INCOMPATIBLE -> "内核不兼容"
+            RootSession.Status.DENIED -> "未获授权"
             RootSession.Status.DISABLED -> "已停用"
-            RootSession.Status.REVOKED -> "授权失效，已使用免 Root"
+            RootSession.Status.REVOKED -> "授权失效"
         }
         val options = checks.map { probe ->
             mapOf("id" to probe.id, "label" to owner.find(probe.id).title, "ms" to probe.elapsedMillis,
@@ -173,19 +186,16 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val caps = selected.getCapabilities()
         val requested = picker.requested
         val ready = runtime.components.baseReady()
-        val mapping = owner.project
-        stats + mapOf(
-            "ready" to ready, "repairable" to repairable(ready), "stopped" to owner.stopped, "active" to decision.active,
+        stats + mapping + mapOf(
+            "ready" to ready, "repairable" to repairable(ready), "npmMissing" to runtime.components.state.value.npmMissing, "stopped" to owner.stopped, "active" to decision.active,
             "title" to (if (decision.active != null) selected.title else "无可用方式"),
             "engines" to options, "recommended" to decision.recommended,
             "requested" to requested, "verified" to decision.activeVerified,
             "recommendationVerified" to decision.recommendationVerified,
             "hasChecks" to owner.results.any { it.elapsedMillis != null || !it.available },
-            "pty" to caps.terminalEngine,
-            "tools" to caps.maintenanceEngine, "mounts" to caps.mounts, "mapped" to mapping,
-            "mappedExists" to (mapping != null && runCatching {
-                selected.workspace.project(mapping)
-            }.isSuccess),
+            "pty" to caps.terminalEngine, "ptyChecked" to caps.interactive.takeIf { decision.active != null },
+            "requiredNamespaces" to caps.requiredNamespaces.takeIf { decision.active != null },
+            "tools" to caps.maintenanceEngine, "mounts" to caps.mounts,
             "boot" to boot, "background" to background, "clients" to runtime.localAgentCount,
             "android" to device.android, "abi" to device.abi, "kernel" to device.kernel,
             "selinux" to device.selinux, "ns" to device.namespaces.filterValues { it }.keys.toList(),

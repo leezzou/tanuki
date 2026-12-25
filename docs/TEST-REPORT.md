@@ -1,5 +1,64 @@
 # 测试现状
 
+## 2026-12-26 · 豆芽 0.1.48 · 运行环境、助手账号与电脑
+
+### 范围
+
+- 从合并 0.1.47 的主线 48c7c77f9386bc986b690768e4bd7c7ee73c93ac 开始。调试设备是两台 Android 14 ARM64 userdebug 模拟器，均使用 Pixel_7_API_34_arm64 测试镜像。5582 有 DSH，5584 默认只含基础环境和外部助手。调试包 com.tanuki.modern.rewrite.workspacecheck 和发布渠道 com.tanuki.modern.workspacecheck 分开。测试只使用合成账号、临时项目和用户指定的回环模型。
+- 下面区分同版不同候选、合成测试及历史验证。真实 DeepSeek 授权、真实手机和公网中继均未代验。所有 Root 测试都区分调试 shell、普通 Android 应用和独立虚拟机。
+- [后端和终端实测](RUNTIME-BENCHMARK.md)含计时定义、运行条件和重现步骤。对话获取首字的时间包含上游等待。终端显示回执包含调度和平台通道。
+
+### 按需求回归
+
+| 场景 | 验证与边界 |
+| --- | --- |
+| 1 免 Root 首装 | 独立临时目录载入经过哈希校验的公开 Ubuntu、Node 压缩包，重装组件并复核工具。没有 DSH 启动或安装要求。无缓存从零联网首装须另测 |
+| 2 Root 首装 | 独立 ARM64 Linux 中使用内置管理组件启动 Ubuntu，验证 PID、挂载、普通 UID、能力清理和终端。Android Root 手机安装流程未验收 |
+| 3 内核能力不完整 | AVD 的调试 shell 有特权但内核探测值为 8179。完整容器不通过，在独立夹具中实际执行兼容 chroot |
+| 4 拒绝授权 | APK 无可用 su，验证拒绝状态不反复请求，后台与恢复路径另有 JVM 回归。真实 Root 授权弹窗未验收 |
+| 5 只使用 Codex | 0.1.47 升级测试环境只有 Codex 且没有 DSH。此版本另在无 DSH 的调试环境中对 Codex 单独发起真实回环任务 |
+| 6 只使用 Claude Code | 无 DSH 时独立运行官方 Claude Code 和浏览器工具。与其他 CLI 共存，纯 Claude Code 的全新安装未单独复测 |
+| 7 先登录、后安装 | 账号入口、合成授权、目录与模型可见性用 JVM 和 Flutter 回归。未使用用户真实账号完成授权 |
+| 8 Codex 选择 DeepSeek | 官方 CLI 实际使用回环 deepseek/deepseek-flash。豆芽登录协议另以合成服务验证。没有把本机网关当成个人登录 |
+| 9 共用渠道 | 无 DSH 的官方 Claude Code、Codex 并发共用单一合成账号和不同模型。临时关闭测试机 Wi-Fi 和移动网络，检查共四次调用及选择性撤权，原网络设置已恢复 |
+| 10 运行中换模型 | 验证当前轮延迟切换、仅切换同一授权下的模型、跨账号确认、撤销与上一轮迟到的回执。真实外部客户端竞态见下文 |
+| 11 异常退出 | 临时夹具验证残留写入标志、切换中断、恢复与修复。未模拟厂商强杀后全部系统行为 |
+| 12 切换运行方式 | 三种免 Root 方式实测生命周期、活动终端、项目、文件传输互斥。Root 方式在单独内核中测，不当作手机无缝热切换 |
+| 13 覆盖更新 | 0.1.46 → 0.1.47 开发签名实测保留 Ubuntu、Codex、合成账号、多模型与历史。0.1.48 调试候选亦原位更新。预发布签名版本再次升级结果须在发布后核对 |
+| 14 大量终端输出 | 逐字节核验 1 MiB、再次附着和尺寸调整，另测 Flutter 显示回执。真实手机帧率、触摸延迟未测 |
+| 15 失败与网络 | ComponentReinstallTest 失败回滚、取消及中断事务使用隔离目录。DownloadRecoveryTest 实测中断官方 Ubuntu 下载后的恢复与 SHA-256 校验，另测合成的断网与来源隔离。未做真实蜂窝断网长程下载 |
+| 16 撤销 Root | Android 侧模拟先前授权失效，验证回到免 Root，手动选择失效时阻止启动。未在 Root 管理器中人工撤权 |
+| 17 停止清理 | Linux ARM64 及 AVD 独立夹具核对进程、锁、挂载和退出。真实厂商内核未验收 |
+| 18 渠道隔离 | 账号暂停、助手范围、模型范围、编辑版本、授权撤回、旧会话重播和 DSH 选择回执均有拒绝路径。没有静默改投其他渠道 |
+
+### 电脑连接与工具
+
+- 通过临时 Ed25519 SSH 服务器测试首次核对、取消、密码修正和重连。三个独立终端验证输入和输出路由、窗口调整、退出和断开。设备测试另覆盖换私钥、主机公钥变化、扫码图片、粘贴和切换地址。终端可独立于电脑上的 Node 和 DSH 使用。
+- 本版第四、第六个候选在 5584 上均通过上游 DSH Go 桌面网关的四套测试。电脑为独立 ARM64 Linux 虚拟机，连接经受控回环。实测 DSH 实例、配对、退出、恢复和撤销。Codex 与 Claude Code 使用上游电脑网关和合成助手，测试原生操作、批准一次、取消以及跨连接恢复。在新地址验证成功前保留原始配对。未用真实电脑摄像头、真实网络账号或公网配对。
+- SSH 重试的 JVM 测试复现原电脑断开时，错误重试另一个刚失败目标的问题。重试切换需重新确认，测试连接不能升级为保存或安装。未复现真实跨网卡掉线。
+
+### 模型与浏览器
+
+- 官方 Claude Code 在受控 WebView 页面中读回随机标记。标记不出现在问题里。真实模型由用户指定的 127.0.0.1 端口 3425 提供。第四个候选在 4.901 秒读回标记，第六个候选在 4.450 秒读回标记，两次各发出三次模型请求。第六个候选主用例共 17.57 秒，另清除测试浏览器配置并独立确认已删除。
+- 第六个候选在合成 403 场景中，1.978 秒工具返回导航成功、2.094 秒收到页面确认、2.631 秒核对到服务端拒绝提示。用合成的手机 DeepSeek 账号接口测试导航成功后，模型拒绝继续处理工具结果、本机授权变化、首个请求拒绝、格式不兼容、超时、断流、402、403、422、503。验证不自动重复打开网页、不把本机拒绝报告成供应商拒绝。没有用户原始服务端响应，无法判定该次 403 的实际原因。原生 DSH 的独立账号适配器未按 CLI 的方式显示全部细分原因。
+- 实际官方 CLI 验证 8 个助手各两种回环配置及 7 个合成方案。Codex、Claude Code 另验证 Responses、Chat Completions、Gemini 协议及拒绝不兼容思考强度后下一轮状态。DSH 在 tawcroot、Direct 和 PRoot 各验证模型、计划、提问、团队协作四个流程。通过回环模型发送并在重新连接后查看原会话。
+- [DeepSeek 思考模式与工具调用](https://api-docs.deepseek.com/guides/thinking_mode)要求在带工具的多轮请求中保留协议所需的推理字段。官方文档对缺失该字段描述的是 400。不能据此推断手机账号遇到 403 的具体原因。工具历史不完整的显式思考请求不会以更弱模式自动重试。
+- DSH 模型设置与发送是两次独立 RPC。已核对会话、渠道、模型、权限和回执序号，仍不能向用户保证另一台设备不会在最后一次检查与发送之间并发修改。
+
+### 构建与专项测试
+
+- 在隔离 Flutter 副本执行 `dart analyze lib test` 和 `flutter test --no-pub --reporter expanded --concurrency=1`，最终候选分析干净，541 项通过。执行 Gradle 的 `:app:assembleModernDebug`、`:app:assembleModernDebugAndroidTest`、`:app:compileModernDebugUnitTestKotlin`、`:app:testModernDebugUnitTest`、`:app:compileModernDebugAndroidTestKotlin` 和 `:app:lintModernDebug`。2,338 项 JVM 全部通过，零跳过，含指定上游桌面网关的 11 项。lint 0 错误、124 条警告，未将警告记作清零。
+- 第四个候选按 verify 工作流在隔离 HOME 执行 25 组主机检查，均成功。macOS 与独立 ARM64 Linux 的 216 项 Node 集成回归通过。检查离线二维码助手对 ED25519、RSA 与三种 ECDSA 主机公钥的显示和拒绝路径，合成指纹不用于信任设备。Linux 还通过 15 项监护者测试，验证退出、孤儿回收、拒绝危险的进程控制和互斥。相关原生实现及工具脚本在后续两个候选未再改动。
+- 第五个候选的 ComponentReinstallTest 在 5584 上用时 558.931 秒，三项实际执行均通过。临时目录只从公开缓存复制并校验 Ubuntu 和 Node，重新安装、取消、失败、回滚和原项目保护均有断言。刻意移除 npm 后，检测到受管目录内的额外配置时保留原样并提示备份，移除合成干扰后原版本恢复，DSH 哨兵没有执行。
+- 第六个候选在 5584 上运行 ProjectMappingDeviceTest 两项、WorkspaceRuntimeGuardDeviceTest 六项、RuntimeStopPlanDeviceTest 一项、CustomCliDeviceTest 一项、RuntimeRepairDeviceTest 一项、SharedChannelDeviceTest 一项、DesktopRelinkDeviceTest 三项、DownloadRecoveryTest 两项、UpdateInstallDeviceTest 一项和 ComputerConnectionDeviceTest 四项，22 项通过。验证活跃租约和残留写入时恢复不会覆盖数据或误标恢复失败，解除后能恢复并保留变更前内容。真实测试中断 Ubuntu 下载并完成公开哈希核对，另测合成断网和离线提交。
+- 第四个候选的 PRoot 提问首次连接异常，原样重跑通过。第五个候选所有 12 项一次通过。第六个候选在 lint 与另一台设备同时高负载时，PRoot 合成渠道清理步骤在 69.415 秒后发生 SocketException。相同代码、参数和原始超时，改为单独运行后 22.489 秒通过。未找到能确定因果的服务端证据，保留并发高负载的风险。没有调整超时或自动重发写入。
+- 串行复测 PRoot 的模型、计划、提问、团队共 4 项通过，耗时分别为 22.489、15.738、18.102、29.25 秒。随后在 5582 实测 23 组 CLI 加一轮真实 DSH 网关请求。5584 另跑思考强度回归一项、设备主流程 51 项（含再次验证部分下载和 SSH 场景）及真实浏览器三个阶段。临时 SSH 服务器、回环端口及测试页面已清理。
+- 在没有其他设备回归或 Gradle 构建的时间段运行 RuntimeTreeCleanupTest 七项、RuntimePerformanceProtocolTest 三项以及 RuntimeBackendDeviceTest 八项，全部通过。ADB 特权调试夹具另用 NDK 27.2.12479018 的 aarch64-linux-android26-clang 编译，执行 `python3 -B scripts/test-root-runtime.py --compiler "$NDK_BIN/aarch64-linux-android26-clang" --serial emulator-5584 --confirm-test-data --benchmark`，输出 guest verified 和 OK。Android 侧的两个特权后端没有主动弹出授权。运行时数字分列在[基准](RUNTIME-BENCHMARK.md)。
+
+- 执行 `:app:assembleModernRelease`、`:app:assembleModernProbe` 与 `:app:assembleModernProbeAndroidTest`。使用 aapt、apksigner 与逐项 ZIP 内容校验，确认开发签名、版本、目标包、许可、ABI 和运行库。23 个关键文件逐字节一致。应用冷启动到首屏单次 1,318 毫秒。每个免 Root 模式用 TerminalDisplayDeviceTest 各跑三次，共九次均完整收到 1 MiB 并收到终端查询应答，随后恢复同签名调试包。中位轮等待 Flutter 回执时间为 1,427–1,569 毫秒，包含调度和平台通道，仍有优化空间。
+- 预发布包 com.tanuki.modern.workspacecheck 0.1.48（53）共 31,965,068 字节，SHA-256 `29f22cf96bb93279bd184febe8272760fc41d60e6204b7f7a8046faa6c615887`。开发签名证书 SHA-256 与 0.1.47 一致。包名沿用更新渠道，应用名称是豆芽。公开附件状态见 [0.1.48 取包说明](ARTIFACTS.md)。
+- 公开检查将 5 行带用户名的合成 SSH 地址标为可能的邮箱，工作树、暂存区与压缩包合计 15 处。仅在三份测试源码中改用保留域名 .example，单独保留不带用户名的 .local 样例。重新执行 `:app:assembleModernDebugAndroidTest :app:testModernDebugUnitTest`，2,338 项通过。向 emulator-5584 仅覆盖安装测试包，重跑 UpdateInstallDeviceTest 一项和 ComputerConnectionDeviceTest 四项，均通过。复查候选源文件清单，产品源码与已测 APK 摘要不变。
+
 ## 2026-12-26 · 豆芽 0.1.47 · 电脑会话、工具回传和本机恢复
 
 从 060e83df2febc3e0851b40146153bdcc0f2aefd8 构建。[版本交接](handoffs/20261226-0045-desktop-agents.md)列出交付边界。两台设备为同一 Pixel_7_API_34_arm64 的受控 Android 14 实例。5582 保留 DSH，5584 的新版调试包没有安装 DSH。测试包与开发签名预发布包使用不同包名，测试分组可能重叠。

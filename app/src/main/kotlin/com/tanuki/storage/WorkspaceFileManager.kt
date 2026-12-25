@@ -10,6 +10,7 @@ import android.util.Xml
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.tanuki.runtime.Paths
+import com.tanuki.runtime.RuntimeCoordinator
 import com.tanuki.storage.docx.DocxDocument
 import com.tanuki.storage.docx.DocxDocumentReader
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +62,7 @@ class WorkspaceFileManager private constructor(
         phoneRoots: () -> Map<String, File> = { emptyMap() },
         requirePhoneWrite: () -> Unit = { error("请先授予手机存储写权限，再移动文件") },
     ) : this(paths, requireIdle, storage, location, phoneRoots, requirePhoneWrite,
-        WorkspaceIoGate(mutation, requireIdle), null)
+        WorkspaceIoGate(mutation, { RuntimeCoordinator.reserveWorkspaceWrite(paths) }, requireIdle), null)
 
     data class Entry(val path: String, val name: String, val directory: Boolean, val bytes: Long, val linked: Boolean, val modified: Long = 0, val deletable: Boolean = false)
     data class Preview(val text: String? = null, val image: Bitmap? = null, val revision: String? = null)

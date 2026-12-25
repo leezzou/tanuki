@@ -81,7 +81,14 @@ class ProcessOwnershipTest {
         val leaderTrap=if(leaderIgnoresTerm)"trap '' TERM" else "trap 'exit 0' TERM"
         val script="$leaderTrap; /system/bin/sh -c 'trap \"\" TERM; while :; do /system/bin/sleep 1; done' & printf 'TANUKI_DESCENDANT pid=%s\\n' \"\$!\"; wait"
         val builder=ProcessBuilder("${context.applicationInfo.nativeLibraryDir}/libsupervisor.so","/system/bin/sh","-c",script)
-        builder.environment().apply { clear();put("PATH","/system/bin") }
+        val lease = File(java.nio.file.Files.createTempDirectory(directory.toPath(),"owner-").toFile(),".runtime.lock")
+        check(lease.createNewFile())
+        builder.environment().apply {
+            clear()
+            put("PATH","/system/bin")
+            put("DOUYA_GUEST_LEASE", lease.absolutePath)
+            put("DOUYA_GUEST_BOOT","7")
+        }
         val process=builder.start()
         val child=Child(process,manager.log,"stop-group-test")
         val collected=async(Dispatchers.IO) {

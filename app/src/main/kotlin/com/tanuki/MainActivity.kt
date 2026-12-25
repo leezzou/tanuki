@@ -70,6 +70,7 @@ import com.tanuki.onboarding.OnboardingPermissionAction
 import com.tanuki.onboarding.OnboardingPermissionNeed
 import com.tanuki.onboarding.OnboardingPermissions
 import com.tanuki.update.Release
+import com.tanuki.update.ApkInstallAccess
 import com.tanuki.web.ChatNotificationDecision
 import com.tanuki.web.ChatNotificationTargetPolicy
 import com.tanuki.web.DshEndpoint
@@ -119,6 +120,7 @@ class MainActivity : ComponentActivity() {
             check(!environmentBlocksFileWrites(manager.state.value, updates.hasActiveOperation)) {
                 "环境操作正在进行，文件可继续浏览；请等待操作完成后再写入。"
             }
+            manager.backends.checkWorkspaceReady()
         }, manager.workspaceStorage, phoneRoots = { PhoneStorageAccess.roots(this) }, requirePhoneWrite = {
             check(PhoneStorageAccess.isWriteGranted(this)) { "手机存储写权限已撤销，源文件未删除" }
         })
@@ -339,6 +341,13 @@ class MainActivity : ComponentActivity() {
                 val npmSpeed by manager.npmSources.speed.state.collectAsState()
                 val npmSources=remember(npmSelection.version) { manager.npmSources.sources(npmSelection.version) }
                 val tools by manager.requiredTools.collectAsState()
+                val baseStatus by manager.components.verification.status.collectAsState()
+                val reviewBase = s.remote.usingPhone && !s.operationActive && s.environment == EnvironmentState.READY &&
+                    components.developmentReady && s.service in setOf(
+                        ServiceState.STOPPED, ServiceState.INTERRUPTED, ServiceState.FAILED)
+                LaunchedEffect(reviewBase) {
+                    if (reviewBase) manager.checkExistingBase()
+                }
                 // 传输进度由进度条自行 collect，不能在这里 collect：否则每个分块都会重组整页。
                 val phoneWriteAllowed by manager.phoneFiles.writeAllowed.collectAsState()
                 val appUpdate by appUpdates.state.collectAsState()
@@ -350,7 +359,6 @@ class MainActivity : ComponentActivity() {
                 val nodeRequirement=remember(s.dsh,components.dshInstalled) { manager.components.dshNodeRequirement(s.dsh).orEmpty() }
                 val ubuntuSources=remember(components.selectedUbuntuVersion) { manager.components.sources(RuntimeComponent.UBUNTU) }
                 val nodeSources=remember(components.selectedNodeVersion) { manager.components.sources(RuntimeComponent.NODE) }
-                var earlyStart by remember { mutableStateOf(getSharedPreferences("runtime", MODE_PRIVATE).getBoolean(EarlyRuntimeStart.PREFERENCE, true)) }
                 val onboarding = remember { OnboardingController(applicationContext) }
                 val onboardingPresentation = onboarding.presentation()
                 val connectionId = s.remote.agentConnectionId
@@ -384,7 +392,9 @@ class MainActivity : ComponentActivity() {
                 var confirmation by remember { mutableStateOf<String?>(null) }
                 val prepareLocal: () -> Unit = prepare@ {
                     if (manager.hasActiveOperation || updates.hasActiveOperation || appUpdates.hasActiveOperation) return@prepare
-                    val command = when (localPreparationAction(manager.state.value, manager.components.state.value, manager.requiredTools.value)) {
+                    val status = manager.components.verification.status.value
+                    val command = when (checkedPreparation(manager.state.value, manager.components.state.value,
+                        manager.requiredTools.value, status)) {
                         LocalPreparationAction.BUSY -> return@prepare
                         LocalPreparationAction.CHOOSE_AGENT, LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
                         LocalPreparationAction.RECOVERY -> { confirmation = "RESUME_UPDATE"; return@prepare }
@@ -529,7 +539,7 @@ class MainActivity : ComponentActivity() {
                 TanukiUi(
                     model = TanukiUiModel(s, versions, emptyList(), storageUsage, deviceInfo,
                         backgroundResult, BuildConfig.VERSION_NAME, freeBytes,liveLogs=manager.log.recent,
-                        earlyStart=earlyStart,
+                        earlyStart=hub.launchDsh,
                         components=components,ubuntuSources=ubuntuSources,nodeSources=nodeSources,
                         ubuntuSpeed=ubuntuSpeed,nodeSpeed=nodeSpeed,nodeRequirement=nodeRequirement,workspaceStorage=workspaceStorage,
                         tools=tools,npmSelection=npmSelection,npmSources=npmSources,npmSpeed=npmSpeed,transfers=manager.fileTransfers.state,
@@ -587,9 +597,8 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         toggleEarlyStart = { enabled ->
-                            earlyStart = enabled
-                            getSharedPreferences("runtime", MODE_PRIVATE).edit().putBoolean(EarlyRuntimeStart.PREFERENCE, enabled).apply()
-                            manager.event(if (enabled) "已开启：打开应用时自动启动本机 DSH" else "已关闭：启动应用后需手动运行 DSH")
+                            hub.changeDshLaunch(enabled)
+                            manager.event(if (enabled) "打开豆芽时将启动本机 DSH" else "已关闭 DSH 自动启动")
                         },
                         showNotices = {
                             lifecycleScope.launch {
@@ -629,6 +638,7 @@ class MainActivity : ComponentActivity() {
                         checkAppUpdates = appUpdates::check,
                         downloadAppUpdate = appUpdates::download,
                         installAppUpdate = ::confirmApplicationUpdate,
+                        allowAppUpdate = ::allowApplicationUpdate,
                         cancelAppUpdate = appUpdates::cancel,
                         agentControls = { includeService ->
                             com.tanuki.ui.UpdateAgentControls(agents, agentLeases,
@@ -642,7 +652,8 @@ class MainActivity : ComponentActivity() {
                         cancelRemoteAttempt = manager.remoteHost::cancelAttempt,
                         disconnectRemoteHost = manager.remoteHost::disconnect,
                         stopManagedRemote = manager.remoteHost::stopManagedRemote,
-                        forgetRemoteHost = manager.remoteHost::forget,
+                        forgetRemoteHost = manager.remoteHost.forgetAction(remoteHost),
+                        forgetChangedHostKey = manager.remoteHost::forgetChangedHostKey,
                         saveRemoteProfile = manager.remoteHost::saveProfile,
                         deleteRemoteProfile = manager.remoteHost::deleteProfile,
                         connectRemoteProfile = manager.remoteHost::connectProfile,
@@ -668,7 +679,7 @@ class MainActivity : ComponentActivity() {
                                 localPreparationAction(current, manager.components.state.value,
                                     manager.requiredTools.value) == LocalPreparationAction.OPEN_CHAT
                             if (finish != OnboardingFinish.FIRST_MESSAGE || canOpenChat) {
-                                onboarding.complete()
+                                if (finish != OnboardingFinish.REMOTE) onboarding.complete()
                                 when (finish) {
                                     OnboardingFinish.FIRST_MESSAGE -> pendingPage = PageDestination.CHAT
                                     OnboardingFinish.REMOTE -> pendingPage = PageDestination.REMOTE
@@ -677,7 +688,9 @@ class MainActivity : ComponentActivity() {
                             } else manager.event("助手连接尚未就绪，请先完成当前准备或启动，再进入对话")
                         },
                         onboardingOpen = { onboarding.open(); pendingPage = PageDestination.CHAT },
-                        onboardingDismissBanner = onboarding::dismissBanner
+                        onboardingDismissBanner = onboarding::dismissBanner,
+                        // 只有新连接通过身份验证或用户进入已连接的主机才结束引导。打开、测试和取消都保留原步骤。
+                        computerVerified = { if (onboarding.state.open) onboarding.complete() }
                     ),
                     nativeDshPage = { modifier, navigate ->
                         ChatSurface(
@@ -689,9 +702,11 @@ class MainActivity : ComponentActivity() {
                             onNavigate = navigate, onBrowser = ::requestBrowserOverlay,
                             hub = hub,
                             overview = hub.frame(s, onboardingPresentation.open, onboardingPresentation.device.usableStorageBytes,
-                                localPreparationAction(s, components, tools).name) +
-                                ("baseReady" to (agentReady && s.environment == EnvironmentState.READY && tools.passed &&
-                                    tools.ubuntuMarker.startsWith("${components.ubuntuVersion} "))) +
+                                checkedPreparation(s, components, tools, baseStatus).name) +
+                                ("npmMissing" to (connectionId == null && components.npmMissing)) +
+                                ("baseReady" to (s.remote.usingPhone && baseStatus == BaseStatus.VERIFIED &&
+                                    s.update != UpdateState.RECOVERY_REQUIRED && components.developmentReady &&
+                                    s.environment == EnvironmentState.READY && tools.passed && tools.ubuntuMarker.startsWith("${components.ubuntuVersion} "))) +
                                 ("deviceAbi" to onboardingPresentation.device.primaryAbi) +
                                 ("deviceMemory" to onboardingPresentation.device.totalMemoryBytes) +
                                 ("deviceSdk" to onboardingPresentation.device.sdkInt) +
@@ -706,7 +721,7 @@ class MainActivity : ComponentActivity() {
                                     "hubBack" -> onboarding.back()
                                     "hubSkip" -> onboarding.skip()
                                     "hubDone" -> onboarding.complete()
-                                    "hubRemote" -> { onboarding.complete(); pendingPage = PageDestination.REMOTE }
+                                    "hubRemote" -> pendingPage = PageDestination.REMOTE
                                     "hubPrepare" -> prepareLocal()
                                     "hubInstallDsh" -> if (agentReady && !s.operationActive && s.remote.usingPhone) {
                                         confirmation = "DSH_INSTALL"
@@ -904,7 +919,8 @@ class MainActivity : ComponentActivity() {
                                             manager.fileTransfers.track("创建应用私有数据快照") {
                                                 manager.mutation.withLock {
                                                     check(!manager.hasLiveChild && manager.state.value.service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)) { "请先停止 DSH" }
-                                                    DataSnapshots.create(manager.paths); manager.event("应用私有数据快照完成")
+                                                    manager.backends.changes.withDataFiles { DataSnapshots.create(manager.paths) }
+                                                    manager.event("应用私有数据快照完成")
                                                 }
                                             }
                                         } catch (cancelled: CancellationException) { throw cancelled }
@@ -915,8 +931,11 @@ class MainActivity : ComponentActivity() {
                                             manager.fileTransfers.track("清理下载缓存") {
                                                 manager.mutation.withLock {
                                                     manager.requireLocalAgentsIdle()
-                                                    RuntimeManager.deleteTree(manager.paths.downloads)
-                                                    manager.paths.downloads.mkdirs(); manager.event("下载缓存已清除")
+                                                    manager.backends.changes.withDataFiles {
+                                                        RuntimeManager.deleteTree(manager.paths.downloads)
+                                                        check(manager.paths.downloads.mkdirs() || manager.paths.downloads.isDirectory) { "无法重建下载缓存目录" }
+                                                    }
+                                                    manager.event("下载缓存已清除")
                                                 }
                                             }
                                         } catch (cancelled: CancellationException) { throw cancelled }
@@ -1158,31 +1177,34 @@ class MainActivity : ComponentActivity() {
         consumeUpdateIntent(intent)
         consumeExternalDocumentIntent(intent, restored = false)
     }
-    private fun confirmApplicationUpdate() {
-        if (!appUpdates.installAllowed()) {
-            android.widget.Toast.makeText(this, "请先停止 DSH，并等待环境与文件任务结束", android.widget.Toast.LENGTH_LONG).show()
-            return
-        }
-        if (android.os.Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-            android.app.AlertDialog.Builder(this).setTitle("允许安装豆芽更新")
-                .setMessage("需要在系统设置中允许此应用安装更新。授权后请返回应用，再次点击安装；不会自动安装或清除数据。")
-                .setNegativeButton("取消", null).setPositiveButton("前往设置") { _, _ ->
-                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
-                        .onFailure { appUpdates.installerFailed() }
-                }.show()
-            return
-        }
-        android.app.AlertDialog.Builder(this).setTitle("覆盖更新豆芽？")
-            .setMessage("已核对同包名、同签名和更高版本。Ubuntu、Node.js、DSH 与项目会保留；请勿卸载旧应用。下一步仍需在 Android 安装器中确认。")
-            .setNegativeButton("取消", null).setPositiveButton("继续安装") { _, _ ->
-                appUpdates.prepareInstall { installer ->
-                    if (!isFinishing && !isDestroyed) runCatching {
-                        check(appUpdates.installAllowed())
-                        startActivity(installer)
-                    }.onFailure { appUpdates.installerFailed() }
-                }
-            }.show()
+    private fun allowApplicationUpdate() {
+        if (!activityResumed || !appUpdates.installAllowed()) return
+        runCatching {
+            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+        }.onFailure { appUpdates.installerFailed() }
     }
+
+    private fun confirmApplicationUpdate(asset: com.tanuki.update.AppUpdateAsset, visible: () -> Boolean) {
+        if (!visible() || appUpdates.state.value.candidate != asset) return
+        if (!activityResumed || !appUpdates.installAllowed()) {
+            android.widget.Toast.makeText(this, "请先结束本机任务，安装包已保留", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!ApkInstallAccess.allowed(this)) {
+            appUpdates.installerFailed()
+            return
+        }
+        // 点击前页面已说明覆盖范围。校验完成只打开系统安装确认页，不在恢复前台时自动操作。
+        appUpdates.prepareInstall { installer ->
+            if (!visible() || !activityResumed || isFinishing || isDestroyed || !appUpdates.installAllowed()) false
+            else runCatching {
+                check(ApkInstallAccess.allowed(this))
+                startActivity(installer)
+                true
+            }.getOrElse { appUpdates.installerFailed(); false }
+        }
+    }
+
     private fun openAppSettings() { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
 
     /** 空间不足时优先打开系统存储管理；没有对应页面再退回应用信息，用户仍可清理缓存。 */

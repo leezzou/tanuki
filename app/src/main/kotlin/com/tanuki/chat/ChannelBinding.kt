@@ -9,12 +9,16 @@ import org.json.JSONObject
 
 /** 会话固定记录渠道、版本、模型和消费方。下次修改默认值不改变旧会话的路由。 */
 internal data class ChannelBinding(
-    val id: String, val revision: String, val model: String, val agent: AgentProgram, val account: Boolean, val plan: Boolean=false
+    val id: String, val revision: String, val model: String, val agent: AgentProgram, val account: Boolean, val plan: Boolean=false,
+    val direct: Boolean = false
 ) {
     val hosted: Boolean get() = plan || account && validDeepSeekId(id)
 
-    fun config(): JSONObject = JSONObject().put("model",model).put("managed",true)
-        .put("profileRevision","$revision|$model")
+    fun config(): JSONObject {
+        check(!direct)
+        return JSONObject().put("model",model).put("managed",true)
+            .put("profileRevision","$revision|$model")
+    }
 
     // 状态只用于引导选模。真正向上游请求时仍按相同规则重新读账号。
     fun issue(row: JSONObject?): String = when {
@@ -24,6 +28,10 @@ internal data class ChannelBinding(
         !ChannelAccess.available(row) -> "渠道不可用"
         agent.name !in ChannelAccess.visible(row) -> "渠道未开放"
         !ChannelAccess.allowed(row, agent.name, model) -> "模型不可用"
+        direct && (agent != AgentProgram.CUSTOM || row.has("models") || row.has("apiKey") ||
+            row.optBoolean("account") || row.optBoolean("noAuth") || row.optString("baseUrl").isBlank() ||
+            agent.name !in row.getJSONArray("agents").strings() ||
+            ChannelAccess.selected(row,agent.name) != model) -> "渠道已变更"
         else -> ""
     }
 
@@ -38,6 +46,7 @@ internal data class ChannelBinding(
 
     // 仅把这一条请求需要的连接交给内置桥。子进程只收到回环地址和当轮临时令牌。
     suspend fun authorize(store: AccountProfiles): JSONObject = withContext(agentStorageIo) {
+        check(!direct)
         val row = requireAvailable(store)
         val provider = row.getString("provider")
         if (hosted) { check(row.isHosted()); PlanPort.grant(this@ChannelBinding,ChannelHost.address) }

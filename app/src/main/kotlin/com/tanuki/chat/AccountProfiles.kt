@@ -51,6 +51,8 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 /** 在选择器打开后更换密钥、删除模型或收紧范围时，不得借旧选择启动新的付费连接。 */
 internal data class AgentModelChoice(val id: String, val revision: String, val model: String)
 
+internal fun resolvedCliRoute(route: String) = route.isNotBlank() && route != "pending" && route != "invalid"
+
 /** 切换确认页的原始选择。只有主动恢复 CLI 自带设置才能传空渠道。 */
 internal class CliSelection private constructor(val pick: AgentModelChoice?) {
     companion object {
@@ -92,19 +94,74 @@ internal class AccountProfiles(private val vault: SecretVault) {
         vault.put("profiles", JSONArray(rows).toString())
         ActiveModelRequests.changed(rows)
     }
+    // 保持已有会话的连接身份，避免旧设置页覆盖之后保存的渠道、授权和默认绑定。
+    private fun edited(row: JSONObject) {
+        row.put("editRevision", UUID.randomUUID().toString())
+    }
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map(ChannelAccess::projection)
 
-    // 仅输出托管渠道的公开信息。旧版 DSH 登录单独管理，不能在启动 CLI 时隐式唤醒 DSH。
-    fun launchOptions(): List<Frame> = records().filter {
-        it.has("models") && (!it.optBoolean("account") || it.isHosted())
-    }.map(ChannelAccess::projection)
+    // 旧版脚本的自设地址没有平台凭据，仅保留已明确分配给 CUSTOM 的私有配置。
+    private fun localCustom(row: JSONObject) = !row.has("models") && !row.optBoolean("account") &&
+        !row.optBoolean("noAuth") && !row.has("apiKey") && row.optString("baseUrl").isNotBlank() &&
+        AgentProgram.CUSTOM.name in row.getJSONArray("agents").strings()
+
+    private fun dshAccount(row: JSONObject) = row.optBoolean("account") && row.has("models") &&
+        row.optString("provider") == ChannelAccess.DEEPSEEK && row.optString("id") == "account-${ChannelAccess.DEEPSEEK}"
+
+    // 本机 DSH 的授权由进程持有。只能启动明确分配过的助手和模型，撤权后不能改选目录首项。
+    private fun boundDshModel(row: JSONObject, agent: String): String? {
+        if (agent !in row.getJSONArray("agents").strings()) return null
+        val model = row.optJSONObject("choices")?.optString(agent).orEmpty().ifEmpty { row.optString("model") }
+        return model.takeIf { ChannelAccess.valid(it) && ChannelAccess.allowed(row, agent, it) }
+    }
+
+    private fun dshLaunchOption(row: JSONObject): Frame? {
+        val assigned = row.getJSONArray("agents").strings().distinct().filter { it in shared.getValue(ChannelAccess.DEEPSEEK) }
+        if (assigned.isEmpty()) return null
+        val granted = assigned.mapNotNull { agent ->
+            boundDshModel(row, agent)?.let { agent to it }
+        }.toMap()
+        // 保留不可用的绑定，避免把没有可选模型误判为用户选择了 CLI 个人账号。
+        if (granted.isEmpty()) return mapOf("agents" to assigned, "available" to false)
+        val models = granted.values.distinct()
+        return mapOf("id" to row.getString("id"), "revision" to row.getString("revision"),
+            "provider" to ChannelAccess.DEEPSEEK, "name" to row.getString("name"),
+            "account" to true, "shared" to true, "agents" to assigned, "visible" to granted.keys.toList(),
+            "model" to models.first(), "models" to models, "modelAccess" to granted.mapValues { listOf(it.value) })
+    }
+
+    fun launchOptions(): List<Frame> = records().mapNotNull { row ->
+        if (dshAccount(row)) return@mapNotNull dshLaunchOption(row)
+        if (row.has("models") && (!row.optBoolean("account") || row.isHosted())) return@mapNotNull ChannelAccess.projection(row)
+        if (!localCustom(row)) return@mapNotNull null
+        val client = AgentProgram.CUSTOM.name
+        val assigned = mapOf("localCustom" to true, "agents" to listOf(client))
+        if (!ChannelAccess.allowed(row, client)) return@mapNotNull assigned + ("available" to false)
+        val model = ChannelAccess.selected(row, client)
+        assigned + mapOf("id" to row.getString("id"), "revision" to row.getString("revision"),
+            "name" to row.getString("name"), "provider" to row.getString("provider"),
+            "model" to model, "models" to listOf(model), "visible" to listOf(client))
+    }
+
+    // 启动只读本次选择。另一窗口刚保存的默认值不能被迟到的启动或重试覆盖。
+    fun launchBinding(program: AgentProgram, pick: AgentModelChoice): ChannelBinding? {
+        val row = checkNotNull(pinned(program, CliSelection.launched(pick)))
+        if (program == AgentProgram.CUSTOM && localCustom(row)) {
+            check(assigned(program)?.getString("id") == pick.id && ChannelAccess.selected(row, program.name) == pick.model)
+            // 返回空网关绑定仅允许按原选择读取脚本设置，绝不取此时的默认账号。
+            return null
+        }
+        if (dshAccount(row)) {
+            check(assigned(program)?.getString("id") == pick.id && boundDshModel(row, program.name) == pick.model)
+        } else check(row.has("models") && (!row.optBoolean("account") || row.isHosted()))
+        return checkNotNull(binding(program, row, pick.model))
+    }
 
     fun bindChoice(program: AgentProgram, pick: AgentModelChoice): ChannelBinding {
-        val row = get(pick.id)
-        check(row.has("models") && row.getString("revision") == pick.revision &&
-            (!row.optBoolean("account") || row.isHosted()) && ChannelAccess.allowed(row, program.name, pick.model))
+        val selected = checkNotNull(launchBinding(program, pick))
+        check(!selected.account || selected.hosted)
         assign(program, pick.id, pick.model)
         return checkNotNull(binding(program)).also {
             check(it.id == pick.id && it.revision == pick.revision && it.model == pick.model)
@@ -117,6 +174,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
         require(provider in ChannelAccess.accounts)
         val all = records()
         val existing = all.singleOrNull { it.optBoolean("account") && it.optString("provider") == provider }
+        val original = existing?.let(ChannelAccess::projection)
         val row = existing ?: JSONObject().put("id", "account-$provider").put("account", true)
             .put("name", name).put("provider", provider).put("agents", JSONArray()).put("choices",JSONObject())
             .put("revision", UUID.randomUUID().toString())
@@ -125,10 +183,22 @@ internal class AccountProfiles(private val vault: SecretVault) {
         if (existing != null && ChannelAccess.available(existing) != available) row.put("revision",UUID.randomUUID().toString())
         if (models.isNotEmpty() || existing == null) {
             row.put("models",JSONArray(models))
-            if (row.optString("model") !in models) row.put("model", models.firstOrNull().orEmpty())
+            val previous = row.optString("model")
+            if (previous !in models) {
+                // 历史记录里“使用渠道默认模型”没有独立的选择项。旧默认消失时保留原绑定，待用户重选。
+                if (previous.isNotEmpty()) {
+                    val choices = row.optJSONObject("choices") ?: JSONObject()
+                    for (agent in row.getJSONArray("agents").strings()) {
+                        if (!choices.has(agent)) choices.put(agent, previous)
+                    }
+                    row.put("choices", choices)
+                }
+                row.put("model", models.firstOrNull().orEmpty())
+            }
         }
         row.put("available",available).put("issue",issue)
         ChannelAccess.apply(row,emptyMap())
+        if (original != null && original != ChannelAccess.projection(row)) edited(row)
         write(listOf(row) + all.filterNot { it === existing })
         return row.getString("id")
     }
@@ -151,7 +221,8 @@ internal class AccountProfiles(private val vault: SecretVault) {
                        issue:String,renewed:Boolean,signedIn:Boolean,subjectDigest:String?=null) {
         val rows=records()
         val previous=rows.singleOrNull { it.getString("id")==id }
-        val original = previous?.toString()
+        // 只按实际账号状态比较。JSON 对象的字段顺序与用户权限无关。
+        val original = previous?.let(ChannelAccess::projection)
         val count=rows.count { it.optString("provider")==provider }
         require(previous!=null || count<32)
         require(previous==null || previous.isHosted() && previous.getString("provider")==provider)
@@ -180,7 +251,11 @@ internal class AccountProfiles(private val vault: SecretVault) {
         ChannelAccess.apply(current,emptyMap())
         // 刷新目录不能改变账号顺序，内容未变也无需重写加密文件。
         if (previous == null) write(listOf(current) + rows)
-        else if (original != current.toString()) write(rows)
+        else if (original != ChannelAccess.projection(current)) {
+            // 账号换票、退出和目录收缩都使旧表单失效。普通的重读不能打断正在编辑的页面。
+            edited(current)
+            write(rows)
+        }
     }
 
     fun removeSignedOut(id: String) {
@@ -196,7 +271,9 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val row=rows.single { it.getString("id")==id && it.isHosted() }
         require(name.length in 1..48 && name.none(Char::isISOControl) &&
             rows.none { it!==row && it.optString("name")==name })
+        if (row.optString("name") == name) return
         row.put("name",name)
+        edited(row)
         write(rows)
     }
 
@@ -206,10 +283,11 @@ internal class AccountProfiles(private val vault: SecretVault) {
     fun changeAccess(id: String, values: Frame, revision: String? = null): JSONObject {
         val rows = records()
         val row = rows.single { it.getString("id") == id }
-        if (revision != null) check(row.getString("revision") == revision) { "渠道已变更，请重新核对可见范围" }
+        if (revision != null) check(ChannelAccess.editRevision(row) == revision) { "渠道已变更，请重新核对可见范围" }
         val before = JSONObject(row.toString())
         ChannelAccess.apply(row, values)
         markScope(before, row)
+        edited(row)
         write(rows)
         return row
     }
@@ -248,7 +326,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
         if (id.isNotEmpty()) {
             val previous = get(id)
             require(!previous.optBoolean("account") && "visible" !in values && "modelAccess" !in values)
-            require(values["revision"] == previous.getString("revision"))
+            require(values["revision"] == ChannelAccess.editRevision(previous)) { "渠道已更新，请重新打开编辑" }
             val visible = ChannelAccess.visible(previous)
             val alreadyAssigned = previous.getJSONArray("agents").strings()
             require(defaults.all { it in visible || it in alreadyAssigned })
@@ -325,11 +403,14 @@ internal class AccountProfiles(private val vault: SecretVault) {
         }
         ChannelAccess.apply(record,values,old)
         // 凭据更换后，即使模型和 URL 一致，也要隔离原生会话标识和历史。
-        val same = old != null && listOf("provider", "model", "baseUrl", "apiKey", "noAuth")
-            .all { old.opt(it) == record.opt(it) }
+        // 托管渠道每个会话都已固定独立的模型名。改首选模型仅影响以后新建的会话。
+        val same = old != null && old.has("models") == record.has("models") &&
+            (record.has("models") || old.opt("model") == record.opt("model")) &&
+            listOf("provider", "baseUrl", "apiKey", "noAuth").all { old.opt(it) == record.opt(it) }
         val revision = if (same) old.optString("revision") else null
         record.put("revision", revision?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString())
         if (!persist) return record
+        if (same) edited(record)
         if (sameEndpoint) {
             markScope(old, record)
             if (usedByDsh) record.put("usedByDsh", true)
@@ -340,7 +421,9 @@ internal class AccountProfiles(private val vault: SecretVault) {
         }
         val others = all.filterNot { it === old }
         for (row in others) {
-            row.put("agents", JSONArray(row.getJSONArray("agents").strings() - agents.toSet()))
+            val assigned = row.getJSONArray("agents").strings()
+            if (assigned.any { it in agents }) edited(row)
+            row.put("agents", JSONArray(assigned - agents.toSet()))
             for (agent in agents) row.optJSONObject("choices")?.remove(agent)
         }
         write(listOf(record) + others)
@@ -357,10 +440,17 @@ internal class AccountProfiles(private val vault: SecretVault) {
         }
         row.put("choices", values)
     }
-    fun chooseDsh(id: String, model: String) {
+    // 在同一次串行读取中核对本次选中的凭据、模型和可见范围。返回固定模型的副本，
+    // 调用方不得在另一轮读取时改用新的默认渠道或凭据。
+    fun chooseDsh(pick: AgentModelChoice): JSONObject {
         val rows = records()
-        choose(rows.single { it.getString("id") == id }, "DSH", model)
+        val row = rows.singleOrNull { it.matchesChannelRevision(pick.id, pick.revision) }
+            ?: throw DshSelectionChanged()
+        require(ChannelAccess.valid(pick.model) && (row.optBoolean("account") || row.optBoolean("noAuth") ||
+            row.optString("apiKey").isNotBlank()))
+        choose(row, ChannelAccess.DSH, pick.model)
         write(rows)
+        return row.put("model", pick.model)
     }
     fun selected(id: String, name: String): JSONObject = get(id).also { row ->
         row.put("model",ChannelAccess.selected(row,name))
@@ -412,23 +502,39 @@ internal class AccountProfiles(private val vault: SecretVault) {
             if (selected && program.name in assigned && model == null) continue
             val previous = assigned - program.name
             val names = if (selected) previous + program.name else previous
+            if (selected || program.name in assigned) edited(profile)
             choose(profile, program.name, model.takeIf { selected })
             profile.put("agents", JSONArray(names))
         }
         write(rows)
     }
-    fun linked(id: String, linked: Boolean) {
+    private fun checkedEdit(row: JSONObject, ticket: String) {
+        check(ticket.isNotBlank() && ticket == ChannelAccess.editRevision(row)) { "渠道已更新，请重新核对" }
+    }
+
+    fun forDetach(id: String, ticket: String): JSONObject = get(id).also {
+        checkedEdit(it,ticket)
+        check(!it.optBoolean("account") && it.optBoolean("linked"))
+    }
+
+    fun linked(id: String, linked: Boolean, ticket: String? = null) {
         val all = records()
         val channel = all.single { it.getString("id") == id }
+        if (ticket != null) checkedEdit(channel,ticket)
+        if (channel.optBoolean("linked") != linked) edited(channel)
         channel.put("linked", linked).put("usedByDsh", true)
         if (!linked) channel.remove("scopeRevision")
         write(all)
     }
-    fun remove(id: String) {
-        require(!get(id).let { it.optBoolean("linked") || it.optBoolean("account") })
+    fun remove(id: String, ticket: String? = null): JSONObject {
         require(id.isNotBlank())
-        write(records().filterNot { it.getString("id") == id })
+        val rows = records()
+        val row = rows.single { it.getString("id") == id }
+        if (ticket != null) checkedEdit(row,ticket)
+        require(!row.optBoolean("linked") && !row.optBoolean("account"))
+        write(rows.filterNot { it === row })
         waiting.drop(id)
+        return row
     }
     private fun assigned(program: AgentProgram): JSONObject? {
         val rows = records().filter { program.name in it.getJSONArray("agents").strings() }
@@ -438,9 +544,27 @@ internal class AccountProfiles(private val vault: SecretVault) {
 
     // 仅为新对话固定用户当前指定的渠道，旧对话和分支继续使用原有选择。
     fun freshSelection(program: AgentProgram): CliSelection {
-        val active = binding(program) ?: return CliSelection.personal()
-        active.requireAvailable(this)
-        return CliSelection.launched(AgentModelChoice(active.id, active.revision, active.model))
+        // 无密钥的自定义 CLI 也可有明确的模型和地址。只看网关绑定会把它误认为未配置。
+        val row = assigned(program) ?: return CliSelection.personal()
+        val model = if (dshAccount(row)) checkNotNull(boundDshModel(row, program.name))
+            else ChannelAccess.selected(row, program.name)
+        val choice = AgentModelChoice(row.getString("id"), row.getString("revision"), model)
+        val selection = CliSelection.launched(choice)
+        conversationRoute(program, selection).binding?.requireAvailable(this)
+        return selection
+    }
+
+    // “新建对话”优先采用已指定的默认值。未指定时只沿用上一会话仍合法的选择。
+    // 旧渠道已注销、过期或被撤权时不得跳到其他账号，无法确认的旧历史只供查看。
+    fun independentSelection(program: AgentProgram, previous: CliSelection?, route: String): CliSelection {
+        check(resolvedCliRoute(route))
+        if (previous?.pick != null) conversationRoute(program, previous).binding?.requireAvailable(this)
+        val current = freshSelection(program)
+        if (previous != null) return if (current.pick == null) previous else current
+        if (route == "default" || route.startsWith("default|")) return current
+        val pick = checkNotNull(current.pick)
+        check(route == "managed|${pick.revision}|${pick.model}" || route == pick.revision)
+        return current
     }
 
     fun binding(program: AgentProgram, expected: CliSelection? = null): ChannelBinding? {
@@ -466,6 +590,21 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
 
     fun connection(program: AgentProgram): Pair<String, JSONObject> = connection(program, assigned(program), null)
+
+    // 原先直接给脚本的无密钥地址仍须遵守渠道开关。这里固定所选地址的身份，只用于撤权和发送前检查。
+    fun directConnection(program: AgentProgram, fixed: CliSelection?): Triple<String,JSONObject,ChannelBinding?> {
+        val row = if (fixed != null) pinned(program,fixed) else assigned(program)
+        check(row == null || !row.optBoolean("account") && !row.optBoolean("noAuth") &&
+            !row.has("apiKey") && !row.has("models"))
+        val (revision, config) = connection(program,row,fixed?.pick?.model)
+        val guard = if (row != null && program == AgentProgram.CUSTOM && row.optString("baseUrl").isNotBlank()) {
+            check(localCustom(row))
+            val model = config.getString("model")
+            check(ChannelAccess.selected(row,program.name) == model)
+            ChannelBinding(row.getString("id"),row.getString("revision"),model,program,false,direct = true)
+        } else null
+        return Triple(revision,config,guard)
+    }
 
     fun conversationCli(program: AgentProgram, selection: CliSelection): Pair<String, JSONObject> {
         val profile = pinned(program, selection)

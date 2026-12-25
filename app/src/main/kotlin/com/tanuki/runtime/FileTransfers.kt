@@ -27,7 +27,9 @@ class FileTransfers(
     private val clock: () -> Long,
 ) {
     val state = MutableStateFlow<List<FileTransferProgress>>(emptyList())
-    private var sequence = 0L
+    @Volatile private var sequence = 0L
+    // 即使一个短传输在两次检查间已经完成，也要求用户重新确认停止。
+    internal val generation get() = sequence
     private class Published(val received: Long, val total: Long, val at: Long)
     private val published = HashMap<Long, Published>()
     private val running = HashMap<Long, Job>()

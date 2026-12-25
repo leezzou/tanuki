@@ -78,7 +78,7 @@ class BundledCliScriptsTest {
             "-b", "$base/runtime/cli-data:/dsh-data", "-b", "$base/workspaces:/workspaces",
             "-b", "$base/runtime/node:/opt/node", "-b", "$base/userdata/home:/home/tanuki")
         val node = "/opt/node/bin/node"
-        val proc = RuntimeCapabilities(true, true, false, "", "", privateProc = true).processFileProbe()
+        val proc = RuntimeCapabilities(true, RuntimeSupervisor.privileged(1), false, "", "", privateProc = true).processFileProbe()
         for (args in listOf(listOf(node, "-e", scripts.tools.value, "--", "CODEX"),
                 listOf(node, "-e", guestHealthProgram(proc, scripts.probe)))) {
             val layout = GuestLayout("/data/app/example/lib/arm64", base, File(base,"runtime/ubuntu"),

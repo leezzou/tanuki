@@ -106,9 +106,9 @@ class ApplicationUpdateManager(private val app: TanukiApp) {
             setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)
     }
 
-    fun prepareInstall(onReady: (Intent) -> Unit) {
+    fun prepareInstall(onReady: (Intent) -> Boolean) {
         if (state.value.phase != AppUpdatePhase.READY || !installAllowed()) {
-            mutable.value = state.value.copy(message = "请先停止助手，等待运行环境和文件操作结束后再安装更新")
+            mutable.value = state.value.copy(message = "请先结束本机任务，安装包已保留")
             return
         }
         val candidate = state.value.candidate?.takeIf { it == app.apkUpdateChecks.state.value.candidate } ?: return
@@ -125,8 +125,8 @@ class ApplicationUpdateManager(private val app: TanukiApp) {
                     mutable.value = AppUpdateState(AppUpdatePhase.READY, "请在系统中确认安装，取消不会清除运行环境", candidate,
                         candidate.bytes, candidate.bytes)
                     if (candidate == app.apkUpdateChecks.state.value.candidate && installAllowed()) {
-                        onReady(installer)
-                        dispatched = true
+                        // 校验期间可能离开前台，未实际交付系统时立即释放临时读取权。
+                        dispatched = onReady(installer)
                     }
                 }
             } finally {

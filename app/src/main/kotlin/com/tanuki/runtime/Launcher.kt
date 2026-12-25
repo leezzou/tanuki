@@ -61,7 +61,11 @@ class EventLog(private val paths: Paths, scope: CoroutineScope) {
     }.getOrDefault("日志暂时无法读取")
 }
 data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
-class Child(val process: java.lang.Process, private val log: EventLog, val label: String, val launchMode: EngineLaunchMode? = EngineLaunchMode.PROOT) {
+class Child internal constructor(
+    val process: java.lang.Process, private val log: EventLog, val label: String,
+    val launchMode: EngineLaunchMode? = EngineLaunchMode.PROOT,
+    internal val supervisor: RuntimeSupervisor = RuntimeSupervisor.APP
+) {
     internal var backendId = launchMode?.name.orEmpty()
     private var onRootDenied: (() -> Unit)? = null
     internal var beforeForcedStop: (() -> Unit)? = null
@@ -69,7 +73,7 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
 
     /** 仅限特权启动器的第二行。得到的 PID 只用于统计，停止流程始终验证宿主进程组。 */
     internal fun watchRoot(denied: () -> Unit): Child = apply { onRootDenied = denied }
-    internal fun metricIdentity(): Pair<Int, Long>? = if (launchMode != null) identity() else
+    internal fun metricIdentity(): Pair<Int, Long>? = if (!supervisor.privileged) identity() else
         guest?.takeIf { (id, stamp) -> process.isAlive && birth(id)?.toLongOrNull() == stamp }
 
     @Volatile var stopping: Boolean = false
@@ -139,7 +143,7 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
         fun groupAlive():Boolean=members.any { (member,born) ->
             stat(member)?.let { it.getOrNull(19)==born && it.getOrNull(2)?.toIntOrNull()==id && it.firstOrNull()!="Z" }==true
         }
-        if (owned && launchMode != null) {
+        if (owned && supervisor.guardForcedStop) {
             // 普通环境由监护者收养并回收脱离进程组的后代。勿先杀组长或随机选一个后台任务。
             signal(id, 15)
         } else if (owned) {
@@ -151,9 +155,9 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
             if (groupAlive()) signal(-id,15)
         } else if (process.isAlive) process.destroy()
         // 普通监护者需要 1150 毫秒完成清理或持久化未确认标记，额外留出调度与刷盘时间。
-        val grace = if (launchMode != null) 2500L else 1000L
+        val grace = if (supervisor.guardForcedStop) 2500L else 1000L
         withTimeoutOrNull(grace) { while (process.isAlive || groupAlive()) delay(50) }
-        if (launchMode != null && process.isAlive) checkNotNull(beforeForcedStop).invoke()
+        if (supervisor.guardForcedStop && process.isAlive) checkNotNull(beforeForcedStop).invoke()
         if(groupAlive())signal(-id,9)
         if (process.isAlive) {
             if (id > 1 && startTime != null && birth(id) == startTime) signal(id,9)
@@ -196,12 +200,10 @@ class Launcher(private val manager: RuntimeManager) {
         expectedGeneration: Long = backends.workspaceGeneration.value,
         report: (EngineLaunchMode) -> Unit = {}
     ): LocalAgentChild {
-        if (setup?.chatBridge != true)
-            return spawnAgent(args, setup, preferred?.let { backends.find(it.name) } ?: backends.current)
         val target = preferred?.let { SelectedLaunch(it.name, false, true, expectedGeneration) }
             ?: backends.picker().launchTarget(expectedGeneration)
         val selected = backends.find(target.id)
-        val backend = target.checked(selected, backends.compatible, selected.restriction(),
+        val backend = target.forAgent(setup?.kind ?: CommandKind.CLIENT, selected, backends.compatible, selected.restriction(),
             { backends.workspaceGeneration.value }) { selected.checkClient() }
         currentCoroutineContext().ensureActive()
         if (backend !== selected) log.append("${selected.title} 未通过 CLI 检查，本次使用 ${backend.title}")
@@ -219,9 +221,8 @@ class Launcher(private val manager: RuntimeManager) {
         check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "Agent 数据目录被重定向" }
         val target = AgentProgram.entries.single { it.argv == args }
         require(setup == null || setup.program == target)
-        val bridge = setup?.chatBridge == true
         val command = GuestCommand(paths.root, setup?.localArgs() ?: args, paths.home, data,
-            backend.workspace.projectsRoot(), paths.engines, kind = if (bridge) CommandKind.BRIDGE else CommandKind.CLIENT,
+            backend.workspace.projectsRoot(), paths.engines, kind = setup?.kind ?: CommandKind.CLIENT,
             managed = if (setup == null) target else null)
         return pipe(backend.spawn(command))
     }
@@ -246,7 +247,7 @@ class Launcher(private val manager: RuntimeManager) {
 
     private fun pipe(child: Child): LocalAgentChild {
         return LocalAgentChild(child.process, child::stop) {
-            val privileged = child.launchMode == null
+            val privileged = child.supervisor.privileged
             val handshake = LocalPipeHandshake(privileged)
             Thread({
                 try {
@@ -280,7 +281,9 @@ class Launcher(private val manager: RuntimeManager) {
         val shared = files.projectsRoot()
         check(shared == paths.workspaces) { "当前安卓装载器只允许应用内的项目目录" }
         val launchMode = loader.mode
-        val agent = kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT, CommandKind.PROBE, CommandKind.TERMINAL)
+        val supervisor = backends.accessOf(loader).supervisor
+        val agent = kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT, CommandKind.INVENTORY,
+            CommandKind.PROBE, CommandKind.TERMINAL)
         val lib = context.applicationInfo.nativeLibraryDir
         val node = nodeHome ?: paths.node
         val pnpm = paths.pnpm
@@ -347,7 +350,8 @@ class Launcher(private val manager: RuntimeManager) {
             "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=${prefix}/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
             "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=xterm-256color", "DEBIAN_FRONTEND=noninteractive",
             "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4",
-            if (kind == CommandKind.PROBE) "NODE_DISABLE_COMPILE_CACHE=1" else "NODE_COMPILE_CACHE=/opt/node-cache",
+            if (kind == CommandKind.PROBE || kind == CommandKind.INVENTORY) "NODE_DISABLE_COMPILE_CACHE=1"
+            else "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
         if (launchMode != EngineLaunchMode.PROOT) {
             val regular = !agent && dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty()
@@ -356,7 +360,8 @@ class Launcher(private val manager: RuntimeManager) {
                 phoneBinding.isEmpty() && startupBinding.isEmpty()
             val nodeEntry = args.firstOrNull() == "/opt/node/bin/node" &&
                 (regular || (isolated && args.getOrNull(1) == "-e"))
-            val ptyEntry = isolated && kind == CommandKind.TERMINAL && args == AgentSetupRequest.terminalArgs(context)
+            val ptyEntry = isolated && (TerminalProbe.matches(command) ||
+                kind == CommandKind.TERMINAL && args == AgentSetupRequest.terminalArgs(context))
             check(root == paths.root && workspace == shared && home == paths.home &&
                 (nodeEntry || ptyEntry) && engineHome == paths.engines && nodeHome == null) { "启动参数不符合运行方式" }
             check(loader.restriction() == null) { "当前系统不支持所选启动方式" }
@@ -373,16 +378,16 @@ class Launcher(private val manager: RuntimeManager) {
                 put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
             }
             // 仅交给 APK 自带监护者，启动客体前原生层会移除该变量。
-            if (loader !is PrivilegedBackend) {
+            if (!supervisor.privileged) {
                 put("DOUYA_GUEST_LEASE", RuntimeLock.path(paths.root.absolutePath).absolutePath)
                 put("DOUYA_GUEST_BOOT", backends.bootCount.toString())
             }
         }
-        val grant = if (loader is PrivilegedBackend) {
+        val grant = if (supervisor.privileged) {
             check(backends.rootAccess.allowed) { "Root 授权已失效" }
             checkNotNull(backends.rootAccess.kernel) { "需要本次授权" }
         } else null
-        fun child(label: String): Child = Child(spawn(pb), log, label, launchMode).also {
+        fun child(label: String): Child = Child(spawn(pb), log, label, launchMode, supervisor).also {
             if (grant != null) it.watchRoot { backends.rootLost(grant) }
         }
         if (agent) return child("CLI")
@@ -474,6 +479,13 @@ class Launcher(private val manager: RuntimeManager) {
             paths.engines, phoneFiles = true, startupTools = DshStartup.prepare(context, paths) ?: return false,
             startupConfig = DshStartupConfig(enabled = false), kind = CommandKind.SESSION))
         return collectProbe(probe)
+    }
+
+    internal suspend fun checkTerminal(backend: RuntimeBackend): Boolean {
+        val data = File(paths.runtime, "cli-data")
+        check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
+        return collectProbe(backend.spawn(GuestCommand(paths.root,TerminalProbe.args,
+            paths.home,data,backend.workspace.projectsRoot(),paths.engines,kind = CommandKind.PROBE)))
     }
 
     private suspend fun collectProbe(probe: Child): Boolean {

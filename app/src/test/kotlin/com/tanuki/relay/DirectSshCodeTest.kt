@@ -9,6 +9,40 @@ import org.junit.Test
 class DirectSshCodeTest {
     private fun direct(value: String) = (readComputerCode(value) as ComputerCode.DirectSsh).link
 
+    @Test fun typedCommandOnlyPrefillsAndCannotComeFromQrOrGallery() {
+        for ((text, expected) in listOf(
+            "  ssh mei@My-Mac.example " to "mei@my-mac.example",
+            "ssh -p 2200 guest@192.168.3.9" to "guest@192.168.3.9:2200",
+            "user@studio.example" to "user@studio.example",
+            "ssh://dev@office.example:2202" to "dev@office.example:2202",
+            "My-Mac.local" to "my-mac.local",
+            "10.20.30.42:2222" to "10.20.30.42:2222",
+            "ssh dev@[fd00::8] -p 2233" to "dev@[fd00::8]:2233"
+        )) {
+            val result = readPastedComputerCode(text) as ComputerCode.DirectSsh
+            assertEquals(expected,result.link)
+            assertTrue(runCatching { readComputerCode(text) }.exceptionOrNull() is PairProblem)
+        }
+        val addressCard = "ssh://user@192.168.20.8:22"
+        assertEquals(addressCard,(readPastedComputerCode(addressCard) as ComputerCode.DirectSsh).link)
+    }
+
+    @Test fun pastedCommandRejectsSecretsAndOptionsWithoutEchoingThem() {
+        for (value in listOf(
+            "ssh user:synthetic@computer", "ssh://user:synthetic@computer",
+            "ssh user@host date", "ssh -oProxyCommand=synthetic user@host",
+            "ssh user@host\nwhoami", "ssh user@host && date", "ssh user@host;date",
+            "ssh -i key.pem user@host", "ssh -p 22 guest@host:1234",
+            "ssh://user@host?key=synthetic", "ssh://user@host#synthetic",
+            "ssh -p 0 user@host", "ssh -p 65536 user@host", "ssh user@host\t",
+            "https://example.test", "ssh user@host\u0000", "ssh user@host\u202e"
+        )) {
+            val failure=runCatching { readPastedComputerCode(value) }.exceptionOrNull()
+            assertTrue(failure is PairProblem)
+            assertFalse(failure?.message.orEmpty().contains("synthetic"))
+        }
+    }
+
     @Test fun acceptsOnlyAddressAndLoginFieldsThenUsesTheOrdinaryLoginForm() {
         for (value in listOf(
             "ssh://guest@192.168.25.8:22", "ssh://build-user@10.0.0.2:2222",

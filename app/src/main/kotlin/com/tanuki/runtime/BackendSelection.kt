@@ -1,7 +1,43 @@
 package com.tanuki.runtime
 
+/** 物理监护协议由后端声明。字节 0 只供应用监护者，特权监护者各自保留独立的稳定锁位。 */
+internal class RuntimeSupervisor private constructor(val slot: Int) {
+    val privileged get() = slot != 0
+    val guardForcedStop get() = !privileged
+
+    companion object {
+        val APP = RuntimeSupervisor(0)
+        fun privileged(slot: Int): RuntimeSupervisor {
+            require(slot > 0) { "特权运行方式需要独立锁位" }
+            return RuntimeSupervisor(slot)
+        }
+    }
+
+    override fun equals(other: Any?) = other is RuntimeSupervisor && slot == other.slot
+    override fun hashCode() = slot
+}
+
+/** 逻辑运行方式负责同一应用内互斥，实际装载器决定跨进程锁和握手。 */
+internal data class RuntimeWriter(
+    val id: String, val supervisor: RuntimeSupervisor = RuntimeSupervisor.APP, val compatibilityLoader: String? = null
+)
+
+internal fun validateRegistrations(entries: Collection<BackendRegistration>) {
+    require(entries.map { it.id }.distinct().size == entries.size) { "运行方式标识重复" }
+    val slots = entries.filter { it.privileged }.map { it.supervisor.slot }
+    require(slots.distinct().size == slots.size) { "多个特权运行方式使用了同一锁位" }
+}
+
 /** 权限由注册能力决定。新后端不能因为名称陌生或漏写标记而出现在免 Root 列表。 */
-internal data class BackendRegistration(val id: String, val privileged: Boolean) {
+internal data class BackendRegistration(val id: String, val supervisor: RuntimeSupervisor) {
+    val privileged get() = supervisor.privileged
+    // 同一免 Root 运行方式可以使用兼容装载器。特权环境的登录、维护另持普通锁，
+    // 与已挂载的特权工作区双向互斥，不能在撤权后加入另一个运行方式的活动进程。
+    fun leaseOwner(loader: BackendRegistration): RuntimeWriter {
+        check(!loader.privileged || this == loader) { "不允许借用其他运行方式的特权" }
+        return RuntimeWriter(id, loader.supervisor, loader.id.takeIf { privileged && !loader.privileged })
+    }
+
     inline fun visible(rootAllowed: Boolean, restriction: () -> String?) =
         !privileged || (rootAllowed && restriction() == null)
 

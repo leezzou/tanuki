@@ -59,6 +59,24 @@ internal class BundledCliScripts(private val read: (String) -> ByteArray) {
     }
 }
 
+// 设备码登录也使用 CHECK，但其 localOnly 为真，必须先排除带登录逻辑的脚本。
+internal fun agentCommandKind(action: String, localOnly: Boolean): CommandKind = when {
+    localOnly -> CommandKind.CLIENT
+    action.isEmpty() -> CommandKind.BRIDGE
+    action == "INVENTORY" || action == "UPDATES" || action == "CHECK" -> CommandKind.INVENTORY
+    else -> CommandKind.CLIENT
+}
+
+internal class LocalNpmUnavailable : IllegalStateException("本机 npm 需要修复")
+
+/** 与内置安装器的发行清单对应。查询、登录和直接下载归档的程序都不要求 npm。 */
+internal fun requiresNpm(program: AgentProgram, action: String) =
+    (action == "INSTALL" || action == "UPDATE") && when (program) {
+        AgentProgram.CODEX, AgentProgram.CLAUDE, AgentProgram.GEMINI,
+        AgentProgram.OPENCODE, AgentProgram.QWEN -> true
+        AgentProgram.ANTIGRAVITY, AgentProgram.GOOSE, AgentProgram.PI, AgentProgram.CUSTOM -> false
+    }
+
 /** 仅接受 APK 内置的安装程序。SSH 命令中无用户输入、工作区路径或凭据。 */
 class AgentSetupRequest private constructor(
     val program: AgentProgram,
@@ -68,8 +86,9 @@ class AgentSetupRequest private constructor(
     private val local: Lazy<String>? = null,
     private val upgrade: AgentUpgrade? = null
 ) {
-    /** 只有本 APK 的对话桥可以随启动设置切换。安装、检查和登录保持兼容环境。 */
-    internal val chatBridge: Boolean get() = action.isEmpty() && !localOnly
+    internal val kind get() = agentCommandKind(action, localOnly)
+    internal val chatBridge: Boolean get() = kind == CommandKind.BRIDGE
+    internal val needsNpm get() = requiresNpm(program,action)
 
     internal fun localArgs() = if (action == "PTY") ptyArgs(source, program.name)
         else listOf("/opt/node/bin/node", "-e", checkNotNull(local).value, "--") + arguments()

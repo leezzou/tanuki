@@ -52,6 +52,8 @@ class TerminalDisplayDeviceTest {
         private var high = 0
         private var count = 0
         private var replyNs = 0L
+        private var packets = 0
+        private var waitingNs = 0L
         private var disconnected = false
 
         override fun send(channel: String, message: ByteBuffer?) {
@@ -60,6 +62,7 @@ class TerminalDisplayDeviceTest {
                 if (frame["type"] == "disconnected") disconnected = true
                 if (frame["type"] == "output" && replyNs == 0L) {
                     val data = frame["data"] as String
+                    packets++
                     val z = data.count { it == 'z' }
                     if (z > 0 && startNs == 0L) startNs = System.nanoTime()
                     count += z
@@ -80,7 +83,13 @@ class TerminalDisplayDeviceTest {
                 val call = codec.decodeMethodCall(checkNotNull(message).duplicate())
                 if (call.method == "displayConsumed") {
                     check(sentNs != 0L && call.argument<Number>("displaySequence")?.toLong() == sequence)
-                    latency += (System.nanoTime()-sentNs)/1000
+                    val now = System.nanoTime()
+                    latency += (now-sentNs)/1000
+                    // 只累加首包到查询应答之间确实在等待回执的区间。最后一次应答可能先于末批回执。
+                    if (startNs != 0L) {
+                        val end = if (replyNs == 0L) now else minOf(now, replyNs)
+                        waitingNs += (end - maxOf(startNs, sentNs)).coerceAtLeast(0L)
+                    }
                     sentNs = 0
                     units = 0
                 } else if (call.method == "write" && call.argument<Boolean>("typed") == false && count > 0) {
@@ -94,6 +103,12 @@ class TerminalDisplayDeviceTest {
             check(!disconnected && count == 1048576 && high <= 32768)
             check(startNs > 0 && replyNs > startNs && sentNs == 0L && latency.size >= 32)
             latency.sort()
+            val elapsedNs = replyNs - startNs
+            check(waitingNs in 0L..elapsedNs)
+            // 这里包括双方调度、通道、等待显示帧和解析，不能作为绘制或字符解析的单独耗时。
+            Log.i("DOUYA_BENCH", "engine=$engine outputPackets=$packets displayWindowUs=${elapsedNs/1000} " +
+                "waitingReceiptUs=${waitingNs/1000} outsideReceiptUs=${(elapsedNs-waitingNs)/1000} " +
+                "receiptMaxUs=${latency.last()}")
             Log.i("DOUYA_BENCH", "engine=$engine terminalUiBytes=$count maxBatchUnits=$high " +
                 "displayReceipts=${latency.size} receiptMedianUs=${latency[latency.size/2]} " +
                 "receiptP95Us=${latency[(latency.size*95-1)/100]} firstOutputToReplyMs=${(replyNs-startNs)/1000000}")

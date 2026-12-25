@@ -92,13 +92,17 @@ internal object ChannelAccess {
             .put("modelAccess", policy).put("antigravity", antigravity)
     }
 
+    // 编辑票据只用于设置提交。调用时继续以连接版本和已选模型为准，每轮重新核对权限。
+    fun editRevision(row: JSONObject): String = row.optString("editRevision").ifEmpty { row.getString("revision") }
+
     fun projection(row: JSONObject): Frame {
         val names = row.optJSONObject("modelNames") ?: JSONObject()
         val choices = row.optJSONObject("choices") ?: JSONObject()
         val access = row.optJSONObject("modelAccess") ?: JSONObject()
         val models = catalog(row)
         return mapOf(
-            "id" to row.getString("id"), "revision" to row.getString("revision"), "name" to row.getString("name"), "provider" to row.getString("provider"),
+            "id" to row.getString("id"), "revision" to row.getString("revision"), "editRevision" to editRevision(row),
+            "name" to row.getString("name"), "provider" to row.getString("provider"),
             "model" to row.optString("model"), "models" to models, "baseUrl" to row.optString("baseUrl"),
             "hasKey" to row.has("apiKey"), "noAuth" to row.optBoolean("noAuth"), "account" to row.optBoolean("account"),
             "awaitingDsh" to row.has("scopeRevision"),

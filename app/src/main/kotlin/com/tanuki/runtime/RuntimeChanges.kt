@@ -11,7 +11,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * 管理任务由 mutation 串行。目录替换还须排除存活的进程及旧宿主留下的监护者。
- * 只在同步提交期间占用整段文件锁。下载、解压、客体探测均在锁外，仍受上层事务约束。
+ * 替换目录、处理快照和清理共享缓存时占用整段文件锁。下载、解压、客体探测仍在锁外。
  */
 internal class RuntimeChanges(
     private val leases: FilesystemLeases,
@@ -34,6 +34,17 @@ internal class RuntimeChanges(
     fun <T> commit(change: () -> T): T {
         reap()
         return leases.transition(root, change)
+    }
+
+    /** 调用方已持有 mutation。复制或清理期间允许挂起，禁止嵌套启动客体或再次申请文件锁。 */
+    suspend fun <T> withDataFiles(action: suspend () -> T): T {
+        currentCoroutineContext().ensureActive()
+        reap()
+        return leases.reserveTransition(root).use {
+            requireReady()
+            currentCoroutineContext().ensureActive()
+            action()
+        }
     }
 
     /** 仅用于已批准的单文件提交。不得在临界区内等待审批、启动进程或执行容量扫描。 */

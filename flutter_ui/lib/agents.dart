@@ -68,6 +68,33 @@ bool _chooseAgentFirst(ChatModel chat) =>
     _agentReady(chat) &&
     !_dshInstalled(chat);
 
+// 只有完整清单中的每个程序都返回同一种诊断，才收起逐项安装入口。
+({String title, String detail})? _sshInventoryProblem(List<Wire> rows) {
+  if (rows.length != _agentPrograms.length ||
+      !_agentPrograms.every(
+        (entry) => rows.any((row) => row['program'] == entry.$1),
+      )) {
+    return null;
+  }
+  if (rows.every((row) => row['state'] == 'NO_NODE')) {
+    return (
+      title: 'SSH 找不到 Node.js',
+      detail:
+          '请在电脑上安装 Node.js，或确认非交互式 SSH 的 PATH 能找到 node。Mac 可检查 Homebrew 的安装路径。',
+    );
+  }
+  if (rows.every(
+    (row) => row['state'] == 'FAILED' && row['invalidInventory'] == true,
+  )) {
+    return (
+      title: '未收到有效的助手清单',
+      detail:
+          '远程助手需要 POSIX Shell 和 Node.js。Windows 可在 WSL 内开启 SSH 并连接该环境，也可在“管理连接”中配对 DSH Go 电脑版。',
+    );
+  }
+  return null;
+}
+
 bool _inProgress(Wire row) =>
     const {'START', 'DOWNLOAD', 'VERIFY', 'RETRY'}.contains(row['state']);
 
@@ -145,7 +172,7 @@ Future<void> chooseAgent(
   String? loginProgram,
   String? updateProgram,
   bool forParallel = false,
-  ValueChanged<String>? onPrepared,
+  void Function(String program, String? customRevision)? onPrepared,
 }) async {
   (String, String, bool, bool, String) currentTarget() => (
     chat.id,
@@ -244,12 +271,14 @@ Future<void> chooseAgent(
       if (!chat.has('remote') && chat.has('agentReady') && !chat.has('busy')) {
         await chat.action('hubInstallDsh');
       }
+    } else if (result == 'sshTerminal') {
+      if (_hasSshTerminal(chat)) _computerTerminal(context, chat);
     } else if (result == 'accounts') {
       await showAccounts(context, chat);
     } else if (result == 'hosts' || result == 'start') {
       await chat.action(result);
     } else if (onPrepared != null && _agentReady(chat)) {
-      onPrepared(result);
+      onPrepared(result, selectedModel?['customRevision'] as String?);
     } else if (forParallel && result != 'DSH' && _agentReady(chat)) {
       await chat.tryAction('parallelAdd', {
         'program': result,
@@ -268,6 +297,10 @@ Future<void> chooseAgent(
     chat.removeListener(observe);
   }
 }
+
+// DSH 内已有的旧授权依赖本机服务，新登录的 DeepSeek 账号由手机直接管理。
+bool _usesDshLogin(Wire row) =>
+    row['account'] == true && row['provider'] == 'deepseek-account';
 
 // 首次使用须明确选中计费渠道。多个账号即使有同名模型，也各自列出。
 Future<(Wire, String)?> _pickLaunchModel(
@@ -471,6 +504,7 @@ class _AgentPickerState extends State<_AgentPicker> {
     final compatible = options['compatible'] as Map?;
     return records(options['profiles']).any(
       (row) =>
+          (row['localCustom'] != true || program == 'CUSTOM') &&
           (compatible?[row['provider']] as List?)?.contains(program) == true &&
           (empty || _refreshable(row, program)),
     );
@@ -544,13 +578,85 @@ class _AgentPickerState extends State<_AgentPicker> {
     }
   }
 
+  Wire? get _custom {
+    final row = options['customCli'];
+    if (!_localCustomAvailable(chat)) return null;
+    if (optionsFailed) return {'error': '账号读取失败，仍可管理脚本'};
+    return row is Map ? Wire.from(row) : null;
+  }
+
+  Future<void> _manageCustom() async {
+    if (!mounted || !widget.current() || busy || !_localCustomAvailable(chat))
+      return;
+    await _pushHub(context, _CustomCliPage(chat));
+    if (mounted && widget.current()) await _readOptions();
+  }
+
+  Future<bool> _confirmDshLogin(
+    BuildContext ctx,
+    String label,
+    String model,
+  ) async {
+    final online = chat.has('online');
+    final ready = online || chat.has('installed');
+    final message = !ready
+        ? '需要先安装本机 DSH。'
+        : online
+        ? '将使用本机 DSH 中已登录的 DeepSeek 账号。'
+        : '将启动本机 DSH，使用其中的 DeepSeek 账号。';
+    final action = await showDialog<String>(
+      context: ctx,
+      animationStyle: panelMotion(ctx),
+      builder: (dialog) => AlertDialog(
+        scrollable: true,
+        title: const Text('使用本机 DSH 账号？'),
+        content: Text(
+          '$label · $model\n\n'
+          '${message}也可独立登录 DeepSeek，无需启动 DSH。原分配会保留。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, 'login'),
+            child: const Text('独立登录'),
+          ),
+          if (ready)
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, 'use'),
+              child: Text(online ? '继续使用' : '启动并使用'),
+            ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        !ctx.mounted ||
+        !widget.current() ||
+        remote ||
+        chat.has('relayOnly'))
+      return false;
+    if (action == 'login') {
+      await _pushHub(ctx, _Accounts(chat, initial: _AccountView.signIn));
+      if (mounted && widget.current()) await _readOptions();
+      return false;
+    }
+    // 确认期间启动条件发生变化，不能把用户同意“继续使用”解释为同意重启。
+    if (action != 'use' || busy || loadingOptions || refreshing) return false;
+    if (online != chat.has('online') || !online && !chat.has('installed')) {
+      chat.message('本机 DSH 状态已变化，请重新选择助手');
+      return false;
+    }
+    return true;
+  }
+
   Future<void> _launch(
     BuildContext ctx,
     String program,
     String label,
     List<Wire> channels, {
     Wire? bound,
-    bool useDefault = false,
   }) async {
     if (widget.loginOnly ||
         loadingOptions ||
@@ -558,21 +664,39 @@ class _AgentPickerState extends State<_AgentPicker> {
         busy ||
         !widget.current())
       return;
+    final custom = program == 'CUSTOM' ? _custom : null;
+    if (custom != null &&
+        (custom['enabled'] != true || custom['revision'] is! String))
+      return;
+    final selection = <String, dynamic>{
+      if (custom != null) ...{
+        'scope': chat.text('agentScope'),
+        'customRevision': custom['revision'],
+      },
+    };
     if (widget.preparing) {
+      if (custom != null) widget.onSelect(selection);
       Navigator.pop(ctx, program);
       return;
     }
-    if (optionsFailed) {
+    final scope = chat.text('agentScope');
+    if (!remote && scope.isEmpty) {
+      chat.message('尚未确认当前主机，请重新打开助手列表');
+      return;
+    }
+    if (!remote && (optionsFailed || options['profiles'] is! List)) {
       await _readOptions();
       if (!mounted || !widget.current()) return;
       if (optionsFailed) chat.message('账号读取失败，请重试');
       return;
     }
-    if (useDefault) {
-      final scope = chat.text('agentScope');
-      if (scope.isEmpty || remote || channels.isNotEmpty || _assigned(program))
+    if (!remote && channels.isEmpty) {
+      // 没有可用渠道不能等同于同意使用稍后出现的账号。仅在本机确实未绑定时使用 CLI 自带设置。
+      if (_assigned(program)) {
+        Navigator.pop(ctx, 'accounts');
         return;
-      widget.onSelect({'scope': scope, 'useDefault': true});
+      }
+      widget.onSelect({...selection, 'scope': scope, 'useDefault': true});
     } else if (channels.isNotEmpty) {
       final selected = bound == null
           ? await _pickLaunchModel(ctx, label, program, channels)
@@ -585,11 +709,23 @@ class _AgentPickerState extends State<_AgentPicker> {
           remote)
         return;
       final row = selected.$1;
+      if (_usesDshLogin(row)) {
+        if (!await _confirmDshLogin(
+              ctx,
+              label,
+              _channelLabel(row, selected.$2),
+            ) ||
+            !mounted ||
+            !ctx.mounted ||
+            !widget.current())
+          return;
+      }
       widget.onSelect({
+        ...selection,
         'profileId': row['id'],
         'revision': row['revision'],
         'model': selected.$2,
-        'scope': chat.text('agentScope'),
+        'scope': scope,
       });
     }
     if (ctx.mounted && widget.current()) Navigator.pop(ctx, program);
@@ -679,6 +815,16 @@ class _AgentPickerState extends State<_AgentPicker> {
     }
   }
 
+  bool get _npmMissing => !remote && chat.has('npmMissing');
+
+  bool _requiresRepair(String? name) =>
+      _npmMissing &&
+      name != null &&
+      name.isNotEmpty &&
+      !name.startsWith('https://');
+
+  Future<void> _openRepair() => _pushHub(context, _RuntimePage(chat));
+
   Future<void> updateProgram(Wire row, String label) async {
     final program = row['program'];
     bool valid() =>
@@ -699,6 +845,11 @@ class _AgentPickerState extends State<_AgentPicker> {
                   now['targetVersion'] == row['targetVersion'],
             );
     if (!valid()) return;
+    final source = _agentPrograms
+        .where((item) => item.$1 == program)
+        .firstOrNull
+        ?.$4;
+    if (_requiresRepair(source)) return _openRepair();
     final count = _openAgents(
       chat,
     ).where((s) => s['program'] == program).length;
@@ -736,6 +887,7 @@ class _AgentPickerState extends State<_AgentPicker> {
       ),
     );
     if (ok != true || !valid()) return;
+    if (_requiresRepair(source)) return _openRepair();
     setState(() => sending = true);
     try {
       await chat.action('updateAgent', {
@@ -774,6 +926,7 @@ class _AgentPickerState extends State<_AgentPicker> {
     bool valid() => mounted && widget.current() && _agentReady(chat) && !busy;
     if (!valid()) return;
     if (package != null) {
+      if (_requiresRepair(package)) return _openRepair();
       final name = host;
       final confirmed = await showDialog<bool>(
         context: context,
@@ -818,6 +971,7 @@ class _AgentPickerState extends State<_AgentPicker> {
         ),
       );
       if (confirmed != true || !valid()) return;
+      if (_requiresRepair(package)) return _openRepair();
     }
     setState(() => sending = true);
     try {
@@ -843,9 +997,32 @@ class _AgentPickerState extends State<_AgentPicker> {
       final ssh = chat.has('sshOnly');
       final installDsh = ready && !remote && !_dshInstalled(chat);
       final colors = Theme.of(ctx).colorScheme;
-      final states = {
-        for (final row in chat.rows('agentSetup')) row['program']: row,
-      };
+      final inventory = chat.rows('agentSetup');
+      final problem =
+          !widget.loginOnly && !widget.updateOnly && _hasSshTerminal(chat)
+          ? _sshInventoryProblem(inventory)
+          : null;
+      // 弹窗开始退出后，上一帧的按钮不能再发起检测或打开另一个终端。
+      bool canUseSsh() =>
+          ctx.mounted &&
+          widget.current() &&
+          _hasSshTerminal(chat) &&
+          ModalRoute.of(ctx)?.isCurrent == true;
+
+      final states = {for (final row in inventory) row['program']: row};
+      final custom = _custom;
+      if (custom != null) {
+        final path = states['CUSTOM'] ?? const <String, dynamic>{};
+        states['CUSTOM'] = {
+          ...path,
+          'state': custom['enabled'] != true
+              ? 'MISSING'
+              : custom['installed'] == true
+              ? 'AVAILABLE'
+              : path['state'],
+          'custom': custom,
+        };
+      }
       final locked = busy || scanning || refreshing;
       final missingModels = <String>{
         if (ready)
@@ -875,10 +1052,17 @@ class _AgentPickerState extends State<_AgentPicker> {
                 if (!widget.loginOnly && !widget.updateOnly)
                   TextButton(
                     onPressed: () => Navigator.pop(ctx, 'accounts'),
-                    child: Text(remote ? '账号与模型' : '账号与渠道'),
+                    child: Text(remote ? '手机 API Key' : '账号与渠道'),
                   ),
               ],
             ),
+            if (_npmMissing)
+              _HubRow(
+                Icons.build_outlined,
+                'npm 需要修复',
+                locked ? null : _openRepair,
+                detail: '前往运行环境',
+              ),
             const SizedBox(height: 6),
             Row(
               children: [
@@ -897,6 +1081,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                   ),
                 ),
                 if (ready &&
+                    problem == null &&
                     !widget.loginOnly &&
                     !widget.forParallel &&
                     !locked)
@@ -906,7 +1091,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                         : () => _inspect(online: true),
                     child: const Text('检查更新'),
                   ),
-                if (ready && !widget.loginOnly)
+                if (ready && !widget.loginOnly && problem == null)
                   SizedBox(
                     height: 44,
                     child: Center(
@@ -948,7 +1133,42 @@ class _AgentPickerState extends State<_AgentPicker> {
             const SizedBox(height: 4),
             if (!widget.forParallel && !widget.updateOnly)
               _RunningAgents(chat, filter: widget.loginProgram),
-            if (!widget.loginOnly && remote)
+            if (problem != null) ...[
+              const SizedBox(height: 12),
+              Text(problem.title, style: Theme.of(ctx).textTheme.titleMedium),
+              const SizedBox(height: 6),
+              Text(
+                problem.detail,
+                style: Theme.of(ctx).textTheme.bodyMedium?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () {
+                      if (canUseSsh()) Navigator.pop(ctx, 'sshTerminal');
+                    },
+                    icon: const Icon(Icons.terminal_rounded),
+                    label: const Text('打开电脑终端'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: locked || chat.text('codexLogin') == 'pending'
+                        ? null
+                        : () {
+                            if (!scanning && canUseSsh()) _inspect();
+                          },
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: Text(
+                      scanning || chat.has('checkingAgents') ? '正在检测' : '重新检测',
+                    ),
+                  ),
+                ],
+              ),
+            ] else if (!widget.loginOnly && remote)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Text(
@@ -966,6 +1186,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                 ),
               ),
             if (!ssh &&
+                (!remote || chat.has('online')) &&
                 !widget.updateOnly &&
                 !(widget.forParallel && ready) &&
                 (!widget.loginOnly || (!ready && !remote)))
@@ -1004,7 +1225,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                             : 'start',
                       ),
               ),
-            if (ready)
+            if (ready && problem == null)
               for (final (program, label, command, package) in _agentPrograms)
                 if ((!widget.updateOnly || program == widget.updateProgram) &&
                     (!widget.loginOnly ||
@@ -1065,6 +1286,18 @@ class _AgentPickerState extends State<_AgentPicker> {
     final checking =
         scanning || chat.has('checkingAgents') || chat.has('agentBusy');
     final ok = installed || state['state'] == 'AVAILABLE';
+    final custom = state['custom'] as Wire?;
+    final manage = custom == null || locked || loadingOptions
+        ? null
+        : _manageCustom;
+    final customLabel = custom == null
+        ? null
+        : custom['error'] as String? ??
+              (custom['enabled'] != true
+                  ? '已停用'
+                  : custom['installed'] == true
+                  ? custom['name'] as String?
+                  : _setupLabel(state, command));
     final channels = _agentOptions(options, program);
     final selected = channels
         .where((p) => (p['agents'] as List?)?.contains(program) == true)
@@ -1103,20 +1336,7 @@ class _AgentPickerState extends State<_AgentPicker> {
         ? null
         : blocked
         ? () => Navigator.pop(ctx, 'accounts')
-        : () => _launch(
-            ctx,
-            program,
-            label,
-            channels,
-            bound: selected,
-            useDefault:
-                unavailable ||
-                personalAgy ||
-                (localCodex &&
-                    auth == 'success' &&
-                    channels.isEmpty &&
-                    chat.text('agentScope').isNotEmpty),
-          );
+        : () => _launch(ctx, program, label, channels, bound: selected);
     return Column(
       children: [
         Row(
@@ -1125,7 +1345,9 @@ class _AgentPickerState extends State<_AgentPicker> {
             const SizedBox(width: 12),
             Expanded(
               child: InkWell(
-                onTap: unavailable && launch != null
+                onTap: custom != null && !ok
+                    ? manage
+                    : unavailable && launch != null
                     ? () => Navigator.pop(ctx, 'accounts')
                     : launch,
                 child: Padding(
@@ -1134,6 +1356,15 @@ class _AgentPickerState extends State<_AgentPicker> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(label, style: Theme.of(ctx).textTheme.titleMedium),
+                      if (custom?['installed'] == true &&
+                          ok &&
+                          (channels.isNotEmpty || unavailable))
+                        Text(
+                          custom!['name'] as String,
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       Text(
                         ok && optionsFailed
                             ? '${_setupLabel(state, command)} · 账号读取失败，点按重试'
@@ -1146,6 +1377,8 @@ class _AgentPickerState extends State<_AgentPicker> {
                             : ok && channels.isNotEmpty
                             ? selected == null
                                   ? '选择模型 · ${channels.length} 个渠道'
+                                  : _usesDshLogin(selected)
+                                  ? '本机 DSH · ${_channelLabel(selected, model)}'
                                   : "${selected['name']} · ${_channelLabel(selected, model)}"
                             : localCodex &&
                                   installed &&
@@ -1157,7 +1390,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                             ? localCodex
                                   ? '检测到外部命令，安装内置版后可用 ChatGPT 登录'
                                   : '检测到外部命令，安装内置版后可登录'
-                            : _setupLabel(state, command),
+                            : customLabel ?? _setupLabel(state, command),
                         style: TextStyle(
                           fontSize: 13,
                           color: ok || active
@@ -1172,6 +1405,12 @@ class _AgentPickerState extends State<_AgentPicker> {
                 ),
               ),
             ),
+            if (custom != null && ok)
+              IconButton(
+                tooltip: '管理自定义 CLI',
+                onPressed: manage,
+                icon: const Icon(Icons.settings_outlined, size: 20),
+              ),
             if (ok && selected != null)
               IconButton(
                 tooltip: '切换 $label 模型',
@@ -1204,6 +1443,14 @@ class _AgentPickerState extends State<_AgentPicker> {
               ),
             if ((checking && state.isEmpty) || active)
               const SizedBox(width: 64)
+            else if (custom != null && !ok)
+              Tooltip(
+                message: '管理自定义 CLI',
+                child: TextButton(
+                  onPressed: manage,
+                  child: Text(custom['enabled'] == true ? '导入' : '管理'),
+                ),
+              )
             else if (package == null && !ok)
               Tooltip(
                 message: '检测 $label',

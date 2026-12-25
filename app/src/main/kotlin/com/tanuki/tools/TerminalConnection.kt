@@ -29,7 +29,7 @@ internal class TerminalOutput(
     private val text = StringBuilder()
     private var timer: Job? = null
 
-    suspend fun append(data: String) = lock.withLock {
+    suspend fun append(data: String, immediate: Boolean = false) = lock.withLock {
         var offset = 0
         while (offset < data.length) {
             var end = minOf(data.length, offset + LIMIT - text.length)
@@ -39,7 +39,9 @@ internal class TerminalOutput(
             offset = end
             if (offset < data.length || text.length == LIMIT) flushLocked()
         }
-        if (text.isNotEmpty() && timer == null) timer = scope.launch {
+        // 输入后的首批回显直接发出，不先创建一次等待 12ms 又立即取消的协程。
+        if (immediate) flushLocked()
+        else if (text.isNotEmpty() && timer == null) timer = scope.launch {
             delay(12)
             lock.withLock {
                 timer = null

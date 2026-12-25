@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -21,7 +22,7 @@
 
 #define JNI(ret, name) JNIEXPORT ret JNICALL Java_com_tanuki_agents_ProjectFiles_##name
 #define IGNORE_SELF (void)self
-enum { TEXT_LIMIT = 16384, LIST_LIMIT = 128, SCAN_LIMIT = 256 };
+enum { TEXT_LIMIT = 16384, SCRIPT_LIMIT = 65536, LIST_LIMIT = 128, SCAN_LIMIT = 256 };
 static const int directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
 
 // 通过字节数组传递标准 UTF-8，避免 JNI 修订版 UTF-8 对路径产生意外转换。
@@ -46,9 +47,13 @@ static bool owned(const struct stat *s) {
     return s->st_uid == getuid() && !(s->st_mode & (S_ISUID | S_ISGID));
 }
 
-static bool ordinary(const struct stat *s) {
+static bool regular_with_limit(const struct stat *s, off_t limit) {
     return owned(s) && S_ISREG(s->st_mode) && s->st_nlink == 1 &&
-           s->st_size >= 0 && s->st_size <= TEXT_LIMIT;
+           s->st_size >= 0 && s->st_size <= limit;
+}
+
+static bool ordinary(const struct stat *s) {
+    return regular_with_limit(s, TEXT_LIMIT);
 }
 
 static bool same(const struct stat *a, const struct stat *b) {
@@ -153,8 +158,7 @@ done:
     return result;
 }
 
-JNI(jbyteArray, list)(JNIEnv *env, jobject self, jint parent) {
-    IGNORE_SELF;
+static jbyteArray list_entries(JNIEnv *env, jint parent, off_t limit) {
     struct stat root;
     if (!dir_stat(parent, &root)) return NULL;
     int fd = openat(parent, ".", directory_flags);
@@ -180,7 +184,7 @@ JNI(jbyteArray, list)(JNIEnv *env, jobject self, jint parent) {
         if (!count || count > NAME_MAX) continue;
         struct stat info;
         if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) || info.st_dev != root.st_dev ||
-            !owned(&info) || !(S_ISDIR(info.st_mode) || ordinary(&info))) continue;
+            !owned(&info) || !(S_ISDIR(info.st_mode) || regular_with_limit(&info, limit))) continue;
         data[length++] = S_ISDIR(info.st_mode) ? 1 : 2;
         memcpy(data + length, name, count + 1);
         length += count + 1;
@@ -188,6 +192,60 @@ JNI(jbyteArray, list)(JNIEnv *env, jobject self, jint parent) {
     }
     closedir(dir);
     return length ? binary(env, data, (jsize)length) : NULL;
+}
+
+JNI(jbyteArray, list)(JNIEnv *env, jobject self, jint parent) {
+    IGNORE_SELF;
+    return list_entries(env, parent, TEXT_LIMIT);
+}
+
+// 只供用户主动预览本机脚本。工具列表、文件读取和写入继续使用 TEXT_LIMIT。
+JNI(jbyteArray, userScriptList)(JNIEnv *env, jobject self, jint parent) {
+    IGNORE_SELF;
+    return list_entries(env, parent, SCRIPT_LIMIT);
+}
+
+static bool script_unchanged(const struct stat *a, const struct stat *b) {
+    return same(a, b) && regular_with_limit(b, SCRIPT_LIMIT) && a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+JNI(jbyteArray, userScriptRead)(JNIEnv *env, jobject self, jint parent, jbyteArray name) {
+    IGNORE_SELF;
+    struct stat root, before, after;
+    char leaf[NAME_MAX + 1], path[48];
+    if (!path_bytes(env, name, leaf, sizeof(leaf), false) || !dir_stat(parent, &root)) return NULL;
+    int pin = openat(parent, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (pin < 0) return NULL;
+    int fd = -1;
+    char *data = NULL;
+    jbyteArray result = NULL;
+    if (fstat(pin, &before) || !regular_with_limit(&before, SCRIPT_LIMIT) ||
+        before.st_dev != root.st_dev || !before.st_size || !proc_file(pin, path, sizeof(path))) goto done;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0 || fstat(fd, &after) || !script_unchanged(&before, &after)) goto done;
+    // 前 48 字节仅用于本机确认时比对，禁止把文件身份或路径传入 CLI。
+    const uint64_t stamp[] = {before.st_dev, before.st_ino, before.st_mtim.tv_sec,
+        before.st_mtim.tv_nsec, before.st_ctim.tv_sec, before.st_ctim.tv_nsec};
+    size_t size = (size_t)before.st_size;
+    data = malloc(sizeof(stamp) + size);
+    if (!data) goto done;
+    memcpy(data, stamp, sizeof(stamp));
+    size_t n = 0;
+    while (n < size) {
+        ssize_t count = read(fd, data + sizeof(stamp) + n, size - n);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) goto done;
+        n += (size_t)count;
+    }
+    if (!fstatat(parent, leaf, &after, AT_SYMLINK_NOFOLLOW) && script_unchanged(&before, &after))
+        result = binary(env, data, (jsize)(sizeof(stamp) + size));
+done:
+    free(data);
+    if (fd >= 0) close(fd);
+    close(pin);
+    return result;
 }
 
 // Android 会拒绝应用创建硬链接。临时文件只放在客体看不到的应用私有父目录，

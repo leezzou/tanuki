@@ -61,6 +61,55 @@ class CliModelSwitchTest {
         assertNotEquals(running,thread.frame()["modelTicket"])
     }
 
+    @Test fun confirmationMayStraddleACompleteReplyOnTheSameConnection() {
+        val thread = ready()
+        thread.begin("提问")
+        val turn = thread.models.ticket
+        thread.reply()
+        assertEquals(turn, thread.frame()["completedModelTicket"])
+        assertNotEquals(turn, thread.models.ticket)
+        assertThrows(IllegalStateException::class.java) { thread.models.checkSend(turn) }
+        val next = thread.models.begin(turn, pick(), true)
+        assertEquals("", thread.frame()["completedModelTicket"])
+        assertTrue(thread.models.consume(next))
+        assertThrows(IllegalStateException::class.java) { thread.models.begin(turn, pick(), true) }
+    }
+
+    @Test fun finishedTurnDoesNotPermitOpeningAnotherAccountOrReplayingAConfirmation() {
+        val thread = ready()
+        allow(other)
+        thread.begin("提问")
+        val turn = thread.models.ticket
+        thread.reply()
+        assertThrows(IllegalStateException::class.java) { thread.models.begin(turn, pick(other), false) }
+        assertThrows(IllegalStateException::class.java) { thread.models.begin(turn, pick(other), true) }
+        thread.models.leave()
+        assertEquals("", thread.frame()["completedModelTicket"])
+        assertThrows(IllegalStateException::class.java) { thread.models.begin(turn, pick(), true) }
+    }
+
+    @Test fun confirmationCannotCrossANewPromptDisconnectInterruptionOrToolTrace() {
+        val changes = listOf<(AgentThread) -> Unit>(
+            { it.reply(); it.begin("下一条") },
+            { it.reply(); it.connection = "second" },
+            { it.reply(); it.endConnection(keepText = true) },
+            { it.reply(); it.channelIssue = "已撤权" },
+            { it.update(mapOf("type" to "chunk", "text" to "未完成"))
+              it.update(mapOf("type" to "done", "reason" to "cancelled")) },
+            { it.update(mapOf("type" to "error", "message" to "拒绝")) },
+            { it.update(mapOf("type" to "done")) },
+            { it.update(mapOf("type" to "tool", "callId" to "tool")); it.reply() }
+        )
+        changes.forEach { change ->
+            val thread = ready()
+            thread.begin("提问")
+            val ticket = thread.models.ticket
+            change(thread)
+            assertEquals("", thread.frame()["completedModelTicket"])
+            assertThrows(IllegalStateException::class.java) { thread.models.begin(ticket, pick(), true) }
+        }
+    }
+
     @Test fun queuedChangeKeepsVisibleTextAndDraftWithoutSendingOrChangingDefaults() {
         val thread = ready()
         val models = thread.models

@@ -1,5 +1,6 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
@@ -19,6 +20,7 @@ void main() {
   late ChatModel chat;
   final calls = <String>[];
   final writes = <Wire>[];
+  final modelReads = <Wire>[];
 
   Future<void> mount(
     WidgetTester tester,
@@ -34,6 +36,8 @@ void main() {
     bool agy = false,
     bool emptyDeepSeek = false,
     bool restrictCodex = false,
+    bool rejectDsh = false,
+    bool missingRevision = false,
     List<Wire>? models,
     List<String>? discovered,
   }) async {
@@ -41,6 +45,7 @@ void main() {
     tester.view.physicalSize = sizes.first;
     addTearDown(tester.view.reset);
     calls.clear();
+    modelReads.clear();
     bool authorizing = false;
     bool refreshed = false;
     writes.clear();
@@ -54,6 +59,7 @@ void main() {
           Future<void>.delayed(const Duration(milliseconds: 100), () {
             chat.apply({
               'id': 's-first',
+              'agentScope': chat.text('agentScope'),
               'creating': false,
               'online': true,
               'cli': switchToCli,
@@ -78,6 +84,7 @@ void main() {
           refreshed = true;
           return {'stage': 'connected', 'issue': ''};
         }
+        if (method == 'hubSavedModels') modelReads.add(args);
         if (method == 'hubSavedModels')
           return discovered ?? ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
@@ -128,7 +135,8 @@ void main() {
               if (hasProfiles) ...[
                 {
                   'id': 'channel-one',
-                  'revision': 'first-revision',
+                  if (!missingRevision) 'revision': 'first-revision',
+                  'editRevision': 'form-version',
                   'provider': gateway ? 'magpie' : 'openai',
                   if (gateway) 'baseUrl': 'http://127.0.0.1:3425/v1',
                   'model': 'local/demo',
@@ -187,6 +195,12 @@ void main() {
           'hubBindAgent',
         ].contains(method)) {
           writes.add(args);
+          if (method == 'hubApplyDsh' && rejectDsh) {
+            throw PlatformException(
+              code: 'channel_changed',
+              message: '渠道已变更，请重新选择模型',
+            );
+          }
         }
         return null;
       },
@@ -257,6 +271,132 @@ void main() {
       'revision': 'local-revision',
       'model': 'ds-coding',
     });
+  });
+
+  for (final status in [
+    {'installed': true},
+    {'installed': false, 'dsh': '0.4.1'},
+  ]) {
+    testWidgets('空会话选模不收窄到本机 DSH · $status', (t) async {
+      // 空会话也会收到 DSH 这个占位名称，不能据此推定用户的选择。
+      await mount(t, {
+        ...status,
+        'id': '',
+        'online': false,
+        'agent': 'DSH',
+      }, independent: true);
+      await tap(t, picker);
+      expect(find.text('ds-coding'), findsOneWidget);
+      expect(find.text('ds-other'), findsOneWidget);
+      expect(find.text('ds-hidden'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('启动 DSH'),
+        ),
+        findsNothing,
+      );
+      expect(find.text('选择模型后，再指定使用它的助手。'), findsOneWidget);
+      await tap(t, 'ds-coding');
+      expect(find.text('Claude Code'), findsNothing);
+      expect(find.text('Qwen Code'), findsNothing);
+      expect(find.text('设为新对话默认模型'), findsOneWidget);
+      expect(writes, isEmpty);
+      await tap(t, 'Codex');
+      expect(calls, ['hubProfiles', 'hubBindAgent']);
+      expect(writes.single, {
+        'id': '',
+        'scope': 'phone',
+        'program': 'CODEX',
+        'profileId': 'deepseek-independent',
+        'revision': 'local-revision',
+        'model': 'ds-coding',
+      });
+    });
+  }
+
+  testWidgets('选模弹窗第一帧前启动 DSH，也不能改变空会话的目标', (t) async {
+    await mount(t, {
+      'id': '',
+      'online': false,
+      'installed': true,
+    }, independent: true);
+    await t.tap(find.text(picker));
+    chat.apply({'online': true});
+    await t.pumpAndSettle();
+    expect(find.text('会话已变化，请重新选择模型'), findsOneWidget);
+    expect(calls, isEmpty);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('窄屏空会话选择模型时，安装完成不切到 DSH 或更改已有授权', (t) async {
+    await mount(t, {
+      'id': '',
+      'online': false,
+      'installed': false,
+    }, independent: true);
+    await tap(t, picker);
+    await tap(t, 'ds-other');
+    for (final size in sizes) {
+      t.view.physicalSize = size;
+      await t.pump();
+      expect(t.takeException(), isNull);
+    }
+    t.view.physicalSize = sizes.first;
+    chat.apply({'installed': true, 'agent': 'DSH'});
+    await t.pumpAndSettle();
+    await tap(t, 'Claude Code');
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'program': 'CLAUDE',
+      'profileId': 'deepseek-independent',
+      'revision': 'local-revision',
+      'model': 'ds-other',
+    });
+    expect(calls, ['hubProfiles', 'hubBindAgent']);
+  });
+
+  testWidgets('空会话选模过程中 DSH 启动，旧选择不能转成 DSH 写入或助手默认值', (t) async {
+    await mount(t, {
+      'id': '',
+      'online': false,
+      'installed': true,
+    }, independent: true);
+    await tap(t, picker);
+    await tap(t, 'ds-coding');
+    chat.apply({'online': true});
+    await tap(t, 'Codex');
+    expect(calls, ['hubProfiles']);
+    expect(writes, isEmpty);
+    expect(find.text('会话已变化，请重新选择模型'), findsOneWidget);
+  });
+
+  testWidgets('空会话下显式按 Agent 选择 DSH 才打开预选，不分配到其他助手', (t) async {
+    await mount(
+      t,
+      {'id': '', 'online': false, 'installed': true, 'agent': 'DSH'},
+      independent: true,
+      hasProfiles: true,
+    );
+    await tap(t, account);
+    expect(find.textContaining('按 Agent 分配'), findsOneWidget);
+    await tap(t, '按 Agent');
+    await tap(t, 'DSH');
+    expect(find.text('为 DSH 选择模型'), findsOneWidget);
+    expect(find.text('ds-coding'), findsNothing);
+    await tap(t, 'local/demo');
+    expect(writes, isEmpty);
+    await tap(t, '确认切换');
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'profileId': 'channel-one',
+      'revision': 'first-revision',
+      'model': 'local/demo',
+    });
+    expect(calls, contains('hubApplyDsh'));
+    expect(calls, isNot(contains('hubBindAgent')));
   });
 
   testWidgets('未安装环境和 Agent 也能授权 DeepSeek，不启动 DSH 或 Codex', (tester) async {
@@ -338,6 +478,9 @@ void main() {
     expect(calls, containsAllInOrder(['create', 'hubApplyDsh']));
     expect(writes.single['profileId'], 'channel-one');
     expect(writes.single['id'], 's-first');
+    expect(writes.single['scope'], 'phone');
+    expect(writes.single['revision'], 'first-revision');
+    expect(writes.single['model'], 'local/demo');
   });
 
   testWidgets('从账号页选模返回时刷新关联状态', (tester) async {
@@ -453,6 +596,8 @@ void main() {
       models: [
         {
           'provider': 'douya-channel-one',
+          'profileId': 'channel-one',
+          'revision': 'first-revision',
           'model': 'local/demo',
           'name': '同步的副本',
           'label': '本地渠道',
@@ -477,8 +622,63 @@ void main() {
     expect(writes.single, {
       'id': 'a',
       'provider': 'douya-channel-one',
+      'scope': 'phone',
+      'profileId': 'channel-one',
+      'revision': 'first-revision',
       'model': 'local/demo',
       'effort': 'high',
+    });
+  });
+
+  testWidgets('本机模型目录中的旧授权不可借当前渠道重新选择推理强度', (t) async {
+    await mount(
+      t,
+      {'id': 'a', 'online': true},
+      hasProfiles: true,
+      models: [
+        {
+          'provider': 'douya-channel-one',
+          'profileId': 'channel-one',
+          'revision': 'stale',
+          'model': 'local/demo',
+          'name': '旧授权',
+          'label': '本机',
+          'efforts': [
+            {'id': 'high', 'name': '高'},
+          ],
+        },
+      ],
+    );
+    await tap(t, picker);
+    expect(find.text('旧授权'), findsNothing);
+    expect(find.text('local/demo'), findsOneWidget);
+    expect(find.text('推理强度'), findsNothing);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('远程模型即使与本机同名也不传手机的渠道身份', (t) async {
+    await mount(
+      t,
+      {'id': 'remote', 'online': true, 'remote': true},
+      hasProfiles: true,
+      models: [
+        {
+          'provider': 'douya-channel-one',
+          'profileId': 'channel-one',
+          'revision': 'remote',
+          'model': 'local/demo',
+          'name': '远程模型',
+          'label': '另一台主机',
+        },
+      ],
+    );
+    await tap(t, picker);
+    await tap(t, '远程模型');
+    expect(calls, ['hubCatalog', 'hubSelectModel']);
+    expect(writes.single, {
+      'id': 'remote',
+      'provider': 'douya-channel-one',
+      'model': 'local/demo',
     });
   });
 
@@ -501,7 +701,15 @@ void main() {
     expect(find.textContaining('凭据'), findsNothing);
     expect(writes, isEmpty);
     await tap(tester, '确认切换');
+    expect(modelReads.single, {
+      'id': 'a',
+      'profileId': 'channel-two',
+      'scope': 'phone',
+      'revision': 'second-revision',
+      'program': 'DSH',
+    });
     expect(writes.single['profileId'], 'channel-two');
+    expect(writes.single['revision'], 'second-revision');
     expect(writes.single['model'], 'local/second');
     expect(tester.takeException(), isNull);
   });
@@ -548,6 +756,67 @@ void main() {
     expect(find.byType(Composer), findsOneWidget);
   });
 
+  testWidgets('本机 DSH 渠道缺失连接版本时不借编辑版本创建或同步会话', (t) async {
+    await mount(
+      t,
+      {'id': '', 'online': true},
+      hasProfiles: true,
+      missingRevision: true,
+    );
+    await tap(t, picker);
+    await tap(t, 'local/demo');
+    if (find.text('确认切换').evaluate().isNotEmpty) await tap(t, '确认切换');
+    expect(calls, isNot(contains('create')));
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('本机 DSH 账号页的同步确认跨主机后失效', (t) async {
+    await mount(t, {'id': 'demo', 'online': true}, hasProfiles: true);
+    await tap(t, account);
+    final menu = find.byTooltip('渠道操作').first;
+    await t.ensureVisible(menu);
+    await t.pumpAndSettle();
+    await t.tap(menu);
+    await t.pumpAndSettle();
+    await tap(t, '应用到本机 DSH');
+    chat.apply({'agentScope': 'other'});
+    await tap(t, '应用');
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('本机 DSH 预选提交遇到凭据变化，保留选择页且不自动切换渠道', (t) async {
+    await mount(
+      t,
+      {'id': '', 'online': false, 'installed': true},
+      hasProfiles: true,
+      rejectDsh: true,
+    );
+    await tap(t, picker);
+    await tap(t, '为 DSH 选择模型');
+    await tap(t, 'local/demo');
+    await tap(t, '确认切换');
+    expect(writes.single, {
+      'id': '',
+      'profileId': 'channel-one',
+      'model': 'local/demo',
+      'scope': 'phone',
+      'revision': 'first-revision',
+    });
+    expect(find.text('为 DSH 选择模型'), findsOneWidget);
+    expect(
+      calls.where(
+        (m) => {
+          'agent',
+          'create',
+          'hubSelectModel',
+          'hubBindAgent',
+          'start',
+        }.contains(m),
+      ),
+      isEmpty,
+    );
+  });
+
   testWidgets('未启动 DSH 可预选已保存的渠道，只有确认后才提交', (tester) async {
     await mount(tester, {
       'id': '',
@@ -555,11 +824,19 @@ void main() {
       'installed': true,
     }, hasProfiles: true);
     await tap(tester, picker);
+    expect(find.text('local/demo'), findsNothing);
+    await tap(tester, '为 DSH 选择模型');
     await tap(tester, 'local/demo');
     expect(writes, isEmpty);
     await tap(tester, '确认切换');
-    expect(calls, ['hubProfiles', 'hubApplyDsh']);
-    expect(writes.single, {'id': '', 'profileId': 'channel-one'});
+    expect(calls, ['hubProfiles', 'hubProfiles', 'hubApplyDsh']);
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'profileId': 'channel-one',
+      'revision': 'first-revision',
+      'model': 'local/demo',
+    });
   });
 
   const runningCodex = {
@@ -622,6 +899,37 @@ void main() {
     await tester.pump();
     expect(await chat.tryAction('send', {'text': chat.input.text}), isTrue);
     expect(calls, ['hubCancelCliModel', 'send']);
+  });
+
+  testWidgets('同一回合正常结束后仍可确认保留文字且不能直接发送', (tester) async {
+    await mount(tester, runningCodex, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    chat.apply({
+      'running': false,
+      'modelTicket': 'idle-after-A',
+      'completedModelTicket': 'turn-A',
+    });
+    await tap(tester, '确认切换');
+    expect(calls, ['hubProfiles', 'hubSelectCli']);
+    expect(writes.single['modelTicket'], 'turn-A');
+    expect(writes.single['keepConversation'], isTrue);
+  });
+
+  testWidgets('确认期间跨渠道不得借用已结束的回合凭证', (tester) async {
+    await mount(tester, {
+      ...runningCodex,
+      'carryRevision': 'different',
+    }, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    chat.apply({
+      'running': false,
+      'modelTicket': 'idle-after-A',
+      'completedModelTicket': 'turn-A',
+    });
+    await tap(tester, '确认切换');
+    expect(writes, isEmpty);
   });
 
   testWidgets('确认期间同一对话结束回合或更换连接，不使用旧点击', (tester) async {

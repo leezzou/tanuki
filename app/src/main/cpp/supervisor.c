@@ -41,10 +41,19 @@ static int acquire(void) {
     struct flock lock = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 1 };
     if (fd < 0 || unsetenv("DOUYA_GUEST_LEASE") || fstat(fd, &s) || !S_ISREG(s.st_mode) ||
         s.st_uid != getuid() || s.st_nlink != 1 || fcntl(fd, F_SETLK, &lock)) return -1;
+    // 按实际运行身份与特权监护者双向互斥。宿主崩溃或切换时仍由此进程守住可写系统。
+    struct flock other = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 1, .l_len = 0 };
+    if (fcntl(fd, F_GETLK, &other) < 0 || other.l_type != F_UNLCK) return -1;
+    // Java 拿到共享租约之后，另一守护进程仍可能超时。启动前再检查一次持久标记。
+    if (fstat(fd, &s) < 0) return -1;
+    if (s.st_size == 24) {
+        uint32_t strong[2];
+        if (pread(fd, strong, sizeof(strong), 8) != (ssize_t)sizeof(strong) || strong[0] || strong[1]) return -1;
+    } else if (s.st_size != 0 && s.st_size != 8 && s.st_size != 1) return -1;
     return fd;
 }
 
-// 与 RuntimeLock 共用两段启动计数。计数与反码一同记录，残缺写入不会被当作旧任务。
+// 与 RuntimeLock 共用三段启动计数。计数与反码一同记录，残缺写入不会被当作旧任务。
 static uint32_t boot_words[2];
 static bool prepare_boot(void) {
     const char *text = getenv("DOUYA_GUEST_BOOT");
@@ -56,16 +65,14 @@ static bool prepare_boot(void) {
     return unsetenv("DOUYA_GUEST_BOOT") == 0;
 }
 
-static bool untracked(int fd, bool timeout) {
+// 首段保留旧版无跟踪标记。并发结束的共享 IPC 不得冲掉未知后代或强停证据。
+enum residue { WRITERS = 1, IPC_ONLY = 2 };
+static bool mark_residue(int fd, enum residue state) {
     ssize_t n;
-    const off_t position = timeout ? (off_t)sizeof(boot_words) : 0;
+    const off_t position = (off_t)state * (off_t)sizeof(boot_words);
     do { n = pwrite(fd, boot_words, sizeof(boot_words), position); } while (n < 0 && errno == EINTR);
-    // 强标记不能被并行的能力标记截断。空间不足时至少保留完整的第二段长度。
-    if (n != (ssize_t)sizeof(boot_words)) {
-        struct stat s;
-        if (fstat(fd, &s) || !timeout ||
-            (s.st_size < 16 && ftruncate(fd,16))) return false;
-    }
+    // 短写也不能放锁。调用方要么等待子进程真正结束，要么在首次执行前失败。
+    if (n != (ssize_t)sizeof(boot_words)) return false;
     int rc;
     do { rc = fsync(fd); } while (rc && errno == EINTR);
     return rc == 0;
@@ -216,7 +223,7 @@ static int monitor(pid_t leader, int fd, const sigset_t *events, const struct st
     if (leader) (void)kill(leader, SIGKILL);
     sweep(SIGKILL,loader);
     bool ipc = !leader && brokers_only(loader);
-    if (untracked(fd,!ipc)) {
+    if (mark_residue(fd, ipc ? IPC_ONLY : WRITERS)) {
         fputs(ipc ? "DOUYA_REAPER shared_ipc\n" : "DOUYA_REAPER timeout\n",stderr);
         return leader ? 128 + SIGKILL : result;
     }
@@ -247,15 +254,15 @@ int main(int argc, char **argv) {
         execv(argv[1],argv+1);
         return 126;
     }
+    // 安装前只探测自身，既不启动客体也不写租约。真实启动仍须在 fork 前独立取得跟踪能力。
+    // 失败时没有任何客体可残留，不能污染下次安装或让用户反复重启。
+    if (prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0) < 0) {
+        fputs("DOUYA_REAPER unsupported\n",stderr);
+        return 78;
+    }
+    if (argc == 2 && !strcmp(argv[1],"--probe-tracking")) return 0;
     int fd = acquire();
     if (fd < 0 || !prepare_boot()) { fputs("DOUYA_REAPER lease\n",stderr); return 71; }
-    if (prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0) < 0) {
-        if (!untracked(fd,false) || prctl(PR_SET_PDEATHSIG,SIGKILL) < 0 || getppid() != parent) return 71;
-        identity(parent);
-        fputs("DOUYA_REAPER unsupported\n",stderr);
-        execv(argv[1],argv+1);
-        return 126;
-    }
 
     struct stat image;
     struct stat *loader = named(argv[1],"libtawcroot.so") && !stat(argv[1],&image) ? &image : NULL;

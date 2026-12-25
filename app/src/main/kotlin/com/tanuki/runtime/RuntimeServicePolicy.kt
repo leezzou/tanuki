@@ -8,13 +8,32 @@ internal data class RuntimePicker(
     val options: List<BackendProbe>,
     val requested: String?,
     val decision: BackendDecision,
+    val inUse: Boolean = false,
 ) {
     val manualActive get() = requested != null && requested == decision.active
     val fallback get() = requested != null && requested != decision.active
 }
 
-internal fun runtimePicker(options: List<BackendProbe>, preferred: String?, manual: Boolean, rootAllowed: Boolean) =
-    RuntimePicker(options, preferred.takeIf { manual }, decideBackend(options, preferred, rootAllowed))
+internal fun runtimePicker(
+    options: List<BackendProbe>, preferred: String?, manual: Boolean, rootAllowed: Boolean,
+    activeWork: RuntimeWriter? = null,
+): RuntimePicker {
+    val decision = decideBackend(options, preferred, rootAllowed)
+    val normal = RuntimePicker(options, preferred.takeIf { manual }, decision)
+    // 只能跟随自动模式正在使用的免 Root 环境。不得继承别的进程的特权或覆盖手动选择。
+    if (manual || activeWork == null || activeWork.supervisor.privileged || activeWork.compatibilityLoader != null)
+        return normal
+    val pin = options.singleOrNull { it.id == activeWork.id }
+    if (pin?.privileged == true) return normal
+    val available = pin?.takeIf { it.available }
+    return normal.copy(inUse = true, decision = decision.copy(
+        active = available?.id, activeVerified = available?.elapsedMillis != null,
+    ))
+}
+
+/** 显式恢复自动选择时使用本轮实测，授权中途失效也不能复用已完成的特权成绩。 */
+internal fun automaticBackend(options: List<BackendProbe>, ready: Boolean, rootAllowed: Boolean): String? =
+    recommendBackend(options.filter { !ready || it.elapsedMillis != null }, rootAllowed)
 
 internal enum class BootStatus(val label: String) {
     PASSED("检查通过"), FAILED("检查未通过"), TIMED_OUT("检查超时"),

@@ -139,7 +139,49 @@ const managedGateway = (() => {
       return [part];
     });
   }
-  function requestOf(protocol,body,model,claudeTools) {
+  // 每次 CLI 调用独占一个回环服务。仅记住本轮工具声明的摘要，不保存对话、参数或凭据。
+  const turnCatalogs=new WeakMap();
+  function mentionsAddition(body) {
+    const mentioned=b=>['tool_addition','tool_definition','tool_removal'].includes(b?.type);
+    const contains=c=>mentioned(c)||array(c).some(b=>mentioned(b)||b?.type==='tool_result'&&array(b.content).some(mentioned));
+    return contains(body.system)||array(body.messages).some(m=>contains(m?.content));
+  }
+  const reservedTool=name=>name==='deepseek_web_search'||name==='deepseek_read_url';
+  const isRecord=v=>v!==null && typeof v==='object' && !Array.isArray(v);
+  function declaredTools(body,permitted) {
+    const candidates=new Set(permitted.filter(t=>deferred.has(t)).map(t=>t.name));
+    const result=new Map();
+    for(const t of array(body.tools)) {
+      const schema=t.input_schema;
+      if(!candidates.has(t.name) || !/^[A-Za-z0-9_-]{1,128}$/.test(t.name) || reservedTool(t.name) ||
+          (t.type!==undefined && t.type!=='custom') || t.defer_loading!==true || schema?.type!=='object' ||
+          (schema.properties!==undefined && !isRecord(schema.properties)) ||
+          (schema.required!==undefined && (!Array.isArray(schema.required)||!schema.required.every(k=>typeof k==='string'))) ||
+          (t.description!==undefined && typeof t.description!=='string') ||
+          !Object.keys(t).every(k=>['name','type','description','input_schema','defer_loading','cache_control'].includes(k))) continue;
+      result.set(t.name,digest([t.description??'',orderedJSON(t.input_schema)]));
+    }
+    return result;
+  }
+  // DeepSeek Flash 的中途系统消息使用 tool.name，回执中则是 tool_name。不能提升到初始系统提示。
+  function systemUpdate(m,added,loaded) {
+    ensure(Object.keys(m).length===2);
+    const parts=typeof m.content==='string'?[txt(m.content)]:m.content;
+    const content=parts.map(b=>{
+      if (b.type==='text') {
+        ensure(Object.keys(b).every(k=>['type','text','cache_control'].includes(k)));
+        return txt(b.text);
+      }
+      ensure(b.type==='tool_addition' && Object.keys(b).length===2 &&
+        b.tool?.type==='tool_reference' && Object.keys(b.tool).length===2);
+      const name=clean(b.tool.name);
+      if(!added.includes(name))added.push(name);
+      loaded.add(name);
+      return {type:'tool_addition',tool:{type:'tool_reference',name}};
+    });
+    return {role:'system',content};
+  }
+  function requestOf(protocol,body,model,claudeTools,session) {
     const messages=[], tools=[], system=[];
     const add = (role,content,extra={})=>{
       if (role==='system' || role==='developer') system.push(plain(content));
@@ -195,7 +237,41 @@ const managedGateway = (() => {
       }
       const permitted=permittedTools(body,tools);
       const allowed=new Set(permitted.map(t=>t.name));
+      const updates=mentionsAddition(body) || !!session?.previous?.added.length;
+      let catalog,awaiting=0;
+      if (updates) {
+        ensure(session && array(body.messages)[0]?.role==='user');
+        const all=array(body.tools);
+        ensure(all.length<=1024 && new Set(all.map(t=>t.name)).size===all.length &&
+          !all.some(t=>reservedTool(t.type)||reservedTool(t.name)));
+      }
+      if (session && (updates || !session.previous && tools.length)) {
+        catalog=declaredTools(body,permitted);
+        session.next={scope:session.scope,catalog:session.previous?.catalog??catalog,added:[]};
+      }
       for (const m of array(body.messages)) {
+        if (updates) {
+          // 先核实原始顺序，再拆分回执。空消息或系统更新不能把两段不相邻的历史拼成一对。
+          const parts=array(m.content);
+          ensure(['user','assistant','system'].includes(m.role) && (typeof m.content==='string'||parts.length));
+          ensure((!awaiting || m.role==='user') && parts.length>=awaiting &&
+            parts.every((p,i)=>(p.type==='tool_result')===(i<awaiting)));
+          awaiting=0;
+          if(m.role==='system') {
+            messages.push(systemUpdate(m,session.next.added,loaded));
+            continue;
+          }
+          for(const p of parts) {
+            if(p.type==='tool_use') {
+              ensure(isRecord(p.input) && clean(p.id).trim() && clean(p.name).trim() &&
+                (!catalog.has(p.name)||loaded.has(p.name)));
+              awaiting++;
+            } else if (p.type==='tool_result') {
+              ensure(clean(p.tool_use_id).trim() && (p.is_error===undefined || typeof p.is_error==='boolean') &&
+                (p.content===undefined || typeof p.content==='string' || Array.isArray(p.content)));
+            } else ensure(!awaiting && (p.type==='text' || p.type==='image' && m.role==='user'));
+          }
+        }
         if (typeof m.content==='string') {add(m.role,[txt(m.content)]);continue;}
         const content=[];
         let withResults=false;
@@ -211,6 +287,11 @@ const managedGateway = (() => {
         }
         // 工具调用后的第一条用户回合以所有回执开头，文本和图片按原顺序保留。
         add(m.role,content,withResults?{[sameUserTurn]:true}:{});
+      }
+      if(updates) {
+        // 两种加载方式可以共存，任何一种都不得把已声明的工具替换为同名的新定义。
+        ensure(session.next.added.length && (session.previous?.added??[]).every((name,i)=>session.next.added[i]===name));
+        for (const name of loaded) ensure(catalog.has(name) && catalog.get(name)===session.next.catalog.get(name));
       }
       if(loaded.size)ensure(paired(messages) && permitted.some(t=>!deferred.has(t)));
       messageTools=permitted.filter(t=>!deferred.has(t)||loaded.has(t.name));
@@ -308,7 +389,7 @@ const managedGateway = (() => {
   }
 
   // 账号调用只发给本机抽象套接字。参数里没有可替换的 HTTP 上游、凭据或额外请求头。
-  async function planStream(route,body,signal) {
+  async function planStream(route,body,signal,onStart) {
     const {createConnection}=require('node:net');
     const {PassThrough}=require('node:stream');
     const uuid=/^[a-f0-9-]{36}$/;
@@ -325,6 +406,12 @@ const managedGateway = (() => {
     const payload=Buffer.from(JSON.stringify(body));
     ensure(!signal?.aborted);
     if(payload.length>8*1024*1024) throw tooLarge;
+    // 对齐宿主对单条消息和嵌套工具回执的上限。不能先提交草稿再把本机超限当作服务端失败。
+    if(route.provider==='deepseek-login') for (const message of array(body.messages)) {
+      const content=array(message?.content);
+      if(content.length>4096 || content.some(b=>b?.type==='tool_result' && array(b.content).length>4096))throw tooLarge;
+    }
+    onStart?.();
     return new Promise((resolve,reject)=>{
       const socket=createConnection({path:'\0'+route.address,signal});
       let result,header='';
@@ -349,10 +436,12 @@ const managedGateway = (() => {
         }
         header+=bytes.subarray(0,index).toString('latin1');
         const remoteRefusal=origin && header==='403R';
-        if (!remoteRefusal && !/^[1-5][0-9]{2}$/.test(header)) return fail();
+        const localFormat=origin && route.provider==='deepseek-login' && header==='422L';
+        if (!remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header)) return fail();
         socket.off('data',read);
         result=new PassThrough();
-        result.statusCode=remoteRefusal?403:Number(header);
+        result.statusCode=remoteRefusal?403:localFormat?422:Number(header);
+        result.localFormat=localFormat;
         result.localRejection=origin && header==='403';
         result.headers={'content-type':'text/event-stream'};
         result.once('close',()=>socket.destroy());
@@ -608,8 +697,9 @@ const managedGateway = (() => {
   }
 
   // CLI 重新编码时对象键顺序可能改变；仅计算索引时排序，保留数组顺序和上游原始参数。
-  function argumentKey(call) {
-    return JSON.stringify(argumentsFor(call),(_,x)=>x && typeof x==='object' && !Array.isArray(x)
+  const argumentKey=call=>orderedJSON(argumentsFor(call));
+  function orderedJSON(value) {
+    return JSON.stringify(value,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
       ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x);
   }
   function paired(messages) {
@@ -939,6 +1029,83 @@ const managedGateway = (() => {
   // 只在上游确认完成后发送结束帧。工具名和参数可能分散在任意多个 TCP 包里。
   const messageFailure=Symbol();
   function incomplete(cause) { throw {[messageFailure]:cause}; }
+  function streamError(packet) {
+    if (!packet?.error && packet?.type!=='error') return;
+    // HTTP 200 之后只取已识别的错误类型，不能猜状态码或把服务端的错误正文交给 CLI。
+    const type=packet.error?.type;
+    incomplete(['permission_error','authentication_error','rate_limit_error','overloaded_error',
+      'invalid_request_error','api_error'].includes(type)?type:'stream');
+  }
+
+  // 原生 Messages 需要保留签名、事件顺序和供应商的扩展字段。按 SSE 空行切帧，
+  // 包括跨字节的 UTF-8 和跨包的 CRLF。解析只做检查，成功时原样发送。
+  async function* messageFrames(response) {
+    let line='',raw='',event='',data='',cr=false,total=0;
+    for await(let chunk of response) {
+      total+=Buffer.byteLength(chunk);
+      ensure(total<=32*1024*1024);
+      if(cr && chunk.startsWith('\n')) {raw+='\n';chunk=chunk.slice(1);}
+      cr=chunk.endsWith('\r');
+      let offset=0;
+      for(const end of chunk.matchAll(/\r\n|[\r\n]/g)) {
+        line+=chunk.slice(offset,end.index);
+        offset=end.index+end[0].length;
+        raw+=line+end[0];
+        if (!line) {
+          yield {raw,event,data};
+          raw=event=data='';
+        } else if (line.startsWith('event:')) event=line.slice(6).trimStart();
+        else if (line.startsWith('data:')) data+=line.slice(5).trimStart()+'\n';
+        else ensure(line.startsWith(':') || line.startsWith('id:') || line.startsWith('retry:'));
+        line='';
+      }
+      line+=chunk.slice(offset);
+    }
+    ensure(!line && !data && !event);
+    if(raw)yield {raw};
+  }
+
+  async function relayMessages(response,res,signal,sse) {
+    response.setEncoding('utf8');
+    const headers={'content-type':sse?'text/event-stream':'application/json',
+      'cache-control':'no-store','x-should-retry':'false'};
+    if(!sse) {
+      let raw='',total=0;
+      for await(const chunk of response) {
+        total+=Buffer.byteLength(chunk);
+        ensure(total<=32*1024*1024);
+        raw+=chunk;
+      }
+      streamError(JSON.parse(raw));
+      res.writeHead(200,headers).end(raw);
+      return;
+    }
+    const state=messageState();
+    let held='',tool=false;
+    for await(const {raw,event,data} of messageFrames(response)) {
+      ensure(!signal.aborted);
+      if(data?.trim()==='[DONE]') ensure(state.done && (!event || event==='done'));
+      else if(data) {
+        const packet=JSON.parse(data);
+        streamError(packet);
+        ensure(typeof packet.type==='string' && (!event || event===packet.type));
+        trackMessage(state,packet);
+        ensure(!state.invalid);
+        if(packet.content_block?.type==='tool_use' || packet.type==='message' &&
+           array(packet.content).some(b=>b.type==='tool_use'))tool=true;
+        if(['refusal','pause_turn','max_tokens','model_context_window_exceeded'].includes(state.reason))
+          incomplete(state.reason);
+      } else ensure(!event || event==='ping');
+      // 正文和心跳到达即发。首个候选工具及完成帧等到上游正常结束，以免错误后触发动作。
+      if(held || tool || state.reason || state.done) {held+=raw;continue;}
+      if(!res.headersSent)res.writeHead(200,headers);
+      if(!res.write(raw))await once(res,'drain',{signal});
+    }
+    ensure(state.done && (!tool || state.reason==='tool_use'));
+    if(!res.headersSent)res.writeHead(200,headers);
+    res.end(held);
+  }
+
   async function* translated(response,protocol,record,onModelIncomplete) {
     if (protocol==='responses') {yield* responseEvents(response,record,onModelIncomplete);return;}
     const pending=new Map();
@@ -946,13 +1113,8 @@ const managedGateway = (() => {
     const message=protocol==='messages'?(record?.[signed]??messageState()):null;
     let finish='',hasOutput=false,input=0,output=0;
     for await(const p of packets(response,protocol)) {
-      if (message && (p.error || p.type==='error')) {
-        // 这是已收到 HTTP 200 之后的流内错误。只取已知类型，绝不转交上游正文或推测状态码。
-        const type=p.error?.type;
-        incomplete(['permission_error','authentication_error','rate_limit_error','overloaded_error',
-          'invalid_request_error','api_error'].includes(type)?type:'stream');
-      }
-      ensure(!p.error && p.type!=='error');
+      if (message || protocol==='chat') streamError(p);
+      else ensure(!p.error && p.type!=='error');
       if (protocol==='dsh') {
         yield p;
         if (p.finish) return;
@@ -1260,9 +1422,11 @@ const managedGateway = (() => {
     return new URL(base+(protocol==='responses'?'/responses':'/chat/completions'));
   }
 
-  function post(target,headers,value,signal) {
+  function post(target,headers,value,signal,onStart) {
     const payload=Buffer.from(JSON.stringify(value));
     if (payload.length>limit) throw tooLarge;
+    ensure(!signal?.aborted);
+    onStart?.();
     const client=target.protocol==='https:'?https:http;
     const options={method:'POST',signal,agent:false,headers:{...headers,'content-length':payload.length}};
     return new Promise((resolve,reject)=>{
@@ -1299,10 +1463,10 @@ const managedGateway = (() => {
     reasoningEffort,onReasoningUnavailable,onModelStart,onModelStatus,onModelIncomplete,claudeTools}) {
     let stage = 'input', checkedStream=false, streamingMessages=false, directPlan=false, partial='';
     const controller=new AbortController();
-    let accountRequest=false;
+    let guardRetry=false,chatMessages=false;
     res.once('close',()=>{
-      // CLI 丢弃一条已经交付账号的请求时，随后到达的重试也可能再次计费。
-      if (accountRequest && !res.writableEnded) onModelIncomplete?.('stream',partial);
+      // 已提交的账号或 Messages 请求被 CLI 丢弃后，重发仍可能计费。
+      if (guardRetry && !res.writableEnded) onModelIncomplete?.('stream',partial);
       controller.abort();
     });
     try {
@@ -1335,11 +1499,18 @@ const managedGateway = (() => {
       // DeepSeek 的账号调用由宿主发出。先归一化各个 CLI 的工具和历史记录，不转发厂商私有字段。
       const pass=!scoped && source===protocol && (!hosted || stream && route.provider==='plan');
       const login=route.provider==='deepseek-login';
-      let normalized;
-      try { normalized=pass?null:requestOf(protocol,body,model,claudeTools); }
+      let normalized,session;
+      const server=req.socket?.server;
+      if(login && protocol==='messages' && model==='deepseek-flash' && Array.isArray(claudeTools) && server) {
+        const scope=digest([token,route.address,route.reasoningRevision,model]);
+        const previous=turnCatalogs.get(server);
+        session={scope,previous:previous?.scope===scope?previous:undefined};
+      }
+      try { normalized=pass?null:requestOf(protocol,body,model,claudeTools,session); }
       catch(error) {
-        if (protocol==='messages' && array(body.messages).some(m=>array(m?.content).some(b=>
-            b?.type==='tool_result' && array(b.content).some(p=>p?.type==='tool_reference'))))
+        if (protocol==='messages' && (session?.previous?.added.length || mentionsAddition(body) ||
+            array(body.messages).some(m=>array(m?.content).some(b=>
+              b?.type==='tool_result' && array(b.content).some(p=>p?.type==='tool_reference')))))
           onModelIncomplete?.('toolReference');
         throw error;
       }
@@ -1349,6 +1520,11 @@ const managedGateway = (() => {
       if((thinking || route.provider==='deepseek' && explicit && !pass) &&
           (typeof effort!=='string' || !Object.hasOwn(effortMap,effort))) throw unavailable;
       if(thinking && !supportsEffort(route))throw unsupported;
+      // 普通账号请求也要核对每组工具结果。保留显式思考的续接检查，不虚构回执或移动后续提问。
+      if(login && !thinking && !paired(normalized.messages)) {
+        onModelIncomplete?.('toolHistory');
+        throw Error('tool_history');
+      }
       const disabled=effort==='none'||body.thinking?.type==='disabled';
       const skipMemory=login && !thinking || route.provider==='deepseek' && disabled;
       if(skipMemory)memories.delete(conversation??req.socket?.server);
@@ -1376,15 +1552,20 @@ const managedGateway = (() => {
       }
       let response;
       stage='upstream';
-      onModelStart?.();
+      // 转换后的载荷仍可能在本机超限。只有通过最终大小检查后才允许提交草稿和恢复标识。
+      const start=()=>{
+        if(session?.next)turnCatalogs.set(server,session.next);
+        chatMessages=source==='chat' && protocol==='messages';
+        guardRetry=hosted || chatMessages || pass && protocol==='messages';
+        onModelStart?.();
+      };
       if (hosted) {
-        accountRequest=true;
-        response=await planStream(route,value,controller.signal);
+        response=await planStream(route,value,controller.signal,start);
       } else {
         const target=destination(route,source,model,!pass || stream);
         const headers=headersFor(route,source);
         if (pass && source==='messages' && req.headers['anthropic-beta']) headers['anthropic-beta']=req.headers['anthropic-beta'];
-        response=await post(target,headers,value,controller.signal);
+        response=await post(target,headers,value,controller.signal,start);
       }
       stage='reply';
       if (response.statusCode!==200) {
@@ -1392,6 +1573,7 @@ const managedGateway = (() => {
         if ([400,401,402,403,404,408,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
           // 不把手机上过期的凭据描述成服务端拒绝。接入其他 API 的普通 HTTP 响应没有这项标记。
           if(hosted && response.localRejection===true)onModelIncomplete?.('localChannel');
+          if(login && response.localFormat===true)onModelIncomplete?.('localFormat');
           onModelStatus?.(response.statusCode);
           res.writeHead(response.statusCode,{'content-type':'application/json','x-should-retry':'false'});
           res.end('{"error":{"message":"Channel unavailable"}}');
@@ -1405,13 +1587,17 @@ const managedGateway = (() => {
         await relayPlan(response,res,controller.signal,body,text=>{
           if(partial.length<1024*1024)partial+=text.slice(0,1024*1024-partial.length);
         });
+      } else if (pass && protocol==='messages') {
+        checkedStream=true;
+        streamingMessages=String(response.headers['content-type']??'').toLowerCase().includes('text/event-stream');
+        await relayMessages(response,res,controller.signal,streamingMessages);
       } else if (pass) {
         const mime=String(response.headers['content-type'] ?? '');
         res.writeHead(200,{'content-type':mime.includes('event-stream')?'text/event-stream':'application/json','cache-control':'no-store'});
         response.once('error',()=>res.destroy()).pipe(res);
       } else {
         const allowed=new Map(normalized.tools.map(t=>[t.name,t.parameters]));
-        checkedStream=source==='messages'||route.provider==='plan';
+        checkedStream=source==='messages'||route.provider==='plan'||chatMessages;
         streamingMessages=stream && protocol==='messages';
         await sendReply(res,translated(response,source,saved?.record,onModelIncomplete),protocol,stream,model,body,
           controller.signal,(text,calls)=>{
@@ -1439,7 +1625,7 @@ const managedGateway = (() => {
       req.resume();
       if (error===tooLarge && !res.headersSent) {
         // 上下文或工具结果在本机超限，不能把它报告为网络失败或继续重试。
-        onModelStatus?.(413);
+        onModelStatus?.(413,'local');
         res.writeHead(413,{'content-type':'application/json','x-should-retry':'false'});
         res.end('{"error":{"message":"Request too large"}}');
         return;
@@ -1452,7 +1638,7 @@ const managedGateway = (() => {
           res.end('data: {"type":"error","code":"incomplete_response","message":"Incomplete response"}\n\n');
           return;
         }
-        if (streamingMessages) {
+        if (streamingMessages && (!chatMessages || res.headersSent || error?.[messageFailure])) {
           // 让 CLI 正常读完已发送的文字，并明确结束为流内错误，不补造 message_stop 或 HTTP 错误。
           if(!res.headersSent)res.writeHead(200,{'content-type':'text/event-stream','cache-control':'no-store',
             'x-should-retry':'false'});

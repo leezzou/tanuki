@@ -20,8 +20,10 @@ internal class AgentAccess {
         return open(host, program, false, create)
     }
 
-    suspend fun open(host: Int?, program: AgentProgram, install: Boolean?, create: suspend () -> AgentPipe): AgentPipe {
-        val use = Use(host, program, install)
+    private suspend fun acquire(use: Use) {
+        val host = use.host
+        val program = use.program
+        val install = use.install
         fun admit(wait: Boolean): Use? = synchronized(uses) {
             val conflict = uses.firstOrNull { other ->
                 other.host == host && ((install != null && other.install != null) ||
@@ -40,10 +42,24 @@ internal class AgentAccess {
             withTimeoutOrNull(3_000) { previous.released.await() } ?: throw AgentBusy()
             admit(false)
         }
-        fun release() {
-            synchronized(uses) { uses.remove(use) }
-            use.released.complete(Unit)
-        }
+    }
+
+    private fun release(use: Use) {
+        synchronized(uses) { uses.remove(use) }
+        use.released.complete(Unit)
+    }
+
+    // 脚本副本的变更与启动共用一把门锁。已关闭而未退出的本机进程仍持有租约。
+    suspend fun <T> changeCustom(change: suspend () -> T): T {
+        val use = Use(null, AgentProgram.CUSTOM, true)
+        acquire(use)
+        try { return change() } finally { release(use) }
+    }
+
+    suspend fun open(host: Int?, program: AgentProgram, install: Boolean?, create: suspend () -> AgentPipe): AgentPipe {
+        val use = Use(host, program, install)
+        acquire(use)
+        fun release() = release(use)
         val pipe = try { create() } catch (e: Throwable) { release(); throw e }
         // 本机租约直到子进程退出才释放。远端独立管道关闭后不再共用会话。
         if (pipe is TrackedLocalPipe) {

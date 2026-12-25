@@ -1,5 +1,6 @@
 package com.tanuki.chat
 
+import com.tanuki.agents.CliSession
 import com.tanuki.runtime.AgentBusy
 import com.tanuki.runtime.AgentUpgrade
 import com.tanuki.runtime.AgentPipe
@@ -32,15 +33,30 @@ internal class AgentSetup(
     var onlineCheck = false
         private set
 
-    @Volatile private var antigravity: Frame? = null
-    fun verifiedAgy(local: Boolean) = managedAntigravity(antigravity, local)
+    private enum class Agy { INVALID, VERIFIED, RECHECK }
+    @Volatile private var antigravity = Agy.INVALID
+    private var agyRejections = 0L
+    val awaitingAgyVerification get() = antigravity == Agy.RECHECK
+    fun verifiedAgy(local: Boolean) = local && antigravity == Agy.VERIFIED
 
-    private fun record(program: AgentProgram, row: Frame) {
+    // 仅用于监视已绑定的会话。暂时取不到清单不能撤销正在返回的回答，账号和模型仍逐项检查。
+    fun activeChannelIssue(program: AgentProgram, local: Boolean, checkAccount: () -> String): String =
+        if (program == AgentProgram.ANTIGRAVITY && (!local || antigravity == Agy.INVALID)) CliSession.AGY_VERSION
+        else checkAccount()
+
+    private fun record(program: AgentProgram, row: Frame, inconclusive: Boolean = false) {
         states[program] = row
-        if (program == AgentProgram.ANTIGRAVITY) antigravity = row
+        if (program == AgentProgram.ANTIGRAVITY) {
+            antigravity = when {
+                managedAntigravity(row, true) -> Agy.VERIFIED
+                inconclusive && antigravity != Agy.INVALID -> Agy.RECHECK
+                else -> Agy.INVALID
+            }
+        }
     }
 
     fun invalidateAntigravity() {
+        agyRejections++
         val key = AgentProgram.ANTIGRAVITY
         record(key, mapOf("program" to key.name, "state" to "FAILED"))
         changed()
@@ -53,26 +69,45 @@ internal class AgentSetup(
         if (active != null || checking || !scope.isActive) return
         checking = true
         onlineCheck = online
+        val rejections = agyRejections
         changed()
         try {
+            var opened = false
+            var inconclusive = false
             val results = try {
-                withTimeout(40_000L) { exchange(inspect) { readProgramInventory(it) } }
+                withTimeout(40_000L) {
+                    exchange(inspect) {
+                        opened = true
+                        try {
+                            readProgramInventory(it)
+                        } catch (_: IllegalArgumentException) {
+                            // 已拿到管道却未收到完整清单。只传固定标识，保留原有 FAILED 授权判定。
+                            AgentProgram.entries.associateWith { mapOf("state" to "FAILED", "invalidInventory" to true) }
+                        }
+                    }
+                }
             } catch (_: TimeoutCancellationException) {
+                inconclusive = true
                 AgentProgram.entries.associateWith { mapOf("state" to "TIMEOUT") }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: AgentBusy) {
+                inconclusive = true
                 AgentProgram.entries.associateWith { mapOf("state" to "BUSY") }
             } catch (_: Exception) {
+                // 启动前未获得管道没有版本结论。协议异常或单项明确失败仍须收回授权。
+                inconclusive = !opened
                 AgentProgram.entries.associateWith { mapOf("state" to "FAILED") }
             }
             if (!scope.isActive) return
             results.forEach { (program, item) ->
+                // CLI 在检测途中拒绝了版本时，旧清单不得覆盖该判定。
+                if (program == AgentProgram.ANTIGRAVITY && rejections != agyRejections) return@forEach
                 val prior = states[program]
                 // 重开面板的本地检测只验证安装状态，不丢掉刚查询到的同版本升级结果。
                 val keep = (!online || item["source"] == "LOCAL") && prior?.get("state") == "INSTALLED" && item["version"] != null &&
                     prior["version"] == item["version"] && prior["source"] in setOf("ONLINE","OFFLINE")
-                record(program, if (keep) requireNotNull(prior) else item + ("program" to program.name))
+                record(program, if (keep) requireNotNull(prior) else item + ("program" to program.name), inconclusive)
             }
         } finally {
             checking = false
@@ -97,9 +132,17 @@ internal class AgentSetup(
         active = program
         val start = System.nanoTime()
         var status = "START"
+        var opened = false
+        val rejections = agyRejections
         var received = 0L
         var total = 0L
         fun update() {
+            if (program == AgentProgram.ANTIGRAVITY && rejections != agyRejections) {
+                changed()
+                return
+            }
+            // 单项检测没有版本信息。等待完整清单时只保持原回合，不能开放新渠道。
+            val pending = !install && (active != null || !opened || status in setOf("BUSY", "TIMEOUT", "INSTALLED"))
             record(program, buildMap {
                 put("program", program.name)
                 put("state", status)
@@ -120,7 +163,7 @@ internal class AgentSetup(
                     put("received", received)
                     put("total", total)
                 }
-            })
+            }, inconclusive = pending)
             changed()
         }
         update()
@@ -129,6 +172,7 @@ internal class AgentSetup(
             try {
                 status = withTimeout(if (install) 760_000L else 40_000L) {
                     exchange(startPipe) { input ->
+                        opened = true
                         readSetup(input, { bytes, size ->
                             withContext(Dispatchers.Main.immediate) {
                                 received = bytes
@@ -149,6 +193,8 @@ internal class AgentSetup(
                 status = "TIMEOUT"
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: com.tanuki.runtime.LocalNpmUnavailable) {
+                status = "NO_NPM"
             } catch (_: AgentBusy) {
                 status = "BUSY"
             } catch (_: Exception) {
@@ -159,8 +205,8 @@ internal class AgentSetup(
                 if (scope.isActive) update()
             }
             // 安装/单项检测回执没有版本，读回本机清单后才开放模型渠道。
-            if (scope.isActive && program == AgentProgram.ANTIGRAVITY && status == "INSTALLED" && upgrade == null)
-                recheckAgy()
+            if (scope.isActive && program == AgentProgram.ANTIGRAVITY && status == "INSTALLED" &&
+                upgrade == null && rejections == agyRejections) recheckAgy()
         }
     }
 }
@@ -190,7 +236,7 @@ private class SetupReader(input: InputStream) {
             require(byte in 65..90 || byte in 48..57 || byte == 95 || byte == 32 || byte == 46)
             text.append(byte.toChar())
         }
-        error("安装响应过长")
+        throw IllegalArgumentException("安装响应过长")
     }
     fun end() = require(stream.read() == -1)
 }

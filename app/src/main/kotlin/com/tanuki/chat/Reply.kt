@@ -34,6 +34,7 @@ internal fun AgentThread.forkReply(seq: Int): AgentThread {
     require(rows.length() > 0 && route.isNotBlank())
     return AgentThread(program).also { child ->
         child.route = route
+        child.customIdentity = customIdentity
         child.models.pinned = models.pinned
         child.models.loseContext()
         child.activeModel = activeModel

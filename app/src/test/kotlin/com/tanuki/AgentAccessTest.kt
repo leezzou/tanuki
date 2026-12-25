@@ -95,4 +95,26 @@ class AgentAccessTest {
         assertTrue(runCatching { access.open(null, AgentProgram.GEMINI, true) { error("模拟启动失败") } }.isFailure)
         install().close()
     }
+
+    @Test fun scriptChangesExcludeOnlyLocalCustomSessionsAndReleaseOnFailure() = runBlocking {
+        val gate = AgentAccess()
+        suspend fun local() = gate.open(null, AgentProgram.CUSTOM, null) { Pipe() }
+        val previous = object : Pipe(), TrackedLocalPipe {
+            lateinit var stopped: () -> Unit
+            override fun onStopped(callback: () -> Unit) { stopped = callback }
+        }
+        val session = gate.open(null, AgentProgram.CUSTOM, null) { previous }
+        assertTrue(runCatching { gate.changeCustom { } }.exceptionOrNull() is AgentBusy)
+        session.close()
+        assertTrue(runCatching { gate.changeCustom { } }.exceptionOrNull() is AgentBusy)
+        previous.stopped()
+        gate.changeCustom {
+            assertTrue(runCatching { local() }.exceptionOrNull() is AgentBusy)
+            assertTrue(runCatching { gate.changeCustom { } }.exceptionOrNull() is AgentBusy)
+            gate.open(null, AgentProgram.CODEX, null) { Pipe() }.close()
+            gate.open(3, AgentProgram.CUSTOM, null) { Pipe() }.close()
+        }
+        assertTrue(runCatching { gate.changeCustom { error("导入失败") } }.isFailure)
+        local().close()
+    }
 }

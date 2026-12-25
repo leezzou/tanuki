@@ -462,8 +462,12 @@ void main() {
       'busy': false,
       'agentReady': true,
       'preparingComponents': false,
-      'baseReady': true,
+      'baseReady': false,
     });
+    await tester.pump();
+    expect(find.text('基础环境已就绪'), findsNothing);
+    expect(find.text('选择 Agent'), findsOneWidget);
+    chat.apply({'baseReady': true});
     await tester.pump();
     expect(find.text('基础环境已就绪'), findsOneWidget);
     expect(find.text('选择 Agent'), findsOneWidget);

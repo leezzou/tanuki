@@ -1,6 +1,11 @@
 package com.tanuki.ui
 
 import android.os.SystemClock
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.tanuki.update.ApkInstallAccess
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +27,22 @@ import com.tanuki.update.UpdateCheckStatus
 import kotlinx.coroutines.delay
 import java.util.Locale
 
+/** 只在已下载的更新页观察授权。返回页面只刷新按钮，安装必须再次点击。 */
+@Composable
+internal fun rememberInstallAccess(): Boolean {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var allowed by remember(context) { mutableStateOf(false) }
+    DisposableEffect(lifecycle, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) allowed = ApkInstallAccess.allowed(context)
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    return allowed
+}
+
 /** 单列操作兼容小屏和大字体，状态、真实字节进度与安装确认始终分开。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -29,6 +50,7 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
     onCheck: () -> Unit, onDownload: () -> Unit, onInstall: () -> Unit, onCancel: () -> Unit,
     background: ApkUpdateCheckState = ApkUpdateCheckState(),
     onCleanCache: () -> Unit = {}, onOpenStorage: () -> Unit = {}, onOpenSettings: () -> Unit = {},
+    permissionGranted: Boolean = false, onPermission: () -> Unit = {},
     agentControls: @Composable () -> Unit = {}) {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var details by rememberSaveable { mutableStateOf(false) }
@@ -90,8 +112,16 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                     }
                 }
                 ready -> {
-                    if (!installAllowed) Text("请关闭本机 Agent、停止 DSH，并等待文件任务完成。安装包已保留。", style = MaterialTheme.typography.bodyMedium)
-                    TanukiPillButton(text = "安装更新", onClick = onInstall, enabled = installAllowed, modifier = Modifier.fillMaxWidth())
+                    Text(when {
+                        !installAllowed -> "请先结束本机助手、终端和文件任务。安装包已保留。"
+                        !permissionGranted -> "请在系统设置中允许豆芽安装应用，返回后再点安装更新。"
+                        else -> "同签名覆盖更新，保留环境、项目和对话。请在系统安装器中确认。"
+                    }, style = MaterialTheme.typography.bodyMedium)
+                    TanukiPillButton(
+                        text = if (permissionGranted) "安装更新" else "允许安装更新",
+                        onClick = if (permissionGranted) onInstall else onPermission,
+                        enabled = installAllowed, modifier = Modifier.fillMaxWidth()
+                    )
                     if (state.message.startsWith("无法打开")) Text(state.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                 }
                 candidate != null -> {

@@ -1,10 +1,16 @@
 # 研发与发布历史事实
 
+## 2026-12-25 助手工具和设备权限
+
+[0.1.43](https://github.com/leezzou/tanuki/releases/tag/v0.1.43) 对应 aac0625e3c2ba33e552590902bc62f03edead4a7，开发签名发布含六份附件。该版在无 DSH 环境中让三款 CLI 访问受控 WebView，分开手机工具、浏览器查看与操作授权，按轮清理工具连接。后续扩展到更多助手，MCP、技能和项目也可单独配置。权限、归档边界和实测范围分别见[工作台工具](WORKBENCH-TOOLS.md)、[工作台](WORKBENCH.md)、[测试记录](TEST-REPORT.md)。
+
+仍需验证实际设备上的手机协助、旧系统 WebView、授权账号、语音、耗电和 Root 容器。小型 chroot 没有私有 proc 时 Claude 可能无法识别工作目录。不要将程序版本检查或历史文字恢复写成完整的工具链和操作轨迹复现。
+
 ## 2026-12-25 应用内特权运行方式
 
 [0.1.42](https://github.com/leezzou/tanuki/releases/tag/v0.1.42) 对应 aa2122e19c33874a87c0f94debca71b7e1f3f136。复核六份附件，开发签名 com.tanuki.modern.workspacecheck，0.1.42 / 47，APK 28968307 字节，SHA-256 为 e45f187742ad5cd8a6b6544a2dffbc1aee5aa529b39524dd7ba475c24d32e525。
 APK 内的受限管理程序使用 Droidspaces 的 GPL-3.0-or-later 代码，保留来源、修改、署名与对应源码。复测时保持生产链接与 TLS 对齐方式，挂载后重新核对实际文件，终端读取以退出事件为准。模拟器内核探测结果为 8179，只有调试 shell 获得 Root。独立 Linux ARM64 测试内核结果为 8191。真机特权、休眠耗电、实际额度与公网弱网仍待测。不要把普通 chroot 或 PRoot 当作安全沙箱。
-后续版本将本机浏览器、MCP、技能与项目独立于 DSH，继续关注各 CLI 自带沙箱、模型差异与真实账号。见[特权运行环境](ROOT-RUNTIME.md)、[运行架构](RUNTIME-ARCHITECTURE.md)、[测试报告](TEST-REPORT.md)及 [0.1.43 后续交接](handoffs/20261225-1831-agent-tools.md)。
+后续版本将本机浏览器、MCP、技能与项目独立于 DSH，继续关注各 CLI 自带沙箱、模型差异与真实账号。见[特权运行环境](ROOT-RUNTIME.md)、[运行架构](RUNTIME-ARCHITECTURE.md)、[测试报告](TEST-REPORT.md)及[工作台工具](WORKBENCH-TOOLS.md)。
 
 ## 2026-12-25 运行环境与本机终端
 

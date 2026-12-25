@@ -11,6 +11,20 @@ class RuntimeServicePolicyTest {
     private val standard = BackendProbe("TAWCROOT", true, 31, privileged = false)
     private val failed = BackendProbe("DIRECT", false, null, "不兼容", privileged = false)
 
+    @Test fun automaticRechecksAuthorizationAndRequiresAWorkingProbeAfterInstallation() {
+        val pending = standard.copy(elapsedMillis = null)
+        assertNull(automaticBackend(listOf(root,pending,failed), ready = true, rootAllowed = false))
+        assertEquals(pending.id,automaticBackend(listOf(root,pending,failed), ready = false, rootAllowed = false))
+        assertNull(automaticBackend(listOf(root,failed),ready = false,rootAllowed = false))
+        assertEquals(root.id,automaticBackend(listOf(root,standard),ready = true,rootAllowed = true))
+        val next = automaticBackend(listOf(root,standard),ready = true,rootAllowed = false)
+        assertEquals(standard.id,next)
+        val restored = runtimePicker(listOf(root,standard),next,manual = false,rootAllowed = false)
+        assertFalse(restored.fallback)
+        assertNull(restored.requested)
+        assertEquals(standard.id,restored.launchTarget(5).id)
+    }
+
     @Test fun startupShowsActualChoiceWithoutRewritingTheManualPreference() {
         val options = listOf(root, standard, failed)
         val selected = runtimePicker(options, root.id, manual = true, rootAllowed = true)

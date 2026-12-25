@@ -14,6 +14,9 @@ import org.json.JSONObject
 
 internal typealias TerminalFeed = Channel<Map<String, Any?>>
 
+// 只绑定标签、输入代次和显示连接。不保存屏幕、命令或标题。
+internal data class TerminalStopSet(val revision: Long, val operations: Map<String, Long>)
+
 /** 本机终端归工作区所有，SSH 终端归单个已绑定的页面所有。两者不共用标签表。 */
 internal class LocalTerminals(
     private val scope: CoroutineScope,
@@ -25,6 +28,37 @@ internal class LocalTerminals(
     @Volatile private var closed = false
     private val tabs = linkedMapOf<String, LocalTerminal>()
     private val creation = Mutex()
+    private var revision = 0L
+
+    @Synchronized internal fun stopSet(): TerminalStopSet? {
+        if (creation.isLocked) return null
+        return snapshotForStop()
+    }
+
+    private fun snapshotForStop(): TerminalStopSet? {
+        if (closed || !current()) return null
+        val operations = mutableMapOf<String,Long>()
+        for (tab in tabs.values) {
+            val operation = tab.stopOperation() ?: return null
+            if (operation >= 0) operations[tab.id] = operation
+        }
+        return TerminalStopSet(revision, operations)
+    }
+
+    // 最多六个标签。同一次同步复核覆盖所有标签的输入、重连和关闭，不在这里等待进程退出。
+    @Synchronized internal fun closeConfirmed(expected: TerminalStopSet, closeAgents: () -> Boolean): Boolean {
+        if (!creation.tryLock()) return false
+        try {
+            val active = tabs.values.toList()
+            fun checkAll(index: Int): Boolean {
+                if (index < active.size) return synchronized(active[index]) { checkAll(index + 1) }
+                if (expected != snapshotForStop() || !closeAgents()) return false
+                expected.operations.keys.forEach(::close)
+                return true
+            }
+            return checkAll(0)
+        } finally { creation.unlock() }
+    }
 
     @Synchronized fun list() = tabs.values.map { it.info() }
     @Synchronized fun find(id: String) = checkNotNull(tabs[terminalId(id)]) { "终端已关闭" }
@@ -40,7 +74,7 @@ internal class LocalTerminals(
             synchronized(this) {
                 scope.ensureActive()
                 check(!closed && current())
-                LocalTerminal(scope, pipe, cols, rows, current).also { tabs[it.id] = it }
+                LocalTerminal(scope, pipe, cols, rows, current).also { tabs[it.id] = it; revision++ }
             }
         } catch (e: Throwable) {
             pipe.close()
@@ -49,7 +83,7 @@ internal class LocalTerminals(
     }
 
     fun close(id: String) {
-        synchronized(this) { tabs.remove(terminalId(id)) }?.close()
+        synchronized(this) { tabs.remove(terminalId(id))?.also { revision++ } }?.close()
     }
 
     fun closeAll() {
@@ -70,7 +104,7 @@ internal class LocalTerminal(
     private val ssh = pipe as? SshPty
     private var title = if (ssh != null) "SSH" else "Bash"
     private var size = dimensions(cols, rows)
-    private val screen = StringBuilder()
+    private val screen = TerminalSnapshot()
     private var current: TerminalFeed? = null
     // 输出结束或断开显示后，仍需辨别最后一次连接是否已被其他窗口替换。
     private var latest: TerminalFeed? = null
@@ -80,6 +114,14 @@ internal class LocalTerminal(
     private val sizes = if (ssh != null) Channel<Request>(Channel.CONFLATED) else null
     @Volatile private var typedAt = 0L
     private val echoBudget = java.util.concurrent.atomic.AtomicInteger()
+    private var operation = 0L
+    @Synchronized internal fun stopOperation(): Long? = when {
+        ssh != null -> null
+        !running -> -1L
+        outputEnded -> null
+        else -> operation
+    }
+
     private var running = true
     @Volatile private var outputEnded = false
     private var exitCode: Int? = null
@@ -141,10 +183,10 @@ internal class LocalTerminal(
                             }
                             event.getString("data")
                         }
-                        output.append(text)
                         // 提示符、回显与命令结果可能分多次抵达。仅在输入后短暂直发少量文字。
-                        if (echoBudget.get() > 0 && System.nanoTime() - typedAt in 0L..120_000_000L &&
-                            echoBudget.getAndAdd(-text.length) > 0) output.flush()
+                        val echo = echoBudget.get() > 0 && System.nanoTime() - typedAt in 0L..120_000_000L &&
+                            echoBudget.getAndAdd(-text.length) > 0
+                        output.append(text, immediate = echo)
                     }
                 }
             } catch (e: CancellationException) { throw e }
@@ -180,13 +222,15 @@ internal class LocalTerminal(
     @Synchronized fun rename(value: String) {
         require(value.isNotBlank() && value.length <= 120 && value.none(Char::isISOControl))
         title = value
+        operation++
     }
 
     @Synchronized fun attach(): TerminalFeed {
+        operation++
         current?.cancel()
         val feed = Channel<Map<String,Any?>>(32)
         latest = feed
-        check(feed.trySend(mapOf("type" to "snapshot", "info" to info(), "screen" to screen.toString(),
+        check(feed.trySend(mapOf("type" to "snapshot", "info" to info(), "screen" to screen.snapshot(),
             "writable" to (running && !outputEnded))).isSuccess)
         if (running) current = feed else feed.close()
         return feed
@@ -195,6 +239,7 @@ internal class LocalTerminal(
     // 后台显示超时立即收回输入权，已被替换的连接无权暂停新接收器。
     @Synchronized fun pauseDisplay(previous: TerminalFeed): Boolean {
         if (previous !== latest) return false
+        operation++
         current = null
         return true
     }
@@ -210,12 +255,14 @@ internal class LocalTerminal(
         typedAt = System.nanoTime()
         echoBudget.set(1024)
         enqueue(feed, JSONObject().put("type","write").put("data",data))
+        operation++
     }
 
     @Synchronized fun resize(feed: TerminalFeed, cols: Int, rows: Int) {
         val value = dimensions(cols, rows)
         enqueue(feed, value.put("type","resize"), sizes ?: writes)
         size = value
+        operation++
     }
 
     @Synchronized private fun maySend(feed: TerminalFeed?) =
@@ -229,11 +276,6 @@ internal class LocalTerminal(
         val feed = synchronized(this) {
             if (!running) return
             screen.append(frame["data"] as String)
-            val excess = screen.length - 65536
-            if (excess > 0) {
-                val offset = if (screen[excess].isLowSurrogate()) excess + 1 else excess
-                screen.delete(0, offset)
-            }
             current
         } ?: return
         deliver(feed, frame)

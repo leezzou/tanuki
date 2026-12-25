@@ -1,15 +1,14 @@
 part of 'main.dart';
 
+MaterialPageRoute<void> _hubRoute(Widget page) => MaterialPageRoute<void>(
+  settings: page is _HubPage || page is _RuntimePage || page is _AppearancePage
+      ? const RouteSettings(name: localHubRoute)
+      : null,
+  builder: (_) => page,
+);
+
 Future<void> _pushHub(BuildContext context, Widget page) =>
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        settings:
-            page is _HubPage || page is _RuntimePage || page is _AppearancePage
-            ? const RouteSettings(name: localHubRoute)
-            : null,
-        builder: (_) => page,
-      ),
-    );
+    Navigator.of(context).push(_hubRoute(page));
 
 Future<void> showDouyaSettings(BuildContext context, ChatModel chat) =>
     _pushHub(context, _HubPage(chat: chat, settings: true));
@@ -268,6 +267,8 @@ class _HubPageState extends State<_HubPage> {
           ? '正在停止'
           : chat.has('busy')
           ? '准备中'
+          : !remote && chat.has('npmMissing')
+          ? 'npm 待修复'
           : !remote && chat.has('online')
           ? '运行中'
           : chat.has('agentReady') || chat.has('installed')
@@ -396,6 +397,7 @@ class _HubPageState extends State<_HubPage> {
             () => showExtensions(context, chat),
           ),
         ],
+        '主机与运行环境': [localHost, remoteHost],
         '外观与交互': [
           _HubRow(
             Icons.palette_outlined,
@@ -423,7 +425,6 @@ class _HubPageState extends State<_HubPage> {
           ),
         ],
         '系统': [
-          localHost,
           _HubRow(
             Icons.phone_android_outlined,
             '手机控制',
@@ -467,10 +468,7 @@ class _HubPageState extends State<_HubPage> {
           ),
         ],
       };
-      final hosts = <String, List<_HubRow>>{
-        '主机与运行环境': [localHost, remoteHost],
-        '会话工具': tools,
-      };
+      final hosts = <String, List<_HubRow>>{'会话工具': tools};
       final items = <Widget>[];
       if (search.isNotEmpty) {
         final all = settings ? {...groups, ...hosts} : {...hosts, ...groups};
@@ -587,6 +585,7 @@ class _RuntimePage extends StatelessWidget {
           !chat.has('remote') && !chat.has('sshOnly') && !chat.has('relayOnly');
       final open = local && _openAgents(chat).isNotEmpty;
       final online = chat.has('online') && local;
+      final canStart = _localRuntimeIssue(chat) == null;
       final waitingFor = switch ((open, online)) {
         (true, true) => '关闭 Agent 并停止 DSH 后更新',
         (true, false) => '关闭 Agent 后更新',
@@ -632,7 +631,7 @@ class _RuntimePage extends StatelessWidget {
                       onChanged: toggleStart,
                     ),
                   ),
-                if (chat.has('serviceFailed') && !busy && !online)
+                if (chat.has('serviceFailed') && !busy && !online && canStart)
                   _HubRow(
                     Icons.info_outline_rounded,
                     chat.text('failure').isEmpty
@@ -698,6 +697,7 @@ class _RuntimePage extends StatelessWidget {
                     ),
                   )
                 else if (local &&
+                    canStart &&
                     !chat.has('runtimeStopped') &&
                     !hasDsh &&
                     chat.has('agentReady'))
@@ -706,8 +706,11 @@ class _RuntimePage extends StatelessWidget {
                     '选择 Agent',
                     () => chooseAgent(context, chat),
                   )
-                else if (!chat.has('remote') &&
-                    (!chat.has('runtimeStopped') || !chat.has('baseReady')))
+                else if (local &&
+                    (online ||
+                        canStart &&
+                            (!chat.has('runtimeStopped') ||
+                                !chat.has('baseReady'))))
                   _HubRow(
                     online
                         ? Icons.stop_circle_outlined
@@ -725,10 +728,20 @@ class _RuntimePage extends StatelessWidget {
                   () => chat.action('maintenance'),
                 ),
                 _HubRow(
-                  Icons.monitor_heart_outlined,
-                  '运行状态与备份',
-                  () => chat.action('workspace'),
+                  Icons.inventory_2_outlined,
+                  '项目与备份',
+                  () => chat.action('backups'),
                 ),
+                if (const {
+                  'RECOVERY_REQUIRED',
+                  'RESTORED_PENDING_CHECK',
+                  'RESTORING',
+                }.contains(chat.text('dshUpdate')))
+                  _HubRow(
+                    Icons.monitor_heart_outlined,
+                    '运行状态与恢复',
+                    () => chat.action('workspace'),
+                  ),
               ]),
             ],
           ),

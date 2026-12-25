@@ -35,6 +35,15 @@ void main() {
           refreshAccount?.call(args['profileId'] as String);
           return {'issue': ''};
         }
+        if (method == 'hubRuntime') {
+          return {
+            'active': 'PROOT',
+            'stopped': false,
+            'ready': false,
+            'npmMissing': true,
+            'repairable': true,
+          };
+        }
         if (method == 'hubProfiles') return launchOptions;
         return null;
       },
@@ -67,7 +76,11 @@ void main() {
   }
 
   testWidgets('打开列表只读取一次安装状态，未安装与已安装的操作区分开', (tester) async {
-    await open(tester, {'id': 'one', 'agentReady': true});
+    await open(tester, {
+      'id': 'one',
+      'agentReady': true,
+      'agentScope': 'phone',
+    });
     expect(inspections, 1);
     chat.apply({'checkingAgents': true});
     await tester.pump();
@@ -92,7 +105,12 @@ void main() {
     expect(inspections, 2);
     await tap(tester, find.text('Claude Code'));
     expect(calls.single.$1, 'agent');
-    expect(calls.single.$2['program'], 'CLAUDE');
+    expect(calls.single.$2, {
+      'id': 'one',
+      'program': 'CLAUDE',
+      'scope': 'phone',
+      'useDefault': true,
+    });
   });
 
   testWidgets('启动途中打开选择器，首次恢复本机 DSH 对话后自动检测一次', (tester) async {
@@ -182,6 +200,103 @@ void main() {
       'revision': 'r1',
       'model': 'ds-b',
     });
+  });
+
+  Future<void> legacyBinding(
+    WidgetTester t, {
+    bool online = false,
+    bool installed = true,
+  }) async {
+    launchOptions = {
+      'profiles': [
+        {
+          'id': 'account-deepseek-account',
+          'provider': 'deepseek-account',
+          'name': 'DeepSeek 账号',
+          'revision': 'dsh-version',
+          'shared': true,
+          'account': true,
+          'signedIn': true,
+          'agents': ['CODEX', 'CLAUDE'],
+          'visible': ['CODEX', 'CLAUDE'],
+          'model': 'flash',
+          'models': ['flash', 'pro'],
+          'modelAccess': {
+            'CODEX': ['pro'],
+            'CLAUDE': ['flash'],
+          },
+        },
+      ],
+      'compatible': {
+        'deepseek-account': ['CODEX', 'CLAUDE'],
+      },
+    };
+    await open(t, {
+      'id': '',
+      'host': '本机',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'installed': installed,
+      'online': online,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+        {'program': 'CLAUDE', 'state': 'INSTALLED'},
+      ],
+    });
+  }
+
+  for (final member in [false, true]) {
+    testWidgets('已绑定本机 DSH 账号要先确认，按助手启动原模型 · 协作 $member', (t) async {
+      parallel = member;
+      await legacyBinding(t);
+      await tap(t, find.text('Codex'));
+      expect(find.text('使用本机 DSH 账号？'), findsOneWidget);
+      expect(find.textContaining('Codex · pro'), findsOneWidget);
+      expect(calls, isEmpty);
+      await tap(t, find.text('取消'));
+      expect(calls, isEmpty);
+      await tap(t, find.text('Claude Code'));
+      expect(find.textContaining('Claude Code · flash'), findsOneWidget);
+      await tap(t, find.text('启动并使用'));
+      expect(calls.single.$1, member ? 'parallelAdd' : 'agent');
+      expect(calls.single.$2, {
+        'id': '',
+        'program': 'CLAUDE',
+        'scope': 'phone',
+        'profileId': 'account-deepseek-account',
+        'revision': 'dsh-version',
+        'model': 'flash',
+      });
+    });
+  }
+
+  testWidgets('选择本机 DSH 时能转到独立登录，不擅自授权、改变分配或启动 DSH', (t) async {
+    await legacyBinding(t);
+    await tap(t, find.byTooltip('切换 Codex 模型'));
+    expect(find.text('flash'), findsNothing);
+    await tap(t, find.text('pro'));
+    await tap(t, find.text('独立登录'));
+    expect(find.text('登录 DeepSeek'), findsOneWidget);
+    expect(calls.map((item) => item.$1), ['hubProfiles']);
+  });
+
+  testWidgets('未安装 DSH 时保留旧分配，只能转向独立登录或取消', (t) async {
+    await legacyBinding(t, installed: false);
+    await tap(t, find.text('Codex'));
+    expect(find.text('独立登录'), findsOneWidget);
+    expect(find.text('启动并使用'), findsNothing);
+    expect(find.text('继续使用'), findsNothing);
+    await tap(t, find.text('取消'));
+    expect(calls, isEmpty);
+  });
+
+  testWidgets('本机 DSH 已在线时切换主机，旧确认不能提交', (t) async {
+    await legacyBinding(t, online: true);
+    await tap(t, find.text('Codex'));
+    expect(find.text('继续使用'), findsOneWidget);
+    chat.apply({'agentScope': 'another'});
+    await tap(t, find.text('继续使用'));
+    expect(calls, isEmpty);
   });
 
   Wire unavailable({bool assigned = true}) => {
@@ -497,6 +612,27 @@ void main() {
     expect(find.byType(LinearProgressIndicator), findsNothing);
   });
 
+  testWidgets('本机缺少 npm 时优先打开运行环境，不反复确认失败的安装', (tester) async {
+    await open(tester, {
+      'id': 'one',
+      'agentReady': true,
+      'host': '本机',
+      'agentScope': 'phone',
+      'npmMissing': true,
+      'runtimeControls': true,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'MISSING'},
+        {'program': 'CLAUDE', 'state': 'INSTALLED'},
+      ],
+    });
+    expect(find.textContaining('npm 需要修复'), findsOneWidget);
+    await tap(tester, find.byTooltip('安装 Codex'));
+    expect(find.text('运行环境'), findsOneWidget);
+    expect(find.text('检查并修复环境'), findsOneWidget);
+    expect(find.text('确认安装'), findsNothing);
+    expect(calls.map((entry) => entry.$1), ['hubRuntime']);
+  });
+
   testWidgets('安装明确告知主机、来源与登录，确认前不发出安装请求', (tester) async {
     await open(tester);
     await tap(tester, find.byTooltip('安装 Codex'));
@@ -547,7 +683,7 @@ void main() {
     expect(calls, hasLength(7));
   });
 
-  testWidgets('无 DSH 的本机也能管理 Agent，自定义 CLI 只检测', (tester) async {
+  testWidgets('本机无有效作用域时只检测自定义 PATH 命令，不导入脚本', (tester) async {
     await open(tester, {'id': '', 'agentReady': true, 'host': '本机'});
     await tap(tester, find.byTooltip('检测 自定义 CLI'));
     expect(calls.single.$1, 'checkAgent');
@@ -563,8 +699,73 @@ void main() {
     await tap(tester, find.byTooltip('检测 Antigravity'));
     expect(calls.last.$2['program'], 'ANTIGRAVITY');
     await tap(tester, find.text('Gemini CLI'));
-    expect(calls.last.$1, 'agent');
-    expect(calls.last.$2['program'], 'GEMINI');
+    expect(calls.where((call) => call.$1 == 'agent'), isEmpty);
+  });
+
+  testWidgets('本机已确认作用域时可直接启动无绑定的 Gemini CLI', (tester) async {
+    await open(tester, {
+      'id': '',
+      'agentReady': true,
+      'host': '本机',
+      'agentScope': 'phone',
+    });
+    await tap(tester, find.text('Gemini CLI'));
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2, {
+      'id': '',
+      'program': 'GEMINI',
+      'scope': 'phone',
+      'useDefault': true,
+    });
+  });
+
+  testWidgets('脚本自设地址只展示给自定义 CLI，不影响 Codex 个人登录', (tester) async {
+    launchOptions = {
+      'profiles': [
+        {
+          'id': 'private',
+          'revision': 'endpoint-1',
+          'localCustom': true,
+          'provider': 'openai',
+          'visible': ['CUSTOM'],
+          'agents': ['CUSTOM'],
+          'name': '脚本配置',
+          'model': 'local-only',
+          'models': ['local-only'],
+        },
+      ],
+      'compatible': {
+        'openai': ['CODEX', 'CUSTOM'],
+      },
+      'customCli': {
+        'installed': true,
+        'enabled': true,
+        'name': 'fixture.py',
+        'revision': 'script-2',
+      },
+    };
+    await open(tester, {
+      'id': 'one',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+        {'program': 'CUSTOM', 'state': 'AVAILABLE'},
+      ],
+    });
+    expect(find.text('用 ChatGPT 登录'), findsOneWidget);
+    expect(find.text('脚本配置 · local-only'), findsOneWidget);
+    await tap(tester, find.text('自定义 CLI'));
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2, {
+      'id': 'one',
+      'program': 'CUSTOM',
+      'scope': 'phone',
+      'profileId': 'private',
+      'customRevision': 'script-2',
+      'revision': 'endpoint-1',
+      'model': 'local-only',
+    });
   });
 
   testWidgets('进度来自宿主，安装过程不可发起第二项操作', (tester) async {
@@ -643,7 +844,12 @@ void main() {
   });
 
   testWidgets('手机安装 Codex 后可发起登录，显示真实进度并可取消、重试和新建', (tester) async {
-    await open(tester, {'id': 'one', 'installed': true, 'remote': false});
+    await open(tester, {
+      'id': 'one',
+      'installed': true,
+      'remote': false,
+      'agentScope': 'phone',
+    });
     expect(find.text('这台手机'), findsOneWidget);
     expect(find.text('用 ChatGPT 登录'), findsNothing);
     chat.apply({
@@ -698,12 +904,18 @@ void main() {
     expect(find.text('已登录'), findsOneWidget);
     await tap(tester, find.text('Codex'));
     expect(calls.last.$1, 'agent');
-    expect(calls.last.$2['program'], 'CODEX');
+    expect(calls.last.$2, {
+      'id': 'one',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'useDefault': true,
+    });
   });
 
   testWidgets('检测到自行安装的 Codex 仍可启动，登录入口只适用于内置版', (tester) async {
     await open(tester, {
       'id': 'one',
+      'agentScope': 'phone',
       'installed': true,
       'remote': false,
       'agentSetup': [
@@ -714,7 +926,51 @@ void main() {
     expect(find.text('用 ChatGPT 登录'), findsNothing);
     await tap(tester, find.text('Codex'));
     expect(calls.single.$1, 'agent');
+    expect(calls.single.$2, {
+      'id': 'one',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'useDefault': true,
+    });
   });
+
+  testWidgets('本机作用域未就绪时不能按空渠道启动', (tester) async {
+    await open(tester, {
+      'id': 'one',
+      'agentReady': true,
+      'agentSetup': [
+        {'program': 'CLAUDE', 'state': 'INSTALLED'},
+      ],
+    });
+    await tap(tester, find.text('Claude Code'));
+    expect(calls, isEmpty);
+    expect(find.text('Claude Code'), findsOneWidget);
+  });
+
+  for (final member in [true, false]) {
+    testWidgets('启动已绑定助手固定显示中的模型和渠道版本，协作成员 $member', (tester) async {
+      parallel = member;
+      await openChannels(tester, [
+        {
+          ...unavailable(),
+          'available': true,
+          'models': ['flash', 'pro'],
+          'model': 'flash',
+          'choices': {'CODEX': 'pro'},
+        },
+      ]);
+      await tap(tester, find.text('Codex'));
+      expect(calls.single.$1, member ? 'parallelAdd' : 'agent');
+      expect(calls.single.$2, {
+        'id': '',
+        'program': 'CODEX',
+        'scope': 'phone',
+        'profileId': 'ds-local',
+        'revision': 'before',
+        'model': 'pro',
+      });
+    });
+  }
 
   for (final ssh in [true, false]) {
     testWidgets('远程主机不显示手机上的 Codex 登录入口，SSH 模式 $ssh', (tester) async {
