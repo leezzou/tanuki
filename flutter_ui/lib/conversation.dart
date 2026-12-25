@@ -1102,6 +1102,7 @@ class _StepsState extends State<_Steps> {
     final current = widget.live && !expanded;
     final errors = steps.where((item) => item['status'] == 'FAILED').length;
     final stopped = steps.any((item) => item['status'] == 'CANCELLED');
+    final denied = steps.where((item) => item['status'] == 'DENIED').length;
     final reason = !busy && errors == steps.length && steps.isNotEmpty
         ? _sandboxNotice(steps.last)
         : null;
@@ -1149,6 +1150,8 @@ class _StepsState extends State<_Steps> {
                                     ? Icons.error_outline
                                     : stopped
                                     ? Icons.stop_circle_outlined
+                                    : denied > 0
+                                    ? Icons.block_rounded
                                     : Icons.done_all_rounded,
                                 size: 19,
                                 color: errors > 0
@@ -1163,7 +1166,7 @@ class _StepsState extends State<_Steps> {
                                           ? ' · 执行中'
                                           : stopped
                                           ? ' · 已中断'
-                                          : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
+                                          : ''}${denied > 0 ? ' · $denied 项未授权' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
                                   style: TextStyle(
                                     fontSize: 14,
                                     color: errors > 0
@@ -1199,6 +1202,7 @@ class _StepsState extends State<_Steps> {
                                 'FAILED' => '失败',
                                 'SUCCESS' => '完成',
                                 'CANCELLED' => '已中断',
+                                'DENIED' => '未授权',
                                 _ => '进行中',
                               },
                               if (step['ms'] != null) '${step['ms']} ms',

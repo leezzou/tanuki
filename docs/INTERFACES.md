@@ -1,5 +1,11 @@
 # 豆芽接口契约
 
+## 0.1.44 本机扩展接口
+
+- Flutter 通过 hubExtLocalList 和本机增删、分配接口访问 LocalCatalog。版本或主机变化时，旧选择不可覆盖新配置。Agent 的可用模型也要在提交时重新核对主机、账号修订和可见范围。失效时停止，不改投其他计费渠道。
+- 当轮清单由 LocalExtensions 构造。skill_list 和 skill_read 对应可见指令，mcp_catalog 和 mcp_call 负责列出服务、连接、枚举和调用。McpLink 在本机后端启动 cli/mcp-session.cjs。只允许 stdio 和 Streamable HTTP。更改策略后旧清单失效。LocalApprovals 以会话和请求标识区分授权，45 秒没有答复拒绝调用。被拒、失败和中断在历史与实时卡片中分开显示。
+- workspace_read 允许 list 与 read，workspace_write 仅允许 create。项目由用户在 Android 上选定。相对路径最多 12 层，禁止符号链接和多重链接。审批后再验文件和授权。已存在的文件保持不变。具体实现见 [ProjectBroker](../app/src/main/kotlin/com/tanuki/agents/ProjectBroker.kt) 和 [项目文件读写](../app/src/main/cpp/project_files.c)。
+
 ## 0.1.43 本机助手工具
 
 - 仅本机可调用 `hubExtDevices`。返回 `browserAvailable` 以及 `items` 数组，包含 `program, title, revision, browser, files, phone`。`hubExtAccess(program, kind, mode, revision)` 使用乐观锁并返回最新快照。浏览器模式为 control、view、off，共享文件为 view、off，手机为 confirm、off。拒绝未支持程序、旧版本和跨主机更改。

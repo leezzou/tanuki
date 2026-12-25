@@ -384,7 +384,7 @@ class _HubPageState extends State<_HubPage> {
               Icons.admin_panel_settings_outlined,
               'Agent 工具权限',
               () => showAgentTools(context, chat),
-              detail: '浏览器、共享文件和手机协助',
+              detail: '浏览器、项目文件和手机协助',
             ),
           _HubRow(
             Icons.extension_outlined,

@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-1831-agent-tools.md",
-  "recordSha256": "9606b010ecf921bdf526b13b21e9ca01536fac0698be24643ff9850d5d978c3e",
-  "sourceFingerprint": "cffa21db1925da3803529699068f3db281a170a44b34913e582b8e563afa7fa5",
-  "evidenceFingerprint": "734905c98c4aa93ba9bdc573a0a5f72eff563167a348a303b2beff9052bc7a41",
-  "fileCount": 1231
+  "record": "docs/handoffs/20261225-1922-local-extensions.md",
+  "recordSha256": "864ed97327d0bf37392defb505d496a763084934c94c31ca9f31de8b9fd34ead",
+  "sourceFingerprint": "66e40756c88c0305b0a50f3af1cd361f60cc5e9276d1cae8a2c442251ae606d5",
+  "evidenceFingerprint": "2febf6e01d6942df7535659ed6e58d33032f28d02828098d15139e80145ec822",
+  "fileCount": 1259
 }

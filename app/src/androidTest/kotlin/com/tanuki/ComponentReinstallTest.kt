@@ -45,7 +45,7 @@ class ComponentReinstallTest {
         val directory=File(context.cacheDir,"component-real-${System.nanoTime()}").apply { mkdirs() }
         val m=RuntimeManager(FixtureContext(context,directory))
         try {
-            for((name,sha) in archives) {
+            for((name,sha) in archives.take(2)) {
                 val source=File(downloads,name)
                 if(source.isFile) {
                     assertEquals("public archive integrity: $name",sha,Downloader.hash(source))
@@ -71,6 +71,16 @@ class ComponentReinstallTest {
             assertTrue(m.components.state.value.ubuntuInstalled);assertData()
             m.components.install(RuntimeComponent.NODE);awaitIdle(m)
             assertTrue(m.components.state.value.nodeInstalled);nodeVersion();assertData()
+            assertFalse(m.components.state.value.dshInstalled)
+            assertFalse(File(m.paths.pnpm, "${RuntimeManager.PNPM}/.verified").exists())
+            val (pluginArchive, pluginHash) = archives.last()
+            assertFalse(m.paths.downloads.list().orEmpty().any { it.startsWith(pluginArchive) })
+            // 另行请求插件工具，保留旧用例对 pnpm 可执行性和 Ubuntu 重装后数据保留的核对。
+            File(downloads, pluginArchive).takeIf { it.isFile }?.let { archive ->
+                assertEquals(pluginHash, Downloader.hash(archive))
+                archive.copyTo(File(m.paths.downloads, pluginArchive))
+            }
+            m.mutation.withLock { m.ensurePnpm() }
             m.components.uninstall(RuntimeComponent.UBUNTU);awaitIdle(m)
             assertFalse(m.components.state.value.ubuntuInstalled)
             assertTrue(m.components.state.value.nodeInstalled)

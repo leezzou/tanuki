@@ -1,14 +1,20 @@
 // 豆芽本机工具桥。手机上的控制权、操作票据、页面身份和浏览器连接凭据均留在 Kotlin 宿主。
 const douyaToolHost = (() => {
   const {randomUUID, timingSafeEqual} = require('node:crypto');
-  const supported = new Set(['CLAUDE', 'CODEX', 'OPENCODE']);
-  const offered = new Set(['status', 'browser_view', 'browser_action', 'shared_files', 'android_screen', 'android_click']);
+  const supported = new Set(['CLAUDE', 'CODEX', 'OPENCODE', 'GEMINI', 'QWEN', 'PI', 'GOOSE']);
+  const offered = new Set(['status', 'browser_view', 'browser_action', 'shared_files', 'android_screen', 'android_click',
+    'mcp_catalog', 'mcp_call', 'skill_list', 'skill_read', 'workspace_read', 'workspace_write']);
   const labels = {
     status:'浏览器权限', tabs:'查看标签页', snapshot:'读取页面', screenshot:'截取页面',
     navigate:'打开网页', new_tab:'新建标签页', select_tab:'切换标签', close_tab:'关闭标签',
     click:'点击页面控件', type:'填写页面内容', scroll:'滚动页面', back:'后退', forward:'前进',
     reload:'刷新页面', find:'查找页面内容', zoom:'缩放页面',
     list:'浏览共享目录', stat:'查看文件信息', read:'读取共享文件', screen:'请求读取屏幕', tap:'请求点击控件'
+  };
+  const extraLabels={
+    mcp_catalog:{catalog:'查看 MCP 工具'},mcp_call:{call:'调用 MCP 工具'},
+    skill_list:{list:'查看技能'},skill_read:{read:'读取技能'},
+    workspace_read:{list:'浏览项目',read:'读取项目文件'},workspace_write:{create:'新建项目文件'}
   };
   let module;
   const getModule = () => module ??= import('data:text/javascript;base64,'+douyaToolSource);
@@ -42,7 +48,7 @@ const douyaToolHost = (() => {
           res.on('end',()=>{ if(text)process.stdout.write(text+'\n'); });
         });
         req.on('error',()=>process.exit(1));
-        req.setTimeout(30000,()=>req.destroy());
+        req.setTimeout(100000,()=>req.destroy());
         req.end(line);
       }
       if(pending.length>131072)process.exit(1);
@@ -75,30 +81,96 @@ const douyaToolHost = (() => {
       // exec 没有交互式 MCP 审批框。只同步用户在豆芽授予的具名工具，不触及命令、其他服务器或沙箱策略。
       const grants=context.names.map(n=>n+'={approval_mode="approve"}').join(',');
       const setting='mcp_servers.'+name+'={command='+JSON.stringify(command)+',args='+JSON.stringify(node.slice(1))+
-        ',env_vars=["DOUYA_TOOL_LINK"],startup_timeout_sec=12,tool_timeout_sec=30,enabled_tools='+
+        ',env_vars=["DOUYA_TOOL_LINK"],startup_timeout_sec=12,tool_timeout_sec=105,enabled_tools='+
         JSON.stringify(context.names)+',tools={'+grants+'}}';
       args.splice(1,0,'-c',setting);
     } else if(program==='OPENCODE') {
       const cfg=JSON.parse(env.OPENCODE_CONFIG_CONTENT||'{}');
-      cfg.mcp={...cfg.mcp,[name]:{type:'local',command:node,enabled:true,timeout:30000}};
+      cfg.mcp={...cfg.mcp,[name]:{type:'local',command:node,enabled:true,timeout:105000}};
       env.OPENCODE_CONFIG_CONTENT=JSON.stringify(cfg);
+    } else {
+      // 每轮使用新的具名连接，避免项目内同名服务继承这次授权。所有操作仍由宿主逐次复核。
+      const fs=require('node:fs'), path=require('node:path');
+      const server=name+randomUUID().slice(0,8);
+      const list=context.names.map(n=>'mcp__'+server+'__'+n).join(',');
+      const spec={command,args:node.slice(1),env:{DOUYA_TOOL_LINK:'${DOUYA_TOOL_LINK}'}};
+      const config={mcpServers:{[server]:{...spec,includeTools:context.names}}};
+      function folder() {
+        return turn.temp??=fs.mkdtempSync(path.join(fs.realpathSync(env.HOME),'douya-tools-'));
+      }
+      function write(file,data) {
+        const dest=path.join(folder(),file);
+        fs.writeFileSync(dest,data,{flag:'wx',mode:0o600});
+        return dest;
+      }
+      if(program==='QWEN'){
+        delete config.mcpServers[server].env;
+        config.mcpServers[server].alwaysLoadTools=true;
+        args.push('--mcp-config',JSON.stringify(config),'--allowed-tools',list);
+      }else if(program==='GEMINI'){
+        // 原生账号由官方 CLI 在既有个人目录中管理。单独配置的模型渠道才有专属会话目录。
+        if(!env.GOOGLE_GEMINI_BASE_URL || !env.GEMINI_CLI_TRUSTED_FOLDERS_PATH){
+          delete env.DOUYA_TOOL_LINK;
+          return;
+        }
+        env.GEMINI_CLI_HOME=folder();
+        fs.mkdirSync(path.join(folder(),'.gemini'),{mode:0o700});
+        const profile=path.join(env.HOME,'.gemini');
+        for(const channel of ['tmp','history']){
+          const target=path.join(profile,channel);
+          try{fs.mkdirSync(target,{mode:0o700});}catch(e){if(e.code!=='EEXIST')throw e;}
+          if(fs.realpathSync(target)!==target||!fs.lstatSync(target).isDirectory())throw Error('invalid profile');
+          // 绝对客体路径在不同装载器下不一定指向同一位置，保持在当前独立渠道的目录树内。
+          const parent=path.join(folder(),'.gemini');
+          const link=path.join(parent,channel);
+          fs.symlinkSync(path.relative(parent,target),link);
+          if(fs.realpathSync(link)!==target)throw Error('invalid session link');
+        }
+        write('.gemini/settings.json',JSON.stringify({...config,security:{auth:{selectedType:'gemini-api-key'}}}));
+        const policy=context.names.map(n=>'[[rule]]\nmcpName = "'+server+'"\ntoolName = "'+n+
+          '"\ndecision = "allow"\npriority = 100\n').join('\n');
+        args.push('--policy',write('tools.toml',policy));
+      }else if(program==='PI'){
+        // --no-extensions 抑制自动发现，只显式装载官方 MCP 和本轮服务器声明。
+        if(args.includes('--no-extensions'))args.push('--extension','builtin:mcp');
+        const setup='export default pi => {pi.registerMcpServer("'+server+'",'+JSON.stringify({...spec,exposure:'direct',timeout:105})+')}';
+        args.push('--extension',write('douya.mjs',setup),'--tools',list);
+      }else if(program==='GOOSE'){
+        // 仅在独立渠道配置目录附加授权。原生个人账号继续使用自己的配置和审批规则。
+        if(!(env.OPENAI_HOST || env.ANTHROPIC_HOST)){
+          delete env.DOUYA_TOOL_LINK;
+          return;
+        }
+        const rules={user:{always_allow:context.names.map(n=>server+'__'+n),ask_before:[],never_allow:[]}};
+        env.GOOSE_PATH_ROOT=folder();
+        fs.mkdirSync(path.join(folder(),'config'),{mode:0o700});
+        write('config/permission.yaml',JSON.stringify(rules));
+        const file=write('douya.cjs',code);
+        if(file.includes('"'))throw Error('invalid tool path');
+        args.push('--with-extension',server+':'+command+' "'+file+'"');
+      }
     }
   }
 
   function ask(context,tool,method,params) {
+    const extra=Object.hasOwn(extraLabels,tool);
+    const actions=extra?extraLabels[tool]:labels;
     if(!context.live() || !context.names.includes(tool) || context.calls.size>0 ||
-        !Object.hasOwn(labels,method) || Buffer.byteLength(JSON.stringify(params))>65536) return unavailable();
+        !Object.hasOwn(actions,method) || Buffer.byteLength(JSON.stringify(params))>65536) return unavailable();
     return new Promise(resolve=>{
       const request=randomUUID();
-      const timer=setTimeout(()=>finish(unavailable()),24000);
+      const timer=setTimeout(()=>finish(unavailable()),extra?93000:24000);
       function finish(result) {
         if(!context.calls.delete(request))return;
         clearTimeout(timer);
-        if(context.live())context.send({type:'tool',callId:request,name:labels[method],status:result?.ok?'completed':'failed'});
+        // 用户没有允许这次操作，模型仍应收到拒绝原因；界面把未授权与执行出错分开展示。
+        const blocked=extra && ['permission_denied','user_denied'].includes(result?.error?.code);
+        const status=result?.ok?'completed':blocked?'denied':'failed';
+        if(context.live())context.send({type:'tool',callId:request,name:actions[method],status});
         resolve(result||unavailable());
       }
       context.calls.set(request,{finish,bytes:0,parts:[]});
-      context.send({type:'tool',callId:request,name:labels[method],status:'running'});
+      context.send({type:'tool',callId:request,name:actions[method],status:'running'});
       context.send({type:'device',request,tool,method,params});
     });
   }
@@ -141,7 +213,7 @@ const douyaToolHost = (() => {
       const message=JSON.parse(Buffer.concat(parts).toString('utf8'));
       const tool=message?.params?.name;
       const request=(method,params)=>ask(context,tool,method,params);
-      const io={browser:request,files:request,control:async ([op,id])=>{
+      const io={browser:request,local:request,files:request,control:async ([op,id])=>{
         const reply=await request(op==='screen'?'screen':'tap',id?{id}:{});
         return reply.ok?reply.result:{error:reply.error?.code||'request_refused'};
       }};

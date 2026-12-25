@@ -101,6 +101,35 @@ test('本机工具按助手和权限收窄，不改变登录、沙箱与工作�
   }
 });
 
+test('本机项目与扩展未获授权时保留工具错误，只将审批结果标为未授权',async()=>{
+  const host=deviceHost(), progress=[];
+  let code='permission_denied';
+  const ctx=host.create('CODEX',['workspace_write','mcp_catalog'],frame=>{
+    if(frame.type==='tool')progress.push(frame.status);
+    if(frame.type==='device'){
+      const chunk=Buffer.from(JSON.stringify({ok:false,error:{code}})).toString('base64');
+      host.deliver(ctx,{request:frame.request,chunk,last:true});
+    }
+  },()=>true);
+  const server=http.createServer((req,res)=>host.handle(ctx,req,res));
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  try{
+    for(const [next,name,args] of [
+      ['permission_denied','workspace_write',{action:'create',path:'demo.txt',text:'fixture'}],
+      ['user_denied','mcp_catalog',{server:'demo'}],
+      ['create_failed','workspace_write',{action:'create',path:'demo.txt',text:'fixture'}],
+    ]){
+      code=next;
+      const result=await fetch('http://127.0.0.1:'+server.address().port+'/tools',{method:'POST',
+        headers:{'content-type':'application/json',authorization:'Bearer '+ctx.secret},
+        body:JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name,arguments:args}})});
+      assert.equal((await result.json()).result.isError,true);
+    }
+    assert.deepEqual(progress,['running','denied','running','denied','running','failed']);
+  }finally{host.close(ctx);server.close();server.closeAllConnections();}
+});
+
 test('独立回路认证、消息列表、分片回包与撤销，无需启动 DSH',async()=>{
   const host=deviceHost();
   const calls=[];
@@ -140,4 +169,170 @@ test('独立回路认证、消息列表、分片回包与撤销，无需启动 D
     assert.deepEqual(calls,['snapshot','read','screen']);
     assert.equal(ctx.calls.size,0);
   }finally{host.close(ctx); server.close();}
+});
+
+import os from 'node:os';
+import path from 'node:path';
+
+for(const program of ['GEMINI','QWEN','GOOSE','PI']){
+  test(program+' 仅装入本次已授权工具，凭据不进入命令与临时配置', t=>{
+    const host=deviceHost();
+    const origin='http://127.0.0.1:50001';
+    const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'douya tools-')));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    const env={HOME:home};
+    const args=[];
+    if(program==='GOOSE')Object.assign(env,{GOOSE_MODE:'approve',GOOSE_PROVIDER:'openai',OPENAI_HOST:origin});
+    if(program==='GEMINI'){
+      fs.mkdirSync(path.join(home,'.gemini'),{mode:0o700});
+      Object.assign(env,{GOOGLE_GEMINI_BASE_URL:origin,GEMINI_CLI_TRUSTED_FOLDERS_PATH:path.join(home,'trustedFolders.json')});
+    }
+    if(program==='PI')args.push('--no-tools','--no-approve','--no-extensions');
+    const device=host.create(program,['browser_view']);
+    assert.ok(device);
+    const turn={origin,device};
+    host.configure(turn,program,args,env);
+    assert.equal(env.DOUYA_TOOL_LINK,'50001/'+device.secret);
+    const files=fs.readdirSync(home,{recursive:true}).map(name=>path.join(home,name)).filter(file=>fs.statSync(file).isFile());
+    const serialized=JSON.stringify(args)+files.map(file=>fs.readFileSync(file,'utf8')).join('\n');
+    assert.ok(!serialized.includes(device.secret));
+    assert.ok(!serialized.includes(env.DOUYA_TOOL_LINK));
+    assert.doesNotMatch(serialized,/danger-full-access|bypassPermissions|--yolo|--skip-trust|--admin-policy|--approval-mode|--approve\b/);
+    for(const file of files)assert.equal(fs.statSync(file).mode&0o077,0);
+    if(program==='QWEN'){
+      const config=JSON.parse(args[args.indexOf('--mcp-config')+1]);
+      const keys=Object.keys(config.mcpServers);
+      assert.equal(keys.length,1);
+      const entry=config.mcpServers[keys[0]];
+      assert.deepEqual(entry.includeTools,['browser_view']);
+      assert.ok(!entry.trust);
+      assert.ok(entry.alwaysLoadTools);
+      assert.equal(entry.env,undefined);
+      assert.equal(args[args.indexOf('--allowed-tools')+1],'mcp__'+keys[0]+'__browser_view');
+    }
+    if(program==='GEMINI'){
+      for(const type of ['tmp','history']){
+        const link=path.join(env.GEMINI_CLI_HOME,'.gemini',type);
+        assert.equal(path.isAbsolute(fs.readlinkSync(link)),false);
+        assert.equal(fs.realpathSync(link),fs.realpathSync(path.join(home,'.gemini',type)));
+      }
+      assert.equal(env.GEMINI_CLI_SYSTEM_SETTINGS_PATH,undefined);
+      assert.equal(env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH,undefined);
+      const config=JSON.parse(fs.readFileSync(path.join(env.GEMINI_CLI_HOME,'.gemini/settings.json'),'utf8'));
+      assert.equal(config.security.auth.selectedType,'gemini-api-key');
+      assert.equal(env.GEMINI_CLI_TRUSTED_FOLDERS_PATH,path.join(home,'trustedFolders.json'));
+      const [name]=Object.keys(config.mcpServers);
+      assert.ok(!config.mcpServers[name].trust);
+      assert.deepEqual(config.mcpServers[name].includeTools,['browser_view']);
+      const policy=fs.readFileSync(args[args.indexOf('--policy')+1],'utf8');
+      assert.ok(policy.includes('mcpName = "'+name+'"'));
+      assert.match(policy,/toolName = "browser_view"/);
+      assert.doesNotMatch(policy,/\*|shell|browser_action|android_screen/);
+    }
+    if(program==='PI'){
+      assert.ok(args.includes('--no-extensions')&&args.includes('--no-tools')&&args.includes('--no-approve'));
+      assert.match(args[args.indexOf('--tools')+1],/^mcp__douya[a-z0-9]*__browser_view$/);
+      assert.match(serialized,/registerMcpServer/);
+      assert.doesNotMatch(serialized,/browser_action|android_screen/);
+    }
+    if(program==='GOOSE'){
+      assert.ok(args.includes('--with-extension'));
+      assert.equal(env.GOOSE_MODE,'approve');
+      assert.equal(env.GOOSE_PATH_ROOT,turn.temp);
+      const permit=JSON.parse(fs.readFileSync(path.join(turn.temp,'config/permission.yaml'),'utf8')).user;
+      assert.equal(permit.always_allow.length,1);
+      assert.match(permit.always_allow[0],/^douya[a-z0-9]+__browser_view$/);
+      assert.match(serialized,/browser_view/);
+      assert.doesNotMatch(serialized,/browser_action|android_screen|__shell/);
+    }
+    if(turn.temp){
+      assert.equal(fs.statSync(turn.temp).mode&0o077,0);
+      fs.rmSync(turn.temp,{recursive:true});
+    }
+    if(program==='GEMINI'){
+      assert.deepEqual(fs.readdirSync(home),['.gemini']);
+      assert.deepEqual(fs.readdirSync(path.join(home,'.gemini')).sort(),['history','tmp']);
+    }else assert.deepEqual(fs.readdirSync(home),[]);
+    host.close(device);
+  });
+}
+test('没有可隔离的渠道时不接管 Gemini 与 Goose 个人目录，不向命令传递工具令牌',()=>{
+  for(const program of ['GEMINI','GOOSE']){
+    const host=deviceHost(), args=[], env={};
+    const turn={origin:'http://127.0.0.1:50001',device:host.create(program,['browser_view'])};
+    host.configure(turn,program,args,env);
+    assert.deepEqual(args,[]);
+    assert.deepEqual(env,{});
+    assert.equal(turn.temp,undefined);
+    host.close(turn.device);
+  }
+});
+
+test('本机 Goose 仅使用豆芽已确认的历史，不执行归档中的旧扩展。远端保留厂商会话',async t=>{
+  const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'douya-goose-')));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const asset=name=>fs.readFileSync(new URL('../app/src/main/assets/cli/'+name+'.cjs',import.meta.url),'utf8');
+  const fake=path.join(home,'goose');
+  fs.writeFileSync(fake,[
+    '#!'+process.execPath,
+    'const args=process.argv.slice(2), env=process.env;',
+    'const text=require("node:fs").readFileSync(0,"utf8");',
+    'const resume=args.includes("--resume"), named=args.includes("--name");',
+    'const fresh=args.includes("--no-session"), memory=text.includes("verified-prior");',
+    'if(args.includes("--with-extension")||env.DOUYA_TOOL_LINK||env.GOOSE_PATH_ROOT||env.GOOSE_MODE!=="approve")process.exit(2);',
+    'const ok=resume===named&&fresh!==resume&&memory===fresh&&(!fresh||env.GOOSE_DISABLE_SESSION_NAMING==="true");',
+    'if(!ok)process.exit(3);',
+    'console.log(JSON.stringify({type:"message",message:{role:"assistant",content:[{type:"text",text:fresh?"local":"remote"}]}}));'
+  ].join('\n'),{mode:0o700});
+  for(const mode of ['local','personal','managed','remote']){
+    const local=mode!=='remote';
+    const source=(local?asset('model-gateway')+'\n'+asset('local-tools')+'\n':'')+asset('bridge');
+    const child=spawn(process.execPath,['-e',source,'--','GOOSE'],{cwd:home,env:{HOME:home,PATH:home}});
+    const reader=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+    const send=frame=>child.stdin.write(JSON.stringify(frame)+'\n');
+    const read=async()=>JSON.parse((await reader.next()).value);
+    try{
+      const opts=mode==='managed'?{managed:true,model:'fixture',profileRevision:'test'}:{};
+      send({type:'init',sessionId:'synthetic-archive',history:[{role:'assistant',text:'verified-prior'}],...opts});
+      assert.equal((await read()).type,'ready');
+      for(const text of ['first','next']){
+        send({type:'prompt',text,deviceTools:mode==='personal'?['browser_view']:[]});
+        assert.deepEqual(await read(),{type:'text',text:local?'local':'remote'});
+        assert.deepEqual(await read(),{type:'done'});
+      }
+    }finally{child.stdin.end();child.kill();}
+  }
+});
+
+test('只有本机显式注册的连接能看到或调用扩展和项目工具',async()=>{
+  const requests=[];
+  const io={local:async(method,params)=>{
+    requests.push([method,params]);
+    return {ok:true,result:{isError:false,text:'result'}};
+  }};
+  const authorized=['mcp_catalog','mcp_call','skill_list','skill_read','workspace_read','workspace_write'];
+  const frame={jsonrpc:'2.0',method:'tools/list',id:42};
+  assert.deepEqual((await respond(frame,io,authorized)).result.tools.map(t=>t.name),authorized);
+  assert.deepEqual((await respond(frame,io)).result.tools,tools);
+  for(const [n,method,args] of [
+    ['mcp_catalog','catalog',{server:'user'}],
+    ['mcp_call','call',{server:'user',name:'read',arguments:'{}'}],
+    ['skill_list','list',{}],['skill_read','read',{name:'note'}],
+    ['workspace_read','read',{action:'read',path:'tmp'}],
+    ['workspace_write','create',{action:'create',path:'tmp',text:'内容'}]
+  ]){
+    const previous=requests.length;
+    assert.equal((await invoke(n,args,io)).isError,true);
+    assert.equal((await invoke(n,args,io,['browser_action'])).isError,true);
+    assert.equal((await invoke(n,{...args,project:'injected'},io,authorized)).isError,true);
+    assert.equal(requests.length,previous);
+    const result=await invoke(n,args,io,authorized);
+    assert.equal(JSON.parse(result.content[0].text).text,'result');
+    const {action,...params}=args;
+    assert.deepEqual(requests.at(-1),[method,params]);
+  }
+  const deny={local:async()=>({ok:false,error:{code:'user_denied'}})};
+  const failed=await invoke('skill_read',{name:'test'},deny,authorized);
+  assert.equal(failed.isError,true);
+  assert.equal(JSON.parse(failed.content[0].text).error,'user_denied');
 });

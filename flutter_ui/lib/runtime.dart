@@ -172,7 +172,8 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   Icons.layers_outlined,
                   [
                     engine['label'],
-                    if (engine['id'] == state['recommended']) '推荐',
+                    if (engine['id'] == state['recommended'])
+                      state['recommendationVerified'] == false ? '初步推荐' : '推荐',
                   ].join(' · '),
                   engine['available'] == true
                       ? () => Navigator.pop(ctx, engine['id'])
@@ -185,7 +186,10 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                             'DIRECT' => '直接运行 Node.js，终端使用 PRoot',
                             'PROOT' => '兼容运行，不隔离恶意程序',
                             'DROIDSPACES' => '内置容器，独立进程和挂载空间',
-                            'CHROOT' => '独立挂载，共享进程空间，仅运行可信程序',
+                            'CHROOT' =>
+                              state['rootPrivateProc'] == true
+                                  ? '独立挂载和进程目录，仅运行可信程序'
+                                  : '独立挂载，进程目录受限，仅运行可信程序',
                             _ => engine['detail'] ?? '',
                           },
                           if (engine['ms'] != null) '自检 ${engine['ms']} ms',
@@ -305,14 +309,20 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     }
     final ready = state['ready'] == true;
     final stopped = state['stopped'] == true;
-    final active = ready && !stopped;
+    final unavailable = state.containsKey('active') && state['active'] == null;
+    final active = ready && !stopped && !unavailable;
     final engines = records(state['engines']);
     final recommended = engines
         .where((e) => e['id'] == state['recommended'])
         .firstOrNull?['label'];
+    final requested = engines
+        .where((e) => e['id'] == state['requested'])
+        .firstOrNull?['label'];
     final usage = state['cpu'] as num?;
     final status = !ready
         ? '未安装'
+        : unavailable
+        ? '需重新检测'
         : stopped
         ? '已停止'
         : (state['count'] as int? ?? 0) > 0
@@ -335,7 +345,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             busy ? null : changeEngine,
             detail: [
               '运行方式',
-              if (recommended != null) '推荐 $recommended',
+              if (state['requested'] != null &&
+                  state['requested'] != state['active'])
+                requested == null ? '手动选择暂不可用' : '手选 $requested 暂不可用',
+              if (recommended != null)
+                state['recommendationVerified'] == false
+                    ? '初步推荐 $recommended'
+                    : '推荐 $recommended',
             ].join(' · '),
             end: action.isEmpty
                 ? null
@@ -358,7 +374,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                 ],
               ),
             ),
-          if (ready)
+          if (ready && unavailable)
+            _HubRow(
+              Icons.speed_rounded,
+              '重新检测',
+              busy ? null : () => run('inspect'),
+            )
+          else if (ready)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Wrap(
@@ -457,7 +479,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               Icons.fact_check_outlined,
               '检测兼容性',
               busy ? null : () => run('inspect'),
-              detail: state['verified'] == true
+              detail: state['hasChecks'] == true || state['verified'] == true
                   ? engines
                         .map(
                           (e) =>
@@ -509,6 +531,17 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                 ' · ',
               ),
             ),
+            if (state['rootEnabled'] == true &&
+                state['rootPrivateProc'] is bool &&
+                state['active'] == 'CHROOT')
+              _HubRow(
+                Icons.folder_special_outlined,
+                '进程目录',
+                null,
+                detail: state['rootPrivateProc'] == true
+                    ? '已验证独立 PID 和私有 /proc'
+                    : '进程目录受限，部分 CLI 可能无法打开项目',
+              ),
             if (state['overlay'] != null)
               _HubRow(
                 Icons.layers_outlined,

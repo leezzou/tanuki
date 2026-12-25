@@ -167,7 +167,8 @@ class TanukiPageVisualsTest {
         val writableEmpty = TanukiFileVisuals.emptyCopy(query = "", hasEntries = false, writable = true)
         assertEquals("暂无文件", writableEmpty.title)
         assertTrue(writableEmpty.detail.contains("新建文件夹"))
-        assertEquals("从手机导入", writableEmpty.actionLabel)
+        assertEquals("新建文本文件", writableEmpty.actionLabel)
+        assertFalse(writableEmpty.detail.contains("导入"))
 
         val readOnlyEmpty = TanukiFileVisuals.emptyCopy(query = "", hasEntries = false, writable = false)
         assertEquals("暂无文件", readOnlyEmpty.title)

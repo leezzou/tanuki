@@ -28,8 +28,26 @@ internal data class GuestLayout(
 internal data class RuntimeCapabilities(
     val interactive: Boolean, val privileged: Boolean, val nativeNode: Boolean,
     val terminalEngine: String, val maintenanceEngine: String,
-    val mounts: List<String> = listOf("/workspaces", "/home/tanuki")
-)
+    val mounts: List<String> = listOf("/workspaces", "/home/tanuki"),
+    val privateProc: Boolean = false
+) {
+    // 内核探测之外，再由真正的普通用户客体检查目录句柄和 PID。失败时不得转成宿主映射。
+    fun processFileProbe(): String = when {
+        !privileged -> ""
+        privateProc -> """
+            if (process.pid !== 2 || process.ppid !== 1 || fs.readlinkSync('/proc/self') !== '2') process.exit(9)
+            const directory = fs.openSync('/workspaces', fs.constants.O_DIRECTORY | fs.constants.O_RDONLY)
+            try {
+                const link = '/proc/self/fd/' + directory
+                const first = fs.fstatSync(directory, { bigint: true })
+                const second = fs.statSync(link, { bigint: true })
+                if (fs.readlinkSync(link) !== '/workspaces' ||
+                    first.dev !== second.dev || first.ino !== second.ino) process.exitCode = 9
+            } finally { fs.closeSync(directory) }
+        """.trimIndent()
+        else -> "if (fs.existsSync('/proc/self') || fs.existsSync('/proc/1/root')) process.exit(9)"
+    }
+}
 internal data class RuntimeMount(val project: String?)
 internal data class RuntimeMetrics(
     val processes: Int, val cpu: Double?, val residentBytes: Long?,
@@ -45,6 +63,7 @@ internal interface RuntimeBackend {
     val title: String
     fun restriction(): String? = null
     suspend fun checkSession(): Boolean = healthCheck()
+    suspend fun checkClient(): Boolean = healthCheck()
     suspend fun probe(): BackendProbe
     fun install()
     fun initialize()
@@ -99,7 +118,8 @@ internal abstract class LinuxBackend(
     override suspend fun stop() = owner.pause(this)
     override suspend fun restart() = owner.activate(this, restart = true)
     override fun attach(): Closeable = owner.attach(this)
-    override suspend fun healthCheck() = launcher.probeBackend(this, cli = true)
+    override suspend fun healthCheck() = launcher.readOnlyHealth(this)
+    override suspend fun checkClient() = launcher.probeBackend(this, cli = true)
     override suspend fun checkSession() = launcher.probeBackend(this)
     override suspend fun mount(mapping: RuntimeMount) = owner.setMount(this, mapping)
     override suspend fun getMetrics(refreshStorage: Boolean) = owner.measure(refreshStorage)

@@ -29,6 +29,7 @@ void main() {
     rows = [
       {
         'id': 'account-deepseek-account',
+        'revision': 'old-login',
         'provider': 'deepseek-account',
         'account': true,
         'shared': true,
@@ -106,6 +107,7 @@ void main() {
     );
     chat.apply({
       'id': 's',
+      'agentScope': 'phone',
       'cli': cli,
       'online': true,
       if (cli) ...{'program': 'CODEX', 'agent': 'Codex'},
@@ -464,6 +466,8 @@ void main() {
     await tap(tester, '确认切换');
     expect(writes.single.$1, 'hubSelectCli');
     expect(writes.single.$2['model'], 'local/pro');
+    expect(writes.single.$2['revision'], 'old-login');
+    expect(writes.single.$2['scope'], 'phone');
   });
   testWidgets('离线暂停已关联的渠道时显示待同步，仍不出现在可选列表', (tester) async {
     await mount(tester);

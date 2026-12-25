@@ -27,6 +27,31 @@ class FileAccessPresentationTest {
         assertTrue("运行中应说明修改暂停而不是永久只读", busy.detail.contains("暂停"))
     }
 
+    @Test fun activeLocalClientsExplainTheWorkspaceLockWithoutStoppingDsh() {
+        val local = FileAccessPresentation.state(FileLocation.WORKSPACE, false, true, false, false,
+            localClients = true)
+        assertEquals(FileAccessMode.READ_ONLY, local.mode)
+        assertFalse(local.canStopRuntime)
+        assertTrue(local.detail.contains("Agent") && local.detail.contains("终端"))
+        assertTrue(local.detail.contains("浏览") && local.detail.contains("导出"))
+        assertFalse(local.detail.contains("DSH"))
+        val together = FileAccessPresentation.state(FileLocation.WORKSPACE, true, true, false, false,
+            localClients = true)
+        assertEquals(FileAccessMode.READ_ONLY, together.mode)
+        assertFalse(together.canStopRuntime)
+        assertTrue(together.detail.contains("DSH") && together.detail.contains("终端"))
+        val busy = FileAccessPresentation.state(FileLocation.WORKSPACE, true, true, false, false,
+            environmentBusy = true, localClients = true)
+        assertFalse(busy.canStopRuntime)
+        assertTrue(busy.detail.contains("完成后再写入"))
+        assertFalse(busy.detail.contains("关闭"))
+        for (area in listOf(FileLocation.HOME, FileLocation.UBUNTU, FileLocation.PHONE)) {
+            val other = FileAccessPresentation.state(area, false, true, false, false, localClients = true)
+            assertEquals(FileAccessMode.READ_ONLY, other.mode)
+            assertFalse(other.canGrantPhoneWrite || other.canRevokePhoneWrite || other.canStopRuntime)
+        }
+    }
+
     @Test fun installationPausesOnlyWritingAndExplainsThatBrowsingRemainsAvailable() {
         val state = FileAccessPresentation.state(FileLocation.WORKSPACE, false, true, false, false, environmentBusy = true)
         assertEquals(FileAccessMode.READ_ONLY, state.mode)

@@ -54,7 +54,6 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         check(runtime.state.value.remote.usingPhone)
         check(runtime.awaitInitialized())
         val current = owner.current
-        if (action == "read") owner.restoreMeasurements()
         try {
             when (action) {
                 "read", "sample", "usage" -> Unit
@@ -95,14 +94,18 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             }
             return@withContext mapOf("error" to error,"occupied" to occupied)
         }
-        val selected = owner.current
+        val checks = owner.options().map { probe ->
+            if (device.arm64) probe else probe.copy(available = false, elapsedMillis = null, reason = "需要 ARM64")
+        }
+        val decision = owner.decision(checks)
+        val selected = decision.active?.let(owner::find) ?: owner.compatible
         val metrics = selected.getMetrics(action == "usage")
         val stats = mapOf("cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
             "memory" to metrics.memoryBytes, "occupied" to (runtime.hasLiveChild || runtime.busyForSwitch() ||
                 runtime.fileTransfers.state.value.isNotEmpty()), "terminals" to runtime.terminals.list().count { it["state"] == "running" })
         val rootStatus = owner.rootAccess.status
-        if (action == "sample") return@withContext stats + mapOf("rootStatus" to rootStatus.name, "active" to selected.id)
+        if (action == "sample") return@withContext stats + mapOf("rootStatus" to rootStatus.name, "active" to decision.active)
         val root = owner.rootAccess.kernel
         val authorization = when (rootStatus) {
             RootSession.Status.UNASKED -> if (rootEntry) "未申请" else "未检测到可用授权入口"
@@ -112,23 +115,24 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             RootSession.Status.DISABLED -> "已停用"
             RootSession.Status.REVOKED -> "授权失效，已使用免 Root"
         }
-        val options = owner.backends.map { backend ->
-            val probe = owner.results.firstOrNull { it.id == backend.id }
-            val issue = backend.restriction()
-            mapOf("id" to backend.id, "label" to backend.title, "ms" to probe?.elapsedMillis,
-                "available" to (device.arm64 && issue == null && probe?.available != false),
-                "detail" to (issue ?: probe?.reason.orEmpty()))
+        val options = checks.map { probe ->
+            mapOf("id" to probe.id, "label" to owner.find(probe.id).title, "ms" to probe.elapsedMillis,
+                "available" to probe.available, "detail" to probe.reason)
         }
         val caps = selected.getCapabilities()
-        val recommended = owner.recommended ?: if (owner.results.size < owner.backends.size) options.firstOrNull {
-            it["available"] == true
-        }?.get("id") as? String else null
+        val requested = EngineLaunchPreferences.preferredId(context)?.takeIf {
+            EngineLaunchPreferences.manual(context)
+        }
         val ready = runtime.components.baseReady()
         val mapping = owner.project
         stats + mapOf(
-            "ready" to ready, "stopped" to owner.stopped, "active" to selected.id,
-            "title" to selected.title, "engines" to options, "recommended" to recommended,
-            "verified" to owner.results.any { it.elapsedMillis != null }, "pty" to caps.terminalEngine,
+            "ready" to ready, "stopped" to owner.stopped, "active" to decision.active,
+            "title" to (if (decision.active != null) selected.title else "无可用方式"),
+            "engines" to options, "recommended" to decision.recommended,
+            "requested" to requested, "verified" to decision.activeVerified,
+            "recommendationVerified" to decision.recommendationVerified,
+            "hasChecks" to owner.results.any { it.elapsedMillis != null || !it.available },
+            "pty" to caps.terminalEngine,
             "tools" to caps.maintenanceEngine, "mounts" to caps.mounts, "mapped" to mapping,
             "mappedExists" to (mapping != null && runCatching {
                 checkedProject(runtime.paths.workspaces, mapping)
@@ -140,6 +144,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             "root" to authorization, "rootStatus" to rootStatus.name, "canAskRoot" to rootEntry,
             "rootEnabled" to owner.rootAccess.allowed, "rootNamespaces" to root?.namespaces,
             "rootContainer" to root?.container, "rootNetwork" to root?.network,
+            "rootPrivateProc" to root?.privateProc,
         )
     }
 }

@@ -50,6 +50,7 @@ internal fun ChatSurface(
     val c by composer.state.collectAsState()
     val approvals by approval.state.collectAsState()
     val questions by approval.questions.state.collectAsState()
+    val localCards by (activity.application as com.tanuki.TanukiApp).runtime.extensions.approvals.state.collectAsState()
     val version by agents.changes.collectAsState()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
@@ -175,6 +176,7 @@ internal fun ChatSurface(
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
         model + mapOf(
         "planLimited" to (!agents.remote && planId != null && planId in limits),
+        "localToolRequest" to if (agents.remote) null else thread?.id?.let { localCards[it] },
         "questions" to visibleQuestions,
         "effectiveReduceMotion" to TanukiDesign.tokens.reducedMotion,
         "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,

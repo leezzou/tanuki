@@ -1,10 +1,16 @@
 # 运行环境、程序与模型
 
+## 0.1.44 本机项目、扩展与兼容模式
+
+本机 AgentPool 通过 LocalExtensions 获取当轮工具，批准请求绑定会话、请求和当前授权。RuntimeManager 管理进程和工作区，McpLink 通过后端启动单轮连接。技能为按需读取的指令。Android 文件工具访问各运行方式共用的工作区，不使用 su。CLI 自有沙箱仍受系统限制。独立工具适用于七款本机程序，见[操作说明](WORKBENCH-TOOLS.md)。远程、任意自定义命令与 Antigravity 还不接入本机权限。
+
+无 DSH 的基础环境可独立通过启动检查。历史 DSH 恢复状态只在确有相关运行文件或任务时影响准入。旧版兼容 chroot 缺少 /proc/self 时，Claude Code 可能在进入模型前就退出。能创建独立 PID 空间并通过实际挂载与访问测试的设备改用私有 proc。其余设备会在识别到对应故障时提示切换到免 Root 模式，保留用户选择和原始任务。详见 [Root 运行方式](ROOT-RUNTIME.md)。
+
 ## 0.1.43 本机工具与助手分离
 
 `RuntimeManager.deviceTools` 持有按程序保存的策略，`AgentPool` 给本机会话提供受控接口，`CliSession` 和 `cli/local-tools.cjs` 只建立本轮使用的临时连接。浏览器由 Android 宿主管理，DSH 的配置文件和进程不参与外部 CLI 的浏览器启动与调用。`assets/tools/douya-mcp.mjs` 由 DSH 和 CLI 共用工具定义。
 
-Claude Code 使用逐轮 MCP 配置和工具清单，Codex 使用命令行 MCP 配置和命名空间，OpenCode 使用本轮工具配置。接入手册见[工作台工具](WORKBENCH-TOOLS.md)。其余 CLI、用户自己的 MCP 服务和技能仍要独立接入。本机项目的可写能力和手机共享文件的只读授权也必须分别处理。
+Claude Code 使用逐轮 MCP 配置和工具清单，Codex 使用命令行 MCP 配置和命名空间，OpenCode 使用本轮工具配置。接入手册见[工作台工具](WORKBENCH-TOOLS.md)。后续接入见上文。
 
 核对资料包括 [Claude Code MCP](https://code.claude.com/docs/en/mcp#tool-search)、[Codex MCP](https://developers.openai.com/codex/mcp/) 和 [Codex 的工具类型](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs)。
 

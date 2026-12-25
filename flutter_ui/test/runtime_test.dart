@@ -28,6 +28,9 @@ void main() {
     bool su = false,
     bool allow = false,
     bool full = false,
+    bool privateProc = false,
+    bool fallback = false,
+    bool unavailable = false,
   }) async {
     t.view.physicalSize = const Size(360, 780);
     t.view.devicePixelRatio = 1;
@@ -80,10 +83,13 @@ void main() {
           'stopped': stopped,
           'title': options.firstWhere((e) => e['id'] == engine)['label'],
           'engines': options,
-          'active': engine,
-          'recommended': 'DIRECT',
+          'active': unavailable ? null : engine,
+          if (fallback) 'requested': 'PROOT',
+          'recommended': unavailable ? null : 'DIRECT',
+          'recommendationVerified': !fallback,
           'online': true,
-          'verified': true,
+          'verified': !unavailable,
+          'hasChecks': true,
           'pty': 'PRoot',
           'tools': 'PRoot',
           'cpu': 4.1,
@@ -96,6 +102,7 @@ void main() {
           'rootStatus': root,
           'rootEnabled': root == 'AVAILABLE',
           'rootContainer': root == 'AVAILABLE' && full,
+          'rootPrivateProc': root == 'AVAILABLE' && (full || privateProc),
           'cgroups': 'v2',
           'selinux': 'Enforcing',
           'kernel': '6.1',
@@ -139,10 +146,30 @@ void main() {
     );
     await tap(t, '进入');
     await tap(t, '运行环境');
-    expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+    expect(
+      find.text(unavailable ? 'tawcroot · 需重新检测' : 'tawcroot · 已就绪'),
+      findsOneWidget,
+    );
     expect(find.text('高级与诊断'), findsOneWidget);
     expect(find.text('后台运行'), findsNothing);
   }
+
+  testWidgets('当前方式与手动选择、初步推荐单独展示', (t) async {
+    await show(t, fallback: true);
+    expect(find.textContaining('手选 PRoot 暂不可用'), findsOneWidget);
+    expect(find.textContaining('初步推荐 Direct'), findsOneWidget);
+    await tap(t, 'tawcroot · 已就绪');
+    expect(find.text('Direct · 初步推荐'), findsOneWidget);
+    expect(calls.any((e) => e['action'] == 'select'), isFalse);
+  });
+
+  testWidgets('无可用方式时保留检测入口，不能误报已就绪或启动', (t) async {
+    await show(t, unavailable: true);
+    expect(find.text('启动环境'), findsNothing);
+    expect(find.text('重启'), findsNothing);
+    await tap(t, '重新检测');
+    expect(calls.any((e) => e['action'] == 'inspect'), isTrue);
+  });
 
   testWidgets('不安装 DSH 可以检测、切换、停止和启动，失败保留原选择', (t) async {
     await show(t);
@@ -203,6 +230,28 @@ void main() {
         isFalse,
       );
       expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final isolated in [false, true]) {
+    testWidgets('chroot 独立进程目录单独检测 · 私有目录 $isolated', (t) async {
+      await show(t, su: true, allow: true, privateProc: isolated, scale: 1.25);
+      await tap(t, '检测 Root 环境');
+      await tap(t, '继续检测');
+      await tap(t, 'tawcroot · 已就绪');
+      expect(find.text('DroidSpaces'), findsNothing);
+      await tap(t, 'chroot');
+      expect(find.text('进程目录'), findsNothing);
+      await tap(t, '高级与诊断');
+      expect(find.text('进程目录'), findsOneWidget);
+      expect(
+        find.text(isolated ? '已验证独立 PID 和私有 /proc' : '进程目录受限，部分 CLI 可能无法打开项目'),
+        findsOneWidget,
+      );
+      await tap(t, '停用 Root 环境');
+      expect(find.text('进程目录'), findsNothing);
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox.shrink());
     });

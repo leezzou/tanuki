@@ -26,6 +26,7 @@ part 'questions.dart';
 part 'call.dart';
 part 'agents.dart';
 part 'agent_tools.dart';
+part 'local_tool_card.dart';
 part 'agent_lifecycle.dart';
 part 'parallel.dart';
 part 'hub.dart';
@@ -785,7 +786,14 @@ class _WorkbenchState extends State<Workbench> {
                               remaining,
                             ),
                           ),
-                          child: Composer(chat: chat, open: _open),
+                          child: switch (chat.localToolRequest) {
+                            final Wire card => _LocalToolCard(
+                              key: ValueKey(card['request']),
+                              chat: chat,
+                              request: card,
+                            ),
+                            null => Composer(chat: chat, open: _open),
+                          },
                         ),
                       ],
                     ],

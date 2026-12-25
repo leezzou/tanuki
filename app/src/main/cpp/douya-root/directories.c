@@ -60,7 +60,8 @@ bool valid_request(const struct request *req) {
     if (req->mode == PROBE)
         return !req->flags && !req->length && !req->project[0] && !req->nenv && !req->argc;
     if (req->mode!=CHROOT && req->mode!=DROIDSPACES) return false;
-    if (req->flags & ~(DSH|BROWSER|PHONE|STARTUP|OFFLINE)) return false;
+    if (req->flags & ~(DSH|BROWSER|PHONE|STARTUP|OFFLINE|CHROOT_PID)) return false;
+    if ((req->flags & CHROOT_PID) && req->mode != CHROOT) return false;
     if ((req->flags & (BROWSER|PHONE|STARTUP)) && !(req->flags & DSH)) return false;
     size_t n = strnlen(req->project,sizeof(req->project));
     if (n>150 || !strcmp(req->project,".") || !strcmp(req->project,"..")) return false;

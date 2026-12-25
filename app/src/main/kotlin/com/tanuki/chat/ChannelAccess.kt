@@ -18,7 +18,8 @@ internal object ChannelAccess {
         ?: listOfNotNull(row.optString("model").takeIf(::valid))
     fun visible(row: JSONObject) = row.optJSONArray("visible")?.strings() ?: all
     fun enabled(row: JSONObject) = row.optBoolean("enabled", true)
-    fun available(row: JSONObject) = row.optBoolean("available", true)
+    fun available(row: JSONObject) = row.optBoolean("available", true) &&
+        (!row.isHosted() || row.optBoolean("signedIn"))
     fun filter(row: JSONObject, agent: String): List<String> {
         if (agent !in all || agent !in visible(row)) return emptyList()
         val ids = catalog(row)

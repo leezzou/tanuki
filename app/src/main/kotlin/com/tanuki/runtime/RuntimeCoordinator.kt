@@ -35,27 +35,31 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     private fun visible(backend: RuntimeBackend) = !backend.getCapabilities().privileged || backend.restriction() == null
     val backends: List<RuntimeBackend> get() = registry.values.filter(::visible)
     fun find(id: String): RuntimeBackend = requireNotNull(registry[id]) { "未知运行方式" }
-    private fun fallback(): RuntimeBackend {
-        val id = recommendBackend(results, rootAllowed = false)
-        return registry[id]?.takeIf { !it.getCapabilities().privileged && it.restriction() == null }
-            ?: registry.values.firstOrNull { !it.getCapabilities().privileged && it.restriction() == null } ?: compatible
+    fun options(): List<BackendProbe> {
+        val measured = results
+        return backends.map { backend ->
+            activeProbe(backend.id, backend.getCapabilities().privileged, backend.restriction(),
+                measured.firstOrNull { it.id == backend.id })
+        }
     }
-    val current: RuntimeBackend get() {
-        val selected = registry[EngineLaunchPreferences.preferredId(context)]
-        if (selected != null && visible(selected) &&
-            (!selected.getCapabilities().privileged || results.none { it.id == selected.id && !it.available })) return selected
-        return fallback()
-    }
+    fun decision(options: List<BackendProbe> = options()) =
+        decideBackend(options, EngineLaunchPreferences.preferredId(context), rootAccess.allowed)
+
+    // 无可用方式时仍保留安装和修复入口，普通任务在 launch 中拒绝。
+    val current: RuntimeBackend get() = decision().active?.let(::find) ?: compatible
     val stopped get() = prefs.getBoolean("stopped", false)
     val project get() = prefs.getString("project", null)
     private val live = ConcurrentHashMap<Child, Closeable>()
     private val metrics = GuestMetrics(manager)
-    @Volatile var results: List<BackendProbe> = emptyList()
-        private set
-    val recommended get() = if (results.size < backends.size) null else recommendBackend(results, rootAccess.allowed)
-    fun rootLost() {
-        if (!rootAccess.allowed) return
-        rootAccess.lost()
+    private data class Measurements(val profile: String, val samples: List<BackendProbe>)
+    @Volatile private var measurements: Measurements? = null
+    // 同一个进程内也可能单独重装 Ubuntu 或 Node，旧版测量不能沿用到新组件。
+    var results: List<BackendProbe>
+        get() = measurements?.takeIf { it.profile == fingerprint() }?.samples.orEmpty()
+        private set(value) { measurements = Measurements(fingerprint(), value) }
+    val recommended get() = decision().recommended
+    @Synchronized fun rootLost(expected: RootKernel) {
+        if (!rootAccess.lost(expected)) return
         results = results.filterNot { it.privileged }
         manager.event("Root 授权失效，后续任务使用免 Root 环境")
     }
@@ -65,23 +69,24 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             System.getProperty("os.version"), base.ubuntuVersion, base.nodeVersion).joinToString("|")
     }
 
-    /** 只缓存已经成功的本机耗时。换系统、镜像、Node 或豆芽版本后失效，绝不由缓存授权 Root。 */
+    /** 只记录免 Root 耗时和失败标记。换系统、镜像、Node 或豆芽版本后失效。 */
     @Synchronized private fun remember(probes: List<BackendProbe>) {
         val key = fingerprint()
         val saved = org.json.JSONObject()
         for (p in probes) if (p.available && !p.privileged && p.elapsedMillis != null) saved.put(p.id,p.elapsedMillis)
-        prefs.edit().putString("deviceProfile",key).putString("probeTimes",saved.toString()).apply()
+        val failed = probes.filter { !it.available && !it.privileged }.map { it.id }.toSet()
+        prefs.edit().putString("deviceProfile",key).putString("probeTimes",saved.toString())
+            .putStringSet("probeFailures", failed).apply()
         results = probes
     }
 
     @Synchronized fun restoreMeasurements() {
         if (results.isNotEmpty() || !manager.components.baseReady() || prefs.getString("deviceProfile",null) != fingerprint()) return
         val saved = runCatching { org.json.JSONObject(prefs.getString("probeTimes", null) ?: return) }.getOrNull() ?: return
+        val failed = runCatching { prefs.getStringSet("probeFailures", emptySet()) }.getOrNull().orEmpty()
         results = backends.mapNotNull { backend ->
-            if (backend.getCapabilities().privileged || backend.restriction() != null) null
-            else saved.optLong(backend.id,-1L).takeIf { it in 1..60_000L }?.let {
-                BackendProbe(backend.id, true, it, privileged = false)
-            }
+            restoredProbe(backend.id, backend.getCapabilities().privileged,
+                saved.optLong(backend.id, -1L), backend.id in failed)
         }
     }
 
@@ -96,7 +101,14 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         try {
             check(!Files.isSymbolicLink(paths.root.toPath())) { "系统目录被重定向" }
             check(visible(backend)) { "本次运行方式需要重新授权" }
-            if (command.kind != CommandKind.PROBE) requireEnabled()
+            if (command.kind != CommandKind.PROBE) {
+                requireEnabled()
+                if (command.kind != CommandKind.MAINTENANCE) {
+                    check(options().any { it.id == backend.id && it.available }) {
+                        "运行方式不可用，请重新检测或修复环境"
+                    }
+                }
+            }
             val child = create()
             child.backendId = backend.id
             live[child] = lease
@@ -125,7 +137,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val lease = leases.acquire(root, backend.id)
         try {
             requireEnabled()
-            requireCurrent(backend)
+            check(decision().active == backend.id) { "当前运行方式不可用或已发生变化" }
             check(manager.components.baseReady()) { "请先安装基础环境" }
             return lease
         } catch (e: Throwable) { lease.close(); throw e }
@@ -218,9 +230,10 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
 
     private fun applyRecommendation(measured: List<BackendProbe>) {
         remember(measured)
-        val id = recommendBackend(measured, rootAccess.allowed) ?: error("没有可用的运行方式，请执行环境诊断")
-        val preferred = EngineLaunchPreferences.preferredId(context)
-        if (!EngineLaunchPreferences.manual(context) || measured.none { it.id == preferred && it.available }) transition {
+        val manual = EngineLaunchPreferences.manual(context)
+        val id = installationBackend(measured, EngineLaunchPreferences.preferredId(context), rootAccess.allowed, manual)
+            ?: error("没有可用的运行方式，请执行环境诊断")
+        if (!manual) transition {
             EngineLaunchPreferences.store(context, id, automatic = true)
         }
     }
@@ -242,7 +255,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         } else rootAccess.disable()
         results = results.filterNot { it.privileged }
         if (registry[EngineLaunchPreferences.preferredId(context)]?.getCapabilities()?.privileged == true) transition {
-            EngineLaunchPreferences.store(context, fallback().id, automatic = true)
+            EngineLaunchPreferences.store(context, decision().active ?: compatible.id, automatic = true)
         }
     }
 

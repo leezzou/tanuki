@@ -1,5 +1,6 @@
 package com.tanuki
 
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -24,6 +25,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.browser.AgentBrowserController
 import com.tanuki.runtime.FileTransferProgress
 import com.tanuki.runtime.OperationTiming
+import com.tanuki.runtime.Paths
 import com.tanuki.storage.WorkspaceFileManager
 import com.tanuki.ui.TanukiTheme
 import com.tanuki.ui.AgentBrowserPage
@@ -410,6 +412,59 @@ class FilesBrowserPresentationTest {
             find("hello.txt")
         } finally { ui { activity.finish() }; folder.deleteRecursively() }
     }
+    @Test fun localTerminalKeepsWorkspaceReadableAndIdleRootCanCreateAndEnterProject() {
+        val activity = launch()
+        // 只使用本次测试创建的缓存目录，不访问已安装环境的现有项目。
+        val cache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "files-local-").toFile()
+        val occupied = mutableStateOf(true)
+        var stops = 0
+        try {
+            val paths = Paths(object : ContextWrapper(context) { override fun getFilesDir() = cache })
+            val source = File(paths.workspaces, "demo").apply { check(mkdir()) }
+            File(source, "hello.txt").writeText("original text")
+            val manager = WorkspaceFileManager(paths, requireIdle = { check(!occupied.value) })
+            ui {
+                activity.setContent {
+                    TanukiTheme {
+                        WorkspaceFilesPage(manager, {}, {}, Modifier.fillMaxSize().safeDrawingPadding(),
+                            localClients = occupied.value, onStop = { stops++ })
+                    }
+                }
+            }
+            click("权限：只读，点击管理")
+            find("工作区使用中，修改已暂停")
+            assertFalse(nodes().any { it.isVisibleToUser && matches(it, "停止 DSH") })
+            click("关闭权限说明")
+            find("新建项目")
+            click("demo"); find("hello.txt")
+            assertFalse(nodes().any { it.isVisibleToUser && matches(it, "新建项目") })
+            click("hello.txt"); find("1  original text"); find("查找文本")
+            assertFalse(nodes().any { it.isVisibleToUser && matches(it, "编辑") })
+            click("关闭文件"); click("返回上一级")
+            ui { occupied.value = false }
+            find("权限：可写，点击管理")
+            click("新建项目"); input("../bad"); find("项目名无效或属于保留名称")
+            input("project-ok")
+            // 编辑框已打开时再次出现占用，保留名称并阻止提交。
+            ui { occupied.value = true }
+            find("请先关闭本机 Agent 和终端，等待工具任务结束")
+            assertFalse(File(paths.workspaces, "project-ok").exists())
+            ui { occupied.value = false }
+            await { nodes().none { matches(it, "请先关闭本机 Agent 和终端，等待工具任务结束") } }
+            click("创建并打开")
+            find("返回上一级")
+            val created = File(paths.workspaces, "project-ok")
+            assertTrue(created.isDirectory)
+            assertEquals(0, requireNotNull(created.list()).size)
+            find("新建文件夹")
+            click("新建文本文件")
+            await { nodes().count { it.isEditable && it.isVisibleToUser } >= 2 }
+            click("取消")
+            assertEquals("original text", File(source, "hello.txt").readText())
+            assertEquals(0, stops)
+        } finally { ui { activity.finish() }; cache.deleteRecursively() }
+    }
+
     @Test fun viewerKeepsTransferPillAndCancelAvailable() {
         val folder = fixture()
         val activity = launch()

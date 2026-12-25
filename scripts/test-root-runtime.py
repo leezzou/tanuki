@@ -175,8 +175,8 @@ class Device:
                 (result.returncode, stage[1].decode() if stage else "未报告"))
         return result.stdout
 
-    def measure(self, mode):
-        cli = self.guest(["/opt/node/bin/node", "-e", benchmark_source()], mode)
+    def measure(self, mode, flags):
+        cli = self.guest(["/opt/node/bin/node", "-e", benchmark_source()], mode, flags=flags)
         for _ in range(3):
             before = time.perf_counter()
             data = self.run(cli)
@@ -185,7 +185,7 @@ class Device:
             require(set(result) == {"shell", "files", "git", "npm"}, "工作负载结果缺失")
             print(json.dumps(dict(transport="adb", totalMs=elapsed, **result)))
         pty = (ROOT / "app/src/main/assets/cli/guest_pty.py").read_text()
-        terminal(self.guest(["/usr/bin/python3", "-I", "-u", "-c", pty, "SHELL"], mode))
+        terminal(self.guest(["/usr/bin/python3", "-I", "-u", "-c", pty, "SHELL"], mode, flags=flags))
 
     def verify(self, bench):
         output = self.run(self.command(["probe"]))
@@ -193,27 +193,37 @@ class Device:
         bits = int(output.split()[1])
         print(f"kernelFlags={bits}")
         chroot = 1 | 2 | 128 | 256 | 1024 | 4096
-        full = chroot | 4 | 8 | 16 | 512
+        full = chroot | 4 | 8 | 16 | 512 | 8192
         require(bits & chroot == chroot, "内核未通过 chroot 能力检查")
-        modes = [1]
+        modes = [(1, 0)]
+        if bits & 8192:
+            require(bits & 4, "私有 proc 探测与 PID 命名空间不一致")
+            modes.append((1, 32))
         if bits & full == full:
-            modes.append(2)
+            modes.append((2, 0))
         else:
             print("DroidSpaces unavailable")
         self.run(self.command(["prepare", "guest"]))
-        for mode in modes:
-            print(f"mode={mode}")
-            check = self.run(self.guest(["/usr/bin/python3", "-I", "-c", CHECK], mode))
+        self.run(self.guest(["/bin/true"], 2, flags=32), False)
+        if not bits & 4:
+            self.run(self.guest(["/bin/true"], 1, flags=32), False)
+        for mode, flags in modes:
+            print(f"mode={mode} flags={flags}")
+            private_pid = mode == 2 or bool(flags & 32)
+            check = self.run(self.guest(["/usr/bin/python3", "-I", "-c", CHECK, str(int(private_pid))],
+                                        mode, flags=flags))
             match = re.match(rb"DOUYA_ROOT_V1 ready (\d+)\n", check)
             require(match and b"DOUYA_GUEST_OK" in check, "客体身份或权限检查失败")
             leader = int(match[1])
             self.shell(f"test ! -d /proc/{leader}")
-            self.run(self.guest(["/bin/false"], mode), False)
-            self.run(self.guest(["/bin/true"], mode, project="../"), False)
+            self.run(self.guest(["/bin/false"], mode, flags=flags), False)
+            self.run(self.guest(["/bin/true"], mode, flags=flags, project="../"), False)
+            orphan = self.run(self.guest(["/usr/bin/python3", "-I", "-c", ADOPTED], mode, flags=flags))
+            require(b"DETACHED_OK" in orphan and b"DETACHED_LEAK" not in orphan, "脱离会话的子进程未回收")
             if bits & 32:
-                self.run(self.guest(["/usr/bin/python3", "-I", "-c", OFFLINE], mode, flags=16))
+                self.run(self.guest(["/usr/bin/python3", "-I", "-c", OFFLINE], mode, flags=16 | flags))
             if bench:
-                self.measure(mode)
+                self.measure(mode, flags)
             self.check_device()
             print("guest verified")
         self.shell("! su 0 cat /proc/self/mountinfo | grep -q '/mnt/douya'")
@@ -222,18 +232,31 @@ class Device:
 
 
 # 只在受控夹具执行固定代码，不写入用户项目，不读取已有凭据。
-CHECK = r'''import os,ctypes,tempfile,subprocess,pty,pathlib
+CHECK = r'''import os,sys,ctypes,tempfile,subprocess,pty,pathlib
 from pathlib import Path
 assert os.getuid()>=10000 and os.getgid()==os.getuid() and os.getgroups()==[3003]
 assert os.getcwd()=='/workspaces'
+for entry in ('shadow','shadow-','gshadow','gshadow-','passwd-','group-'):
+ assert not os.access('/etc/'+entry, os.R_OK)
 lib=ctypes.CDLL(None,use_errno=True)
 assert lib.prctl(39,0,0,0,0)==1
 assert lib.prctl(23,21,0,0,0)==0
 assert all(not os.path.exists(p) for p in ['/system/bin/sh','/system/xbin/su','/data/adb','/dev/binder','/data/user/0/com.android.settings','/data/user/0/com.tanuki.modern.rewrite.workspacecheck/shared_prefs','/data/user/0/com.tanuki.modern.rewrite.workspacecheck/files/state'])
-if os.path.exists('/proc/self/status'):
- print(*(l.strip() for l in Path('/proc/self/status').read_text().splitlines() if l.startswith(('CapBnd','CapEff','NoNewPrivs','Seccomp:'))),flush=True)
+if sys.argv[1]=='1':
+ assert os.getpid()==2 and os.getppid()==1
+ assert os.readlink('/proc/self')=='2' and not os.access('/proc/sys',os.R_OK)
+ status=Path('/proc/self/status').read_text().splitlines()
+ fields={l.split(':',1)[0]:l.split(':',1)[1].strip() for l in status if ':' in l}
+ assert int(fields['CapEff'],16)==int(fields['CapBnd'],16)==0 and fields['NoNewPrivs']=='1'
+ assert fields['Seccomp']=='2'
+ fd=os.open('/workspaces',os.O_RDONLY|os.O_DIRECTORY)
+ try:
+  assert os.readlink('/proc/self/fd/'+str(fd))=='/workspaces'
+  assert os.path.samefile('/dev/fd/'+str(fd), '/workspaces')
+ finally:
+  os.close(fd)
 else:
- assert not os.path.exists('/proc/1/root')
+ assert not os.path.lexists('/proc/self') and not os.path.lexists('/proc/1/root')
 assert not os.access('/opt/node',os.W_OK) and os.access('/home/tanuki',os.W_OK)
 assert not os.access('/usr',os.W_OK)
 with tempfile.TemporaryDirectory(prefix='.douya-check-',dir='/workspaces') as d:
@@ -244,6 +267,19 @@ with tempfile.TemporaryDirectory(prefix='.douya-check-',dir='/workspaces') as d:
  print('terminal',os.ttyname(s),flush=True)
  os.close(m);os.close(s)
 print('DOUYA_GUEST_OK',flush=True)'''
+ADOPTED = r'''import os,time
+r,w=os.pipe()
+if os.fork()==0:
+ os.close(r);os.setsid()
+ os.write(w,b'X');os.close(w)
+ time.sleep(4)
+ print('DETACHED_LEAK',flush=True)
+ os._exit(1)
+os.close(w)
+assert os.read(r,1)==b'X'
+os.close(r)
+print('DETACHED_OK',flush=True)
+'''
 OFFLINE = r'''import errno, socket
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     try:

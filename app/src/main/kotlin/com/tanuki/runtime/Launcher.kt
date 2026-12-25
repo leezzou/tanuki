@@ -85,29 +85,22 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
     private fun birth(id: Int): String? = runCatching {
         File("/proc/$id/stat").readText().substringAfterLast(") ").split(' ')[19]
     }.getOrNull()
+    private val protocol = SupervisorProtocol(AndroidProcess.myPid(), AndroidProcess.myUid())
     @Synchronized fun observe(line: String) {
-        if (pid.get()!=0) {
-            val revoked = onRootDenied ?: return
-            onRootDenied = null
-            when {
-                line == "DOUYA_ROOT_V1 denied" || line == "DOUYA_ROOT_V1 disconnect" -> revoked()
-                line.startsWith("DOUYA_ROOT_V1 ready ") -> {
-                    val id = line.substringAfterLast(' ').toIntOrNull()?.takeIf { it > 1 } ?: return
-                    val stamp = birth(id)?.toLongOrNull() ?: return
-                    guest = id to stamp
-                }
+        when (val frame = protocol.accept(line)) {
+            is SupervisorFrame.Owner -> {
+                // 不能获取启动时间时不建立进程组身份；下一行仍可报告本次请求被拒绝。
+                startTime = birth(frame.pid) ?: return
+                pid.set(frame.pid)
             }
-            return
+            is SupervisorFrame.Ready -> {
+                if (onRootDenied == null || identity() == null) return
+                val stamp = birth(frame.pid)?.toLongOrNull() ?: return
+                guest = frame.pid to stamp
+            }
+            SupervisorFrame.Denied -> onRootDenied?.invoke()
+            null -> Unit
         }
-        if (!line.startsWith("TANUKI_IDENTITY ")) return
-        val fields=line.substringAfter(' ').split(' ').mapNotNull { field ->
-            field.indexOf('=').takeIf { it>0 }?.let { field.take(it) to field.substring(it+1) }
-        }.toMap()
-        val id=fields["pid"]?.toIntOrNull() ?: return
-        if(id<=1 || fields["ppid"]?.toIntOrNull()!=AndroidProcess.myPid() ||
-            fields["uid"]?.toIntOrNull()!=AndroidProcess.myUid() || fields["pgid"]?.toIntOrNull()!=id)return
-        startTime=birth(id) ?: return
-        pid.set(id)
     }
     suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) {
         stopping = true
@@ -191,7 +184,7 @@ class Launcher(private val manager: RuntimeManager) {
     ): LocalAgentChild {
         val selected = preferred?.let { backends.find(it.name) } ?: backends.current
         if (setup?.chatBridge != true) return spawnAgent(args, setup, selected)
-        val backend = verifiedBackend(selected, backends.compatible, selected.restriction()) { selected.healthCheck() }
+        val backend = verifiedBackend(selected, backends.compatible, selected.restriction()) { selected.checkClient() }
         currentCoroutineContext().ensureActive()
         if (backend !== selected) log.append("${selected.title} 未通过 CLI 检查，本次使用 ${backend.title}")
         if (backend is LinuxBackend) backend.mode?.let(report)
@@ -212,6 +205,16 @@ class Launcher(private val manager: RuntimeManager) {
             paths.workspaces, paths.engines, kind = if (bridge) CommandKind.BRIDGE else CommandKind.CLIENT,
             managed = if (setup == null) target else null)
         return pipe(backend.spawn(command))
+    }
+
+    /** 只从 APK 加载协议适配器。用户服务器参数由受控管道传入，绝不拼接到引擎命令中。 */
+    internal fun extension(backend: RuntimeBackend): LocalAgentChild {
+        val data = File(paths.runtime, "cli-data")
+        check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
+        val bridge = context.assets.open("cli/mcp-session.cjs").bufferedReader().use { it.readText() }
+        val args = listOf("/opt/node/bin/node","-e",bridge)
+        return pipe(backend.spawn(GuestCommand(paths.root,args,paths.home,data,
+            paths.workspaces,paths.engines,kind = CommandKind.CLIENT)))
     }
 
     internal fun terminal(backend: RuntimeBackend): LocalAgentChild {
@@ -320,7 +323,8 @@ class Launcher(private val manager: RuntimeManager) {
         val environment = listOf(
             "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=${prefix}/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
             "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=xterm-256color", "DEBIAN_FRONTEND=noninteractive",
-            "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4", "NODE_COMPILE_CACHE=/opt/node-cache",
+            "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4",
+            if (kind == CommandKind.PROBE) "NODE_DISABLE_COMPILE_CACHE=1" else "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
         if (launchMode != EngineLaunchMode.PROOT) {
             val regular = !agent && dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty()
@@ -346,8 +350,12 @@ class Launcher(private val manager: RuntimeManager) {
                 put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
             }
         }
+        val grant = if (loader is PrivilegedBackend) {
+            check(backends.rootAccess.allowed) { "Root 授权已失效" }
+            checkNotNull(backends.rootAccess.kernel) { "需要本次授权" }
+        } else null
         fun child(label: String): Child = Child(spawn(pb), log, label, launchMode).also {
-            if (loader is PrivilegedBackend) it.watchRoot(backends::rootLost)
+            if (grant != null) it.watchRoot { backends.rootLost(grant) }
         }
         if (agent) return child("CLI")
         // argv 可能含脚本、用户路径与授权参数，仅保留可执行文件名及参数数量。
@@ -359,6 +367,16 @@ class Launcher(private val manager: RuntimeManager) {
     /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
     internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false, workload: Boolean = false): Boolean =
         probeBackend(backends.find(mode.name), cli, workload)
+
+    internal suspend fun readOnlyHealth(backend: RuntimeBackend): Boolean {
+        if (backend.restriction() != null || !manager.components.baseReady()) return false
+        val data = File(paths.runtime, "cli-data")
+        check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
+        val program = guestHealthProgram(backend.getCapabilities().processFileProbe(), AgentSetupRequest.bridgeProbe(context))
+        // PROBE 与对话使用同一运行方式。维护命令的兼容装载器不能替代当前客体通过自检。
+        return collectProbe(backend.spawn(GuestCommand(paths.root, listOf("/opt/node/bin/node", "-e", program),
+            paths.home, data, paths.workspaces, paths.engines, kind = CommandKind.PROBE)))
+    }
 
     internal suspend fun probeBackend(backend: RuntimeBackend, cli: Boolean = false, workload: Boolean = false): Boolean {
         val ioCheck = if (!workload) "" else """
@@ -399,6 +417,7 @@ class Launcher(private val manager: RuntimeManager) {
             const fs = require('node:fs')
             if (process.cwd() !== '/workspaces' || process.env.DSH_HOME !== '/dsh-data') process.exit(2)
             $checkTools
+            ${backend.getCapabilities().processFileProbe()}
             for (const path of ['/home/tanuki', '/dsh-data', '/opt/engines'])
                 fs.accessSync(path, fs.constants.R_OK)
             const dir = fs.mkdtempSync('/dev/shm/douya-')
@@ -426,6 +445,10 @@ class Launcher(private val manager: RuntimeManager) {
         } else backend.spawn(GuestCommand(paths.root, args, paths.home, paths.dshData, paths.workspaces,
             paths.engines, phoneFiles = true, startupTools = DshStartup.prepare(context, paths) ?: return false,
             startupConfig = DshStartupConfig(enabled = false), kind = CommandKind.SESSION))
+        return collectProbe(probe)
+    }
+
+    private suspend fun collectProbe(probe: Child): Boolean {
         return try {
             val result = withCommandDeadline(12_000) { collect(probe) }
             result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"

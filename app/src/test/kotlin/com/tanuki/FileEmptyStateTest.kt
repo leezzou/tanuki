@@ -8,10 +8,22 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class FileEmptyStateTest {
-    @Test fun `可写空目录提供导入和新建文件夹两个按钮`() {
+    @Test fun `空工作区只提供创建和导入项目`() {
+        val actions = TanukiFileVisuals.emptyActions("", false, true, projectRoot = true)
+        assertEquals("新建项目", actions.primaryLabel)
+        assertEquals(FileEmptyCommand.CREATE_PROJECT, actions.primary)
+        assertEquals("从手机导入", actions.secondaryLabel)
+        assertEquals(FileEmptyCommand.IMPORT, actions.secondary)
+        assertEquals("暂无项目", TanukiFileVisuals.emptyCopy("", false, true, projectRoot = true).title)
+        assertEquals(FileEmptyCommand.CLEAR_QUERY, TanukiFileVisuals.emptyActions("abc", false, true, true).primary)
+        assertEquals(FileEmptyCommand.SHOW_HIDDEN, TanukiFileVisuals.emptyActions("", true, true, true).primary)
+        assertEquals(FileEmptyCommand.RELOAD, TanukiFileVisuals.emptyActions("", false, false, true).primary)
+    }
+
+    @Test fun `项目内空目录可新建文本文件或文件夹`() {
         val actions = TanukiFileVisuals.emptyActions(query = "", hasEntries = false, writable = true)
-        assertEquals("从手机导入", actions.primaryLabel)
-        assertEquals(FileEmptyCommand.IMPORT, actions.primary)
+        assertEquals("新建文本文件", actions.primaryLabel)
+        assertEquals(FileEmptyCommand.CREATE_TEXT, actions.primary)
         assertEquals("新建文件夹", actions.secondaryLabel)
         assertEquals(FileEmptyCommand.CREATE_FOLDER, actions.secondary)
     }
@@ -46,15 +58,19 @@ class FileEmptyStateTest {
             command = command,
             onImport = { calls += "从手机导入" },
             onCreateFolder = { calls += "新建文件夹" },
+            onCreateProject = { calls += "新建项目" },
+            onCreateText = { calls += "新建文本文件" },
             onClearQuery = { calls += "清除搜索" },
             onShowHidden = { calls += "显示隐藏文件" },
             onReload = { calls += "刷新" },
         )
+        dispatch(FileEmptyCommand.CREATE_PROJECT)
+        dispatch(FileEmptyCommand.CREATE_TEXT)
         dispatch(FileEmptyCommand.IMPORT)
         dispatch(FileEmptyCommand.CREATE_FOLDER)
         dispatch(FileEmptyCommand.CLEAR_QUERY)
         dispatch(FileEmptyCommand.SHOW_HIDDEN)
         dispatch(FileEmptyCommand.RELOAD)
-        assertEquals(listOf("从手机导入", "新建文件夹", "清除搜索", "显示隐藏文件", "刷新"), calls)
+        assertEquals(listOf("新建项目", "新建文本文件", "从手机导入", "新建文件夹", "清除搜索", "显示隐藏文件", "刷新"), calls)
     }
 }

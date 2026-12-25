@@ -206,6 +206,13 @@ class WorkspaceFileManager(
         }
         entries.values.sortedWith(compareByDescending<Entry> { it.directory }.thenBy { it.name.lowercase() }.thenBy { it.name })
     }
+    /** 项目只能是本机工作区的直接子目录。复用文件夹的路径、容量和两次写入准入检查。 */
+    internal suspend fun createProject(name: String) {
+        require(location == FileLocation.WORKSPACE) { "请在本机工作区新建项目" }
+        require(WorkspaceProjectName.visible(name)) { "项目名无效或属于保留名称" }
+        createFolder("", name)
+    }
+
     suspend fun createFolder(parent: String, name: String) = io(growing = true) {
         val target = Files.createDirectory(destination(parent, name))
         try { storage.requireCanCommitImport() }

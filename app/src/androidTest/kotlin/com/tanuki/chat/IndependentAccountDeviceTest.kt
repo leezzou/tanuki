@@ -66,7 +66,8 @@ class IndependentAccountDeviceTest {
     @Test fun externalCliUsingIndependentAccount(): Unit = runBlocking(Dispatchers.IO) {
         isolated()
         val program = AgentProgram.valueOf(requireNotNull(args.getString("program")))
-        require(program in setOf(AgentProgram.CODEX, AgentProgram.CLAUDE, AgentProgram.OPENCODE))
+        require(program in com.tanuki.agents.DeviceToolPolicy.supported)
+        val extensions = args.getString("extensionTurn") == "yes"
         val tools = args.getString("toolTurn") == "yes"
         val vault = object : SecretVault {
             private val rows = mutableMapOf<String,String>()
@@ -75,7 +76,7 @@ class IndependentAccountDeviceTest {
             override fun remove(name: String) { rows.remove(name) }
         }
         val browser = args.getString("browserTurn") == "yes"
-        require(!tools || !browser)
+        require(listOf(tools,browser,extensions).count { it } <= 1)
         val api = Inference(tools)
         val service = PlanBroker(vault, OpenAiPlanApi, deepSeekApi = api)
         val profiles = AccountProfiles(vault)
@@ -86,8 +87,11 @@ class IndependentAccountDeviceTest {
             })
         }
         val scenario = if (browser) BrowserToolScenario(runtime, program, ::stage) else null
+        val local = if (extensions) IndependentToolsScenario(runtime,program,vault,::stage) else null
         api.scenario = scenario
+        api.local = local
         try {
+            val device = local?.setup(this) ?: scenario?.tools
             val id = service.deepSeek.connect("fixture-deepseek")
             val row = profiles.launchOptions().single()
             check((row["models"] as List<*>).size == 2 && "fixture-deepseek" !in row.toString())
@@ -103,18 +107,23 @@ class IndependentAccountDeviceTest {
                 runtime.openProgram(program, null).use { pipe ->
                     stage("launched")
                     var output = ""
+                    val task = when {
+                        browser -> "Test the local page using Douya browser tools and then reply DOUYA_OK."
+                        extensions -> "Use my skill and MCP test server, create sum.js, read it back and reply DOUYA_OK."
+                        tools -> "Plan a one-line test and reply DOUYA_OK. Do not edit any files."
+                        else -> "Reply DOUYA_OK only."
+                    }
+                    var confirmed = false
                     val done = kotlinx.coroutines.channels.Channel<Boolean>(2)
                     lateinit var cli: CliSession
                     cli = CliSession(program, pipe, false, {
                         stage("authorization")
                         link.authorize(profiles)
-                    }, scenario?.tools) { event ->
+                    }, device) { event ->
                         when (event["type"]) {
                             "ready" -> {
                                 stage("ready")
-                                cli.prompt(if (browser) "Test the local page using Douya browser tools and then reply DOUYA_OK."
-                                    else if (tools) "Plan a one-line test and reply DOUYA_OK. Do not edit any files."
-                                    else "Reply DOUYA_OK only.")
+                                cli.prompt(task)
                             }
                             "session", "authorized", "tool" -> stage(event["type"].toString())
                             "chunk" -> {
@@ -123,8 +132,17 @@ class IndependentAccountDeviceTest {
                             }
                             "done" -> done.send(true)
                             "error" -> {
-                                stage(if (event["reason"] == "channel") "denied" else "failed")
-                                done.send(false)
+                                // 仅模拟器的指定合成回合会代为确认。先收到真实挑战，原文与原会话都不能更换。
+                                if (browser && program == AgentProgram.GEMINI && !confirmed &&
+                                    event["reason"] == "workspaceTrust") {
+                                    check(output.isEmpty() && api.calls.get() == 0)
+                                    confirmed = true
+                                    stage("trust-confirmed")
+                                    cli.prompt(task, trustWorkspace = true)
+                                } else {
+                                    stage(if (event["reason"] == "channel") "denied" else "failed")
+                                    done.send(false)
+                                }
                             }
                         }
                     }
@@ -133,7 +151,7 @@ class IndependentAccountDeviceTest {
                         val completed = done.receive()
                         assertTrue("CLI 失败，上游请求次数 ${api.calls.get()}", completed)
                         assertTrue("没有收到合成回复", "DOUYA_OK" in output)
-                        assertEquals(if (browser) 6 else if (tools) 2 else 1, api.calls.get())
+                        assertEquals(if (browser) 6 else if (extensions) 9 else if (tools) 2 else 1, api.calls.get())
                         stage("completed")
                         if (program == AgentProgram.CODEX && tools) {
                             output = ""
@@ -147,6 +165,7 @@ class IndependentAccountDeviceTest {
                 }
                 while (runtime.localAgentCount != 0) delay(50)
             }
+            local?.verify(runtime)
             profiles.changeAccess(id, mapOf("visible" to listOf("DSH")))
             check(runCatching { link.authorize(profiles) }.isFailure)
             isolated()
@@ -155,11 +174,13 @@ class IndependentAccountDeviceTest {
             PlanPort.attach(runtime,app.planAccounts.broker)
             ChannelHost.refreshPlans()
             scenario?.close()
+            local?.close()
         }
     }
 
     private class Inference(private val tools: Boolean) : DeepSeekApi {
         @Volatile var scenario: BrowserToolScenario? = null
+        @Volatile var local: IndependentToolsScenario? = null
         val calls = AtomicInteger()
         private var listModels = false
         val model = "deepseek-test-code"
@@ -178,7 +199,7 @@ class IndependentAccountDeviceTest {
             val input = JSONObject(text)
             check(token == "fixture-deepseek" && token !in text)
             check(input.getString("model") == model && input.getBoolean("stream"))
-            val web = scenario?.next(turn, input)
+            val web = scenario?.next(turn, input) ?: local?.next(turn,input)
             val invoke = web != null || (tools && turn == 1)
             if (tools && turn == 2) {
                 val blocks = input.getJSONArray("messages").objects().flatMap {

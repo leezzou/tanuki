@@ -45,6 +45,34 @@ class WorkspaceIoGateTest {
         } finally { mutation.unlock() }
     }
 
+    @Test fun `等待写入锁时新启动本机进程只阻止修改不阻止预览`() = runBlocking {
+        supervisorScope {
+            val mutation = Mutex(locked = true)
+            var localClients = false
+            var writes = 0
+            var checks = 0
+            val gate = WorkspaceIoGate(mutation) {
+                checks++
+                check(!localClients) { com.tanuki.ui.FileAccessPresentation.writeNotice(false, true) }
+            }
+            val queued = async(start = CoroutineStart.UNDISPATCHED) { gate.withAccess(true) { writes++ } }
+            localClients = true
+            assertEquals("项目", withTimeout(2000) { gate.withAccess(false) { "项目" } })
+            assertEquals(1, checks)
+            mutation.unlock()
+            val blocked = runCatching { queued.await() }.exceptionOrNull()
+            assertTrue(blocked is IllegalStateException)
+            assertTrue(blocked?.message?.contains("终端") == true)
+            assertFalse(blocked?.message?.contains("DSH") == true)
+            assertEquals(2, checks)
+            assertEquals(0, writes)
+            assertEquals("预览", gate.withAccess(false) { "预览" })
+            localClients = false
+            gate.withAccess(true) { writes++ }
+            assertEquals(1, writes)
+        }
+    }
+
     @Test fun `等待写入锁期间新开始的安装仍会阻止落盘`() = runBlocking {
         supervisorScope {
             val mutation = Mutex(locked = true)

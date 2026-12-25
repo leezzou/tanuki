@@ -117,14 +117,14 @@ static int devices(int root, const struct paths *p) {
 static int guest_account(int etc, const char *name, const char *contents) {
     char file[96],destination[64];
     snprintf(file,sizeof(file),"/mnt/douya-%s",name);
-    int out=open(file,O_CREAT|O_WRONLY|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0644);
+    int out=open(file,O_CREAT|O_WRONLY|O_EXCL|O_CLOEXEC|O_NOFOLLOW,*contents ? 0644 : 0000);
     if (out<0) return -1;
     size_t size=strlen(contents);
     ssize_t n=write(out,contents,size);
     close(out);
     if (n!=(ssize_t)size) return -1;
     int target=openat(etc,name,O_PATH|O_CLOEXEC|O_NOFOLLOW);
-    if (target<0) return -1;
+    if (target<0) return !*contents && errno==ENOENT ? 0 : -1;
     struct stat st;
     snprintf(destination,sizeof(destination),"/proc/self/fd/%d",target);
     int rc=fstat(target,&st)==0 && S_ISREG(st.st_mode) ?
@@ -142,12 +142,15 @@ static int identity(int root, uid_t uid) {
     int etc=physical_directory(root,"etc",uid);
     if (etc<0) return -1;
     int rc=guest_account(etc,"passwd",passwd)==0 && guest_account(etc,"group",group)==0 ? 0 : -1;
+    // 解包后的发行版文件属于应用 UID。在每次挂载中屏蔽密码表及旧副本，不读取或改写底层文件。
+    const char *masked[]={"shadow","shadow-","gshadow","gshadow-","passwd-","group-",NULL};
+    for (int i=0; rc==0 && masked[i]; i++) rc=guest_account(etc,masked[i],"");
     close(etc);
     return rc;
 }
 
-static int proc_files(int root, const struct paths *p, bool container) {
-    if (container) {
+static int proc_files(int root, const struct paths *p, bool own_pid) {
+    if (own_pid) {
         // 只有新 PID 命名空间中的 PID 1 才能挂载 proc。不会沿用 Android 的进程列表。
         if (getpid()!=1 || mount_private(root,p->uid,"proc","proc","hidepid=2",LOCKED|MS_RDONLY)<0)
             return -1;
@@ -177,7 +180,7 @@ static int proc_files(int root, const struct paths *p, bool container) {
             } else return -1;
         }
     } else {
-        // 兼容 chroot 没有独立 PID，绝不把 /proc/*/root 或宿主套接字带进来。
+        // 未通过独立 PID 和私有 proc 实测时，绝不把 /proc/*/root 或宿主套接字带进来。
         if (mount_temp(root,p,"proc",LOCKED)<0 || enter_private(root,"proc",TMPFS_MAGIC)<0) return -1;
         const char *facts[]={"cpuinfo","meminfo","stat","uptime","loadavg",NULL};
         for (int i=0; facts[i]; i++) {
@@ -243,7 +246,7 @@ int prepare_filesystem(struct paths *p, const struct request *req) {
     if (devices(root,p)<0) return 56;
     if (link_store(root,p)<0) return 57;
     if (mount_temp(root,p,"sys",LOCKED|MS_RDONLY)<0 || mount_temp(root,p,"run",LOCKED)<0) return 58;
-    if (proc_files(root,p,container)<0) return 59;
+    if (proc_files(root,p,private_pid(req))<0) return 59;
     if (fchdir(root)<0) return 60;
     close(root);
     close(p->base_fd);

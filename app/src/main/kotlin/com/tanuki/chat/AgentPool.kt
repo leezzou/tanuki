@@ -28,7 +28,18 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var connection = ""
     val marker get() = "$connection:$attempt"
     var continuation = ""
+    // 首次连接失败后重试仍需核对原选择。中途保存草稿只记录未完成标记，恢复时不得沿用新默认值。
+    var pendingSelection: CliSelection? = null
+        private set
     var route = ""
+        set(value) { field = value; pendingSelection = null }
+
+    fun pinSelection(selection: CliSelection) {
+        check(route.isEmpty())
+        route = "pending"
+        pendingSelection = selection
+    }
+
     var activeModel = ""
     var channel: ChannelBinding? = null
     var channelIssue = ""
@@ -72,10 +83,19 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
 
     private fun append(fields: Frame) {
         history += fields + ("seq" to ++seq)
-        if (history.size > 250) history.removeAt(0)
+        if (history.size > AgentArchive.HISTORY_LIMIT) {
+            // 先清理重开的只读摘要，避免它们挤掉原来可用于续聊和分支的正文。
+            val archivedStep = history.indexOfFirst { "steps" in it && "call" !in it }
+            history.removeAt(archivedStep.coerceAtLeast(0))
+        }
     }
     // 还原归档或新分支时沿用消息原时间。没有时间的旧记录不冒充刚刚发送。
     fun restoreMessage(row: JSONObject) {
+        if (row.has("step")) {
+            // 本地重新编号，不为历史工具生成可供新请求匹配的调用标识。
+            append(mapOf("steps" to listOf(AgentArchive.restoredStep(row))))
+            return
+        }
         val old = history.size
         if (row.optBoolean("user")) begin(row.getString("text"))
         else {
@@ -187,6 +207,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                 val step = mapOf("name" to (event["name"] ?: "工具"), "status" to when (event["status"]) {
                     "completed", "SUCCESS" -> "SUCCESS"
                     "failed", "FAILED" -> "FAILED"
+                    "denied", "DENIED" -> "DENIED"
                     else -> "RUNNING"
                 }, "output" to event["output"])
                 if (index >= 0) history[index] = history[index] + ("steps" to listOf(step))
@@ -234,7 +255,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             rounds.finish(id, connection, attempt, state, answer)
         } else if (kind == "tool") {
             rounds.tool(id, connection, attempt,
-                event["status"] !in setOf("completed", "failed", "SUCCESS", "FAILED"))
+                event["status"] !in setOf("completed", "failed", "denied", "SUCCESS", "FAILED", "DENIED"))
         }
     }
 
@@ -350,9 +371,9 @@ internal class AgentPool(
         }
     }
 
-    fun addMember(program: AgentProgram, choice: AgentModelChoice? = null) {
+    fun addMember(program: AgentProgram, choice: AgentModelChoice? = null, confirmed: CliSelection? = null) {
         check(sameHost() && !rounds.active)
-        start(program, selectNew = false, choice = choice)
+        start(program, selectNew = false, choice = choice, confirmed = confirmed)
     }
 
     private val files = AgentFiles(runtime.context)
@@ -476,13 +497,17 @@ internal class AgentPool(
     }
 
     fun start(program: AgentProgram, initialDraft: String = "", selectNew: Boolean = true,
-              choice: AgentModelChoice? = null) {
-        if (choice != null) check(!remote && sameHost())
+              choice: AgentModelChoice? = null, confirmed: CliSelection? = null) {
+        if (choice != null || confirmed != null) check(!remote && sameHost())
+        check(choice == null || confirmed == null)
         check(!relayOnly)
         check(setup.active != program)
         all.values.filter { it.emptyFailure() }.forEach(::remove)
         check(all.values.count { it.live || it.loading } < 5) { "请先关闭一个外部会话" }
-        val thread = AgentThread(program).apply { draft = initialDraft }
+        val thread = AgentThread(program).apply {
+            draft = initialDraft
+            (confirmed ?: choice?.let(CliSelection::launched))?.let(::pinSelection)
+        }
         all[thread.id] = thread
         connect(thread, selectNew, choice)
     }
@@ -507,7 +532,8 @@ internal class AgentPool(
         thread.connection = UUID.randomUUID().toString()
         if (selectNew) select(thread.id) else changed()
         val history = thread.history.toList()
-        val previous = thread.route
+        val confirmed = thread.pendingSelection
+        val previous = if (confirmed == null) thread.route else ""
         val sessionId = thread.continuation
         val closing = thread.job
         val next = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -518,7 +544,7 @@ internal class AgentPool(
                 ensureActive()
                 val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
                     val bound = try {
-                        if (choice == null) accounts.binding(program) else {
+                        if (choice == null) accounts.binding(program, confirmed) else {
                             check(sameHost() && owner.isActive && previous.isEmpty())
                             accounts.bindChoice(program, choice)
                         }
@@ -558,8 +584,10 @@ internal class AgentPool(
                             source.authorize(accounts)
                         }
                     }
-                    val tools = if (remote) null else runtime.deviceTools
-                        .forAgent(program) { sameHost() && owner.isActive }
+                    val tools = if (remote) null else {
+                        val live = { sameHost() && owner.isActive }
+                        runtime.extensions.bind(program,thread.id,runtime.deviceTools.forAgent(program,live),live)
+                    }
                     CliSession(program, pipe, connectionId != null, authorize, tools) { event ->
                         withContext(Dispatchers.Main) {
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()

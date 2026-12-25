@@ -20,8 +20,10 @@ void close_from(int low) {
 }
 
 // 已切根、降权和关闭外部目录描述符之后才解析参数。客体命令不进入 su 的参数或环境。
-static void run_target(const struct request *req, int fds[FD_COUNT]) {
-    if (getuid()==0 || geteuid()==0 || prctl(PR_SET_PDEATHSIG,SIGKILL,0,0,0)<0) _exit(126);
+static void run_target(const struct request *req, int fds[FD_COUNT],pid_t parent) {
+    // 先登记父进程退出信号，再验证 fork 到登记之间父进程没有消失。
+    if (getuid()==0 || geteuid()==0 || prctl(PR_SET_PDEATHSIG,SIGKILL,0,0,0)<0 ||
+        getppid()!=parent) _exit(126);
     for (int i=0;i<FD_COUNT;i++) {
         if (fds[i]<3) _exit(126);
         int copy = fcntl(fds[i],F_DUPFD_CLOEXEC,8);
@@ -68,12 +70,22 @@ static void fail(int control,int stage) {
     _exit(125);
 }
 
-void guest_init(int control, struct paths *p, const struct request *req, int fds[FD_COUNT]) {
-    bool container = req->mode==DROIDSPACES;
-    if (prctl(PR_SET_PDEATHSIG,SIGKILL,0,0,0)<0) fail(control,20);
+// 独立 PID 中 getppid() 看不到命名空间外的监护者。管道写端只有监护者持有，
+// 每次登记父进程退出信号后都要复核，覆盖 fork 窗口以及降权导致的信号清空。
+static bool arm_lifetime(int lifetime) {
+    if (prctl(PR_SET_PDEATHSIG,SIGKILL,0,0,0)<0) return false;
+    struct pollfd link={.fd=lifetime,.events=POLLIN};
+    int n;
+    do n=poll(&link,1,0); while (n<0 && errno==EINTR);
+    return n==0;
+}
+
+void guest_init(int control, int lifetime, struct paths *p, const struct request *req, int fds[FD_COUNT]) {
+    bool own_pid = private_pid(req);
+    if (!arm_lifetime(lifetime)) fail(control,20);
     // 监护者的视图留在原根，以便在异常退出后仅回收亲生和收养的子进程。
     if (unshare(CLONE_NEWNS)<0 || mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL)<0) fail(control,21);
-    if (setsid()<0 || (container && getpid()!=1)) fail(control,22);
+    if (setsid()<0 || (own_pid && getpid()!=1)) fail(control,22);
     umask(022);
     // unshare 后旧描述符的挂载仍属于原命名空间。重新打开并核对同一设备号和 inode。
     struct paths local={.base_fd=-1};
@@ -84,9 +96,9 @@ void guest_init(int control, struct paths *p, const struct request *req, int fds
     close(p->base_fd);
     int stage=prepare_filesystem(&local,req);
     if (stage) fail(control,stage);
-    if (guest_credentials(p->uid,container)<0) fail(control,64);
-    if (prctl(PR_SET_PDEATHSIG,SIGKILL,0,0,0)<0 ||
-        prctl(PR_SET_DUMPABLE,0,0,0,0)<0) fail(control,65);
+    if (guest_credentials(p->uid,own_pid)<0) fail(control,64);
+    if (!arm_lifetime(lifetime) || prctl(PR_SET_DUMPABLE,0,0,0,0)<0) fail(control,65);
+    close(lifetime);
     struct pollfd link={.fd=control,.events=POLLIN};
     if (poll(&link,1,0)!=0) _exit(125);
     sigset_t mask;
@@ -97,6 +109,7 @@ void guest_init(int control, struct paths *p, const struct request *req, int fds
     if (sigaction(SIGTERM,&action,NULL)<0 || sigaction(SIGHUP,&action,NULL)<0 ||
         sigaction(SIGINT,&action,NULL)<0) fail(control,67);
     if (!send_event(control,STARTED,0)) _exit(125);
+    pid_t parent=getpid();
     pid_t child=fork();
     if (child<0) fail(control,68);
     if (child==0) {
@@ -104,7 +117,7 @@ void guest_init(int control, struct paths *p, const struct request *req, int fds
         signal(SIGHUP,SIG_DFL);
         signal(SIGINT,SIG_DFL);
         signal(SIGPIPE,SIG_DFL);
-        run_target(req,fds);
+        run_target(req,fds,parent);
         _exit(126);
     }
     main_pid=child;

@@ -23,6 +23,14 @@ internal data class FileAccessState(
 )
 
 internal object FileAccessPresentation {
+    /** 占用可能来自终端、对话、登录或工具进程，不能让用户去停止未运行的服务。 */
+    fun writeNotice(runtimeRunning: Boolean, localClients: Boolean) = when {
+        runtimeRunning && localClients -> "请先停止 DSH，关闭本机 Agent 和终端，等待工具任务结束"
+        localClients -> "请先关闭本机 Agent 和终端，等待工具任务结束"
+        runtimeRunning -> "请先停止 DSH，再修改工作区文件"
+        else -> "请等待本机进程退出，再修改工作区文件"
+    }
+
     fun state(
         location: FileLocation,
         runtimeRunning: Boolean,
@@ -30,20 +38,22 @@ internal object FileAccessPresentation {
         phoneWriteAllowed: Boolean,
         phoneWritingAvailable: Boolean,
         environmentBusy: Boolean = false,
+        localClients: Boolean = false,
     ): FileAccessState = when (location) {
         FileLocation.WORKSPACE -> {
-            // DSH 运行时工作区修改被暂停；chip 必须反映“当前不可写”，而不是永久能力。
+            // 安装和维护期间优先说明等待原因，不提供无效的停止按钮。
             if (environmentBusy) FileAccessState(
                 mode = FileAccessMode.READ_ONLY,
                 label = "只读",
                 summary = "运行环境准备中，修改已暂停",
                 detail = FILE_INSTALL_WRITE_NOTICE,
-            ) else if (runtimeRunning) FileAccessState(
+            ) else if (runtimeRunning || localClients) FileAccessState(
                 mode = FileAccessMode.READ_ONLY,
                 label = "只读",
-                summary = "助手运行中，修改已暂停",
-                detail = "助手运行时暂停修改；浏览、打开、导入和导出仍可用。\n停止助手后可新建、编辑、重命名、复制、移动和删除文件。",
-                canStopRuntime = true,
+                summary = "工作区使用中，修改已暂停",
+                detail = "仍可浏览、打开、导入和导出。新建、编辑、重命名、复制、移动和删除已暂停。\n" +
+                    writeNotice(runtimeRunning, localClients),
+                canStopRuntime = runtimeRunning && !localClients,
             ) else FileAccessState(
                 mode = FileAccessMode.WRITABLE,
                 label = "可写",

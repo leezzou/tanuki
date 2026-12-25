@@ -1500,14 +1500,27 @@ class _ModelPickerState extends State<_ModelPicker> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool refreshAccounts = false}) async {
     final request = ++_request;
-    final source = (chat.id, cli, remote, chat.text('program'));
+    final source = (
+      chat.id,
+      cli,
+      remote,
+      chat.text('program'),
+      chat.text('agentScope'),
+    );
     final program = cli ? chat.text('program') : 'DSH';
     bool active() =>
         mounted &&
         request == _request &&
-        source == (chat.id, cli, remote, chat.text('program'));
+        source ==
+            (
+              chat.id,
+              cli,
+              remote,
+              chat.text('program'),
+              chat.text('agentScope'),
+            );
     setState(() {
       loading = true;
       catalog = [];
@@ -1515,13 +1528,49 @@ class _ModelPickerState extends State<_ModelPicker> {
       data = null;
     });
     try {
-      final channels = remote
+      var channels = remote
           ? <String, dynamic>{}
           : Wire.from(await chat.query('hubProfiles') as Map);
       if (!active()) return;
+      final selected = widget.profileId;
+      String? accountIssue;
+      // 打开列表只读缓存。用户点刷新时，空目录也应能重试，不能依赖 DSH 启动。
+      if (refreshAccounts && !remote) {
+        var changed = false;
+        for (final row in records(channels['profiles'])) {
+          if (!_isDeepSeek(row) ||
+              row['enabled'] == false ||
+              row['signedIn'] != true ||
+              selected != null && selected != row['id'])
+            continue;
+          final visible = row['visible'];
+          if (visible is! List ||
+              (independent
+                  ? !visible.any((id) => id != 'DSH')
+                  : !visible.contains(program)))
+            continue;
+          try {
+            final result = await chat.query('hubDeepSeekRefresh', {
+              'profileId': row['id'],
+            });
+            if (result is Map &&
+                result['issue'] is String &&
+                result['issue'] != '') {
+              accountIssue ??= result['issue'] as String;
+            }
+          } on PlatformException {
+            accountIssue ??= 'DeepSeek 模型获取失败，请稍后刷新';
+          }
+          if (!active()) return;
+          changed = true;
+        }
+        if (changed) {
+          channels = Wire.from(await chat.query('hubProfiles') as Map);
+          if (!active()) return;
+        }
+      }
       // 其他渠道可立即选择。账号模型以这次获取的列表为准，不显示宿主上次登记的目录。
       final saved = records(channels['profiles']);
-      final selected = widget.profileId;
       final requested = saved
           .where((row) {
             if (!_isPlan(row) ||
@@ -1537,7 +1586,7 @@ class _ModelPickerState extends State<_ModelPicker> {
       if (independent) {
         setState(() {
           data = {...channels, 'hasProfiles': saved.isNotEmpty};
-          problem = null;
+          problem = accountIssue;
         });
         return;
       }
@@ -1553,7 +1602,7 @@ class _ModelPickerState extends State<_ModelPicker> {
 
       setState(() {
         publish();
-        problem = null;
+        problem = accountIssue;
       });
 
       Future<void> refreshPlans() async {
@@ -1640,9 +1689,15 @@ class _ModelPickerState extends State<_ModelPicker> {
   Future<void> _more(Wire row) async {
     if (working) return;
     final source = chat.id;
+    final scope = chat.text('agentScope');
+    bool current() =>
+        mounted &&
+        chat.id == source &&
+        scope == chat.text('agentScope') &&
+        !remote;
     if (independent) {
       final id = await _selectSavedModel(context, _modelsFor(row), row, '选择模型');
-      if (id != null && mounted && independent && source == chat.id) {
+      if (id != null && current() && independent) {
         await _assign({...row, 'model': id});
       }
       return;
@@ -1654,6 +1709,7 @@ class _ModelPickerState extends State<_ModelPicker> {
           (await chat.query('hubSavedModels', {
                     'profileId': row['id'],
                     'program': cli ? chat.text('program') : 'DSH',
+                    if (cli) ...{'scope': scope, 'revision': row['revision']},
                   })
                   as List)
               .cast<String>();
@@ -1663,7 +1719,7 @@ class _ModelPickerState extends State<_ModelPicker> {
     } finally {
       if (mounted) setState(() => working = false);
     }
-    if (!mounted || chat.id != source) return;
+    if (!current()) return;
     if (models.isEmpty) {
       chat.message('此渠道没有返回模型');
       return;
@@ -1674,13 +1730,15 @@ class _ModelPickerState extends State<_ModelPicker> {
       row,
       cli ? chat.text('agent') : 'DSH',
     );
-    if (selected == null || !mounted || chat.id != source) return;
+    if (selected == null || !current()) return;
     await _choose({...row, 'model': selected}, saved: true, model: selected);
   }
 
   Future<void> _choose(Wire row, {bool saved = false, String? model}) async {
     if (working) return;
     final source = chat.id;
+    final wasCli = cli;
+    final scope = chat.text('agentScope');
     if (independent) {
       if (saved) await _assign(row);
       return;
@@ -1751,6 +1809,13 @@ class _ModelPickerState extends State<_ModelPicker> {
       );
       if (allowed != true || !mounted || chat.id != source) return;
     }
+    if (wasCli != cli ||
+        cli && (remote || scope.isEmpty || scope != chat.text('agentScope')))
+      return;
+    if (cli && saved && row['revision'] is! String) {
+      chat.message('渠道已变更，请刷新后重试');
+      return;
+    }
     setState(() => working = true);
     if (!cli && online && chat.id.isEmpty) {
       if (!await _openFirstSession(chat) || !mounted) {
@@ -1764,7 +1829,17 @@ class _ModelPickerState extends State<_ModelPicker> {
           : saved
           ? 'hubApplyDsh'
           : 'hubSelectModel',
-      cli || saved
+      cli
+          ? {
+              'profileId': row['id'],
+              'scope': scope,
+              if (saved) ...{
+                'model': model ?? row['model'],
+                'revision': row['revision'],
+              } else
+                'useDefault': true,
+            }
+          : saved
           ? {'profileId': row['id'], if (model != null) 'model': model}
           : {
               'provider': row['provider'],
@@ -1905,7 +1980,9 @@ class _ModelPickerState extends State<_ModelPicker> {
                 actions: [
                   IconButton(
                     tooltip: '刷新模型',
-                    onPressed: loading || working ? null : _load,
+                    onPressed: loading || working
+                        ? null
+                        : () => _load(refreshAccounts: true),
                     icon: const Icon(Icons.refresh_rounded),
                   ),
                 ],
