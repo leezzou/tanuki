@@ -1,5 +1,13 @@
 # 运行环境、程序与模型
 
+## 0.1.47 后端选择与会话边界
+
+[RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 定义安装、生命周期、能力、进程、PTY、工作区与诊断。[RuntimeCoordinator](../app/src/main/kotlin/com/tanuki/runtime/RuntimeCoordinator.kt) 负责注册、选择和排他操作。[SelectedLaunch](../app/src/main/kotlin/com/tanuki/runtime/SelectedLaunch.kt) 绑定本次任务的手动选择和工作区代次。独立终端和 MCP 均在打开管道时复核。只有免 Root 自动选择可以在首个用户请求前换用兼容装载器。
+
+安全恢复模式随本机 DSH 运行。独立 CLI 无须等一个已停用或损坏的 DSH 恢复。用户数据恢复、活动进程、未结束的组件事务、切换和文件传输仍会阻止冲突操作。Node 修复只按原可信标记重装。自动换版时，先用旧版官方包的固定哈希核验清单，避免把同名的用户文件误认为新版组件。发现额外全局包、设置、未知文件、重定向目录或版本不明时保留原件，提示手动处理。清单比对只检查路径、文件类型和链接，不检测原有普通文件的正文改动。
+
+电脑上打开的会话不需要手机 Ubuntu，不会把手机账户和权限传给电脑。使用 SSH 时通过登录用户的 CLI 和 PTY 工作。使用 DSH Go 桌面网关时，配对后按见到的电脑能力分别选择 Codex、Claude Code 或 DSH。电脑端身份、任务和计费账户均由电脑管理。普通 SSH 桌面地址助手的二维码编码器来自 [Project Nayuki](https://www.nayuki.io/page/qr-code-generator-library)，独立脚本内保留完整 MIT 声明。
+
 ## 0.1.46 连接、工作区与模型回传
 
 本机运行方式仍由 RuntimeBackend 提供，SSH 连接是另一台电脑的身份和传输。普通 SSH 不需要本机后端、DSH 端口或手机模型账号。RemoteHostController 先建立待选连接，指纹、取消、凭据和成功回执按本次连接核对，提交前再确认候选存活。工作台将电脑端 PTY 与本机终端、DSH 会话终端分开，电脑页面不能把过期请求路由到本机。DSH Go 和 DSH Remote 的原生聊天由独立连接管理，见[手机连接电脑](REMOTE-HOST.md)。

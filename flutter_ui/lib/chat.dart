@@ -172,6 +172,15 @@ class ChatModel extends ChangeNotifier {
   int number(String key) => optionalNumber(key) ?? 0;
   List<Wire> rows(String key) => records(_state[key]);
   String get id => text('id');
+  String get modelTicket =>
+      has('cli') && !has('remote') ? text('modelTicket') : '';
+  Wire? get modelSwitch {
+    final value = _state['modelSwitch'];
+    return has('cli') && !has('remote') && value is Map
+        ? Map<String, dynamic>.from(value)
+        : null;
+  }
+
   bool get hasFrame => _state.isNotEmpty;
   static const maxLength = 64000;
   bool get tooLong => input.text.length > maxLength;
@@ -191,6 +200,7 @@ class ChatModel extends ChangeNotifier {
       !has('relayOnly');
   // 已有会话也可能仍在恢复草稿或确认渠道。此时保留编辑，暂缓提交。
   bool get waitingToSend =>
+      modelSwitch != null ||
       preparingDraft ||
       (id.isNotEmpty &&
           !has('remote') &&
@@ -460,7 +470,13 @@ class ChatModel extends ChangeNotifier {
   }
 
   Future<dynamic> query(String method, [Wire args = const {}]) =>
-      _dispatch(method, {'id': id, ...args});
+      _dispatch(method, {
+        'id': id,
+        ...args,
+        if (modelTicket.isNotEmpty &&
+            const {'send', 'retryReply', 'forkReply'}.contains(method))
+          'modelTicket': modelTicket,
+      });
 
   Future<void> action(String method, [Wire args = const {}]) async {
     await tryAction(method, args);

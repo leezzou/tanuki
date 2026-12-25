@@ -7,6 +7,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -58,7 +59,8 @@ internal class LocalAgentLeases(
                 }
                 val pipe = Pipe(child)
                 pending = pipe
-                child.identify()
+                // 取消可立即打断等待授权的握手。管道已登记，退出前仍保留进程租约。
+                runInterruptible { child.identify() }
                 ensureActive()
                 scope.ensureActive()
                 pipe

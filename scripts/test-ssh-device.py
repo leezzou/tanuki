@@ -84,7 +84,9 @@ def run(serial, ui=False):
             worker = threading.Thread(target=serve, args=(listener, key, seen, stop), daemon=True)
             worker.start()
             try:
-                test = "com.tanuki.ui.ComputerConnectionDeviceTest" if ui else "com.tanuki.SshTransportDeviceTest"
+                # 指定唯一的握手用例。同类的本地文件测试没有服务端，不能计入这次连接。
+                test = ("com.tanuki.ui.ComputerConnectionDeviceTest#confirmRejectCorrectAndReturn" if ui else
+                        "com.tanuki.SshTransportDeviceTest#ed25519Loopback")
                 report = adb("shell", "am", "instrument", "-w",
                              "-e", "douyaFixture", "isolated",
                              "-e", "sshFixturePort", str(device_port),

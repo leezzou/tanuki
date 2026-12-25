@@ -76,7 +76,7 @@ class DesktopGatewayDeviceTest {
         }
 
         fun control(operation: Int) {
-            require(operation == 2 || operation == 3)
+            require(operation in 2..4)
             Socket(Proxy.NO_PROXY).use {
                 it.connect(InetSocketAddress("127.0.0.1",port),3000)
                 authorize(it,operation)
@@ -88,6 +88,70 @@ class DesktopGatewayDeviceTest {
                 require(endpoint == desktopAddress(this@Fixture.address))
                 super.connect(InetSocketAddress("127.0.0.1",this@Fixture.port),timeout)
                 authorize(this,1)
+            }
+        }
+    }
+
+    /** 确认手机仅操纵刚刚新建的会话。隔离容器统计实际收到的命令，不能用本地回显冒充。 */
+    private suspend fun nativeAgents(service: DesktopHosts, entry: DesktopEntry, fixture: Fixture) {
+        for (agent in DesktopAgent.entries) {
+            service.connect(entry.id).use { connection ->
+                if (agent == DesktopAgent.CODEX) stage("paired")
+                val fast = connection.probeAgents()
+                check(fast.size == 2 && fast.all { it.auth == DesktopAgentAuth.UNKNOWN })
+                val full = connection.probeAgents(full = true)
+                check(full.size == 2 && full.all { it.state == DesktopAgentState.READY &&
+                    it.auth == DesktopAgentAuth.DETECTED })
+                connection.openAgent(agent,"/tmp/workspace").use { chat ->
+                    suspend fun await(checkState: (DesktopChatState) -> Boolean) = withTimeout(10000) {
+                        chat.state.first { check(!it.closed); checkState(it) }
+                    }
+                    val codex = agent == DesktopAgent.CODEX
+                    check(chat.state.value.mode == if (codex) "read-only" else "default")
+                    check(chat.state.value.model == if (codex) "synthetic-codex" else "synthetic-claude")
+                    check(chat.state.value.messages.isEmpty())
+                    chat.send("hello")
+                    val first = await { !it.busy && it.messages.size == 2 }
+                    check(first.messages.first().user && first.messages.first().text == "hello")
+                    check(!first.messages.last().user && first.messages.last().text == "Hello agent.")
+                    chat.send("hold")
+                    await { it.canCancel }
+                    check(runCatching { chat.send("duplicate") }.exceptionOrNull() is PairProblem)
+                    check(runCatching { chat.finish() }.exceptionOrNull() is PairProblem)
+                    chat.cancel()
+                    await { !it.busy }
+                    chat.send("ask")
+                    val prompt = checkNotNull(await { it.pending != null }.pending)
+                    check(prompt.canAllow == !codex)
+                    if (codex) check(runCatching { chat.answer(prompt,true) }.exceptionOrNull() is PairProblem)
+                    chat.answer(prompt,false)
+                    await { !it.busy && it.pending == null }
+                    check(runCatching { chat.answer(prompt,false) }.exceptionOrNull() is PairProblem)
+                    if (!codex) {
+                        chat.send("ask")
+                        val next = checkNotNull(await { it.pending != null }.pending)
+                        check(next !== prompt && next.canAllow && next.detail == "/tmp/workspace/demo.kt")
+                        check(runCatching { chat.answer(prompt,true) }.exceptionOrNull() is PairProblem)
+                        chat.answer(next,true)
+                        await { !it.busy && it.pending == null }
+                    }
+                    chat.finish()
+                    check(chat.state.value.closed && !connection.usable())
+                    stage(agent.id)
+                }
+            }
+        }
+        fixture.control(4)
+        stage("audited")
+        // 另建一个只等待的合成回合。在授权撤销后不得自动重连、重发或操作旧回合。
+        service.connect(entry.id).use { connection ->
+            connection.openAgent(DesktopAgent.CODEX,"/tmp/workspace").use { chat ->
+                chat.send("hold")
+                withTimeout(10000) { chat.state.first { it.canCancel } }
+                fixture.control(2)
+                withTimeout(10000) { connection.disconnected(); chat.state.first { it.closed } }
+                check(runCatching { chat.send("duplicate") }.exceptionOrNull() is PairProblem)
+                check(runCatching { chat.cancel() }.exceptionOrNull() is PairProblem)
             }
         }
     }
@@ -131,46 +195,50 @@ class DesktopGatewayDeviceTest {
             val service = hosts()
             check(service.list().single().id == entry.id)
             stage("keystore")
-            val session = withTimeout(100000) {
-                service.connect(entry.id).use { connection ->
-                    stage("paired")
-                    val gateway = connection.openChat()
-                    val client = DshNativeClient(gateway)
-                    check(client.sessions().getOrThrow().isEmpty())
-                    val admin = DshSessionAdminClient(DshAdminTransportAdapter(client::call))
-                    val id = admin.createSession().getOrThrow()
-                    check(id.isNotBlank())
-                    stage("created")
-                    val ready = CompletableDeferred<Unit>()
-                    val approvals = gateway.approvals(object : DshApprovalSession.Listener {
-                        override fun onReady() { ready.complete(Unit) }
-                        override fun onApproval(request: DshApprovalRequest) = Unit
-                        override fun onCancel(eventId: String) = Unit
-                        override fun onUnsupportedWaterfall(eventId: String) = Unit
-                        override fun onDisconnected(message: String) = Unit
-                    })
-                    try {
-                        approvals.connect()
-                        withTimeout(3000) { ready.await() }
-                        val first = withTimeout(10000) {
-                            client.live(id).first { it !is DshLiveEvent.Connected }
+            if (args.getString("desktopProgram") == "native") {
+                withTimeout(175000) { nativeAgents(service,entry,fixture) }
+            } else {
+                val session = withTimeout(100000) {
+                    service.connect(entry.id).use { connection ->
+                        stage("paired")
+                        val gateway = connection.openChat()
+                        val client = DshNativeClient(gateway)
+                        check(client.sessions().getOrThrow().isEmpty())
+                        val admin = DshSessionAdminClient(DshAdminTransportAdapter(client::call))
+                        val id = admin.createSession().getOrThrow()
+                        check(id.isNotBlank())
+                        stage("created")
+                        val ready = CompletableDeferred<Unit>()
+                        val approvals = gateway.approvals(object : DshApprovalSession.Listener {
+                            override fun onReady() { ready.complete(Unit) }
+                            override fun onApproval(request: DshApprovalRequest) = Unit
+                            override fun onCancel(eventId: String) = Unit
+                            override fun onUnsupportedWaterfall(eventId: String) = Unit
+                            override fun onDisconnected(message: String) = Unit
+                        })
+                        try {
+                            approvals.connect()
+                            withTimeout(3000) { ready.await() }
+                            val first = withTimeout(10000) {
+                                client.live(id).first { it !is DshLiveEvent.Connected }
+                            }
+                            check(first is DshLiveEvent.Snapshot)
+                            stage("live")
+                            check(admin.renameSession(id,"fixture-only").getOrThrow() == "fixture-only")
+                            check(client.sessions().getOrThrow().any { it.id == id && it.title == "fixture-only" })
+                        } finally {
+                            approvals.close()
                         }
-                        check(first is DshLiveEvent.Snapshot)
-                        stage("live")
-                        check(admin.renameSession(id,"fixture-only").getOrThrow() == "fixture-only")
-                        check(client.sessions().getOrThrow().any { it.id == id && it.title == "fixture-only" })
-                    } finally {
-                        approvals.close()
+                        id
                     }
-                    id
                 }
-            }
-            hosts().connect(entry.id).use { connection ->
-                val client = DshNativeClient(connection.openChat())
-                check(client.sessions().getOrThrow().any { it.id == session && it.title == "fixture-only" })
-                stage("reconnect")
-                fixture.control(2)
-                withTimeout(10000) { connection.disconnected() }
+                hosts().connect(entry.id).use { connection ->
+                    val client = DshNativeClient(connection.openChat())
+                    check(client.sessions().getOrThrow().any { it.id == session && it.title == "fixture-only" })
+                    stage("reconnect")
+                    fixture.control(2)
+                    withTimeout(10000) { connection.disconnected() }
+                }
             }
             val denied = runCatching { service.connect(entry.id).use { } }.exceptionOrNull()
             check(denied is PairProblem && denied.message.orEmpty().contains("不再授权"))

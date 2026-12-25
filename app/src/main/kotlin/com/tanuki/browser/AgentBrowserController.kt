@@ -93,8 +93,15 @@ internal class RpcFailure(val code: String) : Exception(code)
 
 /** Process-owned browser. Native policy grants this process's connection; RPC never grants itself. */
 @SuppressLint("SetJavaScriptEnabled")
-class AgentBrowserController(private val context: Context, val library: BrowserLibrary = BrowserLibrary(context),
-    private val privateOrigins: () -> Set<String> = { emptySet() }) {
+class AgentBrowserController private constructor(private val context: Context, val library: BrowserLibrary,
+    private val privateOrigins: () -> Set<String>, private val profileName: String) {
+    constructor(context: Context, library: BrowserLibrary = BrowserLibrary(context),
+        privateOrigins: () -> Set<String> = { emptySet() }) : this(context,library,privateOrigins,"tanuki-browser-v1")
+
+    // 仅在创建独立控制器时确定临时资料，避免首次 WebView 接触普通浏览器的 Cookie 和存储。
+    internal constructor(context: Context, isolatedProfile: UUID) :
+        this(context,BrowserLibrary(context),{ emptySet() },isolatedProfile.toString())
+
     private val main = Handler(Looper.getMainLooper())
     private val oauthScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val gate = BrowserPermissionGate()
@@ -206,7 +213,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
     private fun createView(tab: Tab): WebView {
         val view = InteractionWebView(context, ::directInput)
         tab.rendered = view
-        WebViewCompat.setProfile(view, "tanuki-browser-v1")
+        WebViewCompat.setProfile(view, profileName)
         WebViewCompat.getProfile(view).cookieManager.setAcceptThirdPartyCookies(view, false)
         view.settings.apply {
             javaScriptEnabled = true; domStorageEnabled = true; blockNetworkLoads = false

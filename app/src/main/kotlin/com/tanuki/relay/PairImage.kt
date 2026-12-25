@@ -3,6 +3,7 @@ package com.tanuki.relay
 import android.graphics.BitmapFactory
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
+import com.google.zxing.LuminanceSource
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
@@ -40,17 +41,24 @@ internal fun pairImageText(stream: InputStream): String {
         }
         val source = RGBLuminanceSource(width, height, pixels)
         pixels.fill(0)
-        val hints = mapOf(DecodeHintType.TRY_HARDER to true)
-        for (input in listOf(source, source.invert())) {
-            val result = try {
-                QRCodeReader().decode(BinaryBitmap(HybridBinarizer(input)), hints)
-            } catch (_: com.google.zxing.ReaderException) {
-                continue
-            }
-            return result.text
-        }
-        throw PairProblem("没找到配对码，请先裁剪图片或改用扫码")
+        return pairCodePixels(source) ?: throw PairProblem("没找到配对码，请先裁剪图片或改用扫码")
     } finally {
         image.fill(0)
     }
+}
+
+/** 先检测普通照片。规整的高密度截图还可以按完整方格读取，避免把正文中的图案误认作定位点。 */
+internal fun pairCodePixels(source: LuminanceSource): String? {
+    val attempts = listOf(DecodeHintType.TRY_HARDER,DecodeHintType.PURE_BARCODE)
+    for (input in listOf(source,source.invert())) {
+        val bitmap = BinaryBitmap(HybridBinarizer(input))
+        for (hint in attempts) {
+            try {
+                return QRCodeReader().decode(bitmap,mapOf(hint to true)).text
+            } catch (_: com.google.zxing.ReaderException) {
+                // 未读到有效的二维码，换一种取样方式。后续仍需核对协议、地址和主机身份。
+            }
+        }
+    }
+    return null
 }

@@ -15,6 +15,43 @@ class DshVersionsTest {
     @get:Rule
     val temporary = TemporaryFolder()
 
+    @Test fun damagedProgramOnlyOffersItsOwnVersionForRepair() {
+        val root = temporary.newFolder("engines")
+        val current = "2.1.0-rc.1"
+        val state = org.json.JSONObject().put("ready",true).put("dsh",current)
+            .put("ubuntu","24.04").put("node","24.0.0")
+        fun candidate() = DshVersions.reinstallVersion(root,state)
+        assertEquals(current,candidate())
+        val directory = File(root,current)
+        assertTrue(directory.mkdir())
+        assertFalse(DshVersions.isInstalled(root,current))
+        assertEquals(current,candidate())
+        assertTrue(directory.delete())
+        Files.createSymbolicLink(directory.toPath(),temporary.newFolder("other").toPath())
+        assertEquals(null,candidate())
+        assertTrue(directory.delete())
+        directory.writeText("保留非目录文件")
+        assertEquals(null,candidate())
+        assertTrue(directory.delete())
+        val alias = File(root.parentFile,"alias")
+        Files.createSymbolicLink(alias.toPath(),root.toPath())
+        assertEquals(null,DshVersions.reinstallVersion(alias,state))
+        for ((key,bad) in listOf("ready" to false,"ready" to "true","dsh" to "../../x",
+            "node" to "", "ubuntu" to org.json.JSONObject.NULL, "dsh" to "latest")) {
+            val changed = org.json.JSONObject(state.toString()).put(key,bad)
+            assertEquals(null,DshVersions.reinstallVersion(root,changed))
+        }
+    }
+
+    @Test fun officialListRetainsCurrentAndLatestOnlyWhenPresent() {
+        val versions = (0..60).map { "1.0.$it" }.reversed()
+        val result = DshVersions.listed(versions,"1.0.2","1.0.3")
+        assertEquals(versions.take(40)+listOf("1.0.3","1.0.2"),result)
+        assertEquals(versions.take(40),DshVersions.listed(versions,null,"1.0.60"))
+        assertEquals(versions.take(40),DshVersions.listed(versions,"9.9.9","1.0.70"))
+        assertEquals(listOf("1.0.2"),DshVersions.listed(listOf("1.0.2"),"1.0.2","1.0.2"))
+    }
+
     @Test
     fun scanReportsSizeTimeStateAndVerification() {
         val engines = temporary.newFolder("engines")

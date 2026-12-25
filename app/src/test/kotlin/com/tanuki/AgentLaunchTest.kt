@@ -12,41 +12,54 @@ class AgentLaunchTest {
         startup = StartupProgress(attempt, StartupStage.QUEUED, 1, 1)
     )
 
-    @Test fun staleDshRecoveryDoesNotOwnAStandaloneBase() {
+    @Test fun dshRecoveryNeverOwnsAnIdleHealthyBase() {
         val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true)
         for (mode in listOf(RecoveryMode.SAFE, RecoveryMode.PROBATION)) {
             val local = Snapshot(environment = EnvironmentState.READY,
                 recovery = RuntimeRecoveryState(mode = mode))
-            assertTrue(local.permitsLocalClient(installed))
-            assertTrue(local.copy(remote = RemoteHostStatus(phase = RemotePhase.FALLBACK)).permitsLocalClient(installed))
+            assertTrue(local.permitsLocalClient(installed, dshClaimed = false))
+            assertTrue(local.copy(remote = RemoteHostStatus(phase = RemotePhase.FALLBACK)).permitsLocalClient(installed, dshClaimed = false))
             assertFalse(local.copy(remote = RemoteHostStatus(phase = RemotePhase.FALLBACK,
-                agentConnectionId = 7)).permitsLocalClient(installed))
-            assertFalse(local.permitsLocalClient(installed.copy(dshInstalled = true)))
-            assertFalse(local.permitsLocalClient(installed.copy(installedDshVersions = setOf("1.0.0"))))
-            assertFalse(local.permitsLocalClient(installed.copy(ubuntuInstalled = false)))
-            assertFalse(local.permitsLocalClient(installed.copy(nodeInstalled = false)))
+                agentConnectionId = 7)).permitsLocalClient(installed, dshClaimed = false))
+            // 无 DSH、停用、旧版本残留、所选版本损坏时留下的其他版本均不得绑定基础环境。
+            val versions = setOf("1.0.0")
+            for (inventory in listOf(installed.copy(dshInstalled = true, installedDshVersions = versions),
+                installed.copy(installedDshVersions = versions), installed.copy(dshInstalled = true), installed)) {
+                for (service in listOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)) {
+                    val idle = local.copy(service = service)
+                    assertTrue("$mode $service $inventory", idle.permitsLocalClient(inventory, dshClaimed = false))
+                    assertFalse(idle.permitsLocalClient(inventory, dshClaimed = true))
+                    assertFalse(idle.permitsLocalClient(inventory.copy(ubuntuInstalled = false), dshClaimed = false))
+                    assertFalse(idle.permitsLocalClient(inventory.copy(nodeInstalled = false), dshClaimed = false))
+                    assertFalse(idle.copy(operation = "initialize").permitsLocalClient(inventory, dshClaimed = false))
+                    assertFalse(idle.copy(update = UpdateState.RECOVERY_REQUIRED).permitsLocalClient(inventory, dshClaimed = false))
+                    assertFalse(idle.copy(update = UpdateState.RESTORED_PENDING_CHECK).permitsLocalClient(inventory, dshClaimed = false))
+                }
+                for (service in listOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING))
+                    assertFalse(local.copy(service = service).permitsLocalClient(inventory, dshClaimed = false))
+            }
+            assertFalse(local.permitsLocalClient(installed.copy(ubuntuInstalled = false), dshClaimed = false))
+            assertFalse(local.permitsLocalClient(installed.copy(nodeInstalled = false), dshClaimed = false))
             for (state in EnvironmentState.entries - EnvironmentState.READY)
-                assertFalse(local.copy(environment = state).permitsLocalClient(installed))
-            for (service in ServiceState.entries - ServiceState.STOPPED)
-                assertFalse(local.copy(service = service).permitsLocalClient(installed))
+                assertFalse(local.copy(environment = state).permitsLocalClient(installed, dshClaimed = false))
             for (phase in listOf(RemotePhase.CONNECTING, RemotePhase.SSH_ONLY, RemotePhase.REMOTE))
-                assertFalse(local.copy(remote = RemoteHostStatus(phase = phase)).permitsLocalClient(installed))
+                assertFalse(local.copy(remote = RemoteHostStatus(phase = phase)).permitsLocalClient(installed, dshClaimed = false))
             for (update in listOf(UpdateState.RECOVERY_REQUIRED, UpdateState.RESTORED_PENDING_CHECK,
                 UpdateState.RESTORING, UpdateState.SWITCHING, UpdateState.WAITING, UpdateState.STAGING,
                 UpdateState.CHECKING, UpdateState.TESTING, UpdateState.BACKUP))
-                assertFalse(local.copy(update = update).permitsLocalClient(installed))
-            assertFalse(local.copy(operation = "initialize").permitsLocalClient(installed))
+                assertFalse(local.copy(update = update).permitsLocalClient(installed, dshClaimed = false))
+            assertFalse(local.copy(operation = "initialize").permitsLocalClient(installed, dshClaimed = false))
         }
     }
 
     @Test fun independentAdmissionStillHonoursHostAndRestoreBoundaries() {
         val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true, dshInstalled = true)
         val local = Snapshot(environment = EnvironmentState.READY, service = ServiceState.RUNNING)
-        assertTrue(local.permitsLocalClient(installed))
-        assertFalse(local.copy(update = UpdateState.RECOVERY_REQUIRED).permitsLocalClient(installed))
-        assertFalse(local.copy(update = UpdateState.RESTORED_PENDING_CHECK).permitsLocalClient(installed))
-        assertFalse(local.copy(environment = EnvironmentState.REPAIR).permitsLocalClient(installed))
-        assertFalse(local.copy(remote = RemoteHostStatus(phase = RemotePhase.REMOTE)).permitsLocalClient(installed))
+        assertTrue(local.permitsLocalClient(installed, dshClaimed = true))
+        assertFalse(local.copy(update = UpdateState.RECOVERY_REQUIRED).permitsLocalClient(installed, dshClaimed = false))
+        assertFalse(local.copy(update = UpdateState.RESTORED_PENDING_CHECK).permitsLocalClient(installed, dshClaimed = false))
+        assertFalse(local.copy(environment = EnvironmentState.REPAIR).permitsLocalClient(installed, dshClaimed = false))
+        assertFalse(local.copy(remote = RemoteHostStatus(phase = RemotePhase.REMOTE)).permitsLocalClient(installed, dshClaimed = false))
     }
 
     @Test fun waitsOnlyForCurrentLaunchThenResumes() = runBlocking {

@@ -560,18 +560,15 @@ internal class WorkspaceHub(
                 }
                 null
             }
-            "hubSelectCli" -> mutations.withLock {
-                val thread = requireNotNull(agents.current)
-                require(!agents.remote && runtime.state.value.remote.usingPhone && !thread.running && !thread.loading)
-                val choice = selection()
-                withContext(agentStorageIo) {
-                    check(runtime.state.value.remote.usingPhone)
-                    check(thread.program != AgentProgram.ANTIGRAVITY || choice.pick == null || agents.managedAntigravityReady)
-                    profiles.applySelection(thread.program, choice)
-                }
-                require(agents.current === thread && !thread.running && !thread.loading && runtime.state.value.remote.usingPhone)
-                agents.archive(thread)
-                agents.start(thread.program, confirmed = choice)
+            "hubSelectCli" -> {
+                // 始终按本次对话的身份操作。先占用本轮选模入口，再异步复核账号，不写长期默认值。
+                agents.chooseModel(arg("id"), arg("modelTicket"), selection(),
+                    requireNotNull(call.argument<Boolean>("keepConversation")))
+                null
+            }
+            "hubCancelCliModel" -> {
+                require(arg("scope") == agents.scopeId)
+                agents.cancelModel(arg("id"), arg("ticket"))
                 null
             }
             "hubLaunchOptions" -> {
@@ -586,15 +583,12 @@ internal class WorkspaceHub(
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id=arg("profileId")
                 val patch=requireNotNull(call.argument<Map<String, Any?>>("access"))
-                val grant = patch["antigravity"] == true
-                val revision = if (grant) {
-                    require(arg("scope") == agents.scopeId)
-                    arg("revision")
-                } else null
+                val scope = arg("scope")
+                val revision = arg("revision")
+                require(scope == agents.scopeId && revision.isNotBlank())
                 val saved = withContext(agentStorageIo) {
-                    check(runtime.state.value.remote.usingPhone)
-                    if (grant) check(profiles.get(id).getString("revision") == revision)
-                    profiles.changeAccess(id, patch)
+                    check(runtime.state.value.remote.usingPhone && scope == agents.scopeId)
+                    profiles.changeAccess(id, patch, revision)
                 }
                 val preview = if (saved.has("scopeRevision")) {
                     syncScopes(id)

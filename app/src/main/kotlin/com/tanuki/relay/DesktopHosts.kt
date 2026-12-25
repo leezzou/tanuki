@@ -141,7 +141,10 @@ internal class DesktopHosts(
 
     private fun write(db: JSONObject) {
         try {
-            disk.write(db.toString())
+            val text = db.toString()
+            // 写前执行下一次打开所需的全部大小和结构校验，不让单次保存破坏其它电脑的配对。
+            PairJson.parse(text,300000)
+            disk.write(text)
         } catch (_: Exception) {
             throw PairProblem("配对记录未能保存，请检查手机空间和系统密钥库")
         }
@@ -252,7 +255,7 @@ internal class DesktopHosts(
                     pairRequire(connecting[id] === attempt &&
                         read().objectAt(id).text("revision") == device.text("revision"),"电脑配对已更改")
                     currentCoroutineContext().ensureActive()
-                    DesktopConnection(channel) { connected.remove(id,it) }.also {
+                    DesktopConnection(channel,id,device.text("revision")) { connected.remove(id,it) }.also {
                         active = it
                         connected[id] = it
                     }
@@ -266,6 +269,41 @@ internal class DesktopHosts(
                 active?.close()
                 tunnel?.close()
                 attempt.close()
+            }
+        }
+    }
+
+    /** 保存的会话归属与配对身份由同一份加密记录原子更新，移除电脑会一并清除。 */
+    suspend fun resumeSlot(connection: DesktopConnection): DesktopResumeSlot = withContext(Dispatchers.IO) {
+        val id = connection.pairingId
+        val revision = connection.pairingRevision
+        fun device(db: JSONObject): JSONObject {
+            val row = db.objectAt(id)
+            pairRequire(row.text("revision") == revision,"电脑配对已更改")
+            return row
+        }
+        val saved = lock.withLock {
+            pairRequire(connected[id] === connection && connection.usable(),"电脑连接已更改")
+            val row = device(read())
+            if (row.has("resume")) row.objectAt("resume") else null
+        }
+        DesktopResumeSlot(id,revision,saved) { expected, replacement ->
+            withContext(Dispatchers.IO) {
+                lock.withLock {
+                    val db = read()
+                    val row = device(db)
+                    val stored = if (row.has("resume")) row.objectAt("resume").text("serial") else null
+                    val active = connected[id]
+                    // 确认结束后电脑会先断开。只有此时允许原连接按原代次清理记录。
+                    pairRequire(stored == expected && (active === connection || replacement == null && active == null),
+                        "电脑会话已更改，请重新连接")
+                    currentCoroutineContext().ensureActive()
+                    if (replacement != null) {
+                        pairRequire(connection.usable(),"电脑已断开，未保存会话")
+                        row.put("resume",replacement)
+                    } else row.remove("resume")
+                    write(db)
+                }
             }
         }
     }
@@ -288,12 +326,68 @@ internal class DesktopHosts(
 
 internal class DesktopConnection internal constructor(
     private val tunnel: DesktopTunnel,
+    val pairingId: String = "",
+    val pairingRevision: String = "",
     private val onClose: (DesktopConnection) -> Unit
 ) : Closeable {
     val name get() = tunnel.name
     private val opening = AtomicBoolean()
     internal fun usable() = tunnel.usable()
     suspend fun disconnected(): String = tunnel.disconnected()
+
+    /** 由用户选择查看电脑 Agent 时调用。完整检测可能在电脑上运行版本命令，不应自动触发。 */
+    suspend fun probeAgents(full: Boolean = false): List<DesktopAgentStatus> {
+        pairRequire(usable() && opening.compareAndSet(false,true),"连接已关闭或正在检查电脑 Agent")
+        try {
+            return withContext(Dispatchers.IO) {
+                val snapshot = DesktopHttp(tunnel).agentSnapshot(full)
+                val result = DesktopAgents.read(snapshot,full)
+                pairRequire(usable(),"电脑已断开，请重新连接")
+                result
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PairProblem) {
+            throw e
+        } catch (_: Exception) {
+            throw PairProblem("未能读取电脑上的 Agent，请检查连接后重试")
+        } finally {
+            opening.set(false)
+        }
+    }
+
+    /** 用户明确选择电脑、官方程序和目录后调用。本入口不需要手机或电脑上的 DSH。 */
+    suspend fun openAgent(
+        agent: DesktopAgent, cwd: String, save: suspend (DesktopAgentBookmark) -> Unit = {}
+    ): DesktopAgentChat {
+        DesktopAgentPolicy.directory(cwd)
+        return enterAgent {
+            DesktopAgentChat.open(tunnel,agent,cwd,pairingId,pairingRevision,save,::close)
+        }
+    }
+
+    suspend fun resumeAgent(
+        bookmark: DesktopAgentBookmark, save: suspend (DesktopAgentBookmark) -> Unit
+    ): DesktopAgentChat {
+        bookmark.requirePair(pairingId,pairingRevision)
+        return enterAgent { DesktopAgentChat.resume(tunnel,bookmark,save,::close) }
+    }
+
+    private suspend fun enterAgent(open: suspend () -> DesktopAgentChat): DesktopAgentChat {
+        pairRequire(usable() && opening.compareAndSet(false,true),"连接已变化，请重新连接")
+        return try {
+            withContext(Dispatchers.IO) { open() }
+        } catch (e: CancellationException) {
+            close()
+            throw e
+        } catch (e: PairProblem) {
+            close()
+            throw e
+        } catch (_: Exception) {
+            close()
+            throw PairProblem("无法确认电脑会话，请在电脑上检查")
+        }
+    }
 
     suspend fun openChat(): RelayGateway {
         pairRequire(opening.compareAndSet(false,true) && usable(),"连接已变化，请重新连接")

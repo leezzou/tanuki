@@ -419,7 +419,7 @@ function invocation(text) {
 
 // 各厂商的流事件名和文本字段不同。只消费可展示的助手正文，避免把最终快照重复追加。
 function readEvent(turn,event) {
-  if (!event || typeof event !== 'object') return;
+  if (turn.denied || !event || typeof event !== 'object') return;
   function remember(id) {
     if (validSession(id) && !secrets(turn).some(value=>id.includes(value))) turn.id = id;
   }
@@ -468,7 +468,7 @@ function readEvent(turn,event) {
       // 不匹配模型正文中的数字，也不删除在这次失败前已经展示的普通文本。
       if (program==='CLAUDE' && type==='assistant' &&
           (event.isApiErrorMessage===true || event.is_error===true || event.error ||
-           (turn.modelStatus && !turn.partial))) {
+           ((turn.modelStatus || turn.modelIncomplete) && !turn.partial))) {
         if (!turn.modelStatus) turn.failed=true;
         turn.partial=false;
         break;
@@ -485,7 +485,7 @@ function readEvent(turn,event) {
         turn.partial = false;
       } else if (type === 'result') {
         if (event.subtype && event.subtype !== 'success') turn.failed = true;
-        if (!turn.answer && !turn.failed && !turn.modelStatus) append(event.result);
+        if (!turn.answer && !turn.failed && !turn.modelStatus && !turn.modelIncomplete) append(event.result);
       }
       break;
     }
@@ -605,6 +605,12 @@ function finish(turn,code) {
     return send({type:'error',reason:'workspaceProc'});
   if (incomplete && config.managed && !turn.authorized && turn.modelStatus===413)
     return send({type:'error',reason:'requestTooLarge'});
+  if (turn.modelIncomplete) {
+    // Codex 只上报完整的助手块。中断时补回尚未显示的正文，仍走分片和凭据过滤。
+    if(turn.partialResponse && !turn.answer)readEvent(turn,{type:'item.completed',
+      item:{type:'agent_message',text:turn.partialResponse}});
+    return send({type:'error',reason:'modelIncomplete',cause:turn.modelIncomplete});
+  }
   if (incomplete && turn.modelStatus) return send({type:'error',reason:'modelRequest',status:turn.modelStatus});
   if (incomplete) return error(failure);
   if (turn.conversation && turn.authorized && turn.id)
@@ -675,7 +681,10 @@ function authorize(turn) {
     turn.access.set(request,route=>{
       clearTimeout(timer);
       turn.access.delete(request);
-      if(route)turn.authorized=true;
+      if(route) {
+        turn.authorized=true;
+        turn.hosted=route.provider==='plan'||route.provider==='deepseek-login';
+      }
       if(route?.apiKey)turn.secret=route.apiKey;
       resolve(route);
     });
@@ -722,19 +731,33 @@ function prompt(text,approve,tools,reasoningEffort) {
     if (config.managed) {
       managedGateway.handle({req,res,token:turn.token,model:config.model,antigravity:turn.agy?.tools,authorize:()=>authorize(turn),
         conversation:turn.conversation,reasoningEffort:turn.reasoningEffort,
+        claudeTools:program==='CLAUDE'?(turn.device?.names??[]):undefined,
         onReasoningUnavailable:reason=>{turn.reasoningError=reason;},
         onModelStart:()=>{
           if (!turn.pendingModel) return;
           turn.pendingModel=false;
           send({type:'modelStarted'});
         },
+        onModelIncomplete:(cause,partial)=>{
+          if (turn.modelStopped) return;
+          // 断流或已拒绝时不允许 CLI 以非流式回退、自动续写或再次执行工具。
+          turn.modelIncomplete=cause;
+          if(program==='CODEX' && partial) turn.partialResponse=partial;
+          turn.modelStopped=true;
+        },
         onModelStatus:status=>{
           if (turn.modelStopped) return;
           turn.modelStatus=status===200?0:status;
-          // 工具已经执行后，拒绝客户端因流式回退等原因再次提交同一条计费请求。
-          if (turn.modelStatus===413 || turn.modelStatus && turn.toolCompleted) turn.modelStopped=true;
+          // 账号请求失败后由用户决定是否重试。Claude 可能在首次失败后自行切换成非流式请求。
+          if (turn.modelStatus && (turn.hosted || program==='CLAUDE' || turn.toolCompleted ||
+              [401,402,403,413].includes(status))) turn.modelStopped=true;
         },
-        live:()=>active===turn && !turn.stopping && !turn.reasoningError && !turn.modelStopped,onDenied:()=>{turn.denied=true;}});
+        live:()=>active===turn && !turn.stopping && !turn.reasoningError && !turn.modelStopped,
+        onDenied:()=>{
+          if (turn.modelStopped) return;
+          turn.denied=true;
+          turn.modelStopped=true;
+        }});
     } else {
       try { forward(turn,req,res); } catch { res.destroy(); }
     }

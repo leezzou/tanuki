@@ -14,7 +14,7 @@ import java.io.PipedOutputStream
 
 /** 双管道覆盖真实 CLI 消息编解码和协作事件衔接，仅使用合成数据。 */
 class ParallelBridgeTest {
-    private class Pipe(val thread: AgentThread) : AgentPipe {
+    private class Pipe(val thread: AgentThread, authorize: (suspend () -> JSONObject)? = null) : AgentPipe {
         override val input = PipedInputStream(65536)
         private val bridge = PipedOutputStream(input)
         val commands = Channel<JSONObject>(Channel.UNLIMITED)
@@ -25,11 +25,15 @@ class ParallelBridgeTest {
                 reset()
             }
         }
-        val cli = CliSession(thread.program, this, false) { events.trySend(it) }
+        val cli = CliSession(thread.program, this, false, authorize) { events.trySend(it) }
 
-        suspend fun deliver(message: String, rounds: ParallelRounds) {
+        fun send(message: String) {
             bridge.write((message + "\n").toByteArray())
             bridge.flush()
+        }
+
+        suspend fun deliver(message: String, rounds: ParallelRounds) {
+            send(message)
             thread.receive(events.receive(), rounds) { }
         }
 
@@ -38,6 +42,80 @@ class ParallelBridgeTest {
         override fun close() {
             bridge.close()
             input.close()
+        }
+    }
+
+    @Test fun changingCodexModelRestoresOnlyTextAndWaitsForANewPrompt() = runBlocking {
+        withTimeout(8000) {
+            val thread = AgentThread(AgentProgram.CODEX)
+            val rounds = ParallelRounds({ true }, { null }, { _, _ -> fail("不可自动重发") }, {})
+            val initial = ChannelBinding("fixture", "test-revision", "flash", thread.program, false)
+            val target = initial.copy(model = "pro")
+            val grants = mutableListOf<String>()
+
+            suspend fun open(binding: ChannelBinding): Pair<Pipe, JSONObject> {
+                val pipe = Pipe(thread) {
+                    grants += binding.model
+                    JSONObject().put("provider", "openai").put("apiKey", "synthetic-only")
+                }
+                thread.connection = binding.model
+                thread.activeModel = binding.model
+                thread.channel = binding
+                val config = binding.config()
+                thread.restoreCliContext()(config)
+                thread.job = launch(Dispatchers.IO) { pipe.cli.run(config) }
+                val init = pipe.commands.receive()
+                assertEquals("init", init.getString("type"))
+                assertEquals(binding.model, init.getString("model"))
+                assertFalse(init.has("apiKey"))
+                pipe.deliver("""{"type":"ready"}""", rounds)
+                return pipe to init
+            }
+
+            suspend fun prompt(pipe: Pipe, text: String) {
+                thread.models.checkSend(thread.models.ticket)
+                thread.stageSend(text)
+                thread.dispatchPrompt()
+                pipe.cli.prompt(text)
+                val request = pipe.commands.receive()
+                assertEquals("prompt", request.getString("type"))
+                assertEquals(text, request.getString("text"))
+                pipe.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                assertEquals("access", pipe.commands.receive().getString("type"))
+                pipe.deliver("""{"type":"modelStarted"}""", rounds)
+            }
+
+            try {
+                val (first, start) = open(initial)
+                assertFalse(start.has("history") || start.has("sessionId"))
+                prompt(first, "问题一")
+                first.deliver("""{"type":"session","id":"old-thread"}""", rounds)
+                first.deliver("""{"type":"text","text":"回答一"}""", rounds)
+                thread.draft = "未提交"
+                val selected = CliSelection.launched(AgentModelChoice(target.id, target.revision, target.model))
+                val switch = thread.models.begin(thread.models.ticket, selected, true)
+                assertEquals("flash", thread.activeModel)
+                first.deliver("""{"type":"done"}""", rounds)
+                assertTrue(thread.models.consume(switch))
+                assertTrue(first.commands.tryReceive().isFailure)
+                thread.endConnection(keepText = true)
+                thread.job!!.join()
+                thread.models.pin(selected)
+                val (second, restored) = open(target)
+                assertFalse(restored.has("sessionId"))
+                assertEquals(listOf("问题一", "回答一"), restored.getJSONArray("history").objects().map { it.getString("text") })
+                assertFalse("未提交" in restored.toString())
+                assertTrue(second.commands.tryReceive().isFailure)
+                assertEquals(listOf("flash"), grants)
+                prompt(second, "问题二")
+                second.deliver("""{"type":"text","text":"回答二"}""", rounds)
+                second.deliver("""{"type":"done"}""", rounds)
+                assertEquals(listOf("flash", "pro"), grants)
+                assertEquals(listOf("问题一", "回答一", "问题二", "回答二"), thread.history.map { it["text"] })
+                assertEquals("未提交", thread.draft)
+            } finally {
+                thread.job?.cancelAndJoin()
+            }
         }
     }
 

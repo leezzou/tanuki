@@ -23,6 +23,7 @@ import com.tanuki.ui.*
 import com.tanuki.web.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.filterNotNull
 
 /** 独立的连接生命周期。只从本机加密存储选取已配对的设备，不接收外部 Intent 参数。 */
 class RelayActivity : ComponentActivity() {
@@ -34,6 +35,17 @@ class RelayActivity : ComponentActivity() {
             require(id.length in 1..128)
             context.startActivity(Intent(context, RelayActivity::class.java).putExtra(LOCAL_ID, id))
         }
+    }
+
+    // 仅用于隔离的预览版模拟器测试。生产连接只读取当前应用自己的配对记录。
+    internal var desktopHostsForTest: DesktopHosts? = null
+
+    private fun desktopHosts(): DesktopHosts {
+        if (packageName == "com.tanuki.modern.rewrite.workspacecheck" &&
+            applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            desktopHostsForTest?.let { return it }
+        }
+        return DesktopHosts(applicationContext)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,16 +71,25 @@ class RelayActivity : ComponentActivity() {
         var progress by remember { mutableStateOf("正在核对电脑身份") }
         var problem by remember { mutableStateOf<String?>(null) }
         var ready by remember { mutableStateOf<Pair<String, RelayGateway>?>(null) }
+        var desktop by remember { mutableStateOf<DesktopConnection?>(null) }
+        var slot by remember { mutableStateOf<DesktopResumeSlot?>(null) }
         val hosts = remember { PairedHosts(applicationContext) }
+        val retry = remember(id) { DesktopRetry() }
         LaunchedEffect(attempt) {
+            val generation = attempt
+            desktop = null
+            slot = null
+            ready = null
             problem = null
             progress = "正在核对电脑身份"
             if (id.startsWith("desktop:")) {
                 try {
-                    DesktopHosts(applicationContext).connect(id).use { connection ->
-                        progress = "正在打开电脑上的 DSH"
-                        val gateway = connection.openChat()
-                        ready = connection.name to gateway
+                    val registry = desktopHosts()
+                    registry.connect(id).use { connection ->
+                        slot = registry.resumeSlot(connection)
+                        desktop = connection
+                        // 打开电脑时只建立已验证的连接，用户选 DSH 后才交给原有聊天页。
+                        snapshotFlow { ready?.second }.filterNotNull().first()
                         problem = connection.disconnected()
                     }
                 } catch (_: TimeoutCancellationException) {
@@ -79,7 +100,13 @@ class RelayActivity : ComponentActivity() {
                     problem = e.message
                 } catch (_: Exception) {
                     problem = "未能连接电脑，请检查桌面端的配对状态"
-                } finally { ready = null }
+                } finally {
+                    if (attempt == generation) {
+                        desktop = null
+                        slot = null
+                        ready = null
+                    }
+                }
                 return@LaunchedEffect
             }
             val channel = RelayChannel()
@@ -130,7 +157,13 @@ class RelayActivity : ComponentActivity() {
 
         Surface(Modifier.fillMaxSize()) {
             val current = ready
-            if (current == null) {
+            val computer = desktop
+            if (current == null && computer != null) key(computer) {
+                DesktopSurface(this,computer,checkNotNull(slot),retry,
+                    onChat = { if (desktop === computer) ready = computer.name to it },
+                    onBack = onBack,
+                    onRetry = { if (desktop === computer) attempt++ })
+            } else if (current == null) {
                 Column(Modifier.fillMaxSize().padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally) {

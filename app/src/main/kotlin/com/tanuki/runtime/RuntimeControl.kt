@@ -31,6 +31,10 @@ internal fun runtimeBlocker(
     else -> null
 }
 
+// 下载中断的空目录仍走普通安装。已有组件或未结束的组件事务可发起修复，用户数据恢复优先。
+internal fun canRepairBase(inventory: ComponentInventory, ready: Boolean, journal: Boolean, restore: Boolean): Boolean =
+    !restore && (ready || journal || inventory.incompleteNode || inventory.nodeInstalled || inventory.ubuntuInstalled)
+
 /** 仅传递显示所需的设备信息和已校验的项目名。错误不向页面返回 URL、宿主路径或命令。 */
 internal class RuntimeControl(private val runtime: RuntimeManager) {
     private val owner get() = runtime.backends
@@ -93,6 +97,11 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         runtime.hasLiveChild || runtime.busyForSwitch() || runtime.mutation.isLocked,
     )
 
+    private fun repairable(ready: Boolean) = canRepairBase(
+        runtime.components.state.value, ready, owner.changes.recoveryPending,
+        runtime.state.value.update == UpdateState.RECOVERY_REQUIRED,
+    )
+
     suspend fun handle(action: String, value: String?, enabled: Boolean?): Map<String,Any?> = withContext(Dispatchers.IO) {
         check(runtime.state.value.remote.usingPhone)
         check(runtime.awaitInitialized())
@@ -107,6 +116,9 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 "start" -> current.start()
                 "restart" -> current.restart()
                 "repair" -> {
+                    if (runtime.state.value.update == UpdateState.RECOVERY_REQUIRED)
+                        return@withContext mapOf("error" to "请先在运行状态与备份中完成数据恢复。")
+                    check(repairable(runtime.components.baseReady()))
                     check(!runtime.hasLiveChild && !runtime.busyForSwitch() && runtime.fileTransfers.state.value.isEmpty())
                     service("RUNTIME_REPAIR")
                 }
@@ -163,7 +175,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val ready = runtime.components.baseReady()
         val mapping = owner.project
         stats + mapOf(
-            "ready" to ready, "stopped" to owner.stopped, "active" to decision.active,
+            "ready" to ready, "repairable" to repairable(ready), "stopped" to owner.stopped, "active" to decision.active,
             "title" to (if (decision.active != null) selected.title else "无可用方式"),
             "engines" to options, "recommended" to decision.recommended,
             "requested" to requested, "verified" to decision.activeVerified,

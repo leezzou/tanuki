@@ -14,14 +14,102 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.concurrent.atomic.AtomicLong
 
 /** User-selected mode: AUTO re-measures and adopts the fastest source; MANUAL is never overwritten. */
 private const val AUTO = "auto"
 private const val MANUAL = "manual"
-/** 只有当前清单和实际安装标记、入口文件均有效时，组件维护才检查 DSH 和它需要的工具。 */
+/** 只有当前清单和实际安装标记、入口均有效时，才考虑保护旧 DSH。 */
 internal fun installedDshForMaintenance(engines: File, metadata: JSONObject): String? =
-    metadata.optString("dsh").takeIf { metadata.optBoolean("ready") && DshVersions.isInstalled(engines, it) }
+    metadata.optString("dsh").takeIf { metadata.opt("ready") == true && DshVersions.isInstalled(engines, it) }
+
+private const val DSH_REPAIR = "请在“组件维护与诊断 → DSH”获取官方版本后重新安装"
+private const val NODE_REPAIR = "请在“组件维护与诊断 → Node.js”确认版本后重新安装"
+
+// 只用于判断已有目录是否需要显示明确的替换入口，不把重定向目录视为可覆盖的组件。
+internal fun hasComponentFiles(directory: File): Boolean =
+    Files.isDirectory(directory.toPath(), NOFOLLOW_LINKS) && directory.list()?.isNotEmpty() == true
+
+/** 自动修复只允许复原已知的原版本。无标记的旧目录、自装全局包和未知版本留给用户确认。 */
+internal fun nodeRepairArtifact(node: File): RuntimeArtifact? {
+    if (Files.notExists(node.toPath(), NOFOLLOW_LINKS)) return null
+    check(Files.isDirectory(node.toPath(), NOFOLLOW_LINKS)) { "Node.js 目录无效，已保留原文件。$NODE_REPAIR" }
+    if (node.list()?.isEmpty() == true) return null
+    val marker = File(node, ".component-version")
+    val artifact = if (Files.isRegularFile(marker.toPath(), NOFOLLOW_LINKS) && marker.length() in 1..64)
+        RuntimeCatalog.find(RuntimeComponent.NODE, marker.readText().trim()) else null
+    return checkNotNull(artifact) { "无法确认原 Node.js 版本，已保留原文件。$NODE_REPAIR" }
+}
+
+/** 旧版原有的目录项只能用旧版归档核对，不能把新版恰好出现的同名文件当作已知文件。 */
+internal suspend fun automaticNodeTemplate(
+    previous: String, next: String, candidate: File, loadOriginal: suspend (RuntimeArtifact) -> File
+): File {
+    val installed = checkNotNull(RuntimeCatalog.find(RuntimeComponent.NODE,previous)) {
+        "无法确认 Node.js 原版目录，已保留原文件。$NODE_REPAIR"
+    }
+    return if (previous == next) candidate else loadOriginal(installed)
+}
+
+/**
+ * 自动替换不接管用户自己放入的工具和全局设置。只检查目录项、类型及链接，不读取配置正文。
+ * 与已校验哈希的原版解压目录比对，允许缺件，不允许多出的用户文件。
+ */
+internal fun checkAutomaticNodeLayout(node: File, candidate: File? = null) {
+    val blocked = "检测到额外的 Node.js 工具或配置，已保留原目录。请先备份，再到“组件维护与诊断 → Node.js”重新安装"
+    fun directory(dir: File, vararg allowed: String) {
+        if (Files.notExists(dir.toPath(), NOFOLLOW_LINKS)) return
+        check(Files.isDirectory(dir.toPath(), NOFOLLOW_LINKS) &&
+            dir.list()?.all { it in allowed } == true) { blocked }
+    }
+    directory(node, ".component-version", "bin", "lib", "include", "share", "CHANGELOG.md", "LICENSE", "README.md")
+    directory(File(node,"bin"), "corepack", "node", "npm", "npx")
+    directory(File(node,"lib"), "node_modules")
+    directory(File(node,"lib/node_modules"), "corepack", "npm")
+    if (candidate == null) return
+    val original = node.toPath()
+    val pristine = candidate.toPath()
+    // 避免进入自定义目录或跟随符号链接，先核对这一层的原版对象。
+    Files.walkFileTree(original, object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+        private fun verify(path: java.nio.file.Path, attr: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+            val expected = pristine.resolve(original.relativize(path))
+            val known = when {
+                attr.isDirectory -> Files.isDirectory(expected, NOFOLLOW_LINKS)
+                attr.isRegularFile -> Files.isRegularFile(expected, NOFOLLOW_LINKS)
+                attr.isSymbolicLink -> Files.isSymbolicLink(expected) &&
+                    Files.readSymbolicLink(path) == Files.readSymbolicLink(expected)
+                else -> false
+            }
+            check(known) { blocked }
+            return java.nio.file.FileVisitResult.CONTINUE
+        }
+        override fun preVisitDirectory(dir: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes) = verify(dir,attrs)
+        override fun visitFile(file: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes) = verify(file,attrs)
+        override fun visitFileFailed(file: java.nio.file.Path, exc: java.io.IOException): java.nio.file.FileVisitResult = error(blocked)
+    })
+}
+
+/** 同版修复、没有可运行的旧 Node 时，维护基础环境无需启动 DSH。跨版本只放行明确的原有缺件。 */
+internal suspend fun protectedDshForChange(
+    engines: File, metadata: JSONObject, currentNode: String?, targetNode: String?,
+    warning: (String) -> Unit, probe: suspend (String) -> CommandResult
+): String? {
+    if (currentNode == null || currentNode == targetNode) return null
+    val version = installedDshForMaintenance(engines, metadata) ?: return null
+    check(DshVersions.isLockVerified(engines, version)) {
+        "DSH $version 的依赖锁无法核实，已保留原组件。$DSH_REPAIR"
+    }
+    val before = probe(version)
+    currentCoroutineContext().ensureActive()
+    // 不把超时、系统杀进程、权限异常或未知错误当作依赖损坏。无法确认时，候选仍须通过完整检查。
+    if (before.exitCode == 1 && ("code: 'MODULE_NOT_FOUND'" in before.stderr ||
+            "code: 'ERR_MODULE_NOT_FOUND'" in before.stderr)) {
+        warning("原 DSH $version 缺少依赖，保留其文件并继续维护基础环境。$DSH_REPAIR")
+        return null
+    }
+    return version
+}
 
 /** A completed speed sample older than this is re-measured before an automatic download. */
 private const val SAMPLE_FRESH_MS = 10L * 60 * 1000
@@ -35,7 +123,8 @@ data class ComponentInventory(val ubuntuInstalled: Boolean = false, val nodeInst
     val dshInstalled: Boolean = false, val ubuntuSource: String = "official", val nodeSource: String = "official",
     val installedDshVersions: Set<String> = emptySet(), val ubuntuVersion:String="未安装",val nodeVersion:String="未安装",
     val selectedUbuntuVersion:String=RuntimeManager.UBUNTU,val selectedNodeVersion:String=RuntimeManager.NODE,
-    val ubuntuAutomatic:Boolean=true,val nodeAutomatic:Boolean=true)
+    val ubuntuAutomatic:Boolean=true,val nodeAutomatic:Boolean=true,
+    val repairableDsh:String? = null, val incompleteNode:Boolean = false)
 
 class RuntimeComponents(private val manager: RuntimeManager) {
     private val paths get() = manager.paths
@@ -98,10 +187,16 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         expected.sha256==actual.sha256 && expected.filename==actual.filename
     fun installedUbuntuVersion():String?=RuntimeCatalog.ubuntuFromMarker(File(paths.root,".base-verified").takeIf { it.isFile }?.readText())?.version
     fun installedNodeVersion():String? {
-        val root=paths.node
-        if(!File(root,"bin/node").isFile)return null
-        val marker=File(root,".component-version")
-        val version=if(marker.isFile)marker.readText().trim() else paths.metadata().optString("node",RuntimeManager.NODE)
+        val root = paths.node
+        if (!Files.isDirectory(root.toPath(), NOFOLLOW_LINKS) ||
+            !Files.isDirectory(File(root, "bin").toPath(), NOFOLLOW_LINKS) ||
+            !Files.isRegularFile(File(root, "bin/node").toPath(), NOFOLLOW_LINKS)) return null
+        val marker = File(root, ".component-version")
+        val version = when {
+            Files.notExists(marker.toPath(), NOFOLLOW_LINKS) -> paths.metadata().optString("node", RuntimeManager.NODE)
+            Files.isRegularFile(marker.toPath(), NOFOLLOW_LINKS) && marker.length() in 1..64 -> marker.readText().trim()
+            else -> return null
+        }
         return version.takeIf { it.matches(VERSION) }
     }
     fun sources(component: RuntimeComponent): List<RuntimeSource> = sources(component,selected(component))
@@ -199,9 +294,13 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         currentCoroutineContext().ensureActive()
         val options=sources(component,artifact)
         val mode=choice(component).mode
-        val sample=if(mode==AUTO) freshSample(component,options) ?: measure(component,artifact,options)
-            else freshSample(component,options)
-        val ordered=orderedSources(component,options,mode,sample)
+        val interrupted = if (mode == AUTO) Downloader.interruptedSource(cached, artifact.size, options.map { it.url }) else null
+        val sample = freshSample(component, options) ?: if (mode == AUTO && interrupted == null)
+            measure(component, artifact, options) else null
+        val ranked = orderedSources(component, options, mode, sample)
+        // 自动模式下优先续传已落盘的同源分片。手动选择的下载源始终排在首位。
+        val ordered = if (interrupted == null) ranked else ranked.sortedByDescending { it.url == interrupted }
+        if (interrupted != null) manager.event("优先恢复上次下载：${ordered.first().title}")
         var last:Throwable?=null
         for((index,source) in ordered.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -218,7 +317,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                 last=error
                 if(paths.base.usableSpace<=DOWNLOAD_DISK_RESERVE) throw error
                 if(index==ordered.lastIndex) break
-                manager.event("下载源 ${source.title} 失败，改用下一个源：${Redact.text(error.message ?: "未知错误")}")
+                manager.event("下载源 ${source.title} 失败，改用下一个源")
             }
         }
         throw last ?: IllegalStateException("没有可用的下载源")
@@ -260,7 +359,9 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             sourceFor(RuntimeComponent.UBUNTU).id,sourceFor(RuntimeComponent.NODE).id,
             installedDshVersions,installedUbuntuVersion() ?: "未知镜像",installedNodeVersion() ?: "未安装",
             selected(RuntimeComponent.UBUNTU).version,selected(RuntimeComponent.NODE).version,
-            choice(RuntimeComponent.UBUNTU).mode==AUTO,choice(RuntimeComponent.NODE).mode==AUTO)
+            choice(RuntimeComponent.UBUNTU).mode==AUTO,choice(RuntimeComponent.NODE).mode==AUTO,
+            DshVersions.reinstallVersion(paths.engines,meta),
+            installedNodeVersion() == null && hasComponentFiles(paths.node))
         if(!changes.recoveryPending && meta.optBoolean("ready") && inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
             (meta.optString("ubuntu")!=inventory.ubuntuVersion || meta.optString("node")!=inventory.nodeVersion)) {
             paths.atomic("installed.json",meta.put("ubuntu",inventory.ubuntuVersion).put("node",inventory.nodeVersion).toString())
@@ -350,8 +451,10 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         }
         else -> error("未知组件替换事务")
     }
-    internal suspend fun replaceEngine(version:String,block:suspend ()->Unit) = replace("dsh",version,block)
-    private suspend fun replace(name: String, version:String?=null, block: suspend ()->Unit) =
+    internal suspend fun replaceEngine(version:String,block:suspend ()->Unit) = replace("dsh",version,block = block)
+    private suspend fun replace(
+        name: String, version:String?=null, beforeRetain: () -> Unit = {}, block: suspend ()->Unit
+    ) =
         // 安装/重装会重写 component-transaction；必须先恢复待处理的卸载或其他中断事务，
         // 恢复失败时不得覆盖旧日志。栅栏在同一个 mutation 内执行。
         DshComponentJournal.recoverThenWrite({ recover() }) {
@@ -364,6 +467,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                     owned(destination)
                     owned(previous)
                     check(!journalPending() && !previous.exists()) { "存在待恢复的组件，请先修复运行环境" }
+                    beforeRetain()
                     val hadPrevious = destination.exists()
                     paths.atomic("component-transaction", journal.put("hadPrevious", hadPrevious).toString())
                     journalWritten = true
@@ -388,23 +492,62 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     fun dshNodeRequirement(version:String=paths.metadata().optString("dsh")):String? {
         if(!version.matches(VERSION))return null
         val pkg=File(paths.engines,"$version/node_modules/@deepseek-ai/dsh/package.json")
-        return if(pkg.isFile)runCatching { JSONObject(pkg.readText()).optJSONObject("engines")?.optString("node") }.getOrNull() else null
+        return if(DshVersions.isInstalled(paths.engines, version) && Files.isRegularFile(pkg.toPath(), NOFOLLOW_LINKS) &&
+            pkg.length() <= 1024 * 1024)runCatching { JSONObject(pkg.readText()).optJSONObject("engines")?.optString("node") }.getOrNull() else null
     }
     suspend fun checkDshNodeCompatibility(version:String,nodeHome:File?=null,targetVersion:String?=null) {
         require(version.matches(VERSION))
         checkNodeRange(dshNodeRequirement(version),nodeHome,targetVersion,"DSH $version")
     }
-    private suspend fun probeInstalledDsh(nodeHome:File?=null) {
-        val version = installedDshForMaintenance(paths.engines, paths.metadata()) ?: return
-        val isolated=File(paths.runtime,"component-probe")
+    /** 维护命令不能读取日常会话、项目或 npm 用户配置。 */
+    private suspend fun probeComponent(args: List<String>, nodeHome: File? = null): CommandResult {
+        val isolated = File(paths.runtime, "component-probe")
         remove(isolated)
         try {
-            checkDshNodeCompatibility(version,nodeHome)
-            val result=manager.launcher.run(paths.root,listOf("/opt/node/bin/node","/opt/engines/$version/node_modules/@deepseek-ai/dsh/lib/bin.js","--version"),120000,
-                File(isolated,"home"),File(isolated,"dsh"),File(isolated,"workspace"),nodeHome=nodeHome)
-            check(result.exitCode==0) { "DSH 与候选组件启动检查失败，当前组件保留：${result.stderr.takeLast(1500)}" }
+            return manager.launcher.run(paths.root, args, 120000, File(isolated, "home"),
+                File(isolated, "dsh"), File(isolated, "workspace"), nodeHome = nodeHome)
         } finally { withContext(NonCancellable) { remove(isolated) } }
     }
+
+    private suspend fun runningNode(nodeHome: File? = null): String? {
+        val binary = File(nodeHome ?: paths.node, "bin/node")
+        owned(binary)
+        if (!binary.isFile) return null
+        val result = probeComponent(listOf("/opt/node/bin/node", "--version"), nodeHome)
+        val version = result.stdout.trim().removePrefix("v").takeIf { result.exitCode == 0 && it.matches(VERSION) }
+        check(nodeHome != null || version != null || result.exitCode in setOf(1, 126, 127)) {
+            "未能确认原 Node.js 状态，已保留原组件。请重试，或在“组件维护与诊断”检查运行状态"
+        }
+        return version
+    }
+
+    private suspend fun npmWorks(nodeHome: File? = null): Boolean {
+        val result = probeComponent(listOf("/bin/sh", "-c", "/opt/node/bin/npm --version"), nodeHome)
+        return result.exitCode == 0 && result.stdout.trim().matches(VERSION)
+    }
+
+    private suspend fun probeDsh(version: String, nodeHome: File? = null) = probeComponent(listOf(
+        "/opt/node/bin/node", "/opt/engines/$version/node_modules/@deepseek-ai/dsh/lib/bin.js", "--version"
+    ), nodeHome)
+
+    private suspend fun dshBeforeChange(targetNode: String? = null): String? {
+        val meta = paths.metadata()
+        if (installedDshForMaintenance(paths.engines, meta) == null || !File(paths.root, ".base-verified").isFile)
+            return null
+        val current = runningNode()
+        if (current == null && targetNode != null && File(paths.node, "bin/node").isFile)
+            check(targetNode == installedNodeVersion()) { "原 Node.js 无法启动，已保留当前组件。请先修复运行环境，再更换版本" }
+        return protectedDshForChange(paths.engines, meta, current, targetNode, manager::event) { probeDsh(it) }
+    }
+
+    private suspend fun protectDsh(version: String?, nodeHome: File? = null) {
+        if (version == null) return
+        checkDshNodeCompatibility(version, nodeHome)
+        check(probeDsh(version, nodeHome).exitCode == 0) {
+            "DSH $version 与候选组件不兼容，当前组件保留。请选择其他版本，或在“组件维护与诊断 → DSH”检查更新"
+        }
+    }
+
     /** 只在当前 Node 不符合新发布要求时升级。旧引擎须在候选 Node 上仍能通过原有探测。 */
     internal suspend fun ensureDshNode(range: String?) {
         if (range.isNullOrBlank() || range == "未声明") return
@@ -426,24 +569,49 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val candidate = choices.firstOrNull { it.version == compatible }
             ?: error("最新版 DSH 要求 Node.js $range，目前没有兼容的升级包，当前组件保留")
         manager.event("最新版 DSH 需要兼容的 Node.js，准备校验并升级到 ${candidate.version}")
-        installNode(candidate, force = true)
+        checkAutomaticNodeLayout(paths.node)
+        installNode(candidate, force = true, automaticFrom = current)
         checkNodeRange(range)
     }
 
-    suspend fun ensureNode(force: Boolean = false, preparedTools: RequiredToolsStatus? = null) =
+    suspend fun ensureNode(force: Boolean = false, preparedTools: RequiredToolsStatus? = null, repair: Boolean = false) {
+        if (repair && !force) {
+            checkToolPaths()
+            val original = nodeRepairArtifact(paths.node)
+            if (original != null) {
+                manager.phase("检查 Node.js 与 npm", EnvironmentState.VERIFYING)
+                val running = runningNode()
+                check(running == null || running == original.version) {
+                    "Node.js 实际版本和安装标记不一致，已保留原文件。$NODE_REPAIR"
+                }
+                if (running != null && npmWorks()) return
+                checkAutomaticNodeLayout(paths.node)
+                manager.event("使用原版本修复 Node.js ${original.version} 和 npm")
+                return installNode(original, true, preparedTools, automaticFrom = original.version)
+            }
+        }
         installNode(selected(RuntimeComponent.NODE), force, preparedTools)
+    }
 
-    private suspend fun installNode(artifact: RuntimeArtifact, force: Boolean, preparedTools: RequiredToolsStatus? = null) {
+    private suspend fun installNode(
+        artifact: RuntimeArtifact, force: Boolean, preparedTools: RequiredToolsStatus? = null,
+        automaticFrom: String? = null
+    ) {
         checkToolPaths()
         // 只有一键准备在持有同一 mutation 时传入刚完成的检查，Ubuntu 更换后标记不匹配则重检。
         val reuseTools = preparedTools?.passedFor(File(paths.root, ".base-verified").takeIf { it.isFile }?.readText().orEmpty()) == true
-        if(!force && File(paths.node,"bin/node").isFile)return
+        if (!force && File(paths.node, "bin/node").isFile) {
+            check(installedNodeVersion() != null && File(paths.node, "bin/npm").isFile) {
+                "Node.js 或 npm 不完整，请先修复运行环境。$NODE_REPAIR"
+            }
+            return
+        }
+        if (!force) check(Files.notExists(paths.node.toPath(), NOFOLLOW_LINKS) || paths.node.list()?.isEmpty() == true) {
+            "原 Node.js 目录不完整，已保留原文件，请先修复运行环境。$NODE_REPAIR"
+        }
         check(paths.base.usableSpace >= artifact.size*6 + DOWNLOAD_DISK_RESERVE) {
             "Node.js 下载和解压空间不足，请先清理存储；当前组件保留"
         }
-        val currentDsh = installedDshForMaintenance(paths.engines, paths.metadata())
-        if (File(paths.node, "bin/node").isFile && currentDsh != null)
-            checkDshNodeCompatibility(currentDsh, targetVersion = artifact.version)
         manager.phase("下载 Node.js ${artifact.version}",EnvironmentState.DOWNLOADING)
         val archive=downloadArtifact(RuntimeComponent.NODE,artifact)
         manager.phase("校验与解压 Node.js",EnvironmentState.INSTALLING)
@@ -454,16 +622,38 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             val candidate=File(staging,"node-v${artifact.version}-linux-arm64")
             if (!reuseTools) manager.ensureNodeLibraries()
             manager.phase("验证 Node.js ${artifact.version}",EnvironmentState.VERIFYING)
-            val result=manager.launcher.run(paths.root,listOf("/opt/node/bin/node","--version"),nodeHome=candidate)
-            check(result.exitCode==0 && result.stdout.trim()=="v${artifact.version}") { "Node.js 候选启动检查失败：${result.stderr}" }
-            if (currentDsh != null) {
-                checkDshNodeCompatibility(currentDsh, candidate)
-                manager.ensurePnpm(candidate)
-            }
+            check(runningNode(candidate) == artifact.version) { "Node.js 候选启动检查失败，已保留原组件。$NODE_REPAIR" }
+            check(npmWorks(candidate)) { "候选 npm 启动检查失败，已保留原组件。$NODE_REPAIR" }
             if (!reuseTools) manager.ensureUbuntuTools()
-            probeInstalledDsh(candidate)
+            // 只有已启用的 DSH 才需要兼容性保护。插件管理器由用户安装或启动 DSH 时准备。
+            protectDsh(dshBeforeChange(artifact.version), candidate)
             File(candidate,".component-version").writeText(artifact.version)
-            replace("node") {
+            val pristine = automaticFrom?.let { previous ->
+                automaticNodeTemplate(previous,artifact.version,candidate) { original ->
+                    check(paths.base.usableSpace >= original.size*6 + DOWNLOAD_DISK_RESERVE) {
+                        "核对原版 Node.js 的空间不足，已保留当前组件"
+                    }
+                    manager.phase("核对原版 Node.js $previous",EnvironmentState.DOWNLOADING)
+                    val reference = downloadArtifact(RuntimeComponent.NODE,original)
+                    manager.phase("检查已有的 Node.js 配置",EnvironmentState.VERIFYING)
+                    val clean = File(staging,"original")
+                    check(Files.notExists(clean.toPath(),NOFOLLOW_LINKS))
+                    SafeTar.extract(reference,clean)
+                    val directory = File(clean,"node-v$previous-linux-arm64")
+                    check(Files.isDirectory(directory.toPath(),NOFOLLOW_LINKS))
+                    val marker = File(directory,".component-version")
+                    check(marker.createNewFile())
+                    marker.writeText(previous)
+                    directory
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            replace("node", beforeRetain = {
+                if (automaticFrom != null) {
+                    check(nodeRepairArtifact(paths.node)?.version == automaticFrom) { "原版本已变化，已停止自动替换" }
+                    checkAutomaticNodeLayout(paths.node,checkNotNull(pristine))
+                }
+            }) {
                 changes.commit { check(candidate.renameTo(paths.node)) { "无法提交 Node.js 组件" } }
             }
             val meta=paths.metadata()
@@ -482,14 +672,14 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                     RuntimeComponent.NODE -> {
                         check(installedUbuntuVersion()!=null) { "请先安装已知版本的 Ubuntu，再安装 Node.js" }
                         ensureNode(force)
-                        if (installedDshForMaintenance(paths.engines, paths.metadata()) != null) manager.ensurePnpm()
                     }
                     RuntimeComponent.UBUNTU -> {
                         if(force || !File(paths.root,".base-verified").isFile) {
                             val artifact=selected(component)
+                            val protected = dshBeforeChange()
                             manager.phase("下载 Ubuntu ${artifact.version}",EnvironmentState.DOWNLOADING)
                             // 只在替换事务内通过 ensureBase 下载一次镜像。
-                            replace("ubuntu") { manager.ensureBase();manager.ensureUbuntuTools();probeInstalledDsh() }
+                            replace("ubuntu") { manager.ensureBase(); manager.ensureUbuntuTools(); protectDsh(protected) }
                         } else manager.ensureUbuntuTools()
                         val meta=paths.metadata()
                         if(meta.optBoolean("ready"))paths.atomic("installed.json",meta.put("ubuntu",installedUbuntuVersion()).toString())

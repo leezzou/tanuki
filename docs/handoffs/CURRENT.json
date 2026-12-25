@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-2200-computer-models.md",
-  "recordSha256": "4549fba29653b3218a3982f0b67e2412216930b8176446505584d8f73d56dcf2",
-  "sourceFingerprint": "09e514082ba7986b74216b8e46f2737e2c2bc7c4137b4ad26c6f210576b270a9",
-  "evidenceFingerprint": "0f9246cd5fd8b04223f9020db9ab8a154f748fb97f6de5692bf5eedce025758d",
-  "fileCount": 1347
+  "record": "docs/handoffs/20261226-0045-desktop-agents.md",
+  "recordSha256": "5fe4dab55836eac168d61cc84a92b74ef7a38b2169503ae86cf8f73e9e24a594",
+  "sourceFingerprint": "5284879d7c63400c80799d2584d71174210f1050baae39bea123987537ea2bda",
+  "evidenceFingerprint": "220cbed5cc81f77f6856451400dd3936703388b358a7e2976ea17d7351744152",
+  "fileCount": 1384
 }

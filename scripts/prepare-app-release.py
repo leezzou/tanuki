@@ -94,6 +94,39 @@ def copy_source_attachments(root, directory, version):
     native_checksum(directory)
 
 
+def ssh_helper_source(root, directory, requested):
+    # 自动队列沿用六个附件。手工流程也可绑定 merge-base，只有显式请求才增加电脑端脚本。
+    source = root / "scripts/douya-ssh.mjs"
+    output = directory / source.name
+    if output.is_symlink() or (output.exists() and (not requested or not output.is_file())):
+        raise ValueError("发布目录已有冲突的 douya-ssh.mjs，请检查目录和 --include-ssh-helper 选项")
+    if not requested:
+        return None
+    if source.parent.is_symlink() or source.is_symlink() or not source.is_file() or not source.stat().st_size:
+        raise ValueError("需要非空普通文件 scripts/douya-ssh.mjs")
+    return source
+
+
+def copy_ssh_helper(source, directory, version):
+    # 独立下载的脚本必须与同一版公开源码逐字节一致，不能把另一份工作区文件当作发布附件。
+    member = f"Tanuki-{version}/scripts/{source.name}"
+    with zipfile.ZipFile(directory / f"Tanuki-{version}-source.zip") as archive:
+        matches = [info for info in archive.infolist() if info.filename == member]
+        if len(matches) != 1 or matches[0].file_size != source.stat().st_size or not matches[0].file_size:
+            raise ValueError("发布源码中 douya-ssh.mjs 缺失、重复或大小不符")
+        payload = archive.read(matches[0])
+    if source.parent.is_symlink() or source.is_symlink() or not source.is_file() or payload != source.read_bytes():
+        raise ValueError("douya-ssh.mjs 与本版源码不一致")
+    output = directory / source.name
+    with tempfile.TemporaryDirectory(dir=directory) as temporary:
+        staged = Path(temporary) / source.name
+        staged.write_bytes(payload)
+        if digest(staged) != hashlib.sha256(payload).hexdigest():
+            raise ValueError("douya-ssh.mjs 发布副本校验失败")
+        staged.replace(output)
+    return output
+
+
 def certificate_digest(text):
     values = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})\s*$", text, re.MULTILINE)
     if len(values) != 1:
@@ -202,6 +235,7 @@ def main():
     parser.add_argument("--verified-apk", type=Path, help="已完成测试的 APK；只封装固定字节，不重新构建")
     parser.add_argument("--verified-apk-sha256", help="已测 APK 的完整 SHA-256，必须与 --verified-apk 成对提供")
     parser.add_argument("--force-native", action="store_true", help="缓存身份不匹配时仅强制原生task，不跳过原生产物")
+    parser.add_argument("--include-ssh-helper", action="store_true", help="在发布目录附带同版电脑端脚本 douya-ssh.mjs")
     options = parser.parse_args()
     if options.force_native and (options.channel != "workspacecheck" or options.verified_apk):
         raise ValueError("强制 native 仅用于 workspacecheck 新构建，不能同时复用固定 APK")
@@ -236,6 +270,7 @@ def prepare(options, tested_apk, pinned):
         run(command, "确认本次合并交接")
     else:
         run([sys.executable, "scripts/check-handoff.py", "--release", "--shared-stamp"], "确认最新交接")
+    helper = ssh_helper_source(ROOT, directory, options.include_ssh_helper)
     if tested_apk is None:
         command = ["env", f"TANUKI_VERSION_NAME={options.version}", f"TANUKI_VERSION_CODE={options.version_code}",
                    *build_command(options.channel, options.version, options.version_code, options.force_native)]
@@ -278,6 +313,8 @@ def prepare(options, tested_apk, pinned):
     copy_source_attachments(ROOT, directory, options.version)
     selected = [directory / item["assetName"] for item in entries] + [manifest, directory / source_zip,
                 directory / "Tanuki-native-corresponding-sources.tar.gz", directory / "native-source-SHA256SUMS"]
+    if helper is not None:
+        selected.append(copy_ssh_helper(helper, directory, options.version))
     (directory / "RELEASE-SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in selected))
     if options.source_commit and pinned_source(options.source_commit) != source_tree:
         raise ValueError("打包期间源码树发生变化")

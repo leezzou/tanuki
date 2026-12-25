@@ -11,6 +11,7 @@ import java.net.MalformedURLException
 import java.net.URL
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
@@ -84,34 +85,48 @@ class Downloader private constructor(
         val part = File(target.path + ".part")
         val validator = File(target.path + ".etag")
         val source = File(target.path + ".source")
-        val sourceIdentity = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        val sourceIdentity = sourceKey(url)
+        fun sameSource() = Files.isRegularFile(source.toPath(), NOFOLLOW_LINKS) && source.length() == 64L &&
+            source.readText() == sourceIdentity
         denySymlinks(target, part, validator, source)
         if (target.exists() && !target.isFile) throw IllegalStateException("下载目标不是普通文件")
         if (part.exists() && !part.isFile) throw IllegalStateException("下载缓存不是普通文件")
         if (validator.exists() && !validator.isFile) throw IllegalStateException("下载校验缓存不是普通文件")
         if (source.exists() && !source.isFile) throw IllegalStateException("下载来源缓存不是普通文件")
         if (target.isFile && target.length() <= maxBytes && (expected == null || target.length() == expected) && check.verify(target)) return target
+        suspend fun commit(written: Long): File {
+            currentCoroutineContext().ensureActive()
+            denySymlinks(target, part, validator, source)
+            check(part.length() == written) { "下载内容长度不一致" }
+            // 哈希通过后才把临时文件原子提交为目标；失败不会留下半个“已下载”文件。
+            try { Files.move(part.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
+            catch (_: AtomicMoveNotSupportedException) { Files.move(part.toPath(), target.toPath(), REPLACE_EXISTING) }
+            validator.delete(); source.delete()
+            progress(written, written)
+            return target
+        }
+        // 最后一块已写入、校验前进程被中断。完整归档按声明大小和摘要确认，无需再联网。
+        val retained = part.length()
+        if (part.isFile && retained in 1..maxBytes && (expected == null || retained == expected) && check.verify(part))
+            return commit(retained)
         var attempt = 0
         while (true) {
             attempt++
             currentCoroutineContext().ensureActive()
             denySymlinks(target, part, validator, source)
-            // ETags belong to one URL. A matching validator on another mirror proves nothing.
-            val sameSource = source.isFile && source.length() == 64L && source.readText() == sourceIdentity
-            val resume = if (sameSource && part.length() <= maxBytes) resumePoint(part, validator) else ResumePoint(0L, null)
-            if (resume.offset == 0L) {
-                // 清除旧标识失败时不把旧字节归给其他镜像。
-                Files.deleteIfExists(validator.toPath())
-                Files.deleteIfExists(part.toPath())
-            }
-            if (!sameSource) source.writeText(sourceIdentity)
+            // 另一镜像拿到有效响应之前，保留旧分片及其原始来源，但不发送旧站的续传请求头。
+            val resume = if (sameSource() && part.length() <= maxBytes && (expected == null || part.length() < expected))
+                resumePoint(part, validator) else ResumePoint(0L, null)
             val outcome = try {
-                attemptOnce(url, part, validator, resume, expected, maxBytes)
+                attemptOnce(url, part, validator, resume, expected, maxBytes) {
+                    denySymlinks(source)
+                    source.writeText(sourceIdentity)
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (tooLarge: DownloadLimitException) {
-                part.delete(); validator.delete(); throw tooLarge
+                if (sameSource()) { part.delete(); validator.delete() }
+                throw tooLarge
             } catch (http: DownloadHttpException) {
                 // 404/410 立即交给上层换源；429/5xx 在本层先做两次指数退避。
                 if (attempt < DownloadRetryPolicy.MAX_ATTEMPTS && DownloadRetryPolicy.retryable(http.status)) {
@@ -123,8 +138,14 @@ class Downloader private constructor(
                 currentCoroutineContext().ensureActive()
                 // Keep the partial file plus ETag so the next attempt can resume.
                 if (attempt >= DownloadRetryPolicy.MAX_ATTEMPTS) {
-                    throw IOException("下载中断（已重试 ${DownloadRetryPolicy.MAX_ATTEMPTS - 1} 次）：" +
-                        "${error.message ?: "网络错误"}，请检查网络或切换下载源", error)
+                    // 上游异常文本可能带完整重定向地址。只反馈可操作的错误类别。
+                    val reason = when (error) {
+                        is java.net.SocketTimeoutException -> "下载超时"
+                        is java.net.UnknownHostException -> "无法解析下载源"
+                        is javax.net.ssl.SSLException -> "安全连接失败"
+                        else -> "网络或存储异常"
+                    }
+                    throw IOException("下载中断（已重试 ${DownloadRetryPolicy.MAX_ATTEMPTS - 1} 次）：$reason，请检查网络或切换下载源")
                 }
                 retryDelay(attempt)
                 continue
@@ -138,82 +159,87 @@ class Downloader private constructor(
             if (part.length() != written) { part.delete(); validator.delete(); throw IllegalStateException("下载内容长度不一致") }
             if (expected != null && written != expected) { part.delete(); validator.delete(); throw IllegalStateException("下载内容长度与声明不一致") }
             if (!check.verify(part)) { part.delete(); validator.delete(); throw IllegalStateException("${check.label} 校验失败") }
-            currentCoroutineContext().ensureActive()
-            // 哈希通过后才把临时文件原子提交为目标；失败不会留下半个“已下载”文件。
-            try { Files.move(part.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
-            catch (_: AtomicMoveNotSupportedException) { Files.move(part.toPath(), target.toPath(), REPLACE_EXISTING) }
-            validator.delete(); source.delete()
-            progress(written, written)
-            return target
+            return commit(written)
         }
     }
 
-    private suspend fun attemptOnce(url: String, part: File, validator: File, resume: ResumePoint, expected: Long?, maxBytes: Long): Outcome {
+    private suspend fun attemptOnce(url: String, part: File, validator: File, resume: ResumePoint, expected: Long?,
+                                    maxBytes: Long, recordSource: () -> Unit): Outcome {
+        fun discardResume(): Outcome.Restart {
+            if (resume.offset > 0) { part.delete(); validator.delete() }
+            return Outcome.Restart
+        }
         val conn = open(url, resume.offset, resume.validator)
         try {
             currentCoroutineContext().ensureActive()
             val code = conn.responseCode
-            if (code == HTTP_RANGE_NOT_SATISFIABLE) { part.delete(); validator.delete(); return Outcome.Restart }
+            if (code == HTTP_RANGE_NOT_SATISFIABLE) return discardResume()
             val etag = strongEtag(conn.getHeaderField("ETag"))
-            var total: Long
-            val start: Long
-            val resumed: Boolean
-            when (code) {
-                HttpURLConnection.HTTP_OK -> {
-                    resumed = false; start = 0L
-                    total = conn.contentLengthLong.takeIf { it >= 0 } ?: expected ?: -1L
-                }
+            val resumed = code == HttpURLConnection.HTTP_PARTIAL
+            val start = if (resumed) resume.offset else 0L
+            val total = when (code) {
+                HttpURLConnection.HTTP_OK -> conn.contentLengthLong.takeIf { it >= 0 } ?: expected ?: -1L
                 HttpURLConnection.HTTP_PARTIAL -> {
                     val range = parseContentRange(conn.getHeaderField("Content-Range"))
                     if (resume.offset <= 0L || resume.validator == null || range == null ||
                         range.start != resume.offset || range.total == null || range.end + 1 != range.total) {
-                        // A partial response we cannot attribute exactly is discarded, never trusted.
-                        part.delete(); validator.delete(); return Outcome.Restart
+                        return discardResume()
                     }
                     // 部分镜像忽略 If-Range。只有同一个强 ETag 才允许追加，否则重新请求完整文件。
-                    if (etag != resume.validator) { part.delete(); validator.delete(); return Outcome.Restart }
-                    resumed = true; start = range.start; total = range.total
+                    if (etag != resume.validator) return discardResume()
+                    range.total
                 }
                 else -> throw DownloadHttpException(code, conn.url.host)
             }
             if (total > maxBytes || start > maxBytes) throw DownloadLimitException()
             if (expected != null && total >= 0 && total != expected) {
-                part.delete(); validator.delete(); throw IllegalStateException("下载大小与声明不一致")
+                discardResume()
+                throw IllegalStateException("下载大小与声明不一致")
             }
-            if (total < 0 && expected != null) total = expected
-            if (resumed && total >= 0 && start >= total) { part.delete(); validator.delete(); return Outcome.Restart }
-            RandomAccessFile(part, "rw").use { out ->
-                if (resumed) {
-                    if (out.length() != start) throw IllegalStateException("续传文件长度不一致")
-                } else {
-                    // 服务器返回 200 时先清空旧版本字节，再记录新标识和通知进度。
-                    // 即使回调取消或进程退出，也不会用新 ETag 续传旧前缀。
-                    out.setLength(0)
-                    if (etag != null) validator.writeText(etag) else Files.deleteIfExists(validator.toPath())
-                }
-                out.seek(start)
-                progress(start, total)
-                currentCoroutineContext().ensureActive()
-                var done = start
-                conn.inputStream.use { input ->
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        currentCoroutineContext().ensureActive()
-                        if (read < 0) break
-                        if (read == 0) continue
-                        if (read.toLong() > maxBytes - done) throw DownloadLimitException()
-                        if (total >= 0 && done + read > total) throw IllegalStateException("下载内容超出声明长度")
+            if (resumed && total >= 0 && start >= total) return discardResume()
+            conn.inputStream.use { input ->
+                val buffer = ByteArray(BUFFER_SIZE)
+                // 有的镜像返回 200 后立即断开。先收到数据，再切换分片，避免只收到了头就丢掉原进度。
+                val context = currentCoroutineContext()
+                fun readChunk(done: Long): Int {
+                    context.ensureActive()
+                    val count = input.read(buffer)
+                    context.ensureActive()
+                    if (count > 0) {
+                        if (count.toLong() > maxBytes - done) throw DownloadLimitException()
+                        if (total >= 0 && count.toLong() > total - done) throw IllegalStateException("下载内容超出声明长度")
                         if (part.parentFile!!.usableSpace <= DISK_RESERVE) throw IllegalStateException("空间不足，下载已停止；项目不会被删除")
-                        out.write(buffer, 0, read)
-                        done += read
-                        progress(done, total)
                     }
+                    return count
                 }
-                out.fd.sync()
-                if (total >= 0 && done != total) throw IOException("下载内容不完整")
-                return Outcome.Written(done)
+                var count = readChunk(start)
+                if (count < 0 && (total > start || part.length() > 0)) throw IOException("下载内容不完整")
+                denySymlinks(part, validator)
+                RandomAccessFile(part, "rw").use { out ->
+                    if (resumed) {
+                        if (out.length() != start) throw IllegalStateException("续传文件长度不一致")
+                    } else {
+                        // 先清空旧字节，再记录来源与标识。任意一步中断都不能把旧字节标成新来源。
+                        out.setLength(0)
+                        recordSource()
+                        if (etag != null) validator.writeText(etag) else Files.deleteIfExists(validator.toPath())
+                    }
+                    out.seek(start)
+                    progress(start, total)
+                    var done = start
+                    context.ensureActive()
+                    while (count >= 0) {
+                        if (count > 0) {
+                            out.write(buffer, 0, count)
+                            done += count
+                            progress(done, total)
+                        }
+                        count = readChunk(done)
+                    }
+                    out.fd.sync()
+                    if (total >= 0 && done != total) throw IOException("下载内容不完整")
+                    return Outcome.Written(done)
+                }
             }
         } finally { conn.disconnect() }
     }
@@ -278,6 +304,19 @@ class Downloader private constructor(
     private data class ResumePoint(val offset: Long, val validator: String?)
 
     companion object {
+        /** 仅用于自动选源排序。真正续传时会重新核对地址、强 ETag 和 Content-Range。 */
+        internal fun interruptedSource(target: File, expected: Long, urls: List<String>): String? {
+            val part = File(target.path + ".part")
+            val source = File(target.path + ".source")
+            val validator = File(target.path + ".etag")
+            if (!Files.isRegularFile(part.toPath(), NOFOLLOW_LINKS) || part.length() !in 1..expected ||
+                !Files.isRegularFile(source.toPath(), NOFOLLOW_LINKS) || source.length() != 64L) return null
+            if (part.length() < expected && (!Files.isRegularFile(validator.toPath(), NOFOLLOW_LINKS) ||
+                    readStrongEtag(validator) == null)) return null
+            val key = try { source.readText() } catch (_: IOException) { return null }
+            return urls.firstOrNull { sourceKey(it) == key }
+        }
+
         // 应用 APK 的来源与 Ubuntu/Node/npm 完全分离，不扩大既有运行环境下载边界。
         internal fun applicationUpdates(connection: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
                                         progress: (Long, Long) -> Unit): Downloader =
@@ -287,6 +326,9 @@ class Downloader private constructor(
         fun hash(file: File): String = digest(file, "SHA-256").joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }
+
+private fun sourceKey(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+    .joinToString("") { "%02x".format(it.toInt() and 255) }
 
 private fun Long.declaredSize(): Long? = takeIf { it > 0 }
 

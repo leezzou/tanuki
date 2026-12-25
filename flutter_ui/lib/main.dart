@@ -6,6 +6,7 @@ import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:gpt_markdown/gpt_markdown.dart' as md;
 import 'package:val_highlight/languages/all.dart' show allLanguagesRegistry;
 import 'package:val_highlight_flutter/val_highlight_flutter.dart' as syntax;
@@ -16,6 +17,7 @@ import 'go_motion.dart';
 import 'chat_details.dart';
 import 'tools/tools.dart';
 
+part 'desktop.dart';
 part 'conversation.dart';
 part 'dialogue.dart';
 part 'reply.dart';
@@ -44,6 +46,21 @@ part 'extensions.dart';
 part 'setup.dart';
 part 'studio.dart';
 
+@pragma('vm:entry-point')
+void desktopMain() {
+  WidgetsFlutterBinding.ensureInitialized();
+  late final ChatModel chat;
+  chat = ChatModel(
+    dispatch: (method, args) => _desktopLink(chat, method, args),
+  );
+  runApp(
+    DouyaApp(
+      chat: chat,
+      startPage: DesktopPage(chat: chat),
+    ),
+  );
+}
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final chat = ChatModel();
@@ -52,8 +69,9 @@ void main() {
 }
 
 class DouyaApp extends StatelessWidget {
-  const DouyaApp({super.key, required this.chat});
+  const DouyaApp({super.key, required this.chat, this.startPage});
   final ChatModel chat;
+  final Widget? startPage;
 
   static final _light = douyaTheme(Brightness.light);
   static final _dark = douyaTheme(Brightness.dark);
@@ -125,7 +143,7 @@ class DouyaApp extends StatelessWidget {
         ),
       ),
     ),
-    home: Workbench(chat: chat),
+    home: startPage ?? Workbench(chat: chat),
   );
 }
 

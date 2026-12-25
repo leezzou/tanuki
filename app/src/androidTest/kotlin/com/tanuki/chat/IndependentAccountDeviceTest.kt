@@ -77,8 +77,15 @@ class IndependentAccountDeviceTest {
             override fun remove(name: String) { rows.remove(name) }
         }
         val failure = args.getString("browserFailure")
+        val flow = args.getString("claudeBrowserFlow")
+        if (flow != null) {
+            require(program == AgentProgram.CLAUDE && flow in setOf("search","disconnect","refusal"))
+            require(failure == null && !tools && !extensions && args.getString("browserTurn") == null)
+        }
         if (failure != null) {
-            require(program == AgentProgram.CLAUDE && failure in setOf("402", "403", "422", "timeout", "503"))
+            require(program == AgentProgram.CLAUDE && failure in setOf("402", "403", "422", "timeout", "503", "local"))
+        }
+        if (failure != null || flow != null) {
             check(runtime.localAgentCount == 0 && runtime.terminals.list().isEmpty() && !runtime.hasActiveOperation)
             check(!runtime.backends.stopped && !runtime.backends.current.getCapabilities().privileged)
             runtime.backends.requireIdle()
@@ -87,9 +94,9 @@ class IndependentAccountDeviceTest {
                 while (runtime.localAgentCount != 0 || runtime.hasLiveChild) delay(50)
             }
         }
-        val browser = failure != null || args.getString("browserTurn") == "yes"
+        val browser = flow != null || failure != null || args.getString("browserTurn") == "yes"
         require(listOf(tools,browser,extensions).count { it } <= 1)
-        val api = Inference(tools, failure)
+        val api = if (flow == null) Inference(tools, failure) else Inference(false,null,"deepseek-flash",flow)
         val service = PlanBroker(vault, OpenAiPlanApi, deepSeekApi = api)
         val profiles = AccountProfiles(vault)
         val start = android.os.SystemClock.elapsedRealtime()
@@ -139,7 +146,13 @@ class IndependentAccountDeviceTest {
                     lateinit var cli: CliSession
                     cli = CliSession(program, pipe, false, {
                         stage("authorization")
-                        link.authorize(profiles).also { grants.incrementAndGet() }
+                        link.authorize(profiles).also {
+                            // 第二轮以不存在的合成票据模拟本机授权过期，不连接真实账号。
+                            if (grants.incrementAndGet() == 2 && failure == "local") {
+                                check(it.optBoolean("statusOrigin"))
+                                it.put("ticket",java.util.UUID.randomUUID().toString())
+                            }
+                        }
                     }, device, verifyTools = {
                         withContext(agentStorageIo) { link.issue(profiles).isEmpty() }
                     }) { event ->
@@ -163,7 +176,7 @@ class IndependentAccountDeviceTest {
                                     stage("trust-confirmed")
                                     cli.prompt(task, trustWorkspace = true)
                                 } else {
-                                    if (failure != null) {
+                                    if (failure != null || flow != null) {
                                         failureReason = event["reason"] as? String ?: ""
                                         failureMessage = event["message"] as? String ?: ""
                                         stage("model-error")
@@ -176,6 +189,35 @@ class IndependentAccountDeviceTest {
                     val reader = launch { cli.run(link.config()) }
                     try {
                         val completed = done.receive()
+                        if (flow != null) {
+                            val search = flow == "search"
+                            val requests = if (search) 4 else 2
+                            check(api.calls.get() == requests && grants.get() == requests) {
+                                "模型请求或授权次数不符，检查工具回执和自动重试"
+                            }
+                            checkNotNull(scenario).verifyClaudeFlow(search)
+                            check(output == api.reply) { "回复须保留合成正文，不能吞字、重复或带出错误详情" }
+                            if (search) {
+                                check(completed && failureReason.isEmpty() && !api.injected)
+                            } else {
+                                check(!completed && api.injected && failureReason == "modelIncomplete")
+                                check("DeepSeek" in failureMessage && "浏览器" in failureMessage && "未完成" in failureMessage)
+                                check((if (flow == "refusal") "拒绝" else "中断") in failureMessage)
+                                check(!Regex("[0-9]{3}").containsMatchIn(failureMessage))
+                                check("登录、模型或网络" !in failureMessage && "Incomplete response" !in failureMessage)
+                            }
+                            stage("verified-claude-$flow")
+                            return@use
+                        }
+                        if (failure == "local") {
+                            check(!completed && !api.injected && api.calls.get() == 1 && grants.get() == 2)
+                            checkNotNull(scenario).verifyOpenedOnce()
+                            check(failureReason == "modelIncomplete" && output.isEmpty())
+                            check("浏览器" in failureMessage && "本机" in failureMessage && "未完成" in failureMessage)
+                            check("403" !in failureMessage && "DeepSeek" !in failureMessage && "登录" !in failureMessage)
+                            stage("verified-model-local")
+                            return@use
+                        }
                         if (failure != null) {
                             check(!completed && api.injected) { "未触发预期的上游错误" }
                             check(api.calls.get() == 2 && grants.get() == 2) { "工具完成后不应重试模型调用" }
@@ -297,8 +339,11 @@ class IndependentAccountDeviceTest {
 
     private class Inference(
         private val tools: Boolean, private val failure: String?,
-        val model: String = "deepseek-test-code", private val inspect: (String) -> Unit = {}
+        val model: String = "deepseek-test-code", private val flow: String? = null,
+        private val inspect: (String) -> Unit = {}
     ) : DeepSeekApi {
+        // 随机正文不在提示词和工具回执中；句号结尾不会触发敏感前缀缓冲。
+        val reply = if (flow == null) "DOUYA_OK" else "DOUYA_" + java.util.UUID.randomUUID() + "。"
         @Volatile var injected = false
             private set
         @Volatile var scenario: BrowserToolScenario? = null
@@ -321,7 +366,12 @@ class IndependentAccountDeviceTest {
             inspect(text)
             check(token == "fixture-deepseek" && token !in text)
             check(input.getString("model") == model && input.getBoolean("stream"))
-            val web = if (failure != null) {
+            val interrupted = flow != null && flow != "search" && turn == 2
+            val web = if (flow != null) {
+                check(input.getJSONObject("thinking").getString("type") == "disabled")
+                val browser = checkNotNull(scenario)
+                if (flow == "search") browser.search(turn, input) else browser.opening(turn, input)
+            } else if (failure != null) {
                 val action = checkNotNull(scenario).opening(turn, input)
                 if (turn == 2) {
                     // 第二次请求已经经过宿主协议校验。仅当模型收到了实际导航回执时才模拟上游失败。
@@ -362,13 +412,23 @@ class IndependentAccountDeviceTest {
                 event("content_block_delta","""{"index":0,"delta":{"type":"input_json_delta","partial_json":${JSONObject.quote(args)}}}""")
             } else {
                 event("content_block_start","""{"index":0,"content_block":{"type":"text","text":""}}""")
-                for (part in listOf("DOUYA_","OK"))
+                for (part in listOf("DOUYA_",reply.removePrefix("DOUYA_")))
                     event("content_block_delta","""{"index":0,"delta":{"type":"text_delta","text":"$part"}}""")
             }
             event("content_block_stop","""{"index":0}""")
-            val reason = if (invoke) "tool_use" else "end_turn"
+            val reason = when {
+                invoke -> "tool_use"
+                interrupted && flow == "refusal" -> "refusal"
+                else -> "end_turn"
+            }
             event("message_delta","""{"delta":{"stop_reason":"$reason"},"usage":{"output_tokens":2}}""")
+            // 只有收到真实导航回执才走到第二轮。断流用例在结束帧前关闭，拒绝用例发送完整拒绝。
+            if (interrupted && flow == "disconnect") {
+                injected = true
+                return
+            }
             event("message_stop","{}")
+            if (interrupted) injected = true
         }
     }
 }

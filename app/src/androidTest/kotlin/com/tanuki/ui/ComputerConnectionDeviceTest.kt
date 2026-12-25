@@ -1,5 +1,15 @@
 package com.tanuki.ui
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityOptionsCompat
+import java.io.File
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
@@ -44,6 +54,77 @@ class ComputerConnectionDeviceTest {
         remoteAttemptConfig = attemptConfig, remoteAttemptProfileId = attemptProfileId,
         remoteCancellableId = cancellableAttemptId
     )
+
+    @Test fun replacingPrivateKeyCannotReusePreviousFileOrPassphrase() {
+        // 选择器只返回测试创建的临时文本文件。截取表单提交，不发起连接。
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("computer-test-", ".txt", context.cacheDir)
+        var next: Uri? = null
+        val owner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = object : ActivityResultRegistry() {
+                override fun <I,O> onLaunch(requestCode: Int, contract: ActivityResultContract<I,O>,
+                    input: I, options: ActivityOptionsCompat?) {
+                    check(contract is ActivityResultContracts.OpenDocument)
+                    val item = next
+                    if (item == null) dispatchResult(requestCode,Activity.RESULT_CANCELED,null)
+                    else dispatchResult(requestCode,Activity.RESULT_OK,Intent().setData(item))
+                }
+            }
+        }
+        val attempts = mutableListOf<RemoteHostConfig>()
+        val c = TanukiUiCallbacks(
+            command = { error("不执行命令") }, install = {}, checkUpdates = {}, importFiles = {},
+            measureStorage = {}, showNotices = {}, updateWebView = {}, webViewSettings = {},
+            appSettings = {}, notifications = {}, connectRemoteHost = { target, _ -> attempts += target }
+        )
+        fun click(label: String) {
+            compose.onNodeWithText(label).performScrollTo().assertIsEnabled().performClick()
+            compose.waitForIdle()
+        }
+        fun fixture(label: String) = "-----BEGIN " + "PRIVATE KEY-----\n$label\n-----END " + "PRIVATE KEY-----"
+        fun choose(previous: Boolean, contents: String?) {
+            next = contents?.let { file.writeText(it); Uri.fromFile(file) }
+            click(if (previous) "所选私钥文件" else "选择私钥文件")
+            compose.waitUntil(5000) {
+                compose.onAllNodesWithText("正在读取私钥").fetchSemanticsNodes().isEmpty()
+            }
+        }
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+                    TanukiDesignTheme {
+                        ComputerDialog("fixture@example.invalid",RemoteHostUiState().render(),c,{},{})
+                    }
+                }
+            }
+            click("私钥")
+            compose.onNodeWithText("连接").assertIsNotEnabled()
+            choose(false,fixture("fixture-a"))
+            val pass = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+            pass.performScrollTo().performTextReplacement("fixture-pass")
+            choose(true,null)
+            click("连接")
+            assertEquals(fixture("fixture-a"),attempts.single().privateKey)
+            assertEquals("fixture-pass",attempts.single().passphrase)
+            choose(true,"x".repeat(RemoteHostConfig.MAX_PRIVATE_KEY_BYTES + 1))
+            compose.onNodeWithText("未能读取私钥",substring = true).assertExists()
+            compose.onNodeWithText("连接").assertIsNotEnabled()
+            compose.onNodeWithText("所选私钥文件").assertDoesNotExist()
+            assertEquals(1,attempts.size)
+            choose(false,fixture("fixture-b"))
+            click("连接")
+            assertEquals(fixture("fixture-b"),attempts.last().privateKey)
+            assertTrue(attempts.last().passphrase.isEmpty())
+            pass.performScrollTo().performTextReplacement("second-pass")
+            choose(true,fixture("fixture-c"))
+            click("连接")
+            assertEquals(fixture("fixture-c"),attempts.last().privateKey)
+            assertTrue(attempts.last().passphrase.isEmpty())
+            assertEquals(3,attempts.size)
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test fun confirmRejectCorrectAndReturn() {
         val args = InstrumentationRegistry.getArguments()

@@ -22,23 +22,26 @@ internal class CliSession(
     private val verifyTools: (suspend () -> Boolean)? = null,
     private val emit: suspend (Map<String, Any?>) -> Unit
 ) : Closeable {
-    internal class Failure(message: String) : IllegalStateException(message)
+    internal class Failure(message: String, val browserInterrupted: Boolean = false) : IllegalStateException(message)
     companion object {
+        fun interruptedPage(program: AgentProgram) =
+            "浏览器已接收打开指令，${program.title} 回复未完成。可继续读取当前页，无需重复打开。"
         const val AGY_VERSION = "请在豆芽中安装或更新官方 Antigravity CLI 至 1.6.4 或更高版本，再重新检测"
     }
 
     // 状态来自当前已授权的本机请求，渠道身份和网页操作结果始终取自宿主。
+    private fun modelSource(provider: String) = when (provider) {
+        "deepseek-login","deepseek" -> "DeepSeek"
+        "plan" -> "ChatGPT"
+        else -> "模型渠道"
+    }
     private fun modelFailure(code: Int, provider: String, navigated: Boolean): String? {
-        val source = when (provider) {
-            "deepseek-login","deepseek" -> "DeepSeek"
-            "plan" -> "ChatGPT"
-            else -> "模型渠道"
-        }
         val reason = when (code) {
             400,422 -> "请求格式或内容与模型接口不兼容"
             401 -> "授权未通过，请在「账号与模型」检查该渠道"
             402 -> "额度或余额不足，请检查该渠道"
-            403 -> "模型请求被拒绝，请检查该渠道的调用权限"
+            403 -> if (provider == "plan") "账号授权或模型请求被拒绝，请在「账号与模型」检查该渠道"
+                else "模型请求被拒绝，请检查该渠道的调用权限"
             404 -> "模型或接口不存在，请检查地址和模型"
             408,504 -> "等待模型回复超时"
             409 -> "请求状态已变化，请核对当前渠道"
@@ -48,7 +51,28 @@ internal class CliSession(
             else -> return null
         }
         val step = if (navigated) "浏览器已接收打开指令。随后 " else ""
-        return "$step$source（$code）$reason"
+        return "$step${modelSource(provider)}（$code）$reason"
+    }
+
+    // 成功连接后收到的流内错误没有 HTTP 失败码，不猜测状态或展示未经核验的服务端正文。
+    private fun incompleteModel(cause: String, provider: String, navigated: Boolean): String? {
+        val step = if (navigated) "浏览器已接收打开指令。" else ""
+        val reason = when (cause) {
+            "localChannel" -> return "${step}本机未能确认这次模型请求，本轮未完成。请核对渠道权限后重试"
+            "toolReference" -> return "${step}本轮未完成，请检查工具权限或新建会话"
+            "refusal" -> "模型拒绝继续生成"
+            "pause_turn" -> "服务暂停了本轮生成"
+            "max_tokens" -> "已达到输出长度限制"
+            "model_context_window_exceeded" -> "已达到上下文长度限制"
+            "permission_error" -> "请检查该渠道的调用权限"
+            "authentication_error" -> "请在「账号与模型」检查此渠道的授权"
+            "rate_limit_error" -> "已达到调用限制"
+            "overloaded_error","api_error" -> "模型服务暂时不可用"
+            "invalid_request_error" -> "请求格式或内容与接口不兼容"
+            "stream" -> "响应中断或格式不完整"
+            else -> return null
+        }
+        return "$step${modelSource(provider)} 回复未完成，$reason"
     }
 
     private val agy get() = program == AgentProgram.ANTIGRAVITY
@@ -122,13 +146,13 @@ internal class CliSession(
             try { awaitCancellation() } finally { close() }
         }
         val timer = launch { delay(45_000); if (!ready) close() }
+        var navigated = false
         try {
             write(config.put("type", "init"))
             val stream = pipe.input.buffered()
             var authorized = false
             var pendingModel = false
             var provider = ""
-            var navigated = false
             while (isActive && !closed.get()) {
                 val line = stream.readLineBounded(1024 * 1024)
                 if (!ready && line == "START") throw Failure("请在主机上安装 Node.js")
@@ -197,9 +221,13 @@ internal class CliSession(
                         val failure = if (kind == "error" && !remote && authorize != null && authorized &&
                             frame.optString("reason") == "modelRequest" && frame.opt("status") is Int)
                             modelFailure(frame.getInt("status"),provider,navigated) else null
+                        val incomplete = if (kind == "error" && !remote && authorize != null && authorized &&
+                            frame.optString("reason") == "modelIncomplete")
+                            incompleteModel(frame.optString("cause"),provider,navigated) else null
                         authorized = false
                         pendingModel = false
                         provider = ""
+                        val browserInterrupted = kind == "error" && navigated
                         navigated = false
                         permitted = emptySet()
                         tools?.finishTurn()
@@ -212,6 +240,7 @@ internal class CliSession(
                         val message = when {
                             oversized -> "本机请求过大，请精简上下文或图片后重试"
                             failure != null -> failure
+                            incomplete != null -> incomplete
                             agyVersion(frame) -> AGY_VERSION
                             managedCodex && reason == "reasoningContext" -> "DeepSeek 思考上下文无法续接，请新建对话后重试"
                             managedCodex && reason == "reasoningUnsupported" -> "当前 Codex 或渠道不支持所选思考强度，请改用默认设置"
@@ -221,11 +250,13 @@ internal class CliSession(
                             request -> "Gemini 需要确认本机工作区的信任设置"
                             gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
                                 "请在${if (remote) "远程主机" else "本机"}终端运行 gemini，检查目录信任设置"
-                            else -> "本轮未完成，请检查 ${program.title} 的登录、模型或网络"
+                            browserInterrupted -> interruptedPage(program)
+                            else -> "${program.title} 的回复未完成，请查看会话详情"
                         }
                         emit(mapOf("type" to kind, "reason" to when {
                             oversized -> "requestTooLarge"
                             failure != null -> "modelRequest"
+                            incomplete != null -> "modelIncomplete"
                             agyVersion(frame) -> "agyVersion"
                             managedCodex && reason in setOf("reasoningContext", "reasoningUnsupported") -> reason
                             limited -> "workspaceProc"
@@ -241,6 +272,7 @@ internal class CliSession(
         } catch (error: Exception) {
             // 主动停止时 close 会唤醒阻塞读取。保留原取消原因，不能把 EOF 当成新故障。
             currentCoroutineContext().ensureActive()
+            if (navigated && !closed.get() && !stopping.get() && error !is CancellationException) throw Failure(interruptedPage(program), browserInterrupted = true)
             throw error
         } finally {
             timer.cancel()
@@ -281,7 +313,11 @@ internal class CliSession(
         val out = ByteArrayOutputStream()
         while (true) {
             val byte = read()
-            if (byte < 0) throw Failure("${program.title} 已断开，请检查官方 CLI 是否已安装并登录")
+            if (byte < 0) throw Failure(when {
+                !ready -> "${program.title} 未能启动，请在「选择 Agent」中检查安装状态"
+                waiting.get() -> "${program.title} 已断开，本轮回复未完成"
+                else -> "${program.title} 已断开连接"
+            })
             if (byte == '\n'.code) break
             if (out.size() >= limit) throw Failure("CLI 行长度超限")
             out.write(byte)

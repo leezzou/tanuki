@@ -160,7 +160,7 @@ internal fun ChatSurface(
                 "draftHint" to it.draftHint, "cwd" to it.program.title, "program" to it.program.name,
                 "connection" to it.marker, "model" to it.activeModel, "error" to it.error,
                 "external" to true, "live" to it.live, "preview" to it.preview,
-                "running" to it.running, "pending" to false, "archived" to it.archived, "loading" to it.loading)
+                "running" to it.running, "pending" to it.models.blocked, "archived" to it.archived, "loading" to it.loading)
         } + s.sessions.map {
             val requests = questionsBySession[it.id].orEmpty()
             val requiresPermission = it.id in awaiting || requests.any { row ->
@@ -385,6 +385,13 @@ private fun WorkbenchViewport(
     bind: @Composable (WorkbenchEngine) -> Unit,
 ) {
     val holder = retained ?: rememberWorkbenchEngine(activity, agents, transport)
+    WorkbenchFrame(activity, holder, modifier)
+    key(holder, transport, agents) { bind(holder) }
+}
+
+/** 画面与协议分离。电脑会话复用绘制和输入栈，保留各自的引擎及原生通道。 */
+@Composable
+internal fun WorkbenchFrame(activity: ComponentActivity, holder: WorkbenchEngine, modifier: Modifier) {
     val engine = holder.engine
     // 主机切换使用独立的绘制表面，同一主机的本机服务重连仍复用原视图。
     key(holder) {
@@ -404,5 +411,4 @@ private fun WorkbenchViewport(
             }
         }
     }
-    key(holder, transport, agents) { bind(holder) }
 }

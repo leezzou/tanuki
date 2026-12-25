@@ -21,6 +21,8 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   bool advanced = false;
   bool get busy => action.isNotEmpty || widget.busy;
   ChatModel get chat => widget.chat;
+  bool get needsChoice =>
+      state['requested'] != null && state['requested'] != state['active'];
 
   @override
   void initState() {
@@ -192,6 +194,28 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     return value == null ? '—' : _transferSize(value);
   }
 
+  Future<void> confirmRepair() async {
+    if (busy) return;
+    final agreed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修复基础环境？'),
+        content: const Text('检查 Ubuntu、Node.js 和开发工具，按需下载缺少的组件。保留项目和对话。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认修复'),
+          ),
+        ],
+      ),
+    );
+    if (agreed == true && mounted && !busy) await run('repair');
+  }
+
   Future<void> changeRoot() async {
     if (busy) return;
     final enable = state['rootEnabled'] != true;
@@ -269,7 +293,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                           },
                           if (engine['ms'] != null) '自检 ${engine['ms']} ms',
                         ].join(' · '),
-                  end: engine['id'] == state['active']
+                  end: engine['id'] == state['active'] && !needsChoice
                       ? Icon(
                           Icons.check_circle_rounded,
                           color: Theme.of(ctx).colorScheme.primary,
@@ -296,7 +320,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         ),
       ),
     );
-    if (!mounted || busy || choice == null || choice == state['active']) return;
+    if (!mounted || busy || choice == null) return;
+    // 手选方式失效后，点按当前可用的免 Root 方式也算一次明确确认。
+    if (choice == state['active'] && !needsChoice) return;
     if (choice == 'root') {
       await changeRoot();
     } else if (choice == 'inspect') {
@@ -383,6 +409,12 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       );
     }
     final ready = state['ready'] == true;
+    final repairable = state['repairable'] == true;
+    final repair = _HubRow(
+      Icons.build_circle_outlined,
+      '检查并修复环境',
+      busy ? null : confirmRepair,
+    );
     final stopped = state['stopped'] == true;
     final unavailable = state.containsKey('active') && state['active'] == null;
     final active = ready && !stopped && !unavailable;
@@ -394,12 +426,19 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         .where((e) => e['id'] == state['requested'])
         .firstOrNull?['label'];
     final usage = state['cpu'] as num?;
-    final status = !ready
+    final status =
+        !ready && widget.busy && widget.chat.has('preparingComponents')
+        ? '准备中'
+        : !ready && repairable
+        ? '待修复'
+        : !ready
         ? '未安装'
         : unavailable
         ? '需重新检测'
         : stopped
         ? '已停止'
+        : needsChoice
+        ? '待确认'
         : (state['count'] as int? ?? 0) > 0
         ? '运行中'
         : '已就绪';
@@ -421,9 +460,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             busy ? null : changeEngine,
             detail: [
               '运行方式',
-              if (state['requested'] != null &&
-                  state['requested'] != state['active'])
+              if (needsChoice)
                 requested == null ? '手动选择暂不可用' : '手选 $requested 暂不可用',
+              if (needsChoice && !unavailable) '点按重新选择',
               if (recommended != null)
                 state['recommendationVerified'] == false
                     ? '初步推荐 $recommended'
@@ -450,6 +489,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                 ],
               ),
             ),
+          if (!ready && repairable && !widget.busy) repair,
           if (ready && unavailable)
             _HubRow(
               Icons.speed_rounded,
@@ -627,12 +667,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                 null,
                 detail: state['overlay'] == true ? '可见' : '未检测到',
               ),
-            if (ready)
-              _HubRow(
-                Icons.build_circle_outlined,
-                '检查并修复环境',
-                busy ? null : () => run('repair'),
-              ),
+            if (ready && repairable) repair,
           ],
         ]),
       ],

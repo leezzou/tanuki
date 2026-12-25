@@ -3,7 +3,6 @@ package com.tanuki.runtime
 import android.os.Process as AndroidProcess
 import kotlinx.coroutines.*
 import java.io.File
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -90,21 +89,25 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
     @Synchronized internal fun onProbeTimeout() {
         if (protocol.abandonPendingRequest()) onRootDenied?.invoke()
     }
-    @Synchronized fun observe(line: String) {
-        when (val frame = protocol.accept(line)) {
+    fun observe(line: String) { observeFrame(line) }
+
+    @Synchronized internal fun observeFrame(line: String): SupervisorFrame? {
+        val frame = protocol.accept(line)
+        when (frame) {
             is SupervisorFrame.Owner -> {
                 // 不能获取启动时间时不建立进程组身份；下一行仍可报告本次请求被拒绝。
-                startTime = birth(frame.pid) ?: return
-                pid.set(frame.pid)
+                startTime = birth(frame.pid)
+                if (startTime != null) pid.set(frame.pid)
             }
             is SupervisorFrame.Ready -> {
-                if (onRootDenied == null || identity() == null) return
-                val stamp = birth(frame.pid)?.toLongOrNull() ?: return
-                guest = frame.pid to stamp
+                if (onRootDenied == null || identity() == null) return null
+                // 部分 Android 版本限制读取客体进程统计。就绪证据来自协议，不依赖监测权限。
+                birth(frame.pid)?.toLongOrNull()?.let { stamp -> guest = frame.pid to stamp }
             }
             SupervisorFrame.Denied -> onRootDenied?.invoke()
             null -> Unit
         }
+        return frame
     }
     suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) {
         stopping = true
@@ -190,14 +193,20 @@ class Launcher(private val manager: RuntimeManager) {
     internal suspend fun spawnSelectedAgent(
         args: List<String>, setup: AgentSetupRequest?,
         preferred: EngineLaunchMode? = null,
+        expectedGeneration: Long = backends.workspaceGeneration.value,
         report: (EngineLaunchMode) -> Unit = {}
     ): LocalAgentChild {
-        val selected = preferred?.let { backends.find(it.name) } ?: backends.current
-        if (setup?.chatBridge != true) return spawnAgent(args, setup, selected)
-        val backend = verifiedBackend(selected, backends.compatible, selected.restriction()) { selected.checkClient() }
+        if (setup?.chatBridge != true)
+            return spawnAgent(args, setup, preferred?.let { backends.find(it.name) } ?: backends.current)
+        val target = preferred?.let { SelectedLaunch(it.name, false, true, expectedGeneration) }
+            ?: backends.picker().launchTarget(expectedGeneration)
+        val selected = backends.find(target.id)
+        val backend = target.checked(selected, backends.compatible, selected.restriction(),
+            { backends.workspaceGeneration.value }) { selected.checkClient() }
         currentCoroutineContext().ensureActive()
         if (backend !== selected) log.append("${selected.title} 未通过 CLI 检查，本次使用 ${backend.title}")
         if (backend is LinuxBackend) backend.mode?.let(report)
+        target.requireCurrent(backends.workspaceGeneration.value)
         return spawnAgent(args, setup, backend)
     }
 
@@ -224,7 +233,8 @@ class Launcher(private val manager: RuntimeManager) {
         val bridge = context.assets.open("cli/mcp-session.cjs").bufferedReader().use { it.readText() }
         val args = listOf("/opt/node/bin/node","-e",bridge)
         return pipe(backend.spawn(GuestCommand(paths.root,args,paths.home,data,
-            backend.workspace.projectsRoot(), paths.engines, kind = CommandKind.CLIENT)))
+            // 与对话桥使用同一装载器和项目映射。安装、登录等维护命令仍使用兼容装载器。
+            backend.workspace.projectsRoot(), paths.engines, kind = CommandKind.BRIDGE)))
     }
 
     internal fun terminal(backend: RuntimeBackend): LocalAgentChild {
@@ -236,21 +246,21 @@ class Launcher(private val manager: RuntimeManager) {
 
     private fun pipe(child: Child): LocalAgentChild {
         return LocalAgentChild(child.process, child::stop) {
-            val registered = CountDownLatch(1)
+            val privileged = child.launchMode == null
+            val handshake = LocalPipeHandshake(privileged)
             Thread({
                 try {
-                    AgentProcess.drain(child.process.errorStream, child.launchMode == null) {
-                        child.observe(it)
-                        registered.countDown()
+                    AgentProcess.drain(child.process.errorStream, privileged) {
+                        handshake.observe(child.observeFrame(it))
                     }
                 } catch (_: java.io.IOException) {
                     // 进程退出会关闭流，适配器结果仅由调用方的 CLI 管道判定。
                 } finally {
-                    registered.countDown()
+                    handshake.end()
                 }
             }, "tanuki-agent-stderr").apply { isDaemon = true }.start()
             // 交给调用方前确认进程组归属，避免用户立即停止时只结束 PRoot 领头进程。
-            check(registered.await(3, TimeUnit.SECONDS) && child.identified) { "无法确认本机 Agent 进程身份" }
+            handshake.await({ child.identified },child::onProbeTimeout)
         }
     }
 

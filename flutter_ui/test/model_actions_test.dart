@@ -183,6 +183,7 @@ void main() {
           'hubApplyDsh',
           'hubSelectModel',
           'hubSelectCli',
+          'hubCancelCliModel',
           'hubBindAgent',
         ].contains(method)) {
           writes.add(args);
@@ -190,7 +191,7 @@ void main() {
         return null;
       },
     );
-    chat.apply({'agentScope': 'phone', ...values});
+    chat.apply({'agentScope': 'phone', 'modelTicket': 'turn-A', ...values});
     await tester.pumpWidget(DouyaApp(chat: chat));
   }
 
@@ -561,6 +562,108 @@ void main() {
     expect(writes.single, {'id': '', 'profileId': 'channel-one'});
   });
 
+  const runningCodex = {
+    'id': 'cli-live',
+    'program': 'CODEX',
+    'agent': 'Codex',
+    'cli': true,
+    'live': true,
+    'running': true,
+    'currentModel': 'local/first',
+    'currentChannelId': 'channel-one',
+    'carryRevision': 'first-revision',
+  };
+
+  testWidgets('正在回复时仅预约同一渠道的下一轮，不发送提问或改默认', (tester) async {
+    await mount(tester, runningCodex, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    expect(find.text('下一轮切换模型？'), findsOneWidget);
+    expect(find.textContaining('可见文字'), findsOneWidget);
+    await tap(tester, '确认切换');
+    expect(calls, ['hubProfiles', 'hubSelectCli']);
+    expect(writes.single, {
+      'id': 'cli-live',
+      'scope': 'phone',
+      'profileId': 'channel-one',
+      'revision': 'first-revision',
+      'model': 'local/demo',
+      'modelTicket': 'turn-A',
+      'keepConversation': true,
+    });
+    expect(find.text('local/first'), findsOneWidget);
+  });
+
+  testWidgets('排队提示允许取消，但下一轮尚未核对时不能向旧模型发送', (tester) async {
+    await mount(tester, {
+      ...runningCodex,
+      'modelSwitch': {
+        'ticket': 'queue-A',
+        'model': 'local/demo',
+        'channel': '本地渠道',
+        'keep': true,
+      },
+    });
+    expect(find.textContaining('下一轮 · 本地渠道 · local/demo'), findsOneWidget);
+    expect(find.byTooltip('停止回复'), findsOneWidget);
+    chat.apply({'running': false, 'modelTicket': 'waiting'});
+    chat.input.text = '合成草稿';
+    await tester.pump();
+    expect(await chat.tryAction('send', {'text': chat.input.text}), isFalse);
+    expect(chat.input.text, '合成草稿');
+    await tap(tester, '取消切换');
+    expect(calls, ['hubCancelCliModel']);
+    expect(writes.single, {
+      'id': 'cli-live',
+      'scope': 'phone',
+      'ticket': 'queue-A',
+    });
+    chat.apply({'modelSwitch': null, 'modelTicket': 'ready'});
+    await tester.pump();
+    expect(await chat.tryAction('send', {'text': chat.input.text}), isTrue);
+    expect(calls, ['hubCancelCliModel', 'send']);
+  });
+
+  testWidgets('确认期间同一对话结束回合或更换连接，不使用旧点击', (tester) async {
+    await mount(tester, runningCodex, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    chat.apply({'running': false, 'modelTicket': 'next-turn'});
+    await tap(tester, '确认切换');
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('同名渠道轮换密钥或不能完整带入记录时，必须确认新建空白对话', (tester) async {
+    await mount(tester, {
+      ...runningCodex,
+      'carryRevision': 'old',
+    }, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    expect(find.text('本轮结束后新建对话？'), findsOneWidget);
+    expect(find.textContaining('原对话和草稿'), findsOneWidget);
+    await tap(tester, '确认切换');
+    expect(writes.single['keepConversation'], isFalse);
+    expect(calls, ['hubProfiles', 'hubSelectCli']);
+  });
+
+  testWidgets('中断保留旧模型且不能悄悄发送，确认保留后按新票据操作', (tester) async {
+    await mount(tester, {
+      ...runningCodex,
+      'running': false,
+      'modelSwitch': {'ticket': 'paused', 'issue': '上次切换中断，请重新选择模型'},
+    });
+    expect(find.textContaining('上次切换中断'), findsOneWidget);
+    expect(await chat.tryAction('send', {'text': '不应发送'}), isFalse);
+    await tap(tester, '保留原模型');
+    expect(calls, ['hubCancelCliModel']);
+    expect(writes.single['ticket'], 'paused');
+    chat.apply({'modelSwitch': null, 'modelTicket': 'new-id'});
+    await tester.pump();
+    expect(await chat.tryAction('send', {'text': '显式发送'}), isTrue);
+    expect(calls, ['hubCancelCliModel', 'send']);
+  });
+
   testWidgets('CLI 仅显示适配的渠道，取消后不写入，确认切换传入会话和渠道 ID', (tester) async {
     await mount(tester, {
       'id': 'cli1',
@@ -580,6 +683,8 @@ void main() {
     expect(writes.single, {
       'id': 'cli1',
       'scope': 'phone',
+      'modelTicket': 'turn-A',
+      'keepConversation': false,
       'profileId': 'channel-one',
       'revision': 'first-revision',
       'model': 'local/demo',
@@ -615,6 +720,8 @@ void main() {
     expect(writes.single, {
       'id': 'cli',
       'scope': 'phone',
+      'modelTicket': 'turn-A',
+      'keepConversation': false,
       'profileId': '',
       'useDefault': true,
     });
@@ -646,6 +753,8 @@ void main() {
     expect(writes.single, {
       'id': 'cli',
       'profileId': 'deepseek-independent',
+      'modelTicket': 'turn-A',
+      'keepConversation': false,
       'revision': 'local-revision',
       'model': 'ds-coding',
       'scope': 'phone',
@@ -724,6 +833,8 @@ void main() {
     await tap(tester, '确认切换');
     expect(writes.single, {
       'id': 'agy-thread',
+      'modelTicket': 'turn-A',
+      'keepConversation': false,
       'profileId': 'deepseek-independent',
       'revision': 'local-revision',
       'scope': 'phone',
@@ -743,14 +854,14 @@ void main() {
     await tap(tester, 'local/second');
     expect(writes, isEmpty);
     await tap(tester, '确认切换');
-    expect(find.text('已切换模型'), findsOneWidget);
+    expect(find.text('正在核对模型'), findsOneWidget);
     expect(find.text('已选择，连接本机 DSH 后自动应用'), findsNothing);
     final field = find.descendant(
       of: find.byType(Composer),
       matching: find.byType(TextField),
     );
     expect(
-      tester.getBottomLeft(find.text('已切换模型')).dy,
+      tester.getBottomLeft(find.text('正在核对模型')).dy,
       lessThan(tester.getTopLeft(field).dy),
     );
     expect(field.hitTestable(), findsOneWidget);
@@ -761,11 +872,13 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
     expect(chat.input.text, '可以接着写');
-    expect(find.text('已切换模型'), findsNothing);
+    expect(find.text('正在核对模型'), findsNothing);
     expect(calls, ['hubProfiles', 'hubSavedModels', 'hubSelectCli', 'edit']);
     expect(writes.single, {
       'id': 'cli1',
       'scope': 'phone',
+      'modelTicket': 'turn-A',
+      'keepConversation': false,
       'revision': 'first-revision',
       'profileId': 'channel-one',
       'model': 'local/second',
@@ -907,6 +1020,8 @@ void main() {
       expect(writes.single, {
         'id': 'active',
         'scope': 'phone',
+        'modelTicket': 'turn-A',
+        'keepConversation': false,
         'revision': 'first-revision',
         'profileId': 'channel-one',
         'model': 'local/second',

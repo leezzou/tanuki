@@ -17,6 +17,13 @@ Douya (豆芽) chat and terminal:
   implemented against the desktop protocol. Reference project (AGPL-3.0):
   https://github.com/ccch1mneyyy/dsh-Go/tree/9a2c6fe1f1323c2e1cf013cd44e453a0ef8190f2
 
+QR Code generator library (https://www.nayuki.io/page/qr-code-generator-library)
+  Copyright (c) Project Nayuki. MIT.
+  The separate desktop helper scripts/douya-ssh.mjs includes the QR encoder
+  from https://www.nayuki.io/res/qr-code-generator-library/qrcodegen.js
+  with trailing whitespace normalized. The full notice and license are in the
+  helper. The encoder is not part of the Android APK.
+
 Magpie v0.1.7100 (https://github.com/yetone/magpie/tree/v0.1.7100)
   Copyright (c) 2026 yetone. MIT.
   Mobile adaptations of internal/gui/assets/app.css, app.js and

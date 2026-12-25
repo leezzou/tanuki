@@ -147,6 +147,31 @@ class LocalAgentLeasesTest {
         f.runtime.cancel()
     }
 
+    @Test fun cancellingWaitingOwnerDoesNotNeedASecondLineToReap() = runBlocking {
+        val f = Fixture()
+        val process = FakeProcess()
+        val entered = CompletableDeferred<Unit>()
+        val never = CountDownLatch(1)
+        val request = launch {
+            f.registry.open({}) {
+                process.child {
+                    entered.complete(Unit)
+                    check(never.await(12, TimeUnit.SECONDS))
+                }
+            }
+        }
+        try {
+            withTimeout(2000) { entered.await() }
+            withTimeout(2000) { request.cancelAndJoin() }
+            f.awaitCount(0)
+            assertEquals(1,process.stops.get())
+            assertFalse(process.isAlive)
+        } finally {
+            never.countDown()
+            f.runtime.cancel()
+        }
+    }
+
     @Test fun naturalExitReleasesEvenBeforeProtocolReaderCloses() = runBlocking {
         val f = Fixture()
         val process = FakeProcess()

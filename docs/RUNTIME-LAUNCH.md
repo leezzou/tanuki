@@ -24,7 +24,7 @@
 
 | 方式 | 启动路径 | 可用条件 |
 | --- | --- | --- |
-| PRoot | 原生 supervisor → PRoot → 客体 env → Node.js | 兼容与自动回退路径。安装、维护、安全模式、自动恢复、还原后的首次核验、CLI 安装检查与交互登录都使用它 |
+| PRoot | 原生 supervisor → PRoot → 客体 env → Node.js | 兼容与自动回退路径。基础安装、维护、安全模式、还原后的首次核验、CLI 安装检查与交互登录使用它 |
 | tawcroot | supervisor → 静态 ARM64 tawcroot → 客体 env → Node.js | 默认方式，要求 Android 10 及以上，内核、系统策略和客体组件须通过实机自检 |
 | Direct | supervisor → Android 兼容的 glibc 加载器 → Node.js + Direct 适配层 | 主进程直接运行，外部命令与终端由 PRoot 运行 |
 
@@ -36,7 +36,7 @@
 
 1. `EngineLaunchPreferences` 记录选择及是否由用户手动指定。安装前优先尝试 tawcroot。未手动指定时，安装后选择通过检查且实测最快的运行方式。相差一成内按注册顺序选择。系统、镜像、应用或 Node 版本变化后不复用旧耗时。
 2. `Launcher.probeEngine` 用所选路径启动固定 Node.js 自检，核对工作目录、数据目录、组件与受控手机文件工具入口，并运行一次 `/bin/sh` 子进程。DSH 还会在数据卷的独立空目录里提交一份临时记录，检查同名冲突时两份内容都保持不变，随后清理。12 秒超时。自检不启动 DSH、不连接模型。
-3. 自检通过后使用同一方式启动本机 DSH，仍要求官方就绪信息和本机 HTTP 检查通过。首次发布端点前失败且该次启动仍有效时，先停止旧进程、等输出收集结束，再检查一次代次和端点，最多改用一次 PRoot。用户停止、启动被取代、旧进程清理失败或已发布端点时不自动重放。
+3. 自检通过后使用同一方式启动本机 DSH，仍要求官方就绪信息和本机 HTTP 检查通过。首次发布端点前失败且该次启动仍有效时，先停止旧进程、等输出收集结束，再检查一次代次和端点，仅自动选择免 Root 时最多改用一次 PRoot。用户停止、启动被取代、旧进程清理失败或已发布端点时不自动重放。
 4. 回退不重写偏好。设备长期不兼容时，将偏好改回 PRoot 可省去下次探测。自检只覆盖启动依赖，个别插件或系统调用仍可能在运行时失败。
 
 首次解包 Ubuntu 或恢复未完成的基础安装要求至少 1.5 GiB 空间。复用已核验的 Ubuntu 时检查版本标记和 64 MiB 工作区保留空间。新下载与安装的组件仍执行自己的容量校验。
@@ -53,7 +53,7 @@ Gradle 任务 buildSessionRuntime 用 NDK Clang 构建独立的 Node-API 模块�
 
 ## 本机官方 CLI
 
-[Launcher.spawnSelectedAgent](../app/src/main/kotlin/com/tanuki/runtime/Launcher.kt) 按运行环境选择聊天桥。独立终端按当前后端的终端能力启动。tawcroot 和 Direct 先以 CLI 的独立数据目录核对工作区、子进程和环境隔离，探测失败时在传入用户内容之前改用 PRoot。Direct 直接运行 Node.js 桥，外部的官方程序由其子进程适配层运行。安装、登录与维护仍用 PRoot。已经交给程序的消息不自动重发。
+[Launcher.spawnSelectedAgent](../app/src/main/kotlin/com/tanuki/runtime/Launcher.kt) 使用选定的后端启动聊天桥。只有自动选择的免 Root 方式在自检失败时，才允许在发送用户内容前换用 PRoot。指定的方式失效时，用户可在「设置 → 运行环境」重新选择。Direct 直接运行 Node.js 桥，外部 Linux 命令与 PTY 仍可由 PRoot 执行。安装检查、专用登录终端以及基础维护使用后端声明的兼容能力。本机终端和 MCP 不读取 DSH 安装目录。
 
 `RuntimeManager.openLocalAgent` 只接受 `AgentProgram` 中的完整固定参数列表。可在「选择 Agent」中安装八款官方 CLI，或自行在 Ubuntu 的 PATH 中准备命令。程序通过原始 stdin/stdout 管道交换消息，不经过 shell。工作目录为 `/workspaces`，复用用户 HOME，另用独立的 `/dsh-data`，不挂载浏览器或手机文件工具。适配器仍可访问工作区与同一 HOME，仅安装可信软件。
 

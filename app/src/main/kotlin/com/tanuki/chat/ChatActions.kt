@@ -36,6 +36,7 @@ internal class VoiceBinding(
         emit(frame)
     }
     private var target: String? = null
+    private var voiceConnection: String? = null
     private fun selected() = agents.current?.id ?: dsh.state.value.selectedId
 
     private val direct = RealtimeCall(activity, scope, agents, ::selected, emit)
@@ -50,6 +51,7 @@ internal class VoiceBinding(
         check(activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         val pick = option?.let { check(!agents.remote); RealtimeSelection.read(it) }
         target = checkNotNull(selected())
+        voiceConnection = agents.current?.connection
         realtime = pick
         permissionPending = true
         if (pick != null) emit(realtimeFrame("starting"))
@@ -78,7 +80,7 @@ internal class VoiceBinding(
         if (!approved || !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
         approved = false
         val session = target ?: return
-        if (session != selected()) return hangup()
+        if (session != selected() || voiceConnection != agents.current?.connection) return hangup()
         val pick = realtime
         if (pick != null) direct.start(session, pick) else speech.start()
     }
@@ -86,6 +88,7 @@ internal class VoiceBinding(
     fun pause() { if (direct.active) hangup() }
     fun hangup() {
         target = null
+        voiceConnection = null
         approved = false
         realtime = null
         direct.hangup()
@@ -105,7 +108,10 @@ internal class VoiceBinding(
         val id = target ?: return
         if (id != selected()) return hangup()
         val agent = agents.current
-        fun sameTarget() = selected() == id && target == id && agents.current === agent
+        // 相同会话内也可能更换 CLI 连接，上一模型的语音识别结果不得进入新一轮。
+        if (voiceConnection != agent?.connection || agent?.models?.blocked == true) return hangup()
+        fun sameTarget() = selected() == id && target == id && agents.current === agent &&
+            voiceConnection == agent?.connection
         replies.start(response, { speech.fail(response, "上一轮尚未停止，本句未发送，请检查对话") }) {
             if (!sameTarget() || speech.responseId != response) return@start
             try {
@@ -302,8 +308,10 @@ internal class ChatActions(
                     require(agent != null && !agents.remote)
                     agent.effortFor(str("effortMarker"), str("reasoningEffort"))
                 } else null
-                if (agent != null) agents.send(agent, text, effort = effort)
-                else {
+                if (agent != null) {
+                    if (!agents.remote) agent.models.checkSend(str("modelTicket"))
+                    agents.send(agent, text, effort = effort)
+                } else {
                     require(online && id.isNotEmpty() && composer.state.value.sessionId == id)
                     val ids = requireNotNull(call.argument<List<*>>("attachmentIds"))
                     check(ids == composer.state.value.attachments.map { it.id })

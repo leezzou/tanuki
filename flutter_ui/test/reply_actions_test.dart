@@ -26,6 +26,27 @@ void main() {
     await tester.pumpWidget(DouyaApp(chat: chat));
   }
 
+  testWidgets('浏览器操作后助手退出仍显示具体问题，继续对话只重连原会话', (tester) async {
+    await mount(tester);
+    const problem = '浏览器已接收打开指令。随后 DeepSeek（403）模型请求被拒绝，请检查该渠道的调用权限';
+    chat.apply({
+      'cli': true,
+      'live': false,
+      'loading': false,
+      'error': problem,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text(problem), findsOneWidget);
+    expect(find.text('另开会话'), findsNothing);
+    calls.clear();
+    await tester.tap(find.text('继续对话'));
+    await tester.pumpAndSettle();
+    expect(calls.map((entry) => entry.$1), ['refresh']);
+    expect(chat.input.text, '我自己的问题');
+    expect(chat.text('id'), 'one');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('引用保留原有文字和选区，撤销恢复草稿，不会发送', (tester) async {
     await mount(tester);
     chat.input.selection = const TextSelection(baseOffset: 1, extentOffset: 3);
@@ -141,6 +162,30 @@ void main() {
     expect(find.textContaining('已中断'), findsOneWidget);
     expect(find.text('这段没有说完'), findsOneWidget);
   });
+
+  for (final option in ['重新回答', '从这里继续']) {
+    testWidgets('同一会话更换模型后不执行旧的$option确认', (tester) async {
+      await mount(tester);
+      chat.apply({
+        'cli': true,
+        'live': true,
+        'program': 'CODEX',
+        'agent': 'Codex',
+        'modelTicket': 'old',
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('回答操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(option));
+      await tester.pumpAndSettle();
+      chat.apply({'modelTicket': 'new'});
+      await tester.pump();
+      await tester.tap(find.text(option == '重新回答' ? '重新发送' : '新建分支'));
+      await tester.pumpAndSettle();
+      expect(calls, isEmpty);
+      expect(chat.input.text, '我自己的问题');
+    });
+  }
 
   testWidgets('重答按序号确认，保留草稿且不把回答发回 Android', (tester) async {
     await mount(tester);

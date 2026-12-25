@@ -34,6 +34,7 @@ class CliSessionTest {
             }
         }
         val cli = CliSession(program, this, remote, authorize, tools, verify) { events.trySend(it) }
+        fun finishOutput() = writer.close()
         fun send(frame: String) {
             writer.write((frame + "\n").toByteArray())
             writer.flush()
@@ -97,25 +98,81 @@ class CliSessionTest {
                 h.client.receive()
                 h.send("""{"type":"ready"}""")
                 h.events.receive()
-                for (code in listOf(403,402,422,504,429,999)) {
+                for (code in listOf(403, 998, 997, 402, 422, 504, 429, 999)) {
                     h.cli.prompt("合成回归")
                     h.client.receive()
                     h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
                     h.client.receive()
                     assertEquals("authorized",h.events.receive()["type"])
-                    if (code == 403) {
+                    val opened = code in listOf(403, 998, 997)
+                    if (opened) {
                         h.send("""{"type":"device","request":"11111111-1111-1111-1111-111111111111","tool":"browser_action","method":"navigate","params":{"url":"https://example.invalid"}}""")
                         assertTrue(h.client.receive().getBoolean("last"))
                     }
-                    h.send("""{"type":"error","reason":"modelRequest","status":$code,"message":"private","provider":"private"}""")
+                    if (code == 997) h.send("""{"type":"error","message":"private"}""")
+                    else h.send("""{"type":"error","reason":"modelRequest","status":$code,"message":"private","provider":"private"}""")
                     val event = h.events.receive()
                     val message = event["message"].toString()
                     assertFalse(message.contains("private"))
-                    assertEquals(code == 403, "浏览器" in message)
-                    assertEquals(code != 999, "DeepSeek" in message && code.toString() in message)
-                    assertEquals(if (code == 999) "" else "modelRequest", event["reason"])
+                    assertEquals(opened, "浏览器" in message)
+                    assertEquals(code < 997, "DeepSeek" in message && code.toString() in message)
+                    assertEquals(if (code >= 997) "" else "modelRequest", event["reason"])
+                    if (code in 997..998) {
+                        assertTrue("回复" in message && "重复" in message)
+                        assertTrue(listOf("登录", "网络", "403", "DeepSeek").none { it in message })
+                    }
                     assertTrue(h.events.tryReceive().isFailure)
                 }
+            } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
+    }
+
+    @Test fun eofRetainsAnAcknowledgedOpenOnlyForThisTask() = runBlocking {
+        withTimeout(5_000) {
+            for (accepted in listOf(true, false)) {
+                val tools = object : DeviceTools {
+                    override fun names() = setOf("browser_action")
+                    override suspend fun invoke(name: String, method: String, params: JSONObject, active: () -> Boolean) =
+                        JSONObject().put("ok", accepted && active())
+                }
+                val h = Harness(false, AgentProgram.CLAUDE, tools)
+                val worker = async(Dispatchers.IO) { runCatching { h.cli.run(JSONObject()) }.exceptionOrNull() }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("打开页面")
+                    h.client.receive()
+                    h.send("""{"type":"device","request":"11111111-1111-1111-1111-111111111111","tool":"browser_action","method":"new_tab","params":{"url":"https://example.invalid"}}""")
+                    assertTrue(h.client.receive().getBoolean("last"))
+                    h.finishOutput()
+                    val error = worker.await()
+                    assertNotNull(error)
+                    val message = error?.message.orEmpty()
+                    assertEquals(accepted, "浏览器已接收" in message)
+                    assertFalse("登录" in message)
+                } finally { h.cli.close(); worker.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test fun planDenialDoesNotAssumeTheModelSawTheRequest() = runBlocking {
+        withTimeout(5_000) {
+            val h = Harness(false) { JSONObject().put("provider","plan") }
+            val worker = launch(Dispatchers.IO) { runCatching { h.cli.run(JSONObject().put("managed", true)) } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                h.cli.prompt("合成拒绝")
+                h.client.receive()
+                h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                h.client.receive()
+                h.send("""{"type":"modelStarted"}""")
+                assertEquals("authorized",h.events.receive()["type"])
+                h.send("""{"type":"error","reason":"modelRequest","status":403}""")
+                val message = h.events.receive()["message"].toString()
+                assertTrue(message, "ChatGPT（403）账号授权或模型请求被拒绝" in message)
             } finally { h.cli.close(); worker.cancelAndJoin() }
         }
     }
@@ -159,6 +216,12 @@ class CliSessionTest {
                     val event=h.events.receive()
                     assertEquals("",event["reason"])
                     assertFalse("403" in event.toString() || "private" in event.toString())
+                    h.cli.prompt("模拟断流")
+                    h.client.receive()
+                    h.send("""{"type":"error","reason":"modelIncomplete","cause":"permission_error","message":"private"}""")
+                    val interrupted = h.events.receive()
+                    assertEquals("",interrupted["reason"])
+                    assertFalse("调用权限" in interrupted.toString() || "private" in interrupted.toString())
                 } finally { h.cli.close(); worker.cancelAndJoin() }
             }
         }
@@ -655,5 +718,35 @@ class CliSessionTest {
             assertTrue(error is IllegalArgumentException)
             assertTrue(h.client.tryReceive().isFailure)
         } finally { h.cli.close() }
+    }
+
+    @Test fun partialModelReplyKeepsVisibleTextWithoutAnInventedHttpCode() = runBlocking {
+        withTimeout(5_000) {
+            val h = Harness(false, AgentProgram.CLAUDE) { JSONObject().put("provider","deepseek-login") }
+            val worker = launch(Dispatchers.IO) { runCatching { h.cli.run(JSONObject().put("managed",true)) } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                for (cause in listOf("permission_error","refusal","pause_turn","stream","max_tokens","toolReference","localChannel","private")) {
+                    h.cli.prompt("合成回归")
+                    h.client.receive()
+                    h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                    h.client.receive()
+                    assertEquals("authorized",h.events.receive()["type"])
+                    h.send("""{"type":"text","text":"已收到正文"}""")
+                    assertEquals("已收到正文",h.events.receive()["text"])
+                    h.send("""{"type":"error","reason":"modelIncomplete","cause":"$cause","status":403,"message":"private"}""")
+                    val event = h.events.receive()
+                    assertEquals("error",event["type"])
+                    assertEquals(if (cause == "private") "" else "modelIncomplete",event["reason"])
+                    val message = event["message"].toString()
+                    assertFalse("private" in message || "403" in message || "502" in message)
+                    assertTrue("未完成" in message)
+                    if (cause == "localChannel") assertTrue("本机" in message && "DeepSeek" !in message)
+                    if (cause !in setOf("private","toolReference","localChannel")) assertTrue("DeepSeek" in message)
+                }
+            } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
     }
 }

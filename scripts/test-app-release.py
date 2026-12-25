@@ -3,6 +3,7 @@
 import hashlib
 import contextlib
 import io
+import json
 import zipfile
 import importlib.util
 from pathlib import Path
@@ -99,7 +100,8 @@ class AppReleaseTests(unittest.TestCase):
             with release.verified_copy(self.apk, checksum):
                 self.fail("不应读取超出发布上限的文件")
 
-    def run_preparation(self, *, verified=True, metadata=None, replace_original=False, automatic=False):
+    def run_preparation(self, *, verified=True, metadata=None, replace_original=False, automatic=False,
+                        include_ssh_helper=False, archived_helper=None):
         original = self.apk.read_bytes()
         root = self.apk.parent
         calls = []
@@ -107,6 +109,8 @@ class AppReleaseTests(unittest.TestCase):
         arguments = ["prepare-app-release.py", "--version", "0.1.1", "--version-code", "2", "--channel", "workspacecheck"]
         if verified:
             arguments += ["--verified-apk", str(self.apk), "--verified-apk-sha256", hashlib.sha256(original).hexdigest()]
+        if include_ssh_helper:
+            arguments += ["--include-ssh-helper"]
         if automatic:
             arguments += ["--source-commit", "c" * 40, "--merge-base", "a" * 40]
 
@@ -130,10 +134,13 @@ class AppReleaseTests(unittest.TestCase):
                 target.write_bytes(original)
             if label == "打包原生对应源码":
                 target = root / "artifacts/sources/native/Tanuki-native-corresponding-sources.tar.gz"
-                target.parent.mkdir(parents=True)
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(b"synthetic-native-source")
             if label == "打包本次完整源码":
-                (root / "artifacts/sources/Tanuki-0.1.1-source.zip").write_bytes(b"synthetic-public-source")
+                with zipfile.ZipFile(root / "artifacts/sources/Tanuki-0.1.1-source.zip", "w") as archive:
+                    archive.writestr("Tanuki-0.1.1/fixture.txt", b"synthetic-public-source")
+                    if archived_helper is not None:
+                        archive.writestr("Tanuki-0.1.1/scripts/douya-ssh.mjs", archived_helper)
             return ""
 
         def inspect(apk, sdk):
@@ -166,8 +173,86 @@ class AppReleaseTests(unittest.TestCase):
         checksums = (bundle / "RELEASE-SHA256SUMS").read_text()
         self.assertIn(hashlib.sha256(expected).hexdigest(), checksums)
 
+    def helper(self):
+        directory = self.apk.parent / "scripts"
+        directory.mkdir(exist_ok=True)
+        script = directory / "douya-ssh.mjs"
+        script.write_bytes(b"// synthetic offline SSH helper\n")
+        return script
+
+    def test_requested_ssh_helper_is_a_separate_verified_attachment_only(self):
+        helper = self.helper()
+        for pinned in (False, True):
+            with self.subTest(merge_base=pinned):
+                bundle, _, _, _ = self.run_preparation(automatic=pinned, include_ssh_helper=True,
+                                                       archived_helper=helper.read_bytes())
+                self.assertEqual(7, len(list(bundle.iterdir())))
+                self.assertEqual(helper.read_bytes(), (bundle / helper.name).read_bytes())
+                sums = (bundle / "RELEASE-SHA256SUMS").read_text().splitlines()
+                self.assertCountEqual(sums, [f"{release.digest(p)}  {p.name}" for p in bundle.iterdir()
+                                             if p.name != "RELEASE-SHA256SUMS"])
+                document = json.loads((bundle / "app-update.json").read_text())
+                self.assertEqual(["Tanuki-0.1.1-workspacecheck-arm64-release.apk"],
+                                 [item["assetName"] for item in document["packages"]])
+
+    def test_ssh_helper_defaults_to_existing_six_even_if_in_the_source_tree(self):
+        helper = self.helper()
+        bundle, _, _, _ = self.run_preparation(automatic=True, archived_helper=helper.read_bytes())
+        self.assertEqual(6, len(list(bundle.iterdir())))
+        self.assertFalse((bundle / helper.name).exists())
+        self.assertNotIn(helper.name, (bundle / "RELEASE-SHA256SUMS").read_text())
+
+    def test_missing_empty_or_linked_ssh_helper_stops_explicit_request(self):
+        with self.assertRaisesRegex(ValueError, "douya-ssh"):
+            self.run_preparation(include_ssh_helper=True)
+        helper = self.helper()
+        helper.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "douya-ssh"):
+            self.run_preparation(include_ssh_helper=True, archived_helper=b"")
+        helper.unlink()
+        helper.symlink_to(self.apk)
+        with self.assertRaisesRegex(ValueError, "douya-ssh"):
+            self.run_preparation(include_ssh_helper=True, archived_helper=self.apk.read_bytes())
+
+    def test_ssh_helper_must_match_the_packed_source(self):
+        helper = self.helper()
+        bundle = self.apk.parent / "artifacts/releases/0.1.1"
+        for content in (None, b"short", b"X" * helper.stat().st_size):
+            with self.subTest(archived=content), self.assertRaisesRegex(ValueError, "douya-ssh"):
+                self.run_preparation(include_ssh_helper=True, archived_helper=content)
+            self.assertFalse((bundle / helper.name).exists())
+            self.assertFalse((bundle / "RELEASE-SHA256SUMS").exists())
+
+    def test_corrupt_ssh_helper_copy_is_not_published(self):
+        helper = self.helper()
+        write = Path.write_bytes
+
+        def corrupt(path, data):
+            return write(path, data + b"changed" if path.name == helper.name else data)
+
+        with mock.patch.object(Path, "write_bytes", corrupt), self.assertRaisesRegex(ValueError, "校验失败"):
+            self.run_preparation(include_ssh_helper=True, archived_helper=helper.read_bytes())
+        bundle = self.apk.parent / "artifacts/releases/0.1.1"
+        self.assertFalse((bundle / helper.name).exists())
+        self.assertFalse((bundle / "RELEASE-SHA256SUMS").exists())
+
+    def test_ssh_helper_cannot_follow_output_link_or_survive_as_an_unlisted_asset(self):
+        helper = self.helper()
+        bundle = self.apk.parent / "artifacts/releases/0.1.1"
+        bundle.mkdir(parents=True)
+        target = bundle / helper.name
+        target.symlink_to(self.apk)
+        original = self.apk.read_bytes()
+        with self.assertRaisesRegex(ValueError, "douya-ssh"):
+            self.run_preparation(include_ssh_helper=True, archived_helper=helper.read_bytes())
+        self.assertEqual(original, self.apk.read_bytes())
+        target.unlink()
+        target.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "douya-ssh"):
+            self.run_preparation()
+        self.assertEqual(b"keep", target.read_bytes())
+
     def test_automatic_mode_binds_source_and_checks_pr_handoff_without_shared_restamp(self):
-        import json
         bundle, _, calls, _ = self.run_preparation(automatic=True)
         manifest = json.loads((bundle / "app-update.json").read_text())
         self.assertEqual("c" * 40, manifest["sourceCommit"])

@@ -409,6 +409,14 @@ class Composer extends StatelessWidget {
     final attachments = chat.rows('attachments');
     final hasText = chat.input.text.trim().isNotEmpty || attachments.isNotEmpty;
     final busy = chat.has('running');
+    final change = chat.modelSwitch;
+    final issue = change?['issue'] as String? ?? '';
+    final target = change?['model'] as String? ?? '';
+    final channel = change?['channel'] as String? ?? '';
+    final destination = [
+      if (channel.isNotEmpty) channel,
+      target.isEmpty ? 'CLI 自带设置' : _modelLabel(target),
+    ].join(' · ');
     final waiting = chat.waitingToSend;
     final locked =
         waiting ||
@@ -480,6 +488,21 @@ class Composer extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (change != null)
+            _Notice(
+              message: issue.isNotEmpty
+                  ? issue
+                  : '${!busy
+                        ? '正在核对'
+                        : change['keep'] == true
+                        ? '下一轮'
+                        : '本轮结束后新建'} · $destination',
+              label: issue.isEmpty ? '取消切换' : '保留原模型',
+              onTap: () => chat.action('hubCancelCliModel', {
+                'scope': chat.text('agentScope'),
+                'ticket': change['ticket'],
+              }),
+            ),
           if (!cli &&
               chat.text('currentPermission') == 'danger-full-access' &&
               (chat.history.isNotEmpty ||

@@ -1,7 +1,7 @@
 // 仅用于 DesktopGatewayInteropTest。显式指向 DSH Go runtime/agent-host 目录，动态载入未改动的网关。
 // 来源 https://github.com/ccch1mneyyy/dsh-Go，AGPL-3.0-only。项目不分发其服务端代码。
 // 网关和两种合成服务仅监听回环，不开启广播或中继，不安装、启动真实 DSH，不读取任何账号。
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -10,16 +10,19 @@ import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
+const { createAgentRoutes } = await import(pathToFileURL(join(process.argv[2], 'lib/agents/routes.js')));
 const { Gateway } = await import(pathToFileURL(join(process.argv[2], 'lib/gateway/gateway.js')));
 const root = await mkdtemp(join(tmpdir(), 'douya-desktop-'));
 const host = '127.0.0.1';
 const token = randomBytes(32).toString('base64url');
 const launch = randomBytes(32).toString('base64url');
-const seen = { starts: 0, sent: 0, cancelled: 0, answers: 0, uploads: 0, unexpected: 0 };
+const seen = { attached: 0, viewed: 0, opened: 0, ended: 0, submitted: 0, fast: 0, full: 0, starts: 0, sent: 0, cancelled: 0, answers: 0, uploads: 0, unexpected: 0 };
 const cookies = new Map();
 const answerOwner = 'fixture-client-1';
 let rejectNext = false;
 let absent = false;
+let holdNext = false;
+let largeNext = false;
 const json = (res, value, status = 200) => {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(value));
@@ -113,12 +116,127 @@ dsh.on('upgrade', (req, socket) => {
 });
 dsh.listen(0,host);
 await once(dsh,'listening');
+let scenario = 'ok';
+let task;
+const live = () => ({
+  sessionId:task.sessionId, key:task.key, instanceId: scenario==='changed' ? randomUUID() : task.instanceId,
+  backendId:'codex', cwd:scenario==='moved'?'/other':'/fixture', activeTurn:task.activeTurn,
+  status:task.activeTurn?'running':'idle', clients:task.clients+(scenario==='another'?1:0),
+});
+const receipts = () => scenario==='foreign' ? [...task.receipts, {
+  type:'input.delivery',clientMessageId:randomUUID(),placement:'turn',state:'accepted',result:{accepted:true}
+}] : task.receipts;
+// 上游的真实升级和命令分发逻辑调用这个空白合成 Hub，无 CLI、账号、持久偏好或模型。
+const hub = {
+  start(opts) {
+    if (opts.backendId !== 'codex' || opts.target.kind !== 'create' ||
+        opts.target.cwd !== '/fixture' || opts.mode != null) {
+      ++seen.unexpected;
+      throw Error('fixture');
+    }
+    ++seen.opened;
+    const sessionId = randomUUID();
+    task = { sessionId, instanceId: randomUUID(), key: 'codex/' + sessionId, clients:0,
+      receipts:[],events:[],activeTurn:null };
+    return task.key;
+  },
+  view(key) {
+    if (!task || task.key !== key) throw Error('fixture');
+    ++seen.viewed;
+    return { ...live(),feed:'fixture',submissions:receipts(),capabilities:this.capabilities(key) };
+  },
+  prepareAttachment(key) {
+    if (!task || task.key !== key) throw Error('fixture');
+    const current=task;
+    return listener => {
+      if(current!==task) throw Error('fixture');
+      ++seen.attached;
+      const events = scenario==='history' ? [{ type:'user.message',text:'private' }] :
+        scenario==='reset' ? [...task.events,{type:'session.reset'}] : task.events;
+      const view = { ...live(),events,submissions:receipts(),capabilities:this.capabilities(key),
+        detach() { --current.clients; } };
+      ++task.clients;
+      task.push = listener;
+      return view;
+    };
+  },
+  capabilities(key) {
+    if (!task || key !== task.key) throw Error('fixture');
+    const current = scenario === 'unsafe' ? 'auto' : 'read-only';
+    return { permissions: true, modes: scenario === 'unset' ? {} : { current }, models: { current:'test' } };
+  },
+  submit(key, input, placement) {
+    if (key !== task.key || placement !== 'turn' || input.text !== 'hello') throw Error('fixture');
+    ++seen.submitted;
+    const id = input.clientMessageId;
+    const turn=task.receipts.length+1;
+    const activeTurn = { turn,turnToken:turn };
+    task.receipts.push({type:'input.delivery',clientMessageId:id,placement,state:'accepted',result:{accepted:true}});
+    const one = (activeTurn,events) => {
+      task.activeTurn = activeTurn;
+      task.events.push(...events.filter(event=>event.type!=='assistant.delta'));
+      task.push({ op:'events',key,instanceId:task.instanceId,activeTurn,events });
+    };
+    one(activeTurn,[{type:'turn.start',turn,origin:'user',userMessageId:id},
+        {type:'user.message',turn,source:'user',id,text:input.text}]);
+    one(activeTurn,[{type:'assistant.delta',attemptId:'a',delta:{kind:'text',text:'partial'}}]);
+    if (scenario !== 'working') one(null,[
+      {type:'assistant.message',canonical:true,attemptId:'a',turn,blocks:[
+        { type:'reasoning',text:'private' },{ type:'text',text:'answer' }]},
+      { type:'turn.end',turn,reason:{kind:'completed'} }
+    ]);
+    return { accepted:true };
+  },
+  async close(key) {
+    if (!task || key !== task.key) throw Error('fixture');
+    ++seen.ended;
+    task = undefined;
+    // 上游先移出活动列表，再等待实例回收。模拟回执跨过一次轮询的情况。
+    if (scenario === 'slow-close') await new Promise(resolve => setTimeout(resolve, 9200));
+  }
+};
+const routes = createAgentRoutes({ getHub: () => hub });
 const agents = createServer(async (req,res) => {
+  if (req.method === 'GET') {
+    const route = new URL(req.url,'http://127.0.0.1');
+    const query = route.searchParams;
+    const mode = query.get('mode');
+    if (route.pathname !== '/dsh-go/v1/agent-backends' || req.headers.cookie !== 'dsh-go-agents-auth=' + token ||
+        !['fast','full'].includes(mode) || query.get('lang') !== 'zh' || query.get('wsl') !== '0' ||
+        (query.get('only') !== JSON.stringify(['codex','claude']) &&
+         query.get('only') !== JSON.stringify(['codex'])) ||
+        query.get('refresh') !== (mode === 'full' ? '1' : null) || query.size !== (mode === 'full' ? 5 : 4))
+      return invalid(res);
+    ++seen[mode];
+    if (holdNext) { holdNext = false; return; }
+    if (largeNext) {
+      largeNext = false;
+      // 超过上限时在响应头阶段就应拒绝，无需等待读取整个正文。
+      res.writeHead(200, { 'Content-Length': 524289 });
+      return res.flushHeaders();
+    }
+    // 上游 only 限定检测集合，仍会带回其他后端和已有任务。手机只应消费白名单字段。
+    return json(res, { v: 1, backends: [
+      { id: 'codex', kind: 'native', installed: mode === 'full', auth: 'ok', cliFound: true,
+        status: mode === 'full' ? 'ready' : 'checking', version: '0.177.4' },
+      { id: 'claude', kind: 'native', installed: false, cliFound: true, status: 'needs-component',
+        install: { kind: 'claude-sdk' } },
+      { id: 'acp:agy', kind: 'acp', installed: true },
+    ], live: scenario === 'existing' || query.get('only') !== JSON.stringify(['codex'])
+      ? [{ key: 'fixture-private-session' }] : task ? [live()] : [] });
+  }
   if (req.url !== '/dsh-go/v1/dsh' || req.headers.cookie !== 'dsh-go-agents-auth=' + token ||
       req.method !== 'POST' || (await body(req)).action !== 'start') return invalid(res);
   ++seen.starts;
   if (absent) return json(res, {error:{code:'not-installed'}},409);
   json(res, { v: 1, installed: true, running: true, port: dsh.address().port, token: launch });
+});
+agents.on('upgrade', (req,socket,head) => {
+  if (req.url !== '/dsh-go/v1/agent-backends/channel' || req.headers.cookie !== 'dsh-go-agents-auth=' + token) {
+    ++seen.unexpected;
+    return socket.destroy();
+  }
+  routes.upgrade(req,socket,head);
 });
 agents.listen(0,host);
 await once(agents,'listening');
@@ -141,10 +259,16 @@ try {
       if (op === 'remove') for (const {id} of gateway.state().devices) gateway.remove(id);
       if (op === 'drop') rejectNext = true;
       if (op === 'absent') absent = true;
-      reply({ ...seen, devices: gateway.state().devices.length });
+      if (op === 'hold') holdNext = true;
+      if (op === 'large') largeNext = true;
+      // history 返回的是独立的“已有任务”反例，之后的测试不能沿用它。
+      if (scenario==='history' && op==='unsafe') task=undefined;
+      if (['slow-close','existing','working','unsafe','unset','history','ok','moved','changed','another','foreign','reset'].includes(op)) scenario = op;
+      reply({ ...seen, devices: gateway.state().devices.length, clients:task?.clients ?? 0 });
     }
   }
 } finally {
+  routes.dispose();
   gateway.close();
   dsh.closeAllConnections();
   agents.closeAllConnections();

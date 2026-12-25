@@ -49,7 +49,7 @@ private class PairFlow(first: PairCode) {
 
 /** 所有电脑码共用一条本地识别路径，只在独立确认页同意后才访问网络。 */
 @Composable
-internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onAddress: () -> Unit) {
+internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onAddress: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val hosts = remember(context) { PairedHosts(context) }
@@ -92,12 +92,12 @@ internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onA
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(entry.name, style = MaterialTheme.typography.bodyLarge)
-                            Text(if (entry.expired) "授权已过期，请重新扫码" else entry.detail,
+                            Text(entry.summary,
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         TextButton(onClick = { pending = entry }, enabled = idle) { Text("忘记") }
                         FilledTonalButton(onClick = { connect(entry.id) }, enabled = idle && !entry.expired) {
-                            Text(if (entry.desktop) "打开 DSH" else "连接")
+                            Text("连接")
                         }
                     }
                 }
@@ -106,9 +106,9 @@ internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onA
     }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp)) {
-            ActionRow("输入电脑地址", "电脑已开启 SSH，粘贴登录命令或填写地址", enabled = idle, glyph = TanukiGlyph.Terminal, onClick = onAddress)
+            ActionRow("输入电脑地址", "电脑已开启 SSH，粘贴登录命令或填写地址", enabled = idle, glyph = TanukiGlyph.Terminal, onClick = { onAddress("") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("扫码连接电脑", "DSH Go 电脑版 → 设备 → 连接手机", enabled = idle, glyph = TanukiGlyph.Scan,
+            ActionRow("扫码连接电脑", "局域网 SSH、DSH Go 电脑版或远程配对码", enabled = idle, glyph = TanukiGlyph.Scan,
                 onClick = { failure = null; scanning = true })
         }
     }
@@ -116,12 +116,19 @@ internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onA
         Text(message, color = MaterialTheme.colorScheme.error)
         TextButton(onClick = { failure = null; reload++ }) { Text("刷新") }
     }
-    if (scanning) ComputerScanner(onCancel = { scanning = false }) { text ->
+    if (scanning) ComputerScanner(
+        onCancel = { scanning = false },
+        onAddress = {
+            if (accept && scanning) onAddress("")
+            scanning = false
+        }
+    ) { text ->
         pairRequire(accept && scanning, "请先完成当前连接")
         when (val target = readComputerCode(text)) {
             is ComputerCode.Desktop -> link = target.link
             is ComputerCode.Remote -> flow = PairFlow(target.code)
             is ComputerCode.Ssh -> onSshRelay(target.link)
+            is ComputerCode.DirectSsh -> onAddress(target.link)
         }
         scanning = false
     }
@@ -140,7 +147,7 @@ internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onA
         AlertDialog(
             onDismissRequest = { pending = null },
             title = { Text("忘记这台电脑？") },
-            text = { Text("将断开「${item.name}」并删除本机配对记录。服务器授权请在电脑上另行撤销。") },
+            text = { Text("将断开「${item.label}」并删除本机配对记录。服务器授权请在电脑上另行撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     pending = null
@@ -345,6 +352,19 @@ private fun PairFact(label: String, value: String) {
     }
 }
 
-private class PairedComputer(
-    val id: String, val name: String, val detail: String, val expired: Boolean, val desktop: Boolean
-)
+// 仅在已核对的桌面配对记录和连接上展示电脑公钥指纹首组。短指纹不用于认证或查找。
+private val desktopIdentity = Regex("desktop:([0-9a-f]{8})[0-9a-f]{56}")
+internal fun desktopPublicMark(pairingId: String): String? =
+    desktopIdentity.matchEntire(pairingId)?.groupValues?.get(1)
+
+internal class PairedComputer(
+    val id: String, val name: String, detail: String, val expired: Boolean, val desktop: Boolean
+) {
+    private val mark = if (desktop) desktopPublicMark(id) else null
+    val summary = when {
+        expired -> "授权已过期，请重新扫码"
+        mark != null -> "DSH Go · $mark"
+        else -> detail
+    }
+    val label = if (mark == null) name else "$name · $mark"
+}

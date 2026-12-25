@@ -161,6 +161,7 @@ Future<void> _showReplyMenu(
   int seq,
 ) async {
   final id = chat.id;
+  final ticket = chat.modelTicket;
   final facts = _ReplyFacts.forSeq(chat, seq);
   if (facts == null) return;
   FocusManager.instance.primaryFocus?.unfocus();
@@ -172,7 +173,11 @@ Future<void> _showReplyMenu(
     sheetAnimationStyle: panelMotion(context),
     builder: (_) => _ReplyMenu(chat, facts),
   );
-  if (!context.mounted || method == null || chat.id != id) return;
+  if (!context.mounted ||
+      method == null ||
+      chat.id != id ||
+      (method != 'shareReply' && chat.modelTicket != ticket))
+    return;
   await _performReply(context, chat, seq, method);
 }
 
@@ -185,6 +190,8 @@ Future<void> _performReply(
   final id = chat.id;
   if (_ReplyFacts.forSeq(chat, seq) == null) return;
   if (method != 'shareReply') {
+    final ticket = chat.modelTicket;
+    if (chat.modelSwitch != null) return;
     if (chat.needsModel) {
       await showModelPicker(context, chat);
       return;
@@ -215,7 +222,12 @@ Future<void> _performReply(
         ],
       ),
     );
-    if (confirmed != true || !context.mounted || chat.id != id) return;
+    if (confirmed != true ||
+        !context.mounted ||
+        chat.id != id ||
+        chat.modelTicket != ticket ||
+        chat.modelSwitch != null)
+      return;
   }
   try {
     final notice = await chat.query(method, {'seq': seq});

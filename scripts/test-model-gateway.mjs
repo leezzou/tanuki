@@ -1284,3 +1284,197 @@ test('12 MiB 入站和转换后出站限制统一返回 413，不重试或发出
   assert.deepEqual([grants,attempts,received],[2,1,max]);
   assert.deepEqual(status,[413,413,413,200]);
 });
+
+function claudeSearch() {
+  const name='mcp__douya__browser_view';
+  const schema={type:'object',properties:{action:{type:'string'}}};
+  const def=(name,defer=false)=>({name,input_schema:schema,...(defer?{defer_loading:true}:{})});
+  const result={type:'tool_result',tool_use_id:'find',content:[
+    {type:'text',text:'found'},{type:'tool_reference',tool_name:name},
+    {type:'image',source:{type:'base64',media_type:'image/png',data:fixturePng}}]};
+  const body={model,stream:false,tools:[
+    def('ToolSearch'),def('DeferredToolPlaceholder',true),def('other_unused',true),def(name,true)
+  ],messages:[{role:'user',content:'打开测试页'},
+    {role:'assistant',content:[{type:'tool_use',name:'ToolSearch',id:'find',input:{query:'select:'+name}}]},
+    {role:'user',content:[result,{type:'text',text:'仅这次查看'}]}]};
+  return {body,result,name};
+}
+
+test('Claude ToolSearch 仅加载当前允许且同名的客户端工具，混合说明、截图与原始回执不丢失',()=>{
+  for(const deferred of [true,false]) {
+    const {body,result,name}=claudeSearch();
+    if(!deferred)delete body.tools.at(-1).defer_loading;
+    const request=gateway.requestOf('messages',body,model);
+    assert.deepEqual(request.tools.map(t=>t.name),['ToolSearch',name]);
+    const payload=gateway.outgoing('messages',request);
+    assert.deepEqual(payload.tools.map(t=>t.name),['ToolSearch',name]);
+    assert.equal(payload.tools[1].defer_loading,deferred||undefined);
+    assert.deepEqual(payload.messages.at(-1).content,[{...result,is_error:false},{type:'text',text:'仅这次查看'}]);
+    for(const protocol of ['chat','responses','gemini']) {
+      const translated=gateway.outgoing(protocol,request);
+      const text=JSON.stringify(translated);
+      assert.ok(text.includes(name) && text.includes(fixturePng) && text.includes('仅这次查看'));
+      assert.ok(!text.includes('defer_loading') && !text.includes('DeferredToolPlaceholder') && !text.includes('other_unused'));
+      const receipt=protocol==='chat'?translated.messages.find(m=>m.role==='tool').content:
+        protocol==='responses'?translated.input.find(m=>m.type==='function_call_output').output[1].text:
+        translated.contents.at(-2).parts[0].functionResponse.response.output;
+      assert.ok(receipt.includes(name) && receipt.includes('tool_reference'));
+    }
+  }
+});
+
+test('Claude ToolSearch 错误引用与无授权定义在手机内被拒绝，不向渠道提交',async t=>{
+  const {invoke,seen}=await setup(t);
+  for (const change of [
+    ({result})=>result.content[1].tool_name='other',
+    ({result,name})=>result.content[1].tool_name=name.toUpperCase(),
+    ({result})=>result.content[1].tool_name='DeferredToolPlaceholder',
+    ({result})=>result.content[1].tool_name=null,
+    ({result})=>result.content[1].url='https://invalid.test',
+    ({result})=>result.tool_use_id='another',
+    ({result})=>result.is_error=true,
+    ({body,result})=>body.messages[0].content=[result.content[1]],
+    ({body,result})=>body.messages.at(-1).content=[result.content[1]],
+    ({body})=>body.tools.pop(),
+    ({body})=>body.tools.push({...body.tools.at(-1)}),
+    ({body})=>body.tools.at(-1).input_schema=[],
+    ({body})=>body.tools.at(-1).type='web_search_20250305',
+    ({body})=>body.tool_choice={type:'none'},
+    ({body})=>body.tool_choice={type:'tool',name:'ToolSearch'},
+  ]){
+    const item=claudeSearch();
+    change(item);
+    const response=await invoke('messages',false,{body:item.body});
+    assert.equal(response.status,400);
+    assert.ok(!response.text.includes(item.name));
+  }
+  assert.equal(seen.length,0);
+});
+
+test('Messages 只有完整合法的文本结束才可交付，拒绝、断流和错误不得触发伪完成',async t=>{
+  let value;
+  const {invoke}=await setup(t,'anthropic',(_,res)=>{
+    if(Array.isArray(value))chunked(res,value);
+    else res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(value));
+  });
+  const content=[{type:'text',text:'部分文字'}];
+  const whole=stop_reason=>({type:'message',role:'assistant',content,stop_reason});
+  const frames=stop_reason=>[
+    {type:'message_start',message:{content:[],role:'assistant'}},
+    {type:'content_block_start',index:0,content_block:content[0]},
+    {type:'content_block_stop',index:0},
+    {type:'message_delta',delta:{stop_reason}},
+    {type:'message_stop'},
+  ];
+  for (const reason of ['end_turn','stop_sequence','max_tokens']) {
+    for (value of [whole(reason),frames(reason)]) {
+      const reply=await invoke('chat',false);
+      assert.equal(reply.status,200);
+      assert.equal(JSON.parse(reply.text).choices[0].finish_reason,reason==='max_tokens'?'length':'stop');
+    }
+  }
+  const valid=frames('end_turn');
+  const failed=[valid.slice(0,-1),valid.toSpliced(2,1),valid.toSpliced(0,1),valid.toSpliced(3,0,valid[3]),
+    [...valid,{type:'error',error:{type:'permission_error',message:'private'}}]];
+  for(const reason of ['refusal','pause_turn','unknown',undefined])failed.push(whole(reason),frames(reason));
+  for(value of failed){
+    const reply=await invoke('chat',false);
+    assert.notEqual(reply.status,200);
+    assert.ok(!reply.text.includes('private') && !reply.text.includes('finish_reason'));
+  }
+});
+
+test('Claude 引用豆芽工具时还要匹配本轮手机权限，撤权后不向模型声称仍可调用',()=>{
+  const {body,name}=claudeSearch();
+  for(const granted of [[],['browser_action'],['browser_view_extra']])
+    assert.throws(()=>gateway.requestOf('messages',body,model,granted));
+  const request=gateway.requestOf('messages',body,model,['browser_view']);
+  assert.deepEqual(request.tools.map(t=>t.name),['ToolSearch',name]);
+  body.messages.splice(1);
+  delete body.tools.at(-1).defer_loading;
+  assert.deepEqual(gateway.requestOf('messages',body,model,[]).tools.map(t=>t.name),['ToolSearch']);
+});
+
+test('Messages 严格核对最后一帧和事件名，兼容回车、换行和跨包的回车换行',async()=>{
+  const {Readable}=await import('node:stream');
+  const frames=[
+    {type:'message_start',message:{content:[],role:'assistant'}},
+    {type:'content_block_start',index:0,content_block:{type:'tool_use',id:'n',name:'weather',input:{}}},
+    {type:'content_block_stop',index:0},
+    {type:'message_delta',delta:{stop_reason:'tool_use'}},
+    {type:'message_stop'},
+  ];
+  const encode=(rows,end)=>rows.map(p=>'event: '+p.type+end+'data: '+JSON.stringify(p)+end+end).join('');
+  async function read(raw,events){
+    const stream=Readable.from([...Buffer.from(raw)].map(x=>Buffer.from([x])));
+    stream.headers={'content-type':'text/event-stream'};
+    for await(const e of gateway.translated(stream,'messages'))events.push(e);
+  }
+  for(const ending of ['\n','\r','\r\n']){
+    const events=[];
+    await read(encode(frames,ending),events);
+    assert.deepEqual(events.map(e=>e.call?.name??e.finish),['weather','stop']);
+  }
+  const wire=encode(frames,'\n');
+  for(const invalid of [wire.slice(0,-1),wire.slice(0,-2),wire.replace('event: message_stop','event: error'),
+      wire.replace('event: content_block_stop','event: message_stop')]){
+    const events=[];
+    await assert.rejects(read(invalid,events));
+    assert.deepEqual(events,[]);
+  }
+  const bad=encode([
+    frames[0],
+    {type:'content_block_start',index:0,content_block:{type:'thinking',thinking:''}},
+    {type:'content_block_delta',index:0,delta:{type:'text_delta',text:'private'}},
+    frames[2],{type:'message_delta',delta:{stop_reason:'end_turn'}},frames[4]
+  ],'\n');
+  const events=[];
+  await assert.rejects(read(bad,events));
+  assert.deepEqual(events,[]);
+});
+
+test('已核对的手机渠道区分本机拒绝与服务 403，旧版状态码不变',async t=>{
+  const net=(await import('node:net')).default;
+  const token=randomUUID(),address='douya-host-'+randomUUID();
+  const messages=[],statuses=[],causes=[];
+  let header,mark;
+  const host=net.createServer(socket=>{
+    let raw='';
+    socket.setEncoding('utf8');
+    socket.on('data',bytes=>{
+      raw+=bytes;
+      const i=raw.indexOf('\n');
+      if(i<0||Buffer.byteLength(raw.slice(i+1))<Number(raw.slice(0,i).split(' ').at(-1)))return;
+      messages.push(raw.slice(0,i).split(' ').slice(0,2).join(' '));
+      // 有意发送无法解析的头时客户端会立即断开，不让夹具的残余写入结束其他测试。
+      const reply=header;
+      socket.on('error',error=>{
+        if(!['ECONNRESET','EPIPE'].includes(error.code) || reply!=='403R' && reply!=='403RR')throw error;
+      });
+      socket.write(reply);
+      setImmediate(()=>socket.end('\nfixture-detail'));
+    });
+  });
+  host.listen(0,'127.0.0.1');
+  await once(host,'listening');
+  t.after(()=>host.close());
+  const connect=net.createConnection;
+  t.mock.method(net,'createConnection',function(options,...args){
+    if(options?.path==='\0'+address)return connect({host:'127.0.0.1',port:host.address().port,signal:options.signal});
+    return connect(options,...args);
+  });
+  const local=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>true,
+    authorize:async()=>({provider:'deepseek-login',address,ticket:randomUUID(),statusOrigin:mark}),
+    onDenied:()=>assert.fail(),onModelStatus:c=>statuses.push(c),onModelIncomplete:c=>causes.push(c)}));
+  for(const [negotiated,line,expected] of [[true,'403',403],[true,'403R',403],[false,'403',403],
+      [false,'403R',400],[true,'403RR',400],[true,'401',401]]) {
+    header=line;mark=negotiated;
+    const response=await fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},
+      body:JSON.stringify(sample('messages'))});
+    assert.equal(response.status,expected,line);
+    assert.ok(!(await response.text()).includes('fixture-detail'));
+  }
+  assert.deepEqual(messages,['plan cli2','plan cli2','plan cli','plan cli','plan cli2','plan cli2']);
+  assert.deepEqual(causes,['localChannel']);
+  assert.deepEqual(statuses,[403,403,403,502,502,401]);
+});

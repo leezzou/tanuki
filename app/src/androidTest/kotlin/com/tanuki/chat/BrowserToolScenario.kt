@@ -64,10 +64,12 @@ internal class BrowserToolScenario(
 
     @Volatile private var last = JSONObject()
     private val navigations = AtomicInteger()
+    private val operations = java.util.concurrent.CopyOnWriteArrayList<String>()
     val tools = object : DeviceTools by delegate {
         override suspend fun invoke(
             name: String, method: String, params: JSONObject, active: () -> Boolean
         ): JSONObject {
+            operations.add("$name:$method")
             if (method == "navigate" || method == "new_tab") navigations.incrementAndGet()
             val reply = delegate.invoke(name, method, params, active)
             last = reply
@@ -86,7 +88,7 @@ internal class BrowserToolScenario(
         error("测试网页未完成预期操作")
     }
 
-    /** 只在失败用例中使用。必须先收到真正的导航回执，再由合成上游注入错误。 */
+    /** 必须先收到真正的导航回执，再由合成上游注入错误或搜索工具。 */
     fun opening(turn: Int, input: JSONObject): Pair<String, String>? {
         val tool = input.getJSONArray("tools").objects().single { it.getString("name").endsWith("browser_action") }
         if (turn == 1) {
@@ -116,6 +118,55 @@ internal class BrowserToolScenario(
         check(last.getBoolean("ok") && last.getJSONObject("result").getBoolean("accepted"))
         val state = browser.state.value
         check(!state.loading && state.url == page.url && state.title == "Ready")
+    }
+
+    fun verifyClaudeFlow(snapshot: Boolean) {
+        val first = listOf("browser_action:navigate")
+        if (!snapshot) {
+            check(operations == first)
+            verifyOpenedOnce()
+            return
+        }
+        check(operations == first + "browser_view:snapshot" && navigations.get() == 1)
+        check(last.getBoolean("ok") && last.getJSONObject("result").getJSONArray("elements").objects().any {
+            it.optString("label") == "DOUYA_MARKER"
+        })
+        val state = browser.state.value
+        check(!state.loading && state.url == page.url && state.title == "Ready")
+    }
+
+    /** 由官方 CLI 自己执行 ToolSearch。若降级为全量工具或文字回执，不能算作发现成功。 */
+    fun search(turn: Int, input: JSONObject): Pair<String, String>? {
+        val names = input.getJSONArray("tools").objects().map { it.getString("name") }
+        val view = "mcp__douya__browser_view"
+        check("DeferredToolPlaceholder" !in names && names.count { it == view } == 1)
+        if (turn == 1) return opening(turn, input)
+        val query = "select:$view"
+        if (turn == 2) {
+            check(opening(turn, input) == null)
+            check(names.count { it == "ToolSearch" } == 1) { "当前 Claude 未声明 ToolSearch" }
+            return "ToolSearch" to JSONObject().put("query",query).toString()
+        }
+        check(turn in 3..4)
+        val blocks = input.getJSONArray("messages").objects().flatMap { it.optJSONArray("content")?.objects().orEmpty() }
+        val calls = blocks.filter { it.optString("type") == "tool_use" }
+        val results = blocks.filter { it.optString("type") == "tool_result" }
+        val ids = (1 until turn).map { "call_plan_$it" }
+        check(calls.map { it.getString("id") } == ids && results.map { it.getString("tool_use_id") } == ids)
+        check(results.none { it.optBoolean("is_error") })
+        check(calls[1].getString("name") == "ToolSearch" && calls[1].getJSONObject("input").getString("query") == query)
+        val reference = results[1].getJSONArray("content").objects().single { it.optString("type") == "tool_reference" }
+        check(reference.length() == 2 && reference.getString("tool_name") == view)
+        if (turn == 3) {
+            verifyClaudeFlow(false)
+            stage("web-reference-confirmed")
+            return view to """{"action":"snapshot"}"""
+        }
+        check(calls[2].getString("name") == view && calls[2].getJSONObject("input").getString("action") == "snapshot")
+        check("DOUYA_MARKER" in results[2].toString())
+        verifyClaudeFlow(true)
+        stage("web-snapshot-confirmed")
+        return null
     }
 
     fun next(turn: Int, input: JSONObject): Pair<String, String>? {
