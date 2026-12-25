@@ -638,7 +638,7 @@ void main() {
     await tap(tester, find.text('准备本机环境'));
     expect(calls.single.$1, 'start');
     await tap(tester, find.text('打开'));
-    await tap(tester, find.text('远程主机'));
+    await tap(tester, find.text('连接电脑'));
     expect(calls.last.$1, 'hosts');
   });
 
@@ -731,6 +731,7 @@ void main() {
         ],
       });
       expect(find.text('远程主机 开发机'), findsOneWidget);
+      expect(find.textContaining('使用电脑上的账号'), findsOneWidget);
       expect(find.text('用 ChatGPT 登录'), findsNothing);
       expect(find.text('取消登录'), findsNothing);
       expect(find.text('DEMO-1234'), findsNothing);

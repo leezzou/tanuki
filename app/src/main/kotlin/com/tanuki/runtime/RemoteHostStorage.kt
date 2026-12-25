@@ -33,6 +33,13 @@ class SharedPreferencesKeyValueStore(private val preferences: SharedPreferences)
         check(preferences.edit().remove(key).commit()) { "远程主机设置删除失败" }
     }
 
+    /** 一次提交仅删除列出的键，不能清空同一文件里的活动槽或其他设置。 */
+    internal fun removeKeys(keys: List<String>) {
+        val editor = preferences.edit()
+        keys.forEach { editor.remove(it) }
+        check(editor.commit()) { "远程主机设置删除失败" }
+    }
+
     override fun clear() {
         check(preferences.edit().clear().commit()) { "远程主机设置清理失败" }
     }
@@ -101,6 +108,12 @@ class AndroidKeystoreVault(private val backing: KeyValueStore, private val alias
         backing.remove(name)
     }
 
+    /** 只删指定旧槽的密文，清理时不依赖密钥库可用，也不删除共享密钥。 */
+    internal fun removeKeys(keys: List<String>) {
+        if (backing is SharedPreferencesKeyValueStore) backing.removeKeys(keys)
+        else keys.forEach { runCatching { backing.remove(it) } }
+    }
+
     @Synchronized
     private fun loadOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -136,22 +149,52 @@ class RemoteHostStorage(
     private val knownHosts: KeyValueStore,
     private val vault: SecretVault
 ) {
-    fun load(): RemoteHostConfig? {
-        val host = config.getString(KEY_HOST) ?: return null
-        val user = config.getString(KEY_USER) ?: return null
-        val auth = runCatching { RemoteAuthType.valueOf(config.getString(KEY_AUTH).orEmpty()) }
+    // 旧版本没有槽标记，只有原始主机字段存在时才使用无前缀记录。
+    // 不根据解密结果或其他槽是否可读猜测当前主机，避免把凭据发给错误目标。
+    private fun activePrefix(): String? = when (config.getString(KEY_SLOT)) {
+        null -> config.getString(KEY_HOST)?.let { PRIMARY }
+        EMPTY -> null
+        "0" -> PRIMARY
+        "1" -> ALTERNATE
+        else -> error("远程主机设置版本无法识别，请重新配置")
+    }
+
+    private fun select(prefix: String?) {
+        val code = when (prefix) {
+            PRIMARY -> "0"
+            ALTERNATE -> "1"
+            null -> EMPTY
+            else -> error("远程主机设置版本无法识别，请重新配置")
+        }
+        config.putString(KEY_SLOT, code)
+        check(config.getString(KEY_SLOT) == code) { "远程主机设置保存失败" }
+    }
+
+    fun load(): RemoteHostConfig? = synchronized(recordLock) { activePrefix()?.let { read(it) } }
+
+    private fun read(prefix: String, verify: Boolean = false): RemoteHostConfig? {
+        fun field(key: String) = config.getString(prefix + key)
+        fun secret(key: String, expected: Boolean): String {
+            if (!verify) return runCatching { vault.get(prefix + key) }.getOrNull().orEmpty()
+            val value = vault.get(prefix + key)
+            check((value != null) == expected) { "远程主机设置保存失败" }
+            return value.orEmpty()
+        }
+        val host = field(KEY_HOST) ?: return null
+        val user = field(KEY_USER) ?: return null
+        val auth = runCatching { RemoteAuthType.valueOf(field(KEY_AUTH).orEmpty()) }
             .getOrDefault(RemoteAuthType.PRIVATE_KEY)
-        val mode = config.getString(KEY_MODE) ?: MODE_DIRECT
+        val mode = field(KEY_MODE) ?: MODE_DIRECT
         val relay = if (mode == MODE_RELAY) {
-            val relayHost = config.getString(KEY_RELAY_HOST)
+            val relayHost = field(KEY_RELAY_HOST)
                 ?: throw IllegalStateException("中继配对信息不完整；请清除远程主机配置后重新配对")
-            val relayPort = config.getString(KEY_RELAY_PORT)?.toIntOrNull()
+            val relayPort = field(KEY_RELAY_PORT)?.toIntOrNull()
                 ?: throw IllegalStateException("中继配对信息不完整；请清除远程主机配置后重新配对")
-            val room = config.getString(KEY_RELAY_ROOM)
+            val room = field(KEY_RELAY_ROOM)
                 ?: throw IllegalStateException("中继配对信息不完整；请清除远程主机配置后重新配对")
-            val hostId = config.getString(KEY_RELAY_HOST_ID)
+            val hostId = field(KEY_RELAY_HOST_ID)
                 ?: throw IllegalStateException("中继配对信息不完整；请清除远程主机配置后重新配对")
-            val relayToken = runCatching { vault.get(SECRET_RELAY_TOKEN) }.getOrNull()
+            val relayToken = runCatching { vault.get(prefix + SECRET_RELAY_TOKEN) }.getOrNull()
                 ?: throw IllegalStateException("中继配对密钥无法解密；请重新配对")
             RemoteRelayPairing(
                 relayHost = relayHost,
@@ -159,7 +202,7 @@ class RemoteHostStorage(
                 roomId = room,
                 token = relayToken,
                 hostId = hostId,
-                certPin = config.getString(KEY_RELAY_PIN).orEmpty()
+                certPin = field(KEY_RELAY_PIN).orEmpty()
             ).also { pairing ->
                 pairing.validationError()?.let { throw IllegalStateException("中继配对信息无效：$it") }
             }
@@ -168,87 +211,142 @@ class RemoteHostStorage(
         }
         return RemoteHostConfig(
             host = host,
-            sshPort = config.getString(KEY_SSH_PORT)?.toIntOrNull() ?: 22,
+            sshPort = field(KEY_SSH_PORT)?.toIntOrNull() ?: 22,
             user = user,
             auth = auth,
-            password = runCatching { vault.get(SECRET_PASSWORD) }.getOrNull().orEmpty(),
-            privateKey = runCatching { vault.get(SECRET_PRIVATE_KEY) }.getOrNull().orEmpty(),
-            passphrase = runCatching { vault.get(SECRET_PASSPHRASE) }.getOrNull().orEmpty(),
-            managed = config.getString(KEY_MANAGED) == "true",
-            installLatest = config.getString(KEY_INSTALL_LATEST) == "true",
-            sshOnly = config.getString(KEY_SSH_ONLY) == "true",
-            remoteDshPort = config.getString(KEY_REMOTE_DSH_PORT)?.toIntOrNull() ?: 3080,
-            token = runCatching { vault.get(SECRET_TOKEN) }.getOrNull().orEmpty(),
+            password = secret(SECRET_PASSWORD, auth == RemoteAuthType.PASSWORD),
+            privateKey = secret(SECRET_PRIVATE_KEY, auth == RemoteAuthType.PRIVATE_KEY),
+            passphrase = secret(SECRET_PASSPHRASE, auth == RemoteAuthType.PRIVATE_KEY),
+            managed = field(KEY_MANAGED) == "true",
+            installLatest = field(KEY_INSTALL_LATEST) == "true",
+            sshOnly = field(KEY_SSH_ONLY) == "true",
+            remoteDshPort = field(KEY_REMOTE_DSH_PORT)?.toIntOrNull() ?: 3080,
+            token = secret(SECRET_TOKEN, true),
             relay = relay
         )
     }
 
-    fun save(value: RemoteHostConfig, sourceProfileId: String? = null) {
-        // 先写凭据再写非敏感配置，最后写 mode 作为提交标记；load() 不会把半成品当成可连接配置。
-        vault.put(SECRET_TOKEN, value.token)
-        when (value.auth) {
-            RemoteAuthType.PASSWORD -> {
-                vault.put(SECRET_PASSWORD, value.password)
-                vault.remove(SECRET_PRIVATE_KEY)
-                vault.remove(SECRET_PASSPHRASE)
+    fun save(value: RemoteHostConfig, sourceProfileId: String? = null) =
+        saveAndAccept(value, sourceProfileId) {}
+
+    /** 先完整暂存另一槽，发布后立刻复核连接。回调拒绝时不依赖密钥库重新加密原件。 */
+    internal fun saveAndAccept(value: RemoteHostConfig, sourceProfileId: String?, accept: () -> Unit) {
+        synchronized(recordLock) {
+            val prior = activePrefix()
+            val next = if (prior == PRIMARY) ALTERNATE else PRIMARY
+            val source = sourceProfileId?.takeUnless { it.isBlank() }
+            val clean = when (value.auth) {
+                RemoteAuthType.PASSWORD -> value.copy(host = value.host.trim(), privateKey = "", passphrase = "")
+                RemoteAuthType.PRIVATE_KEY -> value.copy(host = value.host.trim(), password = "")
             }
-            RemoteAuthType.PRIVATE_KEY -> {
-                vault.put(SECRET_PRIVATE_KEY, value.privateKey)
-                vault.put(SECRET_PASSPHRASE, value.passphrase)
-                vault.remove(SECRET_PASSWORD)
+            // 第一次保存用原有字段名；先显式标空，防止暂存内容被当作旧版记录。
+            if (prior == null) select(null)
+            try {
+                write(next, clean, source)
+                check(read(next, verify = true) == clean && config.getString(next + KEY_SOURCE_PROFILE) == source) {
+                    "远程主机设置保存失败"
+                }
+            } catch (failure: Exception) {
+                discard(next)
+                throw failure
             }
-        }
-        // 中途保存失败时也不能让新主机沿用旧主机的安装选择。
-        config.remove(KEY_INSTALL_LATEST)
-        config.putString(KEY_HOST, value.host.trim())
-        config.putString(KEY_SSH_PORT, value.sshPort.toString())
-        config.putString(KEY_USER, value.user)
-        config.putString(KEY_AUTH, value.auth.name)
-        config.putString(KEY_REMOTE_DSH_PORT, value.remoteDshPort.toString())
-        config.putString(KEY_MANAGED, value.managed.toString())
-        config.putString(KEY_SSH_ONLY, value.sshOnly.toString())
-        val relay = value.relay
-        if (relay == null) {
-            config.putString(KEY_MODE, MODE_DIRECT)
-            runCatching { vault.remove(SECRET_RELAY_TOKEN) }
-            listOf(KEY_RELAY_HOST, KEY_RELAY_PORT, KEY_RELAY_ROOM, KEY_RELAY_HOST_ID, KEY_RELAY_PIN).forEach {
-                config.remove(it)
+            try {
+                select(next)
+                accept()
+            } catch (failure: Exception) {
+                // SharedPreferences 的 commit 失败时，内存值仍可能已变。标记恢复不确定时保留两套完整记录。
+                if (runCatching { select(prior) }.isSuccess) discard(next)
+                throw failure
             }
-        } else {
-            vault.put(SECRET_RELAY_TOKEN, relay.token)
-            config.putString(KEY_RELAY_HOST, relay.relayHost)
-            config.putString(KEY_RELAY_PORT, relay.relayPort.toString())
-            config.putString(KEY_RELAY_ROOM, relay.roomId)
-            config.putString(KEY_RELAY_HOST_ID, relay.hostId)
-            config.putString(KEY_RELAY_PIN, relay.certPin)
-            config.putString(KEY_MODE, MODE_RELAY)
-        }
-        if (value.installLatest) config.putString(KEY_INSTALL_LATEST, "true")
-        // 记录生成这份活动副本的稳定 profile ID；编辑连接目标后仍能按来源清理，
-        // 避免用可变的 host/user/端口误判或误删另一条同服务连接。
-        if (sourceProfileId.isNullOrBlank()) {
-            config.remove(KEY_SOURCE_PROFILE)
-        } else {
-            config.putString(KEY_SOURCE_PROFILE, sourceProfileId)
+            // 此时控制器已经接替原连接，清理失败不能再触发连接回滚。
+            if (prior != null) discard(prior)
         }
     }
 
-    /** 生成当前活动配置副本的 profile ID，手动连接没有来源 ID。 */
-    fun sourceProfileId(): String? = config.getString(KEY_SOURCE_PROFILE)
+    private fun write(prefix: String, value: RemoteHostConfig, sourceProfileId: String?) {
+        config.remove(prefix + KEY_HOST)
+        vault.put(prefix + SECRET_TOKEN, value.token)
+        when (value.auth) {
+            RemoteAuthType.PASSWORD -> {
+                vault.put(prefix + SECRET_PASSWORD, value.password)
+                vault.remove(prefix + SECRET_PRIVATE_KEY)
+                vault.remove(prefix + SECRET_PASSPHRASE)
+            }
+            RemoteAuthType.PRIVATE_KEY -> {
+                vault.put(prefix + SECRET_PRIVATE_KEY, value.privateKey)
+                vault.put(prefix + SECRET_PASSPHRASE, value.passphrase)
+                vault.remove(prefix + SECRET_PASSWORD)
+            }
+        }
+        // 中途保存失败时也不能让新主机沿用旧主机的安装选择。
+        config.remove(prefix + KEY_INSTALL_LATEST)
+        config.putString(prefix + KEY_SSH_PORT, value.sshPort.toString())
+        config.putString(prefix + KEY_USER, value.user)
+        config.putString(prefix + KEY_AUTH, value.auth.name)
+        config.putString(prefix + KEY_REMOTE_DSH_PORT, value.remoteDshPort.toString())
+        config.putString(prefix + KEY_MANAGED, value.managed.toString())
+        config.putString(prefix + KEY_SSH_ONLY, value.sshOnly.toString())
+        val relay = value.relay
+        if (relay == null) {
+            config.putString(prefix + KEY_MODE, MODE_DIRECT)
+            vault.remove(prefix + SECRET_RELAY_TOKEN)
+            listOf(KEY_RELAY_HOST, KEY_RELAY_PORT, KEY_RELAY_ROOM, KEY_RELAY_HOST_ID, KEY_RELAY_PIN).forEach {
+                config.remove(prefix + it)
+            }
+        } else {
+            vault.put(prefix + SECRET_RELAY_TOKEN, relay.token)
+            config.putString(prefix + KEY_RELAY_HOST, relay.relayHost)
+            config.putString(prefix + KEY_RELAY_PORT, relay.relayPort.toString())
+            config.putString(prefix + KEY_RELAY_ROOM, relay.roomId)
+            config.putString(prefix + KEY_RELAY_HOST_ID, relay.hostId)
+            config.putString(prefix + KEY_RELAY_PIN, relay.certPin)
+            config.putString(prefix + KEY_MODE, MODE_RELAY)
+        }
+        if (value.installLatest) config.putString(prefix + KEY_INSTALL_LATEST, "true")
+        // 记录生成这份活动副本的稳定 profile ID；编辑连接目标后仍能按来源清理，
+        // 避免用可变的 host/user/端口误判或误删另一条同服务连接。
+        if (sourceProfileId.isNullOrBlank()) {
+            config.remove(prefix + KEY_SOURCE_PROFILE)
+        } else {
+            config.putString(prefix + KEY_SOURCE_PROFILE, sourceProfileId)
+        }
+        config.putString(prefix + KEY_HOST, value.host)
+    }
+
+    private fun discard(prefix: String) {
+        val keys = PUBLIC_FIELDS.map { prefix + it }
+        val preferences = config as? SharedPreferencesKeyValueStore
+        if (preferences != null) runCatching { preferences.removeKeys(keys) }
+        else keys.forEach { key -> runCatching { config.remove(key) } }
+        discardSecrets(prefix)
+    }
+
+    private fun discardSecrets(prefix: String) {
+        val keys = SECRET_FIELDS.map { prefix + it }
+        val keystore = vault as? AndroidKeystoreVault
+        if (keystore != null) runCatching { keystore.removeKeys(keys) }
+        else keys.forEach { key -> runCatching { vault.remove(key) } }
+    }
+
+    /** 来源与活动主机共用同一个发布标记，手动连接没有来源 ID。 */
+    fun sourceProfileId(): String? = synchronized(recordLock) {
+        activePrefix()?.let { prefix ->
+            if (config.getString(prefix + KEY_HOST) == null || config.getString(prefix + KEY_USER) == null) null
+            else config.getString(prefix + KEY_SOURCE_PROFILE)
+        }
+    }
 
     fun clear() {
         clearConfig()
         knownHosts.clear()
     }
 
-    /**
-     * 只清理活动配置与加密凭据，保留 known_hosts 中其他连接的信任。
-     * 删除某条命名连接时使用，避免误删其他主机/连接的指纹。
-     */
+    /** 清理两槽的活动配置与加密凭据，保留其他连接的信任。 */
     fun clearConfig() {
-        config.clear()
-        listOf(SECRET_PASSWORD, SECRET_PRIVATE_KEY, SECRET_PASSPHRASE, SECRET_TOKEN, SECRET_RELAY_TOKEN).forEach {
-            runCatching { vault.remove(it) }
+        synchronized(recordLock) {
+            config.clear()
+            discardSecrets(PRIMARY)
+            discardSecrets(ALTERNATE)
         }
     }
 
@@ -271,6 +369,12 @@ class RemoteHostStorage(
     fun forgetFingerprint(host: String, sshPort: Int) = forgetFingerprint("$host:$sshPort")
 
     companion object {
+        // 可能有多个实例共享同一个应用私有存储。读取过程中不可让另一个实例回收刚选中的槽。
+        private val recordLock = Any()
+        private const val KEY_SLOT = "activeSlot"
+        private const val PRIMARY = ""
+        private const val ALTERNATE = "alternate."
+        private const val EMPTY = "none"
         private const val KEY_HOST = "host"
         private const val KEY_SSH_PORT = "sshPort"
         private const val KEY_USER = "user"
@@ -293,6 +397,14 @@ class RemoteHostStorage(
         private const val SECRET_PASSPHRASE = "passphrase"
         private const val SECRET_TOKEN = "token"
         private const val SECRET_RELAY_TOKEN = "relayToken"
+        private val PUBLIC_FIELDS = listOf(
+            KEY_HOST, KEY_SSH_PORT, KEY_USER, KEY_AUTH, KEY_MANAGED, KEY_INSTALL_LATEST, KEY_SSH_ONLY,
+            KEY_REMOTE_DSH_PORT, KEY_MODE, KEY_SOURCE_PROFILE, KEY_RELAY_HOST, KEY_RELAY_PORT,
+            KEY_RELAY_ROOM, KEY_RELAY_HOST_ID, KEY_RELAY_PIN
+        )
+        private val SECRET_FIELDS = listOf(
+            SECRET_PASSWORD, SECRET_PRIVATE_KEY, SECRET_PASSPHRASE, SECRET_TOKEN, SECRET_RELAY_TOKEN
+        )
     }
 }
 

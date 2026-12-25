@@ -1,0 +1,32 @@
+package com.tanuki.chat
+
+import java.io.IOException
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.CancellationException
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class HostedFailureTest {
+    @Test fun keepKnownErrorsDistinctFromPermissionFailures() {
+        for (code in listOf(400,401,402,403,404,408,409,413,422,429,500,502,503,504)) {
+            assertEquals(code, hostedFailure(PlanApiFailure(code), true))
+        }
+        assertEquals(502, hostedFailure(PlanApiFailure(302), true))
+        assertEquals(502, hostedFailure(PlanApiFailure(200), true))
+    }
+
+    @Test fun localFailuresNeverImplyProviderRejection() {
+        assertEquals(504, hostedFailure(SocketTimeoutException(), true))
+        assertEquals(502, hostedFailure(IOException(), true))
+        assertEquals(409, hostedFailure(CancellationException(), true))
+        assertEquals(409, hostedFailure(IllegalStateException(), true))
+        assertEquals(422, hostedFailure(IllegalArgumentException(), true))
+        assertEquals(422, hostedFailure(org.json.JSONException("无效请求"), true))
+        assertEquals(500, hostedFailure(Exception(), true))
+    }
+
+    @Test fun rejectUntrustedHandshakeWithoutExposingInternals() {
+        for (error in listOf(PlanApiFailure(401),IllegalStateException(),IOException(),Exception()))
+            assertEquals(403, hostedFailure(error,false))
+    }
+}

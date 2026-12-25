@@ -1,5 +1,13 @@
 package com.tanuki.runtime
 
+import com.jcraft.jsch.JSchAlgoNegoFailException
+import com.jcraft.jsch.JSchSessionDisconnectException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+
 /**
  * 远程连接的分阶段进度。
  *
@@ -85,7 +93,7 @@ object RemotePairingGuidance {
         )
         RelayFailureKind.HOST_OFFLINE -> Advice(
             reason = "电脑端当前不在线，中继无法把它和手机接起来",
-            suggestion = "确认电脑上的 DSH 和远程连接服务仍在运行并已连上中继，然后重试；电脑刚重启时请重新生成链接"
+            suggestion = "确认电脑已开机，SSH 和中继连接程序仍在运行。电脑刚重启时请重新生成链接"
         )
         RelayFailureKind.PIN_MISMATCH -> Advice(
             reason = "中继证书指纹与配对链接不一致，已拒绝连接",
@@ -152,7 +160,7 @@ object RemoteConnectionErrors {
                         ?: RemoteConnectionStage.DSH_PROBE,
                     kind = RemoteFailureKind.DSH_PROBE,
                     reason = message,
-                    suggestion = "处理后重试，或返回选择已有 DSH"
+                    suggestion = "需要 DSH 时请在电脑的 SSH 终端检查对应命令。只使用其他助手可改选「仅 SSH」"
                 )
             }
             if (message.contains("DSH")) {
@@ -160,7 +168,7 @@ object RemoteConnectionErrors {
                     stage = RemoteConnectionStage.DSH_PROBE,
                     kind = RemoteFailureKind.DSH_PROBE,
                     reason = message,
-                    suggestion = "在远程主机确认 DSH 已启动并监听 127.0.0.1:<远程 DSH 端口>；如端口不同，返回上一步修改端口后重试"
+                    suggestion = "SSH 已连接。只用其他助手可改选「仅 SSH」。使用 DSH 请核对电脑的服务端口或选「托管 DSH」"
                 )
             }
             if (message.contains("主机密钥交换")) {
@@ -168,7 +176,7 @@ object RemoteConnectionErrors {
                     stage = RemoteConnectionStage.SSH_HANDSHAKE,
                     kind = RemoteFailureKind.SSH_HANDSHAKE,
                     reason = message,
-                    suggestion = "确认远程 sshd 正常运行，并使用 RSA/ECDSA 主机密钥；当前暂不支持 Ed25519 主机密钥"
+                    suggestion = "核对 SSH 端口与电脑上的主机密钥，支持 Ed25519、RSA-SHA2 和 ECDSA"
                 )
             }
             if (message.contains("中继")) {
@@ -193,40 +201,74 @@ object RemoteConnectionErrors {
             return forStage(stage, message)
         }
 
-        val text = (error.message ?: "").lowercase()
+        // JSch 会包装连接错误。限制遍历深度和匹配文本，原始异常只用于分类，绝不显示或记录。
+        val causes = generateSequence(error) { it.cause }.take(8).toList()
+        val text = causes.joinToString(" ") { it.message.orEmpty().take(512) }.lowercase()
+        val disconnect = causes.filterIsInstance<JSchSessionDisconnectException>().firstOrNull()?.reasonCode
         return when {
-            error is java.net.UnknownHostException || text.contains("unknownhost") -> RemoteFailureInfo(
+            causes.any { it is SshIdentityFailure } -> privateKeyFailure()
+            causes.any { it is UnknownHostException } || text.contains("unknownhost") -> RemoteFailureInfo(
                 stage = RemoteConnectionStage.TCP,
                 kind = RemoteFailureKind.TCP,
                 reason = "无法解析主机地址",
                 suggestion = "检查主机名拼写，或改用 IP 地址；局域网连接请确认手机和电脑在同一 Wi-Fi/热点"
             )
-            error is java.net.SocketTimeoutException || text.contains("timeout") -> RemoteFailureInfo(
-                stage = stage ?: RemoteConnectionStage.TCP,
-                kind = RemoteFailureKind.TIMEOUT,
-                reason = "连接超时：${(stage ?: RemoteConnectionStage.TCP).label}未在限定时间内完成",
-                suggestion = "检查网络、主机地址和 SSH 端口是否可达；确认防火墙或安全组已放行后重试"
+            causes.any { it is SocketTimeoutException } || text.contains("timeout") ||
+                text.contains("timed out") || text.contains("etimedout") -> {
+                val current = stage ?: RemoteConnectionStage.TCP
+                RemoteFailureInfo(
+                    stage = current,
+                    kind = RemoteFailureKind.TIMEOUT,
+                    reason = "${current.label}超时",
+                    suggestion = when (current) {
+                        RemoteConnectionStage.TCP -> "核对电脑地址与 SSH 端口，检查防火墙。同一 Wi-Fi 下请确认未开启设备隔离"
+                        RemoteConnectionStage.SSH_HANDSHAKE -> "端口已连通，请确认它提供 SSH 服务，检查防火墙和电脑上的 sshd"
+                        RemoteConnectionStage.AUTHENTICATION -> "电脑未及时完成认证，请核对 SSH 用户名及登录方式"
+                        else -> forStage(current, "").suggestion
+                    }
+                )
+            }
+            causes.any { it is NoRouteToHostException } || text.contains("enetunreach") ||
+                text.contains("ehostunreach") || text.contains("network is unreachable") -> RemoteFailureInfo(
+                stage = RemoteConnectionStage.TCP,
+                kind = RemoteFailureKind.NETWORK,
+                reason = "当前网络无法到达这台电脑",
+                suggestion = "局域网地址需要手机和电脑在同一网络。跨网请改用双方可访问的中继"
             )
-            error is java.net.ConnectException || text.contains("connection refused") -> RemoteFailureInfo(
+            causes.any { it is SocketException } && (text.contains("eacces") || text.contains("eperm")) ->
+                RemoteFailureInfo(
+                    stage = RemoteConnectionStage.TCP,
+                    kind = RemoteFailureKind.NETWORK,
+                    reason = "系统拒绝了网络连接",
+                    suggestion = "检查豆芽的联网和局域网访问权限，以及 VPN 或防火墙规则"
+                )
+            causes.any { it is ConnectException } || text.contains("connection refused") ||
+                text.contains("econnrefused") -> RemoteFailureInfo(
                 stage = RemoteConnectionStage.TCP,
                 kind = RemoteFailureKind.TCP,
                 reason = "目标端口拒绝连接",
-                suggestion = "确认远程 sshd 已启动、SSH 端口填写正确；局域网连接确认电脑未休眠且防火墙放行"
+                suggestion = "在电脑开启远程登录或 SSH 服务（sshd），确认 SSH 端口。不要填写 DSH 或网页端口"
             )
+            causes.any { it is JSchAlgoNegoFailException } || disconnect == 3 ||
+                text.contains("algorithm negotiation") -> RemoteFailureInfo(
+                stage = RemoteConnectionStage.SSH_HANDSHAKE,
+                kind = RemoteFailureKind.SSH_HANDSHAKE,
+                reason = "手机与电脑没有共同的 SSH 算法",
+                suggestion = "检查电脑的 SSH 服务版本和配置。主机密钥支持 Ed25519、RSA-SHA2 和 ECDSA"
+            )
+            text.contains("privatekey") || text.contains("invalid key") || text.contains("passphrase") ->
+                privateKeyFailure()
             text.contains("auth fail") || text.contains("auth cancel") || text.contains("userauth") ||
-                text.contains("permission denied") -> RemoteFailureInfo(
+                text.contains("permission denied") || disconnect == 14 -> RemoteFailureInfo(
                 stage = RemoteConnectionStage.AUTHENTICATION,
                 kind = RemoteFailureKind.AUTHENTICATION,
                 reason = "SSH 用户认证失败",
-                suggestion = "核对用户名和密码/私钥；私钥必须与远程 authorized_keys 匹配，带口令的私钥要填写正确口令"
+                suggestion = when {
+                    text.contains("methods 'publickey'") -> "电脑要求公钥认证。核对 SSH 用户名，选择与电脑已登记公钥对应的私钥"
+                    text.contains("methods 'password'") -> "电脑要求密码认证。请使用电脑的 SSH 用户名和登录密码"
+                    else -> "请核对用户名和电脑登录密码，或选择与电脑已登记公钥对应的私钥"
+                }
             )
-            text.contains("privatekey") || text.contains("invalid key") || text.contains("passphrase") ->
-                RemoteFailureInfo(
-                    stage = RemoteConnectionStage.AUTHENTICATION,
-                    kind = RemoteFailureKind.AUTHENTICATION,
-                    reason = "私钥无法读取或口令不正确",
-                    suggestion = "重新选择未损坏的 RSA/ECDSA 私钥文件；确认私钥口令正确，且私钥未设置额外权限限制"
-                )
             text.contains("hostkey") || text.contains("host key") -> RemoteFailureInfo(
                 stage = RemoteConnectionStage.SSH_HANDSHAKE,
                 kind = RemoteFailureKind.SSH_HANDSHAKE,
@@ -239,17 +281,26 @@ object RemoteConnectionErrors {
                 reason = "SSH 已认证，但远程端口转发失败",
                 suggestion = "确认远程 DSH 正在监听 127.0.0.1:<远程 DSH 端口>，且 sshd 未禁用 AllowTcpForwarding"
             )
-            text.contains("algorithm negotiation") || text.contains("ed25519") || text.contains("eddsa") ||
-                text.contains("unsupported") -> RemoteFailureInfo(
-                stage = RemoteConnectionStage.SSH_HANDSHAKE,
+            stage == RemoteConnectionStage.SSH_HANDSHAKE &&
+                (causes.any { it is java.io.IOException } || disconnect != null ||
+                    text.contains("connection is closed") || text.contains("invalid server") ||
+                    text.contains("invalid ssh") || text.contains("identification string")) -> RemoteFailureInfo(
+                stage = stage,
                 kind = RemoteFailureKind.SSH_HANDSHAKE,
-                reason = "SSH 算法协商失败",
-                suggestion = "当前支持 RSA/ECDSA 主机密钥与私钥；请在远程主机启用 RSA/ECDSA，Ed25519 暂不支持"
+                reason = "端口已连通，SSH 握手中断",
+                suggestion = "核对电脑的 SSH 端口，通常是 22。使用中继时也需开启电脑的 SSH 服务"
             )
             error is java.io.IOException -> forStage(stage, "网络连接中断")
             else -> forStage(stage, "连接未完成")
         }
     }
+
+    private fun privateKeyFailure() = RemoteFailureInfo(
+        stage = RemoteConnectionStage.AUTHENTICATION,
+        kind = RemoteFailureKind.AUTHENTICATION,
+        reason = "无法读取或解锁 SSH 私钥",
+        suggestion = "选择完整的 OpenSSH 或 PEM 私钥文件。加密私钥请填写它的口令，不要选择 .pub 公钥"
+    )
 
     private fun forStage(stage: RemoteConnectionStage?, reason: String): RemoteFailureInfo {
         val actual = stage ?: RemoteConnectionStage.TCP
@@ -269,7 +320,7 @@ object RemoteConnectionErrors {
             RemoteConnectionStage.SSH_HANDSHAKE ->
                 "确认对端端口运行的是 sshd，且主机密钥算法受支持；可先在电脑上执行 ssh -p <端口> <用户>@<主机> 验证"
             RemoteConnectionStage.AUTHENTICATION ->
-                "核对用户名与密码/私钥；确认远程账号允许 SSH 登录，私钥已加入 authorized_keys"
+                "核对用户名与密码/私钥；确认远程账号允许 SSH 登录，对应的公钥已加入 authorized_keys"
             RemoteConnectionStage.PORT_FORWARD ->
                 "确认远程 DSH 监听 127.0.0.1:<远程 DSH 端口>，且 sshd 允许 TCP 转发"
             RemoteConnectionStage.MANAGED_CHECK, RemoteConnectionStage.MANAGED_RESOLVE,

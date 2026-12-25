@@ -155,8 +155,15 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             "previous_stage=${last?.stage?.name ?: "NONE"} previous_ms=${last?.durationMillis ?: 0}")
     }
     private fun restoreInitialState() {
+        runCatching { backends.reconcileBoot() }.onFailure { event("暂时无法确认系统重启，保留后台任务保护") }
         val componentRecovery=runCatching { components.recover() }
-        val restoreRecovery=runCatching { com.tanuki.storage.DataSnapshots.recoverPreparedRestore(paths) }
+        val restoreRecovery = runCatching {
+            if (JSONObject(paths.read("restore-transaction") ?: "{}").optString("phase") != "prepared") null
+            else backends.changes.commit {
+                backends.changes.requireReady()
+                com.tanuki.storage.DataSnapshots.recoverPreparedRestore(paths)
+            }
+        }
         val meta = paths.metadata()
         val metadataExists=File(paths.state,"installed.json").exists()
         val selectedVersion=meta.optString("dsh")
@@ -275,6 +282,13 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     suspend fun openLocalAgent(program: List<String>): AgentPipe {
         val args = AgentProcess.checked(program)
         return openProgram(AgentProgram.entries.single { it.argv == args }, null)
+    }
+
+    internal suspend fun openSshPty(
+        connectionId: Int, cols: Int, rows: Int, pageCurrent: () -> Boolean
+    ): SshPty = remoteHost.openSshPty(connectionId, cols, rows) {
+        val host = state.value.remote
+        host.phase == RemotePhase.SSH_ONLY && host.agentConnectionId == connectionId && pageCurrent()
     }
 
     internal suspend fun openAgentInventory(connectionId: Int?, online: Boolean = false, only: AgentProgram? = null): AgentPipe {
@@ -453,7 +467,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
 
     internal fun installBase(baseOnly: Boolean, repair: Boolean) = launchExclusive("initialize") {
         backends.beforeInstall()
-        if (repair) {
+        if (repair || backends.changes.recoveryPending) {
             phase("恢复未完成的组件事务", EnvironmentState.CHECKING)
             components.recover()
             components.refresh()
@@ -657,8 +671,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         val test = launcher.run(paths.stage, listOf("/bin/true"), 30000)
         check(test.exitCode == 0) { "Ubuntu 启动失败 exit=${test.exitCode} ${test.stderr}; target=${context.applicationInfo.targetSdkVersion}" }
         File(paths.stage, ".base-uncommitted").writeText("${artifact.version} ${artifact.sha256}")
-        check(!paths.root.exists()) { "已有不完整环境，请通过专用修复入口处理" }
-        check(paths.stage.renameTo(paths.root)) { "无法提交 Ubuntu 环境" }
+        backends.changes.commit {
+            check(!paths.root.exists()) { "已有不完整环境，请通过专用修复入口处理" }
+            check(paths.stage.renameTo(paths.root)) { "无法提交 Ubuntu 环境" }
+        }
         finishBase()
     }
     private suspend fun finishBase() {
@@ -717,9 +733,11 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             check(nodeHome == null && verified(destination)) { "启动前需准备 pnpm，请先关闭本机 Agent 会话" }
             return
         }
-        if(previous.exists()) {
-            if(verified(destination))deleteTree(previous)
-            else { deleteTree(destination);check(previous.renameTo(destination)) { "pnpm 恢复未完成" } }
+        if (previous.exists()) backends.changes.commit {
+            if (previous.exists()) {
+                if (verified(destination)) deleteTree(previous)
+                else { deleteTree(destination);check(previous.renameTo(destination)) { "pnpm 恢复未完成" } }
+            }
         }
         suspend fun probe(versionDirectory:String) {
             val result=launcher.run(paths.root,listOf("/opt/node/bin/node","/opt/pnpm/$versionDirectory/package/bin/pnpm.cjs","--version"),nodeHome=nodeHome)
@@ -738,10 +756,12 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             Files.createSymbolicLink(File(stage,"bin/pnpm").toPath(),java.nio.file.Paths.get("../package/bin/pnpm.cjs"))
             probe("$PNPM.staging")
             File(stage,".verified").writeText(PNPM_SHA)
-            if(destination.exists())check(destination.renameTo(previous)) { "无法保留旧 pnpm" }
-            try { check(stage.renameTo(destination)) { "无法提交 pnpm 组件" } }
-            catch(t:Throwable) { if(previous.exists())check(previous.renameTo(destination));throw t }
-            deleteTree(previous)
+            backends.changes.commit {
+                if(destination.exists())check(destination.renameTo(previous)) { "无法保留旧 pnpm" }
+                try { check(stage.renameTo(destination)) { "无法提交 pnpm 组件" } }
+                catch(t:Throwable) { if(previous.exists())check(previous.renameTo(destination));throw t }
+                deleteTree(previous)
+            }
         } finally { deleteTree(stage) }
     }
     suspend fun installEngine(version: String, expectedIntegrity: String? = if (version == DSH) DSH_INTEGRITY else null,
@@ -773,8 +793,12 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(File(stage,"node_modules/@deepseek-ai/dsh/lib/bin.js").isFile) { "候选 DSH 程序不完整" }
         if(final.exists()) {
             check(replaceExisting) { "候选目录冲突，当前版本保留" }
-            components.replaceEngine(version) { check(stage.renameTo(final)) { "无法提交候选 DSH" } }
-        } else check(stage.renameTo(final)) { "候选目录冲突" }
+            components.replaceEngine(version) {
+                backends.changes.commit { check(stage.renameTo(final)) { "无法提交候选 DSH" } }
+            }
+        } else backends.changes.commit {
+            check(!final.exists() && stage.renameTo(final)) { "候选目录冲突" }
+        }
         deleteTree(container); deleteTree(isolated)
     }
     private suspend fun checked(args: List<String>, timeout: Long = 120000) = launcher.run(paths.root, args, timeout).also {

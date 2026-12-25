@@ -10,7 +10,7 @@
 
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。
 
-连接自己的电脑时，可以用 DSH Remote 配对码、SSH 或自建中继。SSH 托管支持在装好 Node.js 和 npm 的电脑上自动安装最新版 DSH。
+点「[连接电脑](docs/REMOTE-HOST.md)」可以粘贴 SSH 登录命令，打开电脑终端或选用电脑上的助手。也能扫描 DSH Go 电脑版、DSH Remote 或自建中继的配对码。
 
 下载 Android ARM64 开发签名预发布版，请前往 [Releases](https://github.com/leezzou/tanuki/releases)。
 

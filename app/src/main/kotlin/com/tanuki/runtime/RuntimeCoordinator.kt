@@ -8,6 +8,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -17,18 +18,36 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     private val paths get() = manager.paths
     private val root get() = paths.root.absolutePath
     private val prefs get() = context.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+    val changes = RuntimeChanges(leases, root, ::reap)
+    internal val workspaceGeneration: StateFlow<Long> get() = changes.workspaceGeneration
     val compatible = PRootBackend(this)
-    val rootAccess = RootSession()
+    val rootAccess = RootSession(changes::invalidateWorkspace)
     private val registry = listOf<RuntimeBackend>(
         DroidSpacesBackend(this), ChrootBackend(this), TawcrootBackend(this), DirectBackend(this), compatible
-    ).associateBy { it.id }
-    private fun visible(backend: RuntimeBackend) = !backend.getCapabilities().privileged || backend.restriction() == null
+    ).let { entries ->
+        entries.associateBy { it.id }.also { check(it.size == entries.size) { "运行方式标识重复" } }
+    }
+    private val access by lazy {
+        registry.mapValues { (id, backend) -> BackendRegistration(id, backend.getCapabilities().privileged) }
+    }
+    private fun accessOf(backend: RuntimeBackend): BackendRegistration {
+        check(registry[backend.id] === backend) { "未注册的运行方式" }
+        return access.getValue(backend.id)
+    }
+    private fun visible(backend: RuntimeBackend) =
+        accessOf(backend).visible(rootAccess.allowed, backend::restriction)
+
+    private suspend fun checkedProbe(backend: RuntimeBackend): BackendProbe {
+        val entry = accessOf(backend)
+        check(visible(backend)) { "当前运行方式未获授权或与设备不兼容" }
+        return entry.checked(backend.probe())
+    }
     val backends: List<RuntimeBackend> get() = registry.values.filter(::visible)
     fun find(id: String): RuntimeBackend = requireNotNull(registry[id]) { "未知运行方式" }
     fun options(): List<BackendProbe> {
         val measured = results
         return backends.map { backend ->
-            activeProbe(backend.id, backend.getCapabilities().privileged, backend.restriction(),
+            activeProbe(backend.id, accessOf(backend).privileged, backend.restriction(),
                 measured.firstOrNull { it.id == backend.id })
         }
     }
@@ -70,6 +89,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
 
     /** 只记录免 Root 耗时和失败标记。换系统、镜像、Node 或豆芽版本后失效。 */
     @Synchronized private fun remember(probes: List<BackendProbe>) {
+        val previous = decision().active
         val key = fingerprint()
         val saved = org.json.JSONObject()
         for (p in probes) if (p.available && !p.privileged && p.elapsedMillis != null) saved.put(p.id,p.elapsedMillis)
@@ -77,6 +97,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         prefs.edit().putString("deviceProfile",key).putString("probeTimes",saved.toString())
             .putStringSet("probeFailures", failed).apply()
         results = probes
+        if (decision().active != previous) changes.invalidateWorkspace()
     }
 
     @Synchronized fun restoreMeasurements() {
@@ -84,7 +105,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val saved = runCatching { org.json.JSONObject(prefs.getString("probeTimes", null) ?: return) }.getOrNull() ?: return
         val failed = runCatching { prefs.getStringSet("probeFailures", emptySet()) }.getOrNull().orEmpty()
         results = backends.mapNotNull { backend ->
-            restoredProbe(backend.id, backend.getCapabilities().privileged,
+            restoredProbe(backend.id, accessOf(backend).privileged,
                 saved.optLong(backend.id, -1L), backend.id in failed)
         }
     }
@@ -93,11 +114,20 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val leases = FilesystemLeases(RuntimeLock::acquire)
     }
 
+    val bootCount by lazy {
+        runCatching {
+            android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+    }
+
+    fun reconcileBoot() = leases.exclusive(root) { RuntimeLock.reconcile(root,bootCount) }
+
     /** 租约先于任何目录准备和进程创建。取消、自然退出及启动失败只归还一次。 */
     fun launch(backend: RuntimeBackend, command: GuestCommand, create: () -> Child): Child {
         reap()
         val lease = leases.acquire(root, backend.id)
         try {
+            changes.requireReady()
             check(!Files.isSymbolicLink(paths.root.toPath())) { "系统目录被重定向" }
             check(visible(backend)) { "本次运行方式需要重新授权" }
             if (command.kind != CommandKind.PROBE) {
@@ -110,6 +140,9 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             }
             val child = create()
             child.backendId = backend.id
+            if (child.launchMode != null) child.beforeForcedStop = {
+                lease.withGuard { guard -> if (child.process.isAlive) RuntimeLock.markUntracked(guard,bootCount) }
+            }
             live[child] = lease
             manager.scope.launch(Dispatchers.IO + NonCancellable) {
                 while (child.process.isAlive) delay(250)
@@ -128,26 +161,37 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     fun retire(child: Child) {
         if (!child.process.isAlive) live.remove(child)?.close()
     }
-    fun requireIdle() {
-        reap()
-        leases.transition(root) { }
-    }
+    fun requireIdle() = changes.commit { }
+
+    /** 调用方持有本次审批专属的 mutation，临界区内仍由调用方复核项目授权及原件。 */
+    internal fun <T> withProjectEdit(owner: Any, block: () -> T): T =
+        changes.withProjectEdit(owner, manager.mutation, manager.fileTransfers, {
+            !manager.hasLiveChild && !manager.busyForSwitch()
+        }) {
+            RuntimeLock.requireTracked(root)
+            block()
+        }
+
     fun attach(backend: RuntimeBackend): Closeable {
         val lease = leases.acquire(root, backend.id)
         try {
+            changes.requireReady()
             requireEnabled()
-            check(decision().active == backend.id) { "当前运行方式不可用或已发生变化" }
+            check(visible(backend) && decision().active == backend.id) { "当前运行方式不可用或已发生变化" }
             check(manager.components.baseReady()) { "请先安装基础环境" }
             return lease
         } catch (e: Throwable) { lease.close(); throw e }
     }
 
     /** 文件传输开始与设置提交共享同一个短临界区，探测和磁盘扫描不占用文件传输锁。 */
-    private fun transition(block: () -> Unit) {
+    private fun transition(invalidateWorkspace: Boolean = false, block: () -> Unit) {
         reap()
         synchronized(manager.fileTransfers) {
             check(manager.fileTransfers.state.value.isEmpty()) { "请等待文件操作完成" }
-            leases.transition(root, block)
+            leases.transition(root) {
+                block()
+                if (invalidateWorkspace) changes.invalidateWorkspace()
+            }
         }
     }
 
@@ -183,8 +227,8 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     suspend fun activate(backend: RuntimeBackend, restart: Boolean = false) = exclusive {
         requireCurrent(backend)
         check(manager.components.baseReady()) { "请先安装基础环境" }
-        if (restart) transition { prefs.edit().putBoolean("stopped", true).apply() }
-        val probe = backend.probe()
+        if (restart) transition(invalidateWorkspace = true) { prefs.edit().putBoolean("stopped", true).apply() }
+        val probe = checkedProbe(backend)
         check(probe.available && probe.elapsedMillis != null) { probe.reason.ifBlank { "环境自检未通过" } }
         transition { prefs.edit().putBoolean("stopped", false).apply() }
         manager.event("${backend.title} 启动检查通过")
@@ -192,15 +236,17 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
 
     suspend fun pause(backend: RuntimeBackend) = exclusive {
         requireCurrent(backend)
-        transition { prefs.edit().putBoolean("stopped", true).apply() }
+        transition(invalidateWorkspace = true) { prefs.edit().putBoolean("stopped", true).apply() }
         manager.event("已停止 ${backend.title}")
     }
 
     suspend fun select(id: String) = exclusive {
         val target = find(id)
-        val probe = target.probe()
+        val probe = checkedProbe(target)
         check(probe.available) { probe.reason }
-        transition { EngineLaunchPreferences.store(context,id,automatic = false) }
+        transition(invalidateWorkspace = current.id != id) {
+            EngineLaunchPreferences.store(context,id,automatic = false)
+        }
         // 单次切换的自检不覆盖整轮基准，避免一次冷启动改变推荐顺序。
         remember(backends.mapNotNull { b ->
             val previous = results.firstOrNull { it.id == b.id }
@@ -217,9 +263,9 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             for (index in candidates.indices) {
                 val backend = candidates[(index + round) % candidates.size]
                 val slot = samples.getValue(backend.id)
-                if ((round > 0 && backend.getCapabilities().privileged) || slot.lastOrNull()?.available == false) continue
+                if ((round > 0 && accessOf(backend).privileged) || slot.lastOrNull()?.available == false) continue
                 if (!visible(backend)) continue
-                slot += backend.probe()
+                slot += checkedProbe(backend)
             }
         }
         return backends.mapNotNull { backend ->
@@ -232,7 +278,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val manual = EngineLaunchPreferences.manual(context)
         val id = installationBackend(measured, EngineLaunchPreferences.preferredId(context), rootAccess.allowed, manual)
             ?: error("没有可用的运行方式，请执行环境诊断")
-        if (!manual) transition {
+        if (!manual) transition(invalidateWorkspace = current.id != id) {
             EngineLaunchPreferences.store(context, id, automatic = true)
         }
     }
@@ -243,8 +289,12 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             val permission = RootPermission.request(context)
             rootAccess.complete(permission)
             if (rootAccess.allowed) {
-                try { applyRecommendation(benchmark()) }
-                catch (e: Throwable) {
+                try {
+                    val measured = benchmark()
+                    // 探测中途被拒或超时时仅更新免 Root 成绩，不改写本次授权前的选择。
+                    if (rootAccess.allowed && rootAccess.kernel === permission) applyRecommendation(measured)
+                    else remember(measured.filterNot { it.privileged })
+                } catch (e: Throwable) {
                     rootAccess.disable()
                     results = results.filterNot { it.privileged }
                     throw e
@@ -266,7 +316,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val id = bootBackend(picker().options, EngineLaunchPreferences.preferredId(context))
             ?: return@exclusive BootResult(BootStatus.UNAVAILABLE)
         val backend = find(id)
-        check(!backend.getCapabilities().privileged)
+        check(!accessOf(backend).privileged)
         if (stopped || !allowed()) return@exclusive BootResult(BootStatus.INTERRUPTED)
         val status = if (backend.healthCheck()) BootStatus.PASSED else BootStatus.FAILED
         BootResult(status, id)
@@ -275,7 +325,9 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     suspend fun setMount(backend: RuntimeBackend, mapping: RuntimeMount) = exclusive {
         requireCurrent(backend)
         mapping.project?.let(backend.workspace::project)
-        transition { prefs.edit().putString("project", mapping.project).apply() }
+        transition(invalidateWorkspace = project != mapping.project) {
+            prefs.edit().putString("project", mapping.project).apply()
+        }
     }
 
     fun projects(): List<String> = current.workspace.projects()

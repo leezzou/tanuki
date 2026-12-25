@@ -110,6 +110,8 @@ data class TanukiUiModel(
     val remoteLocalPort: Int? = null,
     val remoteAttemptConfig: RemoteHostConfig? = null,
     val remoteAttemptProfileId: String? = null,
+    val remoteCancellableId: Long? = null,
+    val remoteAttemptReceipt: Long? = null,
     val cookieReady: Boolean = true,
     val deviceCondition: DeviceConditionState = DeviceConditionState(),
     val earlyStart: Boolean = true,
@@ -155,10 +157,10 @@ data class TanukiUiCallbacks(
     val installAppUpdate: () -> Unit = {},
     val cancelAppUpdate: () -> Unit = {},
     val agentControls: @Composable (Boolean) -> Unit = {},
-    val testRemoteHost: (RemoteHostConfig, String?) -> Boolean = { _, _ -> false },
+    val testRemoteHost: (RemoteHostConfig, String?) -> Long? = { _, _ -> null },
     val connectRemoteHost: (RemoteHostConfig, String?) -> Unit = { _, _ -> },
-    val confirmRemoteHostKey: () -> Unit = {},
-    val cancelRemoteHostKey: () -> Unit = {},
+    val confirmRemoteAttempt: (Long) -> Boolean = { false },
+    val cancelRemoteAttempt: (Long) -> Boolean = { false },
     val disconnectRemoteHost: () -> Unit = {},
     val stopManagedRemote: (Int) -> Unit = {},
     val forgetRemoteHost: () -> Unit = {},
@@ -341,7 +343,10 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
         topBar = {
             Column {
                 if (tab == 0 || tab == 4) TanukiHeader(
-                    title = if (tab == 4) settingsSection ?: "设置" else "工作台",
+                    title = if (tab != 4) "工作台" else when (settingsSection) {
+                        "远程主机" -> "连接电脑"
+                        else -> settingsSection ?: "设置"
+                    },
                     nested = tab == 4 && (settingsSection != null || settingsReturn != 1),
                     back = { if (tab == 4) settingsBack() else navigate(1) },
                 ) {
@@ -418,7 +423,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                             // 远程页自带滚动与下拉刷新；放进外层 verticalScroll 会嵌套滚动并让手势失效。
                             if (tab == 4 && settingsSection == "远程主机") {
                                 Box(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize()) {
-                                    RemoteHostSettingsPage(model, callbacks, bottomInset)
+                                    RemoteHostSettingsPage(model, callbacks, bottomInset) { navigate(1) }
                                 }
                             } else {
                                 Column(Modifier.align(Alignment.TopCenter).widthIn(max = 760.dp).fillMaxSize()

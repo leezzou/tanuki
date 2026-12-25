@@ -191,8 +191,7 @@ internal class ChatActions(
             "phone" -> activity.startActivity(Intent(activity, PhoneControlActivity::class.java))
             "workspace", "files", "openBrowser", "settings", "storage", "maintenance", "notifications",
             "appearance", "appUpdate", "browserPrefs", "diagnostics" -> navigate(call.method)
-            "hosts" -> hosts()
-            "relay" -> activity.startActivity(Intent(activity, com.tanuki.relay.RelayActivity::class.java))
+            "hosts", "relay" -> hosts()
             "browser" -> browser()
             "link" -> {
                 val url = str("url")
@@ -299,7 +298,11 @@ internal class ChatActions(
             "send" -> {
                 val text = str("text")
                 require(text.length <= com.tanuki.web.DshComposerProtocol.MAX_TEXT_CHARS)
-                if (agent != null) agents.send(agent, text)
+                val effort = if (call.hasArgument("reasoningEffort") || call.hasArgument("effortMarker")) {
+                    require(agent != null && !agents.remote)
+                    agent.effortFor(str("effortMarker"), str("reasoningEffort"))
+                } else null
+                if (agent != null) agents.send(agent, text, effort = effort)
                 else {
                     require(online && id.isNotEmpty() && composer.state.value.sessionId == id)
                     val ids = requireNotNull(call.argument<List<*>>("attachmentIds"))
@@ -308,6 +311,7 @@ internal class ChatActions(
                     composer.submitText(text, requireNotNull(call.argument<Int>("edit")), mode)
                 }
             }
+            "recoverContext" -> agents.recoverContext(requireNotNull(agent), str("marker"))
             "trustGemini" -> agents.trustGemini(requireNotNull(agent), str("marker"))
             "stop" -> if (agent != null) agents.cancel(agent) else composer.requestStop()
             "refresh" -> when {

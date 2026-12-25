@@ -79,7 +79,8 @@ class RootRuntimeTest {
     }
 
     @Test fun selectionIsDeterministicAndRequiresAnActualTiming() {
-        fun ok(id:String,ms:Long?)=BackendProbe(id,true,ms)
+        fun ok(id:String,ms:Long?) = BackendProbe(id, true, ms,
+            privileged = id in setOf(RootLaunch.CONTAINER, RootLaunch.COMPAT))
         val items=listOf(ok("CHROOT",40L),ok("TAWCROOT",30L),ok("DROIDSPACES",300L))
         assertEquals("DROIDSPACES",recommendBackend(items,true))
         assertEquals("CHROOT",recommendBackend(items.take(2),true))
@@ -87,7 +88,7 @@ class RootRuntimeTest {
         assertEquals("TAWCROOT",recommendBackend(listOf(ok("DROIDSPACES",null),items[1]),true))
         assertNull(recommendBackend(listOf(items[0]),false))
         assertEquals(74L,medianProbe(listOf(802L,70L,74L).map { ok("DIRECT",it) }).elapsedMillis)
-        assertFalse(medianProbe(listOf(ok("PROOT",32L),BackendProbe("PROOT",false,null))).available)
+        assertFalse(medianProbe(listOf(ok("PROOT",32L),BackendProbe("PROOT",false,null,privileged = false))).available)
     }
 
     @Test fun onlySupervisorAndTheFollowingRootStatusCanBeRead() {

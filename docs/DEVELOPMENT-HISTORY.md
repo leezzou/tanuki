@@ -1,5 +1,10 @@
 # 研发与发布历史事实
 
+## 2026-12-25 运行环境与本机终端
+
+[0.1.41](https://github.com/leezzou/tanuki/releases/tag/v0.1.41) 将命令执行、进程、PTY 和文件系统租约集中到 RuntimeBackend，终端不再依赖 DSH。活动 PRoot 会生成权限为 000 的映射占位目录，容量统计只跳过该路径，实际硬链接存储仍计入。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.41 / 46，APK 28812844 字节，SHA-256 为 1cb8359daadfebd2b403fd68ce3b5e344ef8dac47df8b3394b204b6e8fb7677e。
+后续版本接入特权组件、项目和扩展接口。不同内核的验证、真机 Root 限制与未完成的协议、授权、弱网、长时稳定性见[运行架构](RUNTIME-ARCHITECTURE.md)、[特权组件](ROOT-RUNTIME.md)和[测试报告](TEST-REPORT.md)。
+
 ## 2026-12-25 基础环境与账号授权
 
 [0.1.40](https://github.com/leezzou/tanuki/releases/tag/v0.1.40) 开始将基础开发环境与 DSH 分开安装。前后台共用应用更新提示。本机只装 Codex 时可先登录 DeepSeek 再选模型，Android 模拟器验证过匿名初始化与取消、合成令牌的工具结果回传和续聊。Codex 原生 shell 仍可能因挂载或执行条件受限，未降低其隔离配置。统一运行接口、终端、Root 和本机扩展由 0.1.41 至 0.1.45 接续。真实账号、真机、弱网和完整无障碍仍需另验，保留[测试报告](TEST-REPORT.md)、[运行架构](RUNTIME-ARCHITECTURE.md)与[升级说明](APP-UPDATES.md)。

@@ -932,6 +932,8 @@ test('\u53d7\u7ba1 Codex \u540c\u4e00\u4f1a\u8bdd\u8de8\u4e24\u8f6e\u968f\u7aef\
     send({type:'access',request:access.request,route:{
       provider:'openai',baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'
     }});
+    assert.equal(access.pendingModel,true);
+    assert.deepEqual(await read(),{type:'modelStarted'});
     let text='';
     for(;;) {
       const event=await read();
@@ -942,6 +944,164 @@ test('\u53d7\u7ba1 Codex \u540c\u4e00\u4f1a\u8bdd\u8de8\u4e24\u8f6e\u968f\u7aef\
     assert.equal(text,'ok');
   }
   assert.equal(calls,2);
+});
+
+test('受管 Codex 思考强度只写入单次命令，不改变下次默认值',{timeout:14000},async t=>{
+  const {send,read,work}=harness(t,'CODEX','codex',[
+    "const args=process.argv.slice(2),flag=args.find(x=>x.startsWith('model_reasoning_effort='));",
+    "if(flag&&args[args.indexOf(flag)-1]!=='-c')process.exit(1);",
+    "if(require('node:fs').existsSync(process.env.HOME+'/.codex/config.toml'))process.exit(2);",
+    "const text=flag?JSON.parse(flag.split('=')[1]):'default';",
+    "require('node:fs').writeFileSync('observed-effort',text);",
+    // 未请求模型的 CLI 即使输出看似成功的事件，也不能提交输入、答案或线程。
+    "console.log(JSON.stringify({type:'thread.started',thread_id:'untrusted'}));",
+    "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));"
+  ].join('\n'));
+  send({type:'init',managed:true,profileRevision:'revision',model:'deepseek-flash'});
+  assert.equal((await read()).type,'ready');
+  for(const reasoningEffort of ['none','low','high','max',undefined]){
+    send({type:'prompt',text:'fixture',reasoningEffort});
+    assert.equal((await read()).type,'error');
+    assert.equal(fs.readFileSync(join(work,'observed-effort'),'utf8'),reasoningEffort??'default');
+    fs.unlinkSync(join(work,'observed-effort'));
+  }
+  send({type:'prompt',text:'fixture',reasoningEffort:'unknown'});
+  assert.equal((await read()).type,'error');
+});
+
+for (const model of ['deepseek-flash','deepseek-chat'])
+test('受管 Codex 本地拒绝思考后，下一轮只恢复已确认的对话 '+model,{timeout:16000},async t=>{
+  const {default:net}=await import('node:net');
+  const {randomUUID}=await import('node:crypto');
+  const address='douya-host-'+randomUUID(),reasoningRevision=randomUUID(),seen=[];
+  const host=net.createServer(socket=>{
+    let raw='';
+    socket.setEncoding('utf8');
+    socket.on('data',part=>{
+      raw+=part;
+      const line=raw.indexOf('\n');
+      if(line<0 || Buffer.byteLength(raw.slice(line+1))<Number(raw.slice(0,line).split(' ').at(-1)))return;
+      seen.push(JSON.parse(raw.slice(line+1)).messages);
+      const events=[{type:'message_start',message:{role:'assistant',content:[]}},
+        {type:'content_block_start',index:0,content_block:{type:'text',text:'accepted-answer'}},
+        {type:'content_block_stop',index:0},{type:'message_delta',delta:{stop_reason:'end_turn'}},{type:'message_stop'}];
+      socket.end('200\n'+events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));
+    });
+  });
+  host.listen(0,'127.0.0.1');
+  await once(host,'listening');
+  t.after(()=>host.close());
+  // 在桌面 Node 上仅把合成的 Android 抽象套接字映射到本机回环。
+  const prefix="const fakeNet=require('node:net'),openFixture=fakeNet.createConnection;"+
+    "fakeNet.createConnection=(o,...args)=>o?.path==='\\0"+address+"'?openFixture({host:'127.0.0.1',port:"+
+    host.address().port+",signal:o.signal}):openFixture(o,...args);\n";
+  const {send,read}=harness(t,'CODEX','codex',[
+    "const args=process.argv.slice(2),tok=process.env.DOUYA_GATEWAY_KEY;",
+    "const text=require('node:fs').readFileSync(0,'utf8').trim(),resume=args.includes('resume');",
+    "const rejected=text.endsWith('rejected-B');",
+    "if(rejected!==resume || resume&&!args.includes('first-thread'))process.exit(2);",
+    "console.log(JSON.stringify({type:'thread.started',thread_id:text.endsWith('retry-C')?'new-thread':'first-thread'}));",
+    "const base=args.find(s=>s.startsWith('model_providers.douya=')).split('base_url=\"')[1].split('\"')[0];",
+    "const input=resume?[{role:'user',content:'confirmed-A'},{role:'assistant',content:'accepted-answer'}]:[];",
+    "input.push({role:'user',content:text});",
+    // 第二种模型没有强度选择器，CLI 仍可主动附带自己的默认值。
+    "const body=JSON.stringify({model:"+JSON.stringify(model)+",stream:true,input,reasoning:rejected?{effort:'high'}:undefined,",
+    " tools:[{type:'function',name:'weather',parameters:{type:'object'}}]});",
+    "fetch(base+'/responses',{method:'POST',headers:{authorization:'Bearer '+tok},body}).then(async r=>{",
+    " if(!r.ok){console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'denied'}}));return;}",
+    " if(!(await r.text()).includes('accepted-answer'))process.exit(3);",
+    " console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'accepted-answer'}}));",
+    "});"
+  ].join('\n'),undefined,prefix+bridge);
+  send({type:'init',managed:true,profileRevision:'revision',model});
+  assert.equal((await read()).type,'ready');
+  for(const text of ['confirmed-A','rejected-B','retry-C']){
+    const rejected=text==='rejected-B';
+    send({type:'prompt',text,reasoningEffort:rejected&&model==='deepseek-flash'?'high':undefined});
+    const frame=await read();
+    assert.equal(frame.type,'channel');
+    assert.equal(frame.pendingModel,true);
+    send({type:'access',request:frame.request,route:{provider:'deepseek-login',address,ticket:randomUUID(),reasoningRevision}});
+    if(rejected) {
+      assert.deepEqual(await read(),{type:'error',reason:'reasoningContext'});
+      continue;
+    }
+    assert.deepEqual(await read(),{type:'modelStarted'});
+    assert.deepEqual(await read(),{type:'text',text:'accepted-answer'});
+    assert.equal((await read()).id,text==='confirmed-A'?'first-thread':'new-thread');
+    assert.deepEqual(await read(),{type:'done'});
+  }
+  assert.equal(seen.length,2);
+  const retry=JSON.stringify(seen[1]);
+  for(const text of ['confirmed-A','accepted-answer','retry-C'])assert.ok(retry.includes(text));
+  assert.ok(!retry.includes('rejected-B'));
+});
+
+for (const fault of ['thread','cancel'])
+test('受管 Codex 换端口只恢复同一条成功线程的 DeepSeek 思考上下文 '+fault,{timeout:18000},async t=>{
+  const seen=[];
+  const service=createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const part of req)chunks.push(part);
+    assert.equal(req.headers.authorization,'Bearer synthetic-secret');
+    seen.push(JSON.parse(Buffer.concat(chunks)));
+    if(fault==='cancel' && seen.length===3){
+      send({type:'cancel'});
+      return;
+    }
+    const delta={content:'answer'+seen.length,reasoning_content:'synthetic-private'+seen.length};
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: '+JSON.stringify({choices:[{delta,finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+  });
+  service.listen(0,'127.0.0.1');
+  t.after(()=>service.close());
+  await once(service,'listening');
+  const {send,read}=harness(t,'CODEX','codex',[
+    "const args=process.argv.slice(2),tok=process.env.DOUYA_GATEWAY_KEY;",
+    "const raw=require('node:fs').readFileSync(0,'utf8').trim(),n=Number(raw.split('\\n').at(-1));",
+    "const change="+String(fault==='thread')+";",
+    "if(![1,2,3,4].includes(n)||(n>1&&!(n===4&&change))!==args.includes('resume')||!tok)process.exit(2);",
+    "if(n===4&&change&&(!raw.includes('answer2')||raw.includes('text\\\":\\\"3')))process.exit(3);",
+    "console.log(JSON.stringify({type:'thread.started',thread_id:change&&n===3?'other-thread':'original-thread'}));",
+    "const base=args.find(s=>s.startsWith('model_providers.douya=')).split('base_url=\"')[1].split('\"')[0];",
+    "const input=[{role:'user',content:'one'}];",
+    "if(n>1)input.push({role:'assistant',content:'answer1'},{role:'user',content:'two'});",
+    "if(n>2)input.push({role:'assistant',content:'answer2'},{role:'user',content:'three'});",
+    "const body=JSON.stringify({model:'fixture',stream:true,input,reasoning:{effort:'high'},",
+    " tools:[{type:'function',name:'weather',parameters:{type:'object'}}]});",
+    "fetch(base+'/responses',{method:'POST',headers:{authorization:'Bearer '+tok},body}).then(async r=>{",
+    " const value=await r.text();if(!r.ok||value.includes('synthetic-private'))process.exit(3);",
+    " console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'answer'+n}}));",
+    "});"
+  ].join('\n'));
+  send({type:'init',managed:true,profileRevision:'revision',model:'fixture'});
+  assert.equal((await read()).type,'ready');
+  for(let n=1;n<=4;n++){
+    send({type:'prompt',text:String(n)});
+    const access=await read();
+    assert.equal(access.type,'channel');
+    send({type:'access',request:access.request,route:{provider:'deepseek',
+      baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'}});
+    assert.equal(access.pendingModel,true);
+    if(n<=2 || (n===3 && fault==='cancel'))assert.deepEqual(await read(),{type:'modelStarted'});
+    if(n===3 && fault==='cancel'){
+      assert.deepEqual(await read(),{type:'done',reason:'cancelled'});
+    }else if(n>2){
+      // 第三次换了线程或被取消，第四次即使回到原线程也不能复用已经丢弃的记录。
+      assert.deepEqual(await read(),{type:'error',reason:'reasoningContext'});
+    }else{
+      let text='',event;
+      while((event=await read()).type==='text')text+=event.text;
+      assert.equal(text,'answer'+n);
+      if(n===1){
+        assert.equal(event.id,'original-thread');
+        event=await read();
+      }
+      assert.equal(event.type,'done');
+    }
+  }
+  assert.equal(seen.length,fault==='cancel'?3:2);
+  assert.equal(seen[1].messages[1].reasoning_content,'synthetic-private1');
 });
 
 function agyFixture(home,version,badLink=false){
@@ -1038,5 +1198,232 @@ test('Antigravity 拒绝直接注入任意接口和不安全的模型路径',asy
     const {send,read}=harness(t,'ANTIGRAVITY','agy','process.exit(1)');
     send({type:'init',...frame});
     assert.equal((await read()).type,'error');
+  }
+});
+
+async function localDeviceBridge() {
+  const {gzipSync}=await import('node:zlib');
+  const schema=fs.readFileSync(new URL('../app/src/main/assets/tools/douya-mcp.mjs',import.meta.url),'base64');
+  const source=asset('model-gateway')+"\nconst douyaToolSource='"+schema+"';\n"+asset('local-tools')+'\n'+asset('bridge');
+  return "new Function('require','module',require('node:zlib').gunzipSync(Buffer.from('"+
+    gzipSync(source).toString('base64')+"','base64')).toString())(require,module)";
+}
+
+test('受管 Codex 可以先协商 MCP，但只有模型请求放行后才可操作设备',{timeout:16000},async t=>{
+  const server=createServer((req,res)=>{
+    req.resume();
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  async function codex() {
+    const assert=require('node:assert/strict');
+    require('node:fs').readFileSync(0);
+    const [port,secret]=process.env.DOUYA_TOOL_LINK.split('/');
+    const origin='http://127.0.0.1:'+port;
+    const rpc=async(method,params,id=1)=>{
+      const reply=await fetch(origin+'/tools',{method:'POST',
+        headers:{authorization:'Bearer '+secret,'content-type':'application/json'},
+        body:JSON.stringify({jsonrpc:'2.0',...(id?{id}:{}),method,params})});
+      assert.equal(reply.status,id?200:204);
+      if(id)return (await reply.json()).result;
+    };
+    await rpc('initialize',{protocolVersion:'2025-06-18'});
+    await rpc('notifications/initialized',{},0);
+    assert.deepEqual((await rpc('tools/list',{})).tools.map(t=>t.name),['browser_view']);
+    const invoke=()=>rpc('tools/call',{name:'browser_view',arguments:{action:'snapshot'}});
+    assert.equal((await invoke()).isError,true);
+    const r=await fetch(origin+'/v1/responses',{method:'POST',
+      headers:{authorization:'Bearer '+process.env.DOUYA_GATEWAY_KEY,'content-type':'application/json'},
+      body:JSON.stringify({model:'fixture',input:'hello',stream:true})});
+    assert.ok(r.ok && (await r.text()).includes('ok'));
+    assert.match((await invoke()).content[0].text,/fixture-page/);
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));
+  }
+  const {send,read}=harness(t,'CODEX','codex','('+codex.toString()+')().catch(()=>process.exit(2))',
+    'work',await localDeviceBridge());
+  send({type:'init',managed:true,profileRevision:'revision',model:'fixture'});
+  assert.equal((await read()).type,'ready');
+  send({type:'prompt',text:'fixture',deviceTools:['browser_view']});
+  const access=await read();
+  assert.equal(access.type,'channel');
+  send({type:'access',request:access.request,route:{provider:'openai',
+    baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',noAuth:true}});
+  assert.deepEqual(await read(),{type:'modelStarted'});
+  assert.equal((await read()).status,'running');
+  const request=await read();
+  assert.equal(request.type,'device');
+  assert.equal(request.method,'snapshot');
+  const chunk=Buffer.from(JSON.stringify({ok:true,result:{text:'fixture-page'}})).toString('base64');
+  send({type:'deviceResult',request:request.request,chunk,last:true});
+  assert.equal((await read()).status,'completed');
+  assert.deepEqual(await read(),{type:'text',text:'ok'});
+  assert.deepEqual(await read(),{type:'done'});
+});
+
+// 模拟 Claude 先执行 MCP 导航，收到错误后尝试改用非流式请求，并把错误输出为助手消息。
+async function browserClaude() {
+  const fs=require('node:fs'), assert=require('node:assert/strict');
+  fs.readFileSync(0);
+  const {ANTHROPIC_BASE_URL:base,ANTHROPIC_API_KEY:key,DOUYA_TOOL_LINK:link}=process.env;
+  assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
+  const [port,secret]=link.split('/');
+  assert.equal(port,new URL(base).port);
+  const name='mcp__douya__browser_action';
+  const messages=[{role:'user',content:'打开测试页'}];
+  const ask=(stream=false)=>fetch(base+'/v1/messages',{
+    method:'POST',headers:{'content-type':'application/json','x-api-key':key},
+    body:JSON.stringify({model:'deepseek-fixture',stream,messages,
+      tools:[{name,input_schema:{type:'object'}}]})
+  });
+  const first=await ask();
+  assert.ok(first.ok);
+  const [call]=(await first.json()).content;
+  assert.equal(call.name,name);
+  const navigate=()=>fetch(base+'/tools',{method:'POST',
+    headers:{'content-type':'application/json',authorization:'Bearer '+secret},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'browser_action',arguments:call.input}})});
+  const {result}=await (await navigate()).json();
+  assert.deepEqual(JSON.parse(result.content[0].text),{accepted:true});
+  messages.push({role:'assistant',content:[call]},
+    {role:'user',content:[{type:'tool_result',tool_use_id:call.id,content:result.content}]});
+  const next=await ask(true), data=await next.text();
+  const emit=frame=>console.log(JSON.stringify(frame));
+  if(next.ok){
+    for(const line of data.split('\n').filter(line=>line.startsWith('data: '))){
+      emit({type:'stream_event',event:JSON.parse(line.slice(6))});
+    }
+    emit({type:'result',subtype:'success'});
+    return;
+  }
+  assert.equal(next.headers.get('x-should-retry'),'false');
+  assert.equal((await ask()).ok,false);
+  assert.equal((await navigate()).ok,false);
+  // 只记录合成测试状态，避免 CLI 提前退出被当作成功拦截。
+  fs.writeFileSync('blocked',String(next.status),{flag:'wx'});
+  // 个别 CLI 已输出前言，后续调用失败却仍以成功退出。不能拿前言当最终回答。
+  if(next.status===503){
+    emit({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'前言'}}});
+    emit({type:'result',subtype:'success'});
+    return;
+  }
+  const text='synthetic-private '+next.status;
+  emit({type:'assistant',isApiErrorMessage:true,message:{content:[{type:'text',text}]}});
+  emit({type:'result',subtype:'error_during_execution',is_error:true,result:text});
+  process.exitCode=1;
+}
+
+test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状态与下一轮正常的 403 示例',{timeout:30000},async t=>{
+  const {createServer:listen}=await import('node:net');
+  const {randomUUID}=await import('node:crypto');
+  const address='douya-host-'+randomUUID(), tickets=new Set();
+  const answer='正常回复中的 HTTP 403 只是一个示例。';
+  const url='http://127.0.0.1/fixture';
+  let code, upstream;
+  const server=listen(socket=>{
+    let raw='';
+    socket.setEncoding('utf8');
+    socket.on('data',part=>{
+      raw+=part;
+      const end=raw.indexOf('\n');
+      if(end<0)return;
+      const [prefix,kind,ticket,size]=raw.slice(0,end).split(' ');
+      const text=raw.slice(end+1);
+      if(Buffer.byteLength(text)<Number(size))return;
+      assert.equal(prefix+' '+kind,'plan cli');
+      assert.ok(tickets.delete(ticket));
+      const body=JSON.parse(text);
+      assert.equal(body.model,'deepseek-fixture');
+      assert.ok(++upstream<=2,'重复提交模型请求');
+      if(upstream===2){
+        const [result]=body.messages.at(-1).content;
+        assert.equal(result.type,'tool_result');
+        assert.equal(result.tool_use_id,'fixture-call');
+        assert.deepEqual(JSON.parse(result.content[0].text),{accepted:true});
+        if(code!==200)return socket.end(code+'\n');
+      }
+      const block=upstream===1?{type:'tool_use',id:'fixture-call',name:'mcp__douya__browser_action',
+        input:{action:'navigate',url}}:{type:'text',text:answer};
+      socket.end('200\ndata: '+JSON.stringify({type:'message',content:[block],stop_reason:upstream===1?'tool_use':'end_turn'})+'\n\n');
+    });
+  });
+  server.listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  // 测试主机没有 Android 抽象套接字。只转接这条临时地址，协议和授权仍由应用桥执行。
+  const adapter="const net=require('node:net'),connect=net.createConnection;"+
+    "net.createConnection=(o,...args)=>o?.path==='\\0"+address+"'?connect({host:'127.0.0.1',port:"+
+    server.address().port+",signal:o.signal}):connect(o,...args);\n"+
+    await localDeviceBridge();
+  const script='('+browserClaude.toString()+')().catch(()=>process.exit(2))';
+  const {send,read,work}=harness(t,'CLAUDE','claude',script,'work',adapter);
+  send({type:'init',managed:true,model:'deepseek-fixture',profileRevision:'fixture-version'});
+  assert.equal((await read()).type,'ready');
+  for(code of [422,403,200,400,401,402,404,408,409,413,429,500,502,503,504,200]){
+    upstream=0;
+    let grants=0, visits=0, text='';
+    send({type:'prompt',text:'打开测试页',deviceTools:['browser_action']});
+    for(;;){
+      const event=await read();
+      if(event.type==='channel'){
+        assert.ok(++grants<=2);
+        const ticket=randomUUID();
+        tickets.add(ticket);
+        send({type:'access',request:event.request,route:{provider:'deepseek-login',address,ticket}});
+      }else if(event.type==='device'){
+        assert.equal(++visits,1);
+        assert.equal(event.tool,'browser_action');
+        assert.equal(event.method,'navigate');
+        assert.deepEqual(event.params,{url});
+        const chunk=Buffer.from(JSON.stringify({ok:true,result:{accepted:true}})).toString('base64');
+        send({type:'deviceResult',request:event.request,chunk,last:true});
+      }else if(event.type==='text')text+=event.text;
+      else if(event.type==='error'||event.type==='done'){
+        assert.deepEqual([grants,upstream,tickets.size,visits],[2,2,0,1]);
+        if(code===503) assert.ok(!text || text==='前言');
+        else assert.equal(text,code===200?answer:'');
+        if(code===200)assert.equal(event.type,'done');
+        else {
+          assert.deepEqual(event,{type:'error',reason:'modelRequest',status:code});
+          assert.equal(fs.readFileSync(join(work,'blocked'),'utf8'),String(code));
+          fs.unlinkSync(join(work,'blocked'));
+        }
+        break;
+      }
+    }
+  }
+});
+
+test('首个模型请求超限不申请凭据，明确提示本机请求太大',async t=>{
+  const script=[
+    "const fs=require('node:fs'); fs.readFileSync(0);",
+    "fetch(process.env.ANTHROPIC_BASE_URL+'/v1/messages',{method:'POST',",
+    "headers:{'x-api-key':process.env.ANTHROPIC_API_KEY,'content-type':'application/json'},",
+    "body:JSON.stringify({model:'fixture',messages:[{role:'user',content:'a'.repeat(13*1024*1024)}]})",
+    "}).then(async r=>{await r.text();process.exitCode=r.status===413?1:2})"
+  ].join('');
+  const {send,read,turn}=harness(t,'CLAUDE','claude',script,'work');
+  send({type:'init',managed:true,model:'fixture',profileRevision:'fixture-version'});
+  assert.equal((await read()).type,'ready');
+  assert.deepEqual(await turn('大上下文'),[{type:'error',reason:'requestTooLarge'}]);
+});
+
+test('CLI 组长已退出时只回收管道，延迟强停也要重新检查归属',async()=>{
+  const vm=await import('node:vm');
+  const code=asset('bridge');
+  const stop=code.slice(code.indexOf('function stop('),code.indexOf('function secrets('));
+  for(const when of ['before','between','never']){
+    let later, closed=0;
+    const signals=[], pipe={destroy(){closed++;}};
+    const child={pid:56789,exitCode:when==='before'?0:null,signalCode:null,stdout:pipe,stdin:pipe};
+    vm.runInNewContext(stop+'stop(turn);',{turn:{child},process:{kill:(id,sig)=>signals.push([id,sig])},
+      setTimeout:callback=>later=callback});
+    if(when==='between')child.signalCode='SIGTERM';
+    later?.();
+    assert.equal(closed,2);
+    assert.deepEqual(signals,[[-56789,'SIGTERM'],[-56789,'SIGKILL']].slice(0,{before:0,between:1,never:2}[when]));
   }
 });

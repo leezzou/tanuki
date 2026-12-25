@@ -10,7 +10,9 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 /** 用户选中的图片只在本次识别期间留在内存。不请求图库权限，不写入缓存或配对记录。 */
-internal fun pairCodeImage(stream: InputStream): PairCode {
+internal fun pairCodeImage(stream: InputStream): PairCode = PairCode.read(pairImageText(stream), System.currentTimeMillis())
+
+internal fun pairImageText(stream: InputStream): String {
     val out = ByteArrayOutputStream()
     val bytes = ByteArray(8192)
     while (true) {
@@ -45,7 +47,7 @@ internal fun pairCodeImage(stream: InputStream): PairCode {
             } catch (_: com.google.zxing.ReaderException) {
                 continue
             }
-            return PairCode.read(result.text, System.currentTimeMillis())
+            return result.text
         }
         throw PairProblem("没找到配对码，请先裁剪图片或改用扫码")
     } finally {

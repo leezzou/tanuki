@@ -18,7 +18,8 @@ part 'team.dart';
 typedef _Row = Map<Object?, Object?>;
 
 class _Tools {
-  _Tools(this.session, {this.local = false});
+  _Tools(this.session, {this.local = false, this.sshScope});
+  final String? sshScope;
 
   final bool local;
 
@@ -34,8 +35,9 @@ class _Tools {
     final result = await _methods.invokeMethod<T>(method, {
       'page': page,
       'session': session,
-      if (local) 'local': true,
       ...args,
+      if (local) 'local': true,
+      if (sshScope != null) 'sshScope': sshScope,
     });
     return result as T;
   }

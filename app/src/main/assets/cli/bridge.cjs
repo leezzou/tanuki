@@ -26,6 +26,7 @@ const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const error = message => send({type:'error',message});
 let config, active, sessionId, binary, managedBinary = false, closing = false;
 let history = [];
+let reasoningThread;
 let trustRequest, trustedFolder;
 
 // 只为本机启动器指定的工作区生成临时规则，不替代用户已有的 Gemini 目录决策。
@@ -450,12 +451,28 @@ function readEvent(turn,event) {
   if ((type === 'error' && program !== 'CODEX') || event.is_error === true) turn.failed = true;
   switch (program) {
     case 'CODEX':
-      if (type === 'thread.started') remember(event.thread_id);
-      if (type === 'item.completed' && event.item?.type === 'agent_message') append(event.item.text);
+      if (type === 'thread.started') {
+        // 只有官方 CLI 明确确认了本轮指定的 resume 线程，才可复用前一成功回合的内存。
+        if(turn.previous && turn.previous.id===event.thread_id && !turn.authorized && !turn.access.size)
+          turn.conversation=turn.previous.conversation;
+        if(turn.id && turn.id!==event.thread_id)turn.conversation=undefined;
+        turn.previous=undefined;
+        remember(event.thread_id);
+      }
+      if (!turn.pendingModel && type === 'item.completed' && event.item?.type === 'agent_message') append(event.item.text);
       if (type === 'turn.failed') turn.failed = true;
       break;
     case 'CLAUDE':
     case 'QWEN': {
+      // Claude 会把失败响应伪装为 assistant 正文。按结构化标志和本轮网关回执判断，
+      // 不匹配模型正文中的数字，也不删除在这次失败前已经展示的普通文本。
+      if (program==='CLAUDE' && type==='assistant' &&
+          (event.isApiErrorMessage===true || event.is_error===true || event.error ||
+           (turn.modelStatus && !turn.partial))) {
+        if (!turn.modelStatus) turn.failed=true;
+        turn.partial=false;
+        break;
+      }
       if (type === 'system' || type === 'result') remember(event.session_id);
       const chunk = type === 'stream_event' ? event.event : event;
       if (chunk?.type === 'content_block_delta' && chunk.delta?.type === 'text_delta') {
@@ -468,7 +485,7 @@ function readEvent(turn,event) {
         turn.partial = false;
       } else if (type === 'result') {
         if (event.subtype && event.subtype !== 'success') turn.failed = true;
-        if (!turn.answer && !turn.failed) append(event.result);
+        if (!turn.answer && !turn.failed && !turn.modelStatus) append(event.result);
       }
       break;
     }
@@ -533,7 +550,8 @@ function stop(turn) {
   turn.stopping = true;
   if (!turn.child) return finish(turn,1);
   function kill(signal) {
-    if (!turn.child.pid) return;
+    // 后代持有管道会推迟 close。若 Node 已收回组长，不能再用它的旧编号发信号。
+    if (!turn.child.pid || turn.child.exitCode!=null || turn.child.signalCode!=null) return;
     try { process.kill(-turn.child.pid,signal); }
     catch { try { turn.child.kill(signal); } catch {} }
   }
@@ -571,8 +589,9 @@ function finish(turn,code) {
   if (!turn.cancelled) {
     try { consume(turn,'',true); } catch { turn.failed = true; }
   }
-  const incomplete = turn.failed || code !== 0 || !turn.answer.trim();
-  if (config.managed && !turn.authorized && (turn.denied || turn.cancelled || incomplete)) sessionId=undefined;
+  const incomplete = turn.failed || turn.modelStopped || turn.pendingModel || code !== 0 || !turn.answer.trim();
+  if (config.managed && (!turn.authorized || turn.pendingModel) &&
+      (turn.denied || turn.cancelled || turn.reasoningError || incomplete)) sessionId=undefined;
   if (turn.cancelled) return send({type:'done',reason:'cancelled'});
   if (program === 'GEMINI' && code === 55 && !turn.failed && !turn.answer && !turn.id && !trustedFolder) {
     const folder = workspaceIdentity();
@@ -580,10 +599,16 @@ function finish(turn,code) {
     return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
   }
   if (turn.denied) return send({type:'error',reason:'channel'});
+  if (turn.reasoningError) return send({type:'error',reason:turn.reasoningError});
   if (turn.agyVersion) return send({type:'error',reason:'agyVersion'});
   if (code>0 && turn.workspaceProc && !turn.answer && !turn.id && !turn.authorized && limitedWorkspace())
     return send({type:'error',reason:'workspaceProc'});
+  if (incomplete && config.managed && !turn.authorized && turn.modelStatus===413)
+    return send({type:'error',reason:'requestTooLarge'});
+  if (incomplete && turn.modelStatus) return send({type:'error',reason:'modelRequest',status:turn.modelStatus});
   if (incomplete) return error(failure);
+  if (turn.conversation && turn.authorized && turn.id)
+    reasoningThread={id:turn.id,conversation:turn.conversation};
   if (turn.pending) send({type:'text',text:turn.pending});
   if (turn.id && turn.id !== sessionId) {
     sessionId = turn.id;
@@ -654,11 +679,13 @@ function authorize(turn) {
       if(route?.apiKey)turn.secret=route.apiKey;
       resolve(route);
     });
-    send({type:'channel',request});
+    send({type:'channel',request,...(turn.pendingModel?{pendingModel:true}:{})});
   });
 }
 
-function prompt(text,approve,tools) {
+function prompt(text,approve,tools,reasoningEffort) {
+  if(reasoningEffort!==undefined)
+    check(config.managed && program==='CODEX' && managedGateway.acceptsEffort(config.model,reasoningEffort));
   const pending = trustRequest;
   trustRequest = undefined;
   const workspace = program === 'GEMINI' ? workspaceIdentity()?.id : undefined;
@@ -670,8 +697,20 @@ function prompt(text,approve,tools) {
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
   const request = invocation(text);
   const turn = active = {text,workspace,id:request.id,buffer:'',answer:'',pending:''};
+  if (config.managed && program==='CODEX') {
+    turn.reasoningEffort=reasoningEffort;
+    // Codex 在请求模型前就把输入写入自己的线程。只有通过本地思考校验才可保留该线程。
+    // 即使界面未提供强度选项，CLI 仍可按自己的设置请求思考。
+    turn.pendingModel=true;
+    turn.conversation={};
+    if (reasoningThread && sessionId===reasoningThread.id) turn.previous=reasoningThread;
+    reasoningThread=undefined;
+  }
   if (tools?.length && typeof douyaToolHost !== 'undefined' && (program!=='ANTIGRAVITY'||config.managed)) {
-    turn.device = douyaToolHost.create(program,tools,send,()=>active===turn && !turn.stopping && !turn.cancelled);
+    turn.device = douyaToolHost.create(program,tools,frame=>{
+      if (frame.type==='tool' && frame.status==='completed') turn.toolCompleted=true;
+      send(frame);
+    },()=>active===turn && !turn.stopping && !turn.cancelled && !turn.modelStopped,()=>!turn.pendingModel);
   }
   const proxy = config.managed || (config.baseUrl && (program === 'PI' || program === 'OPENCODE'));
   if (!proxy && !turn.device) return launch(turn,request);
@@ -682,7 +721,20 @@ function prompt(text,approve,tools) {
     if (!proxy) { res.writeHead(404); return res.end(); }
     if (config.managed) {
       managedGateway.handle({req,res,token:turn.token,model:config.model,antigravity:turn.agy?.tools,authorize:()=>authorize(turn),
-        live:()=>active===turn && !turn.stopping,onDenied:()=>{turn.denied=true;}});
+        conversation:turn.conversation,reasoningEffort:turn.reasoningEffort,
+        onReasoningUnavailable:reason=>{turn.reasoningError=reason;},
+        onModelStart:()=>{
+          if (!turn.pendingModel) return;
+          turn.pendingModel=false;
+          send({type:'modelStarted'});
+        },
+        onModelStatus:status=>{
+          if (turn.modelStopped) return;
+          turn.modelStatus=status===200?0:status;
+          // 工具已经执行后，拒绝客户端因流式回退等原因再次提交同一条计费请求。
+          if (turn.modelStatus===413 || turn.modelStatus && turn.toolCompleted) turn.modelStopped=true;
+        },
+        live:()=>active===turn && !turn.stopping && !turn.reasoningError && !turn.modelStopped,onDenied:()=>{turn.denied=true;}});
     } else {
       try { forward(turn,req,res); } catch { res.destroy(); }
     }
@@ -734,6 +786,8 @@ function launch(turn,{args,input}) {
     if (managedBinary) binary = resolveBinary(config.managed);
     if (config.managed && program === 'CODEX') {
       // 每轮网关都使用随机端口，端口只对本次 exec 有效。凭据通过临时环境变量传递。
+      // 此参数只覆盖当前 exec。下一条消息恢复 CLI 原有默认，不写用户配置文件。
+      if (turn.reasoningEffort) args.splice(1,0,'-c','model_reasoning_effort='+JSON.stringify(turn.reasoningEffort));
       const endpoint = JSON.stringify(turn.origin+'/v1');
       args.splice(1,0,'-c','model_provider="douya"','-c',
         'model_providers.douya={name="Douya",wire_api="responses",env_key="DOUYA_GATEWAY_KEY",base_url='+endpoint+'}');
@@ -795,7 +849,7 @@ function handle(line) {
       return;
     }
     check(frame.type === 'prompt' && !active);
-    prompt(frame.text,frame.trustWorkspace,frame.deviceTools);
+    prompt(frame.text,frame.trustWorkspace,frame.deviceTools,frame.reasoningEffort);
   } catch (cause) {
     if (cause===agyVersionError) {
       send({type:'error',reason:'agyVersion'});

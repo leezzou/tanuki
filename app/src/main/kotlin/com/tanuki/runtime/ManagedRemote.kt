@@ -91,7 +91,7 @@ internal class ManagedRemote(private val script: () -> ByteArray) {
             val channel = session.openChannel("exec") as ChannelExec
             val response = LimitedResponse()
             try {
-                channel.setCommand(command)
+                channel.setCommand("${sshSearchPath()} && exec $command")
                 channel.setInputStream(script().inputStream())
                 channel.setOutputStream(response)
                 channel.setErrStream(null)

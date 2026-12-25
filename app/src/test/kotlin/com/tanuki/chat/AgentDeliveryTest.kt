@@ -105,6 +105,66 @@ class AgentDeliveryTest {
         assertEquals("",t.continuation)
     }
 
+    @Test fun disconnectDoesNotConfuseCheckingDispatchAndAuthorizedPrompts() {
+        for (phase in listOf("checking", "dispatched", "authorized")) {
+            val t = thread()
+            val owner = kotlinx.coroutines.Job()
+            t.job = owner
+            t.continuation = "before"
+            t.stageSend(t.draft)
+            if (phase != "checking") t.dispatchPrompt()
+            if (phase == "authorized") t.update(mapOf("type" to "authorized"))
+            assertTrue(t.finishConnection(owner, null))
+            assertFalse(t.running || t.live || t.checkingAccess)
+            assertEquals(0, t.response)
+            assertEquals(if (phase == "checking") "before" else "", t.archiveSession)
+            if (phase == "authorized") {
+                assertEquals("保留原文", t.history.single()["text"])
+                assertEquals("", t.draft)
+            } else {
+                assertTrue(t.history.isEmpty())
+                assertEquals("  保留原文  ", t.draft)
+            }
+            owner.complete()
+        }
+    }
+
+    @Test fun idleDisconnectRetainsSuccessfulContinuationAndNeverChangesCompletedText() {
+        val t = thread()
+        val owner = kotlinx.coroutines.Job()
+        t.job = owner
+        t.begin("已完成")
+        t.update(mapOf("type" to "session", "id" to "previous"))
+        t.update(mapOf("type" to "chunk", "text" to "完整回答"))
+        t.update(mapOf("type" to "done"))
+        val expected = t.history.toList()
+        assertTrue(t.finishConnection(owner, null))
+        assertEquals(expected, t.history)
+        assertEquals("previous", t.archiveSession)
+        assertEquals(1, t.response)
+        owner.complete()
+    }
+
+    @Test fun closingThePoolSealsVisibleOutputBeforeTheDelayedReaderExits() {
+        val t = thread()
+        val owner = kotlinx.coroutines.Job()
+        t.job = owner
+        t.continuation = "incomplete"
+        t.stageSend(t.draft)
+        t.dispatchPrompt()
+        t.update(mapOf("type" to "authorized"))
+        t.update(mapOf("type" to "chunk", "text" to "已显示"))
+        t.edit++
+        t.draft = "新输入"
+        t.endConnection()
+        assertEquals("", t.archiveSession)
+        assertEquals("新输入", t.draft)
+        val before = AgentArchive.transcript(t.history, 65536, archive = true)
+        assertEquals(true, before.getJSONObject(1).getBoolean("interrupted"))
+        assertTrue(t.finishConnection(owner, null) { fail("已关闭的进程不能重复写盘") })
+        assertEquals(before.toString(), AgentArchive.transcript(t.history, 65536, archive = true).toString())
+    }
+
     @Test fun earlyStopKeepsConnectionAndDoesNotConsumeNewAttempt() {
         val t=thread()
         t.stageSend(t.draft)

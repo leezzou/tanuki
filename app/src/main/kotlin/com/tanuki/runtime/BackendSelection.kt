@@ -1,5 +1,16 @@
 package com.tanuki.runtime
 
+/** 权限由注册能力决定。新后端不能因为名称陌生或漏写标记而出现在免 Root 列表。 */
+internal data class BackendRegistration(val id: String, val privileged: Boolean) {
+    inline fun visible(rootAllowed: Boolean, restriction: () -> String?) =
+        !privileged || (rootAllowed && restriction() == null)
+
+    fun checked(sample: BackendProbe): BackendProbe {
+        require(sample.id == id) { "检测结果与注册的运行方式不一致" }
+        return sample.copy(privileged = privileged)
+    }
+}
+
 /** 当前实际可用的方式与推荐方式独立计算。手动偏好由调用方持久保存，检测失败不改写它。 */
 internal data class BackendDecision(
     val active: String?,

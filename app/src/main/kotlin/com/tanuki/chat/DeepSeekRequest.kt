@@ -3,13 +3,15 @@ package com.tanuki.chat
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 只允许用户文字、已提供的图片字节及本地函数调用，不允许远端工具或引用任意 URL 的内容。 */
-internal fun deepSeekRequest(expected: String, bytes: ByteArray): ByteArray {
+/** 仅受管 Codex 支持回传同一账号签发的思考块。禁止远端工具和外部资源引用。 */
+internal fun deepSeekRequest(expected: String, bytes: ByteArray, allowThinking: Boolean): ByteArray {
     require(bytes.size in 1..8*1024*1024 && ChannelAccess.valid(expected))
     val text = bytes.toString(Charsets.UTF_8)
     ModelChannel.checkDepth(text)
     val input = JSONObject(text)
     require(input.getString("model") == expected)
+    val thinking = input.optJSONObject("thinking")?.optString("type") == "enabled"
+    require(!thinking || allowThinking)
 
     fun validate(content: Any, role: String) {
         if (content is String) return
@@ -17,6 +19,8 @@ internal fun deepSeekRequest(expected: String, bytes: ByteArray): ByteArray {
         for (block in content.objects()) {
             when (block.getString("type")) {
                 "text" -> require(block.get("text") is String)
+                "thinking" -> require(thinking && role == "assistant" && block.length() == 3 &&
+                    block.get("thinking") is String && (block.get("signature") as? String)?.isNotBlank() == true)
                 "image" -> {
                     val source = block.getJSONObject("source")
                     require(role in setOf("user","tool") && source.optString("type") == "base64" &&
@@ -42,8 +46,12 @@ internal fun deepSeekRequest(expected: String, bytes: ByteArray): ByteArray {
     }
     val result = JSONObject().put("model",expected).put("messages",messages)
         .put("stream",true).put("max_tokens",input.optInt("max_tokens",8192).coerceIn(1,131072))
-        // 其他 CLI 的历史不含 DeepSeek 签发的推理块，不能把工具历史当成可续接的思考链。
-        .put("thinking",JSONObject().put("type","disabled"))
+        .put("thinking", JSONObject().put("type", if (thinking) "enabled" else "disabled"))
+    if (thinking) {
+        val effort = input.getJSONObject("output_config").getString("effort")
+        require(effort in setOf("low", "high", "max"))
+        result.put("output_config", JSONObject().put("effort", effort))
+    }
     if (!input.isNull("system")) {
         validate(input.get("system"),"system")
         result.put("system",input.get("system"))

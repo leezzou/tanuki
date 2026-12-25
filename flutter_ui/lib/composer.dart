@@ -243,6 +243,120 @@ class _ComposerModels extends StatelessWidget {
   }
 }
 
+class _EffortButton extends StatelessWidget {
+  const _EffortButton(this.chat);
+  final ChatModel chat;
+  static const _labels = {
+    'default': '默认',
+    'none': '关闭',
+    'low': '低',
+    'high': '高',
+    'max': '最高',
+  };
+  static const _icons = {
+    'default': Icons.psychology_outlined,
+    'none': Icons.bolt_outlined,
+    'low': Icons.signal_cellular_alt_1_bar_rounded,
+    'high': Icons.signal_cellular_alt_2_bar_rounded,
+    'max': Icons.signal_cellular_alt_rounded,
+  };
+
+  Future<void> _show(
+    BuildContext context,
+    String marker,
+    String selected,
+  ) async {
+    final id = chat.id;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      sheetAnimationStyle: panelMotion(context),
+      isScrollControlled: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * .86,
+      ),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.only(bottom: 12),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(22, 0, 22, 10),
+              child: Text('本轮思考强度', style: Theme.of(ctx).textTheme.titleMedium),
+            ),
+            for (final entry in _labels.entries)
+              ListTile(
+                selected: selected == entry.key,
+                leading: Icon(_icons[entry.key]),
+                title: Text(entry.value),
+                trailing: entry.key == selected
+                    ? const Icon(Icons.check_rounded)
+                    : null,
+                onTap: () => Navigator.of(ctx).pop(entry.key),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!context.mounted || choice == null || id != chat.id) return;
+    chat.chooseEffort(marker, choice);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final marker = chat.effortMarker;
+    final value = chat.requestedEffort ?? 'default';
+    final color = Theme.of(context).colorScheme;
+    final wide =
+        MediaQuery.sizeOf(context).width >= 364 &&
+        MediaQuery.textScalerOf(context).scale(12) < 18;
+    return SizedBox(
+      width: wide ? 70 : 42,
+      height: 42,
+      child: Tooltip(
+        message: '本轮思考强度',
+        child: TextButton(
+          style: TextButton.styleFrom(
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(36, 36),
+            foregroundColor: value == 'default'
+                ? color.onSurfaceVariant
+                : color.primary,
+            backgroundColor: value == 'default'
+                ? null
+                : color.primaryContainer.withValues(alpha: .5),
+          ),
+          onPressed: marker.isEmpty
+              ? null
+              : () => _show(context, marker, value),
+          child: Semantics(
+            label: '本轮思考强度，${_labels[value]}',
+            excludeSemantics: true,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(_icons[value], size: 20),
+                if (wide) ...[
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      value == 'default' ? '思考' : _labels[value]!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class Composer extends StatelessWidget {
   const Composer({super.key, required this.chat, required this.open});
   final ChatModel chat;
@@ -508,6 +622,7 @@ class Composer extends StatelessWidget {
                         ),
                       ),
                     Expanded(child: _ComposerModels(chat, open)),
+                    if (chat.effortAvailable) _EffortButton(chat),
                     if (busy && !cli && hasText && !chooseModel)
                       SizedBox(
                         width: actionWidth,

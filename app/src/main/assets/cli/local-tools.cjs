@@ -14,7 +14,7 @@ const douyaToolHost = (() => {
   const extraLabels={
     mcp_catalog:{catalog:'查看 MCP 工具'},mcp_call:{call:'调用 MCP 工具'},
     skill_list:{list:'查看技能'},skill_read:{read:'读取技能'},
-    workspace_read:{list:'浏览项目',read:'读取项目文件'},workspace_write:{create:'新建项目文件'}
+    workspace_read:{list:'浏览项目',read:'读取项目文件'},workspace_write:{create:'新建项目文件',propose_edit:'提议修改项目文件'}
   };
   let module;
   const getModule = () => module ??= import('data:text/javascript;base64,'+douyaToolSource);
@@ -58,10 +58,10 @@ const douyaToolHost = (() => {
     process.stdout.on('error',()=>process.exit(1));
   }
 
-  function create(program,names,send,live) {
+  function create(program,names,send,live,canInvoke=()=>true) {
     if (!Array.isArray(names) || !names.length || !supported.has(program)) return;
     if (names.length>offered.size || names.some(n=>!offered.has(n))) throw Error('unknown device tool');
-    return {names:[...new Set(names)],secret:randomUUID(),calls:new Map(),send,live};
+    return {names:[...new Set(names)],secret:randomUUID(),calls:new Map(),send,live,canInvoke};
   }
 
   function configure(turn,program,args,env) {
@@ -168,7 +168,8 @@ const douyaToolHost = (() => {
   function ask(context,tool,method,params) {
     const extra=Object.hasOwn(extraLabels,tool);
     const actions=extra?extraLabels[tool]:labels;
-    if(!context.live() || !context.names.includes(tool) || context.calls.size>0 ||
+    // CLI 在联系模型之前先初始化 MCP 并列出工具。仅实际调用需要通过本轮模型授权。
+    if(!context.live() || !context.canInvoke() || !context.names.includes(tool) || context.calls.size>0 ||
         !Object.hasOwn(actions,method) || Buffer.byteLength(JSON.stringify(params))>65536) return unavailable();
     return new Promise(resolve=>{
       const request=randomUUID();

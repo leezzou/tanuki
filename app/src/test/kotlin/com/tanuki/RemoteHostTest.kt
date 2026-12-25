@@ -359,7 +359,7 @@ class RemoteHostTest {
     }
 
     @Test
-    fun switchingRemoteHostSwitchesCookiesBeforePublishingLocalFallback() = runBlocking {
+    fun switchingRemoteHostKeepsPreviousCookiesAndEndpointWhileConfirming() = runBlocking {
         val fixture = Fixture()
         val transport = FakeTransport(fingerprint = "SHA256:new")
         val machine = RemoteHostMachine()
@@ -371,10 +371,13 @@ class RemoteHostTest {
         val controller = RemoteHostController(fixture.storage, transport, scope, machine, activateScope = { cookieScopes += it })
         val result = controller.attempt(config(host = "b.example.test"), keepTunnel = true)
         assertTrue(result is RemoteAttemptResult.HostKeyConfirmation)
-        assertEquals(listOf("local"), cookieScopes)
-        assertEquals(RemotePhase.CONNECTING, machine.status.phase)
-        assertEquals("local", machine.status.cookieScope)
-        assertEquals("http://127.0.0.1:41000", machine.origin)
+        assertTrue(cookieScopes.isEmpty())
+        assertEquals(RemotePhase.REMOTE, machine.status.phase)
+        assertEquals("remote:a", machine.status.cookieScope)
+        assertEquals("http://127.0.0.1:42000", machine.origin)
+        controller.cancelHostKey()
+        assertTrue(cookieScopes.isEmpty())
+        assertEquals("http://127.0.0.1:42000", machine.origin)
     }
 
     @Test
@@ -409,8 +412,12 @@ class RemoteHostTest {
             machine,
             activateScope = { throw IllegalStateException("synthetic cookie switch failure") }
         )
-        val result = controller.attempt(config(host = "b.example.test"), keepTunnel = true)
+        val first = controller.attempt(config(host = "b.example.test"), keepTunnel = true)
+        assertTrue(first is RemoteAttemptResult.HostKeyConfirmation)
+        val result = controller.confirmHostKeyNow()
         assertTrue(result is RemoteAttemptResult.Failure)
+        assertNull(fixture.storage.load())
+        assertNull(fixture.storage.knownFingerprint("b.example.test", 22))
         assertEquals(RemotePhase.REMOTE, machine.status.phase)
         assertEquals("http://127.0.0.1:42000", machine.origin)
         assertEquals("remote:a", machine.status.cookieScope)

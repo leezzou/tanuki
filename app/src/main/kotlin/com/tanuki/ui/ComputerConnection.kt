@@ -1,0 +1,251 @@
+package com.tanuki.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import com.tanuki.runtime.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal const val HOST_KEY_HELP = "Mac 或 Linux 在电脑终端运行下方命令。核对其中一条 SHA256 与手机完全一致。"
+internal const val HOST_KEY_COMMAND = "for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \"\$key\"; done"
+
+@Composable
+internal fun HostKeyHelp() {
+    var windows by remember { mutableStateOf(false) }
+    Text(if (windows) "在电脑的 PowerShell 运行下方命令，核对其中一条 SHA256 与手机完全一致。" else HOST_KEY_HELP,
+        style = MaterialTheme.typography.bodySmall)
+    SelectionContainer {
+        Text(if (windows) "Get-ChildItem \"\$env:ProgramData\\ssh\\ssh_host_*_key.pub\" | ForEach-Object { ssh-keygen -lf \$_.FullName }" else HOST_KEY_COMMAND,
+            style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+    }
+    TextButton(onClick = { windows = !windows }) { Text(if (windows) "查看 Mac / Linux 命令" else "查看 Windows 命令") }
+}
+
+/** 临时输入不放入 SavedState，也不在主机、认证方式或对话框之间复用。 */
+@Composable
+internal fun ComputerDialog(
+    initialAddress: String,
+    model: TanukiUiModel,
+    c: TanukiUiCallbacks,
+    onClose: () -> Unit,
+    onConnected: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var target by remember { mutableStateOf(initialAddress) }
+    var account by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var key by remember { mutableStateOf<PickedPrivateKey?>(null) }
+    var pass by remember { mutableStateOf("") }
+    var useKey by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf("") }
+    var reading by remember { mutableStateOf(false) }
+    var help by remember { mutableStateOf(false) }
+    var submitted by remember { mutableStateOf<RemoteHostConfig?>(null, referentialEqualityPolicy()) }
+    val parsed = remember(target) { ComputerTarget.parse(target) }
+    // 使用本次提交的对象身份，不能由历史同名连接的迟到结果确认成功。
+    val mine = submitted != null && submitted === model.remoteAttemptConfig
+    val pending = model.remotePendingFingerprint.takeIf { mine }
+    val failure = model.remoteFailure.takeIf { mine }
+    val busy = model.remoteBusy || reading
+    val cancelId = model.remoteCancellableId.takeIf { mine }
+    var confirmSwitch by remember { mutableStateOf<Int?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || !useKey) {
+            reading = false
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            try {
+                key = withContext(Dispatchers.IO) { readPrivateKey(context, uri) }
+                problem = ""
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { problem = "未能读取私钥，请选择 64 KiB 以内的私钥文件" }
+            finally { reading = false }
+        }
+    }
+
+    fun edit() { submitted = null; problem = "" }
+    fun close() {
+        if (reading) return
+        if (cancelId != null) {
+            if (!c.cancelRemoteAttempt(cancelId)) return
+        } else if (busy || pending != null) return
+        onClose()
+    }
+    fun submit(replacing: Int? = null) {
+        if (busy || model.remotePendingFingerprint != null) return
+        val destination = parsed ?: run {
+            problem = "请输入电脑 IP、主机名或 SSH 登录地址"
+            return
+        }
+        val user = destination.user ?: account.trim()
+        if (user.isEmpty()) { problem = "请输入电脑的登录用户名"; return }
+        if (useKey && key == null) { problem = "请选择 SSH 私钥"; return }
+        val config = destination.config(user,if (useKey) RemoteAuthType.PRIVATE_KEY else RemoteAuthType.PASSWORD,
+            password,key?.text.orEmpty(),pass)
+        config.validationError()?.let { problem = it; return }
+        val currentId = model.remote.agentConnectionId
+        if (model.remote.sshConnected && currentId != null && currentId != replacing) {
+            confirmSwitch = currentId
+            return
+        }
+        problem = ""
+        submitted = config
+        c.connectRemoteHost(config,null)
+    }
+    LaunchedEffect(mine,model.remoteAttemptSucceeded,model.remote.sshConnected) {
+        if (mine && model.remoteAttemptSucceeded && model.remote.sshConnected) onConnected()
+    }
+    Dialog(onDismissRequest = ::close, properties = DialogProperties(
+        usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn,
+        dismissOnClickOutside = false
+    )) {
+        Surface(Modifier.fillMaxSize(),color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()
+                .widthIn(max = 640.dp).padding(horizontal = 20.dp)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 66.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (pending == null) "连接电脑" else "确认电脑身份",
+                        style = MaterialTheme.typography.titleLarge,modifier = Modifier.weight(1f))
+                    TextButton(onClick = ::close,enabled = !busy || cancelId != null) {
+                        Text(if (busy && cancelId != null) "取消连接" else "取消")
+                    }
+                }
+                val scroll = rememberScrollState()
+                LaunchedEffect(pending, cancelId) {
+                    if (pending != null) scroll.scrollTo(0)
+                }
+                Column(Modifier.weight(1f).verticalScroll(scroll),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (pending != null) {
+                        HostKeyConfirmationCard(pending, model.remotePendingHost, cancelId, c)
+                    } else {
+                        if (initialAddress.isNotEmpty() && initialAddress == target) {
+                            Text("已从同一 Wi-Fi 选择电脑，请先核对地址", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        OutlinedTextField(value = target, onValueChange = {
+                            if (it.length <= 384) {
+                                if (target != it) { password = ""; key = null; pass = "" }
+                                target = it
+                                edit()
+                            }
+                        },modifier = Modifier.fillMaxWidth(),enabled = !busy,singleLine = true,
+                            label = { Text("电脑地址") }, placeholder = { Text("192.168.1.20 或 Mac.local") },
+                            supportingText = { Text(if (parsed == null) "也可粘贴 ssh 用户名@地址，支持指定端口"
+                                else "${parsed.host} · SSH ${parsed.port}") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                        OutlinedTextField(value = parsed?.user ?: account,
+                            onValueChange = {
+                                if (it.length <= 64) {
+                                    if (it != account) { password = ""; key = null; pass = "" }
+                                    account = it
+                                    edit()
+                                }
+                            },
+                            label = { Text("电脑用户名") }, singleLine = true,
+                            readOnly = parsed?.user != null, enabled = !busy,
+                            trailingIcon = parsed?.user?.let { current ->
+                                @Composable {
+                                    TextButton(onClick = {
+                                        account = current
+                                        target = parsed.address
+                                        edit()
+                                    }, enabled = !busy) { Text("修改") }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (keyMode in listOf(false,true)) {
+                                FilterChip(selected = useKey == keyMode,enabled = !busy,onClick = {
+                                    if (useKey != keyMode) {
+                                        password = ""; key = null; pass = ""
+                                        useKey = keyMode; edit()
+                                    }
+                                },label = { Text(if (keyMode) "私钥" else "密码") })
+                            }
+                        }
+                        if (useKey) {
+                            OutlinedButton(onClick = {
+                                reading = true
+                                try { picker.launch(arrayOf("*/*")) } catch (_: Exception) {
+                                    reading = false
+                                    problem = "系统文件选择器不可用"
+                                }
+                            },enabled = !busy) { Text(key?.name ?: "选择私钥文件") }
+                        }
+                        OutlinedTextField(value = if (useKey) pass else password, onValueChange = {
+                            if (it.length <= 1024) {
+                                if (useKey) pass = it else password = it
+                                edit()
+                            }
+                        }, label = { Text(if (useKey) "私钥口令（可选）" else "电脑登录密码") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth(),enabled = !busy,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                        Text("连接成功后，登录信息加密保存在这台手机上。",style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (busy) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text(if (reading) "正在读取私钥" else model.remoteStage?.label ?: "正在连接电脑")
+                        } else if (problem.isNotEmpty() || failure != null || (mine && model.remoteError.isNotEmpty())) {
+                            Text(problem.ifEmpty { failure?.reason ?: model.remoteError },color = MaterialTheme.colorScheme.error)
+                            failure?.suggestion?.takeIf { it.isNotBlank() }?.let { Text(it,style = MaterialTheme.typography.bodyMedium) }
+                        }
+                        Button(onClick = { submit() }, enabled = !busy && model.remotePendingFingerprint == null,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text(if (busy) "请稍候" else if (failure != null) "重新连接" else "连接")
+                        }
+                        TextButton(onClick = { help = !help }) { Text(if (help) "收起" else "如何找到电脑地址和用户名？") }
+                        if (help) ComputerGuide()
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+        }
+    }
+    confirmSwitch?.let { connection ->
+        AlertDialog(
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            onDismissRequest = { confirmSwitch = null },
+            title = { Text("切换电脑？") },
+            text = { Text("新连接成功后会断开「${model.remote.host}」，运行中的任务和电脑终端可能中断。") },
+            confirmButton = { TextButton(onClick = {
+                confirmSwitch = null
+                if (model.remote.agentConnectionId == connection) submit(connection)
+            }) { Text("继续连接") } },
+            dismissButton = { TextButton(onClick = { confirmSwitch = null }) { Text("取消") } }
+        )
+    }
+}
+
+@Composable
+internal fun ComputerGuide() {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("手机和电脑连上同一 Wi-Fi。部分电脑不会自动出现，知道地址就能手动连接。")
+        Text("Mac",style = MaterialTheme.typography.titleSmall)
+        Text("打开「系统设置 → 通用 → 共享 → 远程登录」。把这里显示的 ssh 命令填进电脑地址。")
+        Text("Linux",style = MaterialTheme.typography.titleSmall)
+        Text("确认 SSH 服务已启动。在终端运行 hostname -I 查看局域网地址，运行 whoami 查看用户名。")
+        Text("Windows",style = MaterialTheme.typography.titleSmall)
+        Text("启用 OpenSSH 服务器后，在命令提示符运行 ipconfig 查看 IPv4 地址，运行 echo %USERNAME% 查看用户名。请用账号密码登录，不能用 PIN。")
+        Text("普通 Windows 连接可用终端。运行助手需要连接到带 Node.js 的 Linux 环境，例如 WSL 中的 SSH 服务。")
+    }
+}

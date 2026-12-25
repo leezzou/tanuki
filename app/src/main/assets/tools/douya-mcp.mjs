@@ -30,8 +30,9 @@ const extraTools=[
   tool('mcp_call','调用已授权服务器的一项工具。先用 mcp_catalog 查看参数。arguments 是对象的 JSON 字符串，执行前由用户确认。',{server:str,name:str,arguments:str},['server','name','arguments']),
   tool('skill_list','列出当前助手已授权使用的本机技能。'),
   tool('skill_read','读取已授权技能的说明。仅在与用户当前请求有关时使用。',{name:str},['name']),
-  tool('workspace_read','列出已选项目的目录或读取 UTF-8 小文件。path 为项目内相对路径，空字符串表示根目录。需用户确认。',{action:action('list','read'),path:str},['action','path']),
-  tool('workspace_write','在用户事先选定的项目中新建 UTF-8 文件，不能覆盖、删除或逃逸。需用户确认全文，最多 16 KiB。',{action:action('create'),path:str,text:str},['action','path','text']),
+  tool('workspace_read','列出已选项目目录或读取 UTF-8 小文件，须用户确认。path 为相对路径，空串表示根目录。read 返回原文与本轮 version，提议修改时传给 expectedVersion。',{action:action('list','read'),path:str},['action','path']),
+  tool('workspace_write','每次限一个已选项目文件，text 为完整 UTF-8 新正文，最多 16 KiB。create 仅新建，需用户确认。收到 create_uncertain 表示可能已创建，请用户先到文件管理器核验，不得自动重试。修改已有文件请先用 workspace_read 读取，再用 propose_edit 提供同一路径和本轮 expectedVersion。pending_review 仅生成待审草稿，文件尚未修改，须用户亲自确认应用。不得声称已写入。',
+    {action:action('create','propose_edit'),path:str,text:str,expectedVersion:str},['action','path','text']),
 ];
 const localMethods={mcp_catalog:'catalog',mcp_call:'call',skill_list:'list',skill_read:'read'};
 const definitions=[...tools,...extraTools];
@@ -72,8 +73,19 @@ export async function invoke(name,args,io=local,visible){
     if(visible && extraTools.some(t=>t.name===name)){
       const method=Object.hasOwn(localMethods,name)?localMethods[name]:args.action;
       const {action,...params}=args;
+      if(name==='workspace_write'){
+        if(Buffer.byteLength(params.text)>16384)return fail('invalid_request');
+        if(method==='propose_edit'?!/^[0-9a-f]{32}$/.test(params.expectedVersion??''):
+          Object.hasOwn(params,'expectedVersion'))return fail('invalid_request');
+      }
       const reply=await io.local(method,params);
       if(!reply.ok)return fail(errorOf(reply.error?.code??reply.error));
+      if(name==='workspace_write'&&method==='propose_edit'){
+        const item=reply.result;
+        if(item?.status!=='pending_review'||item.applied!==false||typeof item.project!=='string'||
+          item.path!==params.path||item.bytes!==Buffer.byteLength(params.text))return fail('invalid_response');
+        return output({status:'pending_review',applied:false,project:item.project,path:item.path,bytes:item.bytes});
+      }
       const shown=output(reply.result);
       return name==='mcp_call'&&reply.result?.isError?{...shown,isError:true}:shown;
     }

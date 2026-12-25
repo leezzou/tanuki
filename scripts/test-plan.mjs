@@ -222,3 +222,104 @@ test('独立 DeepSeek 账号可以明确开放给 DSH，模型调用限本机授
   assert.equal(result.find(item=>item.type==='text-delta').text,'已收到');
   assert.equal(result.at(-1).reason.kind,'stop');
 });
+
+async function assertNoActions(protocol,rows){
+  const seen=[];
+  await assert.rejects(async()=>{
+    for await(const event of gateway.translated(response(rows),protocol)) {
+      if(event.call || event.finish) seen.push(event);
+    }
+  });
+  assert.deepEqual(seen,[]);
+}
+
+test('Chat 的拒绝、不同编号、截断或结束后补发的动作不能交给 CLI',async()=>{
+  const action={index:0,id:'abc',type:'function',function:{name:'weather',arguments:'{}'}};
+  const frame=(finish,delta={tool_calls:[action]})=>({choices:[{index:0,delta,finish_reason:finish}]});
+  for(const frames of [
+    [frame('stop')],[frame('length')],[frame('tool_calls',{refusal:'blocked',tool_calls:[action]})],
+    [frame('tool_calls',{tool_calls:[{...action,id:''}]})],
+    [frame('tool_calls',{tool_calls:[{...action,index:-1}]})],
+    [frame(null),frame('tool_calls',{tool_calls:[{index:0,id:'replaced',function:{}}]})],
+    [frame('stop',{content:'done'}),frame('tool_calls')],
+    [frame(null),{choices:[{index:1,delta:{},finish_reason:'tool_calls'}]}],
+  ])await assertNoActions('chat',frames);
+  const good=await collect(gateway.translated(response([frame('tool_calls'),{choices:[],usage:{total_tokens:5}}]),'chat'));
+  assert.equal(good.filter(e=>e.call).length,1);
+});
+
+test('Gemini 部分参数、拦截、不同候选项和结束后补发的工具都不会执行',async()=>{
+  const action={functionCall:{name:'weather',args:{city:'X'}}};
+  const row=(part=action,patch={})=>({candidates:[{content:{parts:[part]},finishReason:'STOP',...patch}]});
+  for(const frames of [
+    [row(),row()],[row(action,{index:1})],
+    [row(action,{safetyRatings:[{blocked:true}]})],
+    [row(action,{content:{role:'user',parts:[action]}})],
+    [{...row(),promptFeedback:{blockReason:'SAFETY'}}],
+    [row({functionCall:{name:'weather',partialArgs:[{jsonPath:'city'}],willContinue:true}})],
+    [row(action,{finishReason:'MAX_TOKENS'})],
+    [{candidates:[...row().candidates,...row().candidates]}]
+  ])await assertNoActions('gemini',frames);
+  const good=await collect(gateway.translated(response([row(),{usageMetadata:{promptTokenCount:5}}]),'gemini'));
+  assert.equal(good.filter(e=>e.call).length,1);
+});
+
+test('Responses 结束帧必须确认每个动作的身份与实参，拒绝和缺失不能触发动作',async()=>{
+  const added={type:'response.output_item.added',output_index:0,item:{...makeCall(),arguments:''}};
+  const done={type:'response.output_item.done',output_index:0,item:makeCall()};
+  for(const frames of [
+    [done,completed([])],
+    [added,completed([{...makeCall(),call_id:'changed'}])],
+    [done,completed([{...makeCall(),arguments:'{}'}])],
+    [completed([{...makeCall(),status:'incomplete'}])],
+    [completed([{...makeCall(),call_id:undefined}])],
+    [{type:'response.completed',response:{output:[makeCall()],status:'failed'}}],
+    [completed([{type:'message',content:[{type:'refusal',refusal:'blocked'}]},makeCall()])],
+    [completed([makeCall(),makeCall()])],
+    [{type:'response.refusal.delta',delta:'blocked'},completed([makeCall()])]
+  ])await assertNoActions('responses',frames);
+  const good=await collect(gateway.responseEvents(response([added,done,completed([makeCall()])])));
+  assert.equal(good.filter(e=>e.call).length,1);
+});
+
+test('同一输出项不能从拒绝或文本变成工具，也不能切换命名空间、标识符或参数',async()=>{
+  const action={...makeCall(),id:'fc_test'};
+  const added={type:'response.output_item.added',output_index:0,item:{...action,arguments:''}};
+  const done={type:'response.output_item.done',output_index:0,item:action};
+  const args={type:'response.function_call_arguments.done',output_index:0,item_id:action.id,
+    arguments:action.arguments,name:action.name};
+  const refusal={type:'refusal',refusal:'blocked'};
+  const finish=completed([action]);
+  for(const frames of [
+    [done,completed([{...action,namespace:'other'}])],
+    [{...added,item:{...action,namespace:'other'}},finish],
+    [done,completed([{...action,id:'different'}])],
+    [added,{...args,item_id:'different'},finish],
+    [added,{...args,name:'different'},finish],
+    [added,{...args,arguments:'{}'},finish],
+    [{...args,arguments:'{}'},finish],
+    [added,args,args,finish],
+    [added,args,{...args,type:'response.function_call_arguments.delta',delta:' '},finish],
+    [added,done,done,finish],
+    [completed([{...action,arguments:''}])],
+    [completed([action,{...makeCall(),call_id:'other',arguments:'['}])],
+    [{...added,item},finish],
+    [{...done,item:{...item,content:[refusal]}},finish],
+    [{...added,item:{...item,content:[refusal]}},finish],
+    [{...done,item:{...item,content:[refusal]}},completed([item,action])],
+    ...['added','done'].map(kind=>[
+      {type:'response.content_part.'+kind,output_index:0,part:refusal},completed([item,action])])
+  ]) await assertNoActions('responses',frames);
+  const good=await collect(gateway.responseEvents(response([added,args,done,finish])));
+  assert.equal(good.filter(e=>e.call).length,1);
+});
+
+test('Chat 工具调用要求助手身份与实际提供的对象参数',async()=>{
+  const tool={index:0,id:'abc',type:'function',function:{name:'weather',arguments:'{}'}};
+  const frame=(role,entry)=>({choices:[{delta:{role,tool_calls:[entry]},finish_reason:'tool_calls'}]});
+  for(const role of ['user','system','tool','']) await assertNoActions('chat',[frame(role,tool)]);
+  for(const args of [undefined,'',null,{},'null','[]','invalid'])
+    await assertNoActions('chat',[frame('assistant',{...tool,function:{...tool.function,arguments:args}})]);
+  const events=await collect(gateway.translated(response([frame('assistant',tool)]),'chat'));
+  assert.equal(events.filter(e=>e.call).length,1);
+});

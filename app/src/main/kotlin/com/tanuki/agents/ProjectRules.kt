@@ -9,6 +9,7 @@ internal data class ProjectRequest(
     val path: String,
     val text: String?,
     val bytes: Int,
+    val expectedVersion: String? = null,
 )
 
 internal object ProjectRules {
@@ -33,12 +34,13 @@ internal object ProjectRules {
     }
 
     fun parse(name: String, method: String, params: JSONObject, project: String): ProjectRequest? {
-        val create = when {
-            name == "workspace_write" && method == "create" -> true
-            name == "workspace_read" && method in setOf("list", "read") -> false
+        val fields = when {
+            name == "workspace_write" && method == "propose_edit" -> 3
+            name == "workspace_write" && method == "create" -> 2
+            name == "workspace_read" && method in setOf("list", "read") -> 1
             else -> return null
         }
-        if (!visible(project) || params.length() != (if (create) 2 else 1)) return null
+        if (!visible(project) || params.length() != fields) return null
         val path = params.opt("path") as? String ?: return null
         if (path.isEmpty()) {
             if (method != "list") return null
@@ -47,11 +49,16 @@ internal object ProjectRules {
             val parts = path.split('/')
             if (parts.size > DEPTH || !parts.all(::visible)) return null
         }
-        val text = if (create) {
+        val text = if (fields > 1) {
             val value = params.opt("text") as? String ?: return null
             if (!textAllowed(value)) return null
             value
         } else null
-        return ProjectRequest(project, method, path, text, text?.toByteArray()?.size ?: 0)
+        val expected = if (method == "propose_edit") {
+            val token = params.opt("expectedVersion") as? String ?: return null
+            if (token.length != 32 || token.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
+            token
+        } else null
+        return ProjectRequest(project, method, path, text, text?.toByteArray()?.size ?: 0, expected)
     }
 }

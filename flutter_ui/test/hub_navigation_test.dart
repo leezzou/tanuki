@@ -76,7 +76,7 @@ void main() {
       ('Antigravity 登录', '账号与模型'),
       ('Skills', 'MCP 与技能'),
       ('shizuku', '手机控制'),
-      ('SSH', '远程主机'),
+      ('SSH', '连接电脑'),
       ('terminal', '交互式终端'),
       ('逐个 选模', '账号与模型'),
       ('深色　主题', '外观与字号'),
@@ -105,7 +105,7 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('准备本机环境'), findsOneWidget);
     expect(actions, isEmpty);
-    await t.tap(find.text('选择远程主机'));
+    await t.tap(find.text('连接电脑').hitTestable());
     await t.pumpAndSettle();
     expect(actions, ['hosts']);
   });
@@ -140,6 +140,53 @@ void main() {
     expect(requests.single.arguments['local'], true);
     expect(requests.single.arguments['session'], 'device');
     expect(find.text('新建 DSH 对话'), findsNothing);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('SSH 电脑不需要手机环境、Agent 或 DSH，退出后不串到下一台主机', (t) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const methods = MethodChannel('tanuki/tools');
+    const events = MethodChannel('tanuki/tools/events');
+    final requests = <MethodCall>[];
+    messenger.setMockMethodCallHandler(events, (call) async => null);
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      requests.add(call);
+      return call.method == 'terminals' ? [] : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(events, null);
+      messenger.setMockMethodCallHandler(methods, null);
+    });
+    await open(t);
+    chat.apply({
+      'id': '',
+      'online': false,
+      'baseReady': false,
+      'host': '测试机',
+      'remote': true,
+      'sshOnly': true,
+      'agentScope': 'computer-a',
+    });
+    await t.pumpAndSettle();
+    // 主机与会话同时切换会退出旧工作台，在新主机上重新进入。
+    await t.tap(find.text('进入'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('交互式终端'));
+    await t.pumpAndSettle();
+    expect(find.text('电脑终端'), findsOneWidget);
+    expect(find.text('准备本机环境'), findsNothing);
+    expect(requests.single.method, 'terminals');
+    chat.apply({'agentScope': 'computer-b', 'host': '另一台'});
+    await t.pumpAndSettle();
+    expect(find.text('电脑终端'), findsNothing);
+    expect(find.text('连接已更改，请重新打开终端'), findsOneWidget);
+    expect(requests.last.method, 'dispose');
+    for (final request in requests) {
+      expect(request.arguments['local'], isNull);
+      expect(request.arguments['session'], 'ssh');
+      expect(request.arguments['sshScope'], 'computer-a');
+    }
     expect(actions, isEmpty);
   });
 

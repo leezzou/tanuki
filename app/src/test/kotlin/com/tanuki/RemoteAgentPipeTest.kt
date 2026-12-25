@@ -10,7 +10,7 @@ import javax.crypto.KeyGenerator
 
 class RemoteAgentPipeTest {
     @Test fun onlyKnownProgramsMayReachSsh() {
-        assertEquals("export PATH=\"\$HOME/.local/share/douya-cli/GEMINI/current/node_modules/.bin:\$HOME/.local/bin:\$PATH\" && pwd -P && exec 'gemini'", remoteAgentCommand(listOf("gemini")))
+        assertEquals("${sshSearchPath(AgentProgram.GEMINI)} && pwd -P && exec 'gemini'", remoteAgentCommand(listOf("gemini")))
         for (argv in listOf(listOf("sh"), listOf("gemini","; id"), listOf("codex-acp'"), emptyList())) {
             assertTrue(runCatching { remoteAgentCommand(argv) }.isFailure)
         }

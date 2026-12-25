@@ -50,7 +50,9 @@ internal fun ChatSurface(
     val c by composer.state.collectAsState()
     val approvals by approval.state.collectAsState()
     val questions by approval.questions.state.collectAsState()
-    val localCards by (activity.application as com.tanuki.TanukiApp).runtime.extensions.approvals.state.collectAsState()
+    val extensions = (activity.application as com.tanuki.TanukiApp).runtime.extensions
+    val localCards by extensions.approvals.state.collectAsState()
+    val edits by extensions.projectTools.state.collectAsState()
     val version by agents.changes.collectAsState()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
@@ -177,6 +179,10 @@ internal fun ChatSurface(
         model + mapOf(
         "planLimited" to (!agents.remote && planId != null && planId in limits),
         "localToolRequest" to if (agents.remote) null else thread?.id?.let { localCards[it] },
+        // 不向对话、历史、日志或归档同步原文。只有用户在本机会话点开时才能单独读取。
+        "projectEdit" to thread?.takeIf { !agents.remote && it.live && !it.loading }
+            ?.let { session -> edits[session.id]?.takeIf { it.program == session.program.name } }
+            ?.let { mapOf("id" to it.id, "project" to it.project, "path" to it.path) },
         "questions" to visibleQuestions,
         "effectiveReduceMotion" to TanukiDesign.tokens.reducedMotion,
         "readingSeq" to reader.readingSeq, "customTheme" to true, "dark" to dark, "host" to host, "sessions" to sessions,
@@ -206,7 +212,9 @@ internal fun ChatSurface(
     }
     DisposableEffect(engine) {
         val connection = holder.acquire()
-        val tools = if (agents.relayOnly) null else ToolsBridge(activity, engine.dartExecutor.binaryMessenger, transport)
+        val tools = if (agents.relayOnly) null else ToolsBridge(
+            activity, engine.dartExecutor.binaryMessenger, transport, agents::sshTerminalOwner
+        )
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
@@ -275,6 +283,7 @@ internal fun ChatSurface(
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
                         "trustGemini" -> "本次请求已失效，请检查 Gemini 会话或等待协作结束"
+                        "recoverContext" -> "无法新建对话，请检查当前渠道和会话数量"
                         "shareReply" -> "无法分享这条回答，请尝试复制"
                         "forkReply" -> "无法创建分支，请检查连接、对话长度和空闲会话名额"
                         "retryReply" -> "未能重发，请检查这条消息和对话状态"
@@ -308,7 +317,11 @@ internal fun ChatSurface(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> { engine.lifecycleChannel.appIsResumed(); voice.resume() }
-                Lifecycle.Event.ON_PAUSE -> { voice.pause(); engine.lifecycleChannel.appIsInactive() }
+                Lifecycle.Event.ON_PAUSE -> {
+                    hub?.dismissRecovery()
+                    voice.pause()
+                    engine.lifecycleChannel.appIsInactive()
+                }
                 Lifecycle.Event.ON_STOP -> {
                     reader.stop()
                     voice.hangup()
@@ -343,6 +356,7 @@ internal fun ChatSurface(
         activity.onBackPressedDispatcher.addCallback(activity, back)
         onDispose {
             back.release()
+            hub?.dismissRecovery()
             activity.lifecycle.removeObserver(observer)
             channel.setMethodCallHandler(null)
             login?.close()

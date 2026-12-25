@@ -59,7 +59,11 @@ class TerminalPage extends StatefulWidget {
     required this.sessionId,
     required this.onSession,
     this.local = false,
-  });
+    this.sshScope,
+  }) : assert(
+         sshScope == null || (!local && sessionId == 'ssh' && sshScope != ''),
+       );
+  final String? sshScope;
   final bool local;
   final String sessionId;
   final ValueChanged<String> onSession;
@@ -71,7 +75,8 @@ class _TerminalPageState extends State<TerminalPage> {
   // 即使父路由复用了这个页面，会话变更时也必须销毁旧连接及其全部异步回调。
   @override
   Widget build(BuildContext context) => _TerminalPane(
-    key: ValueKey((widget.sessionId, widget.local)),
+    key: ValueKey((widget.sessionId, widget.local, widget.sshScope)),
+    sshScope: widget.sshScope,
     sessionId: widget.sessionId,
     local: widget.local,
   );
@@ -82,15 +87,24 @@ class _TerminalPane extends StatefulWidget {
     super.key,
     required this.sessionId,
     required this.local,
+    required this.sshScope,
   });
+  final String? sshScope;
   final bool local;
   final String sessionId;
   @override
   State<_TerminalPane> createState() => _TerminalPaneState();
 }
 
-class _TerminalPaneState extends State<_TerminalPane> {
-  late final api = _Tools(widget.sessionId, local: widget.local);
+class _TerminalPaneState extends State<_TerminalPane>
+    with WidgetsBindingObserver {
+  late final api = _Tools(
+    widget.sessionId,
+    local: widget.local,
+    sshScope: widget.sshScope,
+  );
+  bool get ssh => widget.sshScope != null;
+  bool askingExit = false;
   late final StreamSubscription<dynamic> subscription;
   final focus = FocusNode();
   final controller = TerminalController();
@@ -139,6 +153,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
 
   String? selected;
   String? ticket;
+  (String, String)? pausedDisplay;
   int epoch = 0;
   bool writable = false;
   double fontSize = 13;
@@ -151,6 +166,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
   @override
   void initState() {
     super.initState();
+    if (widget.local || ssh) WidgetsBinding.instance.addObserver(this);
     scroll.addListener(scrollChanged);
     subscription = _Tools.events.listen(
       event,
@@ -158,6 +174,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
         if (mounted)
           setState(() {
             error = _error(e);
+            pausedDisplay = null;
             revoke();
             connecting = false;
             ticket = null;
@@ -169,6 +186,8 @@ class _TerminalPaneState extends State<_TerminalPane> {
 
   @override
   void dispose() {
+    if (widget.local || ssh) WidgetsBinding.instance.removeObserver(this);
+    pausedDisplay = null;
     emulator?.detach();
     unawaited(subscription.cancel());
     api.close();
@@ -209,6 +228,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
   });
 
   void clearScreen() {
+    pausedDisplay = null;
     emulator?.detach();
     remoteSize = null;
     controller.clearSelection();
@@ -223,7 +243,9 @@ class _TerminalPaneState extends State<_TerminalPane> {
     if (!await _confirm(
           context,
           '新建终端？',
-          '命令直接使用当前用户权限，跳过助手审批。离开后进程继续运行。',
+          ssh
+              ? '命令将以登录用户身份在电脑上运行，退出页面会关闭本页的 SSH 终端。'
+              : '命令直接使用当前用户权限，跳过助手审批。离开后进程继续运行。',
           '新建',
         ) ||
         !mounted)
@@ -254,14 +276,74 @@ class _TerminalPaneState extends State<_TerminalPane> {
     await api.call<void>('attach', {'id': id, 'attachment': ticket});
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) resumeWhenVisible();
+  }
+
+  // 恢复事件和宿主的断开通知可能先后任意到达。等一帧再检查当前页面和原标签。
+  void resumeWhenVisible() {
+    final target = pausedDisplay;
+    final binding = WidgetsBinding.instance;
+    if (target == null || binding.lifecycleState != AppLifecycleState.resumed)
+      return;
+    binding.addPostFrameCallback((_) {
+      if (!mounted ||
+          target != pausedDisplay ||
+          binding.lifecycleState != AppLifecycleState.resumed)
+        return;
+      pausedDisplay = null;
+      if ((!widget.local && !ssh) ||
+          selected != target.$1 ||
+          ticket != null ||
+          connecting ||
+          busy ||
+          info?['state'] != 'running' ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      unawaited(resumeDisplay(target.$1, target.$2));
+    });
+    binding.ensureVisualUpdate();
+  }
+
+  Future<void> resumeDisplay(String id, String previous) async {
+    // 保留旧屏直至收到新快照。不能改走普通 attach，否则会接管另一个窗口的连接。
+    final next = '${api.page}-${++epoch}';
+    controller.clearSelection();
+    setState(() {
+      ticket = next;
+      connecting = true;
+      error = null;
+    });
+    try {
+      await api.call<void>('resumeDisplay', {
+        'id': id,
+        'previous': previous,
+        'attachment': next,
+      });
+    } catch (_) {
+      if (mounted && ticket == next && connecting) {
+        setState(() {
+          ticket = null;
+          connecting = false;
+          error = '显示未恢复，请确认当前标签后手动重连。';
+        });
+      }
+    }
+  }
+
   void event(dynamic value) {
     if (!mounted ||
         ticket == null ||
         value is! _Row ||
-        value['attachment'] != ticket)
+        value['attachment'] != ticket ||
+        (ssh
+            ? (value['sshScope'] != widget.sshScope ||
+                  value['page'] != api.page)
+            : value.containsKey('sshScope')))
       return;
     if (value['type'] == 'output') {
-      final sequence = widget.local ? value['displaySequence'] : null;
+      final sequence = widget.local || ssh ? value['displaySequence'] : null;
       final current = ticket;
       emulator?.enqueue(
         value['data'] as String,
@@ -289,6 +371,16 @@ class _TerminalPaneState extends State<_TerminalPane> {
         writable == value['writable'] &&
         mapEquals(info, value['info'] as _Row))
       return;
+    if ((widget.local || ssh) &&
+        value['type'] == 'disconnected' &&
+        value['displayPaused'] == true &&
+        writable &&
+        !busy &&
+        !connecting &&
+        selected != null &&
+        info?['state'] == 'running') {
+      pausedDisplay = (selected!, ticket!);
+    }
     // 宿主已经收回权限时，仍要解析此前的输出，但不能再回复其中的终端状态查询。
     if (writable &&
         (value['type'] == 'refused' ||
@@ -324,7 +416,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
               rows,
               value['screen'] as String,
             );
-            if (widget.local) newTerminal.history = scroll;
+            if (widget.local || ssh) newTerminal.history = scroll;
             newTerminal.modifierChanged = () {
               if (mounted && emulator == newTerminal) setState(() {});
             };
@@ -346,9 +438,11 @@ class _TerminalPaneState extends State<_TerminalPane> {
         case 'disconnected':
           ticket = null;
           connecting = false;
-          if (info?['state'] == 'running') error = '终端连接已断开。重连不会重发之前的输入。';
+          if (info?['state'] == 'running' && pausedDisplay == null)
+            error = '终端连接已断开。重连不会重发之前的输入。';
       }
     });
+    if (pausedDisplay != null) resumeWhenVisible();
   }
 
   void resizeHost(int cols, int rows) {
@@ -548,7 +642,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
     final heading = (height - toolbar - keys - 2 - (selected == null ? 0 : 88))
         .clamp(0.0, double.infinity);
     final compact = heading < 54 && items.isNotEmpty;
-    return StudioToolPage(
+    final page = StudioToolPage(
       toolbarHeight: toolbar,
       title: compact
           ? PopupMenuButton<String>(
@@ -582,7 +676,13 @@ class _TerminalPaneState extends State<_TerminalPane> {
                 ],
               ),
             )
-          : Text(widget.local ? '本机终端' : '会话终端'),
+          : Text(
+              ssh
+                  ? '电脑终端'
+                  : widget.local
+                  ? '本机终端'
+                  : '会话终端',
+            ),
       actions: [
         if (selected == null)
           IconButton(
@@ -826,7 +926,9 @@ class _TerminalPaneState extends State<_TerminalPane> {
                                     : connecting
                                     ? '正在连接终端…'
                                     : items.isEmpty
-                                    ? (widget.local
+                                    ? (ssh
+                                          ? '打开一个电脑终端'
+                                          : widget.local
                                           ? '打开一个本机终端'
                                           : '当前会话没有打开的终端')
                                     : '选择上方终端以连接',
@@ -835,7 +937,9 @@ class _TerminalPaneState extends State<_TerminalPane> {
                               ),
                               const SizedBox(height: 8),
                               Text(
-                                widget.local
+                                ssh
+                                    ? '退出页面会关闭本页的 SSH 终端'
+                                    : widget.local
                                     ? 'Ubuntu  ·  /workspaces'
                                     : '终端输出不会加入对话。',
                                 textAlign: TextAlign.center,
@@ -863,6 +967,27 @@ class _TerminalPaneState extends State<_TerminalPane> {
           ],
         ),
       ),
+    );
+    if (!ssh) return page;
+    return PopScope<void>(
+      canPop: !items.values.any((item) => item['state'] == 'running'),
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop || askingExit || !mounted) return;
+        askingExit = true;
+        try {
+          final close = await _confirm(
+            context,
+            '关闭电脑终端？',
+            '退出会关闭本页所有 SSH 终端，正在执行的命令可能中断。',
+            '退出',
+          );
+          if (close && mounted && ModalRoute.of(context)?.isCurrent == true)
+            Navigator.of(context).pop();
+        } finally {
+          askingExit = false;
+        }
+      },
+      child: page,
     );
   }
 

@@ -27,6 +27,30 @@ internal class CliSession(
         const val AGY_VERSION = "请在豆芽中安装或更新官方 Antigravity CLI 至 1.6.4 或更高版本，再重新检测"
     }
 
+    // 状态来自当前已授权的本机请求，渠道身份和网页操作结果始终取自宿主。
+    private fun modelFailure(code: Int, provider: String, navigated: Boolean): String? {
+        val source = when (provider) {
+            "deepseek-login","deepseek" -> "DeepSeek"
+            "plan" -> "ChatGPT"
+            else -> "模型渠道"
+        }
+        val reason = when (code) {
+            400,422 -> "请求格式或内容与模型接口不兼容"
+            401 -> "授权未通过，请在「账号与模型」检查该渠道"
+            402 -> "额度或余额不足，请检查该渠道"
+            403 -> "模型请求被拒绝，请检查该渠道的调用权限"
+            404 -> "模型或接口不存在，请检查地址和模型"
+            408,504 -> "等待模型回复超时"
+            409 -> "请求状态已变化，请核对当前渠道"
+            413 -> "请求过大，请减少上下文或图片"
+            429 -> "已达到调用限制，请稍后再试"
+            500,502,503 -> "模型服务暂时不可用或连接中断"
+            else -> return null
+        }
+        val step = if (navigated) "浏览器已接收打开指令。随后 " else ""
+        return "$step$source（$code）$reason"
+    }
+
     private val agy get() = program == AgentProgram.ANTIGRAVITY
     private suspend fun allowedTools(): Boolean {
         if (agy && (remote || authorize == null || verifyTools == null)) return false
@@ -40,6 +64,7 @@ internal class CliSession(
     @Volatile private var permitted: Set<String> = emptySet()
     private val commands = Mutex()
     @Volatile private var ready = false
+    @Volatile private var canChooseEffort = false
 
     @Synchronized private fun write(data: JSONObject) {
         check(!closed.get())
@@ -47,8 +72,9 @@ internal class CliSession(
         pipe.output.flush()
     }
     // 先在调用方排队，再切 IO 写管道。紧随发送的停止不能越过发送，也不能被当作空闲操作。
-    suspend fun prompt(text: String, trustWorkspace: Boolean = false) = commands.withLock {
+    suspend fun prompt(text: String, trustWorkspace: Boolean = false, reasoningEffort: String? = null) = commands.withLock {
         require(!trustWorkspace || (!remote && program == AgentProgram.GEMINI))
+        require(reasoningEffort == null || canChooseEffort && reasoningEffort in setOf("none", "low", "high", "max"))
         require(text.isNotBlank() && text.length <= 64000)
         check(ready && waiting.compareAndSet(false, true))
         try {
@@ -57,6 +83,7 @@ internal class CliSession(
             val frame = JSONObject().put("type", "prompt").put("text", text)
             if (permitted.isNotEmpty()) frame.put("deviceTools", org.json.JSONArray(permitted))
             if (trustWorkspace) frame.put("trustWorkspace", true)
+            if (reasoningEffort != null) frame.put("reasoningEffort", reasoningEffort)
             withContext(Dispatchers.IO) { write(frame) }
         } catch (e: Exception) {
             withContext(NonCancellable + Dispatchers.IO) { close() }
@@ -78,6 +105,9 @@ internal class CliSession(
     suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
         require((authorize != null) == config.optBoolean("managed"))
         require(!remote || (authorize == null && tools == null))
+        val requiresModelStart = !remote && authorize != null && program == AgentProgram.CODEX
+        canChooseEffort = requiresModelStart &&
+            config.optString("model") in setOf("deepseek-flash", "deepseek-v4-pro")
         if (agy) {
             require(listOf("apiKey","baseUrl","noAuth","provider").none(config::has))
             if (authorize == null) require(!config.has("model") && !config.has("profileRevision"))
@@ -96,11 +126,18 @@ internal class CliSession(
             write(config.put("type", "init"))
             val stream = pipe.input.buffered()
             var authorized = false
+            var pendingModel = false
+            var provider = ""
+            var navigated = false
             while (isActive && !closed.get()) {
                 val line = stream.readLineBounded(1024 * 1024)
                 if (!ready && line == "START") throw Failure("请在主机上安装 Node.js")
                 val frame = parse(line)
-                val kind = frame.getString("type")
+                val type = frame.getString("type")
+                // 只有本机网关确认模型请求，才可把 Codex 的本地输出视作一次已发送的回合。
+                val beforeModel = requiresModelStart && !authorized
+                if (ready && beforeModel && (type == "text" || type == "tool" || type == "session")) continue
+                val kind = if (beforeModel && type == "done" && frame.optString("reason") != "cancelled") "error" else type
                 if (!ready) {
                     if (agyVersion(frame)) throw Failure(AGY_VERSION)
                     if (kind != "ready") throw Failure("无法启动 ${program.title}，请先检测或安装官方 CLI")
@@ -111,7 +148,7 @@ internal class CliSession(
                 }
                 check(waiting.get())
                 when (kind) {
-                    "device" -> device(frame, authorize == null || authorized)
+                    "device" -> device(frame, authorize == null || authorized) { navigated = true }
                     "channel" -> {
                         check(!remote && authorize != null)
                         val request = frame.getString("request")
@@ -128,10 +165,21 @@ internal class CliSession(
                         }
                         if (!granted) permitted = emptySet()
                         // 只通知第一次有效授权，绝不把临时凭据发给聊天界面。
+                        if (granted) provider = route?.optString("provider").orEmpty()
                         if (!authorized && granted) {
-                            authorized = true
-                            emit(mapOf("type" to "authorized"))
+                            // 额度校验先于网关的思考续接校验。放行模型请求前不提交草稿或恢复标识。
+                            pendingModel = requiresModelStart
+                            if (!pendingModel) {
+                                authorized = true
+                                emit(mapOf("type" to "authorized"))
+                            }
                         }
+                    }
+                    "modelStarted" -> {
+                        check(pendingModel && !authorized && !remote && authorize != null && program == AgentProgram.CODEX)
+                        pendingModel = false
+                        authorized = true
+                        emit(mapOf("type" to "authorized"))
                     }
                     "text" -> emit(mapOf("type" to "chunk", "text" to frame.getString("text")))
                     "session" -> {
@@ -144,15 +192,29 @@ internal class CliSession(
                     "error", "done" -> {
                         val limited = !remote && kind == "error" && !authorized && program == AgentProgram.CLAUDE &&
                             frame.optString("reason") == "workspaceProc"
+                        val oversized = kind == "error" && !remote && authorize != null && !authorized &&
+                            frame.optString("reason") == "requestTooLarge"
+                        val failure = if (kind == "error" && !remote && authorize != null && authorized &&
+                            frame.optString("reason") == "modelRequest" && frame.opt("status") is Int)
+                            modelFailure(frame.getInt("status"),provider,navigated) else null
                         authorized = false
+                        pendingModel = false
+                        provider = ""
+                        navigated = false
                         permitted = emptySet()
                         tools?.finishTurn()
                         waiting.set(false)
                         val reason = frame.optString("reason")
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
                         val request = gemini && !remote && reason == "workspaceTrust"
+                        val managedCodex = kind == "error" && program == AgentProgram.CODEX &&
+                            !remote && authorize != null
                         val message = when {
+                            oversized -> "本机请求过大，请精简上下文或图片后重试"
+                            failure != null -> failure
                             agyVersion(frame) -> AGY_VERSION
+                            managedCodex && reason == "reasoningContext" -> "DeepSeek 思考上下文无法续接，请新建对话后重试"
+                            managedCodex && reason == "reasoningUnsupported" -> "当前 Codex 或渠道不支持所选思考强度，请改用默认设置"
                             !remote && authorize != null && reason == "channel" ->
                                 "此渠道不可用，请检查账号、模型和可见范围"
                             limited -> "Claude Code 无法打开工作区，当前环境缺少进程目录。请在设置 → 运行环境选择免 Root 方式"
@@ -162,7 +224,10 @@ internal class CliSession(
                             else -> "本轮未完成，请检查 ${program.title} 的登录、模型或网络"
                         }
                         emit(mapOf("type" to kind, "reason" to when {
+                            oversized -> "requestTooLarge"
+                            failure != null -> "modelRequest"
                             agyVersion(frame) -> "agyVersion"
+                            managedCodex && reason in setOf("reasoningContext", "reasoningUnsupported") -> reason
                             limited -> "workspaceProc"
                             request -> "workspaceTrust"
                             !remote && authorize != null && reason == "channel" -> reason
@@ -184,7 +249,7 @@ internal class CliSession(
         }
     }
     /** 回包只交还原请求，不进入聊天、历史、诊断或模型渠道。截图分段转交，允许取消打断。 */
-    private suspend fun device(frame: JSONObject, authorized: Boolean) {
+    private suspend fun device(frame: JSONObject, authorized: Boolean, navigationAccepted: () -> Unit) {
         check(!remote && tools != null)
         val request = frame.getString("request")
         require(request.matches(Regex("[a-f0-9-]{36}")))
@@ -198,6 +263,8 @@ internal class CliSession(
         fun reject() = write(response().put("denied", true))
         if (!authorized || params.toString().toByteArray().size > 65536 || !alive() || !allowedTools()) return reject()
         val result = tools.invoke(name, method, params, ::alive)
+        if (name == "browser_action" && (method == "navigate" || method == "new_tab") && result.optBoolean("ok"))
+            navigationAccepted()
         val bytes = result.toString().toByteArray()
         if (bytes.size > 12 * 1024 * 1024 || !allowedTools()) return reject()
         var start = 0

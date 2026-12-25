@@ -44,6 +44,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -471,6 +472,8 @@ class RemoteWizardTest {
 
         assertFalse(wizard.applyClipboardPairing(null, visit))
         assertEquals(PairingClipboardStatus.EMPTY, wizard.state.value.clipboardStatus)
+        assertTrue(wizard.state.value.clipboardMessage.contains("手动粘贴"))
+        assertEquals("", wizard.state.value.pendingClipboardLink)
         assertEquals("", wizard.state.value.draft.relayUri)
 
         assertFalse(wizard.applyClipboardPairing("https://example.test/not-a-pairing", visit))
@@ -1433,6 +1436,130 @@ class RemoteWizardTest {
         assertFalse(failWizard.state.value.busy)
         assertEquals(RemoteConnectionStage.AUTHENTICATION, failWizard.state.value.failure?.stage)
         assertEquals(RemoteStageStatus.FAILED, failWizard.stageStatus(RemoteConnectionStage.AUTHENTICATION))
+    }
+
+    @Test fun missingProfileCompletesEachWizardTestWithoutKeepingTheCredentials() {
+        val fixture = Fixture()
+        val store = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+        val target = store.save("测试电脑",config())
+        val transport = StagedFakeTransport()
+        val control = controller(fixture,transport,profileStore = store)
+        store.delete(target.id)
+        var previous: Long? = null
+        repeat(2) {
+            val wizard = readyToTestWizard()
+            val receipt = control.testReceipt(wizard.buildConfig()!!,target.id)
+            val end = control.ui.value
+            assertNotNull(receipt)
+            assertNotEquals(previous,receipt)
+            assertEquals(receipt,end.attemptReceipt)
+            assertNull(end.attemptConfig)
+            assertNull(end.attemptProfileId)
+            assertNull(end.cancellableAttemptId)
+            assertFalse(end.busy)
+            wizard.onFailure(requireNotNull(end.failure))
+            assertFalse(wizard.state.value.busy)
+            assertEquals(0,transport.openCalls + transport.probeCalls)
+            previous = receipt
+        }
+    }
+
+    @Test fun staleProfileCallbackCannotRecreateDeletedCredentials() {
+        for (named in listOf(true, false)) {
+            val fixture = Fixture()
+            val profiles = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+            val a = profiles.save("已删除", config(user = "first", auth = RemoteAuthType.PASSWORD, password = "first-fixture"))
+            profiles.save("保留", config(user = "second", auth = RemoteAuthType.PASSWORD, password = "second-fixture"))
+            fixture.storage.trustFingerprint("dev.example.test",22,"SHA256:staged")
+            val transport = StagedFakeTransport()
+            val control = controller(fixture, transport, profileStore = profiles)
+            control.deleteProfile(a.id)
+            assertNull(profiles.load(a.id))
+            assertEquals("SHA256:staged", fixture.storage.knownFingerprint("dev.example.test",22))
+            // 模拟旧 Compose 行回调或删除仍在进行时已排队的重连。
+            if (named) control.connectProfile(a) else control.connect(a.config, a.id)
+            assertEquals("已删除身份不应再次发送 SSH 凭据", 0, transport.openCalls)
+            assertNull("不存在的 ID 不能重新发布到当前配置", fixture.storage.load())
+            assertNull(fixture.storage.sourceProfileId())
+            assertNull(control.ui.value.attemptConfig)
+        }
+    }
+
+    @Test fun editingAProfileInvalidatesOldCredentialsButDoesNotBlockFreshTests() {
+        val fixture = Fixture()
+        val profiles = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key,fixture.profileSecrets))
+        val a = profiles.save("旧配置",config(user = "fixture",auth = RemoteAuthType.PASSWORD,password = "first"))
+        val b = profiles.save("新配置",a.config.copy(password = "second"),a.id)
+        fixture.storage.trustFingerprint(a.config.host,22,"SHA256:staged")
+        val transport = StagedFakeTransport()
+        val control = controller(fixture,transport,profileStore = profiles)
+        control.connectProfile(a)
+        control.connect(a.config,a.id)
+        assertEquals(0,transport.openCalls)
+        assertNull(control.ui.value.attemptConfig)
+        assertTrue(control.test(b.config.copy(password = "new-draft"),b.id))
+        assertEquals(1,transport.openCalls)
+        assertTrue(control.ui.value.attemptSucceeded)
+    }
+
+    @Test
+    fun savingProfileCannotConnectAfterCancellationOrDisconnect() = runBlocking {
+        for (stop in listOf("cancel", "disconnect", "close")) {
+            val fixture = Fixture()
+            val transport = StagedFakeTransport()
+            val target = config(user = "fixture", auth = RemoteAuthType.PASSWORD, password = "synthetic-password")
+            fixture.storage.trustFingerprint(target.host, target.sshPort, "SHA256:staged")
+            lateinit var control: RemoteHostController
+            var before: com.tanuki.runtime.RemoteHostUiState? = null
+            val delayed = object : KeyValueStore by fixture.profileConfig {
+                override fun putString(key: String, value: String) {
+                    // 模拟凭据落盘过程中发生的用户操作，避免测试的成败依赖计时。
+                    if (before == null) {
+                        before = control.ui.value
+                        when (stop) {
+                            "cancel" -> before?.cancellableAttemptId?.let(control::cancelAttempt)
+                            "disconnect" -> runBlocking { control.disconnectNow() }
+                            else -> control.close()
+                        }
+                    }
+                    fixture.profileConfig.putString(key, value)
+                }
+            }
+            val profiles = RemoteHostProfileStore(delayed, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+            control = controller(fixture, transport, profileStore = profiles)
+            control.saveProfile("测试电脑", target, null, true)
+            assertNotNull(before?.cancellableAttemptId)
+            assertTrue(before?.busy == true)
+            assertEquals(0, transport.openCalls + transport.probeCalls)
+            assertNull(profiles.activeId())
+            assertEquals(1, control.ui.value.profiles.size)
+            assertNull(control.ui.value.saved)
+            assertFalse(control.ui.value.status.sshConnected)
+            if (stop != "close") assertFalse(control.ui.value.busy)
+        }
+    }
+
+    @Test
+    fun onlySuccessfulProfileDialActivatesAndStorageErrorsReleaseTheAttempt() {
+        val fixture = Fixture()
+        val transport = StagedFakeTransport()
+        val target = config(user = "fixture", auth = RemoteAuthType.PASSWORD, password = "synthetic-password")
+        val profiles = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
+        val control = controller(fixture, transport, profileStore = profiles)
+        control.saveProfile("", target, null, true)
+        assertTrue(control.ui.value.error.isNotBlank())
+        assertFalse(control.ui.value.busy)
+        assertNull(control.ui.value.cancellableAttemptId)
+        control.saveProfile("测试电脑", target, null, true)
+        assertNotNull(control.ui.value.pendingFingerprint)
+        assertNull(profiles.activeId())
+        control.confirmHostKey()
+        assertEquals(1, transport.openCalls)
+        val id = control.ui.value.profiles.single().id
+        assertEquals(id, profiles.activeId())
+        assertEquals(id, control.ui.value.sourceProfileId)
+        assertNull(control.ui.value.cancellableAttemptId)
+        assertTrue(control.ui.value.attemptSucceeded)
     }
 
     @Test

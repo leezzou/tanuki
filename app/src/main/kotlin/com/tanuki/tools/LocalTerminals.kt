@@ -1,6 +1,8 @@
 package com.tanuki.tools
 
 import com.tanuki.runtime.AgentPipe
+import com.tanuki.runtime.SshPty
+import com.tanuki.runtime.finalStatus
 import java.io.Closeable
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -12,11 +14,15 @@ import org.json.JSONObject
 
 internal typealias TerminalFeed = Channel<Map<String, Any?>>
 
-/** 属于本机工作区。页面关闭只断开显示，用户结束标签才会关闭管道。 */
+/** 本机终端归工作区所有，SSH 终端归单个已绑定的页面所有。两者不共用标签表。 */
 internal class LocalTerminals(
     private val scope: CoroutineScope,
-    private val open: suspend () -> AgentPipe
+    private val current: () -> Boolean,
+    private val open: suspend (Int, Int) -> AgentPipe
 ) {
+    constructor(scope: CoroutineScope, open: suspend () -> AgentPipe) : this(scope, { true }, { _, _ -> open() })
+
+    @Volatile private var closed = false
     private val tabs = linkedMapOf<String, LocalTerminal>()
     private val creation = Mutex()
 
@@ -24,14 +30,18 @@ internal class LocalTerminals(
     @Synchronized fun find(id: String) = checkNotNull(tabs[terminalId(id)]) { "终端已关闭" }
 
     suspend fun create(cols: Int, rows: Int) = creation.withLock {
-        check(list().size < 6) { "最多打开 6 个本机终端，请先关闭不用的标签" }
+        check(!closed && current())
+        check(list().size < 6) { "最多打开 6 个终端，请先关闭不用的标签" }
         scope.ensureActive()
-        val pipe = open()
+        val size = dimensions(cols, rows)
+        val pipe = open(size.getInt("cols"), size.getInt("rows"))
         try {
             currentCoroutineContext().ensureActive()
-            val tab = LocalTerminal(scope, pipe, cols, rows)
-            synchronized(this) { tabs[tab.id] = tab }
-            tab
+            synchronized(this) {
+                scope.ensureActive()
+                check(!closed && current())
+                LocalTerminal(scope, pipe, cols, rows, current).also { tabs[it.id] = it }
+            }
         } catch (e: Throwable) {
             pipe.close()
             throw e
@@ -41,31 +51,62 @@ internal class LocalTerminals(
     fun close(id: String) {
         synchronized(this) { tabs.remove(terminalId(id)) }?.close()
     }
+
+    fun closeAll() {
+        val active = synchronized(this) {
+            closed = true
+            tabs.values.toList().also { tabs.clear() }
+        }
+        active.forEach { it.close() }
+    }
 }
 
 /** 接收器使用一次性凭据。重连时只重放有限的屏幕输出，绝不重发输入或将内容写入诊断。 */
 internal class LocalTerminal(
-    private val scope: CoroutineScope, private val pipe: AgentPipe, cols: Int, rows: Int
+    private val scope: CoroutineScope, private val pipe: AgentPipe, cols: Int, rows: Int,
+    private val pageCurrent: () -> Boolean = { true }
 ) : Closeable {
     val id = UUID.randomUUID().toString()
-    private var title = "Bash"
+    private val ssh = pipe as? SshPty
+    private var title = if (ssh != null) "SSH" else "Bash"
     private var size = dimensions(cols, rows)
     private val screen = StringBuilder()
     private var current: TerminalFeed? = null
-    private val writes = Channel<JSONObject>(128)
+    // 输出结束或断开显示后，仍需辨别最后一次连接是否已被其他窗口替换。
+    private var latest: TerminalFeed? = null
+    private data class Request(val feed: TerminalFeed?, val frame: JSONObject)
+    private val writes = Channel<Request>(128)
+    // SSH 的尺寸确认可能等待网络，绝不能阻塞按键。抖动时只需最后的窗口尺寸。
+    private val sizes = if (ssh != null) Channel<Request>(Channel.CONFLATED) else null
     @Volatile private var typedAt = 0L
     private val echoBudget = java.util.concurrent.atomic.AtomicInteger()
     private var running = true
+    @Volatile private var outputEnded = false
     private var exitCode: Int? = null
     private val reader: Job
     private val writer: Job
+    private val resizer: Job?
 
     init {
-        check(writes.trySend(dimensions(cols, rows).put("type","open")).isSuccess)
+        if (ssh == null) check(writes.trySend(Request(null, dimensions(cols, rows).put("type","open"))).isSuccess)
+        resizer = sizes?.let { queue ->
+            scope.launch(Dispatchers.IO) {
+                try {
+                    for ((feed, frame) in queue) if (maySend(feed)) {
+                        ssh!!.resize(frame.getInt("cols"), frame.getInt("rows"))
+                    }
+                } catch (_: java.io.IOException) { pipe.close() }
+            }
+        }
         writer = scope.launch(Dispatchers.IO) {
             try {
-                for (frame in writes) {
-                    pipe.output.write((frame.toString() + "\n").toByteArray())
+                for ((feed, frame) in writes) {
+                    val data = if (ssh == null) frame.toString() + "\n" else {
+                        // 已入队但尚未发送的输入仍属于旧页面、旧连接、旧显示凭据。
+                        if (!maySend(feed)) continue
+                        frame.getString("data")
+                    }
+                    pipe.output.write(data.toByteArray())
                     pipe.output.flush()
                 }
             } catch (_: java.io.IOException) { pipe.close() }
@@ -75,15 +116,31 @@ internal class LocalTerminal(
             var code: Int? = null
             try {
                 pipe.input.bufferedReader(Charsets.UTF_8).use { input ->
+                    val buffer = if (ssh != null) CharArray(8192) else null
                     while (isActive) {
-                        val line = input.readLine() ?: break
-                        check(line.length < 256 * 1024)
-                        val event = JSONObject(line)
-                        if (event.has("ok")) {
-                            code = event.optInt("exit", if (event.getBoolean("ok")) 0 else 1)
-                            break
+                        val text = if (buffer != null) {
+                            // 直接读取提示符与控制序列，不等换行。拆包时代理对必须一起交给显示层。
+                            val n = input.read(buffer)
+                            if (n < 0) {
+                                outputEnded = true
+                                output.flush()
+                                code = ssh?.finalStatus()
+                                break
+                            }
+                            if (n > 0 && buffer[n-1].isHighSurrogate()) {
+                                val next = input.read()
+                                String(buffer, 0, n) + if (next < 0) "\uFFFD" else next.toChar()
+                            } else String(buffer, 0, n)
+                        } else {
+                            val line = input.readLine() ?: break
+                            check(line.length < 256 * 1024)
+                            val event = JSONObject(line)
+                            if (event.has("ok")) {
+                                code = event.optInt("exit", if (event.getBoolean("ok")) 0 else 1)
+                                break
+                            }
+                            event.getString("data")
                         }
-                        val text = event.getString("data")
                         output.append(text)
                         // 提示符、回显与命令结果可能分多次抵达。仅在输入后短暂直发少量文字。
                         if (echoBudget.get() > 0 && System.nanoTime() - typedAt in 0L..120_000_000L &&
@@ -92,7 +149,8 @@ internal class LocalTerminal(
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
-                // 管道意外断开时保留已收到的输出和未知退出状态。
+                // 读取抛错也可能已收到服务端的终态，缺失时保持未知。
+                code = ssh?.exitCode
             } finally {
                 withContext(NonCancellable) {
                     output.flush()
@@ -100,6 +158,8 @@ internal class LocalTerminal(
                     try {
                         writes.cancel()
                         writer.cancel()
+                        sizes?.cancel()
+                        resizer?.cancel()
                         pipe.close()
                     } finally {
                         if (last != null) {
@@ -113,7 +173,7 @@ internal class LocalTerminal(
 
     @Synchronized fun info(): Map<String,Any?> = mapOf(
         "id" to id, "title" to title, "state" to if (running) "running" else "exited",
-        "cwd" to "/workspaces", "cols" to size.getInt("cols"), "rows" to size.getInt("rows"),
+        "cwd" to (if (ssh == null) "/workspaces" else ""), "cols" to size.getInt("cols"), "rows" to size.getInt("rows"),
         "exitCode" to exitCode
     )
 
@@ -125,10 +185,24 @@ internal class LocalTerminal(
     @Synchronized fun attach(): TerminalFeed {
         current?.cancel()
         val feed = Channel<Map<String,Any?>>(32)
+        latest = feed
         check(feed.trySend(mapOf("type" to "snapshot", "info" to info(), "screen" to screen.toString(),
-            "writable" to running)).isSuccess)
+            "writable" to (running && !outputEnded))).isSuccess)
         if (running) current = feed else feed.close()
         return feed
+    }
+
+    // 后台显示超时立即收回输入权，已被替换的连接无权暂停新接收器。
+    @Synchronized fun pauseDisplay(previous: TerminalFeed): Boolean {
+        if (previous !== latest) return false
+        current = null
+        return true
+    }
+
+    // 核对归属与换发接收器必须在同一把锁内。原进程已结束时只返回最后的只读快照。
+    @Synchronized fun resumeDisplay(previous: TerminalFeed): TerminalFeed {
+        check(previous === latest && current == null) { "终端已被其他窗口接管" }
+        return attach()
     }
 
     @Synchronized fun write(feed: TerminalFeed, data: String) {
@@ -140,12 +214,15 @@ internal class LocalTerminal(
 
     @Synchronized fun resize(feed: TerminalFeed, cols: Int, rows: Int) {
         val value = dimensions(cols, rows)
-        enqueue(feed, value.put("type","resize"))
+        enqueue(feed, value.put("type","resize"), sizes ?: writes)
         size = value
     }
 
-    private fun enqueue(feed: TerminalFeed, request: JSONObject) {
-        check(current === feed && running && writes.trySend(request).isSuccess) { "请重新连接终端" }
+    @Synchronized private fun maySend(feed: TerminalFeed?) =
+        feed != null && current === feed && running && !outputEnded && pageCurrent()
+
+    private fun enqueue(feed: TerminalFeed, request: JSONObject, queue: Channel<Request> = writes) {
+        check(maySend(feed) && queue.trySend(Request(feed, request)).isSuccess) { "请重新连接终端" }
     }
 
     private suspend fun emit(frame: Map<String,Any?>) {
@@ -190,12 +267,14 @@ internal class LocalTerminal(
     private fun exited() = mapOf("type" to "state", "info" to info(), "writable" to false)
 
     override fun close() {
-        reader.cancel()
-        writer.cancel()
-        pipe.close()
         synchronized(this) {
             screen.clear()
+            latest = null
             finish(exitCode)?.let { it.trySend(exited()); it.close() }
         }
+        reader.cancel()
+        writer.cancel()
+        resizer?.cancel()
+        pipe.close()
     }
 }

@@ -948,6 +948,16 @@ class _AgentPickerState extends State<_AgentPicker> {
             const SizedBox(height: 4),
             if (!widget.forParallel && !widget.updateOnly)
               _RunningAgents(chat, filter: widget.loginProgram),
+            if (!widget.loginOnly && remote)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '助手使用电脑上的账号。电脑需有 Node.js 和兼容的 Shell，Windows 可通过 WSL 连接。',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
             if (widget.loginOnly && remote)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 14),
@@ -1027,7 +1037,7 @@ class _AgentPickerState extends State<_AgentPicker> {
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: const Icon(Icons.devices),
-                title: const Text('远程主机'),
+                title: Text(remote ? '管理连接' : '连接电脑'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.pop(ctx, 'hosts'),
               ),

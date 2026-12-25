@@ -266,7 +266,7 @@ Future<void> _prepareTool(
                     ),
                   _HubRow(
                     Icons.dns_outlined,
-                    remote ? '管理远程主机' : '选择远程主机',
+                    remote ? '管理远程主机' : '连接电脑',
                     () => choose('remote'),
                     detail: chat.has('sshOnly') ? '当前仅连接 SSH，可选择托管 DSH' : null,
                   ),
@@ -321,6 +321,38 @@ Future<void> _prepareTool(
         _openTool(context, chat, tool);
       }
   }
+}
+
+bool _hasSshTerminal(ChatModel chat) =>
+    chat.has('sshOnly') &&
+    !chat.has('relayOnly') &&
+    chat.text('agentScope').isNotEmpty;
+
+void _computerTerminal(BuildContext context, ChatModel chat) {
+  if (!_hasSshTerminal(chat)) {
+    chat.message('电脑连接尚未就绪');
+    return;
+  }
+  final scope = chat.text('agentScope');
+  _pushHub(
+    context,
+    ListenableBuilder(
+      listenable: chat,
+      builder: (context, _) {
+        if (!_hasSshTerminal(chat) || chat.text('agentScope') != scope) {
+          return Scaffold(
+            appBar: AppBar(),
+            body: const Center(child: Text('连接已更改，请重新打开终端')),
+          );
+        }
+        return TerminalPage(
+          sessionId: 'ssh',
+          sshScope: scope,
+          onSession: (_) {},
+        );
+      },
+    ),
+  );
 }
 
 bool _useLocalTerminal(ChatModel chat) =>

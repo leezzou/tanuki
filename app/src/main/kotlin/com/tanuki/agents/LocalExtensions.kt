@@ -18,7 +18,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
     private val catalog by lazy { LocalCatalog(store ?: AndroidKeystoreVault(AgentFiles(runtime.context),"douya.tools.v1")) }
     val approvals = LocalApprovals()
     val projects = ProjectSelections()
-    private val projectTools by lazy { ProjectTools(runtime) }
+    val projectTools by lazy { ProjectTools(runtime,projects::current) }
     private val probes = Semaphore(1)
     private fun local() = runtime.state.value.remote.usingPhone
     private fun ready() = local() && !runtime.backends.stopped && runtime.components.baseReady() &&
@@ -42,6 +42,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
                 require(selected == null || selected in names)
                 check(local())
                 projects.grant(program.name,(args["revision"] as Number).toLong(),selected)
+                projectTools.revokeProgram(program.name)
             }
             return@withContext projectView(program) + mapOf("projects" to names)
         }
@@ -100,10 +101,12 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         private val connections = mutableMapOf<LocalEntry, Pair<McpLink, JSONObject>>()
         private var issued: LocalLibrary? = null
         private var issuedProject: SelectedProject? = null
+        private var projectTurn: ProjectTurn? = null
 
         override fun beginTurn(): Set<String> {
             issued = catalog.current
             issuedProject = projects.current(program.name)
+            projectTurn = projectTools.begin(thread,program.name,issuedProject)
             return names()
         }
 
@@ -122,7 +125,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
                 add("mcp_catalog")
                 add("mcp_call")
             }
-            if (selected() != null) {
+            if (selected() != null && projectTurn != null) {
                 add("workspace_read")
                 add("workspace_write")
             }
@@ -131,6 +134,8 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         override suspend fun finishTurn() {
             issued = null
             issuedProject = null
+            projectTools.finish(projectTurn)
+            projectTurn = null
             val clients = connections.values.toList()
             connections.clear()
             clients.forEach { it.first.finish() }
@@ -145,7 +150,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
             try {
                 if (name in setOf("workspace_read","workspace_write")) {
                     val project = selected() ?: return error()
-                    return projectTools.invoke(name,method,params,project,::valid) { request ->
+                    return projectTools.invoke(name,method,params,project,::valid,projectTurn) { request ->
                         val title = when (request.method) {
                             "list" -> "浏览项目目录"
                             "read" -> "读取项目文件"

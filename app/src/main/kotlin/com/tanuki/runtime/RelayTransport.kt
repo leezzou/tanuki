@@ -377,7 +377,11 @@ internal class RelaySshTransport(
 
     private suspend fun join(pairing: RemoteRelayPairing): RelayClientSession =
         relayRetry(reconnectPolicy) {
-            RelayClientSession.join(pairing, connector, connectTimeoutMs)
+            val dial = currentCoroutineContext()[SshPendingDial]
+            dial?.ensureOpen()
+            RelayClientSession.join(pairing, RelaySocketConnector { target, timeout ->
+                connector.connect(target, timeout).also { dial?.register(it) }
+            }, connectTimeoutMs)
         }
 }
 

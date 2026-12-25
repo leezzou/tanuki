@@ -10,6 +10,7 @@ import com.tanuki.browser.AgentBrowserController
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.RuntimeManager
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 
 /** 只加载本地合成页面，独立的标签库和授权设置随测试销毁。 */
@@ -62,13 +63,17 @@ internal class BrowserToolScenario(
     }
 
     @Volatile private var last = JSONObject()
+    private val navigations = AtomicInteger()
     val tools = object : DeviceTools by delegate {
         override suspend fun invoke(
             name: String, method: String, params: JSONObject, active: () -> Boolean
-        ): JSONObject = delegate.invoke(name, method, params, active).also {
-            last = it
-            val status = if (it.optBoolean("ok")) "ok" else it.optJSONObject("error")?.optString("code")
+        ): JSONObject {
+            if (method == "navigate" || method == "new_tab") navigations.incrementAndGet()
+            val reply = delegate.invoke(name, method, params, active)
+            last = reply
+            val status = if (reply.optBoolean("ok")) "ok" else reply.optJSONObject("error")?.optString("code")
             stage("web-$method-$status")
+            return reply
         }
     }
 
@@ -79,6 +84,38 @@ internal class BrowserToolScenario(
             Thread.sleep(50)
         }
         error("测试网页未完成预期操作")
+    }
+
+    /** 只在失败用例中使用。必须先收到真正的导航回执，再由合成上游注入错误。 */
+    fun opening(turn: Int, input: JSONObject): Pair<String, String>? {
+        val tool = input.getJSONArray("tools").objects().single { it.getString("name").endsWith("browser_action") }
+        if (turn == 1) {
+            check(navigations.get() == 0)
+            return tool.getString("name") to JSONObject().put("action", "navigate").put("url", page.url).toString()
+        }
+        check(turn == 2)
+        val blocks = input.getJSONArray("messages").objects().flatMap { it.optJSONArray("content")?.objects().orEmpty() }
+        val call = blocks.single { it.optString("type") == "tool_use" }
+        check(call.getString("name") == tool.getString("name") && call.getString("id") == "call_plan_1")
+        val args = call.getJSONObject("input")
+        check(args.getString("action") == "navigate" && args.getString("url") == page.url)
+        val result = blocks.single { it.optString("type") == "tool_result" }
+        check(result.getString("tool_use_id") == call.getString("id") && !result.optBoolean("is_error"))
+        val receipt = result.getJSONArray("content").objects().single {
+            it.optString("type") == "text" && "accepted" in it.optString("text")
+        }
+        check(JSONObject(receipt.getString("text")).getBoolean("accepted"))
+        awaitTitle("Ready")
+        verifyOpenedOnce()
+        stage("web-navigation-confirmed")
+        return null
+    }
+
+    fun verifyOpenedOnce() {
+        check(navigations.get() == 1)
+        check(last.getBoolean("ok") && last.getJSONObject("result").getBoolean("accepted"))
+        val state = browser.state.value
+        check(!state.loading && state.url == page.url && state.title == "Ready")
     }
 
     fun next(turn: Int, input: JSONObject): Pair<String, String>? {

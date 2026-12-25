@@ -25,7 +25,7 @@ internal data class RootKernel(val bits: Int) {
 }
 
 /** 授权只在本进程有效。偏好、历史测量和发现 su 都不能授予权限。 */
-internal class RootSession {
+internal class RootSession(private val accessChanged: () -> Unit = {}) {
     enum class Status { UNASKED, DENIED, AVAILABLE, INCOMPATIBLE, DISABLED, REVOKED }
     private data class Grant(val status: Status,val kernel: RootKernel?)
     @Volatile private var grant = Grant(Status.UNASKED,null)
@@ -33,19 +33,26 @@ internal class RootSession {
     val kernel get() = grant.kernel
     val allowed get() = grant.status == Status.AVAILABLE
     @Synchronized fun complete(result: RootKernel?) {
+        val previouslyAllowed = allowed
         grant = when {
             result == null -> Grant(Status.DENIED,null)
             result.chroot -> Grant(Status.AVAILABLE,result)
             else -> Grant(Status.INCOMPATIBLE,result)
         }
+        if (previouslyAllowed || allowed) accessChanged()
     }
     /** 只撤回启动此请求的授权。相同内核位图下的新授权也不能被旧进程迟到的拒绝撤回。 */
     @Synchronized fun lost(expected: RootKernel? = kernel): Boolean {
         if (!allowed || expected == null || grant.kernel !== expected) return false
         grant = Grant(Status.REVOKED, null)
+        accessChanged()
         return true
     }
-    @Synchronized fun disable() { grant=Grant(Status.DISABLED,null) }
+    @Synchronized fun disable() {
+        val previouslyAllowed = allowed
+        grant = Grant(Status.DISABLED, null)
+        if (previouslyAllowed) accessChanged()
+    }
 }
 
 /** 与本机私有管理组件之间只传枚举、单个项目名和独立的客体参数向量。 */

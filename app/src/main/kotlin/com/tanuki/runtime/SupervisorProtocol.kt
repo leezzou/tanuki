@@ -15,6 +15,13 @@ internal class SupervisorProtocol(private val parent: Int, private val uid: Int)
     private enum class Stage { OWNER, STATUS, CLOSED }
     private var stage = Stage.OWNER
 
+    /** 仅当真实 supervisor 已报到但仍在等第二行时，探测超时才结束本轮授权。 */
+    fun abandonPendingRequest(): Boolean {
+        if (stage != Stage.STATUS) return false
+        stage = Stage.CLOSED
+        return true
+    }
+
     fun accept(line: String): SupervisorFrame? {
         val expected = stage
         stage = Stage.CLOSED

@@ -239,7 +239,7 @@ object DshUninstall {
      * 删除失败时仅在隔离目录仍完整（`.installed` 尚在）时回滚；已部分删除的目录不回滚，
      * 避免把半删程序重新当成可安装版本。任何失败都抛出带中文原因和当前保留位置的异常。
      */
-    suspend fun apply(
+    fun apply(
         version: String,
         target: File,
         quarantine: File,

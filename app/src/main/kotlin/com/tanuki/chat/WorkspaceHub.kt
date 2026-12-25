@@ -31,6 +31,44 @@ internal class WorkspaceHub(
 ) {
     private val prefs = runtime.context.getSharedPreferences("douya-ui", Context.MODE_PRIVATE)
     private val extensions = ExtensionManager(runtime, transport, agents.remote)
+    private val recovery = lazy { com.tanuki.agents.ProjectRecovery(runtime) }
+    private var previewEpoch = 0L
+
+    fun dismissRecovery() {
+        previewEpoch++
+        if (recovery.isInitialized()) recovery.value.dismiss()
+    }
+
+    // 恢复正文仅返回给当前本机页面，不使用对话状态、归档或助手工具通道。
+    private suspend fun recover(call: MethodCall): Map<String,Any?> {
+        val unavailable = mapOf("status" to "unavailable")
+        val args = call.arguments as? Map<*, *> ?: return unavailable
+        val action = args["action"] as? String ?: return unavailable
+        val fields = when (action) {
+            "list", "dismiss" -> setOf("id", "action")
+            "preview" -> setOf("id", "action", "item")
+            "save" -> setOf("id", "action", "ticket")
+            else -> return unavailable
+        }
+        if (args.keys != fields) return unavailable
+        if (action == "dismiss") {
+            dismissRecovery()
+            return mapOf("status" to "ok")
+        }
+        fun allowed() = !agents.remote && runtime.state.value.remote.usingPhone &&
+            activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
+        if (!allowed()) return unavailable
+        val stamp = ++previewEpoch
+        val result = when (action) {
+            "list" -> recovery.value.list()
+            "preview" -> recovery.value.preview(args["item"] as? String ?: return unavailable)
+            else -> recovery.value.save(args["ticket"] as? String ?: return unavailable)
+        }
+        if (stamp == previewEpoch && allowed()) return result
+        if (action == "preview") dismissRecovery()
+        // 保存期间即使失去焦点也不能把已经落盘的结果误报为可重试。
+        return if (action == "save") mapOf("status" to "uncertain") else unavailable
+    }
     private companion object {
         // 同一进程的多个窗口共用渠道和本机 DSH，关联标记和主机变更按同一顺序完成。
         val mutations = Mutex()
@@ -368,6 +406,14 @@ internal class WorkspaceHub(
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
                        permissionAvailable: () -> Boolean): Any? {
+        if (call.method == "hubRecovery") return recover(call)
+        if (call.method in setOf("hubExtEditReview","hubExtEditApply","hubExtEditDismiss")) {
+            val args = call.arguments as? Map<*, *> ?: return "draft_expired"
+            val fields = if (call.method == "hubExtEditApply") setOf("id","draftId","preview") else setOf("id","draftId")
+            if (args.keys != fields) return "draft_expired"
+            return agents.reviewEdit(call.method,args["id"] as? String ?: return "draft_expired",
+                args["draftId"] as? String ?: return "draft_expired", args["preview"] as? String)
+        }
         if (call.method == "hubExtDecision") {
             check(!agents.remote && runtime.state.value.remote.usingPhone)
             val thread = requireNotNull(agents.current)

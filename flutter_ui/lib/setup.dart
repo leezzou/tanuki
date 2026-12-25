@@ -582,8 +582,8 @@ class _SetupContents extends StatelessWidget {
           const SizedBox(height: 12),
           _SetupTile(
             Icons.dns_outlined,
-            '连接远程主机',
-            'DSH Remote 扫码、SSH 或自建中继',
+            '连接电脑',
+            '查找附近电脑、扫码或输入地址',
             () => chat.action('hubRemote'),
           ),
         ] else if (step == 1) ...[

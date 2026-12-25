@@ -244,7 +244,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val head=if(mode==AUTO) listOfNotNull(best ?: resolved) else listOf(resolved)
         return (head+successful+options).distinctBy { it.id }
     }
-    fun baseReady(): Boolean = state.value.ubuntuInstalled && state.value.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null
+    private val changes get() = manager.backends.changes
+    fun baseReady(): Boolean = !changes.recoveryPending && state.value.ubuntuInstalled && state.value.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null
     /** 完整已安装清单（含体积/时间/校验）；会遍历 node_modules，调用方应在 IO 线程执行。 */
     fun installedDshDetails(): InstalledDshInventory = DshVersions.scan(paths.engines,paths.metadata().optString("dsh"))
     fun refresh(updateEnvironment: Boolean = true) {
@@ -260,13 +261,17 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             installedDshVersions,installedUbuntuVersion() ?: "未知镜像",installedNodeVersion() ?: "未安装",
             selected(RuntimeComponent.UBUNTU).version,selected(RuntimeComponent.NODE).version,
             choice(RuntimeComponent.UBUNTU).mode==AUTO,choice(RuntimeComponent.NODE).mode==AUTO)
-        if(meta.optBoolean("ready") && inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
+        if(!changes.recoveryPending && meta.optBoolean("ready") && inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
             (meta.optString("ubuntu")!=inventory.ubuntuVersion || meta.optString("node")!=inventory.nodeVersion)) {
             paths.atomic("installed.json",meta.put("ubuntu",inventory.ubuntuVersion).put("node",inventory.nodeVersion).toString())
         }
         state.value=inventory
         if(updateEnvironment) manager.state.update { it.copy(
-            environment=if(baseReady()) EnvironmentState.READY else EnvironmentState.ABSENT,
+            environment=when {
+                changes.recoveryPending -> EnvironmentState.REPAIR
+                baseReady() -> EnvironmentState.READY
+                else -> EnvironmentState.ABSENT
+            },
             ubuntu=if(inventory.ubuntuInstalled) inventory.ubuntuVersion else "未安装",
             node=if(inventory.nodeInstalled) inventory.nodeVersion else "未安装",
             dsh=if(inventory.dshInstalled) version else "未安装") }
@@ -287,9 +292,17 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         owned(paths.node)
         owned(paths.pnpm)
     }
-    /** A journal interrupted before commit restores the old component; committed cleanup is resumable. */
-    fun recover() {
-        val raw=paths.read("component-transaction") ?: return
+    /** 恢复与移除始终在运行目录独占锁内；旧实例还在退出时，保留原目录和日志待重试。 */
+    fun recover() = changes.recover(::journalPending) {
+        val raw = checkNotNull(paths.read("component-transaction")) { "组件恢复日志无法读取，已保留原目录" }
+        recoverLocked(raw)
+    }
+
+    private fun journalPending() = listOf("component-transaction", "component-transaction.bak").any {
+        !Files.notExists(File(paths.state, it).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    }
+
+    private fun recoverLocked(raw: String) {
         val journal=JSONObject(raw)
         val name=journal.getString("component")
         require(name in setOf("ubuntu","node","dsh"))
@@ -342,27 +355,29 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         // 安装/重装会重写 component-transaction；必须先恢复待处理的卸载或其他中断事务，
         // 恢复失败时不得覆盖旧日志。栅栏在同一个 mutation 内执行。
         DshComponentJournal.recoverThenWrite({ recover() }) {
-            currentCoroutineContext().ensureActive()
-            val (destination,previous)=swapTargets(name,version)
-            owned(destination);owned(previous)
-            check(!previous.exists()) { "存在待恢复的组件，请重新打开应用完成恢复" }
-            val journal=JSONObject().put("component",name).put("phase","switching").put("hadPrevious",destination.exists())
-            if(version!=null)journal.put("version",version)
-            paths.atomic("component-transaction",journal.toString())
-            try {
-                if(destination.exists())check(destination.renameTo(previous)) { "无法保留旧组件，未进行替换" }
-                block()
-                // 候选写完时也可能刚收到取消。进入不可取消的提交区前，仍有机会按既有日志恢复。
-                currentCoroutineContext().ensureActive()
-                withContext(NonCancellable) {
+            val (destination,previous) = swapTargets(name,version)
+            val journal = JSONObject().put("component",name).put("phase","switching")
+            if (version != null) journal.put("version", version)
+            var journalWritten = false
+            changes.replace(
+                retain = {
+                    owned(destination)
+                    owned(previous)
+                    check(!journalPending() && !previous.exists()) { "存在待恢复的组件，请先修复运行环境" }
+                    val hadPrevious = destination.exists()
+                    paths.atomic("component-transaction", journal.put("hadPrevious", hadPrevious).toString())
+                    journalWritten = true
+                    if (hadPrevious) check(destination.renameTo(previous)) { "无法保留旧组件，未进行替换" }
+                },
+                install = block,
+                finish = {
                     paths.atomic("component-transaction",journal.put("phase","committed").toString())
                     remove(previous)
                     paths.deleteState("component-transaction")
-                }
-            } catch(t:Throwable) {
-                withContext(NonCancellable) { recover() }
-                throw t
-            }
+                    check(!journalPending()) { "组件恢复日志未清理，请重试修复" }
+                },
+                rollback = { if (journalWritten) recover() }
+            )
         }
     suspend fun checkNodeRange(range:String?,nodeHome:File?=null,targetVersion:String?=null,label:String="DSH") {
         if(range.isNullOrBlank() || range=="未声明")return
@@ -448,7 +463,9 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             if (!reuseTools) manager.ensureUbuntuTools()
             probeInstalledDsh(candidate)
             File(candidate,".component-version").writeText(artifact.version)
-            replace("node") { check(candidate.renameTo(paths.node)) { "无法提交 Node.js 组件" } }
+            replace("node") {
+                changes.commit { check(candidate.renameTo(paths.node)) { "无法提交 Node.js 组件" } }
+            }
             val meta=paths.metadata()
             if(meta.optBoolean("ready"))paths.atomic("installed.json",meta.put("node",artifact.version).toString())
         } finally { withContext(NonCancellable) { remove(staging) } }
@@ -491,8 +508,16 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         targets.forEach(::owned)
         manager.phase("正在卸载 ${if(component==RuntimeComponent.UBUNTU)"Ubuntu" else "Node.js"}",EnvironmentState.INSTALLING)
         val journal=JSONObject().put("component",if(component==RuntimeComponent.UBUNTU)"ubuntu" else "node").put("action","uninstall")
-        paths.atomic("component-transaction",journal.toString())
-        withContext(NonCancellable) { recover();refresh() }
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) {
+            changes.finishJournal(::journalPending) {
+                check(!journalPending()) { "存在待恢复的组件，请先修复运行环境" }
+                val raw = journal.toString()
+                paths.atomic("component-transaction", raw)
+                recoverLocked(raw)
+            }
+            refresh()
+        }
         com.tanuki.storage.L2sStore.collectUnreferenced(paths)
         manager.state.update { it.copy(stage="组件已卸载，项目、会话与其他组件保留",error="",failure=null,download=null) }
     }
@@ -520,11 +545,16 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             manager.phase("卸载 DSH $selected 程序",EnvironmentState.INSTALLING)
             var cleanupWarning=""
             try {
-                DshUninstall.apply(selected,target,quarantine,
-                    journal={phase->paths.atomic("component-transaction",
-                        JSONObject().put("component","dsh").put("action","uninstall").put("version",selected).put("phase",phase).toString())},
-                    clearJournal={paths.deleteState("component-transaction")},
-                    delete={RuntimeManager.deleteTree(it)})
+                changes.finishJournal(::journalPending) {
+                    check(!journalPending()) { "存在待恢复的组件，请先修复运行环境" }
+                    owned(target)
+                    owned(quarantine)
+                    DshUninstall.apply(selected,target,quarantine,
+                        journal={phase->paths.atomic("component-transaction",
+                            JSONObject().put("component","dsh").put("action","uninstall").put("version",selected).put("phase",phase).toString())},
+                        clearJournal={paths.deleteState("component-transaction")},
+                        delete={RuntimeManager.deleteTree(it)})
+                }
             } finally { runCatching { refresh(false) } }
             // 只回收不再被任何目录引用的硬链接载荷；共享 userdata/workspaces/backups 与安装归档不在此删除。
             runCatching { com.tanuki.storage.L2sStore.collectUnreferenced(paths) }

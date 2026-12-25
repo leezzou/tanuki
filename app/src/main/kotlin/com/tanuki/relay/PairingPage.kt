@@ -1,20 +1,10 @@
 package com.tanuki.relay
 
-import android.Manifest
-import android.content.pm.PackageManager
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import com.tanuki.ui.TanukiGlyph
-import com.tanuki.ui.TanukiHeader
-import com.tanuki.ui.TanukiIcon
-import com.tanuki.ui.workbenchBackground
-import com.tanuki.ui.design.TanukiButton
-import com.tanuki.ui.design.TanukiOutlinedButton
-import androidx.compose.ui.graphics.Color
+import com.tanuki.ui.ActionRow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,28 +14,21 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.zxing.BarcodeFormat
-import com.journeyapps.barcodescanner.BarcodeView
-import com.journeyapps.barcodescanner.CameraPreview
-import com.journeyapps.barcodescanner.DefaultDecoderFactory
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class PairStep { SCAN, ORIGIN, RESOLVE, HOST, BEGIN, CLAIM, WAIT }
+private enum class PairStep { ORIGIN, RESOLVE, HOST, BEGIN, CLAIM, WAIT }
 
 /** 单次配对代次，不进入 SavedState、历史记录、剪贴板或外部扫码 Intent。 */
-private class PairFlow {
-    var step by mutableStateOf(PairStep.SCAN)
-    var code: PairCode? = null
+private class PairFlow(first: PairCode) {
+    var step by mutableStateOf(PairStep.ORIGIN)
+    var code: PairCode? = first
     var session: PairSession? = null
     var attempt: PairAttempt? = null
     var digits by mutableStateOf<String?>(null)
@@ -64,129 +47,91 @@ private class PairFlow {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** 所有电脑码共用一条本地识别路径，只在独立确认页同意后才访问网络。 */
 @Composable
-internal fun PairingPage(onBack: () -> Unit, onConnect: (String) -> Unit) {
+internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onAddress: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val hosts = remember(context) { PairedHosts(context) }
-    var entries by remember { mutableStateOf<List<PairEntry>?>(null) }
+    val desktop = remember(context) { DesktopHosts(context) }
+    var entries by remember { mutableStateOf<List<PairedComputer>>(emptyList()) }
     var failure by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     var flow by remember { mutableStateOf<PairFlow?>(null) }
-    var pending by remember { mutableStateOf<PairEntry?>(null) }
+    var pending by remember { mutableStateOf<PairedComputer?>(null) }
     var deleting by remember { mutableStateOf(false) }
-    var decoding by remember { mutableStateOf(false) }
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && flow == null && !decoding) {
-            decoding = true
-            scope.launch {
-                try {
-                    val code = withContext(Dispatchers.IO) {
-                        pairRequire(uri.scheme == "content")
-                        checkNotNull(context.contentResolver.openInputStream(uri)).use(::pairCodeImage)
-                    }
-                    if (flow == null) flow = PairFlow().also { it.code = code; it.step = PairStep.ORIGIN }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (problem: PairProblem) {
-                    failure = problem.message
-                } catch (_: Exception) {
-                    failure = "无法识别这张图片，请选择 DSH Remote 配对码"
-                } finally { decoding = false }
-            }
-        }
-    }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) flow = PairFlow() else failure = "未获得相机权限，也可以从图片识别配对码"
-    }
-    fun scan() {
-        failure = null
-        when {
-            !context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) ->
-                failure = "未检测到相机，可以从图片识别配对码"
-            context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ->
-                permission.launch(Manifest.permission.CAMERA)
-            else -> flow = PairFlow()
-        }
+    var scanning by remember { mutableStateOf(false) }
+    var link by remember { mutableStateOf<DesktopLink?>(null) }
+    val accept by rememberUpdatedState(enabled)
+    val idle = enabled && !scanning && flow == null && link == null && pending == null && !deleting
+
+    fun connect(id: String) {
+        if (!accept) { failure = "请先完成当前连接"; return }
+        try {
+            RelayActivity.open(context, id)
+        } catch (_: Exception) { failure = "无法打开已配对电脑，请重试" }
     }
     LaunchedEffect(hosts, reload) {
+        val result = mutableListOf<PairedComputer>()
         try {
-            entries = hosts.list()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            entries = emptyList()
-            failure = "无法读取配对记录，请检查手机的系统密钥库"
-        }
+            result += desktop.list().map { PairedComputer(it.id, it.name, "DSH Go · 同一 Wi-Fi", false, true) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { failure = "无法读取局域网配对记录，请检查系统密钥库" }
+        try {
+            result += hosts.list().map { PairedComputer(it.id, it.host.name, it.origin, it.expired, false) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { failure = "无法读取远程配对记录，请检查系统密钥库" }
+        entries = result
     }
     LaunchedEffect(hosts) { PairedHosts.invalidations.collect { reload++ } }
-    BackHandler(enabled = flow == null) { onBack() }
-    Scaffold(
-        modifier = Modifier.fillMaxSize().workbenchBackground(),
-        containerColor = Color.Transparent,
-        topBar = { TanukiHeader("DSH Remote", nested = true, back = onBack, description = "返回") }
-    ) { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            if (entries == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (entries?.isEmpty() == true) {
-                Column(
-                    Modifier.fillMaxWidth().padding(top = 36.dp, bottom = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.primaryContainer) {
-                        TanukiIcon(TanukiGlyph.Desktop, tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(22.dp).size(42.dp))
-                    }
-                    Text("配对电脑", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                    Text("在电脑上打开 DSH Remote 的设备配对码",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            } else if (!entries.isNullOrEmpty()) {
-                Text("我的电脑", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            }
-            TanukiButton(onClick = ::scan, enabled = flow == null && !deleting && !decoding, modifier = Modifier.fillMaxWidth()) {
-                TanukiIcon(TanukiGlyph.Scan, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("扫码配对")
-            }
-            TanukiOutlinedButton(onClick = {
-                failure = null
-                try { imagePicker.launch("image/*") }
-                catch (_: Exception) { failure = "无法打开图片选择器，请改用扫码" }
-            }, enabled = flow == null && !deleting && !decoding, modifier = Modifier.fillMaxWidth()) {
-                if (decoding) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    TanukiIcon(TanukiGlyph.Photo, modifier = Modifier.size(20.dp))
-                }
-                Spacer(Modifier.width(8.dp))
-                Text(if (decoding) "正在识别配对码" else "从图片识别")
-            }
-            failure?.let { message ->
-                Text(message, color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = { failure = null; reload++ }) { Text("关闭") }
-            }
-            entries.orEmpty().forEach { entry ->
-                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(entry.host.name, style = MaterialTheme.typography.titleMedium)
-                        Text(entry.origin, style = MaterialTheme.typography.bodySmall)
-                        if (entry.expired) Text("授权已过期，请重新扫码", color = MaterialTheme.colorScheme.error)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { pending = entry }, enabled = !deleting && !decoding) { Text("忘记") }
-                            Spacer(Modifier.width(8.dp))
-                            FilledTonalButton(onClick = { onConnect(entry.id) }, enabled = !entry.expired && !deleting) {
-                                Text("连接")
-                            }
+    if (entries.isNotEmpty()) {
+        Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("已配对的电脑", style = MaterialTheme.typography.titleSmall)
+                entries.forEach { entry ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.name, style = MaterialTheme.typography.bodyLarge)
+                            Text(if (entry.expired) "授权已过期，请重新扫码" else entry.detail,
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = { pending = entry }, enabled = idle) { Text("忘记") }
+                        FilledTonalButton(onClick = { connect(entry.id) }, enabled = idle && !entry.expired) {
+                            Text(if (entry.desktop) "打开 DSH" else "连接")
                         }
                     }
+                }
+            }
+        }
+    }
+    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            ActionRow("输入电脑地址", "电脑已开启 SSH，粘贴登录命令或填写地址", enabled = idle, glyph = TanukiGlyph.Terminal, onClick = onAddress)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            ActionRow("扫码连接电脑", "DSH Go 电脑版 → 设备 → 连接手机", enabled = idle, glyph = TanukiGlyph.Scan,
+                onClick = { failure = null; scanning = true })
+        }
+    }
+    failure?.let { message ->
+        Text(message, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = { failure = null; reload++ }) { Text("刷新") }
+    }
+    if (scanning) ComputerScanner(onCancel = { scanning = false }) { text ->
+        pairRequire(accept && scanning, "请先完成当前连接")
+        when (val target = readComputerCode(text)) {
+            is ComputerCode.Desktop -> link = target.link
+            is ComputerCode.Remote -> flow = PairFlow(target.code)
+            is ComputerCode.Ssh -> onSshRelay(target.link)
+        }
+        scanning = false
+    }
+    link?.let { current ->
+        key(current) {
+            DesktopConfirm(current, desktop, onClose = { link = null; reload++ }) { id ->
+                if (link === current) {
+                    link = null
+                    reload++
+                    connect(id)
                 }
             }
         }
@@ -195,14 +140,14 @@ internal fun PairingPage(onBack: () -> Unit, onConnect: (String) -> Unit) {
         AlertDialog(
             onDismissRequest = { pending = null },
             title = { Text("忘记这台电脑？") },
-            text = { Text("将断开「${item.host.name}」并删除本机配对记录。服务器授权请在电脑上另行撤销。") },
+            text = { Text("将断开「${item.name}」并删除本机配对记录。服务器授权请在电脑上另行撤销。") },
             confirmButton = {
                 TextButton(onClick = {
                     pending = null
                     deleting = true
                     scope.launch {
                         try {
-                            hosts.forget(item.id)
+                            if (item.desktop) desktop.forget(item.id) else hosts.forget(item.id)
                             reload++
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -233,7 +178,7 @@ internal fun PairingPage(onBack: () -> Unit, onConnect: (String) -> Unit) {
                     current.leave()
                     flow = null
                     reload++
-                    onConnect(id)
+                    connect(id)
                 }
             })
         }
@@ -338,7 +283,6 @@ private fun PairSecureDialog(
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(when (flow.step) {
-                        PairStep.SCAN -> "扫描设备配对码"
                         PairStep.ORIGIN, PairStep.RESOLVE -> "核对服务器"
                         PairStep.HOST, PairStep.BEGIN -> "核对电脑"
                         else -> "完成配对"
@@ -355,7 +299,6 @@ private fun PairSecureDialog(
                         TextButton(onClick = onCancel) { Text("返回") }
                     }
                 } else when (flow.step) {
-                    PairStep.SCAN -> PairScanner(flow)
                     PairStep.ORIGIN -> {
                         PairFact("服务器", checkNotNull(flow.code).origin)
                         Text("确认后只向此服务器查询配对信息。")
@@ -402,37 +345,6 @@ private fun PairFact(label: String, value: String) {
     }
 }
 
-@Composable
-private fun PairScanner(flow: PairFlow) {
-    Text("将电脑上的二维码对准取景框。")
-    AndroidView(
-        modifier = Modifier.fillMaxWidth().aspectRatio(1f),
-        factory = { context ->
-            BarcodeView(context).apply {
-                decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
-                addStateListener(object : CameraPreview.StateListener {
-                    override fun previewSized() = Unit
-                    override fun previewStarted() = Unit
-                    override fun previewStopped() = Unit
-                    override fun cameraClosed() = Unit
-                    override fun cameraError(error: Exception) {
-                        if (!flow.abandoned && flow.step == PairStep.SCAN) {
-                            flow.error = PairProblem("无法打开相机，请检查权限后重试", retry = true)
-                        }
-                    }
-                })
-                decodeSingle { result ->
-                    if (flow.abandoned || flow.step != PairStep.SCAN) return@decodeSingle
-                    try {
-                        flow.code = PairCode.read(result.text, System.currentTimeMillis())
-                        flow.step = PairStep.ORIGIN
-                    } catch (_: Exception) {
-                        flow.error = PairProblem("配对码无效或已过期，请刷新后重试", retry = true)
-                    }
-                }
-                post { if (isAttachedToWindow && !flow.abandoned) resume() }
-            }
-        },
-        onRelease = { it.stopDecoding(); it.pause() }
-    )
-}
+private class PairedComputer(
+    val id: String, val name: String, val detail: String, val expired: Boolean, val desktop: Boolean
+)
