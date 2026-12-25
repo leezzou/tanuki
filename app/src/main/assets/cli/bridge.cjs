@@ -107,7 +107,8 @@ function init(frame) {
     check(validSession(frame.sessionId));
     sessionId = frame.sessionId;
   }
-  if (frame.history != null && !sessionId) {
+  // 受管会话还需保留已确认的文字。首个渠道请求被拒绝时，厂商会话可能已在本地写下提问。
+  if (frame.history != null && (!sessionId || managed)) {
     check(Array.isArray(frame.history));
     for (const item of frame.history) {
       check((item.role === 'user' || item.role === 'assistant') && typeof item.text === 'string');
@@ -509,21 +510,26 @@ function finish(turn,code) {
   clearTimeout(turn.timer);
   active = undefined;
   if (closing) return;
+  // 尚未授权的输入不能随下次 --resume 被厂商 CLI 合并进新问题。
+  if (!turn.cancelled) {
+    try { consume(turn,'',true); } catch { turn.failed = true; }
+  }
+  const incomplete = turn.failed || code !== 0 || !turn.answer.trim();
+  if (config.managed && !turn.authorized && (turn.denied || turn.cancelled || incomplete)) sessionId=undefined;
   if (turn.cancelled) return send({type:'done',reason:'cancelled'});
-  try { consume(turn,'',true); } catch { turn.failed = true; }
   if (program === 'GEMINI' && code === 55 && !turn.failed && !turn.answer && !turn.id && !trustedFolder) {
     const folder = workspaceIdentity();
     if (folder && folder.id === turn.workspace) trustRequest = {id:folder.id,text:turn.text};
     return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
   }
   if (turn.denied) return send({type:'error',reason:'channel'});
-  if (turn.failed || code !== 0 || !turn.answer.trim()) return error(failure);
+  if (incomplete) return error(failure);
   if (turn.pending) send({type:'text',text:turn.pending});
   if (turn.id && turn.id !== sessionId) {
     sessionId = turn.id;
     send({type:'session',id:sessionId});
   }
-  if (!sessionId || program === 'CUSTOM') {
+  if (!sessionId || program === 'CUSTOM' || config.managed) {
     const answer = secrets(turn).reduce((text,s)=>text.split(s).join('[已隐藏]'),turn.answer);
     history.push({role:'user',text:turn.text},{role:'assistant',text:answer});
     trimHistory();
@@ -584,6 +590,7 @@ function authorize(turn) {
     turn.access.set(request,route=>{
       clearTimeout(timer);
       turn.access.delete(request);
+      if(route)turn.authorized=true;
       if(route?.apiKey)turn.secret=route.apiKey;
       resolve(route);
     });

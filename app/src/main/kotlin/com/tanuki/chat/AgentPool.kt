@@ -31,6 +31,12 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var route = ""
     var activeModel = ""
     var channel: ChannelBinding? = null
+    var channelIssue = ""
+    // 首次渠道授权之前只画临时消息。草稿仍留在输入记录，不能把未发出的提问写进历史。
+    private class Pending(val row: Frame, val composerEdit: Int?, var dispatched: Boolean = false)
+    private var pending: Pending? = null
+    val checkingAccess get() = pending?.dispatched == false
+    val archiveSession get() = if (pending?.dispatched == true) "" else continuation
     val archived get() = !live && !loading && !emptyFailure()
     var title = program.title
     var live = false
@@ -91,6 +97,50 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         append(mapOf("user" to true, "text" to text, "time" to System.currentTimeMillis()))
         startTurn()
     }
+    fun stageSend(message: String, clearDraft: Boolean = true) {
+        val text = message.trim()
+        if (channel == null) {
+            begin(text)
+            if (clearDraft && draft == message) draft = ""
+            return
+        }
+        startTurn()
+        if (clearDraft && draft.isEmpty()) draft = message
+        val row = mapOf("user" to true, "text" to text, "time" to System.currentTimeMillis(), "seq" to seq + 1)
+        pending = Pending(row, edit.takeIf { clearDraft && draft == message })
+    }
+
+    fun dispatchPrompt() { pending?.dispatched = true }
+
+    private fun commitPrompt() {
+        val request = pending ?: return
+        pending = null
+        if (history.isEmpty()) title = (request.row.getValue("text") as String).lineSequence().first().take(60)
+        append(request.row)
+        if (request.composerEdit == edit) draft = ""
+    }
+
+    private fun discardPrompt() {
+        // 厂商 CLI 可能在请求渠道授权之前就写入了本地对话，不能再用它的恢复标识。
+        if (pending?.dispatched == true) continuation = ""
+        pending = null
+    }
+
+    fun failSend(issue: String, original: String? = null, revision: Int = edit) {
+        discardPrompt()
+        if (channel == null && original != null && draft.isEmpty() && revision == edit) draft = original
+        running = false
+        channelIssue = issue
+        error = if (issue.isEmpty()) "未能发送，请检查 Agent 连接" else ""
+    }
+
+    fun stopChecking(): Boolean {
+        if (!checkingAccess) return false
+        discardPrompt()
+        running = false
+        return true
+    }
+
     private fun startTurn() {
         trustMarker = ""
         error = ""
@@ -120,6 +170,11 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         stream.clear()
     }
     fun update(event: Frame) {
+        if (pending != null) when (event["type"]) {
+            "authorized", "chunk", "tool", "session" -> commitPrompt()
+            "done" -> if (event["reason"] == "cancelled") discardPrompt() else commitPrompt()
+            "error" -> if (event["reason"] == "workspaceTrust") commitPrompt() else discardPrompt()
+        }
         when (event["type"]) {
             "ready" -> { loading = false; live = true }
             "chunk" -> {
@@ -168,6 +223,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         // 末段正文在提交历史时会清空，不能拿上一个工具前的文字或之前轮次的答案填补。
         val answer = if (kind == "done" && rounds.active) stream.toString() else ""
         update(event)
+        if (kind == "authorized") persist()
         if (kind == "done" || kind == "error") {
             persist()
             val state = when {
@@ -192,12 +248,15 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         live = false
         loading = false
         channel = null
+        channelIssue = ""
         session = null
     }
 
     // 旧连接取消和管道退出是异步的，不能把旧连接的清理结果写到刚刚恢复的会话里。
     fun finishConnection(owner: Job, failure: String?, remote: Boolean = false): Boolean {
         if (job !== owner) return false
+        discardPrompt()
+        channelIssue = ""
         loading = false
         channel = null
         trustMarker = ""
@@ -211,14 +270,21 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         return true
     }
 
-    fun frame() = mapOf(
-        "id" to id, "title" to title, "agent" to program.title, "cli" to true, "archived" to archived,
-        "program" to program.name, "currentModel" to activeModel, "usingPlan" to (channel?.plan == true),
-        "currentChannelId" to channel?.id.orEmpty(),
-        "live" to live, "loading" to loading, "running" to running, "attempt" to attempt,
-        "draft" to draft, "edit" to edit, "stream" to stream.toString(), "history" to history.toList(),
-        "approval" to "", "error" to error, "trustMarker" to trustMarker
-    )
+    fun frame(): Frame {
+        val staged = pending?.takeIf { it.dispatched }
+        return mapOf(
+            "id" to id, "title" to title, "agent" to program.title, "cli" to true, "archived" to archived,
+            "program" to program.name, "currentModel" to activeModel.takeIf { channelIssue.isBlank() }.orEmpty(),
+            "modelStatus" to channelIssue, "agentChannelBlocked" to channelIssue.isNotEmpty(),
+            "usingPlan" to (channel?.plan == true),
+            "currentChannelId" to channel?.id.orEmpty(),
+            "live" to live, "loading" to loading, "running" to running, "attempt" to attempt,
+            "draft" to if (staged?.composerEdit == edit) "" else draft,
+            "edit" to edit, "stream" to stream.toString(),
+            "history" to if (staged == null) history.toList() else history + staged.row,
+            "approval" to "", "error" to error, "trustMarker" to trustMarker
+        )
+    }
 }
 
 /** 先核对整组再关闭。弹窗打开之后新接入、重连或开始新任务的成员不属于旧确认。 */
@@ -270,6 +336,7 @@ internal class AgentPool(
 
     private fun stopMember(id: String) {
         val thread = all.getValue(id)
+        if (stopChecking(thread)) return
         val session = thread.session ?: return
         val attempt = thread.attempt
         val connection = thread.connection
@@ -299,6 +366,21 @@ internal class AgentPool(
             val saved = withContext(agentStorageIo) { archive.load() }
             saved.forEach { all.putIfAbsent(it.id, it) }
             changed()
+        }
+    }
+
+    // 对同一账号的所有活动窗口同步提示。授权仍逐次检查，不从界面状态推断权限。
+    suspend fun refreshChannels() {
+        if (remote || !sameHost()) return
+        val bindings = all.values.mapNotNull { it.channel }.distinct()
+        if (bindings.isEmpty()) return
+        val issues = withContext(agentStorageIo) { bindings.associateWith { it.issue(accounts) } }
+        for (thread in all.values) {
+            val issue = issues[thread.channel] ?: continue
+            if (issue != thread.channelIssue) {
+                thread.channelIssue = issue
+                changed()
+            }
         }
     }
 
@@ -471,6 +553,7 @@ internal class AgentPool(
                         withContext(Dispatchers.Main) {
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }
+                            if (event["reason"] == "channel") refreshChannels()
                             changed()
                         }
                     }.use { session ->
@@ -506,43 +589,64 @@ internal class AgentPool(
         val text = message.trim()
         val session = checkNotNull(thread.session) { "Agent 未连接" }
         check(thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
-        thread.begin(text)
-        if (clearDraft && thread.draft == message) thread.draft = ""
-        return submit(thread, session, text, clearDraft, trustWorkspace = false)
+        thread.stageSend(message, clearDraft)
+        return submit(thread, session, text, trustWorkspace = false, original = message.takeIf { clearDraft })
     }
 
     fun trustGemini(thread: AgentThread, marker: String) {
         check(!remote && sameHost() && current === thread && !rounds.active)
         val session = checkNotNull(thread.session)
         val text = thread.trustRetry(marker)
-        submit(thread, session, text, clearDraft = false, trustWorkspace = true)
+        submit(thread, session, text, trustWorkspace = true)
     }
 
-    private fun submit(thread: AgentThread, session: CliSession, text: String, clearDraft: Boolean, trustWorkspace: Boolean): Job {
+    private fun submit(
+        thread: AgentThread, session: CliSession, text: String, trustWorkspace: Boolean, original: String? = null
+    ): Job {
         val attempt = thread.attempt
+        val revision = thread.edit
         save(thread)
         val sending = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 thread.channel?.let { source ->
-                    withContext(agentStorageIo) { source.requireAvailable(accounts) }
-                    check(thread.session === session && thread.attempt == attempt && sameHost())
+                    val issue = withContext(agentStorageIo) { source.issue(accounts) }
+                    if (thread.session !== session || thread.attempt != attempt || !thread.running) return@launch
+                    check(sameHost())
+                    thread.channelIssue = issue
+                    if (issue.isNotEmpty()) {
+                        thread.failSend(issue)
+                        rounds.finish(thread.id, thread.connection, attempt, "error")
+                        save(thread)
+                        changed()
+                        return@launch
+                    }
+                    thread.dispatchPrompt()
+                    save(thread)
+                    changed()
                 }
                 session.prompt(text, trustWorkspace)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 if (thread.session !== session || thread.attempt != attempt) return@launch
-                thread.running = false
-                thread.error = if (thread.channel != null) "渠道已变更或不可用，请检查可见范围和模型"
-                    else "未能发送，请检查 Agent 连接"
+                thread.failSend("", original, revision)
                 rounds.finish(thread.id, thread.connection, attempt, "error")
-                if (clearDraft && thread.draft.isBlank()) thread.draft = text
+                save(thread)
                 changed()
             }
         }
         changed()
         return sending
     }
+    private fun stopChecking(thread: AgentThread): Boolean {
+        if (!thread.stopChecking()) return false
+        rounds.finish(thread.id, thread.connection, thread.attempt, "cancelled")
+        save(thread)
+        changed()
+        return true
+    }
+
     suspend fun cancel(thread: AgentThread) {
+        if (stopChecking(thread)) return
         val attempt = thread.attempt
         val connection = thread.connection
         rounds.cancelling(thread.id, connection, attempt)

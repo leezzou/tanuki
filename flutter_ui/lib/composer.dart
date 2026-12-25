@@ -150,12 +150,19 @@ class _ComposerModels extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final model = chat.text('currentModel').trim();
+    final blocked = chat.has('cli') && chat.needsModel;
+    final modelLabel = blocked
+        ? chat.text('modelStatus')
+        : model.isEmpty
+        ? '切换模型'
+        : _modelLabel(model);
     final host = chat.has('relayOnly');
     final label = host ? '我的电脑' : '登录 / API Key';
     return LayoutBuilder(
       builder: (context, box) {
         final named =
             box.maxWidth >= 96 &&
+            !blocked &&
             (model.isEmpty || chat.text('modelIssue').isNotEmpty);
         final button = TextButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 7),
@@ -214,9 +221,11 @@ class _ComposerModels extends StatelessWidget {
                     children: [
                       Flexible(
                         child: Text(
-                          model.isEmpty ? '切换模型' : _modelLabel(model),
+                          modelLabel,
                           maxLines: 1,
-                          semanticsLabel: model.isEmpty ? '切换模型' : model,
+                          semanticsLabel: blocked || model.isEmpty
+                              ? modelLabel
+                              : model,
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),

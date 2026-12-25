@@ -65,6 +65,7 @@ internal class CliSession(
         try {
             write(config.put("type", "init"))
             val stream = pipe.input.buffered()
+            var authorized = false
             while (isActive && !closed.get()) {
                 val line = stream.readLineBounded(1024 * 1024)
                 if (!ready && line == "START") throw Failure("请在主机上安装 Node.js")
@@ -86,6 +87,11 @@ internal class CliSession(
                         val access = try { authorize.invoke() } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { JSONObject.NULL }
                         write(JSONObject().put("type","access").put("request",request).put("route",access))
+                        // 只通知第一次有效授权，绝不把临时凭据发给聊天界面。
+                        if (!authorized && access !== JSONObject.NULL) {
+                            authorized = true
+                            emit(mapOf("type" to "authorized"))
+                        }
                     }
                     "text" -> emit(mapOf("type" to "chunk", "text" to frame.getString("text")))
                     "session" -> {
@@ -96,6 +102,7 @@ internal class CliSession(
                     "tool" -> emit(mapOf("type" to kind, "callId" to frame.getString("callId").take(100),
                         "name" to frame.optString("name").take(80), "status" to frame.optString("status").take(24)))
                     "error", "done" -> {
+                        authorized = false
                         waiting.set(false)
                         val reason = frame.optString("reason")
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
@@ -110,6 +117,7 @@ internal class CliSession(
                         }
                         emit(mapOf("type" to kind, "reason" to when {
                             request -> "workspaceTrust"
+                            !remote && authorize != null && reason == "channel" -> reason
                             reason == "cancelled" -> reason
                             else -> ""
                         }, "message" to message))

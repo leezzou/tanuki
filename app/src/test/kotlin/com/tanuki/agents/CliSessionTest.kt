@@ -15,7 +15,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class CliSessionTest {
-    private class Harness(remote: Boolean, program: AgentProgram = AgentProgram.CODEX) : AgentPipe {
+    private class Harness(
+        remote: Boolean, program: AgentProgram = AgentProgram.CODEX,
+        authorize: (suspend () -> JSONObject)? = null
+    ) : AgentPipe {
         val client = Channel<JSONObject>(Channel.UNLIMITED)
         val events = Channel<Map<String, Any?>>(Channel.UNLIMITED)
         override val input = PipedInputStream(65536)
@@ -28,12 +31,47 @@ class CliSessionTest {
                 reset()
             }
         }
-        val cli = CliSession(program, this, remote) { events.trySend(it) }
+        val cli = CliSession(program, this, remote, authorize) { events.trySend(it) }
         fun send(frame: String) {
             writer.write((frame + "\n").toByteArray())
             writer.flush()
         }
         override fun close() { writer.close(); input.close() }
+    }
+
+    @Test fun channelGrantIsOncePerTurnAndNeverContainsCredentials() = runBlocking {
+        withTimeout(5_000) {
+            var enabled=true
+            val h=Harness(false, AgentProgram.QWEN) {
+                check(enabled)
+                JSONObject().put("provider","openai").put("apiKey","synthetic-only")
+            }
+            val worker=launch(Dispatchers.IO) { runCatching { h.cli.run(JSONObject().put("managed",true)) } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                for (allow in listOf(true,false,true)) {
+                    enabled=allow
+                    h.cli.prompt("测试")
+                    h.client.receive()
+                    repeat(2) {
+                        h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                        val access=h.client.receive()
+                        assertEquals(!allow,access.isNull("route"))
+                    }
+                    if (allow) {
+                        h.send("""{"type":"done"}""")
+                        assertEquals(mapOf("type" to "authorized"),h.events.receive())
+                        assertEquals("done",h.events.receive()["type"])
+                    } else {
+                        h.send("""{"type":"error","reason":"channel"}""")
+                        assertEquals("channel",h.events.receive()["reason"])
+                    }
+                    assertTrue(h.events.tryReceive().isFailure)
+                }
+            } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
     }
 
     @Test fun onlyPhoneGeminiMayRequestTemporaryTrust() = runBlocking {
