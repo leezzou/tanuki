@@ -3,6 +3,7 @@ part of 'main.dart';
 String _prepareLabel(ChatModel chat) => switch (chat.text('prepare')) {
   'RECOVERY' => '恢复上次更新',
   'TOOLS' => '补齐运行工具',
+  'CHOOSE_AGENT' => '选择 Agent',
   'START' => '启动 DSH',
   'HEALTH' => '检查服务',
   'OPEN_CHAT' => '进入对话',
@@ -128,18 +129,109 @@ Future<void> _startDshConversation(ChatModel chat) async {
 }
 
 /// 首屏直接选择运行位置，准备期间允许同时配置模型。
-class DouyaSetup extends StatelessWidget {
+class DouyaSetup extends StatefulWidget {
   const DouyaSetup({super.key, required this.chat});
   final ChatModel chat;
 
   @override
+  State<DouyaSetup> createState() => _DouyaSetupState();
+}
+
+class _DouyaSetupState extends State<DouyaSetup> {
+  ChatModel get chat => widget.chat;
+  int continuation = 2;
+  String? program;
+  bool opening = false;
+
+  void _back(int step) {
+    if (step > 2) {
+      setState(() => continuation = step - 1);
+    } else {
+      setState(() {
+        continuation = 2;
+        program = null;
+      });
+      chat.action('hubBack');
+    }
+  }
+
+  void _pick() => chooseAgent(
+    context,
+    chat,
+    onPrepared: (selected) {
+      if (mounted)
+        setState(() {
+          program = selected;
+          continuation = 3;
+        });
+    },
+  );
+
+  Future<void> _finish() async {
+    if (opening) return;
+    final selected = program;
+    if (selected == null) {
+      await chat.action('hubDone');
+      return;
+    }
+    if (selected == 'DSH' && chat.has('online')) {
+      await _startDshConversation(chat);
+      return;
+    }
+    final scope = chat.text('agentScope');
+    final source = chat.id;
+    bool current() =>
+        mounted &&
+        scope == chat.text('agentScope') &&
+        chat.id == source &&
+        !chat.has('remote') &&
+        !chat.has('sshOnly') &&
+        _agentReady(chat);
+    setState(() => opening = true);
+    try {
+      final args = <String, dynamic>{'program': selected};
+      if (selected != 'DSH' && scope.isNotEmpty) {
+        final response = await chat.query('hubLaunchOptions', {'scope': scope});
+        if (!current()) return;
+        final available = _agentOptions(Wire.from(response as Map), selected);
+        if (available.isNotEmpty) {
+          if (!mounted) return;
+          final pick = await _pickLaunchModel(
+            context,
+            _sourceName(selected),
+            selected,
+            available,
+          );
+          if (pick == null || !current()) return;
+          args.addAll({
+            'profileId': pick.$1['id'],
+            'revision': pick.$1['revision'],
+            'model': pick.$2,
+            'scope': scope,
+          });
+        }
+      }
+      if (!current()) return;
+      await chat.tryAction('agent', {...args, 'finishGuide': true});
+    } on PlatformException catch (error) {
+      if (mounted) chat.reportActionError(error);
+    } finally {
+      if (mounted) setState(() => opening = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final second = chat.text('guideStep') == 'ENVIRONMENT';
-    final ready = chat.has('online') && !chat.has('remote');
+    final ready =
+        !chat.has('remote') &&
+        (chat.has('baseReady') ||
+            chat.has('online') ||
+            chat.text('prepare') == 'CHOOSE_AGENT');
     final step = !second
         ? 0
         : ready
-        ? 2
+        ? continuation
         : 1;
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
@@ -156,7 +248,7 @@ class DouyaSetup extends StatelessWidget {
     return PopScope(
       canPop: !second,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped && second) chat.action('hubBack');
+        if (!popped && second) _back(step);
       },
       child: StudioBackdrop(
         child: Scaffold(
@@ -189,7 +281,16 @@ class DouyaSetup extends StatelessWidget {
                               offset: Offset(0, 10 * (1 - t)),
                               child: Opacity(opacity: t, child: child),
                             ),
-                            child: _SetupContents(chat: chat, step: step),
+                            child: _SetupContents(
+                              chat: chat,
+                              step: step,
+                              program: program,
+                              pick: _pick,
+                              skip: () => setState(() {
+                                program = null;
+                                continuation = 3;
+                              }),
+                            ),
                           ),
                           if (short && mainAction != null) ...[
                             const SizedBox(height: 16),
@@ -243,7 +344,7 @@ class DouyaSetup extends StatelessWidget {
                       style: IconButton.styleFrom(
                         backgroundColor: colors.surface.withValues(alpha: .82),
                       ),
-                      onPressed: () => chat.action('hubBack'),
+                      onPressed: () => _back(step),
                     ),
                   )
                 : Center(
@@ -259,13 +360,13 @@ class DouyaSetup extends StatelessWidget {
           ),
           Expanded(
             child: Semantics(
-              label: '第 ${step + 1} 步，共 3 步',
+              label: '第 ${step + 1} 步，共 5 步',
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 94),
                   child: Row(
                     children: [
-                      for (var i = 0; i < 3; i++)
+                      for (var i = 0; i < 5; i++)
                         Expanded(
                           child: AnimatedContainer(
                             duration: motion,
@@ -309,32 +410,79 @@ class DouyaSetup extends StatelessWidget {
         onPressed: () => chat.action('hubCancel'),
         child: const Text('取消准备'),
       );
+    final online = chat.has('online');
+    final blocked =
+        chat.has('busy') ||
+        opening ||
+        (step == 1 &&
+            (chat.text('prepare') == 'BUSY' ||
+                (chat.text('deviceAbi').isNotEmpty && !chat.has('arm64'))));
     return FilledButton(
       style: FilledButton.styleFrom(
         minimumSize: const Size(48, 50),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
-      onPressed: step == 2
-          ? () => _startDshConversation(chat)
-          : chat.text('prepare') == 'BUSY'
+      onPressed: blocked
           ? null
-          : () => chat.action('hubPrepare'),
-      child: Text(step == 2 ? '开始对话' : _prepareLabel(chat)),
+          : () {
+              switch (step) {
+                case 1:
+                  chat.action('hubPrepare');
+                case 2:
+                  if (online) {
+                    _startDshConversation(chat);
+                  } else {
+                    _pick();
+                  }
+                case 3:
+                  setState(() => continuation = 4);
+                case 4:
+                  _finish();
+              }
+            },
+      child: Text(switch (step) {
+        2 => online ? '开始对话' : '选择 Agent',
+        3 => '下一步',
+        4 => program == null ? '进入工作台' : '开始对话',
+        _ => _prepareLabel(chat),
+      }),
     );
   }
 }
 
 class _SetupContents extends StatelessWidget {
-  const _SetupContents({required this.chat, required this.step});
+  const _SetupContents({
+    required this.chat,
+    required this.step,
+    required this.program,
+    required this.pick,
+    required this.skip,
+  });
   final ChatModel chat;
   final int step;
+  final String? program;
+  final VoidCallback pick;
+  final VoidCallback skip;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final available = chat.number('space') / 1073741824;
-    final ready = chat.has('online') && !chat.has('remote');
+    final ready =
+        (chat.has('online') || chat.has('baseReady')) && !chat.has('remote');
+    final abi = chat.text('deviceAbi');
+    final memory = chat.number('deviceMemory') / 1073741824;
+    final device = [
+      if (abi.isNotEmpty) abi,
+      if (memory > 0) '${memory.toStringAsFixed(1)} GB 内存',
+      if (available > 0) '可用 ${available.toStringAsFixed(1)} GB',
+    ].join(' · ');
+    final selected = program == null
+        ? ''
+        : program == 'DSH'
+        ? 'DSH'
+        : _sourceName(program!);
     final busy = chat.has('busy');
     final short = MediaQuery.sizeOf(context).height < 560;
     final engine =
@@ -369,7 +517,7 @@ class _SetupContents extends StatelessWidget {
           const SizedBox(height: 19),
         ],
         Text(
-          ['欢迎使用豆芽', '准备本机环境', '选择你的助手'][step],
+          ['欢迎使用豆芽', '准备本机环境', '选择你的助手', '账号与模型', '准备就绪'][step],
           style: theme.textTheme.headlineSmall?.copyWith(
             fontWeight: FontWeight.w700,
           ),
@@ -378,8 +526,12 @@ class _SetupContents extends StatelessWidget {
         Text(
           [
             '想在哪里运行助手？',
-            busy ? '准备期间可以先设置账号和模型。' : '安装 Ubuntu ARM64、Node.js 和最新版 DSH。',
-            '本机已就绪。可直接使用 DSH，或添加其他助手。',
+            busy ? '准备期间可以先设置账号和模型。' : '安装 Ubuntu、Node.js、Python、Git 和编译工具。',
+            '基础环境已就绪。可以安装多个 Agent，或稍后再选。',
+            selected.isEmpty
+                ? '先添加账号或 API Key，稍后再分配给助手。'
+                : '为 $selected 选择账号和可用模型，也可以稍后设置。',
+            selected.isEmpty ? '从工作台打开文件或选择助手。' : '接下来使用 $selected。',
           ][step],
           style: theme.textTheme.bodyMedium?.copyWith(
             fontSize: 15,
@@ -395,10 +547,14 @@ class _SetupContents extends StatelessWidget {
                 ? '请先断开远程连接'
                 : ready
                 ? '本机已就绪'
-                : chat.has('installed')
-                ? '启动已安装的环境'
+                : abi.isNotEmpty && !chat.has('arm64')
+                ? '需要 ARM64 设备'
+                : device.isNotEmpty
+                ? [if (engine != null) engine, device].join(' · ')
                 : '在手机上运行，建议预留 4 GB',
-            chat.has('remote') ? null : () => chat.action('hubNext'),
+            chat.has('remote') || (abi.isNotEmpty && !chat.has('arm64'))
+                ? null
+                : () => chat.action('hubNext'),
           ),
           const SizedBox(height: 12),
           _SetupTile(
@@ -453,31 +609,71 @@ class _SetupContents extends StatelessWidget {
                   chat.action('hubOption', {'key': 'simple', 'enabled': v}),
             ),
           ),
-        ] else ...[
+        ] else if (step == 2) ...[
+          if (chat.has('online')) ...[
+            _SetupTile(
+              Icons.forum_outlined,
+              'DSH',
+              chat.text('currentModel').isEmpty
+                  ? '本机已启动'
+                  : _modelLabel(chat.text('currentModel')),
+              () => _startDshConversation(chat),
+            ),
+            const SizedBox(height: 12),
+          ],
           _SetupTile(
-            Icons.forum_outlined,
-            'DSH',
-            chat.text('modelStatus').isNotEmpty
-                ? chat.text('modelStatus')
-                : chat.text('currentModel').isEmpty
-                ? '本机助手'
-                : _modelLabel(chat.text('currentModel')),
-            () => _startDshConversation(chat),
+            Icons.widgets_outlined,
+            '安装或选择 Agent',
+            'Codex、Claude Code、DSH、Gemini 等',
+            busy ? null : pick,
+          ),
+          const SizedBox(height: 12),
+          _SetupTile(Icons.skip_next_outlined, '暂不安装', null, skip),
+        ] else if (step == 3) ...[
+          _SetupTile(
+            Icons.person_outline_rounded,
+            '登录账号',
+            'DeepSeek、ChatGPT',
+            () => _pushHub(
+              context,
+              _Accounts(chat, initial: _AccountView.signIn),
+            ),
           ),
           const SizedBox(height: 12),
           _SetupTile(
-            Icons.add_rounded,
-            '安装其他 Agent',
-            'Codex、Claude Code、Gemini 等',
-            () async {
-              final navigator = chat.navigator;
-              await chat.action('hubDone');
-              if (navigator.currentContext != null)
-                await chooseAgent(
-                  navigator.currentState!.overlay!.context,
-                  chat,
-                );
-            },
+            Icons.key_outlined,
+            '添加 API Key',
+            '管理渠道与多个模型',
+            () => _pushHub(
+              context,
+              _Accounts(chat, initial: _AccountView.channels),
+            ),
+          ),
+          if (selected.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            _SetupTile(
+              Icons.tune_rounded,
+              '分配模型',
+              selected,
+              () => _pushHub(
+                context,
+                _Accounts(chat, initial: _AccountView.agents),
+              ),
+            ),
+          ],
+        ] else ...[
+          _SetupTile(
+            Icons.developer_mode_outlined,
+            'Ubuntu ARM64',
+            'Node.js · Python · Git',
+            null,
+          ),
+          const SizedBox(height: 12),
+          _SetupTile(
+            Icons.widgets_outlined,
+            selected.isEmpty ? '稍后安装 Agent' : selected,
+            '重新选择',
+            pick,
           ),
         ],
       ],

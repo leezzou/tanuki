@@ -146,7 +146,7 @@ def runtime_layout(archive: zipfile.ZipFile, version: str | None, code: int | No
     if code is not None and code >= 28:
         assets += ("assets/direct.cjs",)
         if code >= 30:
-            assets += tuple("assets/cli/" + name for name in ("setup.cjs", "bridge.cjs", "codex-login.cjs", "interactive.cjs"))
+            assets += tuple("assets/cli/" + name for name in ("setup.cjs", "bridge.cjs", "codex-login.cjs", "guest_pty.py"))
             if any(name.startswith("assets/acp/") for name in entries):
                 fail("新版安装包不能包含已移除的 ACP 适配器")
         else:

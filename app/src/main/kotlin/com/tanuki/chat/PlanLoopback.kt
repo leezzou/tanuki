@@ -21,7 +21,9 @@ internal class PlanLoopback : AutoCloseable {
     val port
         get() = server.localPort
 
-    suspend fun await(attempt: PlanAuthorization): PlanAuthorization.Callback =
+    suspend fun await(attempt: PlanAuthorization): PlanAuthorization.Callback = await(attempt::callback)
+
+    suspend fun await(callback: (String) -> PlanAuthorization.Callback?): PlanAuthorization.Callback =
         withTimeout(600_000L) {
             var answer: PlanAuthorization.Callback? = null
             while (answer == null) {
@@ -33,7 +35,7 @@ internal class PlanLoopback : AutoCloseable {
                         continue
                     }
                 socket.use { connection ->
-                    val result = runCatching { request(connection, attempt) }.getOrNull()
+                    val result = runCatching { request(connection, callback) }.getOrNull()
                     runCatching { reply(connection, result) }
                     answer = result
                 }
@@ -43,7 +45,7 @@ internal class PlanLoopback : AutoCloseable {
 
     private fun request(
         connection: Socket,
-        attempt: PlanAuthorization,
+        callback: (String) -> PlanAuthorization.Callback?,
     ): PlanAuthorization.Callback? {
         require(connection.inetAddress.isLoopbackAddress)
         connection.soTimeout = 1200
@@ -78,7 +80,7 @@ internal class PlanLoopback : AutoCloseable {
                 "content-length" -> require(header.substringAfter(':').trim() == "0")
             }
         }
-        return if (host) attempt.callback(first[1]) else null
+        return if (host) callback(first[1]) else null
     }
 
     private fun reply(connection: Socket, result: PlanAuthorization.Callback?) {

@@ -1,5 +1,26 @@
 # 测试现状
 
+## 豆芽 0.1.40 独立环境、账号和应用更新（2026-12-25）
+
+基线 main aff73c3451c226c45f23fa466cfa686981514cbd。[本轮交接](handoffs/20261225-1511-app-update.md)和[源码对照](RUNTIME-ARCHITECTURE.md)列出验证范围。0.1.40 优先交付基础环境与账号，暂不包含完整的多后端切换和 Root 管理。
+
+### Android 14 ARM64 设备操作
+
+- 同一 Pixel_7_API_34_arm64 配置的独立空白数据盘 emulator-5584，没有导入快照。早期调试包从头下载 Ubuntu 24.04.5 ARM64，安装基础工具、Node.js 24.24.0、npm，自检 Bridge，到选择 Agent 约 6 分钟。在这里仅安装 Codex 0.180.0，界面显示 75 秒。没有 installed.json 或 DSH 引擎内容。
+- 早期版本新建对话后用旧会话号退出引导失败。最终调试包实测从「重新查看引导」选 Codex、跳过账号后进入新会话成功。关闭后显示「基础环境已就绪」。没有自动拉起 DSH。
+- 最终调试包 5584 的 6 项显式设备用例通过。toolsWithoutDsh 运行基础工具和自检，尝试启动未装 DSH 后服务仍停止。anonymousAuthorizationStartAndCancel 仅调用官方匿名初始化和取消。externalCliUsingIndependentAccount 实际启动官方 CLI，测试替身仅提供凭据库、目录与模型端点。Codex 首次普通回答和工具回传分别通过。工具轮 list_agent_models 由 CLI 实际声明，收到工具结果、再次授权和第二条提问响应，启动到完成第二轮 2,848 毫秒，进程租约释放 5,967 毫秒。撤销可见性后原绑定被拒绝。只把此测试盘的 Codex 临时移出受管目录，addMissingProgram 安装 Claude Code 2.1.358 共 48.28 秒，Claude Code 单独走独立账号得到合成回复 3,236 毫秒，随后恢复原测试目录。
+- 单独通过 adb run-as、同版 supervisor 和独立 Python PTY 启动两个客体。初次 stty 返回 tawcroot 124.1 毫秒、PRoot 338.6 毫秒。每种 30 次 echo 往返中位数 1.9 / 3.8 毫秒，P95 为 2.6 / 5.4 毫秒。窗口 101×26 改到 83×32，分别在 130.1 / 181.2 毫秒内接收全部 1,048,576 个测试字符，正常退出。同期有宿主编译，数字含 ADB，未测 Flutter 绘制、手机电量或长时负载。
+- 复现 Codex 使用上一轮端口导致第二轮失败。改为 exec 逐次指定本机地址后，两种后端都完成两轮。Codex 的另一个工具 exec_command 仍失败。PRoot 中 bubblewrap 建立挂载隔离失败，tawcroot 中创建统一执行进程报 ENOENT。不能把内置工具回传当成命令执行通过。没有降低沙箱或审批。
+- emulator-5582 从同签名开发调试包 0.1.39 覆盖，原 DSH 0.3.0-rc.4、原模型和合成对话保留。桌面冷启按偏好进入已有会话，右上角「关闭 DSH」可用。
+- Android su 只有 ADB shell 能用，应用 UID 被拒绝。实际 unshare 检测挂载、网络、UTS、cgroup 可用，PID、IPC、用户命名空间返回 EINVAL。模拟器内核 6.1.23 未启用 PID_NS、SYSVIPC 和 USER_NS。另用本机 OrbStack Linux ARM64 7.2.12 和相同校验归档在无网络测试容器内建立 PID 1。后者仅核对测试条件，未验 Android Root 容器。没有修改 SELinux、刷机或改系统分区。
+
+### 候选检查
+
+- Flutter 格式 62 个文件未变化，analyze 通过，测试 262 项。Node 9 组计数 120 项，Python 15 组计数 235 项，另有 4 项 PTY 测试和 DSH 依赖锁 737 条及 3 个反例，均通过。
+- assembleModernDebug 与 AndroidTest 构建成功。JVM 1,790 项通过，无失败、错误或跳过。lint 0 错误、115 警告、2 提示。两台模拟器用同一个调试 APK，SHA-256 为 c0f72f179d09dbc9582d8ebaba3efde9547f9fe40210a4866e90fb06ede0d0b2。早期编译漏导入 usingPhone，修正后重跑通过。
+- emulator-5582 的启停与更新 2 项、DSH 三种启动方式各 2 项、7 种真实 CLI 和合成 ChatGPT 渠道各 1 项通过。
+- assembleModernRelease 和 APK 归档验证通过。开发签名预发布 com.tanuki.modern.workspacecheck，0.1.40 / 45，ARM64，minSdk 26、targetSdk 28。APK 28744512 字节，SHA-256 为 fde10701865c9caf9c007fa539974e421235df615b433aad696ab89146548b29，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。上传后的公开包、其余设备测试和 CI 见[预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.40)。
+
 ## 豆芽 0.1.39 暂停渠道与草稿恢复（2026-12-25）
 
 基线 main 80f9dfaf8707d1e3cea140b3ecd3407baef0d7fe，见[本次交接](handoffs/20261225-1210-agent-channel-drafts.md)。合成输入，不使用用户会话或个人授权。
@@ -95,7 +116,7 @@
 
 ## 豆芽 0.1.35 渠道恢复与发送前选模（2026-12-25）
 
-基线为 main 7b9d29e01a328ae222e76ad18fa7d9a4eacb9db0，详见[交接](handoffs/20261225-0617-channel-entry.md)。
+基线为 main 7b9d29e01a328ae222e76ad18fa7d9a4eacb9db0，详见[归档](DEVELOPMENT-HISTORY.md#2026-12-25-渠道恢复与发送前选模)。
 
 ### 0.1.34 上传后验证
 

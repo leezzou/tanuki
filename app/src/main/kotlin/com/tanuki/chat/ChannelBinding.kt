@@ -11,6 +11,8 @@ import org.json.JSONObject
 internal data class ChannelBinding(
     val id: String, val revision: String, val model: String, val agent: AgentProgram, val account: Boolean, val plan: Boolean=false
 ) {
+    val hosted: Boolean get() = plan || account && validDeepSeekId(id)
+
     fun config(): JSONObject = JSONObject().put("model",model).put("managed",true)
         .put("profileRevision","$revision|$model")
 
@@ -37,7 +39,7 @@ internal data class ChannelBinding(
     suspend fun authorize(store: AccountProfiles): JSONObject = withContext(agentStorageIo) {
         val row = requireAvailable(store)
         val provider = row.getString("provider")
-        if (plan) { check(row.isPlan()); PlanPort.grant(this@ChannelBinding,ChannelHost.address) }
+        if (hosted) { check(row.isHosted()); PlanPort.grant(this@ChannelBinding,ChannelHost.address) }
         else if (account) ChannelHost.grant(provider,model)
         else {
             val baseUrl = row.optString("baseUrl").ifEmpty { ModelChannel.defaults.getValue(provider) }
@@ -50,7 +52,7 @@ internal data class ChannelBinding(
     }
 
     suspend fun ensureEngine(runtime: RuntimeManager): Boolean {
-        if (plan) return runtime.state.value.remote.usingPhone
+        if (hosted) return runtime.state.value.remote.usingPhone
         if (!account) return true
         if (!runtime.state.value.remote.usingPhone) return false
         when (runtime.state.value.service) {

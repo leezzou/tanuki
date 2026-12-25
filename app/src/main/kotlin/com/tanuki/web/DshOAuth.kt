@@ -48,6 +48,8 @@ object DshOAuth {
             params.getValue("state").singleOrNull()?.length in 1..1024
     }.getOrDefault(false)
 
+    fun isAuthorizedEndpoint(url: String): Boolean = platform(url, "/dsh/authorized") != null
+
     fun isCompletion(url: String): Boolean = runCatching {
         val uri = platform(url, "/dsh/authorized") ?: return false
         parameters(uri)["login_source"] == listOf("web")

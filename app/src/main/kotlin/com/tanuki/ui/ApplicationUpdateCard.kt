@@ -1,9 +1,5 @@
 package com.tanuki.ui
 
-import com.tanuki.ui.design.TanukiOutlinedButton as OutlinedButton
-
-import com.tanuki.ui.design.TanukiButton as Button
-
 import android.os.SystemClock
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -45,80 +41,83 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
         else runCatching { java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(java.util.Date(background.lastCheckedAt)) }
             .getOrDefault("未知")
     }
+    val candidate = state.candidate
+    val checking = state.phase == AppUpdatePhase.CHECKING
+    val ready = state.phase == AppUpdatePhase.READY
+    val timerStart = remember(state.phase, state.startedAt) {
+        state.startedAt.takeIf { it > 0 } ?: SystemClock.elapsedRealtime()
+    }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("应用更新", style = MaterialTheme.typography.titleLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("当前版本 $currentVersion", style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("豆芽 ${candidate?.versionName ?: currentVersion}", style = MaterialTheme.typography.titleLarge)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TanukiStatusDot(versionStatus.tone, decorative = true)
                     Text(versionStatus.label, style = MaterialTheme.typography.labelLarge)
                 }
             }
-            TanukiPillButton(text = "检查更新", onClick = onCheck, enabled = !state.busy,
-                tone = TanukiPillButtonTone.Filled, modifier = Modifier.fillMaxWidth())
-            // 检查结果和下载进度会改变高度，关闭及停止入口始终留在它们上方。
-            agentControls()
-            Text(ApplicationUpdatePresentation.summary, style = MaterialTheme.typography.bodyMedium)
+            val subtitle = when {
+                candidate != null -> "当前版本 $currentVersion · ${megabytes(candidate.bytes)} MiB"
+                background.status == UpdateCheckStatus.FAILED -> background.lastError.ifBlank { "暂时无法连接更新服务" }
+                background.lastCheckedAt > 0 -> "上次检查 $lastChecked"
+                else -> ""
+            }
+            if (subtitle.isNotEmpty()) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = muted)
             val failure = AppUpdateFailure.from(state)
-            if (failure != null) {
-                InlineFailureBlock(
-                    failure = failure,
-                    onAction = { kind ->
-                        when (kind) {
-                            FailureActionKind.RETRY -> if (state.candidate != null) onDownload() else onCheck()
-                            FailureActionKind.CLEAN_CACHE -> onCleanCache()
-                            FailureActionKind.OPEN_STORAGE -> onOpenStorage()
-                            FailureActionKind.OPEN_SETTINGS -> onOpenSettings()
-                            else -> Unit
-                        }
+            when {
+                failure != null -> InlineFailureBlock(failure = failure, onAction = { kind ->
+                    when (kind) {
+                        FailureActionKind.RETRY -> if (candidate != null) onDownload() else onCheck()
+                        FailureActionKind.CLEAN_CACHE -> onCleanCache()
+                        FailureActionKind.OPEN_STORAGE -> onOpenStorage()
+                        FailureActionKind.OPEN_SETTINGS -> onOpenSettings()
+                        else -> Unit
                     }
-                )
-            } else {
-                Text(ApplicationUpdatePresentation.message(state), style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface)
-            }
-            Text("联网时约每 30 分钟自动检查 · 上次 $lastChecked", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (background.status == UpdateCheckStatus.FAILED) {
-                Text("上次自动检查未完成，稍后会重试；也可以手动检查。", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            state.candidate?.let { candidate ->
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Text("可用版本 ${candidate.versionName}", style = MaterialTheme.typography.titleMedium)
-                Text("下载大小 ${megabytes(candidate.bytes)} MiB", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (state.phase in setOf(AppUpdatePhase.AVAILABLE, AppUpdatePhase.CANCELLED, AppUpdatePhase.FAILED)) {
-                    Button(onClick = onDownload, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("下载更新") }
+                })
+                state.busy -> {
+                    if (state.phase == AppUpdatePhase.DOWNLOADING && state.total > 0) {
+                        val fraction = (state.received.toDouble() / state.total).toFloat().coerceIn(0f,1f)
+                        LinearProgressIndicator(progress = fraction, modifier = Modifier.fillMaxWidth().semantics {
+                            contentDescription = "应用更新下载进度"
+                        })
+                        Text("${(fraction * 100).toInt()}% · ${megabytes(state.received)} / ${megabytes(state.total)} MiB",
+                            style = MaterialTheme.typography.labelLarge)
+                    } else LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = "应用更新正在处理" })
+                    Text("已用 ${(now - timerStart).coerceAtLeast(0) / 1_000} 秒", style = MaterialTheme.typography.bodySmall, color = muted)
+                    if (!checking) TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (state.phase == AppUpdatePhase.DOWNLOADING) "暂停下载" else "取消校验")
+                    }
                 }
-                if (state.phase == AppUpdatePhase.READY) {
-                    Button(onClick = onInstall, enabled = installAllowed, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("安装更新") }
-                    if (!installAllowed) Text("已保留下载。关闭本机 Agent、停止 DSH 并等待文件操作完成后即可安装。", style = MaterialTheme.typography.bodySmall)
+                ready -> {
+                    if (!installAllowed) Text("请关闭本机 Agent、停止 DSH，并等待文件任务完成。安装包已保留。", style = MaterialTheme.typography.bodyMedium)
+                    TanukiPillButton(text = "安装更新", onClick = onInstall, enabled = installAllowed, modifier = Modifier.fillMaxWidth())
+                    if (state.message.startsWith("无法打开")) Text(state.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                 }
+                candidate != null -> {
+                    TanukiPillButton(text = if (state.phase == AppUpdatePhase.CANCELLED) "继续下载" else "下载更新",
+                        onClick = onDownload, modifier = Modifier.fillMaxWidth())
+                }
+                else -> TanukiPillButton(text = "检查更新", onClick = onCheck,
+                    tone = TanukiPillButtonTone.Filled, modifier = Modifier.fillMaxWidth())
             }
-            if (state.busy) {
-                if (state.phase == AppUpdatePhase.DOWNLOADING && state.total > 0) {
-                    LinearProgressIndicator(progress = (state.received.toDouble() / state.total).toFloat().coerceIn(0f, 1f),
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "应用更新下载进度" })
-                    Text("${megabytes(state.received)} / ${megabytes(state.total)} MiB", style = MaterialTheme.typography.labelMedium)
-                } else LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = "应用更新正在处理" })
-                Text("已用 ${((now - state.startedAt).coerceAtLeast(0) / 1_000)} 秒", style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("取消更新") }
-            }
+            if (!installAllowed || ready) agentControls()
             TextButton(onClick = { details = !details }, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text(if (details) "收起详情" else "查看详情")
             }
             if (details) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(ApplicationUpdatePresentation.details, style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(ApplicationUpdatePresentation.dataNotice, style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    state.candidate?.let { Text("应用包名：${it.packageName}", style = MaterialTheme.typography.bodySmall) }
-                    if (state.message.isNotBlank()) Text(state.message, style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                if (candidate != null) {
+                    Text("上次检查 $lastChecked", style = MaterialTheme.typography.bodySmall, color = muted)
+                    if (!state.busy) TextButton(onClick = onCheck, enabled = !background.checking) {
+                        Text(if (background.checking) "正在检查" else "重新检查")
+                    }
                 }
+                Text(ApplicationUpdatePresentation.summary, style = MaterialTheme.typography.labelLarge)
+                for (line in listOf(ApplicationUpdatePresentation.details, ApplicationUpdatePresentation.dataNotice)) {
+                    Text(line, style = MaterialTheme.typography.bodySmall, color = muted)
+                }
+                if (candidate != null) Text("应用包名 ${candidate.packageName}", style = MaterialTheme.typography.bodySmall, color = muted)
             }
         }
     }

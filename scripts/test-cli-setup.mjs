@@ -862,3 +862,52 @@ test('受管 CLI 首次取用渠道被拒绝后放弃旧恢复标识，只带已
     }
   }
 });
+
+test('\u53d7\u7ba1 Codex \u540c\u4e00\u4f1a\u8bdd\u8de8\u4e24\u8f6e\u968f\u7aef\u53e3\u53d8\u5316\uff0c\u4e0d\u5199\u5165\u7f51\u5173\u4ee4\u724c\u548c\u4e34\u65f6\u7aef\u70b9',{timeout:22000},async t=>{
+  let calls=0;
+  const service=createServer((req,res)=>{
+    req.resume();
+    assert.equal(req.url,'/v1/chat/completions');
+    assert.equal(req.headers.authorization,'Bearer synthetic-secret');
+    calls++;
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  service.listen(0,'127.0.0.1');
+  t.after(()=>service.close());
+  await once(service,'listening');
+  const {send,read}=harness(t,'CODEX','codex',[
+    "const fs=require('node:fs'),input=fs.readFileSync(0,'utf8');",
+    "const env=process.env,args=process.argv.slice(2),tok=env.DOUYA_GATEWAY_KEY;",
+    "if(!tok||args.join(' ').includes(tok)||args.join(' ').includes('synthetic-secret')) process.exit(2);",
+    "if(!args.includes('read-only')||(input.includes('again')!==args.includes('resume'))) process.exit(3);",
+    "if(fs.existsSync(env.HOME+'/.codex/config.toml'))process.exit(4);",
+    "const config=args.find(s=>s.startsWith('model_providers.douya='));",
+    "const base=config.match(/base_url=\"(http:\\/\\/127\\.0\\.0\\.1:\\d+\\/v1)\"/)[1];",
+    "const body=JSON.stringify({model:'fixture',stream:true,input:[{role:'user',content:input}]});",
+    "fetch(base+'/responses',{method:'POST',headers:{authorization:'Bearer '+tok,'content-type':'application/json'},body}).then(async r=>{",
+    " if(!r.ok||!(await r.text()).includes('ok'))process.exit(5);",
+    " console.log(JSON.stringify({type:'thread.started',thread_id:'same-thread'}));",
+    " console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));",
+    "});"
+  ].join('\n'));
+  send({type:'init',managed:true,profileRevision:'revision-v1',model:'fixture'});
+  assert.equal((await read()).type,'ready');
+  for(const prompt of ['hello','again']){
+    send({type:'prompt',text:prompt});
+    const access=await read();
+    assert.equal(access.type,'channel');
+    send({type:'access',request:access.request,route:{
+      provider:'openai',baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'
+    }});
+    let text='';
+    for(;;) {
+      const event=await read();
+      if(event.type==='done')break;
+      if(event.type==='text')text+=event.text;
+      else assert.equal(event.id??event.sessionId,'same-thread');
+    }
+    assert.equal(text,'ok');
+  }
+  assert.equal(calls,2);
+});

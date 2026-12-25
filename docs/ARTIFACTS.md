@@ -1,10 +1,14 @@
 # 豆芽构建产物
 
+## 豆芽 0.1.40
+
+Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 45，可覆盖安装同签名的 0.1.39。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.40) 中的 [豆芽 0.1.40 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.40/Tanuki-0.1.40-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。
+
+本机完整产物目录为 artifacts/releases/0.1.40/。包括 APK、app-update.json、源码 ZIP、原生对应源码和两份校验清单。构建和签名说明见[发布流程](RELEASE.md)，实测边界见[测试记录](TEST-REPORT.md)。
+
 ## 豆芽 0.1.39
 
-Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 44，可覆盖安装同签名的 0.1.38。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.39) 中的 [豆芽 0.1.39 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.39/Tanuki-0.1.39-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。
-
-本机完整产物目录为 artifacts/releases/0.1.39/。包括 APK、app-update.json、源码 ZIP、原生对应源码和两份校验清单。构建和签名说明见[发布流程](RELEASE.md)，实测边界见[测试记录](TEST-REPORT.md)。
+已支持受管渠道暂停后保留输入。需要在未装 DSH 时登录 DeepSeek、单独安装 Codex 或接收应用更新红点，请覆盖安装 0.1.40。
 
 ## 豆芽 0.1.38
 

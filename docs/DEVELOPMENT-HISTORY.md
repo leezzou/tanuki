@@ -1,5 +1,9 @@
 # 研发与发布历史事实
 
+## 2026-12-25 渠道恢复与发送前选模
+
+0.1.35 / 40 基线为 7b9d29e01a328ae222e76ad18fa7d9a4eacb9db0。[v0.1.35](https://github.com/leezzou/tanuki/releases/tag/v0.1.35) 对应 af0ab92c40905068c827f16a1aee178246df0435，PR #126。发布页仍保留 6 项附件。已验证两个 ARM64 测试实例从 0.1.34 覆盖安装，暂停渠道进入选模页，恢复后保留未发草稿，点击发送才会重试。已去除渠道失效时的重叠提醒。可见范围、跨助手恢复和真实问答详见[测试报告](TEST-REPORT.md)、[协议](INTERFACES.md)与[操作指南](WORKBENCH.md)。真实个人授权、弱网、真机语音等限制保留在当前状态。
+
 ## 2026-12-25 提问卡片与启动验收
 
 0.1.34 / 39 基于 489cc56e810fd5be5b5687cf6a4e3a65a16df73f。已核对 [v0.1.34](https://github.com/leezzou/tanuki/releases/tag/v0.1.34) 公开标签和目标均为 c925c2fc3ee56751b2709c11b763eb53dff5fc0e，六个附件的大小与 SHA-256 和本地一致。开发签名 ARM64 APK 的 SHA-256 为 e3591cfc3121a05e6d18e052cc2b04366ccaa3504f7798745b16d202f6992c68。

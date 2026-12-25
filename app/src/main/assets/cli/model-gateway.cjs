@@ -176,11 +176,11 @@ const managedGateway = (() => {
     const uuid=/^[a-f0-9-]{36}$/;
     ensure(/^douya-host-[a-f0-9-]{36}$/.test(route.address));
     let request;
-    if (route.provider==='plan' && uuid.test(route.ticket)) {
+    if ((route.provider==='plan' || route.provider==='deepseek-login') && uuid.test(route.ticket)) {
       request='plan cli '+route.ticket;
     } else {
       ensure(route.provider==='plan-dsh' && /^douya-llm-[a-f0-9-]{36}$/.test(route.host) &&
-        /^plan-[a-f0-9]{32}$/.test(route.id) && uuid.test(route.revision));
+        /^(?:plan|deepseek)-[a-f0-9]{32}$/.test(route.id) && uuid.test(route.revision));
       request=['plan','dsh',route.host,route.id,route.revision].join(' ');
     }
     const payload=Buffer.from(JSON.stringify(body));
@@ -559,6 +559,7 @@ const managedGateway = (() => {
     const name=route.provider;
     if (name==='dsh') return 'dsh';
     if (name==='plan') return 'responses';
+    if (name==='deepseek-login') return 'messages';
     if (name==='magpie') return protocol;
     if (name==='anthropic') return 'messages';
     if (name==='google') return 'gemini';
@@ -646,11 +647,12 @@ const managedGateway = (() => {
       if (!route) {onDenied();throw Error('denied');}
       ensure(live() && !controller.signal.aborted);
       const source=sourceFor(route,protocol);
-      const plan=route.provider==='plan';
-      const pass=source===protocol && (!plan || stream);
+      const hosted=route.provider==='plan' || route.provider==='deepseek-login';
+      // DeepSeek 的账号调用由宿主发出。先归一化各个 CLI 的工具和历史记录，不转发厂商私有字段。
+      const pass=source===protocol && (!hosted || stream && route.provider==='plan');
       const value=pass?body:outgoing(source,requestOf(protocol,body,model));
       let response;
-      if (plan) {
+      if (hosted) {
         response=await planStream(route,value,controller.signal);
       } else {
         const target=destination(route,source,model,!pass || stream);

@@ -1,9 +1,9 @@
 // 仅将宿主给出的本机渠道登记为 DSH 模型。令牌与远端连接始终留在 Android 宿主。
 function requirePlan(ok) {
-  if (!ok) throw Error('ChatGPT 方案账号暂不可用，请在账号与模型中刷新');
+  if (!ok) throw Error('账号暂不可用，请在账号与模型中刷新');
 }
 
-function generation(options,gateway) {
+function generation(options,gateway,deepSeek) {
   const messages=options.messages.map(message=>{
     const content=[];
     for (const part of message.content) {
@@ -14,8 +14,9 @@ function generation(options,gateway) {
     }
     return {role:message.role,toolCallId:message.toolCallId,content};
   });
-  return gateway.responseRequest({model:options.model,system:options.system,messages,
-    tools:options.tools,maxTokens:options.maxTokens});
+  const request={model:options.model,system:options.system,messages,
+    tools:options.tools??[],maxTokens:options.maxTokens};
+  return deepSeek?gateway.outgoing('messages',request):gateway.responseRequest(request);
 }
 
 export async function* planChunks(events) {
@@ -48,7 +49,7 @@ export async function* planChunks(events) {
       return;
     }
   }
-  throw Error('ChatGPT 方案的回复中断');
+  throw Error('账号渠道的回复中断');
 }
 
 export function planAdapter(ctx,address,host,gateway) {
@@ -58,12 +59,13 @@ export function planAdapter(ctx,address,host,gateway) {
     const selected=catalog.get(provider);
     requirePlan(selected && (!expected || expected===selected) && selected.models.has(model));
     const route={provider:'plan-dsh',address,host,id:selected.id,revision:selected.revision};
-    const body=generation(options,gateway);
+    const deepSeek=selected.id.startsWith('deepseek-');
+    const body=generation(options,gateway,deepSeek);
     const response=await gateway.planStream(route,body,signal);
     try {
-      if (response.statusCode===429) throw Error('请在 ChatGPT 用量设置中检查额度');
+      if (response.statusCode===429) throw Error(deepSeek?'请稍后重试或检查 DeepSeek 额度':'请在 ChatGPT 用量设置中检查额度');
       requirePlan(response.statusCode===200);
-      yield* planChunks(gateway.responseEvents(response));
+      yield* planChunks(deepSeek?gateway.translated(response,'messages'):gateway.responseEvents(response));
     } finally { response.destroy(); }
   }
   const adapter={
@@ -92,11 +94,11 @@ export function planAdapter(ctx,address,host,gateway) {
   };
   return {
     update(rows) {
-      requirePlan(Array.isArray(rows) && rows.length<=32);
+      requirePlan(Array.isArray(rows) && rows.length<=64);
       const next=new Map();
       for (const row of rows) {
         const {id,revision,name}=row;
-        requirePlan(/^plan-[a-f0-9]{32}$/.test(id) && /^[a-f0-9-]{36}$/.test(revision));
+        requirePlan(/^(?:plan|deepseek)-[a-f0-9]{32}$/.test(id) && /^[a-f0-9-]{36}$/.test(revision));
         requirePlan(typeof name==='string' && name.length && name.length<=48);
         const models=new Map(Object.entries(row.models));
         requirePlan(models.size && models.size<=1000 && [...models].every(([id,label])=>

@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-1210-agent-channel-drafts.md",
-  "recordSha256": "173b68fbe807021bedc8e5ac80f4a0e38caa6693fa2229c4c62d26af7f75b67f",
-  "sourceFingerprint": "603025cc0182218cd55603eaee02104e6d5e5d7ed1718ac2a9d8eca4f0cfb2db",
-  "evidenceFingerprint": "d68a0d50deb091ce8dd5a9b8fc15d31d6a24eea846397ac32cf98fc45faa4e41",
-  "fileCount": 1185
+  "record": "docs/handoffs/20261225-1511-app-update.md",
+  "recordSha256": "e8c579e780ba819beb648ccc3d6a7aa3572b1d46c10e07ed28be3e19ecf9b022",
+  "sourceFingerprint": "ca5740cb47efe3a06337c5980dd3ff07a6985e2baf042ecee38991dd9ef40b26",
+  "evidenceFingerprint": "8850822094047a034d6edc5344b086422e027eea79aa3ceae93f18b50d53d64d",
+  "fileCount": 1198
 }

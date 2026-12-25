@@ -79,7 +79,7 @@ internal object PlanPort {
             passes.issue(
                 PlanSelection(binding.id, binding.revision, binding.model, binding.agent.name)
             )
-        return JSONObject().put("provider", "plan").put("address", address).put("ticket", ticket)
+        return JSONObject().put("provider", if (validDeepSeekId(binding.id)) DEEPSEEK_PROVIDER else "plan").put("address", address).put("ticket", ticket)
     }
 
     fun serve(socket: LocalSocket, header: String, input: InputStream) {
@@ -109,7 +109,7 @@ internal object PlanPort {
                                 remote.host == fields[2] &&
                                 remote.pid > 0 &&
                                 remote.pid == socket.peerCredentials.pid &&
-                                validPlanId(fields[3])
+                                validHostedId(fields[3])
                         )
                         null
                     }

@@ -30,6 +30,7 @@ void main() {
     bool foreignAuthorization = false,
     bool switchToCli = false,
     bool signedIn = false,
+    bool independent = false,
     List<Wire>? models,
     List<String>? discovered,
   }) async {
@@ -37,6 +38,7 @@ void main() {
     tester.view.physicalSize = sizes.first;
     addTearDown(tester.view.reset);
     calls.clear();
+    bool authorizing = false;
     writes.clear();
     chat = ChatModel(
       dispatch: (method, args) async {
@@ -55,23 +57,56 @@ void main() {
           });
           return null;
         }
-        if (method == 'hubAccountState' && signedIn) {
-          return {'status': 'signedIn'};
-        }
         if (method == 'agent') writes.add(args);
-        if (method == 'hubAccountState' && foreignAuthorization) {
-          return {'status': 'pending', 'canCancel': false};
+        if (method == 'hubDeepSeekState' &&
+            (authorizing || foreignAuthorization)) {
+          return {'stage': 'pending', 'canCancel': authorizing};
         }
-        if (method == 'hubAccountState' || method == 'hubAccountCancel') {
-          return {'status': 'ready'};
+        if (method == 'hubDeepSeekStart') authorizing = true;
+        if (method == 'hubDeepSeekCancel') authorizing = false;
+        if (method == 'hubDeepSeekState' || method == 'hubDeepSeekCancel') {
+          return {'stage': 'idle'};
         }
-        if (method == 'hubAccountStart')
-          return {'status': 'pending', 'canCancel': true};
+        if (method == 'hubDeepSeekStart')
+          return {'stage': 'pending', 'canCancel': true};
         if (method == 'hubSavedModels')
           return discovered ?? ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
           return {
+            if (foreignAuthorization)
+              'deepSeekState': {'stage': 'pending', 'canCancel': false},
             'profiles': [
+              if (independent)
+                {
+                  'id': 'deepseek-independent',
+                  'revision': 'local-revision',
+                  'provider': 'deepseek-login',
+                  'name': 'DeepSeek',
+                  'account': true,
+                  'shared': true,
+                  'enabled': true,
+                  'available': true,
+                  'models': ['ds-coding', 'ds-other', 'ds-hidden'],
+                  'model': 'ds-coding',
+                  'visible': ['CLAUDE', 'CODEX'],
+                  'modelAccess': {
+                    'CLAUDE': ['ds-other'],
+                    'CODEX': ['ds-coding'],
+                  },
+                },
+              if (signedIn)
+                {
+                  'id': 'account-deepseek-account',
+                  'provider': 'deepseek-account',
+                  'account': true,
+                  'signedIn': true,
+                  'available': true,
+                  'enabled': true,
+                  'shared': true,
+                  'name': 'DeepSeek 账号',
+                  'model': 'deepseek-fixture',
+                  'models': ['deepseek-fixture'],
+                },
               if (hasProfiles) ...[
                 {
                   'id': 'channel-one',
@@ -96,6 +131,8 @@ void main() {
               ],
             ],
             'compatible': {
+              'deepseek-account': ['QWEN', 'CODEX'],
+              'deepseek-login': ['CLAUDE', 'CODEX', 'QWEN'],
               'openai': ['CODEX'],
               'magpie': ['PI', 'OPENCODE', 'CLAUDE', 'GEMINI'],
               'google': ['GEMINI'],
@@ -169,17 +206,55 @@ void main() {
     expect(calls, ['hubProfiles', 'hubProfiles']);
   });
 
-  testWidgets('本机 DeepSeek 登录仅在用户点击后开始，允许取消等待', (tester) async {
-    await mount(tester, {'id': 'demo', 'online': true});
+  testWidgets('环境安装前查看账号模型并指定给 Codex，不能把分配误写成 DSH 配置', (tester) async {
+    await mount(tester, {
+      'id': '',
+      'agentScope': 'phone',
+      'online': false,
+      'installed': false,
+    }, independent: true);
+    await tap(tester, picker);
+    expect(find.text('ds-other'), findsOneWidget);
+    expect(find.text('ds-hidden'), findsNothing);
+    expect(find.text('启动 DSH'), findsNothing);
+    await tap(tester, 'ds-coding');
+    expect(find.text('Claude Code'), findsNothing);
+    expect(writes, isEmpty);
+    await tap(tester, 'Codex');
+    expect(calls, ['hubProfiles', 'hubBindAgent']);
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'program': 'CODEX',
+      'profileId': 'deepseek-independent',
+      'revision': 'local-revision',
+      'model': 'ds-coding',
+    });
+  });
+
+  testWidgets('未安装环境和 Agent 也能授权 DeepSeek，不启动 DSH 或 Codex', (tester) async {
+    await mount(tester, {
+      'id': '',
+      'online': false,
+      'busy': true,
+      'installed': false,
+      'agentReady': false,
+    });
     await tap(tester, account);
-    expect(calls, contains('hubAccountState'));
+    expect(calls, ['hubProfiles']);
+    await tap(tester, '登录 DeepSeek');
+    expect(
+      calls.where((m) => m == 'hubDeepSeekStart'),
+      hasLength(1),
+      reason: calls.toString(),
+    );
+    expect(find.text('等待 DeepSeek 授权'), findsOneWidget);
+    await tap(tester, '取消授权');
+    expect(calls, contains('hubDeepSeekCancel'));
+    expect(find.text('等待 DeepSeek 授权'), findsNothing);
+    expect(calls, isNot(contains('start')));
+    expect(calls, isNot(contains('installAgent')));
     expect(calls, isNot(contains('hubAccountStart')));
-    await tap(tester, '登录 DeepSeek');
-    expect(calls.last, 'hubAccountStart');
-    expect(find.text('等待授权，点此取消'), findsOneWidget);
-    await tap(tester, '登录 DeepSeek');
-    expect(calls.last, 'hubAccountCancel');
-    expect(find.text('等待授权，点此取消'), findsNothing);
   });
 
   testWidgets('其他窗口发起的浏览器登录只显示等待状态', (tester) async {
@@ -188,26 +263,28 @@ void main() {
       'online': true,
     }, foreignAuthorization: true);
     await tap(tester, account);
-    expect(find.text('请在原窗口中完成授权'), findsOneWidget);
-    await tap(tester, '登录 DeepSeek');
-    expect(calls, isNot(contains('hubAccountCancel')));
-    expect(calls, isNot(contains('hubAccountStart')));
+    expect(find.text('等待 DeepSeek 授权'), findsOneWidget);
+    expect(find.text('取消授权'), findsNothing);
+    expect(calls, isNot(contains('hubDeepSeekStart')));
     await tester.pageBack();
     await tester.pumpAndSettle();
   });
 
-  testWidgets('其他 CLI 对话中点击已登录的 DeepSeek 会回到 DSH', (tester) async {
+  testWidgets('从其他 CLI 点击已有 DeepSeek 登录会留在原助手选模型', (tester) async {
     await mount(tester, {
       'id': 'q',
+      'agent': 'Qwen Code',
       'online': true,
       'cli': true,
       'program': 'QWEN',
     }, signedIn: true);
     await tap(tester, account);
-    expect(find.text('切换到 DSH'), findsOneWidget);
+    await tap(tester, '账号登录');
+    expect(find.text('切换到 DSH'), findsNothing);
     await tap(tester, '已登录 DeepSeek');
-    expect(calls.last, 'agent');
-    expect(writes.single['program'], 'DSH');
+    expect(calls, isNot(contains('agent')));
+    expect(find.text('deepseek-fixture'), findsWidgets);
+    expect(writes, isEmpty);
   });
 
   testWidgets('空主机先浏览目录，仅在选模型时新建会话并写入新会话', (tester) async {
@@ -264,6 +341,7 @@ void main() {
   testWidgets('Codex 登录先检测内置命令，明确点击后才进行授权', (tester) async {
     await mount(tester, {'id': 'demo', 'agentReady': true});
     await tap(tester, account);
+    await tap(tester, 'CLI 专用登录');
     await tap(tester, '仅登录 Codex');
     expect(calls.last, 'checkAgent');
     expect(calls, isNot(contains('loginCodex')));
@@ -444,7 +522,11 @@ void main() {
   });
 
   testWidgets('未启动 DSH 可预选已保存的渠道，只有确认后才提交', (tester) async {
-    await mount(tester, {'id': '', 'online': false}, hasProfiles: true);
+    await mount(tester, {
+      'id': '',
+      'online': false,
+      'installed': true,
+    }, hasProfiles: true);
     await tap(tester, picker);
     await tap(tester, 'local/demo');
     expect(writes, isEmpty);
@@ -685,7 +767,9 @@ void main() {
     for (final label in ['Pi', 'OpenCode']) {
       await tap(tester, label);
     }
-    await tap(tester, '保存并使用');
+    expect(find.text('用于本机 DSH'), findsNothing);
+    await tap(tester, '保存');
+    expect(writes.single['useDsh'], false);
     final profile = writes.single['profile'];
     expect(profile['agents'], unorderedEquals(['PI', 'OPENCODE']));
     expect(profile['baseUrl'], 'http://127.0.0.1:3425/v1');
@@ -694,8 +778,15 @@ void main() {
   });
 
   for (final enabled in [true, false]) {
-    testWidgets('首次填写 API Key 和模型，保存时提交用于本机 DSH 的开关值 $enabled', (tester) async {
-      await mount(tester, {'id': '', 'online': false, 'needsGuide': true});
+    testWidgets('已安装 DSH 时填写 API Key，保存时提交用于本机 DSH 的开关值 $enabled', (
+      tester,
+    ) async {
+      await mount(tester, {
+        'id': '',
+        'installed': true,
+        'online': false,
+        'needsGuide': true,
+      });
       await tap(tester, account);
       await tap(tester, '填写 API Key');
       for (final (label, value) in [
@@ -772,7 +863,7 @@ void main() {
     await tap(tester, '按 Agent');
     expect(find.text('账号登录').hitTestable(), findsOneWidget);
     await tap(tester, '账号登录');
-    expect(find.text('仅登录 Codex'), findsOneWidget);
+    expect(find.text('CLI 专用登录'), findsOneWidget);
     expect(find.text('登录 DeepSeek'), findsOneWidget);
     expect(calls, isNot(contains('hubAccountStart')));
     expect(calls, isNot(contains('loginCodex')));
@@ -811,6 +902,7 @@ void main() {
       ],
     });
     await tap(t, account);
+    await tap(t, 'CLI 专用登录');
     await tap(t, '登录 Gemini CLI');
     expect(find.text('登录终端'), findsOneWidget);
     expect(find.text('启动'), findsNothing);
@@ -851,7 +943,7 @@ void main() {
     await tester.enterText(find.byType(TextField), 'Codex login');
     await tester.pumpAndSettle();
     await tap(tester, '账号与模型');
-    expect(find.text('仅登录 Codex'), findsOneWidget);
+    expect(find.text('CLI 专用登录'), findsOneWidget);
     expect(calls, isNot(contains('loginCodex')));
     expect(writes, isEmpty);
   });
@@ -868,7 +960,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls, isEmpty);
     await tap(tester, '账号与模型');
-    expect(find.text('仅登录 Codex'), findsOneWidget);
+    expect(find.text('CLI 专用登录'), findsOneWidget);
+    await tap(tester, 'CLI 专用登录');
     await tap(tester, '其他 CLI 登录');
     expect(find.text('本机引擎'), findsOneWidget);
     expect(calls, isNot(contains('start')));

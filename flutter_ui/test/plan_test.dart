@@ -120,7 +120,8 @@ void main() {
     await mount(tester);
     await tap(tester, '登录 / API Key');
     expect(find.text('Continue with ChatGPT'), findsOneWidget);
-    expect(find.text('仅登录 Codex'), findsOneWidget);
+    expect(find.text('CLI 专用登录'), findsOneWidget);
+    expect(find.text('仅登录 Codex'), findsNothing);
     expect(actions.where((a) => a.$1.startsWith('hubPlan')), isEmpty);
     await tap(tester, 'Continue with ChatGPT');
     expect(actions.last.$1, 'hubPlanStart');

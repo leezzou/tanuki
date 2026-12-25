@@ -1,13 +1,9 @@
 package com.tanuki.update
 
 import android.content.Intent
-import android.content.pm.PackageInfo
-import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.FileProvider
-import com.tanuki.BuildConfig
 import com.tanuki.TanukiApp
 import com.tanuki.download.Downloader
 import com.tanuki.runtime.RuntimeService
@@ -15,26 +11,20 @@ import com.tanuki.runtime.ServiceState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
 
 /** 此状态只描述 Tanuki APK，不与 Ubuntu/Node/DSH 的更新状态混用。 */
 enum class AppUpdatePhase { IDLE, CHECKING, AVAILABLE, CURRENT, NO_RELEASE, DOWNLOADING, VERIFYING, READY, FAILED, CANCELLED }
 data class AppUpdateState(val phase: AppUpdatePhase = AppUpdatePhase.IDLE,
-    val message: String = "检查应用新版本，不上传运行环境或账号信息",
+    val message: String = "",
     val candidate: AppUpdateAsset? = null, val received: Long = 0, val total: Long = 0, val startedAt: Long = 0) {
     val busy: Boolean get() = phase in setOf(AppUpdatePhase.CHECKING, AppUpdatePhase.DOWNLOADING, AppUpdatePhase.VERIFYING)
 }
 
-class ApplicationUpdateManager(
-    private val app: TanukiApp,
-    /** 手动检查成功时通知后台快照；附带检查开始时间，避免旧结果覆盖较新的后台结果。 */
-    private val onCheckCompleted: suspend (AppUpdateAsset?, Long) -> Unit = { _, _ -> }
-) {
+class ApplicationUpdateManager(private val app: TanukiApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(AppUpdateState())
     val state = mutable.asStateFlow()
@@ -43,51 +33,43 @@ class ApplicationUpdateManager(
     val hasActiveOperation: Boolean get() = job?.isActive == true || state.value.busy
     private val directory get() = AppUpdateFiles.directory(app.cacheDir)
 
-    fun check() = operation(AppUpdateState(AppUpdatePhase.CHECKING, "正在检查应用新版本")) {
-        val startedAt = System.currentTimeMillis()
-        ApkInstallAccess.revoke(app)
-        readyFile = null
-        val installed = installedIdentity()
-        val root = "https://github.com/${AppUpdatePolicy.REPOSITORY}"
-        // 测试渠道包含公开预发布；正式渠道只跟随 GitHub 的 latest 稳定发布，均不调用 API。
-        val sources: List<Pair<String, String?>> = if (app.packageName.endsWith(".workspacecheck") || BuildConfig.DEBUG) {
-            AppReleaseManifest.releaseTags(text("$root/releases.atom")).map { "$root/releases/download/$it/app-update.json" to it }
-        } else listOf("$root/releases/latest/download/app-update.json" to null)
-        var supportedManifest = false
-        var invalidManifest = false
-        var best: AppUpdateAsset? = null
-        for ((address, expectedTag) in sources) {
-            currentCoroutineContext().ensureActive()
-            var tag = expectedTag
-            val raw = try { text(address) { tag = it } }
-                catch (error: MetadataHttpException) { if (error.status == 404) continue else throw error }
-            val candidate = try { AppReleaseManifest.selectDirect(JSONObject(raw), tag ?: error("稳定发布未返回明确的版本地址"), installed, Build.VERSION.SDK_INT) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { invalidManifest = true; continue }
-            supportedManifest = true
-            if (candidate != null && (best == null || candidate.versionCode > best.versionCode)) best = candidate
+    fun check() = app.apkUpdateChecks.startCheck(force = true)
+
+    // 发现版本只由仓库负责。进程重建时先完整复验现有文件，不重新下载或自动打开安装器。
+    init {
+        scope.launch {
+            // 下载期间发现新版本，待写入结束后再切换。不能遗漏忙碌期间的最后一次变化。
+            combine(
+                app.apkUpdateChecks.state.map { it.candidate }.distinctUntilChanged(),
+                state.map { it.busy }.distinctUntilChanged()
+            ) { asset, busy -> asset to busy }.collect { (asset, busy) ->
+                if (busy || state.value.busy || state.value.candidate == asset ||
+                    app.apkUpdateChecks.state.value.candidate != asset) return@collect
+                readyFile = null
+                mutable.value = AppUpdateState()
+                if (asset == null) return@collect
+                val restored = withContext(Dispatchers.IO) {
+                    try {
+                        val target = File(directory,"update.apk")
+                        if (!target.isFile) null else target.also { verify(it,asset) }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                }
+                if (restored != null && state.value.phase == AppUpdatePhase.IDLE && app.apkUpdateChecks.state.value.candidate == asset) {
+                    readyFile = restored
+                    mutable.value = AppUpdateState(AppUpdatePhase.READY, "安装包已校验", asset, asset.bytes, asset.bytes)
+                }
+            }
         }
-        val result = when {
-            best != null -> AppUpdateState(AppUpdatePhase.AVAILABLE, "发现新版本，可以下载更新", best)
-            invalidManifest -> AppUpdateState(AppUpdatePhase.FAILED, "发布清单不完整或没有同包、同签名的兼容 APK；现有环境未改动")
-            supportedManifest -> AppUpdateState(AppUpdatePhase.CURRENT, "没有适用于当前应用的更高版本")
-            else -> AppUpdateState(AppUpdatePhase.NO_RELEASE, "暂时没有可用更新，请稍后再检查")
-        }
-        if (result.phase == AppUpdatePhase.AVAILABLE || result.phase == AppUpdatePhase.CURRENT) {
-            try { onCheckCompleted(result.candidate, startedAt) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Throwable) { }
-        }
-        mutable.value = result
     }
 
     fun download() {
-        val candidate = state.value.candidate ?: return
+        val candidate = app.apkUpdateChecks.state.value.candidate ?: return
         operation(AppUpdateState(AppUpdatePhase.DOWNLOADING, "正在下载豆芽更新", candidate, total = candidate.bytes)) {
             ApkInstallAccess.revoke(app)
-            AppUpdatePolicy.requireCompatible(candidate, installedIdentity(), Build.VERSION.SDK_INT)
+            AppUpdatePolicy.requireCompatible(candidate, installedIdentity(app), Build.VERSION.SDK_INT)
             check(directory.mkdirs() || directory.isDirectory) { "不能创建更新缓存目录" }
-            directory.listFiles()?.filter { it.isFile }?.forEach { check(it.delete()) { "不能清理旧更新缓存" } }
+            // 下载器按来源、强 ETag 和实际摘要决定续传或替换。这里不能提前清空断点。
             val target = File(directory, "update.apk")
             readyFile = null
             var lastNotice = 0L
@@ -104,7 +86,8 @@ class ApplicationUpdateManager(
                 readyFile = target
                 mutable.value = AppUpdateState(AppUpdatePhase.READY, "更新已准备好，请点击“安装更新”并在系统中确认", candidate,
                     candidate.bytes, candidate.bytes)
-            } catch (error: Throwable) { target.delete(); throw error }
+            } catch (e: CancellationException) { throw e }
+            catch (error: Throwable) { target.delete(); throw error }
         }
     }
 
@@ -121,17 +104,26 @@ class ApplicationUpdateManager(
             mutable.value = state.value.copy(message = "请先停止助手，等待运行环境和文件操作结束后再安装更新")
             return
         }
-        val candidate = state.value.candidate ?: return
+        val candidate = state.value.candidate?.takeIf { it == app.apkUpdateChecks.state.value.candidate } ?: return
         val file = readyFile ?: return
         operation(AppUpdateState(AppUpdatePhase.VERIFYING, "安装前再次校验更新文件", candidate)) {
             verify(file, candidate)
-            check(installAllowed()) { "运行环境已变为忙碌，请停止 DSH 后重试" }
+            check(candidate == app.apkUpdateChecks.state.value.candidate) { "已发现其他版本，请重新检查更新" }
+            check(installAllowed()) { "运行环境正在使用，请等任务结束后重试" }
             val uri = FileProvider.getUriForFile(app, "${app.packageName}.updates", file)
             val installer = ApkInstallAccess.prepare(app, uri)
-            withContext(Dispatchers.Main.immediate) {
-                mutable.value = AppUpdateState(AppUpdatePhase.READY, "请在系统中确认安装；取消不会清除运行环境", candidate,
-                    candidate.bytes, candidate.bytes)
-                if (installAllowed()) onReady(installer) else ApkInstallAccess.revokeAsync(app)
+            var dispatched = false
+            try {
+                withContext(Dispatchers.Main.immediate) {
+                    mutable.value = AppUpdateState(AppUpdatePhase.READY, "请在系统中确认安装，取消不会清除运行环境", candidate,
+                        candidate.bytes, candidate.bytes)
+                    if (candidate == app.apkUpdateChecks.state.value.candidate && installAllowed()) {
+                        onReady(installer)
+                        dispatched = true
+                    }
+                }
+            } finally {
+                if (!dispatched) ApkInstallAccess.revokeAsync(app)
             }
         }
     }
@@ -153,74 +145,24 @@ class ApplicationUpdateManager(
             return
         }
         job = scope.launch {
-            try { withContext(Dispatchers.IO) { withTimeout(if (initial.phase == AppUpdatePhase.CHECKING) 120_000L else 1_800_000L) { work() } } }
+            try { withContext(Dispatchers.IO) { withTimeout(1_800_000L) { work() } } }
             catch (_: TimeoutCancellationException) { mutable.value = initial.copy(phase = AppUpdatePhase.FAILED, message = "网络或校验超时，可重试；现有应用与环境未改动") }
-            catch (cancelled: CancellationException) { mutable.value = initial.copy(phase = AppUpdatePhase.CANCELLED, message = "已取消应用更新，现有环境未改动"); throw cancelled }
+            catch (cancelled: CancellationException) {
+                mutable.value = if (initial.phase == AppUpdatePhase.VERIFYING && readyFile != null) {
+                    initial.copy(phase = AppUpdatePhase.READY, message = "安装已取消，更新包已保留")
+                } else initial.copy(phase = AppUpdatePhase.CANCELLED, message = "下载已取消，可稍后继续")
+                throw cancelled
+            }
             catch (error: Exception) { mutable.value = initial.copy(phase = AppUpdatePhase.FAILED, message = error.message?.take(160) ?: "检查或下载失败，请重试") }
         }
     }
 
     private suspend fun verify(file: File, candidate: AppUpdateAsset) {
         currentCoroutineContext().ensureActive()
-        check(file.isFile && file.canonicalFile.parentFile == directory.canonicalFile && file.length() == candidate.bytes) { "更新文件丢失或长度不符，请重新下载" }
+        check(!java.nio.file.Files.isSymbolicLink(file.toPath()) && file.isFile && file.canonicalFile.parentFile == directory.canonicalFile && file.length() == candidate.bytes) { "更新文件丢失或长度不符，请重新下载" }
         check(Downloader.hash(file) == candidate.sha256) { "更新文件 SHA-256 不符，请重新下载" }
         currentCoroutineContext().ensureActive()
         val archive = app.packageManager.getPackageArchiveInfo(file.absolutePath, signatureFlags()) ?: error("无法解析更新 APK")
-        AppUpdatePolicy.requireArchive(candidate, installedIdentity(), identity(archive), Build.VERSION.SDK_INT)
-    }
-
-    private fun installedIdentity(): AppInstallIdentity = identity(app.packageManager.getPackageInfo(app.packageName, signatureFlags()))
-    @Suppress("DEPRECATION")
-    private fun signatureFlags(): Int = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-    @Suppress("DEPRECATION")
-    private fun identity(info: PackageInfo): AppInstallIdentity {
-        val signatures = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else info.signatures
-        val signers = signatures.orEmpty().map { signature ->
-            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).joinToString("") { "%02x".format(it) }
-        }.toSet()
-        return AppInstallIdentity(info.packageName, info.versionName.orEmpty(),
-            if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong(),
-            info.applicationInfo?.minSdkVersion ?: error("APK 缺少 Android 兼容信息"), signers)
-    }
-
-    private class MetadataHttpException(val status: Int) : Exception("GitHub 公开发布页暂不可访问（HTTP $status），可稍后重试")
-
-    private suspend fun text(initial: String, onReleaseTag: ((String) -> Unit)? = null): String {
-        var url = URL(initial)
-        val hosts = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
-        repeat(6) { redirects ->
-            currentCoroutineContext().ensureActive()
-            val uri = url.toURI()
-            check(uri.scheme == "https" && uri.host in hosts && uri.port in setOf(-1, 443) && uri.rawUserInfo == null && uri.rawFragment == null) { "更新元数据跳转至不可信地址" }
-            AppReleaseManifest.manifestTag(url.toString())?.let { onReleaseTag?.invoke(it) }
-            val request = url.openConnection() as HttpURLConnection
-            try {
-                request.instanceFollowRedirects = false
-                request.connectTimeout = 10_000; request.readTimeout = 25_000
-                request.setRequestProperty("Accept", "application/atom+xml, application/json")
-                request.setRequestProperty("Accept-Encoding", "identity")
-                request.setRequestProperty("User-Agent", "Tanuki-Update/${BuildConfig.VERSION_NAME}")
-                val code = request.responseCode
-                if (code in setOf(301, 302, 303, 307, 308)) {
-                    check(redirects < 5) { "更新元数据重定向过多" }
-                    url = URL(url, request.getHeaderField("Location") ?: error("更新元数据缺少跳转地址"))
-                } else {
-                    if (code != 200) throw MetadataHttpException(code)
-                    check(request.contentLengthLong <= 1_048_576L) { "更新元数据超过大小限制" }
-                    val bytes = ByteArrayOutputStream()
-                    request.inputStream.use { input ->
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buffer); if (n < 0) break
-                            check(bytes.size() + n <= 1_048_576) { "更新元数据超过大小限制" }
-                            bytes.write(buffer, 0, n)
-                        }
-                    }
-                    return bytes.toString("UTF-8")
-                }
-            } finally { request.disconnect() }
-        }
-        error("更新元数据重定向过多")
+        AppUpdatePolicy.requireArchive(candidate, installedIdentity(app), identity(archive), Build.VERSION.SDK_INT)
     }
 }

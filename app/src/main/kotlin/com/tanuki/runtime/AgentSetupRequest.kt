@@ -31,7 +31,8 @@ class AgentSetupRequest private constructor(
     /** 只有本 APK 的对话桥可以随启动设置切换。安装、检查和登录保持兼容环境。 */
     internal val chatBridge: Boolean get() = action.isEmpty() && !localOnly
 
-    internal fun localArgs() = listOf("/opt/node/bin/node", "-e", gateway + source, "--") + arguments()
+    internal fun localArgs() = if (action == "PTY") ptyArgs(source, program.name)
+        else listOf("/opt/node/bin/node", "-e", gateway + source, "--") + arguments()
     private fun arguments() = when (action) {
         "" -> listOf(program.name)
         "INVENTORY" -> listOf(action)
@@ -49,6 +50,11 @@ class AgentSetupRequest private constructor(
     }
 
     companion object {
+        internal fun bridgeProbe(context: Context): String {
+            val script = launch(context, AgentProgram.CUSTOM)
+            return "new Function(" + org.json.JSONObject.quote(script.gateway + script.source) + ");"
+        }
+
         internal fun launch(context: Context, program: AgentProgram): AgentSetupRequest {
             val source = context.assets.open("cli/bridge.cjs").bufferedReader().use { it.readText() }
             val gateway = context.assets.open("cli/model-gateway.cjs").bufferedReader().use { it.readText() }
@@ -57,9 +63,16 @@ class AgentSetupRequest private constructor(
 
         internal fun login(context: Context, program: AgentProgram): AgentSetupRequest {
             require(program != AgentProgram.CUSTOM && program != AgentProgram.CODEX)
-            val source = context.assets.open("cli/interactive.cjs").bufferedReader().use { it.readText() }
-            return AgentSetupRequest(program, "", source, localOnly = true)
+            return AgentSetupRequest(program, "PTY", ptySource(context), localOnly = true)
         }
+
+        private fun ptySource(context: Context) =
+            context.assets.open("cli/guest_pty.py").bufferedReader().use { it.readText() }
+
+        private fun ptyArgs(source: String, program: String) =
+            listOf("/usr/bin/python3", "-I", "-u", "-c", source, program)
+
+        internal fun terminalArgs(context: Context) = ptyArgs(ptySource(context), "SHELL")
 
         internal fun codexLogin(context: Context): AgentSetupRequest {
             val check = load(context, AgentProgram.CODEX, false)

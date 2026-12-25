@@ -350,9 +350,9 @@ internal class AgentPool(
         }
     }
 
-    fun addMember(program: AgentProgram) {
+    fun addMember(program: AgentProgram, choice: AgentModelChoice? = null) {
         check(sameHost() && !rounds.active)
-        start(program, selectNew = false)
+        start(program, selectNew = false, choice = choice)
     }
 
     private val files = AgentFiles(runtime.context)
@@ -475,14 +475,16 @@ internal class AgentPool(
         changed()
     }
 
-    fun start(program: AgentProgram, initialDraft: String = "", selectNew: Boolean = true) {
+    fun start(program: AgentProgram, initialDraft: String = "", selectNew: Boolean = true,
+              choice: AgentModelChoice? = null) {
+        if (choice != null) check(!remote && sameHost())
         check(!relayOnly)
         check(setup.active != program)
         all.values.filter { it.emptyFailure() }.forEach(::remove)
         check(all.values.count { it.live || it.loading } < 5) { "请先关闭一个外部会话" }
         val thread = AgentThread(program).apply { draft = initialDraft }
         all[thread.id] = thread
-        connect(thread, selectNew)
+        connect(thread, selectNew, choice)
     }
 
     fun openBranch(thread: AgentThread, seq: Int) {
@@ -494,7 +496,7 @@ internal class AgentPool(
         connect(child)
     }
 
-    fun connect(thread: AgentThread, selectNew: Boolean = true) {
+    fun connect(thread: AgentThread, selectNew: Boolean = true, choice: AgentModelChoice? = null) {
         check(!relayOnly)
         val program = thread.program
         check(all[thread.id] === thread && !thread.live && thread.job?.isActive != true && setup.active != program)
@@ -515,7 +517,14 @@ internal class AgentPool(
                 closing?.join()
                 ensureActive()
                 val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
-                    val bound = try { accounts.binding(program) } catch (_: IllegalStateException) {
+                    val bound = try {
+                        if (choice == null) accounts.binding(program) else {
+                            check(sameHost() && owner.isActive && previous.isEmpty())
+                            accounts.bindChoice(program, choice)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
                         throw CliSession.Failure("渠道已暂停或不再可用，请切换模型")
                     }
                     if (bound != null) Triple("managed|${bound.revision}|${bound.model}", bound.config(), bound)

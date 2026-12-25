@@ -3,7 +3,7 @@ package com.tanuki.runtime
 import org.json.JSONObject
 
 /** 引导点击时重新决定动作，不以页面曾经显示 READY 作为安装或导航依据。 */
-enum class LocalPreparationAction { BUSY, INITIALIZE, TOOLS, START, HEALTH, OPEN_CHAT, RECOVERY }
+enum class LocalPreparationAction { BUSY, INITIALIZE, TOOLS, CHOOSE_AGENT, START, HEALTH, OPEN_CHAT, RECOVERY }
 
 /** 建连过程中没有连接 ID，也不能把当前主机当成手机。 */
 internal val RemoteHostStatus.usingPhone: Boolean
@@ -12,10 +12,11 @@ internal val RemoteHostStatus.usingPhone: Boolean
 fun localPreparationAction(snapshot: Snapshot, components: ComponentInventory, tools: RequiredToolsStatus): LocalPreparationAction {
     if (!snapshot.remote.usingPhone || snapshot.operationActive) return LocalPreparationAction.BUSY
     if (snapshot.update == UpdateState.RECOVERY_REQUIRED) return LocalPreparationAction.RECOVERY
-    val installed = components.ubuntuInstalled && components.nodeInstalled && components.dshInstalled &&
+    val installed = components.ubuntuInstalled && components.nodeInstalled &&
         snapshot.environment == EnvironmentState.READY
     if (!installed) return LocalPreparationAction.INITIALIZE
     if (!tools.passed || !tools.ubuntuMarker.startsWith("${components.ubuntuVersion} ")) return LocalPreparationAction.TOOLS
+    if (!components.dshInstalled) return LocalPreparationAction.CHOOSE_AGENT
     if (snapshot.service == ServiceState.RUNNING) {
         return if (snapshot.webHealthy) LocalPreparationAction.OPEN_CHAT else LocalPreparationAction.HEALTH
     }

@@ -1,0 +1,29 @@
+# 运行环境、程序与模型
+
+## 起点与目标
+
+本次对照起点为 `aff73c3451c226c45f23fa466cfa686981514cbd`（0.1.39 合入后）。下表记录审查时的差异，逐项结论以后文和测试报告为准。
+
+| 层 | 起点 | 需要改变 |
+| --- | --- | --- |
+| Flutter 工作台 | 原生聊天集成在 Kotlin 宿主内，已有 CLI 会话、浏览器和文件管理。空会话、终端和初次操作多处假定 DSH | 保留原生交互，无底栏。首屏可直接登录、检查设备、选择性安装和跳过。终端独立进入 |
+| 安装 | RuntimeManager.initialize 从 Ubuntu 一直运行到 DSH，installed.json 兼作就绪标志。已有 baseReady 只用于 CLI | 基础开发工具独立校验。DSH 的版本、启动、故障和更新只影响它自己 |
+| 进程 | Launcher 组装绑定、进程组、环境和三种启动命令。安装器固定用兼容路径。部分组件共享租约 | RuntimeBackend 统一进程、挂载与生命周期。按实际能力选择路径，切换时发现未关闭任务即拒绝 |
+| Root | 没有可用的容器或 chroot 后端 | 应用内受限特权组件。用户主动授权、子进程功能探测、普通用户运行、只读工具和显式目录映射 |
+| 账号 | ChatGPT 和 API 渠道已独立，原 DeepSeek 账号经 DSH 同步，未绑定的 CLI 使用本身的登录 | 手机管理独立授权和多模型，启动时显式选用。旧渠道仅在明确选择时使用，不复制登录凭据 |
+| 网关 | 已有 CLI 回环网关、共享渠道、逐次授权和历史，模型能力和工具链路仍需验证 | 统一处理协议与错误，固定账号、版本和模型，跨渠道选择由用户确认 |
+| 更新 | 多个检查入口重复查询，候选未直接呈现在聊天入口 | 同一查询状态与缓存，入口红点，显示下载、安装进度和可恢复状态 |
+
+## 源码核对
+
+- [DroidSpaces 2ac9f5a](https://github.com/KDJCPM/Droidspaces-OSS/tree/2ac9f5af650ae20149d9d46606526d5b003ca626/src)，GPL-3.0-or-later。check.c 用独立子进程验证 unshare，启动检查要求 Mount、PID、UTS、IPC 及可切换根。monitor.c 创建命名空间，boot.c 私有化挂载后切根、准备 devpts、收紧能力并按 init 类型设置参数。network namespace 与网络模式相关。cgroup.c 分别管理 v1/v2，container.c、pid.c 处理锁、存活性和清理，terminal.c 负责 PTY 与窗口大小。Android 的 ContainerCommandBuilder 通过配置启动，服务维护下载和终端。豆芽不请求修改 SELinux，不继承整套硬件、存储或特权挂载。基础开发环境不要求 systemd 或 OpenRC。
+- [Trierarch b2a4c56](https://github.com/Beauty114514/trierarch-app/tree/b2a4c564d1217475d7900e378f7ba02615ce8b0f/app/src/main/java/app/trierarch) 与[原生实现 a0015e4](https://github.com/Beauty114514/trierarch-packages/tree/a0015e42529727170ed69387de105ff9d759c5c6/native/src)，GPL-3.0，组件另见其 THIRD_PARTY。ProfileService、SessionService 和 RuntimeBootstrap 区分环境、会话和图形服务。rootfs.rs 在暂存目录解包，session.rs 复用 PTY，chroot.rs 跟踪本次创建的挂载，droidspaces.rs 依赖外部安装的可执行文件。豆芽要内置实际能力，同一棵目录以规范路径和占用状态互斥。VirGL、AdrenoTools 和桌面并非 CLI 的必要能力。
+- [DSH Go 9a2c6fe](https://github.com/ccch1mneyyy/dsh-Go/tree/9a2c6fe1f1323c2e1cf013cd44e453a0ef8190f2/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime)，AGPL-3.0。对比本机 3ceb5a9，DshProcess、RuntimeController、RuntimeInstaller、TawcrootLaunch、DirectLaunch、runtime/direct/processes.mjs、runtime_setup_page.dart、stream_motion.dart 内容一致。**tawcroot 确实有独立的可执行入口**，将相同客体命令转为 libtawcroot.so 参数，由 seccomp 和 SIGSYS 处理路径。Direct 通过 glibc 加载器和 Node 预加载层运行主进程，外部命令按兼容路径处理。PRoot 是另一条兼容路径。三者共用 Ubuntu，不能视为三份系统。启动要检查硬链接及设备映射，失败只在尚未处理用户任务时降级。引导按阶段切换，流式内容做短距离的分段入场。仅参考行为，未引入其应用实现。
+- [Magpie 9d2bd3e](https://github.com/yetone/magpie/tree/9d2bd3e48971c5f344dbc9b024cd1a2e0f5a6014/internal)，MIT，© 2026 yetone。access/provider_keys.go 区分可见范围与模型，gateway/agent_accounts.go 对各协议应用同一身份约束，DeepSeek 协议测试涵盖工具轮次的思考块。豆芽只接受用户在应用内授权的账号或主动配置的密钥，不扫描其他应用的登录，不自动跨计费渠道重试。
+
+## 约定
+
+1. 运行时以经校验的本机文件树为单位。probe 和 getCapabilities 区分推测、实测、拒绝与不可用。install、initialize、repair、uninstall 由持有维护锁的安装器执行。start、attach、stop、restart 追踪同一实例。spawn、execute、openPty 共享命令向量与独立进程所有权。mount 接受受限目录。healthCheck 与 getMetrics 区分未采集和实际零值。
+2. 基础环境就绪、某个 Agent 已安装、正在运行、账号已授权和已选模型分开表示。选择程序时不隐式登录。前端仅持投影，携带主机作用域、渠道 ID、版本和模型 ID 请求连接。宿主在受控的存储线程校验，在每次推理前再次校验。取消、暂停、移除、额度不足或登录失效都不能自动切换计费身份。
+3. Root 探测以授权结果及实际系统调用为准。只有管理代码可以使用特权。特权路径禁止来自模型的宿主命令、动态挂载目标和任意 Android 路径。不得把 PRoot 或兼容 chroot 当作恶意代码沙箱。不能确认进程或挂载已清理时不交给其他后端写入。
+4. 交付分为账号和基础环境、通用运行时、特权后端与设备回归。每个 APK 单独列出验证证据，设计目标不作为通过记录。模拟器 shell 能执行 su 不代表 APK 获得授权，也不代表具备完整命名空间。

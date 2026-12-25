@@ -3,6 +3,9 @@ part of 'main.dart';
 bool _isPlan(Wire row) =>
     row['account'] == true && row['provider'] == 'chatgpt';
 
+bool _isDeepSeek(Wire row) =>
+    row['account'] == true && row['provider'] == 'deepseek-login';
+
 bool _usingPlan(ChatModel chat) =>
     !chat.has('remote') &&
     (chat.has('cli')
@@ -59,14 +62,16 @@ class _PlanUsage extends StatelessWidget {
 }
 
 // 页面只拿到公开的账号状态。授权地址、回调、凭据和网络请求由 Android 宿主管理。
-class _PlanControls extends StatefulWidget {
-  const _PlanControls(
+class _AccountControls extends StatefulWidget {
+  const _AccountControls(
     this.chat,
     this.rows,
     this.initial,
     this.reload,
-    this.scope,
-  );
+    this.scope, {
+    this.deepSeek = false,
+  });
+  final bool deepSeek;
   final ChatModel chat;
   final List<Wire> rows;
   final Wire initial;
@@ -74,12 +79,15 @@ class _PlanControls extends StatefulWidget {
   final Future<void> Function(Wire row) scope;
 
   @override
-  State<_PlanControls> createState() => _PlanControlsState();
+  State<_AccountControls> createState() => _AccountControlsState();
 }
 
-class _PlanControlsState extends State<_PlanControls>
+class _AccountControlsState extends State<_AccountControls>
     with WidgetsBindingObserver {
   late Wire frame = widget.initial;
+  String get provider => widget.deepSeek ? 'DeepSeek' : 'ChatGPT';
+  String _method(String method) =>
+      widget.deepSeek ? method.replaceFirst('hubPlan', 'hubDeepSeek') : method;
   ChatModel get chat => widget.chat;
   Timer? timer;
   int generation = 0;
@@ -98,7 +106,7 @@ class _PlanControlsState extends State<_PlanControls>
   }
 
   @override
-  void didUpdateWidget(covariant _PlanControls oldWidget) {
+  void didUpdateWidget(covariant _AccountControls oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!working &&
         !reading &&
@@ -151,7 +159,9 @@ class _PlanControlsState extends State<_PlanControls>
     final turn = generation;
     reading = true;
     try {
-      final result = Wire.from(await chat.query('hubPlanState') as Map);
+      final result = Wire.from(
+        await chat.query(_method('hubPlanState')) as Map,
+      );
       if (!mounted || turn != generation || chat.has('remote')) return;
       setState(() {
         frame = result;
@@ -222,7 +232,7 @@ class _PlanControlsState extends State<_PlanControls>
       problem = null;
     });
     try {
-      final reply = await chat.query(method, {
+      final reply = await chat.query(_method(method), {
         if (row != null) 'profileId': row['id'],
         if (name != null) 'name': name,
         if (retry) 'retry': true,
@@ -297,7 +307,7 @@ class _PlanControlsState extends State<_PlanControls>
         context: context,
         builder: (ctx) => AlertDialog(
           scrollable: true,
-          title: const Text('退出 ChatGPT 账号？'),
+          title: Text('退出 $provider 账号？'),
           content: Text('本机各助手将停止使用「${row['name']}」。已保存的对话与可见范围会保留。'),
           actions: [
             TextButton(
@@ -315,14 +325,38 @@ class _PlanControlsState extends State<_PlanControls>
       return;
     }
     if (key == 'refresh') await _execute('hubPlanRefresh', row: row);
-    if (key == 'login') await _execute('hubPlanStart', row: row);
+    if (key == 'login')
+      await _execute('hubPlanStart', row: widget.deepSeek ? null : row);
+    if (key == 'remove') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('移除「${row['name']}」？'),
+          content: const Text('会移除此账号的渠道和分配设置，已保存的对话会保留。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('移除'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true && mounted)
+        await _execute('hubPlanRemove', row: row);
+    }
   }
 
   Future<void> _select(Wire row) async {
     if (row['signedIn'] != true) return _menu('login', row);
     if (row['available'] == false) return _menu('refresh', row);
     final target = chat.has('cli') ? chat.text('program') : 'DSH';
-    if (!_canChoose(row, target)) return widget.scope(row);
+    if ((chat.has('cli') || _dshInstalled(chat)) && !_canChoose(row, target))
+      return widget.scope(row);
+    if (row['enabled'] == false) return widget.scope(row);
     await showModelPicker(context, chat, profileId: row['id'] as String);
     if (mounted) await widget.reload();
   }
@@ -343,14 +377,17 @@ class _PlanControlsState extends State<_PlanControls>
           : '$count 个模型 · 切换模型',
       end: PopupMenuButton<String>(
         enabled: !disabled,
-        tooltip: '管理 ChatGPT 账号',
+        tooltip: '管理 $provider 账号',
         onSelected: (key) => _menu(key, row),
         itemBuilder: (_) => [
           if (active)
             const PopupMenuItem(value: 'refresh', child: Text('刷新模型')),
           const PopupMenuItem(value: 'scope', child: Text('可见范围')),
           const PopupMenuItem(value: 'rename', child: Text('修改名称')),
-          const PopupMenuItem(value: 'login', child: Text('重新登录')),
+          if (!widget.deepSeek)
+            const PopupMenuItem(value: 'login', child: Text('重新登录')),
+          if (widget.deepSeek && !active)
+            const PopupMenuItem(value: 'remove', child: Text('移除账号')),
           if (active) const PopupMenuItem(value: 'logout', child: Text('退出登录')),
         ],
       ),
@@ -364,12 +401,44 @@ class _PlanControlsState extends State<_PlanControls>
     final issue = problem ?? (frame['issue'] as String? ?? '');
     final status = switch (frame['stage']) {
       'opening' => '正在打开授权页',
-      'pending' => '等待 ChatGPT 授权',
+      'pending' => '等待 $provider 授权',
       'verifying' => '正在验证账号',
       'listing' => '正在获取模型',
       _ => '',
     };
     final connected = widget.rows.any((r) => r['signedIn'] == true);
+    if (widget.deepSeek) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final row in widget.rows) _account(row, working || pending),
+          if (widget.rows.length < 32 || pending)
+            _HubRow(
+              Icons.person_outline_rounded,
+              connected ? '添加 DeepSeek 账号' : '登录 DeepSeek',
+              working || pending ? null : () => _execute('hubPlanStart'),
+              detail: pending
+                  ? status
+                  : issue.isNotEmpty
+                  ? issue
+                  : connected
+                  ? null
+                  : '可供多个 Agent 使用',
+              end: pending && (frame['canCancel'] == true || problem != null)
+                  ? TextButton(
+                      onPressed: working
+                          ? null
+                          : problem != null
+                          ? _read
+                          : () => _execute('hubPlanCancel'),
+                      child: Text(problem != null ? '刷新' : '取消授权'),
+                    )
+                  : null,
+            ),
+          if (working) const LinearProgressIndicator(minHeight: 2),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

@@ -191,7 +191,7 @@ internal val Snapshot.tanukiIdle: Boolean get() = !tanukiBusy &&
 internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File, Browser, Back, Refresh, Stop, Chevron, Download, Expand, Contract, Desktop, Scan, Paste, Photo }
 
 /** 宿主只保留最近一次尚未处理的请求，避免退出引导时重新跳到旧页面。 */
-enum class PageDestination { WORKSPACE, CHAT, FILES, BROWSER, REMOTE }
+enum class PageDestination { WORKSPACE, CHAT, FILES, BROWSER, REMOTE, APP_UPDATE }
 
 /** 同一设置页只入栈一次。子页面相互跳转时回到已存在的那一层。 */
 internal fun nextSettingsPath(path: List<String>, section: String): ArrayList<String> {
@@ -282,6 +282,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
             PageDestination.FILES -> navigate(2)
             PageDestination.BROWSER -> navigate(3)
             PageDestination.REMOTE -> openSection("远程主机")
+            PageDestination.APP_UPDATE -> openSection("应用更新")
         }
         onPageOpened(destination)
     }
@@ -747,7 +748,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             Fact("最近失败", FailureCatalog.fromRuntimeFailure(it, s.recovery, s.error, s.recovery.lastFailureAtMillis).reason)
         }
         Caption("模型上下文会发送至你选择的 API 服务商。工具执行在 DSH 中逐次确认；停止后的任务不会自动重放。")
-        ActionRow("重启 DSH", "可能中断当前任务", enabled = s.environment == EnvironmentState.READY && !s.tanukiBusy && s.update != UpdateState.RECOVERY_REQUIRED) { c.command("RESTART") }
+        ActionRow("重启 DSH", "可能中断当前任务", enabled = s.dsh.matches(DshVersions.VERSION) && s.environment == EnvironmentState.READY && !s.tanukiBusy && s.update != UpdateState.RECOVERY_REQUIRED) { c.command("RESTART") }
         ActionRow("固定健康检查", enabled = s.tanukiIdle && s.environment == EnvironmentState.READY) { c.command("HEALTH") }
         ActionRow("一分钟后台自检", "专用目录计数 60 次，不调用模型 API", enabled = !s.tanukiBusy && s.environment == EnvironmentState.READY) { c.command("BACKGROUND") }
         Text(s.stage, style = MaterialTheme.typography.bodySmall)
@@ -847,7 +848,7 @@ private fun SettingsPage(
     }
     if (section == "引擎与更新") {
         SettingsGroup("更新与组件") {
-            ActionRow("应用更新", "当前 ${model.versionName} · 更新应用并保留数据", onClick = { select("应用更新") })
+            ActionRow("应用更新", model.apkUpdateCheck.candidate?.let { "发现新版本 ${it.versionName}" } ?: "当前版本 ${model.versionName}", onClick = { select("应用更新") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("组件维护与诊断", "管理运行环境和助手版本，检查运行状态", onClick = { select("组件维护与诊断") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -874,7 +875,7 @@ private fun SettingsPage(
         return
     }
     if (section == "应用更新") {
-        ApplicationUpdateCard(model.appUpdate, model.versionName, model.appInstallAllowed,
+        ApplicationUpdateCard(ApplicationUpdatePresentation.resolve(model.appUpdate,model.apkUpdateCheck), model.versionName, model.appInstallAllowed,
             c.checkAppUpdates, c.downloadAppUpdate, c.installAppUpdate, c.cancelAppUpdate,
             background = model.apkUpdateCheck,
             agentControls = { c.agentControls(true) },

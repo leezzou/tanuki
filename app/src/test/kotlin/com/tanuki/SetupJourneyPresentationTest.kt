@@ -14,9 +14,12 @@ class SetupJourneyPresentationTest {
     private fun present(s: Snapshot, c: ComponentInventory = components, t: RequiredToolsStatus = tools) =
         setupJourney(s, c, t, nowMillis = 90_000, appearedAtMillis = 30_000)
 
-    @Test fun ubuntuReadyDoesNotFinishMissingNodeOrAssistant() {
+    @Test fun ubuntuNeedsNodeButReadyDoesNotRequireDsh() {
         assertEquals(SetupJourneyPhase.PREPARE, present(ready, components.copy(nodeInstalled = false)).phase)
-        assertEquals(SetupJourneyPhase.PREPARE, present(ready, components.copy(dshInstalled = false)).phase)
+        val independent = present(ready, components.copy(dshInstalled = false))
+        assertEquals(SetupJourneyPhase.READY, independent.phase)
+        assertTrue(independent.componentsComplete)
+        assertNull(independent.command)
     }
 
     @Test fun toolsFromAnotherUbuntuVersionCannotFinishPreparation() {

@@ -212,7 +212,7 @@ function environment(settings,turn) {
     case 'CODEX':
       if (baseUrl) {
         // 官方 exec 不读取 OPENAI_BASE_URL。使用独立 provider，绝不将网关密钥交给默认提供商。
-        profileSetting(env.HOME,'.codex','config.toml',[
+        if (!settings.managed) profileSetting(env.HOME,'.codex','config.toml',[
           'model_provider = "douya"','[model_providers.douya]','name = "Douya"',
           'wire_api = "responses"','env_key = "DOUYA_GATEWAY_KEY"',
           'base_url = '+JSON.stringify(baseUrl),''
@@ -637,6 +637,12 @@ function launch(turn,{args,input}) {
   try {
     // 自行安装的程序固定原路径，受管程序每轮启动前重新解析已核验版本。
     if (managedBinary) binary = findBinary();
+    if (config.managed && program === 'CODEX') {
+      // 每轮网关都使用随机端口，端口只对本次 exec 有效。凭据通过临时环境变量传递。
+      const endpoint = JSON.stringify(turn.origin+'/v1');
+      args.splice(1,0,'-c','model_provider="douya"','-c',
+        'model_providers.douya={name="Douya",wire_api="responses",env_key="DOUYA_GATEWAY_KEY",base_url='+endpoint+'}');
+    }
     child = spawn(binary,args,{env:environment(config,turn),stdio:['pipe','pipe','ignore'],detached:true});
   } catch { return finish(turn,1); }
   turn.child = child;

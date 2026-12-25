@@ -179,6 +179,13 @@ class MainActivity : ComponentActivity() {
         } else phoneStoragePermission.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE)
     }
     private var launchRequest: Job? = null
+    private var foregroundChecks: Job? = null
+
+    private fun consumeUpdateIntent(source: Intent?) {
+        if (source?.action == com.tanuki.update.UpdateNotifier.OPEN_APP_UPDATE) {
+            pendingPage = PageDestination.APP_UPDATE
+        }
+    }
 
     private fun startOnOpen(source: Intent?) {
         if (!EarlyRuntimeStart.launchedFromLauncher(source?.action,source?.hasCategory(Intent.CATEGORY_LAUNCHER) == true)) return
@@ -202,6 +209,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        foregroundChecks?.cancel()
+        foregroundChecks = lifecycleScope.launch {
+            while (isActive) {
+                if (deviceConditions.beginBackgroundWork(com.tanuki.power.DeviceWork.APK_UPDATE_CHECK)) {
+                    apkUpdateChecks.checkNow()
+                }
+                delay(60_000)
+            }
+        }
         (application as TanukiApp).updates.onForeground()
         activityResumed = true
         applyChatForeground()
@@ -282,7 +298,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun action(name: String, version: String? = null, requestNotifications: Boolean = true) {
-        if (requestNotifications && (name in setOf("INIT", "START", "BASE", "HEALTH", "BACKGROUND", "SLIM", "RECOVERY_TRIAL", "RECOVERY_SAFE") || name.startsWith("UBUNTU_") || name.startsWith("NODE_") || name in setOf("DSH_UNINSTALL","DSH_SWITCH")) && android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        if (requestNotifications && (name in setOf("INIT", "DSH_INSTALL", "START", "BASE", "HEALTH", "BACKGROUND", "SLIM", "RECOVERY_TRIAL", "RECOVERY_SAFE") || name.startsWith("UBUNTU_") || name.startsWith("NODE_") || name in setOf("DSH_UNINSTALL","DSH_SWITCH")) && android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
         val request = if (name == "START") manager.startServiceIntent() else Intent(this, RuntimeService::class.java).setAction(name)
@@ -295,6 +311,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         consumeBrowserIntent(intent)
         consumeChatIntent(intent)
+        if (savedInstanceState == null) consumeUpdateIntent(intent)
         restoreExternalDocument(savedInstanceState)
         consumeExternalDocumentIntent(intent, restored = savedInstanceState != null)
         runCatching {
@@ -368,7 +385,7 @@ class MainActivity : ComponentActivity() {
                     if (manager.hasActiveOperation || updates.hasActiveOperation || appUpdates.hasActiveOperation) return@prepare
                     val command = when (localPreparationAction(manager.state.value, manager.components.state.value, manager.requiredTools.value)) {
                         LocalPreparationAction.BUSY -> return@prepare
-                        LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
+                        LocalPreparationAction.CHOOSE_AGENT, LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
                         LocalPreparationAction.RECOVERY -> { confirmation = "RESUME_UPDATE"; return@prepare }
                         LocalPreparationAction.INITIALIZE -> "INIT"
                         LocalPreparationAction.TOOLS -> "TOOLS"
@@ -542,7 +559,7 @@ class MainActivity : ComponentActivity() {
                                 "START", "HEALTH", "BACKGROUND", "TOOLS" -> action(command)
                                 "CANCEL" -> { manager.cancel(); updates.cancel() }
                                 "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL",
-                                "INIT", "BASE", "STOP", "RESTART", "SLIM", "EXPORT", "BACKUP", "RESTORE", "RESUME_UPDATE", "CACHE",
+                                "INIT", "BASE", "DSH_INSTALL", "STOP", "RESTART", "SLIM", "EXPORT", "BACKUP", "RESTORE", "RESUME_UPDATE", "CACHE",
                                 "RECOVERY_TRIAL", "RECOVERY_SAFE" -> confirmation = command
                                 else -> command.removePrefix("RETRY_OPERATION/").takeIf { command.startsWith("RETRY_OPERATION/") }
                                     ?.toLongOrNull()?.let(manager::retryOperation)
@@ -606,7 +623,7 @@ class MainActivity : ComponentActivity() {
                             (application as TanukiApp).hideBrowserOverlay()
                             (application as TanukiApp).startBrowserBackground()
                         },
-                        checkAppUpdates = { requestUpdateNotifications(); appUpdates.check() },
+                        checkAppUpdates = appUpdates::check,
                         downloadAppUpdate = appUpdates::download,
                         installAppUpdate = ::confirmApplicationUpdate,
                         cancelAppUpdate = appUpdates::cancel,
@@ -665,12 +682,20 @@ class MainActivity : ComponentActivity() {
                             approvalController, agents, modifier, forwardIme = true, retained = workbench,
                             host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
                             online = endpointReady, sshOnly = sshOnly,
-                            installed = s.environment == EnvironmentState.READY, busy = s.operationActive, agentReady = agentReady,
+                            installed = components.dshInstalled && agentReady, busy = s.operationActive, agentReady = agentReady,
                             onNavigate = navigate, onBrowser = ::requestBrowserOverlay,
                             hub = hub,
                             overview = hub.frame(s, onboardingPresentation.open, onboardingPresentation.device.usableStorageBytes,
                                 localPreparationAction(s, components, tools).name) +
-                                ("guideStep" to onboardingPresentation.step.name) + ("dshChecking" to checkingLatest),
+                                ("baseReady" to (agentReady && s.environment == EnvironmentState.READY && tools.passed &&
+                                    tools.ubuntuMarker.startsWith("${components.ubuntuVersion} "))) +
+                                ("deviceAbi" to onboardingPresentation.device.primaryAbi) +
+                                ("deviceMemory" to onboardingPresentation.device.totalMemoryBytes) +
+                                ("deviceSdk" to onboardingPresentation.device.sdkInt) +
+                                ("arm64" to onboardingPresentation.device.supportsArm64) +
+                                ("guideStep" to onboardingPresentation.step.name) + ("dshChecking" to checkingLatest) +
+                                ("appVersion" to BuildConfig.VERSION_NAME) +
+                                ("appUpdateVersion" to apkUpdateCheck.candidate?.versionName.orEmpty()),
                             onHubCommand = { method ->
                                 when (method) {
                                     "hubGuide" -> onboarding.open()
@@ -680,6 +705,9 @@ class MainActivity : ComponentActivity() {
                                     "hubDone" -> onboarding.complete()
                                     "hubRemote" -> { onboarding.complete(); pendingPage = PageDestination.REMOTE }
                                     "hubPrepare" -> prepareLocal()
+                                    "hubInstallDsh" -> if (agentReady && !s.operationActive && s.remote.usingPhone) {
+                                        confirmation = "DSH_INSTALL"
+                                    }
                                     "hubCancel" -> { manager.cancel(); updates.cancel() }
                                     "hubCheck" -> updates.onForeground()
                                     "hubStop" -> confirmation = "STOP"
@@ -695,7 +723,9 @@ class MainActivity : ComponentActivity() {
                             onHosts = { pendingPage = PageDestination.REMOTE },
                             onStart = {
                                 if (!s.operationActive && !sshOnly && !s.remote.connected) {
-                                    if (s.environment == EnvironmentState.READY) action("START") else confirmation = "INIT"
+                                    if (!agentReady) confirmation = "INIT"
+                                    else if (components.dshInstalled) action("START")
+                                    else confirmation = "DSH_INSTALL"
                                 }
                             }
                         )
@@ -847,7 +877,7 @@ class MainActivity : ComponentActivity() {
                         confirmButton = {
                             TextButton(onClick = {
                                 when (command) {
-                                    "INIT", "BASE", "STOP", "SLIM", "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
+                                    "INIT", "BASE", "DSH_INSTALL", "STOP", "SLIM", "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
                                     "DSH_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version ?: selected?.version)
                                     "DSH_SWITCH" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
                                     "DSH_REINSTALL" -> selected?.let { updates.install(it,true) }
@@ -908,7 +938,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun confirmationTitle(command: String): String = when (command) {
-        "INIT", "BASE" -> "准备精简运行环境"
+        "INIT", "BASE" -> "准备基础环境"
+        "DSH_INSTALL" -> "安装 DeepSeek Harness"
         "STOP" -> "停止服务"
         "RESTART" -> "重启服务"
         "RECOVERY_TRIAL" -> "尝试恢复正常模式"
@@ -934,7 +965,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun confirmationMessage(command: String, release: Release?, targetVersion: String? = null): String = when (command) {
-        "INIT", "BASE" -> "下载所选 Ubuntu Base ${manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64 精简镜像，不含桌面。${if(command=="INIT") "随后安装兼容的 Node.js 与官方 npm 最新版 DSH，仅添加必要工具。" else "本次只验证 App 内 Linux 启动。"}\n\nUbuntu 下载源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}；Node.js 下载源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。每个版本使用对应官方 SHA-256 校验。建议预留 4 GB 空间；模型上下文会发送至你选择的服务商。"
+        "DSH_INSTALL" -> "从 npm 获取官方 DSH 最新版，校验后安装并启动。已有的 DSH 会话按原版本修复。"
+        "INIT", "BASE" -> "下载所选 Ubuntu Base ${manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64 精简镜像，不含桌面。${if(command=="INIT") "随后安装 Node.js、npm、Python、Git 和编译工具。Agent 可在下一步选装。" else "本次只验证 App 内 Linux 启动。"}\n\nUbuntu 下载源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}；Node.js 下载源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。每个版本使用对应官方 SHA-256 校验。建议预留 4 GB 空间；模型上下文会发送至你选择的服务商。"
         "UBUNTU_INSTALL", "UBUNTU_REINSTALL" -> "下载 Ubuntu Base ${targetVersion ?: manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}。验证该镜像对应的官方 SHA-256 后安装基础工具。${if(command=="UBUNTU_REINSTALL") "Ubuntu 内自行安装的软件与系统修改会被替换。" else ""}\n\n独立 Node.js、DSH 引擎、配置、会话与项目保留；失败时恢复原 Ubuntu。请先停止 DSH。"
         "UBUNTU_UNINSTALL" -> "移除 Ubuntu 镜像及其中安装的软件。Node.js 将迁移并保留在独立目录；DSH 程序、配置、会话、快照和项目保留。重新安装 Ubuntu 后才能再次运行 DSH。请先停止服务。"
         "NODE_INSTALL", "NODE_REINSTALL" -> "下载 Node.js ${targetVersion ?: manager.components.selected(RuntimeComponent.NODE).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。验证该版本压缩包、pnpm 和 DSH 的兼容性后再替换；失败时保留当前 Node。Ubuntu、DSH 程序、配置、会话与项目保留。请先停止服务。"
@@ -1115,6 +1147,7 @@ class MainActivity : ComponentActivity() {
         startOnOpen(intent)
         consumeBrowserIntent(intent)
         consumeChatIntent(intent)
+        consumeUpdateIntent(intent)
         consumeExternalDocumentIntent(intent, restored = false)
     }
     private fun confirmApplicationUpdate() {
@@ -1220,6 +1253,8 @@ class MainActivity : ComponentActivity() {
         activityResumed = false
         applyChatForeground()
         agentBrowser?.setVisible(false)
+        foregroundChecks?.cancel()
+        foregroundChecks = null
         super.onPause()
     }
     override fun onDestroy() {

@@ -168,6 +168,11 @@ internal class ChatActions(
 ) {
     suspend fun dispatch(call: MethodCall) {
         fun str(name: String) = requireNotNull(call.argument<String>(name))
+        fun requested(): AgentModelChoice? {
+            if (listOf("profileId", "revision", "model").none(call::hasArgument)) return null
+            require(!agents.remote && str("scope") == agents.scopeId)
+            return AgentModelChoice(str("profileId"), str("revision"), str("model"))
+        }
         val s = dsh.state.value
         val agent = agents.current
         val id = agent?.id ?: s.selectedId.orEmpty()
@@ -217,9 +222,9 @@ internal class ChatActions(
                     require(!sshOnly)
                     agents.select(null)
                     if (!online) start() else if (s.selectedId == null) dsh.refresh()
-                } else agents.start(AgentProgram.valueOf(program))
+                } else agents.start(AgentProgram.valueOf(program), choice = requested())
             }
-            "parallelAdd" -> agents.addMember(AgentProgram.valueOf(str("program")))
+            "parallelAdd" -> agents.addMember(AgentProgram.valueOf(str("program")), requested())
             "parallel" -> {
                 agents.rounds.start(
                     str("token"), requireNotNull(call.argument<List<String>>("targets")), str("text"), str("mode"),

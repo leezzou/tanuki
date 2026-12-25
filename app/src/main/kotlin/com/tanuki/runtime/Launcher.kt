@@ -304,8 +304,11 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             }
         }
         if (agent) return Child(spawn(pb), log, "CLI", launchMode)
-        log.append("launch $effectiveArgs root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
-        return Child(spawn(pb), log, effectiveArgs.firstOrNull() ?: "child", launchMode)
+        // argv 可能含脚本、用户路径与授权参数，仅保留可执行文件名及参数数量。
+        val executable = effectiveArgs.firstOrNull()?.substringAfterLast('/')
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9_.+-]{1,64}")) } ?: "child"
+        log.append("launch [$executable, argc=${effectiveArgs.size}] root=${root.absolutePath} hostUid=${AndroidProcess.myUid()} appPid=${AndroidProcess.myPid()} native=$lib")
+        return Child(spawn(pb), log, executable, launchMode)
     }
     /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
     internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false): Boolean {

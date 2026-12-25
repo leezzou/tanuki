@@ -1,5 +1,15 @@
 # 应用内更新
 
+## 0.1.40 的检查与提示
+
+新版本通过验证后，聊天页左上角、会话抽屉和设置中的应用更新入口显示红点。点「设置 → 应用更新」可以手动检查、下载，或继续安装已校验的 APK。发现版本和下载分离，点检查不会启动下载服务。后台、前台、手动检查共享一次正在执行的请求，成功后两分钟内普通前台检查复用结果，失败后间隔一分钟。手动检查可提前刷新。
+
+预发布渠道按版本号从新到旧读取 GitHub 发布清单。第一份有效、与本机渠道匹配的清单即可给出结果。没有匹配包或附件不存在时继续查找。连接失败时保留仍适配当前安装身份的已知更新。覆盖后通过实际证书、包名和 versionCode 清除过期候选。网络异常时不宣称已是最新版。下载按来源、强 ETag 和字节范围恢复，失败不能绕过清单哈希、实际签名及用户最终确认。进程重建后重新验证已下载文件。正在使用的环境和文件任务会阻止打开安装器。
+
+实现见 [ApkReleaseLookup](../app/src/main/kotlin/com/tanuki/update/ApkReleaseLookup.kt)、[更新仓库](../app/src/main/kotlin/com/tanuki/update/BackgroundUpdateRepositories.kt) 与 [APK 安装管理](../app/src/main/kotlin/com/tanuki/update/ApplicationUpdateManager.kt)。
+
+## 早期版本与通用规则
+
 0.1.23 / code 28 保持 `com.tanuki.modern.workspacecheck`、开发证书、ARM64 和最低 SDK 26。发布脚本对 code 28 起的包核验 targetSdk 28，保留 code 27 及更早版本的 targetSdk 34 记录。发布状态以 [GitHub Releases](https://github.com/leezzou/tanuki/releases) 为准。
 
 **历史测试版：0.1.14/code19，workspacecheck；tag `v0.1.14` 指向 `3c56167b94efeff47a20bd609b389708ba080ce5`。** 以下构建记录的源码基线为 `16c07591b7ba170a77fdc0720b201a77e5477db3`，属于历史候选验证。 实核 `com.tanuki.modern.workspacecheck`、ARM64、non-debuggable、minSdk26/targetSdk34；普通准备入口重新生成 `artifacts/releases/0.1.14/` 六附件。APK **13,073,258 字节**，SHA-256 `57c2038c22f206f62a2a3b8424bc435e2bb1c515de397620a024f95cf9b89fff`；证书 SHA-256 `371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f`。 PR #105 已合并，六附件已发布为 Pre-release；自动发布方案及启用边界见[发布说明](RELEASE.md)。
@@ -39,7 +49,7 @@
 - `files/state/apk-update-check.json`：`lastCheckedAt`、`latestVersion/Code`、`available`、`lastError/At`、`notifiedVersion`。
 - `files/state/dsh-update-check.json`：`lastCheckedAt`、`latestVersion`、`available`、`source`、`lastError/At`、`notifiedVersion`。
 
-前台的 [DSH 自动升级](UPDATE-RECOVERY.md) 独立于上述 WorkManager 提醒任务。每次回到前台会直接检查官方 npm latest，自动升级只在本机服务停止且环境空闲时执行。APK 当前版本旁显示真实状态点和短文案，DSH 版本卡片保留“有更新：`<version>`”徽标；手动“检查更新”仍可用，官方版本检查完成时会同步独立后台快照；开始时间早于后台结果的旧结果不会覆盖较新快照。后台发现新版本且通知权限允许时，分别通过 `updates` 通知渠道提示一次；同一版本由持久化 `notifiedVersion` 去重，不重复骚扰，不自动下载/安装。Android 13+ 未授予 `POST_NOTIFICATIONS` 时静默跳过，手动检查入口会顺带申请权限。DSH 安装/切换/卸载后只按当前安装身份重算 `installedVersion/available`，保留已知 latest 与通知去重，不重新联网。检查失败只记录时间和简短原因，不弹错误、不影响应用使用；最小查询间隔 60 秒避免重复请求。
+前台的 [DSH 自动升级](UPDATE-RECOVERY.md) 独立于上述 WorkManager 提醒任务。本机已安装 DSH 时回到前台会检查官方 npm latest，自动升级只在本机服务停止且环境空闲时执行。APK 当前版本旁显示真实状态点和短文案，DSH 版本卡片保留“有更新：`<version>`”徽标；手动“检查更新”仍可用，官方版本检查完成时会同步独立后台快照；开始时间早于后台结果的旧结果不会覆盖较新快照。后台发现新版本且通知权限允许时，分别通过 `updates` 通知渠道提示一次；同一版本由持久化 `notifiedVersion` 去重，不重复骚扰，不自动下载/安装。Android 13+ 未授予 `POST_NOTIFICATIONS` 时静默跳过，手动检查入口会顺带申请权限。DSH 安装/切换/卸载后只按当前安装身份重算 `installedVersion/available`，保留已知 latest 与通知去重，不重新联网。检查失败只记录时间和简短原因，不弹错误、不影响应用使用；最小查询间隔 60 秒避免重复请求。
 
 实现：[`BackgroundUpdateChecks.kt`](../app/src/main/kotlin/com/tanuki/update/BackgroundUpdateChecks.kt)、[`BackgroundUpdateRepositories.kt`](../app/src/main/kotlin/com/tanuki/update/BackgroundUpdateRepositories.kt)、[`UpdateCheckWorkers.kt`](../app/src/main/kotlin/com/tanuki/update/UpdateCheckWorkers.kt)、[`UpdateNotifier.kt`](../app/src/main/kotlin/com/tanuki/update/UpdateNotifier.kt)。
 
@@ -48,7 +58,7 @@
 1. 检查当前安装的实际包名/证书，仅接受同包名、同签名证书、适配当前 Android 且 `versionCode` 更高的候选。不跨 `com.tanuki.modern.workspacecheck` / `com.tanuki.modern` 迁移。
 2. 用户点击「下载更新」才下载，使用应用专属 CDN 范围、实际大小/字节进度、耗时、取消和 SHA-256；单 APK 最多 512 MiB。未知总量/检查/校验阶段是不定进度，不编造百分比。
 3. 文件只放 `cacheDir/application-updates`，验证目录/文件归属与链接，下载后及安装前重新检查真实 APK 包名、版本、最低 SDK、签名证书和字节哈希。主线程不做网络、磁盘哈希或 APK 解析。
-4. 安装前要求 DSH 已停止、没有组件安装/更新、真实子进程和文件任务；如果环境忙碌，保留已下载文件，提示先停止。检查/下载通过前台任务显示状态，不自动中断真实工作。
+4. 安装前要求 DSH 已停止、没有组件安装/更新、真实子进程和文件任务；如果环境忙碌，保留已下载文件，提示先停止。下载和安装前验证通过前台任务显示状态，不自动中断真实工作。
 5. 更新与浏览器下载分别使用独立的非导出FileProvider子类，保持原authority和目录范围，避免两个authority共用同一组件身份。更新provider仅共享已经复验的APK。Intent同时带data、ClipData和只读标记；仅向实际匹配APK的系统安装处理器补充单文件只读授权，并使用解析到的系统组件，兼容MIUI安装器在Activity启动前的预读。不授予普通APK关联应用，不申请全量应用可见性。需要用户确认安装；未获「安装未知应用」许可时先由用户在系统设置授权，再明确重试，不偷偷自动安装。系统还会校验 APK 的真实签名与安装兼容性。
 6. 校验/网络失败或取消不清除现有 App 和环境，不卸载、不 `pm clear`，也不自动回滚用户数据。
 

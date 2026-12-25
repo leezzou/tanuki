@@ -128,7 +128,7 @@ function fixture() {
   }};
   const stub={...gateway,async planStream(route,body) {
     snapshot.requests.push({route,body});
-    return response([completed()],snapshot.code);
+    return response(snapshot.events??[completed()],snapshot.code);
   }};
   const plans=planAdapter({llm},'douya-host-'+randomUUID(),'douya-llm-'+randomUUID(),stub);
   plans.update([route]);
@@ -196,4 +196,29 @@ test('DSH 传入的系统消息和开发者消息保持角色与顺序，工具�
   assert.deepEqual(body.input[2].content,[{type:'input_text',text:'项目约定'}]);
   await assert.rejects(collect(adapter.stream({...options,messages:[{...system,role:'unknown'}]})));
   assert.equal(snapshot.requests.length,1);
+});
+
+test('独立 DeepSeek 账号可以明确开放给 DSH，模型调用限本机授权端口', async()=>{
+  const {plans,snapshot,options,adapter}=fixture();
+  const id='deepseek-'+randomUUID().replaceAll('-','');
+  plans.update([{id,name:'DeepSeek',revision:randomUUID(),models:{[model]:model}}]);
+  const provider='douya-'+id;
+  const prepared=await adapter.prepareCall(provider,model);
+  // 合成服务使用 Responses，不能把错误协议的流当作成功。
+  await assert.rejects(collect(prepared.stream({...options,provider})));
+  const {route,body}=snapshot.requests[0];
+  assert.equal(route.provider,'plan-dsh');
+  assert.equal(route.id,id);
+  assert.equal(body.messages[0].role,'user');
+  assert.equal(body.tools[0].input_schema.type,'object');
+  assert.ok(!('input' in body));
+  snapshot.events=[
+    {type:'message_start',message:{usage:{input_tokens:12}}},
+    {type:'content_block_delta',delta:{type:'text_delta',text:'已收到'}},
+    {type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:3}},
+    {type:'message_stop'}
+  ];
+  const result=await collect(prepared.stream({...options,provider}));
+  assert.equal(result.find(item=>item.type==='text-delta').text,'已收到');
+  assert.equal(result.at(-1).reason.kind,'stop');
 });

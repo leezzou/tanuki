@@ -44,7 +44,7 @@ internal class CliLoginTerminal(
                             require(active == null && runtime.state.value.remote.usingPhone)
                             val program = AgentProgram.valueOf(requireNotNull(call.argument<String>("program")))
                             require(program != AgentProgram.CODEX && program != AgentProgram.CUSTOM)
-                            val init = dimensions(call).put("engine", runtime.state.value.dsh)
+                            val init = dimensions(call)
                             val window = Window(ticket)
                             active = window
                             window.job = scope.launch { operate(window, program, init) }
