@@ -6,8 +6,7 @@ internal const val START_REQUEST_GENERATION = "runtime-start-generation"
  * DSH 尚有进程、启动或重试时保留原保护。组件标记、并发操作和租约仍在环境锁内复核。
  */
 internal fun Snapshot.permitsLocalClient(inventory: ComponentInventory, dshClaimed: Boolean): Boolean {
-    if (!remote.usingPhone ||
-        update in setOf(UpdateState.RECOVERY_REQUIRED, UpdateState.RESTORED_PENDING_CHECK)) return false
+    if (!remote.usingPhone || update.protectsData) return false
     if (recovery.mode == RecoveryMode.NORMAL) {
         // 缺少 npm 不能安装依赖它的程序。已核对基础组件且没有未完成事务时仍可使用终端。
         return environment in setOf(EnvironmentState.READY, EnvironmentState.ABSENT) ||

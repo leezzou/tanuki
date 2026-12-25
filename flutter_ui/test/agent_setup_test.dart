@@ -208,6 +208,7 @@ void main() {
     bool installed = true,
   }) async {
     launchOptions = {
+      'dshStartId': '7',
       'profiles': [
         {
           'id': 'account-deepseek-account',
@@ -264,6 +265,7 @@ void main() {
         'program': 'CLAUDE',
         'scope': 'phone',
         'profileId': 'account-deepseek-account',
+        'startBoundDsh': '7',
         'revision': 'dsh-version',
         'model': 'flash',
       });
@@ -288,6 +290,13 @@ void main() {
     expect(find.text('继续使用'), findsNothing);
     await tap(t, find.text('取消'));
     expect(calls, isEmpty);
+  });
+
+  testWidgets('继续用在线账号不会授予稍后重新启动的许可', (t) async {
+    await legacyBinding(t, online: true);
+    await tap(t, find.text('Codex'));
+    await tap(t, find.text('继续使用'));
+    expect(calls.single.$2.containsKey('startBoundDsh'), isFalse);
   });
 
   testWidgets('本机 DSH 已在线时切换主机，旧确认不能提交', (t) async {

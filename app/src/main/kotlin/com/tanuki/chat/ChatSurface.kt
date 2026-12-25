@@ -88,10 +88,10 @@ internal fun ChatSurface(
     val ready = holder.ready
     var showApproval by remember(id) { mutableStateOf(false) }
     var voiceState by remember { mutableStateOf<Frame>(emptyMap()) }
-    val authorizeVoice by rememberUpdatedState(hub)
+    val currentHub by rememberUpdatedState(hub)
     val voice = remember {
         VoiceBinding(activity, scope, controller, agents, { session ->
-            authorizeVoice?.authorizeMessage(session, modelSession()) != false
+            currentHub?.authorizeMessage(session, modelSession()) != false
         }) { voiceState = it }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
@@ -221,7 +221,10 @@ internal fun ChatSurface(
     DisposableEffect(engine) {
         val connection = holder.acquire()
         val tools = if (agents.relayOnly) null else ToolsBridge(
-            activity, engine.dartExecutor.binaryMessenger, transport, agents::sshTerminalOwner
+            activity, engine.dartExecutor.binaryMessenger, transport, agents::sshTerminalOwner,
+            grantTeam = { session, child, submit ->
+                currentHub?.submitTeam(session, child, modelSession(), submit) == true
+            }
         )
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
@@ -289,6 +292,10 @@ internal fun ChatSurface(
                 } catch (e: CancellationException) { throw e }
                 catch (_: DshSelectionChanged) {
                     result.error("channel_changed", "渠道已变更，请重新选择模型", null)
+                } catch (e: CliStartRequired) {
+                    result.error("confirm_cli_channel", "请确认本次新对话使用的渠道", e.prompt)
+                } catch (_: CliServiceUnavailable) {
+                    result.error("cli_local_account", DSH_SIGN_IN_NEEDED, null)
                 } catch (_: CliSelectionChanged) {
                     result.error("channel_changed", "无法确认原渠道，请重新选择助手和模型", null)
                 } catch (_: Exception) {

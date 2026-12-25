@@ -2,7 +2,6 @@ package com.tanuki.chat
 
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.RuntimeManager
-import com.tanuki.runtime.ServiceState
 import com.tanuki.runtime.usingPhone
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -61,15 +60,17 @@ internal data class ChannelBinding(
         }
     }
 
-    suspend fun ensureEngine(runtime: RuntimeManager): Boolean {
+    suspend fun ensureEngine(runtime: RuntimeManager, permission: DshStartPermission? = null): Boolean {
         if (hosted) return runtime.state.value.remote.usingPhone
-        if (!account) return true
+        if (!needsLocalDsh) return true
         if (!runtime.state.value.remote.usingPhone) return false
-        when (runtime.state.value.service) {
-            ServiceState.STOPPING -> return false
-            ServiceState.STARTING, ServiceState.RUNNING -> Unit
-            else -> runtime.context.startForegroundService(runtime.startServiceIntent())
+        // 先固定系统请求所携带的代次，手动停止后，迟到的旧授权无法启动新服务。
+        val intent = runtime.startServiceIntent()
+        val state = runtime.boundDshState()
+        if (!state.usable) {
+            if (!state.permits(this, permission)) return false
+            runtime.context.startForegroundService(intent)
         }
-        return ChannelHost.ready(40_000)
+        return ChannelHost.ready(40_000) && runtime.state.value.remote.usingPhone && runtime.boundDshState().usable
     }
 }

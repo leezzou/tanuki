@@ -257,6 +257,23 @@ internal class WorkspaceHub(
         return mutations.withLock { authorizeLocal(session, current) }
     }
 
+    /** 团队复核和投递与本机选模串行，远端不读取或同步手机渠道。 */
+    suspend fun submitTeam(
+        session: String, child: String?, current: (String) -> Boolean, submit: suspend () -> Unit
+    ): Boolean {
+        if (!current(session) || agents.current != null) return false
+        if (agents.remote) {
+            if (!runtime.state.value.remote.connected) return false
+            submit()
+            return true
+        }
+        return mutations.withLock {
+            transport.submitLocalTeam(profiles, session, child, {
+                current(session) && runtime.state.value.remote.usingPhone && prefs.getString("pendingModel", "").isNullOrBlank()
+            }, submit)
+        }
+    }
+
     private suspend fun authorizeLocal(session: String, current: (String) -> Boolean): Boolean {
         try {
             if (!current(session) || !runtime.state.value.remote.usingPhone) throw DshSelectionChanged()
@@ -665,7 +682,8 @@ internal class WorkspaceHub(
                 val agy = agents.managedAntigravityReady
                 val custom = agents.customScripts(mapOf("op" to "state", "scope" to agents.scopeId, "id" to arg("id")))
                 mapOf("profiles" to options, "compatible" to AccountProfiles.forHost(agy),
-                    "managedAntigravity" to agy, "customCli" to custom)
+                    "managedAntigravity" to agy, "customCli" to custom,
+                    "dshStartId" to runtime.startRequestGeneration().toString())
             }
             "hubProfiles" -> profileView()
             "hubAccess" -> mutations.withLock {

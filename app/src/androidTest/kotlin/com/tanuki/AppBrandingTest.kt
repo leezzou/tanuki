@@ -13,6 +13,9 @@ class AppBrandingTest {
     @Test fun applicationAndLauncherShowDouya() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val packages = context.packageManager
+        // 旧安装器的完成页可能已无法读取暂存 APK。安装包本身也必须带完整品牌名。
+        assertEquals(0, context.applicationInfo.labelRes)
+        assertEquals(context.getString(R.string.app_name), context.applicationInfo.nonLocalizedLabel?.toString())
         assertEquals(BuildConfig.APPLICATION_ID, context.packageName)
         assertEquals("com.tanuki.TanukiApp", context.applicationInfo.className)
         assertEquals("豆芽", context.getString(R.string.app_name))

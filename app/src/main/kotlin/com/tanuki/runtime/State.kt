@@ -49,7 +49,9 @@ data class Snapshot(
     /** 当前失败每次发布都递增，避免同文案同时间的事件被StateFlow按值合并。 */
     val failureRevision: Long = 0,
     /** 仅当前操作持有；失败时复制到错误模型，结束后不污染下一次失败。 */
-    val operationRetry: FailureRetry? = null
+    val operationRetry: FailureRetry? = null,
+    /** 版本查询和备用程序准备可与待验收状态共存。 */
+    val versionActivity: UpdateState? = null
 )
 class Paths(context: Context) {
     val base = context.filesDir

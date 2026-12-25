@@ -42,7 +42,7 @@ class TerminalDisplayDeviceTest {
     }
 
     // 只旁路统计本测试引擎的工具通道，不改写消息。数字为解析回执往返，不是 GPU 呈现时间。
-    private class Meter(private val source: BinaryMessenger) : BinaryMessenger by source {
+    private class Meter(private val source: BinaryMessenger, private val keys: TerminalInputTimes?) : BinaryMessenger by source {
         private val codec = StandardMethodCodec.INSTANCE
         private val latency = mutableListOf<Long>()
         private var startNs = 0L
@@ -63,6 +63,7 @@ class TerminalDisplayDeviceTest {
                 if (frame["type"] == "output" && replyNs == 0L) {
                     val data = frame["data"] as String
                     packets++
+                    keys?.output(data)
                     val z = data.count { it == 'z' }
                     if (z > 0 && startNs == 0L) startNs = System.nanoTime()
                     count += z
@@ -92,6 +93,8 @@ class TerminalDisplayDeviceTest {
                     }
                     sentNs = 0
                     units = 0
+                } else if (call.method == "write" && call.argument<Boolean>("typed") == true) {
+                    keys?.typed(call.argument<String>("data"))
                 } else if (call.method == "write" && call.argument<Boolean>("typed") == false && count > 0) {
                     replyNs = System.nanoTime()
                 }
@@ -100,6 +103,10 @@ class TerminalDisplayDeviceTest {
         }
 
         fun report(engine: String) {
+            if (keys != null) {
+                check(!disconnected && sentNs == 0L && replyNs > 0 && high <= 32768)
+                return
+            }
             check(!disconnected && count == 1048576 && high <= 32768)
             check(startNs > 0 && replyNs > startNs && sentNs == 0L && latency.size >= 32)
             latency.sort()
@@ -115,11 +122,11 @@ class TerminalDisplayDeviceTest {
         }
     }
 
-    private class Surface(activity: MainActivity) : AutoCloseable {
+    private class Surface(activity: MainActivity, keys: TerminalInputTimes?) : AutoCloseable {
         private val engine = FlutterEngine(activity, null, false)
         private val view = FlutterView(activity, FlutterSurfaceView(activity))
         private val platform = PlatformPlugin(activity, engine.platformChannel)
-        val meter = Meter(engine.dartExecutor.binaryMessenger)
+        val meter = Meter(engine.dartExecutor.binaryMessenger, keys)
         private val bridge = ToolsBridge(activity,meter,NoService)
         private val chat = MethodChannel(engine.dartExecutor.binaryMessenger, "tanuki/chat")
 
@@ -146,7 +153,7 @@ class TerminalDisplayDeviceTest {
         }
     }
 
-    private fun tap(label: String) {
+    private fun tap(label: String, beforeClick: () -> Unit = {}) {
         val deadline = SystemClock.elapsedRealtime() + 12000
         do {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
@@ -160,8 +167,10 @@ class TerminalDisplayDeviceTest {
                     }) {
                     var button = item
                     while (!button.isClickable) button = button.parent ?: break
-                    if (button.isEnabled && button.isClickable && button.isVisibleToUser &&
-                        button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+                    if (button.isEnabled && button.isClickable && button.isVisibleToUser) {
+                        beforeClick()
+                        if (button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+                    }
                 }
                 repeat(item.childCount) { item.getChild(it)?.let(queue::addLast) }
             }
@@ -170,11 +179,15 @@ class TerminalDisplayDeviceTest {
         error("未找到测试控件 $label")
     }
 
-    private suspend fun prepare(tab: LocalTerminal) {
+    private suspend fun prepare(tab: LocalTerminal, keys: TerminalInputTimes?) {
         val feed = tab.attach()
         check(feed.receive()["type"] == "snapshot")
         // 初始列数故意设为 173。等 Flutter 首次设置实际尺寸后再开始，避免把启动快照算成吞吐量。
         // 光标位置请求置于全部输出之后，须由 xterm 解析并经宿主回到原 PTY 内，程序才正常退出。
+        val output = if (keys == null) """
+            sys.stdout.buffer.write(b'z'*1048576+b'\x1b[6n')
+            sys.stdout.buffer.flush()
+        """.trimIndent() else TerminalInputTimes.script
         val script = """
             import os,sys,time,tty,re,select
             tty.setcbreak(0)
@@ -183,8 +196,7 @@ class TerminalDisplayDeviceTest {
             while os.get_terminal_size(0).columns==173:
                 assert time.monotonic()<deadline
                 time.sleep(.01)
-            sys.stdout.buffer.write(b'z'*1048576+b'\x1b[6n')
-            sys.stdout.buffer.flush()
+            ${output.prependIndent("            ").trimStart()}
             reply=b''
             while len(reply)<64 and not reply.endswith(b'R'):
                 assert select.select([0],[],[],10)[0]
@@ -221,17 +233,21 @@ class TerminalDisplayDeviceTest {
             ActivityScenario.launch<MainActivity>(intent).use { scenario ->
                 check(!runtime.hasLiveChild && !runtime.hasActiveOperation)
                 lateinit var surface: Surface
-                scenario.onActivity { surface = Surface(it) }
+                val keys = if (InstrumentationRegistry.getArguments().getString("terminalInput") == "burst")
+                    TerminalInputTimes() else null
+                scenario.onActivity { surface = Surface(it, keys) }
                 try {
                     val tab = runtime.terminals.create(173,47)
                     try {
                         tab.rename("ui-bench")
-                        prepare(tab)
+                        prepare(tab, keys)
                         tap("终端")
                         tap("ui-bench")
+                        keys?.exercise { mark -> tap("Tab", mark) }
                         withTimeout(30000) { while (tab.info()["state"] == "running") delay(30) }
                         check(tab.info()["exitCode"] == 0)
                         scenario.onActivity { surface.meter.report(owner.current.id) }
+                        keys?.report(owner.current.id)
                     } finally {
                         runtime.terminals.close(tab.id)
                         withTimeout(12000) { while(runtime.localAgentCount != 0) delay(30) }

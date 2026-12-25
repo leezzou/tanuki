@@ -1,11 +1,13 @@
 // 测量使用实际 TerminalPage、StandardMethodCodec 和 xterm。输入均为合成内容。
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/tools/tools.dart';
+import 'package:tanuki_ui/tools/terminal_budget.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
 import 'package:xterm/xterm.dart';
@@ -54,6 +56,7 @@ void main() {
     ChatModel? chat,
     bool local = true,
     String? sshScope,
+    String screen = 'ready\r\n',
   }) async {
     addTearDown(tester.view.reset);
     if (chat == null) {
@@ -84,7 +87,7 @@ void main() {
     await event({
       'type': 'snapshot',
       'info': row,
-      'screen': 'ready\r\n',
+      'screen': screen,
       'writable': true,
     });
     await tester.pump();
@@ -115,6 +118,294 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(methods, null);
     messenger.setMockMethodCallHandler(events, null);
+  });
+
+  for (final ssh in [false, true]) {
+    testWidgets('连续输出与原版 xterm 逐批逐格一致，跨批控制序列保留语义 ssh=$ssh', (tester) async {
+      const screen = 'ready\r\n\x1b[';
+      final widget = await attach(
+        tester,
+        local: !ssh,
+        sshScope: ssh ? 'computer-a' : null,
+        screen: screen,
+      );
+      final actual = widget.terminal;
+      final replies = <String>[];
+      final titles = <String>[];
+      final seen = <String>[];
+      actual.onTitleChange = seen.add;
+      final ref =
+          Terminal(
+              maxLines: 3000,
+              onOutput: replies.add,
+              onTitleChange: titles.add,
+            )
+            ..resize(80, 24)
+            ..write(screen)
+            ..resize(actual.viewWidth, actual.viewHeight);
+      final width = ref.viewWidth;
+      final sample = String.fromCharCodes(List.generate(95, (i) => 32 + i)) * 9;
+      final title = 'project-title' * 64;
+      final blocks = [
+        // 快照中的半条 CSI 从第一批可打印文本接续。
+        '1;34;45m$sample',
+        '$sample!\x1b[7b\x1b[6n',
+        '$sample~',
+        '\x1b[5b\x1b[0m\r',
+        'u' * (width * 18 - 1),
+        'v' * (width * 18),
+        'w' * (width * 18 + 1),
+        '$sample\x1b[?7l\x1b[?25l\x1b[20h',
+        '$sample\r\n$sample\r$sample\n',
+        '\x1b[?7h\x1b[?25h\x1b[20l\x1b[2;8r\x1b[2;1H',
+        '$sample\n$sample\r\n$sample',
+        '\x1b[r\x1b[?1049h',
+        '$sample$sample',
+        '\x1b[?1049l\x1b(',
+        '0$sample',
+        'qz' * 600,
+        '\x1b(B\x1b]2;',
+        title,
+        '\x07\x1b[?1h\x1b[?2004h',
+        'z' * 16383 + '🚀中e\u0301👩‍💻\t\n$sample',
+        '$sample\x1b',
+        '[4;33m$sample',
+        '$sample\x1b[',
+        '0m$sample',
+        '$sample\x1b[6n',
+        '\x1b[4h\x1b[2G\x1b[3@',
+        sample,
+        '\x1b[4l${sample}e',
+        '\u0301中👨',
+        '\u200d💻$sample',
+        // 不自行解释复位指令，行为以当前 xterm 为准。
+        '$sample\x1b',
+        'c$sample\x1b[!p\x1b[0m\x1b[?2004l',
+        sample,
+      ];
+      var observed = 0;
+      actual.addListener(() => observed++);
+      for (var i = 0; i < blocks.length; i++) {
+        final text = blocks[i];
+        ref.write(text);
+        // UTF-16 的代理对在 Android 侧完整分包，不能把高、低位拆进两个平台消息。
+        final split = text.length > 16384 ? 16383 : 0;
+        if (split > 0) await output(text.substring(0, split));
+        await event({
+          'type': 'output',
+          'data': text.substring(split),
+          sequenceKey: i + 1,
+        });
+        await tester.pump(vsync);
+        expect(observed, i + 1);
+        expect(receipts.last.arguments[sequenceKey], i + 1);
+        expect(receipts.length, i + 1);
+        expect(writes.map((e) => e.arguments['data']), replies);
+        expect(seen, titles);
+        expect(actual.isUsingAltBuffer, ref.isUsingAltBuffer);
+        expect(actual.autoWrapMode, ref.autoWrapMode);
+        expect(actual.insertMode, ref.insertMode);
+        expect(actual.cursorVisibleMode, ref.cursorVisibleMode);
+        expect(actual.cursorKeysMode, ref.cursorKeysMode);
+        expect(actual.bracketedPasteMode, ref.bracketedPasteMode);
+        for (final (a, b) in [
+          (actual.mainBuffer, ref.mainBuffer),
+          (actual.altBuffer, ref.altBuffer),
+        ]) {
+          expect(
+            (a.cursorX, a.cursorY, a.height),
+            (b.cursorX, b.cursorY, b.height),
+            reason: '第 $i 批',
+          );
+          for (var row = 0; row < a.height; row++) {
+            final line = a.lines[row];
+            final reference = b.lines[row];
+            if (line.isWrapped != reference.isWrapped ||
+                line.length != reference.length ||
+                !listEquals(line.data, reference.data)) {
+              fail('第 $i 批第 $row 行文字、宽度、样式或折行标记不符');
+            }
+          }
+        }
+      }
+      expect(titles, [title]);
+      expect(replies, hasLength(2));
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('未闭合 OSC 接续 1 MiB 大块文本，结束前不当作屏幕输出', (tester) async {
+    final term = (await attach(tester)).terminal;
+    final before = term.buffer.getText();
+    final titles = <int>[];
+    term.onTitleChange = (s) => titles.add(s.length);
+    term.write('\x1b]2;A');
+    for (var i = 0; i < 32; i++) {
+      term.write('q' * 32768);
+      expect(titles, isEmpty);
+      expect(term.buffer.getText(), before);
+    }
+    term.write('Z\x07');
+    expect(titles, [(1 << 20) + 2]);
+    term.write('x' * 512 + 'END');
+    expect(term.buffer.getText(), contains('END'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('空闲续批额度受耗时、刷新率、条数及文本类型共同限制', () {
+    final budget = TerminalIdleBudget();
+    final page = 'x' * 32768;
+    expect(budget.canQueue, isTrue);
+    expect(budget.extra, isFalse);
+    budget.parsed(1300, plain: true);
+    expect(budget.acceptsExtra(page, 60), isTrue);
+    expect(budget.acceptsExtra(page, 120), isFalse);
+    expect(budget.acceptsExtra('log'.padRight(62) * 400, 60), isTrue);
+    expect(budget.acceptsExtra(('a'.padRight(62) + '\r\n') * 512, 60), isTrue);
+    for (final data in [
+      'small',
+      '$page!',
+      '\n' * 16384,
+      'x' * 16384 + '\x1b[6n',
+      'x' * 16384 + '中文',
+      'x' * 16384 + '\t',
+      'x' * 16384 + '\x07',
+    ]) {
+      expect(budget.acceptsExtra(data, 60), isFalse);
+    }
+    budget.parsed(1400, plain: true);
+    expect(budget.canQueue, isFalse);
+    budget.reset();
+    budget.parsed(5, plain: false);
+    expect(budget.canQueue, isFalse);
+    budget.reset();
+    budget.parsed(120, plain: true);
+    budget.interrupt();
+    expect(budget.canQueue, isFalse);
+    budget.reset();
+    for (int i = 0; i < 3; i++) {
+      expect(budget.canQueue, isTrue);
+      budget.parsed(1, plain: true);
+    }
+    expect(budget.canQueue, isFalse);
+  });
+
+  for (final ssh in [false, true]) {
+    testWidgets('空闲续批保留每批回执和最后 3000 行，不在一帧内无限续传 ssh=$ssh', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final widget = await attach(
+        tester,
+        local: !ssh,
+        sshScope: ssh ? 'computer-a' : null,
+      );
+      final t = widget.terminal;
+      final ref = Terminal(maxLines: 3000)..resize(t.viewWidth, t.viewHeight);
+      final blocks = List.generate(
+        32,
+        (i) => String.fromCharCode(40 + i) * 16384,
+      );
+      for (final chunk in blocks) {
+        ref.write(chunk);
+        ref.write(chunk);
+      }
+      int pumps = 0, maxEarly = 0;
+      final time = Stopwatch()..start();
+      while (receipts.length < blocks.length) {
+        final begin = receipts.length;
+        int early = 0;
+        Future<void> send(int seq) async {
+          final chunk = blocks[seq - 1];
+          await output(chunk);
+          await event({'type': 'output', 'data': chunk, sequenceKey: seq});
+          Timer(Duration.zero, () async {
+            if (receipts.length != seq) return;
+            early++;
+            if (seq < blocks.length) await send(seq + 1);
+          });
+        }
+
+        await send(begin + 1);
+        await tester.pump(vsync);
+        expect(early, lessThanOrEqualTo(3));
+        if (early > maxEarly) maxEarly = early;
+        expect(receipts.length - begin, inInclusiveRange(1, 4));
+        pumps++;
+      }
+      debugPrint(
+        'DOUYA_IDLE ssh=$ssh simulatedFrames=$pumps maxPreFrame=$maxEarly receipts=${receipts.length} hostUs=${time.elapsedMicroseconds}',
+      );
+      expect(
+        receipts.map((e) => e.arguments[sequenceKey]),
+        List.generate(32, (i) => i + 1),
+      );
+      expect(writes, isEmpty);
+      expect(t.lines.length, 3000);
+      expect(t.buffer.getText() == ref.buffer.getText(), isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('空闲续批时触摸、选择文字、键盘与控制序列都能阻止下一次提前解析', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final widget = await attach(tester);
+    final t = widget.terminal;
+    final controller = widget.controller!;
+    final block = 'x' * 16384;
+    Future<void> pair({String? mixed, void Function()? between}) async {
+      final start = receipts.length;
+      await output(block);
+      await event({'type': 'output', 'data': block, sequenceKey: start + 1});
+      int? before;
+      Timer(Duration.zero, () async {
+        if (receipts.length != start + 1) return;
+        between?.call();
+        await output(block);
+        await event({
+          'type': 'output',
+          'data': mixed ?? block,
+          sequenceKey: start + 2,
+        });
+        Timer(Duration.zero, () => before = receipts.length);
+      });
+      await tester.pump(vsync);
+      expect(before, start + 1);
+      expect(receipts.length, start + 2);
+    }
+
+    await pair(mixed: block.substring(4) + '\x1b[6n');
+    expect(writes.single.arguments['typed'], isFalse);
+    final drag = await tester.startGesture(tester.getCenter(view));
+    await tester.pump(vsync);
+    await pair();
+    await drag.cancel();
+    await tester.pump(vsync);
+    controller.setSelection(
+      t.buffer.createAnchor(1, 1800),
+      t.buffer.createAnchor(5, 1800),
+    );
+    await pair();
+    expect(controller.selection, isNotNull);
+    controller.clearSelection();
+    final scroll = widget.scrollController!;
+    final height = tester
+        .state<TerminalViewState>(view)
+        .renderTerminal
+        .lineHeight;
+    late BufferLine at;
+    await pair(
+      between: () {
+        at = t.lines[1600];
+        scroll.jumpTo(height * 1600 + 3);
+      },
+    );
+    expect(at.attached, isTrue);
+    expect(scroll.offset, closeTo(height * at.index + 3, .01));
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump(vsync);
+    await pair(between: () => t.textInput('z'));
+    expect(writes.last.arguments['data'], 'z');
+    expect(writes.last.arguments['typed'], isTrue);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('1 MiB 连续输出按帧解析，保留末尾和每段查询应答', (tester) async {
@@ -223,6 +514,14 @@ void main() {
     scroll.jumpTo(1100 * height + 3);
     await tester.pump();
     final old = lines[1100];
+    final buffer = widget.terminal.buffer;
+    final controller = widget.controller!;
+    controller.setSelection(
+      buffer.createAnchor(0, 1100),
+      buffer.createAnchor(6, 1100),
+    );
+    final selected = buffer.getText(controller.selection!);
+    expect(selected, isNotEmpty);
     await output('more\r\n' * 175);
     await tester.pump(vsync);
     final index = scroll.offset ~/ height;
@@ -231,6 +530,8 @@ void main() {
     );
     expect(old.attached, isTrue);
     expect(lines[index], same(old));
+    expect(buffer.getText(controller.selection!), selected);
+    controller.clearSelection();
     expect(scroll.offset, closeTo(old.index * height + 3, .01));
     await output('expired\r\n' * 990);
     await tester.pump(vsync);
@@ -729,7 +1030,8 @@ void main() {
     for (int i = 0; i <= 24; i++) {
       final step = i <= 12 ? i : 24 - i;
       chat.keyboardPixels.value = 27 * step;
-      await output('$i\r\n' * 80);
+      // 每批足够长，覆盖普通日志在连续布局期间的整行填充。
+      await output('frame-$i\r\n' * 80);
       await tester.pump(vsync);
       heights.add(tester.getSize(view).height);
       expect(tester.state(view), same(original));
@@ -742,6 +1044,7 @@ void main() {
     debugPrint(
       'DOUYA_TERMINAL keyboardFrames=${heights.length} resize=${sizes.length} focus=${focus.hasFocus} extentAfter=${widget.scrollController!.position.extentAfter}',
     );
+    expect(terminal.buffer.getText(), contains('frame-24'));
     expect(heights.sublist(0, 12), heights.reversed.take(12).toList());
     for (int i = 1; i <= 12; i++)
       expect(heights[i], lessThanOrEqualTo(heights[i - 1] + .01));

@@ -400,7 +400,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             DshVersions.reinstallVersion(paths.engines,meta),
             installedNodeVersion() == null && hasComponentFiles(paths.node),
             installedNodeVersion() != null && !npmLauncherReady(paths.node))
-        if(!changes.recoveryPending && meta.optBoolean("ready") && inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
+        if(!changes.recoveryPending && !manager.state.value.update.protectsData && meta.optBoolean("ready") && inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
             (meta.optString("ubuntu")!=inventory.ubuntuVersion || meta.optString("node")!=inventory.nodeVersion)) {
             paths.atomic("installed.json",meta.put("ubuntu",inventory.ubuntuVersion).put("node",inventory.nodeVersion).toString())
         }
@@ -758,7 +758,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     /** 更新检查/安装等会写版本元数据的流程；切换或卸载期间必须拒绝。 */
     private fun updateBusy():Boolean = manager.state.value.update in setOf(
         UpdateState.CHECKING,UpdateState.STAGING,UpdateState.TESTING,UpdateState.WAITING,
-        UpdateState.BACKUP,UpdateState.SWITCHING,UpdateState.RESTORING,UpdateState.RESTORED_PENDING_CHECK)
+        UpdateState.BACKUP,UpdateState.SWITCHING,UpdateState.RESTORING,UpdateState.RESTORED_PENDING_CHECK,UpdateState.RECOVERY_REQUIRED)
 
     /**
      * 卸载非当前 DSH 程序版本。先校验当前/运行/更新占用，再走“改名隔离 → 提交日志 → 删除”的两阶段事务；
@@ -804,7 +804,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
      */
     fun switchDsh(version: String?) = manager.launchExclusive("component-switch-dsh", FailureRetry("DSH_SWITCH", version)) {
         recover()
-        check(manager.state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复，再切换已安装版本" }
+        check(!manager.state.value.update.protectsData) { "请先处理上次更新恢复，再切换已安装版本" }
         check(manager.versionGate.tryEnter()) { DshVersionGate.BUSY_MESSAGE }
         try {
             val target=version?.trim().orEmpty()

@@ -354,6 +354,25 @@ class _ConversationState extends State<Conversation> {
         !chat.has('cli') &&
         !_computerSession(chat);
     final problem = starting ? '' : chat.text('error');
+    final session = chat.id;
+    final scope = chat.text('agentScope');
+    bool needsSelection() =>
+        chat.has('cliReselect') &&
+        chat.has('cli') &&
+        !chat.has('live') &&
+        !chat.has('loading') &&
+        !_computerSession(chat) &&
+        !chat.canRecover;
+    void reselect() {
+      if (context.mounted &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          session == chat.id &&
+          scope == chat.text('agentScope') &&
+          needsSelection()) {
+        widget.open('agents');
+      }
+    }
+
     final contextMarker = chat.text('contextMarker');
     final canRestart =
         chat.effortMarker.isNotEmpty && contextMarker == chat.effortMarker;
@@ -516,7 +535,13 @@ class _ConversationState extends State<Conversation> {
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                if (canRestart)
+                if (failed && needsSelection())
+                  FilledButton.icon(
+                    onPressed: reselect,
+                    icon: const Icon(Icons.swap_horiz_rounded),
+                    label: const Text('重新选择助手'),
+                  )
+                else if (canRestart)
                   FilledButton.icon(
                     onPressed: restart,
                     icon: const Icon(Icons.add_rounded),
@@ -708,6 +733,12 @@ class _ConversationState extends State<Conversation> {
                         message: problem,
                         label: '查看权限',
                         onTap: _trustGemini,
+                      )
+                    else if (needsSelection())
+                      _Notice(
+                        message: problem,
+                        label: '重新选择助手',
+                        onTap: reselect,
                       )
                     else if (canRestart)
                       _Notice(message: problem, label: '新建对话', onTap: restart)

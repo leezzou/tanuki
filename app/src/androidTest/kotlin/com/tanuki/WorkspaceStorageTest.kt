@@ -24,22 +24,32 @@ import java.util.concurrent.TimeUnit
 /** Real filesystem/native-process tests in disposable fixtures. No user DSH, keys or model requests. */
 class WorkspaceStorageTest {
     private class FixtureContext(base: Context, private val directory: File) : ContextWrapper(base) {
+        val temporaryPreferences = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        override fun getApplicationContext(): Context = this
         override fun getFilesDir() = directory
         override fun getCacheDir() = File(directory, "cache").apply { mkdirs() }
+        override fun getNoBackupFilesDir() = File(directory, "no-backup").apply { mkdirs() }
+        override fun getSharedPreferences(name: String, mode: Int) =
+            super.getSharedPreferences(("${directory.name}-$name").also { temporaryPreferences.add(it) }, mode)
     }
     private class Fixture(val context: Context, val directory: File) {
         val wrapped = FixtureContext(context, directory)
         val paths = Paths(wrapped)
         val storage = WorkspaceStorage(paths)
         var manager: RuntimeManager? = null
-        fun runtime(): RuntimeManager = RuntimeManager(wrapped).also { manager = it }
+        fun runtime(background: Boolean = false): RuntimeManager =
+            RuntimeManager(wrapped, backgroundRecovery = background).also { manager = it }
     }
     private suspend fun fixture(block: suspend Fixture.() -> Unit) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "workspace-fixture-").toFile()
         val test = Fixture(context, directory)
         try { test.block() }
-        finally { test.manager?.scope?.cancel(); RuntimeManager.deleteTree(directory) }
+        finally {
+            test.manager?.scope?.cancel()
+            test.wrapped.temporaryPreferences.forEach { context.deleteSharedPreferences(it) }
+            RuntimeManager.deleteTree(directory)
+        }
     }
     private fun allocate(file: File, bytes: Long) {
         RandomAccessFile(file, "rw").use { Os.posix_fallocate(it.fd, 0, bytes) }
@@ -159,6 +169,42 @@ class WorkspaceStorageTest {
             Files.createSymbolicLink(paths.workspaces.toPath(), outside.toPath())
             failure { corrupt.requireCanStart() }.also { assertTrue(it.message.orEmpty().contains("重定向")) }
             assertEquals("outside-kept", keep.readText())
+        }
+    }
+
+    @Test fun initializationFinishesInterruptedImportBeforeOpeningTheRuntime(): Unit = runBlocking {
+        for (background in listOf(true, false)) fixture {
+            val stage = File(paths.workspaces, ".import-${java.util.UUID.randomUUID()}").apply { mkdirs() }
+            File(stage, "unfinished").writeText("partial")
+            val keep = File(paths.workspaces, "committed").apply { writeText("kept") }
+            paths.atomic("workspace-import.json", """{"schema":1,"stage":"${stage.name}"}""")
+            val manager = runtime(background)
+            assertTrue(withTimeout(10_000) { manager.awaitInitialized() })
+            assertFalse(manager.hasActiveOperation)
+            assertFalse(stage.exists())
+            assertNull(paths.read("workspace-import.json"))
+            assertTrue(manager.workspaceStorage.state.value.complete)
+            assertEquals("kept", keep.readText())
+            assertTrue(manager.mutation.tryLock())
+            try {
+                assertTrue(manager.awaitInitialized())
+                assertTrue(manager.hasActiveOperation)
+            } finally { manager.mutation.unlock() }
+        }
+    }
+
+    @Test fun corruptImportStillBlocksAdmissionAndKeepsProjects(): Unit = runBlocking {
+        fixture {
+            val keep = File(paths.workspaces, "committed").apply { writeText("kept") }
+            paths.atomic("workspace-import.json", """{"schema":1,"stage":"committed"}""")
+            val manager = runtime(background = true)
+            assertTrue(withTimeout(10_000) { manager.awaitInitialized() })
+            assertFalse(manager.hasActiveOperation)
+            assertTrue(manager.state.value.events.any { it.contains("项目导入恢复需要处理") })
+            val problem = failure { manager.workspaceStorage.requireCanStart() }
+            assertTrue(problem.message.orEmpty().contains("未完成导入记录无效"))
+            assertNotNull(paths.read("workspace-import.json"))
+            assertEquals("kept", keep.readText())
         }
     }
 

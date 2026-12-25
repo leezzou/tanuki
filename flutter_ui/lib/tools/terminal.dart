@@ -25,7 +25,7 @@ class _TerminalScreen extends Terminal {
   void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
     // 转义序列的尺寸请求没有像素信息，必须与前后控制字符按原顺序处理。
     if (pixelWidth == null || pixelHeight == null) {
-      super.resize(width, height, pixelWidth, pixelHeight);
+      _resizeScreen(width, height, pixelWidth, pixelHeight);
       return;
     }
     final size = (width.clamp(2, 500), height.clamp(1, 200));
@@ -46,6 +46,19 @@ class _TerminalScreen extends Terminal {
   }
 
   void resizeViewport(int width, int height, int pixelWidth, int pixelHeight) {
+    _resizeScreen(width, height, pixelWidth, pixelHeight);
+  }
+
+  void _resizeScreen(int width, int height, int? pixelWidth, int? pixelHeight) {
+    // xterm 4.0.0 在主屏换列时用旧的环形起点写入重排结果，再把起点设为零。
+    // 历史滚满或清除滚动区后这会错行，变宽时甚至留下空槽。只在真正换列前，
+    // 按逻辑顺序重新挂接原行（最多 3000 个引用），不复制文字或替换选区锚点。
+    if (reflowEnabled && width != viewWidth) {
+      final lines = mainBuffer.lines;
+      final ordered = lines.toList();
+      lines.clear();
+      lines.pushAll(ordered);
+    }
     super.resize(width, height, pixelWidth, pixelHeight);
   }
 
@@ -116,6 +129,7 @@ class _TerminalPaneState extends State<_TerminalPane>
   bool requestOnFocus = false;
   ({int pointer, Offset origin})? tap;
   Timer? tapLimit;
+  final _touches = <int>{};
 
   void cancelTap() {
     tapLimit?.cancel();
@@ -168,6 +182,8 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   // xterm 4 的内部识别器消费点击。旁听短按不会抢走滚动、双击选词和长按选区。
   void trackTap(PointerDownEvent event) {
+    _touches.add(event.pointer);
+    emulator?._idle.interrupt();
     if (!writable ||
         tap != null ||
         controller.selection != null ||
@@ -186,6 +202,7 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   void releaseTap(PointerUpEvent event) {
+    _touches.remove(event.pointer);
     final start = tap;
     cancelTap();
     if (start == null ||
@@ -543,7 +560,22 @@ class _TerminalPaneState extends State<_TerminalPane>
               rows,
               value['screen'] as String,
             );
-            if (widget.local || ssh) newTerminal.history = scroll;
+            if (widget.local || ssh) {
+              newTerminal.history = scroll;
+              newTerminal.allowExtra = () =>
+                  mounted &&
+                  emulator == newTerminal &&
+                  ticket != null &&
+                  writable &&
+                  !connecting &&
+                  !busy &&
+                  !askingExit &&
+                  !requestOnFocus &&
+                  !choosing &&
+                  _touches.isEmpty &&
+                  controller.selection == null &&
+                  HardwareKeyboard.instance.logicalKeysPressed.isEmpty;
+            }
             newTerminal.modifierChanged = () {
               if (mounted && emulator == newTerminal) setState(() {});
             };
@@ -1014,7 +1046,10 @@ class _TerminalPaneState extends State<_TerminalPane>
                             child: Listener(
                               onPointerDown: trackTap,
                               onPointerMove: moveTap,
-                              onPointerCancel: (_) => cancelTap(),
+                              onPointerCancel: (event) {
+                                _touches.remove(event.pointer);
+                                cancelTap();
+                              },
                               onPointerUp: releaseTap,
                               child: TerminalView(
                                 emulator!,

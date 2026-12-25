@@ -7,6 +7,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+/** 只有授权方可以执行实际投递。主会话与可续聊子会话分别核对，未授权的输入留在弹窗。 */
+internal typealias TeamPromptGrant = suspend (String, String?, suspend () -> Unit) -> Boolean
+internal class TeamPromptDenied(val child: Boolean) : IllegalStateException()
+
 /** 仅开放本页实际使用的官方方法。参数来源为受信任的 Flutter 页面，不接受任意 RPC 名称。 */
 internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) {
     private fun agent(session: String) = JSONObject().put("agentId", session)
@@ -118,8 +122,11 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
         require(DshComposerProtocol.validSessionId(child) && child != session)
         val current = projections(session)
         check(current.optString("kind") == "sequenced")
-        val catalog = current.getJSONObject("values").optJSONArray("subagentCatalog").objects()
-        check(catalog.any { it.optString("id") == child && it.optString("mode") == "continuable" }) {
+        val values = current.getJSONObject("values")
+        check(!current.has("sessionId") || current.opt("sessionId") == session)
+        check(!values.has("sessionId") || values.opt("sessionId") == session)
+        val catalog = values.optJSONArray("subagentCatalog").objects()
+        check(catalog.singleOrNull { it.opt("id") == child }?.opt("mode") == "continuable") {
             "当前会话没有这个可继续对话的子代理"
         }
         return JSONObject().put("childSessionId", child)
@@ -131,20 +138,25 @@ internal class ToolsApi(private val call: suspend (String, JSONObject) -> Any?) 
     }
 
     /** 只有主会话的真实 inbox 接受请求才返回；是否新建成员由官方 Agent 工具与用户审批决定。 */
-    suspend fun prompt(session: String, child: String?, delivery: String, text: String) {
+    suspend fun prompt(session: String, child: String?, delivery: String, text: String, grant: TeamPromptGrant) {
         require(delivery in setOf("queue", "steer") && text.isNotBlank() && text.length <= 16000)
         val requestId = UUID.randomUUID().toString()
         val part = DshOutgoingPart.Text(text)
-        if (child == null) {
-            val args = DshComposerProtocol.promptArgs(requestId, session, delivery, listOf(part), null)
-            val receipt = call("session/prompt", args) as JSONObject
-            check(receipt.optBoolean("accepted"))
-        } else {
-            val request = childTarget(session, child).put("delivery", delivery)
-                .put("requestId", requestId).put("content", JSONArray().put(part.toJson()))
-            val receipt = call("subagents/prompt", JSONObject().put("request", request)) as JSONObject
-            check(receipt.getString("messageId").isNotBlank())
+        // 先校验父子归属，避免向与本页无关的会话查询模型。最终写入仍受主机与页面身份检查。
+        val target = child?.let { childTarget(session, it) }
+        val accepted = grant(session, child) {
+            if (target == null) {
+                val args = DshComposerProtocol.promptArgs(requestId, session, delivery, listOf(part), null)
+                val receipt = call("session/prompt", args) as JSONObject
+                check(receipt.optBoolean("accepted"))
+            } else {
+                val request = target.put("delivery", delivery)
+                    .put("requestId", requestId).put("content", JSONArray().put(part.toJson()))
+                val receipt = call("subagents/prompt", JSONObject().put("request", request)) as JSONObject
+                check(receipt.getString("messageId").isNotBlank())
+            }
         }
+        if (!accepted) throw TeamPromptDenied(child != null)
     }
 }
 

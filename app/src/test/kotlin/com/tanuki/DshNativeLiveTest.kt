@@ -94,6 +94,34 @@ class DshNativeLiveTest {
         }
     }
 
+    @Test fun phoneFailureRequiresTheLivePhoneEndpointAndTheSameSession() = runBlocking {
+        TestServer { connectResponse() }.use { server ->
+            val sessions = mutableListOf<String>()
+            val remote = DshEndpoint(server.origin, "${server.origin}/?token=synthetic")
+            val local = remote.copy(accountIssue = { session -> sessions.add(session); "403R-D" })
+            suspend fun collect(initial: DshEndpoint, next: DshEndpoint?): List<DshLiveEvent.Failure> {
+                var active: DshEndpoint? = initial
+                val socket = ScriptedMuxSocket { current, endpoint, stream ->
+                    if (endpoint == DshMuxProtocol.EVENTS_ENDPOINT) {
+                        active = next
+                        for (id in listOf("other", "s1")) {
+                            current.emit(item(stream, JSONObject().put("type", "emit")
+                                .put("event", "api-session/error")
+                                .put("args", JSONArray().put(id).put("本机账号请求未完成"))))
+                        }
+                    } else current.finish()
+                }
+                val client = DshNativeClient(socketFactory = { socket }, endpointProvider = { active })
+                return client.live("s1").toList().filterIsInstance<DshLiveEvent.Failure>()
+            }
+            assertTrue("DeepSeek" in collect(local, local).single().message)
+            assertTrue("未完成" in collect(remote, remote).single().message)
+            assertTrue(collect(local, remote).isEmpty())
+            assertTrue(collect(local, null).isEmpty())
+            assertEquals(listOf("s1"), sessions)
+        }
+    }
+
     @Test fun liveStreamsOfficialSnapshotAssistantTextAndForwardsApproval() = runBlocking {
         TestServer { request ->
             when {

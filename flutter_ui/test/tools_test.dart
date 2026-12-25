@@ -48,6 +48,36 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('团队投递未获模型授权时保留原草稿且不自动重试', (tester) async {
+    var prompts = 0;
+    const reason = '无法确认计费渠道，请回到主对话重新选择模型。';
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'team') {
+        return {'members': [], 'tasks': [], 'teamEnabled': true};
+      }
+      if (call.method == 'prompt') {
+        prompts++;
+        throw PlatformException(code: 'tools', message: reason);
+      }
+      return null;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TeamPage(sessionId: 's1', onSession: (_) {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('委派任务'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '这条任务保留在原处');
+    await tester.tap(find.text('发送'));
+    await tester.pumpAndSettle();
+    expect(find.text(reason), findsOneWidget);
+    expect(find.text('这条任务保留在原处'), findsOneWidget);
+    expect(find.text('发送'), findsOneWidget);
+    expect(prompts, 1);
+  });
+
   testWidgets('团队模式由主机确认，取消无写入，失败刷新而不重发', (tester) async {
     final calls = <MethodCall>[];
     bool enabled = false;

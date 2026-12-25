@@ -32,6 +32,7 @@ void main() {
     bool foreignAuthorization = false,
     bool switchToCli = false,
     bool signedIn = false,
+    bool reviewDsh = false,
     bool independent = false,
     bool agy = false,
     bool emptyDeepSeek = false,
@@ -122,6 +123,11 @@ void main() {
               if (signedIn)
                 {
                   'id': 'account-deepseek-account',
+                  if (reviewDsh) ...{
+                    'agents': ['CODEX', 'QWEN'],
+                    'reviewDsh': ['CODEX'],
+                    'revision': 'restored-login',
+                  },
                   'provider': 'deepseek-account',
                   'account': true,
                   'signedIn': true,
@@ -1066,6 +1072,27 @@ void main() {
       'revision': 'local-revision',
       'model': 'ds-coding',
       'scope': 'phone',
+    });
+  });
+
+  testWidgets('恢复后仅待确认的助手显示重选，直接点原渠道也会提交新版本', (tester) async {
+    await mount(tester, {'id': ''}, signedIn: true, reviewDsh: true);
+    await tap(tester, account);
+    await tap(tester, '按 Agent');
+    expect(find.text('恢复后请重选'), findsOneWidget);
+    expect(writes, isEmpty);
+    await tap(tester, 'Codex');
+    expect(find.text('恢复 CLI 自带设置'), findsOneWidget);
+    expect(writes, isEmpty);
+    await tester.tap(find.text('DeepSeek 账号').last);
+    await tester.pumpAndSettle();
+    expect(writes.single, {
+      'id': '',
+      'scope': 'phone',
+      'profileId': 'account-deepseek-account',
+      'revision': 'restored-login',
+      'program': 'CODEX',
+      'model': 'deepseek-fixture',
     });
   });
 

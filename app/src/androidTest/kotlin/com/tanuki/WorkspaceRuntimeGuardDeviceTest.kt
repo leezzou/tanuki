@@ -55,6 +55,9 @@ class WorkspaceRuntimeGuardDeviceTest {
             fun metadata(version: String) = JSONObject().put("ready", true).put("dsh", version)
                 .put("node", "synthetic-node").put("ubuntu", "synthetic-ubuntu").toString()
             File(paths.engines, "1.0.0/.installed").apply { check(parentFile!!.mkdirs()); writeText("合成程序") }
+            File(paths.engines, "1.0.0/node_modules/@deepseek-ai/dsh/lib/bin.js").apply {
+                check(parentFile!!.mkdirs()); writeText("合成入口")
+            }
             paths.atomic("installed.json", metadata("1.0.0"))
             val data = File(paths.home, "fixture.txt").apply { writeText("快照内容") }
             changes.withDataFiles { DataSnapshots.create(paths) }

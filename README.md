@@ -4,13 +4,13 @@
 
 打开豆芽就能登录账号或添加 API Key。准备本机环境后，选择安装一个或多个 Agent，也可以稍后再选。点左上角可切换对话，打开文件管理器或浏览器。右上角「⋯ → 会话详情」可以看执行轨迹、文件改动和进度。
 
-想用 DeepSeek 模型搭配 Codex，在「登录 / API Key」里登录 DeepSeek 或添加 API Key，安装并选用 Codex，再选 DeepSeek 渠道和模型。无需安装 DSH 或登录 ChatGPT。按渠道可以选择多个模型、独立开关和设置可见范围，按 Agent 可以分配默认模型。
+想用 DeepSeek 模型搭配 Codex，在「登录 / API Key」里登录 DeepSeek 或添加 API Key，安装并选用 Codex，点输入框下方的模型名，选择 DeepSeek 渠道和模型。无需安装 DSH 或登录 ChatGPT。按渠道可以选择多个模型、独立开关和设置可见范围，按 Agent 可以分配默认模型。
 
 打开「工作台 → 交互式终端」就能用 Bash，不必先装 Agent。点「设置 → 运行环境」可以检测性能、切换运行方式、查看占用和映射项目。安装 DSH 后，可选打开豆芽时启动它。设置中可管理账号、安装 Agent、配置 MCP 和技能，有应用更新时会显示红点。
 
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。本机可从项目导入 Python、Node.js 或 Shell 脚本。
 
-点「[连接电脑](docs/REMOTE-HOST.md)」，粘贴 SSH 登录命令或扫码。连上就能打开电脑终端，电脑不必安装 DSH。连接 DSH Go 电脑版后可直接选用电脑上的 Codex、Claude Code 或 DSH。
+点「[连接电脑](docs/REMOTE-HOST.md)」，扫码或粘贴 SSH 登录命令。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。连上就能打开电脑终端，电脑不必安装 DSH。连接 DSH Go 电脑版后可直接选用电脑上的 Codex、Claude Code 或 DSH。
 
 下载 Android ARM64 开发签名预发布版，请前往 [Releases](https://github.com/leezzou/tanuki/releases)。
 

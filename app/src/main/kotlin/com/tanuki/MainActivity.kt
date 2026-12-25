@@ -49,6 +49,7 @@ import com.tanuki.ui.DshComposerController
 import com.tanuki.ui.DshComposerSendRecorder
 import com.tanuki.ui.DshNativeController
 import com.tanuki.chat.AgentPool
+import com.tanuki.chat.PlanPort
 import com.tanuki.chat.WorkspaceHub
 import com.tanuki.chat.ChatSurface
 import com.tanuki.chat.rememberWorkbenchEngine
@@ -375,14 +376,20 @@ class MainActivity : ComponentActivity() {
                 val launchUrl = manager.authenticatedUrl
                 // 绑定本次连接，避免在切换主机后把旧会话的回调发送到新端点。
                 val nativeEndpointProvider: () -> DshEndpoint? = remember(
-                    endpointReady, origin, launchUrl, s.remote.cookieScope, connectionId
+                    endpointReady, origin, launchUrl, s.remote.cookieScope, connectionId, s.remote.usingPhone
                 ) {
                     val scope = s.remote.cookieScope
-                    val fixed = if (endpointReady && origin != null && launchUrl != null) DshEndpoint(origin, launchUrl) else null
+                    val phone = s.remote.usingPhone
+                    val fixed = if (endpointReady && origin != null && launchUrl != null) {
+                        DshEndpoint(origin, launchUrl, if (phone) PlanPort::consumeIssue else null)
+                    } else null
                     val provider = {
                         fixed?.takeIf {
+                            val live = manager.state.value
                             manager.cookieReady() && manager.origin == it.origin && manager.authenticatedUrl == it.launchUrl &&
-                                manager.state.value.remote.let { remote -> remote.cookieScope == scope && remote.agentConnectionId == connectionId }
+                                live.remote.cookieScope == scope && live.remote.agentConnectionId == connectionId &&
+                                live.remote.usingPhone == phone &&
+                                (!phone || live.service == ServiceState.RUNNING && live.recovery.mode == RecoveryMode.NORMAL)
                         }
                     }
                     provider
@@ -625,6 +632,7 @@ class MainActivity : ComponentActivity() {
                         refreshWorkspaceStorage=manager::refreshWorkspaceStorage,
                         saveWorkspaceCapacity={limit -> withContext(Dispatchers.IO) { manager.configureWorkspaceCapacity(limit) }},
                         reinstallDsh = { release -> selected=release;confirmation="DSH_REINSTALL" },
+                        repairDshProgram = { release -> selected=release;confirmation="DSH_REPAIR_PROGRAM" },
                         uninstallDsh = { release -> selected=release;confirmation="DSH_UNINSTALL" },
                         cacheDsh = { release -> selected=release;confirmation="DSH_STAGE" },
                         loadInstalledDsh = { manager.components.installedDshDetails() },
@@ -705,7 +713,7 @@ class MainActivity : ComponentActivity() {
                                 checkedPreparation(s, components, tools, baseStatus).name) +
                                 ("npmMissing" to (connectionId == null && components.npmMissing)) +
                                 ("baseReady" to (s.remote.usingPhone && baseStatus == BaseStatus.VERIFIED &&
-                                    s.update != UpdateState.RECOVERY_REQUIRED && components.developmentReady &&
+                                    !s.update.protectsData && components.developmentReady &&
                                     s.environment == EnvironmentState.READY && tools.passed && tools.ubuntuMarker.startsWith("${components.ubuntuVersion} "))) +
                                 ("deviceAbi" to onboardingPresentation.device.primaryAbi) +
                                 ("deviceMemory" to onboardingPresentation.device.totalMemoryBytes) +
@@ -904,6 +912,7 @@ class MainActivity : ComponentActivity() {
                                     "DSH_SWITCH" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
                                     "DSH_REINSTALL" -> selected?.let { updates.install(it,true) }
                                     "DSH_STAGE" -> selected?.let(updates::stage)
+                                    "DSH_REPAIR_PROGRAM" -> selected?.let(updates::repairProgram)
                                     "RESTART" -> lifecycleScope.launch {
                                         try { manager.stop(); action("START") }
                                         catch (cancelled: CancellationException) { throw cancelled }
@@ -975,6 +984,7 @@ class MainActivity : ComponentActivity() {
         "DSH_SWITCH" -> "切换已安装 DSH 版本"
         "DSH_REINSTALL" -> "重新安装当前 DSH"
         "DSH_STAGE" -> "安装 DSH 备用程序"
+        "DSH_REPAIR_PROGRAM" -> "仅修复同版程序"
         "UBUNTU_INSTALL" -> "安装精简 Ubuntu"
         "UBUNTU_REINSTALL" -> "重新安装 Ubuntu"
         "UBUNTU_UNINSTALL" -> "卸载 Ubuntu 镜像"
@@ -1000,15 +1010,16 @@ class MainActivity : ComponentActivity() {
         "NODE_UNINSTALL" -> "只移除 Node.js 与 pnpm 工具层，保留 Ubuntu、DSH 程序、配置、会话与项目。重新安装 Node.js 后才能再次运行 DSH。请先停止服务。"
         "DSH_UNINSTALL" -> "卸载 DSH ${targetVersion ?: release?.version ?: ""} 的备用程序目录，保留配置、会话、插件、Skill、项目、数据快照和其他已安装版本。当前使用版本不能卸载；卸载失败会回滚并保留原程序。请先停止服务。"
         "DSH_SWITCH" -> "切换到已安装 DSH ${targetVersion ?: "所选版本"}；执行兼容性检查并保留切换前快照。请先停止服务。"
-        "DSH_STAGE" -> "下载并安装官方 DSH ${release?.version ?: "所选版本"} 程序，使用隔离目录检查启动；不打开正式会话，不更改当前版本或数据。较旧版本可先安装为备用，再恢复匹配的数据快照。请先停止服务。"
+        "DSH_STAGE" -> "在隔离目录检查官方 DSH ${release?.version ?: "所选版本"}，同版入口缺失时会修复程序。当前版本和会话保持原样。"
+        "DSH_REPAIR_PROGRAM" -> "仅下载并替换 DSH ${release?.version ?: ""} 程序。保留恢复进度和用户数据，完成后仍须启动检查。"
         "DSH_REINSTALL" -> "先下载并检查 DSH ${release?.version ?: ""}，通过后替换程序并启动验证。保留配置、会话、插件和项目。请先停止服务。"
         "EXPORT" -> "导出工作区文件，默认排除常见凭据文件。运行中可以导出；发现文件在读取期间变化时会提示重试。整个工作区不是同一时刻的快照，仍需检查源文件中的敏感内容。"
         "CACHE" -> "只删除下载压缩包和未完成下载，不删除环境或项目。"
         "RECOVERY_TRIAL" -> "将停止当前服务并通过你的插件与配置启动正常模式；2 分钟内再次失败会自动回到安全模式。不会删除项目、会话、程序或配置。"
         "RECOVERY_SAFE" -> "将退出正常模式试用并重新用最小救援配置启动；不加载你的插件与配置，项目、会话、程序和配置均保留。"
         "UPDATE" -> "安装官方 DSH ${release?.version ?: "所选版本"}，先进行候选启动检查、备份，再切换。请先停止服务。检查不使用正式模型凭据，正式服务保留官方调度设置。"
-        "BACKUP" -> "请先停止服务。快照包含私有凭据与会话，仅保存在 App 内；卸载会丢失，不能作为跨设备备份。"
-        "RESTORE" -> "请先停止服务。恢复会覆盖快照之后的会话与配置；项目代码不回滚。"
+        "BACKUP" -> "请先停止本机任务。快照保存在应用内，包含 Linux 主目录、CLI 安装与登录信息及 DSH 数据。手机独立账号、CLI 对话列表、项目和基础环境不在快照内。"
+        "RESTORE" -> "将覆盖本机 Linux 主目录、CLI 安装与登录信息及 DSH 数据。手机独立账号、CLI 对话列表、项目和基础环境保留。请先停止本机任务。"
         "RESUME_UPDATE" -> "检查当前已切换版本并保留现有数据与官方调度设置。失败时保留恢复入口，不自动回滚项目。"
         "SLIM" -> "启用后续安装的精简策略并清理 apt 下载缓存，保留已安装工具、版权文件、会话和项目。请先停止 DSH。"
         else -> "可能中断正在运行的任务。无法可靠判断所有 Agent 子任务状态，停止后不会自动重放操作。"

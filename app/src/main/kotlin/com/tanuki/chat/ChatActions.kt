@@ -19,7 +19,7 @@ internal fun requestedCliLaunch(call: MethodCall, remote: Boolean, scope: String
     val profileFields = listOf("profileId", "revision", "model")
     val personal = call.hasArgument("useDefault")
     if (remote) {
-        if (personal || call.hasArgument("scope") || profileFields.any(call::hasArgument)) throw CliSelectionChanged()
+        if (personal || call.hasArgument("scope") || call.hasArgument("startBoundDsh") || profileFields.any(call::hasArgument)) throw CliSelectionChanged()
         return null
     }
     fun value(key: String) = call.argument<Any>(key) as? String
@@ -202,8 +202,16 @@ internal class ChatActions(
         fun launchCli(program: AgentProgram, member: Boolean) {
             val selection = requestedCliLaunch(call, agents.remote, agents.scopeId)
             val personal = selection?.takeIf { it.pick == null }
-            if (member) agents.addMember(program, selection?.pick, personal, customRevision())
-            else agents.start(program, choice = selection?.pick, confirmed = personal, customRevision = customRevision())
+            val permission = if (call.hasArgument("startBoundDsh")) {
+                val generation = (call.argument<Any>("startBoundDsh") as? String)?.toLongOrNull()
+                val picked = selection?.pick
+                if (generation == null || generation < 0 || picked == null || picked.id != "account-${ChannelAccess.DEEPSEEK}")
+                    throw CliSelectionChanged()
+                DshStartPermission(program, picked, generation)
+            } else null
+            if (member) agents.addMember(program, selection?.pick, personal, customRevision(), permission)
+            else agents.start(program, choice = selection?.pick, confirmed = personal,
+                customRevision = customRevision(), permission = permission)
         }
         val s = dsh.state.value
         val agent = agents.current
@@ -291,8 +299,11 @@ internal class ChatActions(
                 }
             }
             "create" -> if (agent != null) {
-                agents.startIndependent(agent)
-            } else if (online) dsh.createSession() else start()
+                agents.startIndependent(agent, if (call.hasArgument("review")) str("review") else null)
+            } else {
+                if (call.hasArgument("review")) throw CliSelectionChanged()
+                if (online) dsh.createSession() else start()
+            }
             "rename" -> {
                 val target = str("target")
                 val title = str("title").trim()

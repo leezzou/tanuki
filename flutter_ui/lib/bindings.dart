@@ -287,9 +287,12 @@ class _AgentBindings extends StatelessWidget {
 
   Widget _row(BuildContext context, String id, String name) {
     final theme = Theme.of(context);
-    final profile = _options(
+    final previous = _options(
       id,
     ).where((p) => (p['agents'] as List?)?.contains(id) ?? false).firstOrNull;
+    // 保留旧分配的解除入口，但重选同一渠道也须把当前版本提交给宿主。
+    final review = (previous?['reviewDsh'] as List?)?.contains(id) == true;
+    final profile = review ? null : previous;
     final assigned = _assigned(id);
     final model = profile == null ? null : _choiceFor(profile, id);
     final isRemote = chat.has('remote');
@@ -326,7 +329,11 @@ class _AgentBindings extends StatelessWidget {
                         child: Text(
                           _shortChannel(
                             profile?['name'] as String? ??
-                                (assigned ? '渠道不可用' : '使用自带设置'),
+                                (review
+                                    ? '恢复后请重选'
+                                    : assigned
+                                    ? '渠道不可用'
+                                    : '使用自带设置'),
                           ),
                           semanticsLabel: profile?['name'] as String?,
                           style: theme.textTheme.bodySmall,

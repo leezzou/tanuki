@@ -122,6 +122,34 @@ void main() {
 
   for (final ssh in [false, true]) {
     final place = ssh ? 'SSH' : '本机';
+    testWidgets('$place 空闲续批尊重组词，未确认文字不写入，下一批留到绘制帧', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await open(tester, ssh: ssh);
+      final input = tester.testTextInput;
+      edit(input, 'zhong', composing: true);
+      await tester.pumpAndSettle();
+      final received = calls.where((c) => c.method == 'displayConsumed');
+      final chunk = 'z' * 16384;
+      int? before;
+      await emit('output', data: chunk);
+      await emit('output', data: chunk, seq: 1);
+      Timer(Duration.zero, () async {
+        if (received.length != 1) return;
+        await emit('output', data: chunk);
+        await emit('output', data: chunk, seq: 2);
+        Timer(Duration.zero, () => before = received.length);
+      });
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(before, 1);
+      expect(received.map((e) => e.arguments['displaySequence']), [1, 2]);
+      expect(writes, isEmpty);
+      expect(find.text('zhong'), findsOneWidget);
+      edit(input, '中');
+      await tester.pump();
+      expect(writes.toList(), ['中']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('$place 输入法退格和换行走真实编辑通道，输入顺序匹配控制权', (tester) async {
       await open(tester, ssh: ssh);
       final input = tester.testTextInput;

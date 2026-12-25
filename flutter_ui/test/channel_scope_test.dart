@@ -530,6 +530,22 @@ void main() {
     expect(writes, isEmpty);
   });
 
+  testWidgets('选择离线本机账号不提交换模、不清草稿', (tester) async {
+    await mount(tester, cli: true);
+    chat.apply({'online': false, 'installed': true});
+    await tester.pumpAndSettle();
+    chat.input.text = '未发送';
+    await tap(tester, '切换模型');
+    await tap(tester, 'local/pro');
+    expect(find.text('本机 DSH 尚未运行'), findsOneWidget);
+    expect(find.text('独立登录'), findsOneWidget);
+    expect(find.text('选择 Agent'), findsOneWidget);
+    await tap(tester, '取消');
+    expect(writes, isEmpty);
+    expect(chat.input.text, '未发送');
+    expect(chat.id, 's');
+  });
+
   testWidgets('Codex 只显示已开放的账号模型，不会回退到默认或其他助手的选择', (tester) async {
     await mount(tester, cli: true);
     await tap(tester, '切换模型');

@@ -216,6 +216,7 @@ private fun RemoteHostSettingsContent(
     }
     var pendingDelete by remember { mutableStateOf<RemoteHostProfile?>(null) }
     var quickAddress by remember { mutableStateOf<String?>(null) }
+    val scanner = remember(model.remote.agentConnectionId) { com.tanuki.relay.ComputerScanSession() }
     var scanNotice by remember { mutableStateOf("") }
     val currentModel by rememberUpdatedState(model)
     val currentHosts by rememberUpdatedState(discovery.hosts)
@@ -344,6 +345,7 @@ private fun RemoteHostSettingsContent(
         }
 
         com.tanuki.relay.ComputerPairing(
+            scanner = scanner,
             enabled = connectionsEnabled && wizard == null && quickAddress == null,
             onSshRelay = { openPairingWizard(it) },
             onAddress = { address -> if (canOpenWizard()) quickAddress = address },
@@ -378,6 +380,11 @@ private fun RemoteHostSettingsContent(
         ComputerDialog(address, model, c, onClose = { quickAddress = null }, onConnected = {
             quickAddress = null
             onConnected()
+        }, onScan = {
+            if (quickAddress == address && wizard == null && canOpenWizard()) {
+                quickAddress = null
+                scanner.open()
+            }
         })
     }
 
@@ -517,7 +524,9 @@ private fun LanDiscoveryCard(
 
             when {
                 access == DiscoveryAccess.DEGRADED -> Text(LanDiscoveryCopy.PERMISSION_DENIED, style = MaterialTheme.typography.bodySmall)
-                state.hosts.isEmpty() -> TanukiDetails("如何让电脑出现在这里？") { ComputerGuide() }
+                state.hosts.isEmpty() -> TanukiDetails("如何让电脑出现在这里？") {
+                    Text("请连到同一 Wi-Fi 并开启 SSH。电脑未广播服务时，可直接输入地址。")
+                }
                 else -> state.hosts.forEach { host ->
                     LanHostRow(host = host, enabled = connectionEnabled, onClick = { onSelect(host) })
                 }

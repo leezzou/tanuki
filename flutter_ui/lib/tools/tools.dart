@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart' show SchedulerPhase;
 import 'package:xterm/xterm.dart';
 import '../style.dart';
+import 'terminal_budget.dart';
 
 part 'terminal.dart';
 part 'terminal_input.dart';

@@ -710,6 +710,7 @@ class _AgentPickerState extends State<_AgentPicker> {
         return;
       final row = selected.$1;
       if (_usesDshLogin(row)) {
+        final requested = chat.has('online') ? null : options['dshStartId'];
         if (!await _confirmDshLogin(
               ctx,
               label,
@@ -719,6 +720,13 @@ class _AgentPickerState extends State<_AgentPicker> {
             !ctx.mounted ||
             !widget.current())
           return;
+        if (!chat.has('online')) {
+          if (requested is! String || requested != options['dshStartId']) {
+            chat.message('启动条件已变化，请重新选择助手');
+            return;
+          }
+          selection['startBoundDsh'] = requested;
+        }
       }
       widget.onSelect({
         ...selection,
