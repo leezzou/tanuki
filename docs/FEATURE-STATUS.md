@@ -1,6 +1,6 @@
-# 豆芽 0.1.40 功能对照
+# 豆芽 0.1.41 功能对照
 
-本阶段支持先管理账号，再安装独立环境和 CLI。DeepSeek 账号和 API Key 均可单独供 Codex 选择。Android 上官方 CLI 的 Linux 沙箱可能拒绝本地命令。0.1.40 的普通工作台终端、MCP 和技能仍有 DSH 路径。后续拆分见[架构和验证范围](RUNTIME-ARCHITECTURE.md)。
+本机运行环境可独立初始化和打开终端。DeepSeek 账号和 API Key 均可单独供 Codex 选择。Android 上官方 CLI 的 Linux 沙箱可能拒绝本地命令。MCP 与技能还保留 DSH 路径。后续拆分见[架构和验证范围](RUNTIME-ARCHITECTURE.md)。
 
 对照使用 DSH Go 2.3.3 Android 安装包和公开源码 3ceb5a9。源码自报 2.3.2+1，未确认与该安装包同一提交。参考端实际完成自定义渠道收发、双标签终端、工具边界、选择题和带代码的流式回答，语音、蜂巢、远程仅体验了配置界面。豆芽独立实现交互，使用 Magpie 的部分 MIT 组件和配色。验证批次与限制见[测试记录](TEST-REPORT.md)。
 
@@ -15,4 +15,4 @@
 | 语音 | 默认与当前 Agent 通话，边播边听和打断依赖 Android 识别与朗读服务。本机也可明确选择「实时语音」，双向传输音频。 | 实时语音为独立模型通话，不带 Agent 工作区。协议、插话、静音与生命周期有合成回归，未使用付费账号和真机麦克风测试。 |
 | 远程 | 远程主机页支持 DSH Remote 扫码或图片配对。SSH 直连和自建中继可接入已有 DSH、启动或自动安装最新版 DSH、仅 SSH 运行 CLI。 | SSH 已实测本机隔离服务器下载、启动、复用与停止。DSH Remote 用官方协议库和合成对端验过聊天，未跑真实公网账号、相机和 WebRTC。终端等工具需本机或 SSH。 |
 | 扩展 | 本机 DSH 默认加载豆芽工具。访问手机和操作浏览器仍需对应授权。MCP 支持 HTTP 和命令服务的增删、检测、启停和重启。技能可列出，管理由豆芽创建的本地文件。 | 已验文件读写和合成表单。未覆盖所有连接器的导入及 OAuth 配置。 |
-| 架构 | targetSdk 28。Flutter 工作台与 Kotlin 宿主。Ubuntu ARM64、Node.js、可选的 npm latest DSH 和自有命令行桥。无障碍、Shizuku rish、ADB 按需授权。 | 默认 tawcroot，Direct 可选，兼容回退 PRoot。安装维护和登录保留 PRoot。高级设置、文件、浏览器及远程主机页仍用 Android 宿主界面。实际支持受内核和 Android 版本影响。 |
+| 架构 | Flutter 工作台、Kotlin 宿主、RuntimeBackend、Ubuntu ARM64 与独立 Agent。targetSdk 28。无障碍、Shizuku rish、ADB 按需授权。 | 首次按兼容性和实测选择 tawcroot、Direct 或 PRoot，保留手动选择。本版未启用 Root 后端。 |

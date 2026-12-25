@@ -18,7 +18,9 @@ part 'team.dart';
 typedef _Row = Map<Object?, Object?>;
 
 class _Tools {
-  _Tools(this.session);
+  _Tools(this.session, {this.local = false});
+
+  final bool local;
 
   final String session;
   final page = '${DateTime.now().microsecondsSinceEpoch}-${_next++}';
@@ -32,6 +34,7 @@ class _Tools {
     final result = await _methods.invokeMethod<T>(method, {
       'page': page,
       'session': session,
+      if (local) 'local': true,
       ...args,
     });
     return result as T;

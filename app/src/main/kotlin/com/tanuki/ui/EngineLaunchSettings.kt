@@ -16,6 +16,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,6 +33,8 @@ internal fun EngineLaunchSettings() {
     val context = LocalContext.current
     var preferred by remember(context) { mutableStateOf(EngineLaunchPreferences.read(context)) }
     val last by EngineLaunchPreferences.status.collectAsState()
+    val scope = rememberCoroutineScope()
+    val runtime = (context.applicationContext as com.tanuki.TanukiApp).runtime
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("本机启动方式", style = MaterialTheme.typography.titleMedium)
         Text("下次启动助手时生效。加速方式未通过检查会自动改用 PRoot。",
@@ -41,8 +46,15 @@ internal fun EngineLaunchSettings() {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).selectable(
                         selected, enabled = blocked == null, role = Role.RadioButton,
                         onClick = {
-                            EngineLaunchPreferences.select(context, mode)
-                            preferred = mode
+                            scope.launch {
+                                try {
+                                    runtime.backends.select(mode.name)
+                                    preferred = mode
+                                } catch (cancelled: CancellationException) { throw cancelled }
+                                catch (_: Exception) {
+                                    EngineLaunchPreferences.report("请先结束占用环境的进程和文件操作，并检查兼容性")
+                                }
+                            }
                         }
                     ).padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),

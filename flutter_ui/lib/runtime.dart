@@ -1,0 +1,496 @@
+part of 'main.dart';
+
+/// 只在运行环境页可见时取样。切换、修复和停止由宿主在环境锁内复核。
+class _RuntimePanel extends StatefulWidget {
+  const _RuntimePanel(this.chat, {required this.busy});
+  final ChatModel chat;
+  final bool busy;
+  @override
+  State<_RuntimePanel> createState() => _RuntimePanelState();
+}
+
+class _RuntimePanelState extends State<_RuntimePanel> {
+  Wire state = {};
+  String action = '';
+  String? issue;
+  bool blocked = false;
+  Timer? timer;
+  bool sampling = false;
+  int epoch = 0;
+  bool advanced = false;
+  bool get busy => action.isNotEmpty || widget.busy;
+  ChatModel get chat => widget.chat;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(run('read'));
+    timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted ||
+          busy ||
+          sampling ||
+          state.isEmpty ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+        return;
+      unawaited(sample());
+    });
+  }
+
+  @override
+  void didUpdateWidget(_RuntimePanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.busy && !widget.busy && action.isEmpty)
+      unawaited(run('read'));
+  }
+
+  @override
+  void dispose() {
+    epoch++;
+    timer?.cancel();
+    super.dispose();
+  }
+
+  Future<Wire> query(String command, [Wire args = const {}]) async {
+    final answer = await chat.query('hubRuntime', {'action': command, ...args});
+    return Wire.from(answer as Map);
+  }
+
+  Future<void> sample() async {
+    final version = epoch;
+    sampling = true;
+    try {
+      final result = await query('sample');
+      if (mounted && epoch == version && result['error'] == null) {
+        setState(() {
+          state.addAll(result);
+          if (blocked && result['occupied'] == false) {
+            blocked = false;
+            issue = null;
+          }
+        });
+      }
+    } catch (_) {
+      // 页面离开、连接变化或采样失败时不打断其他操作。
+    } finally {
+      sampling = false;
+    }
+  }
+
+  Future<void> run(String command, [Wire args = const {}]) async {
+    if (!mounted || action.isNotEmpty) return;
+    final version = ++epoch;
+    setState(() {
+      action = command;
+      issue = null;
+      blocked = false;
+    });
+    try {
+      final result = await query(command, args);
+      if (!mounted || epoch != version) return;
+      final error = result['error'] as String?;
+      setState(() {
+        if (error == null) {
+          state = result;
+        } else {
+          issue = error;
+          blocked = result['occupied'] == true;
+        }
+      });
+    } catch (_) {
+      if (mounted && epoch == version)
+        setState(() => issue = '暂时无法读取本机环境，请重试。');
+    } finally {
+      if (mounted && epoch == version) setState(() => action = '');
+    }
+  }
+
+  String bytes(String name) {
+    final value = state[name] as int?;
+    return value == null ? '—' : _transferSize(value);
+  }
+
+  Future<void> changeEngine() async {
+    if (busy) return;
+    final engines = records(state['engines']);
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      sheetAnimationStyle: panelMotion(context),
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text(
+                  '选择运行方式',
+                  style: Theme.of(ctx).textTheme.titleLarge,
+                ),
+              ),
+              for (final engine in engines)
+                _HubRow(
+                  Icons.layers_outlined,
+                  [
+                    engine['label'],
+                    if (engine['id'] == state['recommended']) '推荐',
+                  ].join(' · '),
+                  engine['available'] == true
+                      ? () => Navigator.pop(ctx, engine['id'])
+                      : null,
+                  detail: engine['available'] != true
+                      ? engine['detail'] as String?
+                      : [
+                          switch (engine['id']) {
+                            'TAWCROOT' => '直接装载 Linux 程序',
+                            'DIRECT' => '直接运行 Node.js，终端使用 PRoot',
+                            'PROOT' => '兼容运行',
+                            _ => engine['detail'] ?? '',
+                          },
+                          if (engine['ms'] != null) '自检 ${engine['ms']} ms',
+                        ].join(' · '),
+                  end: engine['id'] == state['active']
+                      ? Icon(
+                          Icons.check_circle_rounded,
+                          color: Theme.of(ctx).colorScheme.primary,
+                        )
+                      : const SizedBox.shrink(),
+                ),
+              _HubRow(
+                Icons.speed_rounded,
+                '重新检测',
+                () => Navigator.pop(ctx, 'inspect'),
+                detail: state['ready'] == true
+                    ? '验证 Node.js、文件读写和子进程'
+                    : '安装后可实测运行时间',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || busy || choice == null || choice == state['active']) return;
+    if (choice == 'inspect') {
+      await run('inspect');
+    } else {
+      await run('select', {'value': choice});
+    }
+  }
+
+  Future<void> chooseProject() async {
+    if (busy) return;
+    List<String> projects;
+    try {
+      final result = await query('projects');
+      projects = List<String>.from(result['projects'] as List);
+    } catch (_) {
+      if (mounted) setState(() => issue = '无法读取项目目录。');
+      return;
+    }
+    if (!mounted || busy) return;
+    final project = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      sheetAnimationStyle: panelMotion(context),
+      builder: (ctx) => SafeArea(
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: projects.length + 2,
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+          itemBuilder: (context, i) {
+            if (i == 0)
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  '映射到 /mnt/project',
+                  style: Theme.of(ctx).textTheme.titleLarge,
+                ),
+              );
+            final name = i == 1 ? null : projects[i - 2];
+            return _HubRow(
+              name == null ? Icons.link_off : Icons.folder_outlined,
+              name ?? '不映射',
+              () => Navigator.pop(ctx, name ?? ''),
+              detail: name == null && projects.isEmpty ? '可在文件管理器中新建项目' : null,
+              end: name == state['mapped']
+                  ? Icon(
+                      Icons.check_rounded,
+                      color: Theme.of(ctx).colorScheme.primary,
+                    )
+                  : const SizedBox.shrink(),
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted || busy || project == null) return;
+    await run('mount', {'value': project.isEmpty ? null : project});
+  }
+
+  Widget toggle(IconData icon, String label, String field, {String? detail}) {
+    final value = state[field] == true;
+    void change(bool v) => run(field, {'enabled': v});
+    return _HubRow(
+      icon,
+      label,
+      busy ? null : () => change(!value),
+      detail: detail,
+      end: Switch.adaptive(value: value, onChanged: busy ? null : change),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (state.isEmpty) {
+      if (issue != null)
+        return _HubGroup('', [
+          _HubRow(Icons.refresh_rounded, issue!, () => run('read')),
+        ]);
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: LinearProgressIndicator(),
+      );
+    }
+    final ready = state['ready'] == true;
+    final stopped = state['stopped'] == true;
+    final active = ready && !stopped;
+    final engines = records(state['engines']);
+    final recommended = engines
+        .where((e) => e['id'] == state['recommended'])
+        .firstOrNull?['label'];
+    final usage = state['cpu'] as num?;
+    final status = !ready
+        ? '未安装'
+        : stopped
+        ? '已停止'
+        : (state['count'] as int? ?? 0) > 0
+        ? '运行中'
+        : '已就绪';
+    final color = Theme.of(context).colorScheme.primary;
+    final network = switch (state['online']) {
+      true => '在线',
+      false => '未连接互联网',
+      _ => '未知',
+    };
+    final name = state['mapped'] as String?;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _HubGroup('', [
+          _HubRow(
+            Icons.layers_outlined,
+            '${state['title']} · $status',
+            busy ? null : changeEngine,
+            detail: [
+              '运行方式',
+              if (recommended != null) '推荐 $recommended',
+            ].join(' · '),
+            end: action.isEmpty
+                ? null
+                : const SizedBox.square(
+                    dimension: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+          ),
+          if (active)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 14, 12, 14),
+              child: Row(
+                children: [
+                  _UsageCell(
+                    'CPU',
+                    usage == null ? '—' : '${usage.toStringAsFixed(1)}%',
+                  ),
+                  _UsageCell('内存', bytes('rss')),
+                  _UsageCell('可用空间', bytes('free')),
+                ],
+              ),
+            ),
+          if (ready)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Wrap(
+                alignment: WrapAlignment.spaceEvenly,
+                children: [
+                  if (active)
+                    TextButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () => _localTerminal(context, chat),
+                      icon: const Icon(Icons.terminal_rounded),
+                      label: const Text('终端'),
+                    ),
+                  if (active)
+                    TextButton.icon(
+                      onPressed: busy ? null : () => run('restart'),
+                      icon: const Icon(Icons.restart_alt_rounded),
+                      label: const Text('重启'),
+                    ),
+                  TextButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () => run(active ? 'stop' : 'start'),
+                    icon: Icon(
+                      active
+                          ? Icons.stop_circle_outlined
+                          : Icons.play_circle_outline_rounded,
+                    ),
+                    label: Text(active ? '停止' : '启动环境'),
+                  ),
+                ],
+              ),
+            ),
+          if (issue != null)
+            _HubRow(
+              Icons.info_outline,
+              issue!,
+              busy ? null : () => run('read'),
+              end: const Icon(Icons.refresh_rounded),
+            ),
+        ]),
+        _HubGroup('', [
+          if (ready)
+            _HubRow(
+              Icons.folder_open_outlined,
+              '项目映射',
+              busy ? null : chooseProject,
+              detail: name == null
+                  ? '项目目录 · /workspaces'
+                  : state['mappedExists'] == true
+                  ? '$name → /mnt/project'
+                  : '$name · 已失效',
+            ),
+          _HubRow(
+            Icons.tune_rounded,
+            '高级与诊断',
+            () => setState(() => advanced = !advanced),
+            end: Icon(
+              advanced ? Icons.expand_less : Icons.expand_more,
+              color: color,
+            ),
+          ),
+          if (advanced) ...[
+            if (ready) ...[
+              toggle(
+                Icons.notifications_none_rounded,
+                '后台运行',
+                'background',
+                detail: '有本机终端或工具运行时显示通知',
+              ),
+              toggle(
+                Icons.power_settings_new_rounded,
+                '开机启动环境',
+                'boot',
+                detail: '仅检查基础环境，不启动 Agent',
+              ),
+            ],
+            _HubRow(
+              Icons.fact_check_outlined,
+              '检测兼容性',
+              busy ? null : () => run('inspect'),
+              detail: state['verified'] == true
+                  ? engines
+                        .map(
+                          (e) =>
+                              "${e['label']} ${e['ms'] == null ? (e['available'] == true ? '未检测' : '未通过') : "${e['ms']} ms"}",
+                        )
+                        .join(' · ')
+                  : ready
+                  ? '点按检测各运行方式'
+                  : '安装后可以实测',
+            ),
+            _HubRow(
+              Icons.storage_rounded,
+              '环境占用',
+              busy ? null : () => run('usage'),
+              detail: state['storage'] == null
+                  ? '点按统计系统与工具文件'
+                  : bytes('storage'),
+            ),
+            _HubRow(
+              Icons.wifi_rounded,
+              network,
+              null,
+              detail: '系统可用内存 ${bytes('memory')}',
+            ),
+            _HubRow(
+              Icons.terminal_rounded,
+              '终端 ${state['pty']}',
+              null,
+              detail: '基础组件维护 ${state['tools']}',
+            ),
+            _HubRow(
+              Icons.smartphone_outlined,
+              state['android'] as String,
+              null,
+              detail: "${state['abi']} · ${state['kernel']}",
+            ),
+            _HubRow(
+              Icons.shield_outlined,
+              'Root · ${state['root']}',
+              null,
+              detail:
+                  "SELinux ${state['selinux']} · cgroups ${state['cgroups']}",
+            ),
+            _HubRow(
+              Icons.account_tree_outlined,
+              '可见命名空间',
+              null,
+              detail: (state['ns'] as List).join(' · '),
+            ),
+            if (state['overlay'] != null)
+              _HubRow(
+                Icons.layers_outlined,
+                'OverlayFS',
+                null,
+                detail: state['overlay'] == true ? '可见' : '未检测到',
+              ),
+            if (ready)
+              _HubRow(
+                Icons.build_circle_outlined,
+                '检查并修复环境',
+                busy ? null : () => run('repair'),
+              ),
+          ],
+        ]),
+      ],
+    );
+  }
+}
+
+class _UsageCell extends StatelessWidget {
+  const _UsageCell(this.label, this.value);
+  final String label, value;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Expanded(
+      child: Column(
+        children: [
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              value,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            label,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

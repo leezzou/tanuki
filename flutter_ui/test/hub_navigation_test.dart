@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
 
@@ -45,7 +46,7 @@ void main() {
 
   testWidgets('工作台显示真实运行主机，切到 SSH 不沿用手机引擎状态', (t) async {
     await open(t);
-    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('运行环境'), findsOneWidget);
     expect(find.textContaining('DSH demo'), findsOneWidget);
     expect(find.text('账号与模型'), findsNothing);
     expect(find.text('文件管理器').hitTestable(), findsOneWidget);
@@ -108,31 +109,38 @@ void main() {
     await t.pumpAndSettle();
     expect(actions, ['hosts']);
   });
-  testWidgets('本机已有环境时，在工具引导中明确选择启动即可启动引擎', (t) async {
+  testWidgets('没有 Agent 和 DSH 对话也可直接进本机终端', (t) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const methods = MethodChannel('tanuki/tools');
+    const events = MethodChannel('tanuki/tools/events');
+    final requests = <MethodCall>[];
+    messenger.setMockMethodCallHandler(events, (call) async => null);
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      requests.add(call);
+      return call.method == 'terminals' ? [] : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(events, null);
+      messenger.setMockMethodCallHandler(methods, null);
+    });
     await open(t);
-    chat.apply({'id': '', 'installed': true, 'online': false});
+    chat.apply({
+      'id': '',
+      'installed': false,
+      'dsh': '未安装',
+      'online': false,
+      'baseReady': true,
+    });
     await t.pumpAndSettle();
     await t.tap(find.text('交互式终端'));
     await t.pumpAndSettle();
-    expect(actions, isEmpty);
-    await t.tap(find.text('启动本机引擎'));
-    await t.pumpAndSettle();
-    expect(actions, ['start']);
-    chat.apply({'busy': true});
-    await t.pumpAndSettle();
-    expect(find.text('查看准备进度'), findsOneWidget);
-    chat.apply({'busy': false, 'online': true});
-    await t.pumpAndSettle();
-    expect(find.text('新建 DSH 对话'), findsOneWidget);
-    expect(find.text('查看准备进度'), findsNothing);
-    chat.apply({'id': 'opened', 'online': true});
-    await t.pumpAndSettle();
-    expect(find.text('打开交互式终端'), findsOneWidget);
+    expect(find.text('本机终端'), findsOneWidget);
+    expect(requests.single.method, 'terminals');
+    expect(requests.single.arguments['local'], true);
+    expect(requests.single.arguments['session'], 'device');
     expect(find.text('新建 DSH 对话'), findsNothing);
-    expect(actions, ['start']);
-    await t.tap(find.text('选择远程主机'));
-    await t.pumpAndSettle();
-    expect(actions, ['start', 'hosts']);
+    expect(actions, isEmpty);
   });
 
   testWidgets('工具引导随准备进度更新，切换主机后不提交旧主机的操作', (t) async {
@@ -150,7 +158,7 @@ void main() {
     expect(find.text('查看准备进度'), findsOneWidget);
     chat.apply({'busy': false, 'online': true});
     await t.pumpAndSettle();
-    expect(find.text('新建 DSH 对话'), findsOneWidget);
+    expect(find.text('打开交互式终端'), findsOneWidget);
     chat.apply({'host': '其他设备', 'remote': true});
     await t.pumpAndSettle();
     expect(find.text('新建 DSH 对话'), findsNothing);

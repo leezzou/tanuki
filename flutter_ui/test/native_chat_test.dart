@@ -424,7 +424,7 @@ void main() {
     await tester.tap(find.text('查看准备进度'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('运行环境'), findsOneWidget);
     expect(calls, ['start', 'hosts']);
   });
 

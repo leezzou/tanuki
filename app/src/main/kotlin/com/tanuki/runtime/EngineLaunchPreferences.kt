@@ -12,13 +12,24 @@ object EngineLaunchPreferences {
     private val lastLaunch = MutableStateFlow("")
     val status = lastLaunch.asStateFlow()
 
-    fun read(context: Context): EngineLaunchMode = runCatching {
-        EngineLaunchMode.restore(context.getSharedPreferences(NAME, Context.MODE_PRIVATE).getString(KEY, null))
-    }.getOrDefault(EngineLaunchMode.default)
+    internal fun preferredId(context: Context): String? = runCatching {
+        context.getSharedPreferences(NAME, Context.MODE_PRIVATE).getString(KEY,null)
+    }.getOrNull()
 
-    fun select(context: Context, mode: EngineLaunchMode) {
-        context.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putString(KEY, mode.name).apply()
+    fun read(context: Context) = EngineLaunchMode.restore(preferredId(context))
+
+    internal fun store(context: Context, id: String, automatic: Boolean) {
+        // 从 IO 调度器同步提交，设置返回成功时，进程即使立即退出也能恢复原选择。
+        check(context.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putString(KEY, id)
+            .putBoolean("automatic", automatic).commit()) { "无法保存运行方式" }
     }
+
+    fun select(context: Context, mode: EngineLaunchMode) = store(context, mode.name, false)
+
+    internal fun manual(context: Context) = context.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        .let { it.contains(KEY) && !it.getBoolean("automatic", false) }
+
+    internal fun recommend(context: Context, mode: EngineLaunchMode) = store(context,mode.name,true)
 
     fun restriction(context: Context, mode: EngineLaunchMode): String? =
         LaunchEnvironment(Build.VERSION.SDK_INT, context.applicationInfo.targetSdkVersion).restriction(mode)

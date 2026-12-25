@@ -18,6 +18,31 @@ class AppUpdateFilesTest {
             assertEquals(directory.absoluteFile, directory.canonicalFile)
         } finally { root.toFile().deleteRecursively() }
     }
+    @Test fun deleteOnlyExactInstalledDuplicateAndPreservePartialOrNewerDownloads() {
+        val root = Files.createTempDirectory("douya-installed-apk-").toFile()
+        try {
+            val installed = File(root,"base.apk").apply { writeText("installed") }
+            val cache = File(root,"cache").apply { mkdir() }
+            val updates = AppUpdateFiles.directory(cache).apply { mkdir() }
+            val target = File(updates,"update.apk")
+            val partial = File(updates,"update.apk.part").apply { writeText("partial") }
+            assertFalse(AppUpdateFiles.pruneInstalled(cache,installed))
+            target.writeText("different")
+            assertFalse(AppUpdateFiles.pruneInstalled(cache,installed))
+            assertEquals("different",target.readText())
+            target.delete()
+            Files.createSymbolicLink(target.toPath(),installed.toPath())
+            assertFalse(AppUpdateFiles.pruneInstalled(cache,installed))
+            assertTrue(Files.isSymbolicLink(target.toPath()))
+            target.delete()
+            installed.copyTo(target)
+            assertTrue(AppUpdateFiles.pruneInstalled(cache,installed))
+            assertFalse(target.exists())
+            assertEquals("partial",partial.readText())
+            assertEquals("installed",installed.readText())
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun ownUpdateDirectoryCannotRedirectOutsideCache() {
         val root = Files.createTempDirectory("tanuki-update-link-")
         try {

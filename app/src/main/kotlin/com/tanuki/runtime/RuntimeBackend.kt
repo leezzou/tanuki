@@ -1,0 +1,149 @@
+package com.tanuki.runtime
+
+import java.io.Closeable
+import java.io.File
+import kotlinx.coroutines.CancellationException
+
+/** 参数只由宿主构造。外部页面、模型与插件不能在这里指定 Android 路径或可执行文件。 */
+internal data class GuestCommand(
+    val root: File,
+    val args: List<String>,
+    val home: File,
+    val guestData: File,
+    val projects: File,
+    val engines: File,
+    val node: File? = null,
+    val phoneFiles: Boolean = false,
+    val startupTools: File? = null,
+    val startupConfig: DshStartupConfig? = null,
+    val kind: CommandKind = CommandKind.MAINTENANCE,
+    val managed: AgentProgram? = null
+)
+
+internal enum class CommandKind { MAINTENANCE, SESSION, BRIDGE, CLIENT, TERMINAL, PROBE }
+internal data class GuestLayout(
+    val library: String, val base: File, val root: File, val workspace: File,
+    val binds: List<String>, val environment: List<String>, val argv: List<String>
+)
+internal data class RuntimeCapabilities(
+    val interactive: Boolean, val privileged: Boolean, val nativeNode: Boolean,
+    val terminalEngine: String, val maintenanceEngine: String,
+    val mounts: List<String> = listOf("/workspaces", "/home/tanuki")
+)
+internal data class RuntimeMount(val project: String?)
+internal data class RuntimeMetrics(
+    val processes: Int, val cpu: Double?, val residentBytes: Long?,
+    val storageBytes: Long?, val online: Boolean?, val freeBytes: Long, val memoryBytes: Long
+)
+
+/**
+ * 各后端独占与 Linux 相关的选择和进程创建。生命周期命令不以任何 Agent 是否安装为前提。
+ * 安装、修复和卸载沿用宿主的可取消事务，进度和结果由 RuntimeManager.state 发布。
+ */
+internal interface RuntimeBackend {
+    val id: String
+    val title: String
+    fun restriction(): String? = null
+    suspend fun checkSession(): Boolean = healthCheck()
+    suspend fun probe(): BackendProbe
+    fun install()
+    fun initialize()
+    suspend fun start()
+    suspend fun stop()
+    suspend fun restart()
+    suspend fun execute(command: GuestCommand, timeoutMs: Long = 120_000, onLine: (String) -> Unit = {}): CommandResult
+    fun spawn(command: GuestCommand): Child
+    suspend fun openPty(): AgentPipe
+    fun attach(): Closeable
+    suspend fun healthCheck(): Boolean
+    suspend fun mount(mapping: RuntimeMount)
+    fun getCapabilities(): RuntimeCapabilities
+    suspend fun getMetrics(refreshStorage: Boolean = false): RuntimeMetrics
+    fun repair()
+    fun uninstall()
+}
+
+/** 免 Root 环境按需创建进程，无常驻守护进程。停止会关闭准入，不创建空闲进程来模拟运行。 */
+internal abstract class LinuxBackend(
+    protected val owner: RuntimeCoordinator,
+    val mode: EngineLaunchMode
+) : RuntimeBackend {
+    final override val id get() = mode.name
+    final override val title get() = mode.title
+    protected val manager get() = owner.manager
+    protected val paths get() = manager.paths
+    private val launcher get() = manager.launcher
+
+    override fun restriction(): String? = EngineLaunchPreferences.restriction(manager.context, mode)
+    abstract fun plan(layout: GuestLayout): EngineLaunchPlan
+    /** 同一后端可以提供不同的装载器。工具链维护和普通请求共用同一逻辑租约。 */
+    open fun loader(command: GuestCommand): LinuxBackend = this
+
+    override suspend fun probe(): BackendProbe {
+        restriction()?.let { return BackendProbe(id, false, null, it) }
+        if (!manager.components.baseReady()) return BackendProbe(id, true, null, "安装基础环境后实测")
+        val before = android.os.SystemClock.elapsedRealtime()
+        val ok = try {
+            manager.launcher.probeEngine(mode, cli = true, workload = true)
+        } catch (e: CancellationException) { throw e }
+        catch (e: EngineProbeCleanupFailure) { throw e }
+        catch (_: Exception) { false }
+        return if (ok) BackendProbe(id, true, android.os.SystemClock.elapsedRealtime() - before)
+            else BackendProbe(id, false, null, "运行或子进程检查失败")
+    }
+
+    override fun install() = owner.prepare(this, minimal = true)
+    override fun initialize() = owner.prepare(this, minimal = false)
+    override suspend fun start() = owner.activate(this)
+    override suspend fun stop() = owner.pause(this)
+    override suspend fun restart() = owner.activate(this, restart = true)
+    override fun attach(): Closeable = owner.attach(this)
+    override suspend fun healthCheck() = launcher.probeEngine(mode, cli = true)
+    override suspend fun checkSession() = launcher.probeEngine(mode)
+    override suspend fun mount(mapping: RuntimeMount) = owner.setMount(this, mapping)
+    override suspend fun getMetrics(refreshStorage: Boolean) = owner.measure(refreshStorage)
+    override fun repair() = owner.prepare(this, minimal = false, repair = true)
+    override fun uninstall() = owner.uninstall(this)
+
+    override fun spawn(command: GuestCommand): Child = owner.launch(this, command) {
+        launcher.launchChecked(loader(command), command)
+    }
+
+    override suspend fun openPty(): AgentPipe = manager.openTerminalPipe(this)
+
+    override suspend fun execute(command: GuestCommand, timeoutMs: Long, onLine: (String) -> Unit): CommandResult {
+        val child = spawn(command)
+        return try { withCommandDeadline(timeoutMs) { launcher.collect(child, onLine) } }
+        finally { if (child.process.isAlive) child.stop() }
+    }
+}
+
+internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.PROOT) {
+    override fun getCapabilities() = RuntimeCapabilities(true, false, false, title, title)
+    override fun plan(layout: GuestLayout) = EngineLaunchPlan.proot(layout)
+}
+
+internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT) {
+    override fun getCapabilities() = RuntimeCapabilities(true, false, false, title, owner.compatible.title)
+    override fun loader(command: GuestCommand) = when (command.kind) {
+        CommandKind.MAINTENANCE, CommandKind.CLIENT -> owner.compatible
+        else -> this
+    }
+    override fun plan(layout: GuestLayout): EngineLaunchPlan {
+        TawcDevices.prepare(paths.base)
+        return EngineLaunchPlan.tawcroot(layout)
+    }
+}
+
+internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.DIRECT) {
+    override fun getCapabilities() =
+        RuntimeCapabilities(true, false, true, owner.compatible.title, owner.compatible.title)
+    override fun loader(command: GuestCommand) = when (command.kind) {
+        CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE -> this
+        else -> owner.compatible
+    }
+    override fun plan(layout: GuestLayout) = with(layout) {
+        DirectEngine.plan(library, base, root, workspace, binds, environment, argv,
+            DirectEngine.prepare(manager.context, paths, paths.node))
+    }
+}

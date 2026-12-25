@@ -115,6 +115,10 @@ class _HubPageState extends State<_HubPage> {
   String search = '';
   ChatModel get chat => widget.chat;
   void _tool(String tool) {
+    if (tool == 'terminal' && _useLocalTerminal(chat)) {
+      _localTerminal(context, chat);
+      return;
+    }
     if (tool == 'peers') {
       _pushHub(context, PeerPage(chat: chat));
       return;
@@ -167,8 +171,8 @@ class _HubPageState extends State<_HubPage> {
       '安装 切换 install update close 更新 关闭 停止 已打开 检查更新 ${_agentPrograms.map((p) => p.$2).join(' ')}',
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
-    '本机引擎' =>
-      'DSH 自动启动 打开豆芽时启动 DSH 开机自启 ubuntu node.js proot tawcroot direct 安装 启动 备份 更新',
+    '运行环境' =>
+      '本机引擎 自动启动 DSH 开机自启 ubuntu node.js proot tawcroot direct 安装 启动 备份 更新 终端 CPU 内存 映射 存储 诊断',
     '远程主机' => 'ssh DSH Remote 扫码 连接电脑 中继 服务器',
     '交互式终端' => 'terminal shell 命令行',
     '外观与字号' =>
@@ -253,7 +257,9 @@ class _HubPageState extends State<_HubPage> {
       final remote = chat.has('remote') || chat.has('sshOnly');
       final colors = Theme.of(context).colorScheme;
       final version = chat.text('dsh');
-      final status = chat.has('serviceStopping')
+      final status = chat.has('runtimeStopped') && chat.has('baseReady')
+          ? '已停止'
+          : chat.has('serviceStopping')
           ? '正在停止'
           : chat.has('busy')
           ? '准备中'
@@ -271,7 +277,7 @@ class _HubPageState extends State<_HubPage> {
           chat.action('hubOption', {'key': key, 'enabled': value});
       final localHost = _HubRow(
         Icons.memory_outlined,
-        '本机引擎',
+        '运行环境',
         () => _pushHub(context, _RuntimePage(chat)),
         detail: remote
             ? null
@@ -592,7 +598,7 @@ class _RuntimePage extends StatelessWidget {
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(
-            title: const Text('本机引擎'),
+            title: const Text('运行环境'),
             centerTitle: true,
             backgroundColor: Colors.transparent,
             surfaceTintColor: Colors.transparent,
@@ -600,9 +606,11 @@ class _RuntimePage extends StatelessWidget {
           body: ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              if (local && chat.has('runtimeControls'))
+                _RuntimePanel(chat, busy: busy),
               if (local) _RunningAgents(chat),
-              _HubGroup('运行环境', [
-                if (hasDsh)
+              _HubGroup('基础组件', [
+                if (hasDsh && local)
                   _HubRow(
                     Icons.power_settings_new_rounded,
                     '打开豆芽时启动 DSH',
@@ -673,13 +681,17 @@ class _RuntimePage extends StatelessWidget {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
                   )
-                else if (local && !hasDsh && chat.has('agentReady'))
+                else if (local &&
+                    !chat.has('runtimeStopped') &&
+                    !hasDsh &&
+                    chat.has('agentReady'))
                   _HubRow(
                     Icons.add_circle_outline_rounded,
                     '选择 Agent',
                     () => chooseAgent(context, chat),
                   )
-                else if (!chat.has('remote'))
+                else if (!chat.has('remote') &&
+                    (!chat.has('runtimeStopped') || !chat.has('baseReady')))
                   _HubRow(
                     online
                         ? Icons.stop_circle_outlined
@@ -688,29 +700,6 @@ class _RuntimePage extends StatelessWidget {
                         ? (next && !open ? '停止并更新 DSH' : '停止本机服务')
                         : _prepareLabel(chat),
                     () => chat.action(online ? 'hubStop' : 'hubPrepare'),
-                  ),
-              ]),
-              _HubGroup('下次启动方式', [
-                for (final e in chat.rows('engines'))
-                  _HubRow(
-                    Icons.layers_outlined,
-                    e['label'] as String,
-                    e['restriction'] != null
-                        ? null
-                        : () => chat.action('hubEngine', {'value': e['name']}),
-                    detail:
-                        e['restriction'] as String? ??
-                        switch (e['name']) {
-                          'TAWCROOT' => '默认，启动失败时回退到 PRoot',
-                          'DIRECT' => '直接运行 Node.js',
-                          _ => '兼容模式',
-                        },
-                    end: chat.text('engine') == e['name']
-                        ? Icon(
-                            Icons.check_circle_rounded,
-                            color: Theme.of(context).colorScheme.primary,
-                          )
-                        : const SizedBox.shrink(),
                   ),
               ]),
               _HubGroup('高级', [

@@ -1,5 +1,43 @@
 # 测试现状
 
+## 豆芽 0.1.41 运行环境与本机终端（2026-12-25）
+
+基线 main e5aa1fa3e1b55c6bdeefb572c937f56796195e34，对应[上一版](https://github.com/leezzou/tanuki/releases/tag/v0.1.40)合入后的源码。[本轮交接](handoffs/20261225-1640-runtime-backend.md)和[运行环境架构](RUNTIME-ARCHITECTURE.md)说明范围。0.1.40 的六项公开附件核对通过，候选与 GitHub APK 一致。同签名覆盖 0.1.39 保留用户数据，PR #131 和合入后的 CI 均已通过。
+
+### 未安装 DSH 的设备回归
+
+- Android 14 ARM64，Pixel_7_API_34_arm64 的隔离测试盘 emulator-5584。沿用 0.1.40 准备的 Ubuntu 24.04.5、Node 24.24.0、Python 3.12.3、Git 2.43、Codex 0.180.0 和 Claude Code 2.1.358，全程没有 DSH 安装标记。0.1.41 通过覆盖安装测试，未擦除数据。
+- IndependentAccountDeviceTest 按 clean-base 执行基础工具检测与启动、Codex、Codex 工具结果续聊、Claude 4 项。使用真实官方 CLI、合成响应和临时工作目录。RuntimeBackendDeviceTest 按 isolated 执行生命周期互斥、独立 PTY、命令基准 3 项。覆盖安装后选择、映射、启动、停止、重启、活动标签与传输阻止切换、重连、尺寸变更、命令退出码及三条路径。7 项通过，测试日志核对了实际耗时，未将前提不符的提前返回计入。
+- 在未装 DSH 的手机首页点右上角「⋯ → 终端」创建 Bash。手动验证 Node、Git、Python 和架构。返回工作台，活动标签阻止切换，重新连接后保留输出，结束标签后可以切换和停止。最初 PRoot 活动时统计遇到 000 临时硬链接映射入口，修复后手工确认终端运行中可显示 656.7 MiB，空闲统计为 688,588,110 字节。未计工作区及账号目录。
+
+### 相同工作负载的免 Root 基准
+
+在同一调试构建、同一隔离盘依次测试，每种 3 次，单位毫秒。实测 /bin/sh、128 个 384 字节小文件写入与校验、git init/add/status、npm install 本地合成依赖（离线、禁用脚本），结束后只清除自己的临时目录。总耗时含启动与收尾。各列独立取中位数。主机同时运行构建，结果用于观察差异，不能外推到所有机型。
+
+| 选择 | 总耗时 | shell | 小文件 | Git | npm | 三次总耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| tawcroot | 707 | 4.7 | 12.6 | 77.2 | 438.4 | 1781、573、707 |
+| Direct | 4039 | 70.1 | 34.4 | 567.5 | 3034 | 5848、4039、3733 |
+| PRoot | 4115 | 15.4 | 147.8 | 454.4 | 3253.4 | 4849、3464、4115 |
+
+每个模式打开一个 Bash，连续 30 轮 printf 哨兵，统计宿主写入至收到客体对应输出。单次大输出逐字节计数 1 MiB 的有效负载，包含启动 Python。RSS 为采样时该终端进程树之和。
+
+| 选择 | PTY | 首次响应 ms | 往返中位 ms | P95 ms | 1 MiB 到达 ms | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| tawcroot | tawcroot | 136 | 2.315 | 7.604 | 367 | 14.8 |
+| Direct | PRoot | 510 | 3.081 | 6.926 | 292 | 17.4 |
+| PRoot | PRoot | 379 | 3.309 | 6.163 | 285 | 17.4 |
+
+- 先期 AOT 预览包一次冷启动 am start -W TotalTime 2,077 ms。执行 seq 1 150000 后，实拍最后一行及提示符仍在，随后能继续操作。SurfaceFlinger 对 Flutter SurfaceView 的采样包含输入，新增 17 次呈现，跨度 1,125.4 ms，间隔中位 58.45 ms，最长 184.2 ms。这里只能说明该次画面呈现的间隔，不能当作稳定帧率或无掉帧。负载下单次冷启动推荐可能变化，手动选择保持。
+- 未测真实 Root 手机、开机广播、跨重启后台存活、长时电耗、弱网下载断点、真实个人账号授权及计费。Codex 原生 exec_command 受 Android 隔离能力限制。此次不含 Root 后端、完整扩展解耦或对这些限制的修复。
+
+### 其他验证
+
+- Flutter analyze 与 264 项测试通过。Node 回归 120 项，Python 回归 235 项，独立 PTY 4 项。官方 DSH 锁定数据校验 737 条完整性项和 3 条反例，无下载。
+- assembleModernDebug、AndroidTest 和 lintModernDebug 完成。JVM 1,801 项通过，无跳过。lint 0 错误、124 警告、2 提示。两台模拟器的调试 APK SHA-256 为 5f4fd464e6472ec80afcee0c7364f88c2196db0f5621b47bf0d3dc4c4a60da88。开发期间曾在构建进行中改动测试方法签名导致先后两次编译不匹配，最终按同一份源码重新构建并复测。
+- emulator-5582 上启停与更新 2 项、DSH 三种启动方式各 2 项、7 种官方 CLI 的合成方案渠道各 1 项通过。
+- assembleModernRelease 与 APK 校验通过。开发签名预发布 com.tanuki.modern.workspacecheck，0.1.41 / 46，ARM64，minSdk 26、targetSdk 28。28812844 字节，SHA-256 为 1cb8359daadfebd2b403fd68ce3b5e344ef8dac47df8b3394b204b6e8fb7677e，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。公开下载、后续验证和 CI 见[预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.41)。
+
 ## 豆芽 0.1.40 独立环境、账号和应用更新（2026-12-25）
 
 基线 main aff73c3451c226c45f23fa466cfa686981514cbd。[本轮交接](handoffs/20261225-1511-app-update.md)和[源码对照](RUNTIME-ARCHITECTURE.md)列出验证范围。0.1.40 优先交付基础环境与账号，暂不包含完整的多后端切换和 Root 管理。
@@ -95,7 +133,7 @@
 
 ## 豆芽 0.1.36 发送首帧与启动状态（2026-12-25）
 
-基线为 main f1df981b11ea406a1f364bf2bd6d1eca8e77d957，详见[交接](handoffs/20261225-0652-first-frame.md)。
+基线为 main f1df981b11ea406a1f364bf2bd6d1eca8e77d957，详见[发布历史](DEVELOPMENT-HISTORY.md)和[发布后验证](https://github.com/leezzou/tanuki/releases/tag/v0.1.36)。
 
 ### 0.1.35 上传后验证
 

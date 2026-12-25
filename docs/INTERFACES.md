@@ -1,5 +1,11 @@
 # 豆芽接口契约
 
+## 0.1.41 本机运行环境
+
+- RuntimeBackend 约定 probe、install、initialize、start、stop、restart、execute、spawn、openPty、attach、healthCheck、mount、getCapabilities、getMetrics、repair、uninstall。安装进度与结果通过 RuntimeManager.state 传递。attach 返回须关闭的占用凭证，禁止换主机或切换后端时把旧进程当成新进程。GuestCommand 仅由 Kotlin 宿主创建。
+- Flutter 仅能通过 hubRuntime 请求固定操作 read、sample、usage、inspect、select、start、stop、restart、projects、mount、repair、boot、background。选择和项目映射使用标识，开关为布尔值。返回状态、实测耗时、占用、权限能力或可恢复错误，无宿主 shell 入口。
+- 本机终端通过工具页、标签和连接票据绑定到当前手机。先列出标签再连接，输入和尺寸变更需要当前票据。客体 PTY 仅接受约定的 open、write、resize 和关闭流程。挂起期间不会自动重放输入。切换主机后旧页面的控制请求失效。
+
 ## 0.1.40 环境、授权与更新
 
 - RuntimeManager.initialize 只安装 Ubuntu、开发工具、Node.js 并校验 Bridge。基础健康与具体 CLI 的安装版本分开，CHOOSE_AGENT 为基础检查通过后的可选步骤。用户确认 DSH_INSTALL 才进入 installDsh。登录终端调用客体 Python PTY，逐行传 open、resize、write，输出只含 data 或 ok。

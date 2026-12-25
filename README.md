@@ -6,7 +6,7 @@
 
 想用 DeepSeek 模型搭配 Codex，在「登录 / API Key」里登录 DeepSeek 或添加 API Key，安装并选用 Codex，再选 DeepSeek 渠道和模型。无需安装 DSH 或登录 ChatGPT。按渠道可以选择多个模型、独立开关和设置可见范围，按 Agent 可以分配默认模型。
 
-明确安装 DSH 后，豆芽可以按偏好自动启动它。工作台集中放终端、通话、团队和主机工具。设置中可管理账号、安装 Agent、配置 MCP 和技能，有应用更新时会显示红点。
+打开「工作台 → 交互式终端」就能用 Bash，不必先装 Agent。点「设置 → 运行环境」可以检测性能、切换运行方式、查看占用和映射项目。安装 DSH 后，可选打开豆芽时启动它。设置中可管理账号、安装 Agent、配置 MCP 和技能，有应用更新时会显示红点。
 
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。
 

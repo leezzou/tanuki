@@ -66,17 +66,17 @@ void main() {
 
   testWidgets('本机启停保留引擎与工作台路径，换主机时返回对话', (tester) async {
     await open(tester, showDouyaWorkspace);
-    await tap(tester, '本机引擎');
+    await tap(tester, '运行环境');
     chat.apply({'id': '', 'online': false, 'host': '本机'}, replace: true);
     await tester.pumpAndSettle();
-    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('运行环境'), findsOneWidget);
     chat.apply({
       'id': 'reconnected',
       'host': '本机',
       'online': true,
     }, replace: true);
     await tester.pumpAndSettle();
-    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('运行环境'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('工作台'), findsOneWidget);
@@ -226,8 +226,8 @@ void main() {
       ],
     });
     await open(tester, showDouyaWorkspace);
-    await tap(tester, '本机引擎');
-    final next = find.text('下次启动方式');
+    await tap(tester, '运行环境');
+    final next = find.text('高级');
     final position = tester.getTopLeft(next);
     await tester.tap(find.text('启动 DSH'));
     await tester.pumpAndSettle();
@@ -261,7 +261,7 @@ void main() {
       'phasePercent': 34,
     });
     await open(tester, showDouyaWorkspace);
-    await tap(tester, '本机引擎');
+    await tap(tester, '运行环境');
     expect(find.textContaining('34%'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
     await tap(tester, '取消准备');
