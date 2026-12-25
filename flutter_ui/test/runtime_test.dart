@@ -37,12 +37,15 @@ void main() {
     bool fallback = false,
     bool unavailable = false,
     bool bootEnabled = false,
+    bool ready = true,
+    bool? repairable,
   }) async {
     t.view.physicalSize = const Size(360, 780);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     calls.clear();
     var engine = 'TAWCROOT';
+    String? requested = fallback ? 'PROOT' : null;
     var root = 'UNASKED';
     var stopped = false;
     var background = false;
@@ -118,7 +121,10 @@ void main() {
           };
         }
         if (action == 'select' && refuse) return {'error': '请先关闭本机 Agent 和终端'};
-        if (action == 'select') engine = args['value'] as String;
+        if (action == 'select') {
+          engine = args['value'] as String;
+          requested = engine;
+        }
         if (action == 'root') {
           root = args['enabled'] != true
               ? 'DISABLED'
@@ -150,13 +156,14 @@ void main() {
           ...engines,
         ];
         return {
-          'ready': true,
+          'ready': ready,
+          if (repairable != null) 'repairable': repairable,
           'occupied': false,
           'stopped': stopped,
           'title': options.firstWhere((e) => e['id'] == engine)['label'],
           'engines': options,
           'active': unavailable ? null : engine,
-          if (fallback) 'requested': 'PROOT',
+          'requested': requested,
           'recommended': unavailable ? null : 'DIRECT',
           'recommendationVerified': !fallback,
           'online': true,
@@ -220,7 +227,15 @@ void main() {
     await tap(t, '进入');
     await tap(t, '运行环境');
     expect(
-      find.text(unavailable ? 'tawcroot · 需重新检测' : 'tawcroot · 已就绪'),
+      find.text(
+        !ready
+            ? (repairable == true ? 'tawcroot · 待修复' : 'tawcroot · 未安装')
+            : unavailable
+            ? 'tawcroot · 需重新检测'
+            : fallback
+            ? 'tawcroot · 待确认'
+            : 'tawcroot · 已就绪',
+      ),
       findsOneWidget,
     );
     expect(find.text('高级与诊断'), findsOneWidget);
@@ -345,9 +360,17 @@ void main() {
     await show(t, fallback: true);
     expect(find.textContaining('手选 PRoot 暂不可用'), findsOneWidget);
     expect(find.textContaining('初步推荐 Direct'), findsOneWidget);
-    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, 'tawcroot · 待确认');
     expect(find.text('Direct · 初步推荐'), findsOneWidget);
     expect(calls.any((e) => e['action'] == 'select'), isFalse);
+    await tap(t, 'tawcroot');
+    expect(
+      calls.where((e) => e['action'] == 'select').single['value'],
+      'TAWCROOT',
+    );
+    expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+    expect(find.textContaining('手选 PRoot 暂不可用'), findsNothing);
+    expect(calls.any((e) => e['action'] == 'root'), isFalse);
   });
 
   testWidgets('无可用方式时保留检测入口，不能误报已就绪或启动', (t) async {
@@ -357,6 +380,30 @@ void main() {
     await tap(t, '重新检测');
     expect(calls.any((e) => e['action'] == 'inspect'), isTrue);
   });
+
+  testWidgets('组件不完整时可直接确认修复，不提供启动或停止', (t) async {
+    await show(t, ready: false, repairable: true);
+    expect(find.text('tawcroot · 待修复'), findsOneWidget);
+    expect(find.text('启动环境'), findsNothing);
+    expect(find.text('停止'), findsNothing);
+    await tap(t, '检查并修复环境');
+    await tap(t, '取消');
+    expect(calls.where((e) => e['action'] == 'repair'), isEmpty);
+    await tap(t, '检查并修复环境');
+    await tap(t, '确认修复');
+    expect(calls.where((e) => e['action'] == 'repair'), hasLength(1));
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final ready in [true, false]) {
+    testWidgets('初次安装或需恢复数据时不提供修复操作 · $ready', (t) async {
+      await show(t, ready: ready, repairable: false);
+      await tap(t, '高级与诊断');
+      expect(find.text('检查并修复环境'), findsNothing);
+      expect(calls.where((e) => e['action'] == 'repair'), isEmpty);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('不安装 DSH 可以检测、切换、停止和启动，失败保留原选择', (t) async {
     await show(t);
@@ -416,7 +463,18 @@ void main() {
         calls.where((e) => e['action'] == 'root').last['enabled'],
         isFalse,
       );
-      expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+      expect(find.text('tawcroot · 待确认'), findsOneWidget);
+      await tap(t, 'tawcroot · 待确认');
+      expect(find.text('DroidSpaces'), findsNothing);
+      expect(find.text('chroot'), findsNothing);
+      await tap(t, full ? 'Direct · 推荐' : 'tawcroot');
+      final expected = full ? 'DIRECT' : 'TAWCROOT';
+      expect(
+        calls.where((e) => e['action'] == 'select').last['value'],
+        expected,
+      );
+      expect(calls.where((e) => e['action'] == 'root'), hasLength(2));
+      expect(find.textContaining('待确认'), findsNothing);
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox.shrink());
     });

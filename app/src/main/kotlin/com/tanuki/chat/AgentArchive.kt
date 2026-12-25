@@ -6,11 +6,13 @@ import org.json.JSONObject
 import java.security.MessageDigest
 
 /** 文件名不含主机或账号；加密内容也绑定主机身份和会话，避免跨主机恢复。 */
-internal class AgentArchive(private val files: AgentFiles, private val vault: SecretVault, identity: String) {
+internal class AgentArchive(private val names: (String) -> List<String>, private val vault: SecretVault, identity: String) {
+    constructor(files: AgentFiles, vault: SecretVault, identity: String) : this(files::names, vault, identity)
+
     private val prefix = "threads_" + MessageDigest.getInstance("SHA-256").digest(identity.toByteArray())
         .joinToString("") { "%02x".format(it) } + "_"
 
-    fun load(): List<AgentThread> = files.names(prefix).take(40).mapNotNull { file ->
+    fun load(): List<AgentThread> = names(prefix).take(40).mapNotNull { file ->
         runCatching {
             val obj = JSONObject(checkNotNull(vault.get(file)))
             val id = obj.getString("id")
@@ -34,13 +36,17 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
         val session = thread.archiveSession
         val route = thread.route
         val model = thread.activeModel
+        val pinned = thread.models.pinned
+        val modelPending = thread.models.blocked
         return {
             val rows = transcript(history, 262144, archive = true)
             val value = JSONObject().put("scope", prefix).put("id", id).put("title", name)
                 .put("program", program).put("draft", draft).put("sessionId", session).put("lastUsed", lastUsed)
                 .put("route", route).put("model", model).put("history", rows).put("deliveryVersion", 1)
+            if (pinned != null) value.put("modelPin", CliModelSwitch.encode(pinned))
+            if (modelPending) value.put("modelPending", true)
             vault.put(prefix + id, value.toString())
-            files.names(prefix).drop(40).forEach(vault::remove)
+            names(prefix).drop(40).forEach(vault::remove)
         }
     }
     fun delete(id: String) = vault.remove(prefix + id)
@@ -75,6 +81,7 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
         fun restoreHistory(thread: AgentThread, obj: JSONObject) {
             thread.loading = false
             thread.route = obj.optString("route")
+            thread.models.restore(obj)
             thread.draft = obj.optString("draft")
             val title = obj.getString("title")
             val rows = obj.getJSONArray("history").objects()

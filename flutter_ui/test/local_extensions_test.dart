@@ -14,6 +14,7 @@ void main() {
   Future<void> open(
     WidgetTester tester, {
     bool ready = true,
+    bool selectionRequired = false,
     bool empty = false,
     bool dsh = false,
     bool ssh = false,
@@ -90,6 +91,7 @@ void main() {
             case 'read':
               return {'body': instruction};
             case 'probe':
+              if (selectionRequired) return {'ok': false, 'issue': 'selection'};
               return {'ok': true, 'count': 4, 'ms': 21};
             case 'access':
               row['agents'] = a!;
@@ -256,6 +258,16 @@ void main() {
     await tap(tester, find.byTooltip('停用 docs'));
     expect(servers.first['enabled'], false);
     expect(servers.first['agents'], ['PI']);
+  });
+
+  testWidgets('手动选择失效时提示检查运行方式，不误报 MCP 配置错误', (tester) async {
+    await open(tester, selectionRequired: true);
+    await menu(tester, 'docs');
+    await text(tester, '检测连接');
+    await text(tester, '确认检测');
+    expect(find.textContaining('请在「运行环境」中确认运行方式'), findsOneWidget);
+    expect(find.textContaining('检查服务配置'), findsNothing);
+    expect(calls.where((entry) => entry.$2['op'] == 'probe'), hasLength(1));
   });
 
   testWidgets('探测与删除各自确认，切换后即使回到原主机也不可提交', (tester) async {

@@ -120,6 +120,7 @@ void main() {
       'agentScope': 'phone',
       'online': true,
       'cli': cli,
+      if (cli) 'modelTicket': 'scope-turn',
       'remote': remote,
       if (cli) ...{'program': 'CODEX', 'agent': 'Codex'},
     });
@@ -333,6 +334,8 @@ void main() {
     await tap(tester, '确认切换');
     expect(actions.last.$1, 'hubSelectCli');
     expect(actions.last.$2, {
+      'modelTicket': 'scope-turn',
+      'keepConversation': false,
       'id': 's',
       'profileId': id,
       'model': 'gpt-demo-a',

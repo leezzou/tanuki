@@ -53,6 +53,21 @@ object DshVersions {
             .mapTo(LinkedHashSet<String>()) { it.name }
     }
 
+    // 元数据只用于定位同版修复，不把缺失或损坏的 DSH 当作已安装。既有重定向一律拒绝。
+    internal fun reinstallVersion(engines: File, meta: JSONObject): String? {
+        val id = meta.opt("dsh") as? String ?: return null
+        if (meta.opt("ready") != true || id.length > 128 || !id.matches(VERSION)) return null
+        for (name in listOf("ubuntu","node")) if ((meta.opt(name) as? String).isNullOrBlank()) return null
+        if (!Files.isDirectory(engines.toPath(),LinkOption.NOFOLLOW_LINKS)) return null
+        val target = File(engines,id).toPath()
+        return id.takeIf { Files.notExists(target,LinkOption.NOFOLLOW_LINKS) ||
+            Files.isDirectory(target,LinkOption.NOFOLLOW_LINKS) }
+    }
+
+    // 保留官方最新标签和需要修复的旧版本。只能从已经核实的官方清单中选取。
+    internal fun listed(sorted: List<String>, current: String?, latest: String?): List<String> =
+        sorted.filterIndexed { index, id -> index < 40 || id == current || id == latest }
+
     fun isInstalled(engines: File, version: String): Boolean {
         if (!version.matches(VERSION) || Files.isSymbolicLink(engines.toPath())) return false
         val directory = File(engines, version)

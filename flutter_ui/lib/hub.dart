@@ -641,18 +641,22 @@ class _RuntimePage extends StatelessWidget {
                     () => chat.action('hubPrepare'),
                     detail: '点此重试',
                   ),
-                _HubRow(
-                  Icons.computer_outlined,
-                  'Ubuntu ARM64',
-                  null,
-                  detail: chat.text('ubuntu'),
-                ),
-                _HubRow(
-                  Icons.code_rounded,
-                  'Node.js',
-                  null,
-                  detail: chat.text('node'),
-                ),
+                if (!busy ||
+                    !chat.has('preparingComponents') ||
+                    chat.has('baseReady')) ...[
+                  _HubRow(
+                    Icons.computer_outlined,
+                    'Ubuntu ARM64',
+                    null,
+                    detail: chat.text('ubuntu'),
+                  ),
+                  _HubRow(
+                    Icons.code_rounded,
+                    'Node.js',
+                    null,
+                    detail: chat.text('node'),
+                  ),
+                ],
                 if (hasDsh)
                   _HubRow(
                     Icons.bolt_rounded,

@@ -6,6 +6,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AgentReconnectTest {
+    @Test fun safeTurnFailureSurvivesAgentExitWithoutPublishingRawDiagnostics() {
+        val notice = "浏览器已接收打开指令。随后 DeepSeek（403）模型请求被拒绝"
+        for (case in listOf("navigation", "model", "unknown", "cancel", "next")) {
+            val thread = AgentThread(AgentProgram.CLAUDE)
+            val owner = Job()
+            thread.job = owner
+            thread.update(mapOf("type" to "ready"))
+            thread.begin("测试")
+            if (case in listOf("model", "cancel", "next"))
+                thread.update(mapOf("type" to "error", "reason" to "modelRequest", "message" to notice))
+            if (case == "next") thread.begin("新的任务")
+            if (case == "cancel") owner.cancel()
+            assertTrue(thread.finishConnection(owner, "private details", browserInterrupted = case == "navigation"))
+            val error = thread.frame()["error"].toString()
+            assertFalse(thread.live || thread.running || "private" in error)
+            when (case) {
+                "navigation" -> assertTrue("浏览器已接收" in error && "重复" in error && "登录" !in error)
+                "model" -> assertEquals(notice, error)
+                "cancel" -> assertEquals("", error)
+                else -> assertTrue("断开" in error && "403" !in error && "浏览器" !in error)
+            }
+            owner.complete()
+        }
+    }
+
     @Test fun trustOnlyRetriesExactFailedGeminiTurnAndKeepsDraft() {
         val thread = AgentThread(AgentProgram.GEMINI)
         val error = mapOf("type" to "error", "reason" to "workspaceTrust", "message" to "确认")

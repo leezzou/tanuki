@@ -16,6 +16,20 @@ class AccountProfilesTest {
     private val profile = mapOf("name" to "测试", "baseUrl" to "http://127.0.0.1:3425/v1", "provider" to "openai",
         "model" to "test/model", "apiKey" to "hidden-example", "agents" to listOf("CODEX", "QWEN"))
 
+    @Test fun staleVisibilityEditorCannotAuthorizeAReplacementCredential() {
+        val id = store.saveFromEditor(profile + mapOf("agents" to emptyList<String>()), false)
+        val original = store.get(id).getString("revision")
+        store.saveFromEditor(profile + mapOf("id" to id, "agents" to emptyList<String>(),
+            "revision" to original, "apiKey" to "fixture-replacement"), false)
+        val replacement = store.get(id).getString("revision")
+        assertNotEquals(original, replacement)
+        val grant = mapOf("visible" to listOf("CLAUDE"))
+        assertTrue(runCatching { store.changeAccess(id,grant,original) }.isFailure)
+        assertFalse(ChannelAccess.allowed(store.get(id),"CLAUDE"))
+        store.changeAccess(id,grant,replacement)
+        assertTrue(ChannelAccess.allowed(store.get(id),"CLAUDE"))
+    }
+
     @Test fun accountBeforeInstallingAnyAgentThenCodexAndClaudeWithoutDsh() {
         val id = "deepseek-" + "a".repeat(32)
         store.deepSeek(id, mapOf("ds-a" to "A", "ds-b" to "B"))

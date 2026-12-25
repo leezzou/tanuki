@@ -29,6 +29,32 @@ enum _AccountView {
   final String label;
 }
 
+List<String> _accessTargets(Wire row, Iterable<String> ids) => ids
+    .where((id) => id != 'ANTIGRAVITY' || row['canGrantAntigravity'] == true)
+    .toList();
+
+Future<Wire?> _editVisibility(
+  BuildContext context,
+  Wire row,
+  Iterable<String> ids,
+) => Navigator.of(context).push<Wire>(
+  MaterialPageRoute(
+    builder: (_) => _ChannelScope(row, _accessTargets(row, ids)),
+  ),
+);
+
+Future<bool> _saveVisibility(
+  ChatModel chat,
+  String scope,
+  Wire row,
+  Wire values,
+) => chat.tryAction('hubAccess', {
+  'profileId': row['id'],
+  'access': values,
+  'scope': scope,
+  'revision': row['revision'],
+});
+
 class _Accounts extends StatefulWidget {
   const _Accounts(this.chat, {this.initial});
   final _AccountView? initial;
@@ -132,15 +158,8 @@ class _AccountsState extends State<_Accounts> {
   Future<void> _access(Wire row, [bool? enabled]) async {
     if (working || chat.has('remote')) return;
     final scope = chat.text('agentScope');
-    final targets = clients
-        .where(
-          (id) => id != 'ANTIGRAVITY' || row['canGrantAntigravity'] == true,
-        )
-        .toList();
     final values = enabled == null
-        ? await Navigator.of(context).push<Wire>(
-            MaterialPageRoute(builder: (_) => _ChannelScope(row, targets)),
-          )
+        ? await _editVisibility(context, row, clients)
         : <String, dynamic>{'enabled': enabled};
     if (!mounted ||
         values == null ||
@@ -149,14 +168,7 @@ class _AccountsState extends State<_Accounts> {
       return;
     setState(() => working = true);
     try {
-      final saved = await chat.tryAction('hubAccess', {
-        'profileId': row['id'],
-        'access': values,
-        if (values['antigravity'] == true) ...{
-          'scope': scope,
-          'revision': row['revision'],
-        },
-      });
+      final saved = await _saveVisibility(chat, scope, row, values);
       if (!mounted) return;
       if (saved)
         chat.confirmed(
@@ -1570,6 +1582,38 @@ class _ModelPickerState extends State<_ModelPicker> {
     ...{for (final name in _clients(row)) ..._scopeModels(row, name)},
   ];
 
+  // 用户主动调整当前账号的授权范围。选择更多模型并不意味着切换本轮模型。
+  Future<void> _editModels(Wire row) async {
+    if (working || remote || loading) return;
+    final scope = chat.text('agentScope');
+    final entry = (chat.id, chat.text('program'), scope, _request);
+    final ids =
+        (data?['accessClients'] as List?)?.whereType<String>() ??
+        const <String>[];
+    if (scope.isEmpty || ids.isEmpty) return;
+    setState(() => working = true);
+    try {
+      final values = await _editVisibility(context, row, ids);
+      if (!mounted ||
+          values == null ||
+          remote ||
+          entry !=
+              (
+                chat.id,
+                chat.text('program'),
+                chat.text('agentScope'),
+                _request,
+              ))
+        return;
+      final saved = await _saveVisibility(chat, scope, row, values);
+      if (!mounted || remote || chat.text('agentScope') != scope) return;
+      if (saved) chat.confirmed('已更新可见范围');
+      await _load();
+    } finally {
+      if (mounted) setState(() => working = false);
+    }
+  }
+
   Future<void> _assign(Wire row) async {
     final scope = chat.text('agentScope');
     final source = chat.id;
@@ -1823,6 +1867,11 @@ class _ModelPickerState extends State<_ModelPicker> {
       return row['account'] == true ||
           row['hasKey'] == true ||
           row['noAuth'] == true;
+    if (program != 'CUSTOM' &&
+        row['account'] != true &&
+        row['hasKey'] != true &&
+        row['noAuth'] != true)
+      return false;
     if (row['shared'] != true &&
         !_supportsEndpoint(
           program,
@@ -1837,10 +1886,12 @@ class _ModelPickerState extends State<_ModelPicker> {
   Future<void> _more(Wire row) async {
     if (working) return;
     final source = chat.id;
+    final ticket = chat.modelTicket;
     final scope = chat.text('agentScope');
     bool current() =>
         mounted &&
         chat.id == source &&
+        chat.modelTicket == ticket &&
         scope == chat.text('agentScope') &&
         !remote;
     if (independent) {
@@ -1886,6 +1937,16 @@ class _ModelPickerState extends State<_ModelPicker> {
     if (working) return;
     final source = chat.id;
     final wasCli = cli;
+    final ticket = chat.modelTicket;
+    final queued = cli && chat.has('running');
+    final carry = chat.text('carryRevision');
+    final keep =
+        cli &&
+        saved &&
+        carry.isNotEmpty &&
+        carry == row['revision'] &&
+        chat.text('currentChannelId') == row['id'] &&
+        chat.text('currentModel') != (model ?? row['model']);
     final scope = chat.text('agentScope');
     if (independent) {
       if (saved) await _assign(row);
@@ -1923,7 +1984,15 @@ class _ModelPickerState extends State<_ModelPicker> {
       final allowed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text(cli ? '切换并新建对话？' : '使用这个模型？'),
+          title: Text(
+            !cli
+                ? '使用这个模型？'
+                : keep
+                ? (queued ? '下一轮切换模型？' : '在当前对话切换模型？')
+                : queued
+                ? '本轮结束后新建对话？'
+                : '切换并新建对话？',
+          ),
           scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1937,7 +2006,9 @@ class _ModelPickerState extends State<_ModelPicker> {
               const SizedBox(height: 12),
               Text(
                 cli
-                    ? '保留原对话，用新配置连接 ${chat.text('agent')}。'
+                    ? keep
+                          ? '仅带入当前对话的可见文字，下一次发送时使用新模型。'
+                          : '使用新配置打开空白对话，原对话和草稿保留。'
                     : '将地址、模型${row['noAuth'] == true ? '' : '和凭据'}同步到本机 DSH。${online ? '当前对话将切换模型。' : '就绪后自动切换。'}',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
@@ -1960,6 +2031,14 @@ class _ModelPickerState extends State<_ModelPicker> {
     if (wasCli != cli ||
         cli && (remote || scope.isEmpty || scope != chat.text('agentScope')))
       return;
+    if (cli &&
+        (ticket.isEmpty ||
+            ticket != chat.modelTicket ||
+            queued != chat.has('running') ||
+            keep && carry != chat.text('carryRevision'))) {
+      chat.message('会话状态已变化，请重新选择模型');
+      return;
+    }
     if (cli && saved && row['revision'] is! String) {
       chat.message('渠道已变更，请刷新后重试');
       return;
@@ -1981,6 +2060,8 @@ class _ModelPickerState extends State<_ModelPicker> {
           ? {
               'profileId': row['id'],
               'scope': scope,
+              'modelTicket': ticket,
+              'keepConversation': keep,
               if (saved) ...{
                 'model': model ?? row['model'],
                 'revision': row['revision'],
@@ -1999,7 +2080,14 @@ class _ModelPickerState extends State<_ModelPicker> {
     setState(() => working = false);
     if (ok) {
       Navigator.of(context).pop();
-      chat.confirmed(deferDsh ? '已选择，连接本机 DSH 后自动应用' : '已切换模型');
+      if (!queued)
+        chat.confirmed(
+          cli
+              ? '正在核对模型'
+              : deferDsh
+              ? '已选择，连接本机 DSH 后自动应用'
+              : '已切换模型',
+        );
     }
   }
 
@@ -2068,7 +2156,13 @@ class _ModelPickerState extends State<_ModelPicker> {
           .where((row) => options[row['id']]!.isNotEmpty)
           .toList();
       final current = chat.text('currentModel');
-      final disabled = working || chat.has('running') || chat.has('sending');
+      final scheduled = chat.modelSwitch;
+      final switching = scheduled != null && (scheduled['issue'] ?? '') == '';
+      final disabled =
+          working ||
+          chat.has('sending') ||
+          switching ||
+          (cli ? chat.has('loading') || remote : chat.has('running'));
       final visible = hostModels.where(matches);
       final provider = chat.text('currentProvider');
       final binding = chat.text('currentChannelId');
@@ -2103,8 +2197,7 @@ class _ModelPickerState extends State<_ModelPicker> {
           widget.profileId == null &&
           !remote &&
           data?['hasProfiles'] == true &&
-          query.isEmpty &&
-          (chat.needsModel || emptyLocal);
+          query.isEmpty;
       Widget? check(Wire row) => selected(row)
           ? Icon(
               Icons.check_circle_rounded,
@@ -2179,7 +2272,12 @@ class _ModelPickerState extends State<_ModelPicker> {
                         ],
                       ),
                     ),
-                  if (!working && disabled) const Text('本轮回复结束后可切换模型'),
+                  if (!working && switching)
+                    const Text('请先取消已选的切换')
+                  else if (!working && !cli && disabled)
+                    const Text('本轮回复结束后可切换模型')
+                  else if (!working && cli && !disabled && chat.has('running'))
+                    const Text('本轮照常回复，结束后切换'),
                   if (searchable)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 16),
@@ -2214,6 +2312,28 @@ class _ModelPickerState extends State<_ModelPicker> {
                                   ).textTheme.titleMedium,
                                 ),
                               ),
+                              if (!independent &&
+                                  row['shared'] == true &&
+                                  widget.profileId == null &&
+                                  query.isEmpty &&
+                                  (data?['accessClients'] as List?)?.contains(
+                                        program,
+                                      ) ==
+                                      true &&
+                                  chat.text('agentScope').isNotEmpty &&
+                                  _scopeModels(row, program).length <
+                                      _channelModels(row).length)
+                                Tooltip(
+                                  message: '调整${row['name']}的可见范围',
+                                  child: TextButton(
+                                    onPressed: working || loading || switching
+                                        ? null
+                                        : () => _editModels(row),
+                                    child: Text(
+                                      '可选 ${_scopeModels(row, program).length} / ${_channelModels(row).length}',
+                                    ),
+                                  ),
+                                ),
                               if (row['shared'] != true ||
                                   options[row['id']]!.length > 5)
                                 Tooltip(

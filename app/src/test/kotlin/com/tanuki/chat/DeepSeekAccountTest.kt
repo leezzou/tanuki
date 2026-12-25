@@ -330,4 +330,40 @@ class DeepSeekAccountTest {
         assertThrows(Exception::class.java) { send("""[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://invalid.test"}}]}]""") }
         assertThrows(Exception::class.java) { deepSeekRequest("other",body, allowThinking = false) }
     }
+
+    @Test fun 搜索只能在成功的回执里引用本次已声明的客户端工具() {
+        val name = "mcp__douya__browser_view"
+        fun request() = JSONObject("""{
+          "model":"$model","messages":[
+            {"role":"user","content":"搜索"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"find","name":"ToolSearch","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"find","content":[
+              {"type":"tool_reference","tool_name":"$name"},
+              {"type":"image","source":{"type":"base64","media_type":"image/png","data":"MQ=="}}
+            ]}]}
+          ],"tools":[{"name":"ToolSearch","input_schema":{}},{"name":"$name","defer_loading":true,"input_schema":{}}]
+        }""")
+        fun answer(input: JSONObject) = input.getJSONArray("messages").getJSONObject(2).getJSONArray("content").getJSONObject(0)
+        fun ref(input: JSONObject) = answer(input).getJSONArray("content").getJSONObject(0)
+        fun send(input: JSONObject) = JSONObject(String(deepSeekRequest(model,input.toString().toByteArray(),false)))
+        fun denied(change: (JSONObject) -> Unit) {
+            val input = request()
+            change(input)
+            assertThrows(Exception::class.java) { send(input) }
+        }
+        val result = send(request())
+        assertEquals(name,ref(result).getString("tool_name"))
+        assertTrue(result.getJSONArray("tools").getJSONObject(1).getBoolean("defer_loading"))
+        assertEquals("image",answer(result).getJSONArray("content").getJSONObject(1).getString("type"))
+        denied { ref(it).put("tool_name",name.uppercase()) }
+        denied { ref(it).put("url","https://invalid.test") }
+        denied { answer(it).put("is_error",true) }
+        denied { answer(it).put("tool_use_id","unknown") }
+        denied { it.getJSONArray("tools").remove(1) }
+        denied { it.getJSONArray("tools").put(it.getJSONArray("tools").getJSONObject(1)) }
+        denied { it.getJSONArray("tools").getJSONObject(1).put("type","deepseek_web_search") }
+        denied { it.getJSONArray("messages").getJSONObject(0).put("content",JSONArray().put(ref(it))) }
+        denied { it.put("system",JSONArray().put(ref(it))) }
+        denied { it.getJSONArray("messages").getJSONObject(1).put("content",JSONArray().put(ref(it))) }
+    }
 }

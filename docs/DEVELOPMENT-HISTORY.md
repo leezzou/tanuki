@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-25 应用内特权运行方式
+
+[0.1.42](https://github.com/leezzou/tanuki/releases/tag/v0.1.42) 对应 aa2122e19c33874a87c0f94debca71b7e1f3f136。复核六份附件，开发签名 com.tanuki.modern.workspacecheck，0.1.42 / 47，APK 28968307 字节，SHA-256 为 e45f187742ad5cd8a6b6544a2dffbc1aee5aa529b39524dd7ba475c24d32e525。
+APK 内的受限管理程序使用 Droidspaces 的 GPL-3.0-or-later 代码，保留来源、修改、署名与对应源码。复测时保持生产链接与 TLS 对齐方式，挂载后重新核对实际文件，终端读取以退出事件为准。模拟器内核探测结果为 8179，只有调试 shell 获得 Root。独立 Linux ARM64 测试内核结果为 8191。真机特权、休眠耗电、实际额度与公网弱网仍待测。不要把普通 chroot 或 PRoot 当作安全沙箱。
+后续版本将本机浏览器、MCP、技能与项目独立于 DSH，继续关注各 CLI 自带沙箱、模型差异与真实账号。见[特权运行环境](ROOT-RUNTIME.md)、[运行架构](RUNTIME-ARCHITECTURE.md)、[测试报告](TEST-REPORT.md)及 [0.1.43 后续交接](handoffs/20261225-1831-agent-tools.md)。
+
 ## 2026-12-25 运行环境与本机终端
 
 [0.1.41](https://github.com/leezzou/tanuki/releases/tag/v0.1.41) 将命令执行、进程、PTY 和文件系统租约集中到 RuntimeBackend，终端不再依赖 DSH。活动 PRoot 会生成权限为 000 的映射占位目录，容量统计只跳过该路径，实际硬链接存储仍计入。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.41 / 46，APK 28812844 字节，SHA-256 为 1cb8359daadfebd2b403fd68ce3b5e344ef8dac47df8b3394b204b6e8fb7677e。

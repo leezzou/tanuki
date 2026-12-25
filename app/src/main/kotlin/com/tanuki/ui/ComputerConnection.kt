@@ -68,11 +68,17 @@ internal fun ComputerDialog(
     val busy = model.remoteBusy || reading
     val cancelId = model.remoteCancellableId.takeIf { mine }
     var confirmSwitch by remember { mutableStateOf<Int?>(null) }
+    fun edit() { submitted = null; problem = "" }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null || !useKey) {
             reading = false
             return@rememberLauncherForActivityResult
         }
+        // 只有用户确实选了另一个文件才作废旧凭据，读取失败也不能拿旧文件重试。
+        edit()
+        key = null
+        pass = ""
+        reading = true
         scope.launch {
             try {
                 key = withContext(Dispatchers.IO) { readPrivateKey(context, uri) }
@@ -83,7 +89,6 @@ internal fun ComputerDialog(
         }
     }
 
-    fun edit() { submitted = null; problem = "" }
     fun close() {
         if (reading) return
         if (cancelId != null) {
@@ -139,7 +144,11 @@ internal fun ComputerDialog(
                         HostKeyConfirmationCard(pending, model.remotePendingHost, cancelId, c)
                     } else {
                         if (initialAddress.isNotEmpty() && initialAddress == target) {
-                            Text("已从同一 Wi-Fi 选择电脑，请先核对地址", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (initialAddress.startsWith("ssh://")) "请核对电脑地址和用户名，确认手机与电脑在同一局域网"
+                                else "已从同一 Wi-Fi 选择电脑，请先核对地址",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
                         }
                         OutlinedTextField(value = target, onValueChange = {
                             if (it.length <= 384) {
@@ -197,7 +206,7 @@ internal fun ComputerDialog(
                                 edit()
                             }
                         }, label = { Text(if (useKey) "私钥口令（可选）" else "电脑登录密码") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth(),enabled = !busy,
+                            singleLine = true, modifier = Modifier.fillMaxWidth(),enabled = !busy && (!useKey || key != null),
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
                         Text("连接成功后，登录信息加密保存在这台手机上。",style = MaterialTheme.typography.bodySmall,
@@ -209,7 +218,8 @@ internal fun ComputerDialog(
                             Text(problem.ifEmpty { failure?.reason ?: model.remoteError },color = MaterialTheme.colorScheme.error)
                             failure?.suggestion?.takeIf { it.isNotBlank() }?.let { Text(it,style = MaterialTheme.typography.bodyMedium) }
                         }
-                        Button(onClick = { submit() }, enabled = !busy && model.remotePendingFingerprint == null,
+                        Button(onClick = { submit() },
+                            enabled = !busy && model.remotePendingFingerprint == null && (!useKey || key != null),
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                             Text(if (busy) "请稍候" else if (failure != null) "重新连接" else "连接")
                         }

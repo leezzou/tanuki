@@ -1,6 +1,7 @@
 package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
+import com.tanuki.agents.DeviceTools
 import com.tanuki.runtime.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +29,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var connection = ""
     val marker get() = "$connection:$attempt"
     var continuation = ""
+    val models = CliModelSwitch(this)
     // 首次连接失败后重试仍需核对原选择。中途保存草稿只记录未完成标记，恢复时不得沿用新默认值。
     var pendingSelection: CliSelection? = null
         private set
@@ -46,7 +48,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var effortSupported = false
     private var contextMarker = ""
     private val effortMarker get() = if (effortSupported && program == AgentProgram.CODEX &&
-        channel != null && connection.isNotEmpty() && live && !loading && !running && channelIssue.isEmpty()) marker else ""
+        channel != null && connection.isNotEmpty() && live && !loading && !running && !models.blocked && channelIssue.isEmpty()) marker else ""
 
     fun effortFor(expected: String, name: String): String {
         require(expected.isNotEmpty() && expected == effortMarker && name in setOf("none","low","high","max"))
@@ -56,6 +58,16 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     fun recoveryChannel(expected: String): ChannelBinding {
         check(expected.isNotEmpty() && expected == contextMarker && expected == effortMarker && error.isNotEmpty())
         return checkNotNull(channel)
+    }
+
+    // 主线程只复制当前可见消息，重建 CLI 的 JSON 放在连接协程。重启不发送草稿、工具或审批。
+    fun restoreCliContext(): (JSONObject) -> Unit {
+        val messages = history.toList()
+        val session = continuation
+        return { config ->
+            if (session.isNotBlank()) config.put("sessionId", session)
+            if (messages.isNotEmpty()) config.put("history", AgentArchive.transcript(messages, CliModelSwitch.MAX_TEXT))
+        }
     }
 
     // 首次渠道授权之前只画临时消息。草稿仍留在输入记录，不能把未发出的提问写进历史。
@@ -97,6 +109,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     fun emptyFailure() = !loading && !live && history.isEmpty() && draft.isEmpty() && error.isNotEmpty()
 
     private fun append(fields: Frame) {
+        models.record(fields, seq + 1)
         history += fields + ("seq" to ++seq)
         if (history.size > AgentArchive.HISTORY_LIMIT) {
             // 先清理重开的只读摘要，避免它们挤掉原来可用于续聊和分支的正文。
@@ -165,12 +178,14 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         discardPrompt()
         if (channel == null && original != null && draft.isEmpty() && revision == edit) draft = original
         running = false
+        models.fail("本轮未发出，未切换模型")
         channelIssue = issue
         error = if (issue.isEmpty()) "未能发送，请检查 Agent 连接" else ""
     }
 
     fun stopChecking(): Boolean {
         if (!checkingAccess) return false
+        models.fail("本轮已停止，未切换模型")
         discardPrompt()
         running = false
         return true
@@ -236,6 +251,8 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "done", "error" -> {
                 val interrupted = event["type"] == "error" || event["reason"] == "cancelled"
                 if (interrupted) {
+                    models.loseContext()
+                    models.fail("本轮已中断，未切换模型")
                     for (i in history.indices.reversed()) {
                         val row = history[i]
                         if (row["user"] == true) break
@@ -286,7 +303,9 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     }
 
     // 手动关闭保留已经可见的回复。先撤销本轮标识，避免迟到的按钮作用于续聊后的进程。
-    fun endConnection() {
+    fun endConnection(keepText: Boolean = false) {
+        if (!keepText) models.loseContext()
+        models.leave()
         lastUsed = System.currentTimeMillis()
         interruptTurn()
         connection = UUID.randomUUID().toString()
@@ -303,10 +322,13 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
 
     // 旧连接取消和管道退出是异步的，不能把旧连接的清理结果写到刚刚恢复的会话里。
     fun finishConnection(
-        owner: Job, failure: String?, remote: Boolean = false, onDisconnected: () -> Unit = {}
+        owner: Job, failure: String?, remote: Boolean = false, browserInterrupted: Boolean = false,
+        onDisconnected: () -> Unit = {}
     ): Boolean {
         if (job !== owner) return false
         val connected = live
+        models.loseContext()
+        models.leave()
         interruptTurn()
         channelIssue = ""
         loading = false
@@ -315,7 +337,10 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         effortSupported = false
         trustMarker = ""
         session = null
+        // 本轮已有的安全提示优先。新消息开始时会清空它，退出时不展示进程输出。
         error = if (owner.isCancelled) ""
+            else if (connected && error.isNotEmpty()) error
+            else if (connected && !remote && browserInterrupted) CliSession.interruptedPage(program)
             else if (connected) "进程已断开，可点按继续对话"
             else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
         live = false
@@ -331,7 +356,8 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "modelStatus" to channelIssue, "agentChannelBlocked" to channelIssue.isNotEmpty(),
             "usingPlan" to (channel?.plan == true),
             "currentChannelId" to channel?.id.orEmpty(),
-            "effortAvailable" to (effortSupported && channel != null && live && channelIssue.isEmpty()),
+            "modelTicket" to models.ticket, "modelSwitch" to models.frame(), "carryRevision" to models.carryRevision,
+            "effortAvailable" to (effortSupported && channel != null && live && !models.blocked && channelIssue.isEmpty()),
             "effortMarker" to effortMarker,
             "contextMarker" to contextMarker.takeIf { it == effortMarker && error.isNotEmpty() }.orEmpty(),
             "live" to live, "loading" to loading, "running" to running, "attempt" to attempt,
@@ -352,8 +378,17 @@ internal fun checkedClosures(threads: Collection<AgentThread>, expected: Map<Str
     return targets
 }
 
+/** 归档索引与同一份凭据存储共同交付，避免一份账号库意外枚举另一目录的历史。 */
+internal class AgentSessionStore(val vault: SecretVault, val names: (String) -> List<String>) {
+    constructor(files: AgentFiles) : this(AndroidKeystoreVault(files, "douya.cli.v1"), files::names)
+}
+
 internal class AgentPool(
-    private val runtime: RuntimeManager, private val connectionId: Int?, val relayOnly: Boolean = false
+    private val runtime: RuntimeManager, private val connectionId: Int?, val relayOnly: Boolean = false,
+    store: AgentSessionStore = AgentSessionStore(AgentFiles(runtime.context)),
+    private val device: (AgentProgram, () -> Boolean) -> DeviceTools? = { program, active ->
+        runtime.deviceTools.forAgent(program, active)
+    },
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val all = linkedMapOf<String, AgentThread>()
@@ -387,7 +422,7 @@ internal class AgentPool(
                 }
                 val ordinal = if (peers.size > 1) peers.indexOf(member) + 1 else 0
                 ParallelPeer(member.id, member.connection, member.attempt, member.program.title,
-                    member.title, member.activeModel, member.live && !member.running &&
+                    member.title, member.activeModel, member.live && !member.running && !member.models.blocked &&
                         member.session != null && member.job?.isActive == true, ordinal)
             }
         },
@@ -416,10 +451,8 @@ internal class AgentPool(
         start(program, selectNew = false, choice = choice, confirmed = confirmed)
     }
 
-    private val files = AgentFiles(runtime.context)
-    private val vault = AndroidKeystoreVault(files, "douya.cli.v1")
-    val accounts = AccountProfiles(vault)
-    private val archive = AgentArchive(files, vault, if (remote) runtime.state.value.remote.let {
+    val accounts = AccountProfiles(store.vault)
+    private val archive = AgentArchive(store.names, store.vault, if (remote) runtime.state.value.remote.let {
         "ssh:${it.agentScope}:${it.fingerprint}"
     } else "phone")
     init {
@@ -551,7 +584,10 @@ internal class AgentPool(
     private val projectReview = ProjectReviewGate()
 
     fun select(id: String?) {
-        if (current?.id != id) projectReview.invalidate()
+        if (current?.id != id) {
+            current?.models?.leave()
+            projectReview.invalidate()
+        }
         current = id?.let { all.getValue(it) }
         changed()
     }
@@ -589,7 +625,7 @@ internal class AgentPool(
         val tools = runtime.extensions.projectTools
         val draft = tools.state.value[id]?.takeIf { it.id == draftId && it.program == source.program.name }
             ?: return@withContext "draft_expired"
-        if (source.running || source.loading || !source.live || projectReview.busy)
+        if (source.running || source.loading || !source.live || projectReview.busy || source.models.pending != null)
             return@withContext "project_busy"
         when (method) {
             "hubExtEditDismiss" -> if (tools.dismiss(id,draftId)) "dismissed" else "draft_expired"
@@ -638,7 +674,7 @@ internal class AgentPool(
     }
 
     fun openBranch(thread: AgentThread, seq: Int) {
-        check(thread === current && thread.live && !thread.running && setup.active != thread.program)
+        check(thread === current && thread.live && !thread.running && !thread.models.blocked && setup.active != thread.program)
         check(all.values.count { it.live || it.loading } < 5)
         val child = thread.forkReply(seq)
         all[child.id] = child
@@ -656,29 +692,32 @@ internal class AgentPool(
         thread.error = ""
         thread.connection = UUID.randomUUID().toString()
         if (selectNew) select(thread.id) else changed()
-        val history = thread.history.toList()
+        val restore = thread.restoreCliContext()
         val confirmed = thread.pendingSelection
-        val previous = if (confirmed == null) thread.route else ""
-        val sessionId = thread.continuation
+        val pinned = thread.models.pinned
+        check(pinned == null || !remote && confirmed == null && choice == null)
+        val previous = if (confirmed != null || pinned != null && thread.route == "pending") "" else thread.route
         val closing = thread.job
         val next = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val owner = coroutineContext.job
             var failure: String? = null
+            var browserInterrupted = false
             try {
                 closing?.join()
                 ensureActive()
                 // 应用进程重建后恢复受管会话，先补齐本机安装清单。
-                if (!remote && program == AgentProgram.ANTIGRAVITY && previous.startsWith("managed|") && !managedAntigravityReady) {
+                if (!remote && program == AgentProgram.ANTIGRAVITY && (previous.startsWith("managed|") || pinned?.pick != null) && !managedAntigravityReady) {
                     withContext(Dispatchers.Main) {
                         if (sameHost() && thread.job === owner && !managedAntigravityReady) refreshPrograms()
                     }
                 }
                 val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
-                    if (program == AgentProgram.ANTIGRAVITY && (choice != null || confirmed?.pick != null ||
+                    if (program == AgentProgram.ANTIGRAVITY && (choice != null || pinned?.pick != null || confirmed?.pick != null ||
                             previous.startsWith("managed|")) && !managedAntigravityReady)
                         throw CliSession.Failure(CliSession.AGY_VERSION)
                     val bound = try {
-                        if (choice == null) accounts.binding(program, confirmed) else {
+                        if (pinned != null) accounts.conversationRoute(program, pinned).binding
+                        else if (choice == null) accounts.binding(program, confirmed) else {
                             check(sameHost() && owner.isActive && previous.isEmpty())
                             accounts.bindChoice(program, choice)
                         }
@@ -691,7 +730,8 @@ internal class AgentPool(
                         throw CliSession.Failure(CliSession.AGY_VERSION)
                     if (bound != null) Triple("managed|${bound.revision}|${bound.model}", bound.config(), bound)
                     else {
-                        val (binding, settings) = accounts.connection(program)
+                        val (binding, settings) = if (pinned != null) accounts.conversationCli(program, pinned)
+                            else accounts.connection(program)
                         val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
                         Triple(cliRoute(binding, settings, login),settings,null)
                     }
@@ -707,12 +747,14 @@ internal class AgentPool(
                 val effort = channel != null && program == AgentProgram.CODEX && withContext(agentStorageIo) {
                     channel.canChooseEffort(accounts.find(channel.id))
                 }
-                if (sessionId.isNotBlank()) config.put("sessionId", sessionId)
-                if (history.isNotEmpty()) config.put("history", AgentArchive.transcript(history, 30000))
+                restore(config)
                 withContext(Dispatchers.Main) {
                     if (thread.job !== owner || !owner.isActive) throw CancellationException()
                     thread.route = route
                     thread.channel = channel
+                    if (channel != null) thread.models.pinned = CliSelection.launched(
+                        AgentModelChoice(channel.id, channel.revision, channel.model)
+                    )
                     thread.activeModel = config.optString("model")
                     thread.effortSupported = effort
                 }
@@ -728,7 +770,7 @@ internal class AgentPool(
                     val agy = program == AgentProgram.ANTIGRAVITY
                     val tools = if (remote || agy && channel == null) null else {
                         val live = { sameHost() && owner.isActive }
-                        runtime.extensions.bind(program,thread.id,runtime.deviceTools.forAgent(program,live),live)
+                        runtime.extensions.bind(program,thread.id,device(program, live),live)
                     }
                     val verifyTools: (suspend () -> Boolean)? = if (channel == null) null else {
                         suspend {
@@ -740,6 +782,7 @@ internal class AgentPool(
                         withContext(Dispatchers.Main) {
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }
+                            if (event["type"] == "done") thread.models.pending?.let { validateModel(thread, it) }
                             if (event["reason"] == "agyVersion") setup.invalidateAntigravity()
                             if (event["reason"] == "channel" || event["reason"] == "agyVersion") refreshChannels()
                             changed()
@@ -758,6 +801,7 @@ internal class AgentPool(
                 failure = e.message
             } catch (e: CliSession.Failure) {
                 failure = e.message
+                browserInterrupted = e.browserInterrupted
                 if (program == AgentProgram.ANTIGRAVITY && e.message == CliSession.AGY_VERSION && managedAntigravityReady) {
                     withContext(Dispatchers.Main) {
                         if (sameHost() && thread.job === owner) setup.invalidateAntigravity()
@@ -767,7 +811,7 @@ internal class AgentPool(
                 // 外部程序报错可能包含环境变量、登录链接或主机路径，只展示固定提示。
             } finally {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    val finished = thread.finishConnection(owner, failure, remote) {
+                    val finished = thread.finishConnection(owner, failure, remote, browserInterrupted) {
                         // 仅原连接仍在使用时收尾。重新打开后须重新审阅，不恢复旧连接的确认权限。
                         if (current === thread) projectReview.invalidate()
                         save(thread)
@@ -783,23 +827,107 @@ internal class AgentPool(
         next.start()
     }
 
+    private fun startPinned(program: AgentProgram, selection: CliSelection, draft: String = "", closing: Job? = null) {
+        check(!remote && sameHost() && setup.active != program)
+        check(all.values.count { it.live || it.loading } < 5)
+        val next = AgentThread(program).also {
+            it.loading = false
+            it.models.pin(selection)
+            it.draft = draft
+            it.job = closing
+        }
+        all[next.id] = next
+        connect(next)
+    }
+
+    fun chooseModel(id: String, ticket: String, selection: CliSelection, keep: Boolean) {
+        val source = checkNotNull(current)
+        check(!remote && sameHost() && source.id == id && !projectReview.busy && !rounds.active)
+        val request = source.models.begin(ticket, selection, keep)
+        // 先阻止并发提交到旧渠道。正式切换前的快照也不包含未来指令或新渠道凭据。
+        save(source)
+        changed()
+        validateModel(source, request)
+    }
+
+    fun cancelModel(id: String, ticket: String) {
+        val source = checkNotNull(current)
+        check(!remote && sameHost() && source.id == id)
+        source.models.cancel(ticket)
+        save(source)
+        changed()
+    }
+
+    // 首次核对给用户及时反馈；正常结束后仍完整重验。迟到的结果不能替换新选择或恢复已撤销的权限。
+    private fun validateModel(source: AgentThread, request: CliModelSwitch.Request) {
+        val duringTurn = source.running
+        scope.launch {
+            val target = withContext(agentStorageIo) {
+                try { accounts.conversationRoute(source.program, request.selection) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            }
+            val models = source.models
+            if (models.pending !== request || source.running != duringTurn) return@launch
+            val original = source.channel
+            val reason = when {
+                current !== source || !sameHost() || source.marker != request.marker ||
+                    source.loading || setup.active == source.program || rounds.active || projectReview.busy ->
+                    "会话已变化，未切换模型"
+                target == null -> "渠道或授权已变更，请重新选择模型"
+                request.keep && (original == null || target.binding?.copy(model = original.model) != original) ->
+                    "当前渠道已变化，请重新选择模型"
+                source.program == AgentProgram.ANTIGRAVITY && request.selection.pick != null && !managedAntigravityReady ->
+                    "请先更新 Antigravity，再切换模型"
+                duringTurn -> {
+                    request.label = target.label
+                    changed()
+                    return@launch
+                }
+                source.id in runtime.extensions.projectTools.state.value -> "请先处理项目修改，再切换模型"
+                all.values.count { it !== source && (it.live || it.loading) } >= 5 -> "请先关闭一个会话，再切换模型"
+                else -> null
+            }
+            if (reason != null) models.fail(reason)
+            if (reason != null || !models.consume(request)) {
+                save(source)
+                changed()
+                return@launch
+            }
+            // 主线程无挂起点。关闭原进程时撤回这一会话的临时项目权限，连接协程等它释放后再启动。
+            val closing = source.job
+            projectReview.invalidate()
+            if (request.keep) {
+                runtime.extensions.projectTools.revoke(source.id)
+                source.endConnection(keepText = true)
+                models.pin(request.selection)
+                save(source)
+                connect(source, selectNew = false)
+            } else {
+                preserve(source)
+                startPinned(source.program, request.selection, closing = closing)
+            }
+        }
+    }
+
     suspend fun recoverContext(source: AgentThread, marker: String) {
         check(!remote && sameHost() && current === source && !rounds.active)
         val bound = source.recoveryChannel(marker)
         val selected = CliSelection.launched(AgentModelChoice(bound.id, bound.revision, bound.model))
         withContext(agentStorageIo) {
-            check(accounts.binding(source.program, selected) == bound)
+            check(accounts.conversationRoute(source.program, selected).binding == bound)
             bound.requireAvailable(accounts)
         }
         check(current === source && sameHost() && !rounds.active && source.recoveryChannel(marker) == bound)
         // 保留原有历史，带入未发出的草稿。仅由用户再次点击发送才会发起新的推理请求。
-        start(source.program, source.draft, confirmed = selected)
+        check(!source.models.blocked)
+        startPinned(source.program, selected, source.draft)
     }
 
     fun send(thread: AgentThread, message: String, clearDraft: Boolean = true, effort: String? = null): Job {
         val text = message.trim()
         val session = checkNotNull(thread.session) { "Agent 未连接" }
-        check(thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
+        check(!thread.models.blocked && thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
         thread.stageSend(message, clearDraft)
         return submit(thread, session, text, trustWorkspace = false, original = message.takeIf { clearDraft }, effort = effort)
     }
@@ -807,6 +935,7 @@ internal class AgentPool(
     fun trustGemini(thread: AgentThread, marker: String) {
         check(!remote && sameHost() && current === thread && !rounds.active)
         val session = checkNotNull(thread.session)
+        check(!thread.models.blocked)
         val text = thread.trustRetry(marker)
         submit(thread, session, text, trustWorkspace = true)
     }
@@ -858,6 +987,7 @@ internal class AgentPool(
     }
 
     suspend fun cancel(thread: AgentThread) {
+        thread.models.fail("本轮已停止，未切换模型")
         if (stopChecking(thread)) return
         val attempt = thread.attempt
         val connection = thread.connection

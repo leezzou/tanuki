@@ -75,6 +75,9 @@ class ComponentReinstallTest {
             assertFalse(File(m.paths.pnpm, "${RuntimeManager.PNPM}/.verified").exists())
             val (pluginArchive, pluginHash) = archives.last()
             assertFalse(m.paths.downloads.list().orEmpty().any { it.startsWith(pluginArchive) })
+            repairNpmWithoutStartingDsh(m)
+            assertEquals(nodeHash, Downloader.hash(File(m.paths.node, "bin/node")))
+            nodeVersion(); assertData()
             // 另行请求插件工具，保留旧用例对 pnpm 可执行性和 Ubuntu 重装后数据保留的核对。
             File(downloads, pluginArchive).takeIf { it.isFile }?.let { archive ->
                 assertEquals(pluginHash, Downloader.hash(archive))
@@ -97,6 +100,61 @@ class ComponentReinstallTest {
             android.util.Log.i("TANUKI_PROBE","REAL_COMPONENT_REINSTALL ubuntu=${RuntimeManager.UBUNTU} node=${RuntimeManager.NODE} pnpm=${RuntimeManager.PNPM} data_preserved=true")
         } finally {
             try { cleanup(m,directory) } finally { InstrumentationRegistry.getInstrumentation().runOnMainSync { foreground.finish() } }
+        }
+    }
+
+    /** 只删除本用例刚安装的 npm 入口。用户已选另一版时，修复仍应使用原有官方版本。 */
+    private suspend fun repairNpmWithoutStartingDsh(m: RuntimeManager) {
+        val version = "0.3.0-rc.2"
+        val engine = File(m.paths.engines, version)
+        val bin = File(engine, "node_modules/@deepseek-ai/dsh/lib/bin.js")
+        val js = "require('fs').writeFileSync(__dirname + '/started', 'unexpected'); require('./missing-fixture-module')"
+        val lock = File(engine, "package-lock.json")
+        assertFalse(engine.exists())
+        assertNull(m.paths.read("installed.json"))
+        marker(bin, js)
+        marker(lock, "{}")
+        marker(File(engine, ".installed"), Downloader.hash(lock))
+        val metadata = JSONObject().put("ready", true).put("dsh", version)
+            .put("ubuntu", RuntimeManager.UBUNTU).put("node", RuntimeManager.NODE)
+        m.paths.atomic("installed.json", metadata.toString())
+        m.components.selectVersion(RuntimeComponent.NODE, "26.13.0")
+        try {
+            val npm = File(m.paths.node, "bin/npm")
+            java.nio.file.Files.delete(npm.toPath())
+            assertFalse(npm.exists())
+            val npmrc = File(m.paths.node, "etc/npmrc")
+            check(npmrc.parentFile!!.mkdir() && npmrc.createNewFile())
+            val setting = "registry=https://example.invalid/"
+            npmrc.writeText(setting)
+            m.mutation.withLock {
+                val failed = runCatching { m.components.ensureNode(preparedTools = m.requiredTools.value, repair = true) }
+                assertTrue(failed.exceptionOrNull()?.message.orEmpty().contains("备份"))
+                assertEquals(setting,npmrc.readText())
+                assertFalse(npm.exists())
+                check(npmrc.delete() && npmrc.parentFile!!.delete())
+                m.components.ensureNode(preparedTools = m.requiredTools.value, repair = true)
+                m.components.refresh()
+            }
+            val result = m.launcher.run(m.paths.root, listOf("/bin/sh", "-c", "npm --version"))
+            assertEquals(0, result.exitCode)
+            assertTrue(result.stdout.trim().matches(DshVersions.VERSION))
+            assertEquals(RuntimeManager.NODE, m.components.installedNodeVersion())
+            assertEquals("26.13.0", m.components.selected(RuntimeComponent.NODE).version)
+            assertEquals(version, m.paths.metadata().getString("dsh"))
+            assertTrue(DshVersions.isLockVerified(m.paths.engines, version))
+            assertEquals(js, bin.readText())
+            assertFalse(File(bin.parentFile, "started").exists())
+            assertFalse(m.paths.downloads.list().orEmpty().any { it.startsWith("pnpm-") })
+            assertFalse(File(m.paths.pnpm, "${RuntimeManager.PNPM}/.verified").exists())
+            assertNull(m.paths.read("component-transaction"))
+            assertFalse(File(m.paths.runtime, "node.previous").exists())
+            assertFalse(File(m.paths.runtime, "node.install").exists())
+            android.util.Log.i("TANUKI_PROBE", "NODE_REPAIR_OK original=${RuntimeManager.NODE} npm=true preserved=true")
+        } finally {
+            RuntimeManager.deleteTree(engine)
+            m.paths.deleteState("installed.json")
+            m.components.selectVersion(RuntimeComponent.NODE, RuntimeManager.NODE)
         }
     }
 

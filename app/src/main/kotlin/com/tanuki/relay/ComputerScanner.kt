@@ -24,9 +24,12 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.DecodeHintType
+import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.BarcodeView
 import com.journeyapps.barcodescanner.CameraPreview
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
+import com.tanuki.runtime.ComputerTarget
 import com.tanuki.runtime.RemoteWizardValidation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -37,11 +40,20 @@ internal sealed interface ComputerCode {
     class Remote(val code: PairCode) : ComputerCode
     class Desktop(val link: DesktopLink) : ComputerCode
     class Ssh(val link: String) : ComputerCode
+    class DirectSsh(val link: String) : ComputerCode
 }
 
 internal fun readComputerCode(value: String): ComputerCode {
     pairRequire(value.length in 1..8192, "请使用电脑生成的配对码")
     val raw = value.trim()
+    if (raw.startsWith("ssh://")) {
+        // 先核对数值内网地址，再复用手输解析。扫码只预填登录表单，不接受凭据和信任指令。
+        val lan = raw == value.trim(' ', '\r', '\n') && desktopAddress(raw.substringAfter('@', "")) != null
+        val target = if (lan) ComputerTarget.parse(raw) else null
+        pairRequire(target?.user != null && raw == "ssh://${target.user}@${target.host}:${target.port}",
+            "请使用豆芽生成的局域网 SSH 二维码，或返回手动输入地址")
+        return ComputerCode.DirectSsh(raw)
+    }
     DesktopLink.parse(raw)?.let { return ComputerCode.Desktop(it) }
     if (raw.startsWith("tanuki-relay://")) {
         pairRequire(RemoteWizardValidation.relayLink(raw) == null, "SSH 中继码无效，请在电脑上重新生成")
@@ -74,7 +86,7 @@ private fun SecureComputerSheet(title: String, close: () -> Unit, content: @Comp
 }
 
 @Composable
-internal fun ComputerScanner(onCancel: () -> Unit, onCode: (String) -> Unit) {
+internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -84,6 +96,7 @@ internal fun ComputerScanner(onCancel: () -> Unit, onCode: (String) -> Unit) {
     var permitted by remember { mutableStateOf(context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var reading by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf(false) }
+    var help by remember { mutableStateOf(false) }
     var pasted by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var closed by remember { mutableStateOf(false) }
@@ -116,13 +129,25 @@ internal fun ComputerScanner(onCancel: () -> Unit, onCode: (String) -> Unit) {
         }
     }
     SecureComputerSheet("扫码连接电脑", close = { closed = true; onCancel() }) {
-        Text("在 DSH Go 电脑版打开「设备 → 连接手机」，或使用 DSH Remote、SSH 中继的配对码。",
-            style = MaterialTheme.typography.bodyMedium)
+        Text("支持局域网 SSH、DSH Go 电脑版、DSH Remote 和自建中继。", style = MaterialTheme.typography.bodyMedium)
+        TextButton(onClick = { help = !help }) {
+            Text(if (help) "收起说明" else "电脑上怎么生成二维码？")
+        }
+        if (help) {
+            Text("电脑开启 SSH 并安装 Node.js 后，从豆芽发布页下载 douya-ssh.mjs，进入下载目录运行",
+                style = MaterialTheme.typography.bodyMedium)
+            Text("node douya-ssh.mjs", fontFamily = FontFamily.Monospace)
+            Text("手机和电脑连接同一 Wi-Fi。", style = MaterialTheme.typography.bodySmall)
+            Text("DSH Go 电脑版请打开「设备 → 连接手机」。", style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = { closed = true; onAddress() }, enabled = !closed && !reading) {
+                Text("直接输入电脑地址")
+            }
+        }
         if (manual) {
             OutlinedTextField(pasted, onValueChange = {
                 if (it.length <= 8192) { pasted = it; error = null }
                 else { pasted = ""; error = "链接过长，请重新复制" }
-            }, modifier = Modifier.fillMaxWidth(), label = { Text("电脑配对链接") },
+            }, modifier = Modifier.fillMaxWidth(), label = { Text("SSH 地址或电脑配对链接") },
                 singleLine = true, visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
             Button(onClick = { accept(pasted) }, enabled = pasted.isNotBlank() && !reading,
@@ -136,7 +161,11 @@ internal fun ComputerScanner(onCancel: () -> Unit, onCode: (String) -> Unit) {
                 modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).aspectRatio(1f),
                 factory = { owner ->
                     BarcodeView(owner).apply {
-                        decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                        // 逐帧交替识别深浅色底，桌面深色模式无需先截图反色。
+                        decoderFactory = DefaultDecoderFactory(
+                            listOf(BarcodeFormat.QR_CODE),mapOf(DecodeHintType.TRY_HARDER to true),
+                            null,Intents.Scan.MIXED_SCAN
+                        )
                         addStateListener(object : CameraPreview.StateListener {
                             override fun previewSized() = Unit
                             override fun previewStarted() = Unit
@@ -222,7 +251,7 @@ internal fun DesktopConfirm(
                         finally { busy = false }
                     }
                 }
-            }, modifier = Modifier.fillMaxWidth()) { Text("配对并打开电脑上的 DSH") }
+            }, modifier = Modifier.fillMaxWidth()) { Text("配对并选择助手") }
         }
     }
 }

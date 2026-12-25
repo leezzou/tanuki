@@ -26,6 +26,7 @@ import kotlin.concurrent.thread
 /** 使用真实 HTTP 字节流与磁盘文件。仅在现有测试连接入口把合成地址路由到回环，不改生产信任边界。 */
 class DownloadLoopbackTest {
     private val url = "https://nodejs.org/dist/douya-fixture.tar.gz"
+    private val mirror = "https://repo.huaweicloud.com/nodejs/douya-fixture.tar.gz"
     private val bytes = ByteArray(8192) { (it % 251).toByte() }
     private val old = ByteArray(bytes.size) { 37 }
     private val offset = 3001
@@ -79,11 +80,11 @@ class DownloadLoopbackTest {
         }
         init { thread(isDaemon = true, name = "douya-download-fixture") { serving.run() } }
 
-        suspend fun fetch(target: File, progress: (Long, Long) -> Unit = { _, _ -> }): File =
+        suspend fun fetch(target: File, source: String = url, progress: (Long, Long) -> Unit = { _, _ -> }): File =
             Downloader({ requested ->
-                check(requested.toString() == url)
+                check(requested.toString() == source)
                 URL("http://127.0.0.1:${socket.localPort}/fixture").openConnection(Proxy.NO_PROXY) as HttpURLConnection
-            }, progress, retryDelay = { waits += it }).fetch(url, target, sha, bytes.size.toLong())
+            }, progress, retryDelay = { waits += it }).fetch(source, target, sha, bytes.size.toLong())
 
         override fun close() {
             socket.close()
@@ -122,6 +123,105 @@ class DownloadLoopbackTest {
         assertArrayEquals(bytes, fetch(file).readBytes())
         assertEquals(listOf(Request(), resumed(), resumed(), resumed()), seen)
     }
+
+    @Test(timeout = 15_000) fun anOfflineFallbackMustNotDestroyAnExistingResumableArchive() = fixture(
+        Reply(bytes, tag, end = offset), Reply(bytes, tag, start = offset),
+    ) { file ->
+        interrupt(file)
+        val offline = Downloader({ throw java.io.IOException("合成离线 $mirror") }, { _, _ -> }, retryDelay = {})
+        val failure = runCatching { offline.fetch(mirror, file, sha, bytes.size.toLong()) }.exceptionOrNull()
+        assertTrue(failure is java.io.IOException)
+        assertFalse(failure?.message.orEmpty().contains(mirror))
+        assertArrayEquals(bytes.copyOf(offset), File(file.path + ".part").readBytes())
+        assertArrayEquals(bytes, fetch(file).readBytes())
+        assertEquals(listOf(Request(), resumed()), seen)
+    }
+
+    private suspend fun Server.interrupt(file: File) {
+        val failure = runCatching {
+            fetch(file) { done, _ -> if (done == offset.toLong()) throw CancellationException("模拟断网") }
+        }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertArrayEquals(bytes.copyOf(offset), File(file.path + ".part").readBytes())
+    }
+
+    @Test(timeout = 15_000) fun rejectedOrEmptyFallbackResponsesLeaveTheFirstMirrorResumable() {
+        val missing = Reply(byteArrayOf(), null, status = 404)
+        for (failed in listOf(
+            listOf(missing),
+            List(3) { Reply(byteArrayOf(), null, status = 416) },
+            List(3) { Reply(bytes, tag, start = offset) },
+            List(3) { Reply(old, previous, end = 0) },
+            listOf(Reply(old.copyOf(offset), previous)),
+        )) fixture(Reply(bytes, tag, end = offset), *failed.toTypedArray(), Reply(bytes, tag, start = offset)) { file ->
+            interrupt(file)
+            assertTrue(runCatching { fetch(file, mirror) }.isFailure)
+            assertArrayEquals(bytes.copyOf(offset), File(file.path + ".part").readBytes())
+            assertArrayEquals(bytes, fetch(file).readBytes())
+            assertEquals(List(1 + failed.size) { Request() } + resumed(), seen)
+        }
+    }
+
+    @Test(timeout = 15_000) fun automaticSelectionOnlyPrefersReusableBytesFromAKnownSource() =
+        fixture(Reply(bytes, tag, end = offset)) { file ->
+            interrupt(file)
+            fun preferred() = Downloader.interruptedSource(file, bytes.size.toLong(), listOf(mirror, url))
+            assertEquals(url, preferred())
+            assertNull(Downloader.interruptedSource(file, bytes.size.toLong(), listOf(mirror)))
+            assertNull(Downloader.interruptedSource(file, offset - 1L, listOf(url)))
+            val verifier = File(file.path + ".etag")
+            verifier.writeText("W/$tag")
+            assertNull(preferred())
+            verifier.delete()
+            assertNull(preferred())
+            val external = File(file.parentFile, "fixture").apply { writeText(tag) }
+            Files.createSymbolicLink(verifier.toPath(), external.toPath())
+            assertNull(preferred())
+            assertTrue(runCatching { fetch(file) }.exceptionOrNull() is IllegalStateException)
+            assertEquals(tag, external.readText())
+        }
+
+    @Test(timeout = 15_000) fun switchingToAHealthyMirrorNeverAppendsEvenWithAnIdenticalValidator() =
+        fixture(Reply(old, tag, end = offset), Reply(bytes, tag, end = offset), Reply(bytes, tag, start = offset)) { file ->
+            assertTrue(runCatching {
+                fetch(file) { done, _ -> if (done == offset.toLong()) throw CancellationException("暂停") }
+            }.exceptionOrNull() is CancellationException)
+            assertArrayEquals(bytes, fetch(file, mirror).readBytes())
+            assertEquals(listOf(Request(), Request(), resumed()), seen)
+        }
+
+    @Test(timeout = 15_000) fun cancellationJustBeforeHashingCanFinishOfflineWithTheExpectedLengthAndDigest() =
+        fixture(Reply(bytes, tag)) { file ->
+            val failure = runCatching {
+                fetch(file) { done, _ -> if (done == bytes.size.toLong()) throw CancellationException("暂停") }
+            }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertFalse(file.exists())
+            val offline = Downloader({ error("已下载完整归档，应在本地校验") }) { _, _ -> }
+            assertArrayEquals(bytes, offline.fetch(url, file, sha, bytes.size.toLong()).readBytes())
+            assertEquals(listOf(Request()), seen)
+            for (suffix in listOf(".part", ".etag", ".source")) assertFalse(File(file.path + suffix).exists())
+        }
+
+    @Test(timeout = 15_000) fun aVerifiedPartialWithoutDeclaredLengthStillFinishesOffline() = fixture { file ->
+        file.parentFile!!.mkdirs()
+        File(file.path + ".part").writeBytes(bytes)
+        val offline = Downloader({ error("匹配已知摘要时无需联网") }) { _, _ -> }
+        assertArrayEquals(bytes, offline.fetch(url, file, sha).readBytes())
+        assertTrue(seen.isEmpty())
+    }
+
+    @Test(timeout = 15_000) fun wrongDigestOnAnExistingFullLengthPartialCannotReplaceThePreviousArchive() =
+        fixture(Reply(bytes, tag)) { file ->
+            file.parentFile!!.mkdirs()
+            file.writeText("上次安装")
+            File(file.path + ".part").writeBytes(old)
+            val offline = Downloader({ throw java.io.IOException("合成离线") }, { _, _ -> }, retryDelay = {})
+            assertTrue(runCatching { offline.fetch(url, file, sha, bytes.size.toLong()) }.isFailure)
+            assertEquals("上次安装", file.readText())
+            assertArrayEquals(bytes, fetch(file).readBytes())
+            assertEquals(listOf(Request()), seen)
+        }
 
     @Test(timeout = 15_000) fun malformedValidatorNeverBecomesAnIfRangeHeader() =
         fixture(Reply(old, "unquoted", end = offset), Reply(bytes, tag)) { file ->

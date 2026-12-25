@@ -175,4 +175,6 @@ python3 scripts/prepare-app-release.py --version <明确版本> --version-code <
 
 `production` 使用仓库外正式密钥、环境密码和 `scripts/sign-release.sh`；包名 `com.tanuki.modern`，不与 workspacecheck 混用，不进入本自动发布器。正式包名、证书/迁移和发布另按明确授权执行，不卸载旧 App 绕过签名限制。
 
+从 0.1.47 开始，电脑端 SSH 地址助手随发布附件一起分发。打包命令增加 `--include-ssh-helper`，上传前核实 `douya-ssh.mjs` 与对应提交中的脚本逐字节相同，并且 `RELEASE-SHA256SUMS` 包含该独立附件。脚本自带二维码编码器的 MIT 许可，保留文件头和署名。
+
 PRoot/talloc 等 GPL/LGPL 对应源码、补丁、构建脚本与许可必须和 APK 同时提供。`package-native-sources.sh` 与 `package-source.py` 是已有打包入口，公开文件/归档检查遵守 [上传检查](PUBLICATION.md)，取包分类见 [ARTIFACTS](ARTIFACTS.md)，客户端发现与安装边界见 [APP-UPDATES](APP-UPDATES.md)。历史构建、失败、设备未验与旧版本事实继续保留在 [TEST-REPORT](TEST-REPORT.md) 与各自交接，不把旧结果写成本轮已测。

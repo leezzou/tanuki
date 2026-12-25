@@ -371,6 +371,7 @@ class _ConversationState extends State<Conversation> {
       final ssh = chat.has('sshOnly');
       final online = chat.has('online');
       final preparing = chat.has('busy') && !online && !ssh;
+      final progress = preparing && chat.has('preparingComponents');
       final selectAgent = ssh || _chooseAgentFirst(chat);
       final setup =
           !failed &&
@@ -422,7 +423,7 @@ class _ConversationState extends State<Conversation> {
                           ? '尚未确认送达'
                           : '暂时无法载入对话'
                     : setup
-                    ? '在哪里运行？'
+                    ? (progress ? '正在准备本机环境' : '在哪里运行？')
                     : needsSession && _hasSshTerminal(chat)
                     ? '已连接 ${chat.text("host")}'
                     : needsSession && selectAgent && !ssh
@@ -434,13 +435,33 @@ class _ConversationState extends State<Conversation> {
               ),
               const SizedBox(height: 16),
               if (setup) ...[
-                for (final (icon, title, hint, method) in [
-                  (
-                    Icons.phone_android_rounded,
-                    '这台手机',
-                    preparing ? '查看准备进度' : '准备本机环境',
-                    preparing ? 'runtime' : 'start',
+                if (progress)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 380),
+                    child: Card(
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _PreparationStatus(chat),
+                          const Divider(height: 1),
+                          TextButton.icon(
+                            onPressed: () => widget.open('runtime'),
+                            icon: const Icon(Icons.tune_rounded, size: 18),
+                            label: const Text('查看详情或取消'),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
+                for (final (icon, title, hint, method) in [
+                  if (!progress)
+                    (
+                      Icons.phone_android_rounded,
+                      '这台手机',
+                      preparing ? '查看准备进度' : '准备本机环境',
+                      preparing ? 'runtime' : 'start',
+                    ),
                   (Icons.dns_outlined, '连接电脑', '扫码或输入 SSH 地址', 'hosts'),
                 ])
                   ConstrainedBox(
@@ -457,11 +478,12 @@ class _ConversationState extends State<Conversation> {
                       ),
                     ),
                   ),
-                TextButton.icon(
-                  onPressed: () => widget.open('agents'),
-                  icon: const Icon(Icons.swap_horiz_rounded),
-                  label: const Text('选择 Agent'),
-                ),
+                if (!progress)
+                  TextButton.icon(
+                    onPressed: () => widget.open('agents'),
+                    icon: const Icon(Icons.swap_horiz_rounded),
+                    label: const Text('选择 Agent'),
+                  ),
               ] else if (failed || needsSession) ...[
                 if (failed)
                   Padding(
@@ -654,7 +676,7 @@ class _ConversationState extends State<Conversation> {
                         label: chat.canRecover
                             ? '取回提问'
                             : chat.has('cli')
-                            ? (chat.has('live') ? '关闭' : '另开会话')
+                            ? (chat.has('live') ? '关闭' : '继续对话')
                             : '重连',
                         onTap: chat.canRecover
                             ? chat.recoverPrompt

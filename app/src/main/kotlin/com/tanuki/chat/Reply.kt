@@ -34,6 +34,8 @@ internal fun AgentThread.forkReply(seq: Int): AgentThread {
     require(rows.length() > 0 && route.isNotBlank())
     return AgentThread(program).also { child ->
         child.route = route
+        child.models.pinned = models.pinned
+        child.models.loseContext()
         child.activeModel = activeModel
         rows.objects().forEach(child::restoreMessage)
         child.title = "分支 · " + title.take(90)
@@ -116,7 +118,10 @@ internal class ReplyController(
                 return null
             }
             require(row["partial"] != true)
-            if (current != null) check(current.live && !current.running && !current.loading)
+            if (current != null) {
+                check(current.live && !current.running && !current.loading)
+                if (!agents.remote) current.models.checkSend(requireNotNull(call.argument<String>("modelTicket")))
+            }
             else check(connected && !state.loading && !state.running && !state.sending && !state.creating && !state.stopping)
             if (call.method == "retryReply") {
                 val prompt = history.retryPrompt(seq)

@@ -271,9 +271,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     private val agentAccess = AgentAccess()
 
     internal suspend fun openProgram(program: AgentProgram, connectionId: Int?): AgentPipe {
+        val generation = if (connectionId == null) backends.workspaceGeneration.value else null
         val request = withContext(Dispatchers.IO) { AgentSetupRequest.launch(context, program) }
         return agentAccess.open(connectionId, program, null) {
-            if (connectionId == null) localAgentPipe(program.argv, request)
+            if (connectionId == null) localAgentPipe(program.argv, request, checkNotNull(generation))
             else remoteHost.openAgentSetup(request, connectionId)
         }
     }
@@ -330,20 +331,38 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
 
-    internal suspend fun openExtension(): AgentPipe = localPipe(false) {
-        check(!backends.stopped && state.value.remote.usingPhone)
-        launcher.extension(backends.current)
+    /** 单独打开终端或检测 MCP 也必须服从手动选择。已存在的管道仍归原进程，不在这里改动。 */
+    private suspend fun selectedPipe(
+        expected: RuntimeBackend?, create: (RuntimeBackend) -> LocalAgentChild
+    ): AgentPipe {
+        val generation = backends.workspaceGeneration.value
+        return localPipe(false) {
+            check(!backends.stopped && state.value.remote.usingPhone)
+            val selected = backends.picker().launchTarget(generation)
+            selected.requireCurrent(backends.workspaceGeneration.value)
+            val backend = backends.find(selected.id)
+            if (expected != null && backend !== expected) throw LaunchSelectionRequired()
+            create(backend)
+        }
     }
 
-    internal suspend fun openTerminalPipe(backend: RuntimeBackend): AgentPipe =
-        localPipe(false) {
-            check(backends.current.id == backend.id) { "运行方式已切换" }
-            launcher.terminal(backend)
-        }
+    internal suspend fun openExtension(): AgentPipe = selectedPipe(null, launcher::extension)
 
-    private suspend fun localAgentPipe(program: List<String>, setup: AgentSetupRequest?): AgentPipe {
+    internal suspend fun openTerminalPipe(backend: RuntimeBackend): AgentPipe =
+        selectedPipe(backend, launcher::terminal)
+
+    private suspend fun localAgentPipe(
+        program: List<String>, setup: AgentSetupRequest?, generation: Long = backends.workspaceGeneration.value
+    ): AgentPipe {
         val args = AgentProcess.checked(program)
-        return localPipe(setup?.chatBridge == true) { launcher.spawnSelectedAgent(args, setup) }
+        return try {
+            localPipe(setup?.chatBridge == true) {
+                launcher.spawnSelectedAgent(args, setup, expectedGeneration = generation)
+            }
+        } catch (_: LaunchSelectionRequired) {
+            // AgentPool 只向对话展示固定的本机准入提示，不把后端不可用误报为未登录。
+            throw AgentBusy(LAUNCH_SELECTION_REQUIRED)
+        }
     }
 
     private suspend fun localPipe(bridge: Boolean, spawn: suspend () -> LocalAgentChild): AgentPipe {
@@ -355,7 +374,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         fun checkReady() {
             val current = state.value
             if (stopping || current.operationActive || externalBusyActive()) throw AgentBusy()
-            check(current.permitsLocalClient(components.state.value)) {
+            check(current.permitsLocalClient(components.state.value, dshClaimed = hasDshService())) {
                 "本机运行环境暂不可用"
             }
         }
@@ -466,6 +485,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     }
 
     internal fun installBase(baseOnly: Boolean, repair: Boolean) = launchExclusive("initialize") {
+        check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先在运行状态与备份中完成数据恢复" }
         backends.beforeInstall()
         if (repair || backends.changes.recoveryPending) {
             phase("恢复未完成的组件事务", EnvironmentState.CHECKING)
@@ -482,7 +502,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             return@launchExclusive
         }
         ensureUbuntuTools()
-        installNode()
+        components.ensureNode(preparedTools = requiredTools.value, repair = repair)
         phase("验证 Node.js、npm 与豆芽 Bridge", EnvironmentState.VERIFYING)
         val result = diagnostics(baseOnly = true)
         check(result.exitCode == 0) { "基础环境检查失败：${result.stderr.takeLast(1200)}" }
@@ -531,7 +551,6 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(components.baseReady()) { "请先完成 Ubuntu 和 Node.js 安装" }
         val before = state.value.environment
         ensureUbuntuTools()
-        if (components.state.value.dshInstalled) ensurePnpm()
         check(requiredTools.value.passed) { "基础工具检查尚未通过" }
         state.update { it.copy(stage="基础工具已检查，缺失项已补齐",environment=before,download=null,phasePercent=null) }
     }
@@ -717,7 +736,6 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             if(component.isNotEmpty())state.update { it.copy(bytes=file.length(),total=file.length(),download=RuntimeDownloadProgress(component,source,file.length(),file.length(),0,reused)) }
         }
     }
-    private suspend fun installNode() = components.ensureNode(preparedTools = requiredTools.value)
     suspend fun ensurePnpm(nodeHome:File?=null) {
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
         val shared = localAgentCount != 0
@@ -768,6 +786,11 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                               replaceExisting:Boolean=false, validate:(suspend (File)->Unit)?=null) {
         require(version.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))
         val final = File(paths.engines, version)
+        fun checkTarget() {
+            check(java.nio.file.Files.isDirectory(paths.engines.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                !java.nio.file.Files.isSymbolicLink(final.toPath())) { "DSH 安装目录已变化，请检查本机环境" }
+        }
+        checkTarget()
         if (!replaceExisting && File(final, ".installed").exists()) {
             val lock = File(final, "package-lock.json")
             require(lock.exists() && Downloader.hash(lock) == File(final, ".installed").readText()) { "已安装 DSH 的依赖锁不一致，请保留用户数据后修复此版本" }
@@ -791,12 +814,14 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         File(stage, ".installed").writeText(Downloader.hash(lock))
         validate?.invoke(stage)
         check(File(stage,"node_modules/@deepseek-ai/dsh/lib/bin.js").isFile) { "候选 DSH 程序不完整" }
+        checkTarget()
         if(final.exists()) {
             check(replaceExisting) { "候选目录冲突，当前版本保留" }
             components.replaceEngine(version) {
                 backends.changes.commit { check(stage.renameTo(final)) { "无法提交候选 DSH" } }
             }
         } else backends.changes.commit {
+            checkTarget()
             check(!final.exists() && stage.renameTo(final)) { "候选目录冲突" }
         }
         deleteTree(container); deleteTree(isolated)
@@ -1032,9 +1057,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     }
 
     /** 记录一次失败并按策略决定是否自动重启；不删除用户数据、不重放任务。 */
-    @Synchronized private fun applyFailure(kind: FailureKind, result: CommandResult?) {
+    @Synchronized private fun applyFailure(kind: FailureKind, result: CommandResult?, launch: SelectedLaunch?) {
         val nowMillis = System.currentTimeMillis()
-        val decision = failurePolicy.onFailure(recoveryState.value, kind, nowMillis, result?.exitCode)
+        val decision = failurePolicy.onFailure(recoveryState.value, kind, nowMillis, result?.exitCode).forLaunch(launch)
         publishRecovery(decision.state)
         val message = Redact.text(decision.summary)
         runCatching { paths.atomic("last-error", message) }
@@ -1133,6 +1158,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             if (prepared != recoveryState.value) publishRecovery(prepared)
             runtimeGeneration++
             val attempt = RunAttempt(prepared.mode, startupTrace(runtimeGeneration))
+            val workspaceGeneration = backends.workspaceGeneration.value
             state.update { it.copy(service=ServiceState.STARTING,error="",recovery=prepared,failedOperation=null,
                 startup=attempt.trace.snapshot(),stage=StartupStage.QUEUED.label,download=null,bytes=0,total=-1,phasePercent=null) }
             serverJob = scope.launch {
@@ -1140,11 +1166,16 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                     var completion: Deferred<CommandResult>? = null
                     var launchedChild: Child? = null
                     var launched = false
+                    var selection: SelectedLaunch? = null
                     var timedOut = false
                     try {
                         attempt.trace.phase(StartupStage.CHECKING)
                         check(state.value.environment == EnvironmentState.READY) { "请先完成初始化" }
                         check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先恢复匹配快照或完成中断版本检查" }
+                        val safe = attempt.mode == RecoveryMode.SAFE
+                        selection = dshLaunch(safe, state.value.update == UpdateState.RESTORED_PENDING_CHECK,
+                            automatic, early) { backends.picker().launchTarget(workspaceGeneration) }
+                        selection?.requireCurrent(backends.workspaceGeneration.value)
                         workspaceStorage.requireCanStart()
                         state.update { it.copy(service = ServiceState.STARTING, web = if (remoteMachine.remoteActive) it.web else WebState.DISCONNECTED, webHealthy = false, error = "") }; paths.atomic("service", "starting")
                         attempt.trace.phase(StartupStage.PNPM)
@@ -1160,21 +1191,20 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         attempt.trace.phase(StartupStage.TOOLS)
                         val startupTools = DshStartup.prepare(context, paths)
                         val startupConfig = DshStartupConfig.fromEnvironment()
-                        val safe = attempt.mode == RecoveryMode.SAFE
                         val safeDshData = paths.safeDshData
                         val rescueProfileExists = File(safeDshData, "profiles/rescue").isDirectory
                         val dshArguments = failurePolicy.startArguments(v, safe, rescueProfileExists)
                         // 正常模式只给客体受控客户端；安全模式不加载用户插件/配置，也不挂载手机写入工具。
                         if (!safe) phoneFiles.start()
                         attempt.trace.phase(StartupStage.PROCESS)
-                        val selected = if (safe || automatic || state.value.update == UpdateState.RESTORED_PENDING_CHECK)
-                            backends.compatible else backends.current
+                        val selected = selection?.let { backends.find(it.id) } ?: backends.compatible
                         val attemptId = attempt.trace.snapshot().attemptId
                         fun isCurrent() = runtimeGeneration == attemptId && !stopping
                         var fallback = ""
                         suspend fun launchAndAwait(mode: RuntimeBackend): Pair<Child, Deferred<CommandResult>> {
                             currentCoroutineContext().ensureActive()
                             if (!isCurrent()) throw CancellationException("启动请求已失效")
+                            selection?.requireCurrent(backends.workspaceGeneration.value)
                             if (mode !== backends.compatible) {
                                 fallback = mode.restriction().orEmpty()
                                 check(fallback.isEmpty())
@@ -1186,6 +1216,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                 fallback = "${mode.title} 未能启动助手"
                                 EngineLaunchPreferences.report("正在使用 ${mode.title} 启动助手")
                             }
+                            selection?.requireCurrent(backends.workspaceGeneration.value)
                             val c = mode.spawn(GuestCommand(
                                 paths.root, listOf("/opt/node/bin/node") + dshArguments,
                                 home = if (safe) paths.safeHome else paths.home,
@@ -1230,10 +1261,15 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             currentCoroutineContext().ensureActive()
                             // 必须在首次端点发布前，且用户没有停止。清理和旧输出完成后再检查一次，
                             // 绝不对已经可见的会话或已失效的启动代次重放启动。
-                            fun canRetry() = permitEngineRetry(selected !== backends.compatible,
+                            fun canRetry() = permitEngineRetry(selected !== backends.compatible &&
+                                selection?.mayFallback == true,
                                 attempt.trace.snapshot().stage >= StartupStage.ENDPOINT, isCurrent(),
                                 error is CancellationException && error !is TimeoutCancellationException)
-                            if (error is EngineProbeCleanupFailure || !canRetry()) throw error
+                            if (error is EngineProbeCleanupFailure || error is LaunchSelectionRequired) throw error
+                            if (!launched && selection?.mayFallback == false &&
+                                (error !is CancellationException || error is TimeoutCancellationException))
+                                throw LaunchSelectionRequired()
+                            if (!canRetry()) throw error
                             launchedChild?.stop()
                             completion?.join()
                             synchronized(this@RuntimeManager) {
@@ -1309,7 +1345,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                         paths.atomic("service", "stopped")
                                     } else {
                                         val kind = failurePolicy.classify(failureEvidence(attempt, true, false, "", result))
-                                        applyFailure(kind, result)
+                                        applyFailure(kind, result, selection)
                                     }
                                 }
                             }
@@ -1345,7 +1381,19 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         val kind = failurePolicy.classify(evidence)
                         synchronized(this@RuntimeManager) {
                             if (runtimeGeneration == attempt.trace.snapshot().attemptId && !stopping) {
-                                if (!launched && t is com.tanuki.storage.WorkspaceBudgetExceeded) {
+                                if (t is LaunchSelectionRequired && cleanup == null) {
+                                    // 后端选择失效不计为 DSH 崩溃。保留偏好和恢复状态，只接受用户的新请求。
+                                    val message = LAUNCH_SELECTION_REQUIRED
+                                    val problem = AppFailure(FailureDomain.RUNTIME, FailureCause.COMPATIBILITY,
+                                        "请重新确认运行方式", message, message,
+                                        FailureAction(FailureActionKind.OPEN_SETTINGS, "打开设置"),
+                                        occurredAtMillis = System.currentTimeMillis())
+                                    runCatching { paths.atomic("service", "failed") }
+                                    runCatching { paths.atomic("last-error", message) }
+                                    state.update { it.copy(service = ServiceState.FAILED, webHealthy = false,
+                                        error = message, failure = problem, failureRevision = it.failureRevision + 1) }
+                                    event(message)
+                                } else if (!launched && t is com.tanuki.storage.WorkspaceBudgetExceeded) {
                                     // 本机配额需要用户主动调整。保留具体原因，不触发故障重启或安全模式。
                                     val message = checkNotNull(t.message)
                                     val problem = AppFailure(
@@ -1360,7 +1408,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                     event(message)
                                 } else {
                                     fail(t)
-                                    applyFailure(kind, result)
+                                    applyFailure(kind, result, selection)
                                 }
                             }
                         }

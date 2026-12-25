@@ -75,6 +75,9 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
                     } finally { link.finish() }
                     mapOf("ok" to true,"count" to count,"ms" to ((System.nanoTime()-start)/1_000_000))
                 } catch (e: CancellationException) { throw e }
+                catch (_: com.tanuki.runtime.LaunchSelectionRequired) {
+                    mapOf("ok" to false, "issue" to "selection")
+                }
                 catch (_: Exception) { mapOf("ok" to false) }
                 finally { probes.release() }
             }

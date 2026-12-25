@@ -428,6 +428,48 @@ void main() {
     expect(calls, ['start', 'hosts']);
   });
 
+  testWidgets('首页直接显示真实阶段与下载量，阶段切换时不沿用旧百分比', (tester) async {
+    final chat = await open(tester, {'id': '', 'online': false});
+    chat.apply({
+      'preparingComponents': true,
+      'busy': true,
+      'elapsed': 17,
+      'stage': '下载运行工具',
+      'received': 1024 * 1024,
+      'total': 4 * 1024 * 1024,
+    });
+    await tester.pump();
+    expect(find.text('下载运行工具'), findsOneWidget);
+    expect(find.text('当前阶段 25%'), findsOneWidget);
+    expect(find.text('已用 17 秒'), findsOneWidget);
+    expect(find.textContaining('1.0 MiB / 4.0 MiB'), findsOneWidget);
+    expect(find.text('准备本机环境'), findsNothing);
+    expect(find.text('连接电脑'), findsOneWidget);
+    chat.apply({'stage': '校验系统组件', 'received': 0, 'total': 0});
+    await tester.pump();
+    expect(find.text('校验系统组件'), findsOneWidget);
+    expect(find.textContaining('当前阶段'), findsNothing);
+    expect(
+      tester
+          .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+          .value,
+      isNull,
+    );
+    tester.view.physicalSize = const Size(255, 331);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    chat.apply({
+      'busy': false,
+      'agentReady': true,
+      'preparingComponents': false,
+      'baseReady': true,
+    });
+    await tester.pump();
+    expect(find.text('基础环境已就绪'), findsOneWidget);
+    expect(find.text('选择 Agent'), findsOneWidget);
+    expect(find.text('校验系统组件'), findsNothing);
+    expect(calls, isEmpty);
+  });
   testWidgets('小窗无会话也可直接打开抽屉四个入口，选择后自动收起', (tester) async {
     await open(tester, {'id': '', 'online': false});
     tester.view.physicalSize = const Size(240, 180);

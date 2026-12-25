@@ -81,7 +81,8 @@ data class RuntimeComponentCardModel(
     val selectionNotice: String = "",
     val guided: Boolean = false,
     /** 与当前组件匹配的统一错误；为空表示最近一次失败不属于这里。 */
-    val failure: AppFailure? = null
+    val failure: AppFailure? = null,
+    val incomplete: Boolean = false
 )
 
 @Composable
@@ -157,6 +158,7 @@ fun RuntimeComponentCard(
             Text(
                 when {
                     model.failure != null -> "安装没有完成"
+                    model.incomplete -> "待修复"
                     model.installed -> "已安装"
                     else -> "未安装"
                 },
@@ -276,14 +278,14 @@ fun RuntimeComponentCard(
                         ) { Text("卸载") }
                     } else {
                         Button(
-                            onClick = onInstall,
+                            onClick = if (model.incomplete) onReinstall else onInstall,
                             enabled = canAct,
                             shape = MaterialTheme.shapes.large,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 56.dp)
                         ) {
-                            Text(if (busy) "进行中…" else if(model.guided)"安装组件" else "安装")
+                            Text(if (busy) "进行中…" else if (model.incomplete) "重新安装" else if(model.guided)"安装组件" else "安装")
                         }
                     }
                 }

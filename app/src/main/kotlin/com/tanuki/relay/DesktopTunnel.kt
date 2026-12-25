@@ -218,7 +218,9 @@ internal class DesktopTunnel private constructor(
     }
 
     fun release(id: Int, reset: Boolean) {
-        if (pipes.remove(id) != null && reset && usable())
+        // 与登记和关闭快照共用锁，避免复制单元素集合时恰好移除最后一条流。发包始终在锁外。
+        val released = synchronized(pipes) { pipes.remove(id) }
+        if (released != null && reset && usable())
             scope.launch { runCatching { send(3,id) } }
     }
 

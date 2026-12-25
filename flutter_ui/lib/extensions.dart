@@ -76,6 +76,8 @@ class _ExtensionsState extends State<_Extensions> {
           if (local) {
             probes[args['name'] as String] = probe['ok'] == true
                 ? '连接正常 · ${probe['count']} 个工具 · ${probe['ms']} 毫秒'
+                : probe['issue'] == 'selection'
+                ? '请在「运行环境」中确认运行方式'
                 : '连接失败，请检查服务配置';
             return;
           }

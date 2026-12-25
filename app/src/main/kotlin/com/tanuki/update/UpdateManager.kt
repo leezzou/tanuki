@@ -173,7 +173,10 @@ class UpdateManager(
                         JSONObject(bytes.toString(Charsets.UTF_8))
                     } finally { connection.disconnect() }
                     val versions = metadata.getJSONObject("versions")
-                    val list = versions.keys().asSequence().filter { it.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")) }.toList().sortedWith { a,b -> VersionOrder.compare(b,a) }.take(40).map { version ->
+                    val ordered = versions.keys().asSequence().filter { it.matches(DshVersions.VERSION) }
+                        .sortedWith { a,b -> VersionOrder.compare(b,a) }.toList()
+                    val current = DshVersions.reinstallVersion(manager.paths.engines,manager.paths.metadata())
+                    val list = DshVersions.listed(ordered,current,metadata.optJSONObject("dist-tags")?.optString("latest")).map { version ->
                         val item = versions.getJSONObject(version); val dist = item.getJSONObject("dist")
                         val source = dist.getString("tarball")
                         require(URL(source).protocol == "https" && URL(source).host == "registry.npmjs.org")
@@ -232,7 +235,13 @@ class UpdateManager(
                     if(hasMetadata) {
                         check(VersionOrder.compare(release.version,previous)>=0) { "现有数据由 DSH $previous 使用过；安装旧版前需恢复该版本的匹配数据快照" }
                     } else check(manager.paths.dshData.listFiles().orEmpty().isEmpty()) { "现有会话缺少版本信息，已保留数据；请恢复匹配元数据" }
-                    check(!reinstall || previous==release.version) { "重新安装仅用于当前版本；其他版本请使用版本安装入口" }
+                    if (reinstall) {
+                        check(DshVersions.reinstallVersion(manager.paths.engines,old) == release.version) {
+                            "无法核对当前 DSH 或目录已变化，请检查版本和环境"
+                        }
+                        check(releases.value.any { it.version == release.version && it.source == release.source &&
+                            it.integrity == release.integrity && it.node == release.node }) { "请重新获取官方版本，再确认修复" }
+                    }
                     manager.paths.atomic("update-transaction", JSONObject().put("candidate", release.version).put("phase", "staging").toString())
                     manager.state.update { it.copy(update = UpdateState.STAGING,stage="准备 DSH ${release.version}",error="",failure=null,download=null,bytes=0,total=-1) }
                     manager.components.ensureDshNode(release.node)

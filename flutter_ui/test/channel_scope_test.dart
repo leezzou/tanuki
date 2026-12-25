@@ -109,6 +109,7 @@ void main() {
       'id': 's',
       'agentScope': 'phone',
       'cli': cli,
+      if (cli) 'modelTicket': 'scope-turn',
       'online': true,
       if (cli) ...{'program': 'CODEX', 'agent': 'Codex'},
     });
@@ -454,6 +455,41 @@ void main() {
     expect(writes.single.$2['model'], 'local/extra');
     expect(writes.single.$2['profileId'], 'account-deepseek-account');
   });
+  testWidgets('可用模型少于渠道模型时从选模页直接调整范围，保留草稿和当前选择', (tester) async {
+    await mount(tester, cli: true);
+    chat.apply({'draft': '保留问题'});
+    await tester.pumpAndSettle();
+    await tap(tester, '切换模型');
+    expect(find.text('local/extra'), findsNothing);
+    expect(find.text('管理渠道'), findsOneWidget);
+    await tap(tester, '可选 1 / 3');
+    expect(find.text('可见范围'), findsOneWidget);
+    await tap(tester, 'Codex');
+    await tap(tester, 'local/extra');
+    await tap(tester, '确定（2）');
+    await tap(tester, '保存');
+    expect(writes.single.$1, 'hubAccess');
+    expect(writes.single.$2['scope'], 'phone');
+    expect(writes.single.$2['revision'], 'old-login');
+    expect(writes.single.$2['access']['modelAccess']['CODEX'], [
+      'local/pro',
+      'local/extra',
+    ]);
+    expect(find.text('local/extra'), findsOneWidget);
+    expect(find.text('local/fast'), findsNothing);
+    expect(chat.input.text, '保留问题');
+  });
+
+  testWidgets('调整渠道范围时切换主机不得把旧表单写入新主机', (tester) async {
+    await mount(tester, cli: true);
+    await tap(tester, '切换模型');
+    await tap(tester, '可选 1 / 3');
+    chat.apply({'agentScope': 'another'});
+    await tester.pumpAndSettle();
+    await tap(tester, '保存');
+    expect(writes, isEmpty);
+  });
+
   testWidgets('Codex 只显示已开放的账号模型，不会回退到默认或其他助手的选择', (tester) async {
     await mount(tester, cli: true);
     await tap(tester, '切换模型');

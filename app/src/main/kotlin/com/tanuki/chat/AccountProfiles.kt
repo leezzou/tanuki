@@ -203,9 +203,10 @@ internal class AccountProfiles(private val vault: SecretVault) {
     fun accessPreview(id: String, values: Frame) = get(id).also { ChannelAccess.apply(it,values) }
 
     // 停机时也先收紧本机授权。状态和同步标记一次写入，只保留最新范围。
-    fun changeAccess(id: String, values: Frame): JSONObject {
+    fun changeAccess(id: String, values: Frame, revision: String? = null): JSONObject {
         val rows = records()
         val row = rows.single { it.getString("id") == id }
+        if (revision != null) check(row.getString("revision") == revision) { "渠道已变更，请重新核对可见范围" }
         val before = JSONObject(row.toString())
         ChannelAccess.apply(row, values)
         markScope(before, row)
@@ -371,19 +372,39 @@ internal class AccountProfiles(private val vault: SecretVault) {
         assign(program, pick?.id.orEmpty(), pick?.model)
     }
 
+    private fun validate(program: AgentProgram, profile: JSONObject, model: String?) {
+        val provider = profile.getString("provider")
+        val managed = profile.has("models")
+        require(program.name in (if (managed) shared else compatible).getValue(provider))
+        require(ChannelAccess.allowed(profile,program.name,model))
+        if (profile.has("baseUrl")) {
+            require(managed || program != AgentProgram.GOOSE || provider in setOf("openai", "anthropic", "magpie"))
+            require(profile.optBoolean("noAuth") || profile.has("apiKey") || program == AgentProgram.CUSTOM)
+        }
+    }
+
+    // 对话内的选模不能借用或改写默认项。旧版无密钥的 CLI 专属模型仍沿用对应配置。
+    private fun pinned(program: AgentProgram, selection: CliSelection): JSONObject? {
+        val pick = selection.pick ?: return null
+        val profile = get(pick.id)
+        check(profile.getString("revision") == pick.revision && validModel(pick.model))
+        validate(program, profile, pick.model)
+        // 普通 CLI 不得因旧渠道缺少凭据而借用个人官方登录。自定义 CLI 保留显式的无密钥配置。
+        check(profile.optBoolean("account") || profile.optBoolean("noAuth") ||
+            profile.has("apiKey") || program == AgentProgram.CUSTOM)
+        return profile
+    }
+
+    data class ConversationRoute(val label: String, val binding: ChannelBinding?)
+
+    fun conversationRoute(program: AgentProgram, selection: CliSelection): ConversationRoute {
+        val profile = pinned(program, selection) ?: return ConversationRoute("", null)
+        return ConversationRoute(profile.getString("name"), binding(program, profile, checkNotNull(selection.pick).model))
+    }
+
     fun assign(program: AgentProgram, id: String, model: String? = null) {
         val rows = records()
-        if (id.isNotEmpty()) {
-            val profile = rows.single { it.getString("id") == id }
-            val provider = profile.getString("provider")
-            val managed = profile.has("models")
-            require(program.name in (if (managed) shared else compatible).getValue(provider))
-            require(ChannelAccess.allowed(profile,program.name,model))
-            if (profile.has("baseUrl")) {
-                require(managed || program != AgentProgram.GOOSE || provider in setOf("openai", "anthropic", "magpie"))
-                require(profile.optBoolean("noAuth") || profile.has("apiKey") || program == AgentProgram.CUSTOM)
-            }
-        }
+        if (id.isNotEmpty()) validate(program, rows.single { it.getString("id") == id }, model)
         for (profile in rows) {
             val assigned = profile.getJSONArray("agents").strings()
             val selected = profile.getString("id") == id
@@ -432,16 +453,28 @@ internal class AccountProfiles(private val vault: SecretVault) {
             check(actual == expected.pick)
         }
         if (row == null) return null
+        return binding(program, row, ChannelAccess.selected(row,program.name))
+    }
+
+    private fun binding(program: AgentProgram, row: JSONObject, model: String): ChannelBinding? {
         if (!row.optBoolean("account") && !row.optBoolean("noAuth") && !row.has("apiKey")) {
             check(!row.has("models") && ChannelAccess.allowed(row,program.name))
             return null
         }
-        return ChannelBinding(row.getString("id"),row.getString("revision"),ChannelAccess.selected(row,program.name),
+        return ChannelBinding(row.getString("id"),row.getString("revision"),model,
             program,row.optBoolean("account"),row.isPlan())
     }
 
-    fun connection(program: AgentProgram): Pair<String, JSONObject> {
-        val profile = assigned(program)
+    fun connection(program: AgentProgram): Pair<String, JSONObject> = connection(program, assigned(program), null)
+
+    fun conversationCli(program: AgentProgram, selection: CliSelection): Pair<String, JSONObject> {
+        val profile = pinned(program, selection)
+        check(profile == null || !profile.optBoolean("account") && !profile.optBoolean("noAuth") &&
+            !profile.has("apiKey") && !profile.has("models"))
+        return connection(program, profile, selection.pick?.model)
+    }
+
+    private fun connection(program: AgentProgram, profile: JSONObject?, chosen: String?): Pair<String, JSONObject> {
         check(program != AgentProgram.ANTIGRAVITY || profile == null)
         var revision = profile?.getString("revision") ?: "default"
         val result = JSONObject()
@@ -457,7 +490,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
                 result.put("provider", protocol)
                 if (protocol != "openai") result.put("baseUrl", result.getString("baseUrl").removeSuffix("/v1"))
             }
-            val model = ChannelAccess.selected(profile,program.name)
+            val model = chosen ?: ChannelAccess.selected(profile,program.name)
             result.put("model",model)
             if (model != profile.optString("model")) revision += "|$model"
             if (profile.has("models")) result.put("channelId",profile.getString("id"))

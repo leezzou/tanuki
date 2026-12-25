@@ -1,5 +1,11 @@
 # 豆芽构建产物
 
+## 0.1.47 电脑助手与模型切换
+
+Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 52。同签名的 0.1.46 可直接覆盖安装。下载 [APK](https://github.com/leezzou/tanuki/releases/download/v0.1.47/Tanuki-0.1.47-workspacecheck-arm64-release.apk) 或在应用内检查更新。
+
+[完整附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.47) 在本机对应 artifacts/releases/0.1.47/，包括 APK、app-update.json、独立的 douya-ssh.mjs、源码 ZIP、原生对应源码和两份校验清单。SSH 小工具只在电脑上使用，手机无需下载脚本。操作见[手机连接电脑](REMOTE-HOST.md)。
+
 ## 豆芽 0.1.46
 
 Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 51，可覆盖安装同签名的 0.1.45。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.46) 中的 [豆芽 0.1.46 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.46/Tanuki-0.1.46-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。

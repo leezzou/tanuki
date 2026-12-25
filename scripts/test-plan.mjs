@@ -214,13 +214,18 @@ test('独立 DeepSeek 账号可以明确开放给 DSH，模型调用限本机授
   assert.ok(!('input' in body));
   snapshot.events=[
     {type:'message_start',message:{usage:{input_tokens:12}}},
-    {type:'content_block_delta',delta:{type:'text_delta',text:'已收到'}},
+    {type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+    {type:'content_block_delta',index:0,delta:{type:'text_delta',text:'已收到'}},
+    {type:'content_block_stop',index:0},
     {type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:3}},
     {type:'message_stop'}
   ];
   const result=await collect(prepared.stream({...options,provider}));
   assert.equal(result.find(item=>item.type==='text-delta').text,'已收到');
   assert.equal(result.at(-1).reason.kind,'stop');
+  // 只有文字增量而没有内容块时，不能当作服务已经完成。
+  snapshot.events=snapshot.events.filter(e=>!['content_block_start','content_block_stop'].includes(e.type));
+  await assert.rejects(collect(prepared.stream({...options,provider})));
 });
 
 async function assertNoActions(protocol,rows){
@@ -322,4 +327,25 @@ test('Chat 工具调用要求助手身份与实际提供的对象参数',async()
     await assertNoActions('chat',[frame('assistant',{...tool,function:{...tool.function,arguments:args}})]);
   const events=await collect(gateway.translated(response([frame('assistant',tool)]),'chat'));
   assert.equal(events.filter(e=>e.call).length,1);
+});
+
+test('Responses 缺分隔符、事件名冲突或终帧后又失败时不下发工具',async()=>{
+  const wire='event: response.completed\ndata: '+JSON.stringify(completed([makeCall()]))+'\n\n';
+  async function read(wire,events){
+    const source=Readable.from([...Buffer.from(wire)].map(b=>Buffer.from([b])));
+    source.headers={'content-type':'text/event-stream'};
+    for await(const e of gateway.responseEvents(source))events.push(e);
+  }
+  for(const input of [wire.slice(0,-1),wire.replace('event: response.completed','event: error'),
+      wire+wire,wire+'data: {"type":"response.failed"}\n\n']){
+    const events=[];
+    await assert.rejects(read(input,events));
+    assert.deepEqual(events,[]);
+  }
+  for(const ending of ['\r','\n','\r\n']){
+    const events=[];
+    await read(wire.replaceAll('\n',ending)+'data: [DONE]'+ending+ending,events);
+    assert.equal(events.filter(e=>e.call?.name===tool.name).length,1);
+    assert.equal(events.at(-1).finish,'stop');
+  }
 });

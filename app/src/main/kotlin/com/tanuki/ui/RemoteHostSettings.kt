@@ -289,7 +289,7 @@ private fun RemoteHostSettingsContent(
         com.tanuki.relay.ComputerPairing(
             enabled = connectionsEnabled && wizard == null && quickAddress == null,
             onSshRelay = { openPairingWizard(it) },
-            onAddress = { if (canOpenWizard()) quickAddress = "" }
+            onAddress = { address -> if (canOpenWizard()) quickAddress = address }
         )
         LanDiscoveryCard(
             state = discovery,

@@ -1,0 +1,176 @@
+package com.tanuki.chat
+
+import java.io.Closeable
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+
+/**
+ * 仅供指定测试。上游通过原有 ProjectEditHttp 固定匿名访问本机 3425，不带请求头、不跟随跳转。
+ * 不转发 Claude 的系统上下文、设备信息、文件或未核对的工具。模型自己给出调用参数和最终回答。
+ */
+internal class BrowserLoopbackRelay(private val stage: (String) -> Unit) : Closeable {
+    private val http = ProjectEditHttp()
+    val endpoint get() = http.url
+    val capability get() = http.capability
+    val model = "deepseek/deepseek-flash"
+    val marker = "PAGE" + UUID.randomUUID().toString().replace("-","").take(16)
+    val url = "https://127.0.0.1/fixture/" + UUID.randomUUID()
+    val names = listOf("browser_action","browser_view")
+    private val methods = listOf("navigate","snapshot")
+    val task = "Use douya browser tools only. First call mcp__douya__browser_action once with action navigate " +
+        "and url $url . After its accepted receipt call mcp__douya__browser_view once with action snapshot " +
+        "and no other fields. Then reply with just the exact single visible word on the page. " +
+        "Do not output any other text. Do not repeat calls or use other tools."
+    private val ids = mutableListOf<String>()
+    private val sequence = AtomicInteger()
+    private val calls = AtomicInteger()
+    private val handled = AtomicInteger()
+    private val rejected = AtomicBoolean()
+    @Volatile private var phase = "request"
+
+    fun serve() = http.serve(::exchange) {
+        rejected.set(true)
+        stage("rejected-$phase")
+    }
+    override fun close() = http.close()
+
+    private fun advance(n: Int) {
+        check(!rejected.get() && sequence.compareAndSet(n,n + 1))
+    }
+
+    private fun validate(index: Int, name: String, method: String, params: JSONObject) {
+        check(index in 0..1 && name == names[index] && method == methods[index])
+        if (index == 0) check(params.length() == 1 && params.opt("url") == url)
+        else check(params.length() == 0)
+    }
+
+    fun beforeTool(name: String, method: String, params: JSONObject): Int {
+        val index = handled.getAndIncrement()
+        validate(index,name,method,params)
+        advance(index * 4 + 2)
+        stage("begin-$method")
+        return index
+    }
+
+    fun afterTool(index: Int, result: JSONObject) {
+        validateResult(index,result)
+        advance(index * 4 + 3)
+        stage("verified-" + methods[index])
+    }
+
+    private fun validateResult(index: Int, data: JSONObject): JSONObject {
+        if (index == 0) {
+            check(data.length() == 1 && data.opt("accepted") == true)
+            return data
+        }
+        val text = data.getString("text").trim()
+        check(data.opt("scope") == "full_document" && text == marker)
+        // 视口、页面内部 ID 和其他元数据只在本机核对，不发送给模型。
+        return JSONObject().put("text",text)
+    }
+
+    private fun parse(text: String): JSONObject {
+        check(text.length in 2..16384)
+        val reader = JSONTokener(text)
+        val item = reader.nextValue() as JSONObject
+        check(reader.nextClean().code == 0)
+        return item
+    }
+
+    private fun toolCall(index: Int, message: JSONObject): JSONObject {
+        val call = message.getJSONArray("tool_calls").objects().single()
+        check(call.opt("type") == "function")
+        val id = call.getString("id")
+        check(id.matches(Regex("[a-zA-Z0-9_.:-]{1,160}")))
+        val fn = call.getJSONObject("function")
+        val name = fn.getString("name")
+        check(name == "mcp__douya__" + names[index])
+        val args = fn.getString("arguments")
+        val params = parse(args)
+        validate(index,names[index],params.remove("action") as String,params)
+        return JSONObject().put("id",id).put("type","function")
+            .put("function",JSONObject().put("name",name).put("arguments",args))
+    }
+
+    // 仅从实际 CLI 工具目录取已授权的方法，缩小参数集合，不替模型填入实际地址。
+    private fun definition(index: Int, tools: List<JSONObject>): JSONObject {
+        val name = "mcp__douya__" + names[index]
+        val fn = tools.single { it.opt("type") == "function" &&
+            it.optJSONObject("function")?.opt("name") == name }.getJSONObject("function")
+        val offered = fn.getJSONObject("parameters").getJSONObject("properties")
+        val action = methods[index]
+        val choices = offered.getJSONObject("action").getJSONArray("enum")
+        check((0 until choices.length()).any { choices.getString(it) == action })
+        val fields = JSONObject().put("action",JSONObject().put("type","string").put("enum",JSONArray().put(action)))
+        val required = JSONArray().put("action")
+        if (index == 0) {
+            check(offered.getJSONObject("url").opt("type") == "string")
+            fields.put("url",JSONObject().put("type","string"))
+            required.put("url")
+        }
+        val schema = JSONObject().put("type","object").put("properties",fields)
+            .put("required",required).put("additionalProperties",false)
+        return JSONObject().put("type","function").put("function",JSONObject()
+            .put("name",name).put("description",if (index == 0) "Navigate once" else "Read the current page")
+            .put("parameters",schema))
+    }
+
+    private fun exchange(input: JSONObject): JSONObject {
+        val step = calls.getAndIncrement()
+        phase = "request"
+        check(step in 0..2 && input.opt("model") == model && input.opt("stream") == true)
+        advance(step * 4)
+        val messages = input.getJSONArray("messages").objects()
+        check(messages.any { it.opt("role") == "user" && task in it.optString("content") })
+        if (step < 2) check(marker !in input.toString())
+        val safe = JSONArray().put(JSONObject().put("role","user").put("content",task))
+        val chain = messages.filter { it.opt("role") == "tool" || it.has("tool_calls") }
+        check(chain.size == step * 2)
+        for (i in 0 until step) {
+            phase = "receipt-" + methods[i]
+            val prior = chain[i * 2]
+            val receipt = chain[i * 2 + 1]
+            check(prior.opt("role") == "assistant" && receipt.opt("role") == "tool")
+            val tool = toolCall(i,prior)
+            check(tool.opt("id") == ids[i] && receipt.opt("tool_call_id") == ids[i])
+            val result = validateResult(i,parse(receipt.getString("content")))
+            safe.put(JSONObject().put("role","assistant").put("content",JSONObject.NULL)
+                .put("tool_calls",JSONArray().put(tool)))
+            safe.put(JSONObject().put("role","tool").put("tool_call_id",ids[i]).put("content",result.toString()))
+        }
+        phase = "tools"
+        val tools = input.getJSONArray("tools").objects()
+        val safeRequest = JSONObject().put("model",model).put("stream",false).put("messages",safe)
+        if (step < 2) safeRequest.put("tools",JSONArray().put(definition(step,tools)))
+        check((marker in safeRequest.toString()) == (step == 2))
+        phase = "model"
+        stage("request-" + (step + 1))
+        val result = http.ask(safeRequest)
+        phase = "reply"
+        val choice = result.getJSONArray("choices").objects().single()
+        check(!choice.has("delta") && !result.has("error"))
+        val message = choice.getJSONObject("message")
+        check(message.opt("role") == "assistant" && !message.has("function_call"))
+        if (step < 2) {
+            check(choice.opt("finish_reason") == "tool_calls")
+            val call = toolCall(step,message)
+            val id = call.getString("id")
+            check(id !in ids)
+            ids += id
+        } else {
+            check(choice.opt("finish_reason") == "stop" && message.optJSONArray("tool_calls")?.length() in listOf(null,0))
+            check(message.getString("content").trim() == marker)
+        }
+        advance(step * 4 + 1)
+        stage("reply-" + (step + 1))
+        return result
+    }
+
+    fun verify() {
+        check(!rejected.get() && calls.get() == 3 && handled.get() == 2 && sequence.get() == 10)
+    }
+}

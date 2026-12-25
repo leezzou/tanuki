@@ -9,6 +9,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimePolicyTest {
+    @Test fun repairIsOnlyForAnExistingEnvironmentAndNeverOverridesPendingDataRestore() {
+        val empty = ComponentInventory()
+        assertFalse(canRepairBase(empty, false, false, false))
+        val installed = empty.copy(ubuntuInstalled = true, nodeInstalled = true)
+        assertTrue(canRepairBase(installed, true, false, false))
+        assertTrue(canRepairBase(installed.copy(nodeInstalled = false, incompleteNode = true), false, false, false))
+        assertTrue(canRepairBase(empty, false, true, false))
+        assertFalse(canRepairBase(installed, true, true, true))
+        assertFalse(canRepairBase(empty.copy(incompleteNode = true), false, false, true))
+    }
+
+    @Test fun incompleteNodeRequiresExplicitReplacementAndDoesNotFollowLinks() {
+        val dir = Files.createTempDirectory("partialNode").toFile()
+        try {
+            val node = File(dir,"node")
+            assertFalse(hasComponentFiles(node))
+            assertTrue(node.mkdir())
+            assertFalse(hasComponentFiles(node))
+            File(node,".component-version").writeText("v-test")
+            assertTrue(hasComponentFiles(node))
+            val link = Files.createSymbolicLink(File(dir,"alias").toPath(),node.toPath())
+            assertFalse(hasComponentFiles(link.toFile()))
+        } finally { dir.deleteRecursively() }
+    }
     @Test fun stoppingNamesTheProcessThatActuallyBlocksTheOperation() {
         fun blocking(service: ServiceState=ServiceState.STOPPED, terminals: Int=0, clients: Int=0,
                      transfer: Boolean=false, maintenance: Boolean=false) =

@@ -33,6 +33,11 @@ internal fun hostedFailure(error: Exception, verified: Boolean): Int {
     }
 }
 
+// 只有新版的本机桥认识 403R。提供方拒绝须有真实的 API 状态，未核验的连接始终返回无详情的 403。
+internal fun hostedStatus(error: Exception, verified: Boolean, negotiated: Boolean): String =
+    if (negotiated && verified && error is PlanApiFailure && error.status == 403) "403R"
+    else hostedFailure(error, verified).toString()
+
 /** 与本机引擎既有的握手复用同一个 UID 校验入口。DSH 只能通过当前登记进程使用自己的模型。 */
 internal object PlanPort {
     internal class Peer(val host: String, val socket: LocalSocket) {
@@ -98,7 +103,7 @@ internal object PlanPort {
             )
         val deepSeek = validDeepSeekId(binding.id)
         return JSONObject().put("provider", if (deepSeek) DEEPSEEK_PROVIDER else "plan")
-            .put("address", address).put("ticket", ticket).apply {
+            .put("address", address).put("ticket", ticket).put("statusOrigin",true).apply {
                 // 票据只消费一次。另用本次账号授权的随机版本隔离桥内思考记录。
                 if (deepSeek && binding.agent == AgentProgram.CODEX) put("reasoningRevision", binding.revision)
             }
@@ -107,7 +112,8 @@ internal object PlanPort {
     fun serve(socket: LocalSocket, header: String, input: InputStream) {
         var started = false
         var verified = false
-        fun status(code: Int) {
+        var negotiated = false
+        fun status(code: String) {
             check(!started)
             started = true
             socket.outputStream.write("$code\n".toByteArray())
@@ -124,8 +130,10 @@ internal object PlanPort {
             val remote = peer.get()
             val access =
                 when {
-                    fields.size == 4 && fields[1] == "cli" ->
+                    fields.size == 4 && (fields[1] == "cli" || fields[1] == "cli2") -> {
+                        negotiated = fields[1] == "cli2"
                         checkNotNull(passes.consume(fields[2]))
+                    }
                     fields.size == 6 && fields[1] == "dsh" -> {
                         require(
                             remote != null &&
@@ -168,11 +176,11 @@ internal object PlanPort {
                 ActiveModelRequests.watchPeer(input, {
                     runCatching { socket.shutdownInput() }.onFailure { socket.close() }
                 }) {
-                    service.stream(selection, payload, { status(200) }, socket.outputStream)
+                    service.stream(selection, payload, { status("200") }, socket.outputStream)
                 }
             }
         } catch (failure: Exception) {
-            if (!started) status(hostedFailure(failure, verified))
+            if (!started) status(hostedStatus(failure, verified, negotiated))
         }
     }
 }

@@ -25,6 +25,18 @@ class HostedFailureTest {
         assertEquals(500, hostedFailure(Exception(), true))
     }
 
+    @Test fun onlyVerifiedProviderRefusalCanMarkTheHostedStatus() {
+        val rejection = PlanApiFailure(403)
+        for (negotiated in listOf(true,false)) {
+            assertEquals("403",hostedStatus(rejection,verified=false,negotiated))
+            assertEquals("403",hostedStatus(Exception(),verified=false,negotiated))
+            assertEquals("401",hostedStatus(PlanApiFailure(401),verified=true,negotiated))
+            assertEquals("502",hostedStatus(IOException(),verified=true,negotiated))
+        }
+        assertEquals("403",hostedStatus(rejection,verified=true,negotiated=false))
+        assertEquals("403R",hostedStatus(rejection,verified=true,negotiated=true))
+    }
+
     @Test fun rejectUntrustedHandshakeWithoutExposingInternals() {
         for (error in listOf(PlanApiFailure(401),IllegalStateException(),IOException(),Exception()))
             assertEquals(403, hostedFailure(error,false))

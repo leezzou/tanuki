@@ -197,6 +197,9 @@ class ToolsBridge private constructor(
             "create" -> {
                 val tab = try { tabs.create(size("cols"), size("rows")) }
                 catch (e: CancellationException) { throw e }
+                catch (_: com.tanuki.runtime.LaunchSelectionRequired) {
+                    throw LocalFailure(com.tanuki.runtime.LAUNCH_SELECTION_REQUIRED)
+                }
                 catch (_: Exception) {
                     if (ssh != null) {
                         if (!ssh.current()) throw SshTerminalUnavailable()

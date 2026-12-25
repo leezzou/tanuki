@@ -548,7 +548,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
     val nodeProgress = download?.takeIf { it.component.equals("node", ignoreCase = true) }
         ?.let { ComponentProgressModel(s.stage, it.source, it.received, it.total, it.bytesPerSecond,it.reused) }
 
-    val currentVersion = s.dsh.takeIf { it.matches(DSH_VERSION) }
+    val currentVersion = comps.repairableDsh ?: s.dsh.takeIf { it.matches(DSH_VERSION) }
     val currentRelease = model.versions.firstOrNull { it.version == currentVersion }
     val dshSwitching = s.update in setOf(UpdateState.STAGING, UpdateState.TESTING, UpdateState.BACKUP, UpdateState.SWITCHING)
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -591,7 +591,9 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             progress = nodeProgress,
             versions=RuntimeCatalog.node.map { ComponentVersionOption(it.version,"v${it.version}${if(it.lts) " · LTS" else " · 非 LTS"}","ARM64 · ${it.size/(1024*1024)} MB") },
             selectedVersion=comps.selectedNodeVersion,guided=guided,failure=nodeFailure,
-            selectionNotice=if(model.nodeRequirement.isBlank())"安装前验证 Node.js、pnpm 和已安装 DSH 的兼容性。" else "当前 DSH 要求 Node.js ${model.nodeRequirement}；不兼容的版本将保留当前安装。"),
+            incomplete = comps.incompleteNode,
+            selectionNotice=if(comps.incompleteNode)"检测到不完整的 Node.js。建议先在运行环境页尝试修复，重新安装会替换整个 Node.js 目录。"
+            else if(model.nodeRequirement.isBlank())"安装前验证 Node.js 和 npm。" else "当前 DSH 要求 Node.js ${model.nodeRequirement}。"),
         onSource = { id -> c.selectSource(RuntimeComponent.NODE, id) },
         onInstall = { c.command("NODE_INSTALL") },
         onReinstall = { c.command("NODE_REINSTALL") },
@@ -609,7 +611,11 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
 
     if(!guided)HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
     val dshSummary = buildString {
-        append(if (comps.dshInstalled) s.dsh else "官方开发引擎")
+        append(when {
+            comps.dshInstalled -> s.dsh
+            comps.repairableDsh != null -> "${comps.repairableDsh} · 可修复"
+            else -> "按需安装"
+        })
         model.dshUpdateCheck.badgeText()?.let { append(" · $it") }
     }
     if(guideStep==null || guideStep==3)ComponentDisclosure("DSH",dshSummary,comps.dshInstalled,dshSwitching,guided=guided,
@@ -650,15 +656,16 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),shape=MaterialTheme.shapes.medium) {
             Text("已安装版本（${comps.installedDshVersions.size}）")
         }
-        if(comps.dshInstalled && !guided) {
+        if(comps.repairableDsh != null && !guided) {
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
                 OutlinedButton(onClick={currentRelease?.let(c.reinstallDsh)},
-                    enabled=currentRelease!=null && s.tanukiIdle && comps.ubuntuInstalled && comps.nodeInstalled,
+                    enabled=currentRelease!=null && actionsEnabled && comps.ubuntuInstalled && comps.nodeInstalled,
                     modifier=Modifier.weight(1f).heightIn(min=48.dp),shape=MaterialTheme.shapes.medium) { Text("重新安装") }
                 // 当前使用版本禁止卸载；多余版本统一在“已安装版本”中管理。
                 TextButton(onClick={showInstalledDsh=true},enabled=s.tanukiIdle,modifier=Modifier.heightIn(min=48.dp)) { Text("管理版本") }
             }
-            if(currentRelease==null)Caption("重新安装前请先获取官方版本列表。")
+            if(currentRelease==null)Caption(if(model.versions.isEmpty())"重新安装前请先获取官方版本列表。"
+                else "官方列表缺少当前版本，请选择更新的版本。")
         }
         if(!guided)TanukiDetails("更新与恢复") {
             Fact("更新状态",s.update.label)

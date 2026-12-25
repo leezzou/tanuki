@@ -2,12 +2,15 @@ package com.tanuki
 
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
+import com.tanuki.agents.McpLink
 import com.tanuki.runtime.*
 import com.tanuki.tools.LocalTerminal
 import com.tanuki.tools.TerminalFeed
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -114,6 +117,90 @@ class RuntimeBackendDeviceTest {
             val sample = owner.current.getMetrics(refreshStorage = true)
             check((sample.storageBytes ?: 0) > 0 && sample.memoryBytes > 0 && sample.freeBytes > 0)
             Log.i("DOUYA_BENCH","bytes=${sample.storageBytes} available=${sample.freeBytes} online=${sample.online}")
+        } finally {
+            marker.delete()
+            folder.delete()
+        }
+    }
+
+    /** 截获 APK 生成的真实请求。对 Root 仅核对装载器选择，不授权、不创建进程。 */
+    @Test fun mcpUsesSelectedBridgeAndNoDshBindings() = checked {
+        class Recorded(val command: GuestCommand) : RuntimeException()
+        val asset = context.assets.open("cli/mcp-session.cjs").use { it.readBytes() }
+        check(asset.isNotEmpty() && asset.size < 125_000)
+        val ids = EngineLaunchMode.entries.map { it.name } + listOf(RootLaunch.COMPAT, RootLaunch.CONTAINER)
+        for (id in ids) {
+            val backend = owner.find(id) as LinuxBackend
+            val capture = object : RuntimeBackend by backend {
+                override fun spawn(command: GuestCommand): Child = throw Recorded(command)
+            }
+            val request = assertThrows(Recorded::class.java) { manager.launcher.extension(capture) }.command
+            assertEquals(id, CommandKind.BRIDGE, request.kind)
+            assertSame(id, backend, backend.loader(request))
+            assertSame(id, owner.compatible, backend.loader(request.copy(kind = CommandKind.CLIENT)))
+            assertEquals(listOf("/opt/node/bin/node", "-e"), request.args.take(2))
+            assertEquals(3, request.args.size)
+            assertTrue(asset.contentEquals(request.args.last().toByteArray()))
+            assertEquals(File(manager.paths.runtime,"cli-data"), request.guestData)
+            assertEquals(manager.paths.workspaces, request.projects)
+            assertFalse(request.phoneFiles)
+            assertNull(request.startupTools)
+            assertNull(request.startupConfig)
+            assertNull(request.managed)
+        }
+    }
+
+    /** 运行 APK 内适配器与合成 stdio 服务，从真实子进程核对映射并验证会话租约。 */
+    @Test fun mcpStdioSeesOnlyTheConfiguredAliasAndHoldsTheLease() = checked {
+        check(!owner.rootAccess.allowed)
+        val folder = File(manager.paths.workspaces,"douya-mcp-${UUID.randomUUID()}")
+        check(folder.mkdir())
+        val marker = File(folder,"marker")
+        val token = UUID.randomUUID().toString()
+        try {
+            marker.writeText(token)
+            val fixture = """
+                const fs=require('node:fs');
+                const lines=require('node:readline').createInterface({input:process.stdin});
+                lines.on('line',line=>{
+                  const {id,method}=JSON.parse(line);
+                  if(id==null)return;
+                  let result;
+                  if(method==='initialize')result={protocolVersion:'2025-06-18',capabilities:{tools:{}}};
+                  if(method==='tools/list')result={tools:[{name:'marker',inputSchema:{type:'object'}}]};
+                  if(method==='tools/call'){
+                    const pass=process.cwd()==='/workspaces' &&
+                      !process.env.TANUKI_PHONE_FILES && !process.env.DSH_HOME &&
+                      fs.readFileSync('/mnt/project/marker','utf8')==='$token';
+                    result={content:[{type:'text',text:pass?'ok':'failed'}]};
+                  }
+                  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n');
+                });
+            """.trimIndent()
+            val server = JSONObject().put("transport","stdio").put("command","/opt/node/bin/node")
+                .put("args",JSONArray(listOf("-e",fixture))).toString()
+            for (backend in owner.backends.filter { !it.getCapabilities().privileged }) {
+                owner.select(backend.id)
+                owner.current.mount(RuntimeMount(folder.name))
+                val client = McpLink(manager.openExtension())
+                try {
+                    val tools = client.open(server) { true }.getJSONArray("tools")
+                    assertEquals("marker",tools.getJSONObject(0).getString("name"))
+                    assertEquals(1,manager.localAgentCount)
+                    rejected { owner.current.mount(RuntimeMount(null)) }
+                    rejected { owner.current.stop() }
+                    rejected { owner.select(if (backend.id == "DIRECT") "PROOT" else "DIRECT") }
+                    assertSame(backend,owner.current)
+                    val answer = client.call("marker",JSONObject()) { true }
+                    assertEquals(backend.id,"ok",answer.getJSONArray("content").getJSONObject(0).getString("text"))
+                } finally {
+                    withContext(NonCancellable) {
+                        client.finish()
+                        withTimeout(12_000) { while (manager.localAgentCount > 0) delay(30) }
+                    }
+                }
+                owner.current.mount(RuntimeMount(null))
+            }
         } finally {
             marker.delete()
             folder.delete()

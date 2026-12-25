@@ -1296,6 +1296,12 @@ async function browserClaude() {
     for(const line of data.split('\n').filter(line=>line.startsWith('data: '))){
       emit({type:'stream_event',event:JSON.parse(line.slice(6))});
     }
+    if(data.includes('部分答复')){
+      assert.ok(!data.includes('private') && !data.includes('"stop_reason":"end_turn"'));
+      assert.equal((await ask()).ok,false);
+      assert.equal((await navigate()).ok,false);
+      fs.writeFileSync('blocked','partial',{flag:'wx'});
+    }
     emit({type:'result',subtype:'success'});
     return;
   }
@@ -1343,6 +1349,19 @@ test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状�
         assert.equal(result.type,'tool_result');
         assert.equal(result.tool_use_id,'fixture-call');
         assert.deepEqual(JSON.parse(result.content[0].text),{accepted:true});
+        if(typeof code==='string'){
+          const events=[
+            {type:'message_start',message:{content:[],role:'assistant'}},
+            {type:'content_block_start',index:0,content_block:{type:'text',text:'部分答复'}},
+            {type:'content_block_stop',index:0}
+          ];
+          if(code==='permission_error')events.push({type:'error',error:{type:code,message:'private'}});
+          else {
+            events.push({type:'message_delta',delta:{stop_reason:code==='stream'?'end_turn':code}});
+            if(code!=='stream') events.push({type:'message_stop'});
+          }
+          return socket.end('200\n'+events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''));
+        }
         if(code!==200)return socket.end(code+'\n');
       }
       const block=upstream===1?{type:'tool_use',id:'fixture-call',name:'mcp__douya__browser_action',
@@ -1362,7 +1381,7 @@ test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状�
   const {send,read,work}=harness(t,'CLAUDE','claude',script,'work',adapter);
   send({type:'init',managed:true,model:'deepseek-fixture',profileRevision:'fixture-version'});
   assert.equal((await read()).type,'ready');
-  for(code of [422,403,200,400,401,402,404,408,409,413,429,500,502,503,504,200]){
+  for(code of [422,403,200,400,401,402,404,408,409,413,429,500,502,503,504,200,'refusal','pause_turn','stream','permission_error','max_tokens',200]){
     upstream=0;
     let grants=0, visits=0, text='';
     send({type:'prompt',text:'打开测试页',deviceTools:['browser_action']});
@@ -1383,6 +1402,13 @@ test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状�
       }else if(event.type==='text')text+=event.text;
       else if(event.type==='error'||event.type==='done'){
         assert.deepEqual([grants,upstream,tickets.size,visits],[2,2,0,1]);
+        if(typeof code==='string'){
+          assert.equal(text,'部分答复');
+          assert.deepEqual(event,{type:'error',reason:'modelIncomplete',cause:code});
+          assert.equal(fs.readFileSync(join(work,'blocked'),'utf8'),'partial');
+          fs.unlinkSync(join(work,'blocked'));
+          break;
+        }
         if(code===503) assert.ok(!text || text==='前言');
         else assert.equal(text,code===200?answer:'');
         if(code===200)assert.equal(event.type,'done');
@@ -1425,5 +1451,220 @@ test('CLI 组长已退出时只回收管道，延迟强停也要重新检查归�
     later?.();
     assert.equal(closed,2);
     assert.deepEqual(signals,[[-56789,'SIGTERM'],[-56789,'SIGKILL']].slice(0,{before:0,between:1,never:2}[when]));
+  }
+});
+
+test('Claude 的旧搜索回执不能恢复本轮未授予的手机工具或触发模型重试',async t=>{
+  const server=createServer((req,res)=>{
+    req.resume();
+    attempts++;
+    res.writeHead(403).end();
+  });
+  let attempts=0;
+  server.listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  async function staleSearch(){
+    const fs=require('node:fs'), assert=require('node:assert/strict');
+    fs.readFileSync(0);
+    const name='mcp__douya__browser_action';
+    const messages=[
+      {role:'user',content:'合成搜索'},
+      {role:'assistant',content:[{type:'tool_use',id:'s',name:'ToolSearch',input:{query:'select:'+name}}]},
+      {role:'user',content:[{type:'tool_result',tool_use_id:'s',content:[{type:'tool_reference',tool_name:name}]}]}
+    ];
+    const tools=[{name:'ToolSearch',input_schema:{}},{name,input_schema:{},defer_loading:true}];
+    for(const stream of [true,false]){
+      const reply=await fetch(process.env.ANTHROPIC_BASE_URL+'/v1/messages',{method:'POST',
+        headers:{'x-api-key':process.env.ANTHROPIC_API_KEY,'content-type':'application/json'},
+        body:JSON.stringify({model:'fixture',stream,messages,tools})});
+      assert.equal(reply.status,400);
+      assert.equal(reply.headers.get('x-should-retry'),'false');
+      assert.ok(!(await reply.text()).includes(name));
+    }
+    fs.writeFileSync('checked','ok',{flag:'wx'});
+  }
+  const {send,read,work}=harness(t,'CLAUDE','claude','('+staleSearch.toString()+')().catch(()=>process.exit(1))',
+    'work',await localDeviceBridge());
+  send({type:'init',managed:true,model:'fixture',profileRevision:'fixture-version'});
+  assert.equal((await read()).type,'ready');
+  send({type:'prompt',deviceTools:['browser_view'],text:'查看当前网页'});
+  const grant=await read();
+  assert.equal(grant.type,'channel');
+  send({type:'access',request:grant.request,route:{provider:'openai',
+    baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',noAuth:true}});
+  assert.deepEqual(await read(),{type:'error',reason:'modelIncomplete',cause:'toolReference'});
+  assert.equal(fs.readFileSync(join(work,'checked'),'utf8'),'ok');
+  assert.equal(attempts,0);
+});
+
+// 首轮还没有执行工具。模拟 Claude 在失败后改成非流式请求，也不得再次取票或覆盖失败来源。
+for(const program of ['CLAUDE','CODEX'])
+test(program+' 首次请求被拒或计划账号断流时，单次授权保留已收到的文字',{timeout:program==='CODEX'?45000:18000},async t=>{
+  const {createServer:listen}=await import('node:net');
+  const {randomUUID}=await import('node:crypto');
+  const address='douya-host-'+randomUUID(), tickets=new Set();
+  let wire,calls;
+  const server=listen(socket=>{
+    let raw='';
+    socket.setEncoding('utf8');
+    socket.on('data',part=>{
+      raw+=part;
+      const end=raw.indexOf('\n');
+      if(end<0)return;
+      const [prefix,kind,ticket,size]=raw.slice(0,end).split(' ');
+      if(Buffer.byteLength(raw.slice(end+1))<Number(size))return;
+      assert.equal(prefix+' '+kind,'plan cli2');
+      assert.ok(tickets.delete(ticket));
+      calls++;
+      socket.end(wire);
+    });
+  });
+  server.listen(0,'127.0.0.1');
+  t.after(()=>server.close());
+  await once(server,'listening');
+  const adapter="const net=require('node:net'),connect=net.createConnection;"+
+    "net.createConnection=(o,...args)=>o?.path==='\\0"+address+"'?connect({host:'127.0.0.1',port:"+
+    server.address().port+",signal:o.signal}):connect(o,...args);\n"+bridge;
+  async function fallback(){
+    const fs=require('node:fs');
+    fs.readFileSync(0);
+    const emit=row=>console.log(JSON.stringify(row));
+    for(const stream of [true,false]){
+      try{
+        const reply=await fetch(process.env.ANTHROPIC_BASE_URL+'/v1/messages',{method:'POST',
+          headers:{'x-api-key':process.env.ANTHROPIC_API_KEY},
+          body:JSON.stringify({model:'fixture',messages:[{role:'user',content:'测试'}],stream})});
+        const data=await reply.text();
+        if(stream)for(const line of data.split('\n').filter(s=>s.startsWith('data: ')))
+          emit({type:'stream_event',event:JSON.parse(line.slice(6))});
+        else if(!reply.ok)fs.writeFileSync('blocked','ok',{flag:'wx'});
+      }catch{}
+    }
+    emit({type:'result',subtype:'success',result:'不能覆盖早先的失败'});
+  }
+  async function codexRetry(){
+    const fs=require('node:fs');
+    fs.readFileSync(0);
+    const emit=row=>console.log(JSON.stringify(row));
+    const token=process.env.DOUYA_GATEWAY_KEY;
+    const base=process.argv.find(s=>s.startsWith('model_providers.douya=')).split('base_url="')[1].split('"')[0];
+    for(const attempt of [1,2]){
+      try{
+        const reply=await fetch(base+'/responses',{method:'POST',headers:{authorization:'Bearer '+token},
+          body:JSON.stringify({model:'fixture',input:[{role:'user',content:'测试'}],stream:true,
+            tools:[{type:'custom',name:'edit'},{type:'namespace',name:'local',
+              tools:[{type:'function',name:'inspect',parameters:{type:'object'}}]}]})});
+        const data=await reply.text();
+        const complete=data.includes('response.completed');
+        if(data.includes('private-detail')||data.includes('fn-forbidden')||!complete &&
+            /fn-ok|function_call_arguments|custom_tool_call_input/.test(data))fs.writeFileSync('leaked','1');
+        if(complete && data.includes('fn-ok')){
+          fs.writeFileSync('received',data,{flag:'wx'});
+          emit({type:'item.completed',item:{type:'agent_message',text:'正确保留'}});
+          return;
+        }
+        if(attempt===2 && !reply.ok)fs.writeFileSync('blocked','ok',{flag:'wx'});
+      }catch{}
+    }
+    emit({type:'turn.failed'});
+  }
+  const codex=program==='CODEX',script=codex?codexRetry:fallback;
+  const {send,read,work}=harness(t,program,program.toLowerCase(),'('+script.toString()+')().catch(()=>process.exit(2))','work',adapter);
+  send({type:'init',managed:true,model:'fixture',profileRevision:'fixture-version'});
+  assert.equal((await read()).type,'ready');
+  const frame=e=>'data: '+JSON.stringify(e)+'\n\n';
+  const partial='200\n'+frame({type:'response.output_text.delta',delta:'部分文字'});
+  const failed=frame({type:'response.failed',response:{error:{message:'private-detail',status:403}}});
+  const cut=frame({type:'response.incomplete',response:{status:'incomplete',incomplete_details:{reason:'max_output_tokens'}}});
+  const refusal='200\n'+frame({type:'response.completed',response:{output:[
+    {type:'message',content:[{type:'refusal',refusal:'模型拒绝'}]}]}});
+  const action={type:'custom_tool_call',call_id:'fn-ok',id:'ctc-ok',name:'edit',input:'synthetic'};
+  const added=(item,output_index=0)=>frame({type:'response.output_item.added',output_index,item});
+  const done=(item,output_index=0)=>frame({type:'response.output_item.done',output_index,item});
+  const finish=output=>frame({type:'response.completed',response:{status:'completed',output}});
+  const fn={type:'function_call',call_id:'fn-ok-2',id:'fc-ok',namespace:'local',name:'inspect',arguments:'{"x":1,"y":2}'};
+  const start=added({...action,input:''}),begin=added({...fn,arguments:''});
+  const input=(value,fields={})=>frame({type:'response.custom_tool_call_input.done',output_index:0,
+    item_id:action.id,input:value,...fields});
+  const delta=(value,fields={})=>frame({type:'response.custom_tool_call_input.delta',output_index:0,
+    item_id:action.id,delta:value,...fields});
+  const args=(value,fields={})=>frame({type:'response.function_call_arguments.done',output_index:0,
+    item_id:fn.id,name:fn.name,arguments:value,...fields});
+  const piece=value=>frame({type:'response.function_call_arguments.delta',output_index:0,item_id:fn.id,delta:value});
+  const seal=input(action.input),end=done(action)+finish([action]),fnEnd=done(fn)+finish([fn]);
+  // 故意把冲突藏进已授权的同名工具。未完成时，哪怕一个候选参数片段也不能出现在 CLI 端。
+  const invalid=[
+    start+input('值甲')+end,added({...action,input:'值甲'})+end,start+delta('值甲')+end,
+    start+delta('值甲')+finish([action]),start+start+end,start+input('')+end,
+    start+delta('值甲')+seal+end,input(action.input)+end,start+seal+seal+end,
+    start+seal+delta('')+end,start+done(action)+seal+finish([action]),
+    start+input(action.input,{item_id:'other'})+end,start+delta(action.input,{output_index:1})+end,
+    start+input(action.input,{call_id:'other'})+end,start+input(action.input,{name:'other'})+end,
+    start+args(fn.arguments,{item_id:action.id})+end,start+done(action,1)+finish([action]),
+    start+done({type:'message',id:'other',content:[]})+finish([action]),
+    done(action)+finish([fn,action]),finish([action,{...fn,id:action.id}]),
+    begin+piece('{"x":2}')+fnEnd,begin+args('{}')+fnEnd,added({...fn,arguments:'{}'})+fnEnd,
+    begin+args(fn.arguments,{namespace:'other'})+fnEnd,begin+args(fn.arguments)+piece(' ')+fnEnd,
+    begin+args(fn.arguments)+args(fn.arguments)+fnEnd,done(fn)+piece(fn.arguments)+finish([fn]),
+    start+seal+done(action)+added({...fn,arguments:''},1)+args('{}',{output_index:1})+finish([action,fn])
+  ];
+  // 允许仅终帧、仅输出项结束帧、多个位置并行、JSON 键序变化和合法的空自定义输入。
+  const empty={...action,input:''};
+  const valid=[
+    end,finish([action]),start+delta('synt')+delta('hetic')+seal+end,
+    added(empty)+input('')+done(empty)+finish([empty]),
+    begin+piece('{"x":1,')+piece('"y":2}')+args('{"y":2, "x":1}')+fnEnd,
+    start+added({...fn,arguments:''},1)+delta(action.input)+args(fn.arguments,{output_index:1})+
+      seal+done(fn,1)+done(action)+finish([action,fn])
+  ];
+  const wrong={...action,call_id:'fn-forbidden'};
+  for(const [provider,reply,cause,expected] of [
+    ...(codex?[
+      ['plan','200\n'+done(wrong)+failed,'stream',''],
+      ['plan','200\n'+done(wrong)+finish([action]),'stream',''],
+      ['plan','200\n'+done(wrong)+done(wrong)+finish([wrong]),'stream',''],
+      ['plan','200\n'+finish([{...wrong,name:'not_granted'}]),'stream',''],
+      ['plan','200\n'+finish([{...wrong,status:'incomplete'}]),'stream',''],
+      ['plan','200\n'+frame({type:'response.output_item.added',output_index:0,item:wrong})+failed,'stream',''],
+      ['plan',partial+added({...action,input:''},1)+input('值甲',{output_index:1})+
+        finish([{type:'message',content:[]},action]),'stream','部分文字'],
+      ...invalid.map(events=>['plan','200\n'+events,'stream','']),
+      ...valid.map(events=>['plan','200\n'+events,'ok','正确保留'])
+    ]:[]),
+    ['deepseek-login',null,'channel',''],['deepseek-login','403\n','localChannel',''],
+    ['deepseek-login','403R\n',403,''],['deepseek-login','503\n',503,''],
+    ['plan',partial,'stream','部分文字'],['plan',partial+failed,'stream','部分文字'],
+    ['plan',partial+cut,'max_tokens','部分文字'],['plan',refusal,'refusal',codex?'':'模型拒绝']
+  ]){
+    wire=reply; calls=0;
+    let grants=0,text='';
+    send({type:'prompt',text:'测试'});
+    for(;;){
+      const event=await read();
+      if(event.type==='channel'){
+        assert.equal(++grants,1);
+        const ticket=randomUUID();
+        if(wire)tickets.add(ticket);
+        send({type:'access',request:event.request,route:wire?{provider,address,ticket,statusOrigin:true}:null});
+      }else if(event.type==='modelStarted')assert.ok(codex);
+      else if(event.type==='text')text+=event.text;
+      else {
+        const error=typeof cause==='number'?{reason:'modelRequest',status:cause}:
+          cause==='channel'?{reason:'channel'}:{reason:'modelIncomplete',cause};
+        assert.deepEqual(event,cause==='ok'?{type:'done'}:{type:'error',...error});
+        assert.equal(fs.existsSync(join(work,'leaked')),false);
+        assert.deepEqual([text,grants,calls,tickets.size],[expected,1,wire?1:0,0]);
+        if(cause==='ok'){
+          assert.equal(fs.readFileSync(join(work,'received'),'utf8'),reply.slice(4));
+          fs.unlinkSync(join(work,'received'));
+          break;
+        }
+        assert.equal(fs.existsSync(join(work,'received')),false);
+        assert.equal(fs.readFileSync(join(work,'blocked'),'utf8'),'ok');
+        fs.unlinkSync(join(work,'blocked'));
+        break;
+      }
+    }
   }
 });

@@ -14,6 +14,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class DesktopHttp(private val tunnel: DesktopTunnel) {
     class Reply(val code: Int, val cookies: List<String>, val body: String)
 
+    /** 固定的只读白名单。不会按手机传入的任意路径、程序名或命令请求电脑服务。 */
+    suspend fun agentSnapshot(full: Boolean, only: DesktopAgent? = null): Reply =
+        exchange("agents",80,DesktopAgents.path(full,only),tunnel.agentsCookie(),null,
+            replyLimit = DesktopAgents.MAX_SNAPSHOT_BYTES)
+
     suspend fun start(): Reply = exchange("agents",80,"/dsh-go/v1/dsh",tunnel.agentsCookie(),
         """{"action":"start"}""",65000)
 
@@ -34,7 +39,8 @@ internal class DesktopHttp(private val tunnel: DesktopTunnel) {
     }
 
     private suspend fun exchange(
-        service: String, port: Int, path: String, cookie: String?, payload: String?, limitMs: Long = 35000
+        service: String, port: Int, path: String, cookie: String?, payload: String?, limitMs: Long = 35000,
+        replyLimit: Int = DshApiProtocol.MAX_RESPONSE_BYTES
     ): Reply {
         val opening = AtomicReference<DesktopPipe?>()
         val stopped = AtomicBoolean()
@@ -62,7 +68,7 @@ internal class DesktopHttp(private val tunnel: DesktopTunnel) {
                         pipe.outputStream.write(request.toByteArray(Charsets.US_ASCII))
                         if (data.isNotEmpty()) pipe.outputStream.write(data)
                         val input = DataInputStream(BufferedInputStream(pipe.inputStream))
-                        Response(input).read()
+                        Response(input,replyLimit).read()
                     }
                 }
             } ?: throw IOException()
@@ -73,9 +79,8 @@ internal class DesktopHttp(private val tunnel: DesktopTunnel) {
         }
     }
 
-    private class Response(private val source: DataInputStream) {
+    private class Response(private val source: DataInputStream, private val limit: Int) {
         private var framing = 0
-        private val limit = DshApiProtocol.MAX_RESPONSE_BYTES
 
         private fun line(): String {
             val text = StringBuilder()
