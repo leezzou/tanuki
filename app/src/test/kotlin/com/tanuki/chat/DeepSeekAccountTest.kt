@@ -3,7 +3,12 @@ package com.tanuki.chat
 import com.tanuki.runtime.AgentProgram
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -19,6 +24,15 @@ class DeepSeekAccountTest {
         var status = 200
         var revoked = 0
         var requests = 0
+        var profileCalls = 0
+        var identity: String? = null
+        var offline = false
+        var onRequest: suspend () -> Unit = {}
+        override fun profileId(token: String): String? {
+            profileCalls++
+            if (offline) throw java.io.IOException()
+            return identity
+        }
         override fun initialize(data: JSONObject) = error("测试不联网")
         override fun exchange(data: JSONObject) = error("测试不联网")
         override fun cancel(data: JSONObject) = Unit
@@ -28,7 +42,7 @@ class DeepSeekAccountTest {
             return JSONObject("""{"data":[{"id":"$model"},{"id":"deepseek-second","name":"第二个模型"},{"id":"../bad"},{"id":"image","output_modalities":["image"]},{"id":"$model"}]}""")
         }
         override fun logout(token: String) { assertEquals(grant,token);revoked++ }
-        override fun stream(token:String, data:ByteArray, started:()->Unit, output:OutputStream) {
+        override suspend fun stream(token:String, data:ByteArray, started:()->Unit, output:OutputStream) {
             assertEquals(grant,token)
             val request = JSONObject(String(data))
             assertEquals(model,request.getString("model"))
@@ -36,6 +50,7 @@ class DeepSeekAccountTest {
             assertTrue(request.getBoolean("stream"))
             if (status != 200) throw PlanApiFailure(status)
             requests++
+            onRequest()
             started()
             output.write("ok".toByteArray())
         }
@@ -78,6 +93,9 @@ class DeepSeekAccountTest {
         assertEquals(listOf(model,"deepseek-second"),profile["models"])
         assertFalse(profile.toString().contains(grant))
         assertNull(profiles.binding(AgentProgram.CODEX))
+        assertEquals(emptyList<String>(), profile["visible"])
+        assertTrue(runCatching { profiles.assign(AgentProgram.CODEX, id, model) }.isFailure)
+        profiles.changeAccess(id,mapOf("visible" to listOf("CODEX")))
         profiles.assign(AgentProgram.CODEX,id,model)
         val binding = requireNotNull(profiles.binding(AgentProgram.CODEX))
         assertTrue(binding.hosted)
@@ -100,8 +118,41 @@ class DeepSeekAccountTest {
         assertTrue(runCatching { broker.stream(selection.copy(agent="DSH"),body,{},out) }.isFailure)
     }
 
+    @Test fun 撤回Codex在用模型会取消生成但不影响同账号另一助手() = runBlocking {
+        withTimeout(5000) {
+            val id = broker.connect(grant)
+            profiles.changeAccess(id, mapOf("visible" to listOf("CLAUDE", "CODEX")))
+            val route = PlanSelection(id, profiles.get(id).getString("revision"), model, "CODEX")
+            val both = CompletableDeferred<Unit>()
+            val stopped = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val entered = java.util.concurrent.atomic.AtomicInteger()
+            service.onRequest = {
+                if (entered.incrementAndGet() == 2) both.complete(Unit)
+                try { release.await() } finally { stopped.complete(Unit) }
+            }
+            val first = ByteArrayOutputStream()
+            val second = ByteArrayOutputStream()
+            val codex = async { runCatching { broker.stream(route, body, {}, first) } }
+            val claude = async { runCatching { broker.stream(route.copy(agent="CLAUDE"), body, {}, second) } }
+            try {
+                both.await()
+                withContext(agentStorageIo) {
+                    profiles.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("deepseek-second"))))
+                }
+                assertNotNull(withTimeoutOrNull(1500) { stopped.await() })
+                assertTrue(codex.await().isFailure)
+                assertFalse(claude.isCompleted)
+                assertEquals(0, first.size())
+            } finally { release.complete(Unit) }
+            assertTrue(claude.await().isSuccess)
+            assertEquals("ok", second.toString("UTF-8"))
+        }
+    }
+
     @Test fun 暂时断网保留缓存而拒绝授权会使既有会话失效() = runBlocking {
         val id = broker.connect(grant)
+        profiles.changeAccess(id,mapOf("visible" to listOf("CODEX")))
         profiles.assign(AgentProgram.CODEX,id,model)
         val binding = profiles.binding(AgentProgram.CODEX)!!
         service.status = 503
@@ -122,6 +173,110 @@ class DeepSeekAccountTest {
         assertEquals("",broker.refresh(id))
         assertTrue(ChannelAccess.available(profiles.get(id)))
         assertTrue(runCatching { broker.connect("dsh_mock_test") }.isFailure)
+    }
+
+    private fun renewal(id: String) = DeepSeekRenewal(id, profiles.get(id).getString("revision"))
+
+    @Test fun 账号仅核对官方稳定标识且只在授权时访问个人资料端点() = runBlocking {
+        val candidate = JSONObject().put("id", "fixture-account-A").put("email", "ignored@example.invalid")
+        assertNull(deepSeekSubject(JSONObject().put("email", "ignored@example.invalid")))
+        for (bad in listOf(null, true, 1, 0L, " ", "x\n", "x".repeat(1025))) {
+            assertNull(deepSeekSubject(JSONObject().put("id", bad)))
+        }
+        val id = broker.connect(grant, deepSeekSubject(candidate))
+        assertEquals(0, service.profileCalls)
+        val public = profiles.list().single()
+        assertEquals(true, public["canRenew"])
+        assertFalse(public.toString().contains("fixture-account-A"))
+        assertFalse(public.containsKey("subjectDigest"))
+        assertFalse(profiles.get(id).toString().contains("fixture-account-A"))
+        assertFalse(profiles.get(id).toString().contains("ignored@example.invalid"))
+        val digest = profiles.get(id).getString("subjectDigest")
+        assertFalse(public.toString().contains(digest))
+        val other = InMemoryPlanVault()
+        val anotherId = DeepSeekBroker(other, service).connect(grant, "fixture-account-A")
+        assertNotEquals(digest, AccountProfiles(other).get(anotherId).getString("subjectDigest"))
+        broker.refresh(id)
+        assertEquals(0, service.profileCalls)
+    }
+
+    @Test fun 同一账号重连保留渠道与限制并使旧会话失效() = runBlocking {
+        service.identity = "fixture-account-A"
+        val id = broker.connect(grant)
+        assertEquals(1, service.profileCalls)
+        profiles.changeAccess(id,mapOf("visible" to listOf("CODEX"),
+            "modelAccess" to mapOf("CODEX" to listOf("deepseek-second"))))
+        profiles.assign(AgentProgram.CODEX, id, "deepseek-second")
+        profiles.renamePlan(id,"原名称")
+        val original = requireNotNull(profiles.binding(AgentProgram.CODEX))
+        assertTrue(broker.logout(id))
+        val renew = renewal(id)
+        val reopened = DeepSeekBroker(vault, service)
+        assertEquals(id, reopened.connect(grant, "fixture-account-A", renew))
+        val row = profiles.list().single()
+        assertEquals("原名称", row["name"])
+        assertEquals(listOf("CODEX"), row["visible"])
+        assertEquals(listOf("CODEX"), row["agents"])
+        val selected = requireNotNull(profiles.binding(AgentProgram.CODEX))
+        assertEquals("deepseek-second", selected.model)
+        assertNotEquals(original.revision, selected.revision)
+        assertTrue(original.issue(profiles).isNotEmpty())
+        assertFalse(ChannelAccess.allowed(profiles.get(id), "CODEX", model))
+        assertTrue(runCatching { reopened.connect(grant, "fixture-account-A", renew) }.isFailure)
+        assertEquals("", selected.issue(profiles))
+        assertTrue(reopened.logout(id))
+        assertTrue(runCatching { reopened.connect(grant, "fixture-account-A", renew) }.isFailure)
+        assertFalse(profiles.get(id).getBoolean("signedIn"))
+    }
+
+    @Test fun 退回新授权只注销尚未落盘的独立令牌() = runBlocking {
+        assertTrue(runCatching { broker.connect(grant) { false } }.isFailure)
+        assertEquals(1, service.revoked)
+        val id = broker.connect(grant, "fixture-account-A")
+        assertTrue(runCatching { broker.connect(grant) { false } }.isFailure)
+        assertEquals(1, service.revoked)
+        assertEquals(grant, vault.get("auth_$id"))
+        assertTrue(broker.logout(id))
+        val renewal = renewal(id)
+        assertTrue(runCatching { broker.connect(grant, "fixture-account-B", renewal) }.isFailure)
+        assertEquals(3, service.revoked)
+        assertNull(vault.get("auth_$id"))
+    }
+
+    @Test fun 拒绝其他主体缺失身份网络失败和过期请求且不触碰原记录() = runBlocking {
+        val id = broker.connect(grant, "fixture-account-A")
+        profiles.changeAccess(id, mapOf("visible" to listOf("PI"),"enabled" to false))
+        assertTrue(broker.logout(id))
+        val renew = renewal(id)
+        val original = profiles.get(id).toString()
+        assertTrue(runCatching { broker.connect(grant, "fixture-account-B", renew) }.isFailure)
+        assertTrue(runCatching { broker.connect(grant, null, renew) }.isFailure)
+        service.offline = true
+        assertTrue(runCatching { broker.connect(grant, null, renew) }.isFailure)
+        assertTrue(runCatching { broker.connect(grant, "fixture-account-A", renew) { false } }.isFailure)
+        assertEquals(original, profiles.get(id).toString())
+        assertNull(vault.get("auth_$id"))
+        assertEquals(1, profiles.list().size)
+        assertEquals(id, broker.connect(grant, "fixture-account-A", renew))
+        assertFalse(ChannelAccess.enabled(profiles.get(id)))
+        assertEquals(listOf("PI"), ChannelAccess.visible(profiles.get(id)))
+    }
+
+    @Test fun 旧授权没有身份时仅允许新增并留空范围() = runBlocking {
+        service.offline = true
+        val old = broker.connect(grant)
+        assertFalse(profiles.list().single()["canRenew"] as Boolean)
+        profiles.changeAccess(old, mapOf("visible" to listOf("CODEX")))
+        profiles.assign(AgentProgram.CODEX, old, model)
+        assertTrue(broker.logout(old))
+        val previous = profiles.get(old).toString()
+        assertTrue(runCatching { broker.connect(grant, "fixture-account-A", renewal(old)) }.isFailure)
+        val added = broker.connect(grant, "fixture-account-A")
+        assertNotEquals(old, added)
+        assertEquals(previous, profiles.get(old).toString())
+        assertTrue(ChannelAccess.visible(profiles.get(added)).isEmpty())
+        assertTrue(runCatching { profiles.binding(AgentProgram.CODEX) }.isFailure)
+        assertEquals(0, service.requests)
     }
 
     @Test fun 工具不能夹带其他渠道或外部资源() {

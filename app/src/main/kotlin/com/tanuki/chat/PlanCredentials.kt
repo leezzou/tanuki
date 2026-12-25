@@ -32,10 +32,10 @@ internal fun planModels(result: JSONObject): Map<String, String> {
 /** 此类型不实现数据类的自动格式化，不将任何 OAuth 字段混入普通渠道记录。 */
 internal class PlanRegistration private constructor(private val data: JSONObject) {
     val client
-        get() = data.getString("client_id")
+        get() = requireNotNull(data.opt("client_id") as? String)
 
     val subject
-        get() = data.getString("sub")
+        get() = requireNotNull(data.opt("sub") as? String)
 
     val access
         get() = data.optString("access_token")
@@ -52,7 +52,11 @@ internal class PlanRegistration private constructor(private val data: JSONObject
 
     fun nearExpiry(now: Long) = data.optLong("expires_at") <= now + 90
 
-    fun signedOut() = PlanRegistration(client, subject)
+    // 清退只留下原始注册标识。损坏的字段也不能阻止清除凭据，或被转换成有效身份。
+    fun signedOut() =
+        PlanRegistration(
+            JSONObject().put("client_id", data.opt("client_id")).put("sub", data.opt("sub"))
+        )
 
     constructor(
         client: String,

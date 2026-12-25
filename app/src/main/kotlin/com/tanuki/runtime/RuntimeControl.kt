@@ -1,33 +1,11 @@
 package com.tanuki.runtime
 
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.tanuki.TanukiApp
+import androidx.work.WorkManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-/** 无 Root 环境在需要时创建进程。开机时只恢复基础环境并执行健康检查，不打开任何 Agent。 */
-class RuntimeBootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        val runtime = (context.applicationContext as? TanukiApp)?.runtime ?: return
-        if (!runtime.control.boot || runtime.backends.stopped) return
-        val pending = goAsync()
-        runtime.scope.launch {
-            try {
-                if (runtime.awaitInitialized() && runtime.control.boot && !runtime.backends.stopped &&
-                    runtime.components.baseReady() && !runtime.hasLiveChild) {
-                    kotlinx.coroutines.withTimeoutOrNull(8000L) { runtime.backends.current.start() }
-                }
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { runtime.event("开机环境检查未通过，打开运行环境可重新检测") }
-            finally { pending.finish() }
-        }
-    }
-}
 
 /** 仅传递显示所需的设备信息和已校验的项目名。错误不向页面返回 URL、宿主路径或命令。 */
 internal class RuntimeControl(private val runtime: RuntimeManager) {
@@ -35,6 +13,41 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
     private val context get() = runtime.context
     private val prefs get() = context.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
     val boot get() = prefs.getBoolean("boot", false)
+    internal val bootGeneration get() = prefs.getLong("bootGeneration", 0L)
+    internal fun bootAllowed(generation: Long) = mayRunBootCheck(boot, owner.stopped, generation, bootGeneration)
+
+    @Synchronized private fun configureBoot(enabled: Boolean) {
+        if (boot == enabled) return
+        prefs.edit().putBoolean("boot", enabled).putLong("bootGeneration", bootGeneration + 1)
+            .remove("bootStatus").remove("bootBackend").apply()
+        if (!enabled) runCatching { WorkManager.getInstance(context).cancelUniqueWork(BOOT_CHECK) }
+    }
+
+    @Synchronized internal fun recordBoot(generation: Long, result: BootResult) {
+        if (!bootAllowed(generation)) return
+        prefs.edit().putString("bootStatus", result.status.name).putString("bootBackend", result.backend).apply()
+    }
+
+    private fun bootSummary(): String? {
+        if (!boot) return null
+        val status = BootStatus.entries.firstOrNull { it.name == prefs.getString("bootStatus", null) } ?: return null
+        val id = prefs.getString("bootBackend", null)
+        val label = owner.backends.firstOrNull { it.id == id && !it.getCapabilities().privileged }?.title
+        return if (label == null) status.label else "$label ${status.label}"
+    }
+
+    internal suspend fun runBootCheck(generation: Long) {
+        val allowed = { bootAllowed(generation) }
+        performBootCheck(allowed, runtime::awaitInitialized, inspect = {
+            when {
+                !runtime.components.baseReady() -> BootResult(BootStatus.NOT_READY)
+                runtime.busyForSwitch() || runtime.hasLiveChild || runtime.mutation.isLocked ||
+                    runtime.fileTransfers.state.value.isNotEmpty() -> BootResult(BootStatus.BUSY)
+                else -> owner.inspectAtBoot(allowed)
+            }
+        })?.let { recordBoot(generation, it) }
+    }
+
     val background get() = backgroundState.value
     val backgroundState = kotlinx.coroutines.flow.MutableStateFlow(prefs.getBoolean("background", false))
     private val device by lazy { DeviceFeatures.inspect(context, "未申请") }
@@ -69,12 +82,11 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 }
                 "mount" -> current.mount(RuntimeMount(value))
                 "projects" -> return@withContext mapOf("projects" to owner.projects())
-                "boot", "background" -> {
+                "boot" -> configureBoot(requireNotNull(enabled))
+                "background" -> {
                     prefs.edit().putBoolean(action, requireNotNull(enabled)).apply()
-                    if (action == "background") {
-                        backgroundState.value = requireNotNull(enabled)
-                        watchClients()
-                    }
+                    backgroundState.value = enabled
+                    watchClients()
                 }
                 else -> throw IllegalArgumentException()
             }
@@ -94,13 +106,12 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             }
             return@withContext mapOf("error" to error,"occupied" to occupied)
         }
-        val checks = owner.options().map { probe ->
-            if (device.arm64) probe else probe.copy(available = false, elapsedMillis = null, reason = "需要 ARM64")
-        }
-        val decision = owner.decision(checks)
+        val picker = owner.picker()
+        val checks = picker.options
+        val decision = picker.decision
         val selected = decision.active?.let(owner::find) ?: owner.compatible
         val metrics = selected.getMetrics(action == "usage")
-        val stats = mapOf("cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
+        val stats = mapOf("bootResult" to bootSummary(), "cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
             "memory" to metrics.memoryBytes, "occupied" to (runtime.hasLiveChild || runtime.busyForSwitch() ||
                 runtime.fileTransfers.state.value.isNotEmpty()), "terminals" to runtime.terminals.list().count { it["state"] == "running" })
@@ -120,9 +131,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 "available" to probe.available, "detail" to probe.reason)
         }
         val caps = selected.getCapabilities()
-        val requested = EngineLaunchPreferences.preferredId(context)?.takeIf {
-            EngineLaunchPreferences.manual(context)
-        }
+        val requested = picker.requested
         val ready = runtime.components.baseReady()
         val mapping = owner.project
         stats + mapOf(
@@ -135,7 +144,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             "pty" to caps.terminalEngine,
             "tools" to caps.maintenanceEngine, "mounts" to caps.mounts, "mapped" to mapping,
             "mappedExists" to (mapping != null && runCatching {
-                checkedProject(runtime.paths.workspaces, mapping)
+                selected.workspace.project(mapping)
             }.isSuccess),
             "boot" to boot, "background" to background, "clients" to runtime.localAgentCount,
             "android" to device.android, "abi" to device.abi, "kernel" to device.kernel,

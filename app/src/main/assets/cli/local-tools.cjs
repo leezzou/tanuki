@@ -1,7 +1,7 @@
 // 豆芽本机工具桥。手机上的控制权、操作票据、页面身份和浏览器连接凭据均留在 Kotlin 宿主。
 const douyaToolHost = (() => {
   const {randomUUID, timingSafeEqual} = require('node:crypto');
-  const supported = new Set(['CLAUDE', 'CODEX', 'OPENCODE', 'GEMINI', 'QWEN', 'PI', 'GOOSE']);
+  const supported = new Set(['CLAUDE', 'CODEX', 'OPENCODE', 'GEMINI', 'QWEN', 'PI', 'GOOSE', 'ANTIGRAVITY']);
   const offered = new Set(['status', 'browser_view', 'browser_action', 'shared_files', 'android_screen', 'android_click',
     'mcp_catalog', 'mcp_call', 'skill_list', 'skill_read', 'workspace_read', 'workspace_write']);
   const labels = {
@@ -107,6 +107,19 @@ const douyaToolHost = (() => {
         delete config.mcpServers[server].env;
         config.mcpServers[server].alwaysLoadTools=true;
         args.push('--mcp-config',JSON.stringify(config),'--allowed-tools',list);
+      }else if(program==='ANTIGRAVITY'){
+        if(!turn.agy || turn.temp!==env.HOME || env.GOOGLE_GEMINI_BASE_URL!==turn.origin){
+          delete env.DOUYA_TOOL_LINK;
+          return;
+        }
+        // agy 1.6 的 stdio 子进程继承本轮环境。显式加载获准工具，避免依赖文件读取和懒加载。
+        const tools=Object.fromEntries(context.names.map(n=>[n,{eager:true}]));
+        fs.mkdirSync(path.join(folder(),'.gemini','config'),{recursive:true,mode:0o700});
+        write('.gemini/config/mcp_config.json',JSON.stringify({mcpServers:{[server]:{
+          command,args:node.slice(1),enabledTools:context.names,tools,
+        }}}));
+        turn.agy.tools=context.names.map(n=>'mcp_'+server+'_'+n);
+        turn.agy.allow=context.names.map(n=>'mcp('+server+'/'+n+')');
       }else if(program==='GEMINI'){
         // 原生账号由官方 CLI 在既有个人目录中管理。单独配置的模型渠道才有专属会话目录。
         if(!env.GOOGLE_GEMINI_BASE_URL || !env.GEMINI_CLI_TRUSTED_FOLDERS_PATH){

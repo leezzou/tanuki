@@ -69,7 +69,7 @@ void main() {
         if (method == 'hubProfiles')
           return {
             'profiles': rows,
-            'accessClients': ['DSH', 'CODEX', 'CLAUDE'],
+            'accessClients': ['DSH', 'CODEX', 'CLAUDE', 'ANTIGRAVITY'],
             'compatible': {
               'deepseek-account': ['CODEX', 'CLAUDE'],
               'openai': ['CLAUDE', 'CODEX'],
@@ -502,6 +502,36 @@ void main() {
     expect(find.text('已暂停'), findsOneWidget);
     expect(find.text('账号与模型'), findsOneWidget);
     expect(writes, isEmpty);
+  });
+
+  testWidgets('Antigravity 默认关闭，批量切换保留现状，单独开放须绑定版本和主机', (tester) async {
+    await mount(tester);
+    rows.first.addAll({
+      'id': 'new-test',
+      'revision': 'current-r',
+      'provider': 'deepseek-login',
+      'name': '合成账号',
+      'canGrantAntigravity': true,
+      'antigravity': false,
+      'visible': ['DSH', 'CODEX', 'CLAUDE', 'ANTIGRAVITY'],
+    });
+    await tap(tester, '登录 / API Key');
+    await tap(tester, '合成账号');
+    final control = find.byType(Switch).last;
+    await tester.ensureVisible(control);
+    expect(tester.widget<Switch>(control).value, false);
+    await tap(tester, '其他所有助手');
+    await tap(tester, '其他所有助手');
+    expect(tester.widget<Switch>(control).value, false);
+    await tester.ensureVisible(control);
+    await tester.tap(control);
+    await tester.pumpAndSettle();
+    await tap(tester, '保存');
+    expect(writes.single.$1, 'hubAccess');
+    expect(writes.single.$2['scope'], 'phone');
+    expect(writes.single.$2['revision'], 'current-r');
+    expect(writes.single.$2['access']['antigravity'], true);
+    expect(writes.single.$2['access']['visible'], contains('ANTIGRAVITY'));
   });
 
   testWidgets('总开关不改变模型范围，按助手设置可见范围后持久化', (tester) async {

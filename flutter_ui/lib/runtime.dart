@@ -335,6 +335,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       _ => '未知',
     };
     final name = state['mapped'] as String?;
+    final bootResult = state['bootResult'] as String?;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -470,9 +471,11 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               ),
               toggle(
                 Icons.power_settings_new_rounded,
-                '开机启动环境',
+                '开机检查环境',
                 'boot',
-                detail: '仅检查基础环境，不启动 Agent',
+                detail: state['boot'] == true && bootResult != null
+                    ? '上次检查 · $bootResult'
+                    : '仅检查免 Root 基础环境，不启动 Agent',
               ),
             ],
             _HubRow(

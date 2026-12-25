@@ -353,6 +353,111 @@ void main() {
     expect(calls.single.$1, 'hubProfiles');
   });
 
+  Wire agyChannel({bool grant = true}) => {
+    'id': 'agy-channel',
+    'revision': 'rev-1',
+    'provider': 'openai',
+    'name': '模型渠道',
+    'agents': <String>[],
+    'enabled': true,
+    'available': true,
+    'shared': true,
+    'hasKey': true,
+    'antigravity': grant,
+    'canGrantAntigravity': true,
+    'visible': ['CODEX', 'ANTIGRAVITY'],
+    'model': 'ds-other',
+    'models': ['ds-other', 'vendor/pro'],
+    'modelAccess': {
+      'ANTIGRAVITY': ['vendor/pro'],
+    },
+  };
+
+  Future<void> openAgy(
+    WidgetTester tester, {
+    bool ready = true,
+    bool grant = true,
+  }) async {
+    launchOptions = {
+      'managedAntigravity': ready,
+      'profiles': [agyChannel(grant: grant)],
+      'compatible': {
+        'openai': ['CODEX', 'ANTIGRAVITY'],
+      },
+    };
+    await open(tester, {
+      'id': '',
+      'host': '本机',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'agentSetup': [
+        {
+          'program': 'ANTIGRAVITY',
+          'state': 'INSTALLED',
+          'version': ready ? '1.6.4' : '1.6.3',
+          'source': 'LOCAL',
+        },
+      ],
+    });
+  }
+
+  testWidgets('Antigravity 只发经许可的模型原名、账号、版本与本机标识', (tester) async {
+    await openAgy(tester);
+    await tap(tester, find.text('Antigravity'));
+    expect(find.text('ds-other'), findsNothing);
+    await tap(tester, find.text('vendor/pro'));
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2, {
+      'id': '',
+      'program': 'ANTIGRAVITY',
+      'profileId': 'agy-channel',
+      'scope': 'phone',
+      'revision': 'rev-1',
+      'model': 'vendor/pro',
+    });
+  });
+
+  testWidgets('Antigravity 旧版仍可用个人登录，不显示受管模型', (tester) async {
+    await openAgy(tester, ready: false);
+    expect(find.textContaining('1.6.4'), findsOneWidget);
+    await tap(tester, find.text('Antigravity'));
+    expect(find.text('vendor/pro'), findsNothing);
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2, {
+      'id': '',
+      'program': 'ANTIGRAVITY',
+      'scope': 'phone',
+      'useDefault': true,
+    });
+  });
+
+  testWidgets('Antigravity 完成升级后在原面板重新读取授权', (tester) async {
+    await openAgy(tester, ready: false);
+    launchOptions!['managedAntigravity'] = true;
+    chat.apply({
+      'agentSetup': [
+        {
+          'program': 'ANTIGRAVITY',
+          'state': 'INSTALLED',
+          'version': '1.6.10',
+          'source': 'LOCAL',
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tap(tester, find.text('Antigravity'));
+    expect(find.text('vendor/pro'), findsOneWidget);
+  });
+
+  testWidgets('Antigravity 旧的全部可见记录缺少单项授权，不展示模型或自动登录', (tester) async {
+    await openAgy(tester, grant: false);
+    expect(find.textContaining('vendor/pro'), findsNothing);
+    await tap(tester, find.text('自带设置'));
+    expect(calls.single.$2['useDefault'], true);
+    expect(calls.single.$2.containsKey('profileId'), false);
+  });
+
   testWidgets('没有环境或维护中不发起检测', (tester) async {
     await open(tester, {'id': '', 'installed': false});
     expect(inspections, 0);

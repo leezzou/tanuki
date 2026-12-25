@@ -50,6 +50,48 @@ void main() {
     await tap(tester, find.text('填写 API Key'));
   }
 
+  testWidgets('不指定助手时只保存渠道，不开放或替换默认渠道', (tester) async {
+    await open(tester);
+    await tester.enterText(input('API Key'), 'test-only');
+    await tester.enterText(input('模型 ID'), 'fixture');
+    await tap(tester, find.text('保存'));
+    expect(saved['visible'], isEmpty);
+    expect(saved['agents'], isEmpty);
+  });
+
+  testWidgets('单独开放给两个助手，无需切换他们的默认渠道', (tester) async {
+    await open(tester);
+    await tester.enterText(input('API Key'), 'test-only');
+    await tester.enterText(input('模型 ID'), 'fixture');
+    await tap(tester, find.widgetWithText(FilterChip, 'Codex'));
+    await tap(tester, find.widgetWithText(FilterChip, 'Qwen Code'));
+    await tap(tester, find.text('保存'));
+    expect(saved['visible'], unorderedEquals(['CODEX', 'QWEN']));
+    expect(saved['agents'], isEmpty);
+  });
+
+  testWidgets('保存前限制某个助手的可用模型，默认分配另需明确选择', (tester) async {
+    await open(tester);
+    await tester.enterText(input('API Key'), 'test-only');
+    await tap(tester, find.text('获取模型'));
+    await tap(tester, find.text('demo/model-1'));
+    await tap(tester, find.text('demo/model-2'));
+    await tap(tester, find.text('确定（2）'));
+    await tap(tester, find.widgetWithText(FilterChip, 'Codex'));
+    await tap(tester, find.text('设为新对话默认渠道'));
+    await tap(tester, find.text('按助手限制模型'));
+    await tap(tester, find.text('全部模型').first);
+    await tap(tester, find.text('demo/model-2'));
+    await tap(tester, find.text('确定（1）'));
+    await tap(tester, find.text('保存').last);
+    await tap(tester, find.text('保存并分配给 Codex'));
+    expect(saved['visible'], ['CODEX']);
+    expect(saved['agents'], ['CODEX']);
+    expect(saved['modelAccess'], {
+      'CODEX': ['demo/model-1'],
+    });
+  });
+
   testWidgets('密钥只在点按后粘贴，修改地址时清空，切到后台重新隐藏', (tester) async {
     var reads = 0;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -111,7 +153,7 @@ void main() {
       tester.view.physicalSize = size;
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('保存并使用').hitTestable(), findsOneWidget);
+      expect(find.text('保存').hitTestable(), findsOneWidget);
     }
   });
 
@@ -131,7 +173,7 @@ void main() {
     await tester.enterText(input('新模型 ID'), 'local/manual');
     await tap(tester, find.text('添加'));
     await tap(tester, find.text('demo/model-7'));
-    await tap(tester, find.text('保存并使用'));
+    await tap(tester, find.text('保存'));
     expect(saved['models'], ['demo/model-7', 'demo/model-0', 'local/manual']);
     expect(saved['model'], 'demo/model-7');
     expect(saved['apiKey'], 'demo-fake');
@@ -159,11 +201,11 @@ void main() {
     await tester.enterText(input('API Key'), 'fake-key');
     await tap(tester, find.text('获取模型'));
     expect(find.textContaining('获取失败'), findsOneWidget);
-    expect(find.text('保存并使用'), findsOneWidget);
+    expect(find.text('保存'), findsOneWidget);
     await tester.enterText(input('模型 ID'), 'demo/offline');
     await tester.pumpAndSettle();
     expect(find.textContaining('获取失败'), findsNothing);
-    await tap(tester, find.text('保存并使用'));
+    await tap(tester, find.text('保存'));
     expect(calls.where((m) => m == 'hubSave').length, 1);
   });
 }

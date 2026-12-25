@@ -138,7 +138,15 @@ internal object PlanPort {
                         )
                     }
             check(local())
-            runBlocking { service.stream(selection, payload, { status(200) }, socket.outputStream) }
+            // 请求体已收完，之后不能用握手超时误杀等待首字的长推理。
+            socket.soTimeout = 0
+            runBlocking {
+                ActiveModelRequests.watchPeer(input, {
+                    runCatching { socket.shutdownInput() }.onFailure { socket.close() }
+                }) {
+                    service.stream(selection, payload, { status(200) }, socket.outputStream)
+                }
+            }
         } catch (failure: Exception) {
             if (!started)
                 status(

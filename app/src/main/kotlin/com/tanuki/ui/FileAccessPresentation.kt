@@ -24,12 +24,8 @@ internal data class FileAccessState(
 
 internal object FileAccessPresentation {
     /** 占用可能来自终端、对话、登录或工具进程，不能让用户去停止未运行的服务。 */
-    fun writeNotice(runtimeRunning: Boolean, localClients: Boolean) = when {
-        runtimeRunning && localClients -> "请先停止 DSH，关闭本机 Agent 和终端，等待工具任务结束"
-        localClients -> "请先关闭本机 Agent 和终端，等待工具任务结束"
-        runtimeRunning -> "请先停止 DSH，再修改工作区文件"
-        else -> "请等待本机进程退出，再修改工作区文件"
-    }
+    fun writeNotice(runtimeRunning: Boolean, localClients: Boolean) =
+        com.tanuki.runtime.workspaceWriteNotice(runtimeRunning, localClients)
 
     fun state(
         location: FileLocation,

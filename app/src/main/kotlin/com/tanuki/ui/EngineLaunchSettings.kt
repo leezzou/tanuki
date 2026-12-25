@@ -25,48 +25,71 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import com.tanuki.runtime.EngineLaunchMode
 import com.tanuki.runtime.EngineLaunchPreferences
+import com.tanuki.runtime.ServiceState
+import com.tanuki.runtime.operationActive
 
 @Composable
 internal fun EngineLaunchSettings() {
     val context = LocalContext.current
-    var preferred by remember(context) { mutableStateOf(EngineLaunchPreferences.read(context)) }
+    var changing by remember(context) { mutableStateOf(false) }
     val last by EngineLaunchPreferences.status.collectAsState()
     val scope = rememberCoroutineScope()
     val runtime = (context.applicationContext as com.tanuki.TanukiApp).runtime
+    val snapshot by runtime.state.collectAsState()
+    val clients by runtime.localAgentCounts.collectAsState()
+    val picker = runtime.backends.picker()
+    val active = picker.decision.active?.let { runtime.backends.find(it).title }
+    val recommended = picker.decision.recommended?.let { runtime.backends.find(it).title }
+    val summary = when {
+        active == null -> "请在运行环境中重新检测或修复"
+        picker.fallback -> "手动选择暂不可用，暂用 $active"
+        picker.manualActive -> "已选 $active"
+        else -> "当前 $active"
+    }
+    val hint = when {
+        recommended == null || recommended == active -> summary
+        picker.decision.recommendationVerified -> "$summary · 推荐 $recommended"
+        else -> "$summary · 初步推荐 $recommended"
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("本机启动方式", style = MaterialTheme.typography.titleMedium)
-        Text("下次启动助手时生效。加速方式未通过检查会自动改用 PRoot。",
+        Text(hint,
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Column(Modifier.selectableGroup()) {
-            EngineLaunchMode.entries.forEach { mode ->
-                val blocked = EngineLaunchPreferences.restriction(context, mode)
-                val selected = preferred == mode
+            picker.options.forEach { option ->
+                val mode = runtime.backends.find(option.id)
+                val caps = mode.getCapabilities()
+                val selected = picker.decision.active == mode.id
+                val enabled = option.available && !changing && !snapshot.operationActive &&
+                    clients == 0 && snapshot.service != ServiceState.RUNNING
+                val detail = when {
+                    !option.available -> option.reason
+                    caps.privileged && !caps.privateProc -> "无私有 proc，部分命令可能受限"
+                    else -> "终端 ${caps.terminalEngine} · 维护 ${caps.maintenanceEngine}"
+                }
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).selectable(
-                        selected, enabled = blocked == null, role = Role.RadioButton,
+                        selected, enabled = enabled, role = Role.RadioButton,
                         onClick = {
+                            if (changing) return@selectable
+                            changing = true
                             scope.launch {
                                 try {
-                                    runtime.backends.select(mode.name)
-                                    preferred = mode
+                                    runtime.backends.select(mode.id)
+                                    EngineLaunchPreferences.report("")
                                 } catch (cancelled: CancellationException) { throw cancelled }
                                 catch (_: Exception) {
                                     EngineLaunchPreferences.report("请先结束占用环境的进程和文件操作，并检查兼容性")
-                                }
+                                } finally { changing = false }
                             }
                         }
                     ).padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = selected, enabled = blocked == null, onClick = null)
+                    RadioButton(selected = selected, enabled = enabled, onClick = null)
                     Column(Modifier.weight(1f)) {
                         Text(mode.title, style = MaterialTheme.typography.bodyLarge)
-                        Text(blocked ?: when (mode) {
-                            EngineLaunchMode.PROOT -> "用于组件安装、安全模式和兼容回退。"
-                            EngineLaunchMode.TAWCROOT -> "Android 10 起默认使用，启动失败时自动回退到 PRoot。"
-                            EngineLaunchMode.DIRECT -> "直接启动 Node.js，终端和外部命令由 PRoot 运行。"
-                        }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

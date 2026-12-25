@@ -8,15 +8,23 @@ import org.json.JSONObject
 internal object ChannelAccess {
     const val DSH = "DSH"
     const val DEEPSEEK = "deepseek-account"
-    val clients = AgentProgram.entries.filter { it != AgentProgram.ANTIGRAVITY }.map { it.name }
+    val agy = AgentProgram.ANTIGRAVITY.name
+    val clients = AgentProgram.entries.map { it.name }
     val all = listOf(DSH) + clients
+    private val defaults = all - agy
     val accounts = setOf(DEEPSEEK)
     private val modelId = Regex("[a-zA-Z0-9][a-zA-Z0-9_:./+@-]{0,179}")
 
     fun valid(model: String) = model.matches(modelId) && model.split('/').none { it.isEmpty() || it == "." || it == ".." }
     fun catalog(row: JSONObject): List<String> = row.optJSONArray("models")?.strings()
         ?: listOfNotNull(row.optString("model").takeIf(::valid))
-    fun visible(row: JSONObject) = row.optJSONArray("visible")?.strings() ?: all
+    // 旧版“全部助手”和缺省可见范围均只覆盖原程序。新程序必须由用户单独授权。
+    fun supportsAgy(row: JSONObject) = row.has("models") &&
+        if (row.optBoolean("account")) row.isHosted() else row.optBoolean("noAuth") || row.has("apiKey")
+    fun visible(row: JSONObject): List<String> {
+        val declared = row.optJSONArray("visible")?.strings() ?: defaults
+        return if (row.optBoolean("antigravity") && supportsAgy(row)) declared else declared - agy
+    }
     fun enabled(row: JSONObject) = row.optBoolean("enabled", true)
     fun available(row: JSONObject) = row.optBoolean("available", true) &&
         (!row.isHosted() || row.optBoolean("signedIn"))
@@ -77,7 +85,11 @@ internal object ChannelAccess {
                 }
             }
         } else previous.optJSONObject("modelAccess") ?: JSONObject()
-        row.put("enabled", on).put("visible", JSONArray(visible)).put("modelAccess", policy)
+        val granted = if ("antigravity" in values) requireNotNull(values["antigravity"] as? Boolean)
+            else agy in ChannelAccess.visible(previous)
+        val antigravity = granted && agy in visible && supportsAgy(row)
+        row.put("enabled", on).put("visible", JSONArray(if (antigravity) visible else visible - agy))
+            .put("modelAccess", policy).put("antigravity", antigravity)
     }
 
     fun projection(row: JSONObject): Frame {
@@ -94,8 +106,10 @@ internal object ChannelAccess {
             "choices" to choices.keys().asSequence().associateWith { choices.getString(it) },
             "modelAccess" to access.keys().asSequence().associateWith { access.getJSONArray(it).strings().filter(models::contains) },
             "visible" to visible(row), "enabled" to enabled(row), "available" to available(row),
+            "antigravity" to (agy in visible(row)), "canGrantAntigravity" to supportsAgy(row),
             "issue" to row.optString("issue"), "shared" to row.has("models"),
             "signedIn" to row.optBoolean("signedIn",available(row)),
+            "canRenew" to (row.isDeepSeek() && row.optString("subjectDigest").isNotEmpty()),
             "modelNames" to names.keys().asSequence().filter(models::contains).associateWith { names.getString(it) }
         )
     }

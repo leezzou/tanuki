@@ -486,7 +486,9 @@ class _AgentToolsPageState extends State<_AgentToolsPage> {
                       busy ? null : () => showExtensions(context, chat),
                     ),
                   ]),
-                if (selected == 'GEMINI' || selected == 'GOOSE')
+                if (selected == 'GEMINI' ||
+                    selected == 'GOOSE' ||
+                    selected == 'ANTIGRAVITY')
                   const Padding(
                     padding: EdgeInsets.only(bottom: 12),
                     child: Text('使用豆芽中配置的模型渠道时可接入本机工具。'),

@@ -100,6 +100,70 @@ class ComponentReinstallTest {
         }
     }
 
+    /** 合成归档只走隔离缓存。哈希拒绝或候选完成时取消都必须恢复原程序和用户数据。 */
+    @Test fun failedDownloadAndLastMomentCancellationRollBackTheSameTransaction(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "component-retry-").toFile()
+        val runtime = RuntimeManager(FixtureContext(context, directory))
+        try {
+            assertTrue(runtime.awaitInitialized())
+            val paths = runtime.paths
+            val version = "1.2.3"
+            val engine = File(paths.engines, version)
+            val original = File(engine, "fixture-old")
+            val candidate = File(engine, "fixture-new")
+            val retained = listOf(original, File(paths.workspaces, "fixture/keep.txt"),
+                File(paths.data, "fixture-account/marker"), File(paths.home, "fixture-settings"),
+                File(paths.state, "fixture-history"))
+            retained.forEach { marker(it, "keep-" + it.name) }
+            fun checkRollback() {
+                retained.forEach { assertEquals("keep-" + it.name, it.readText()) }
+                assertFalse(candidate.exists())
+                assertFalse(File(paths.runtime, "dsh-$version.previous").exists())
+                assertNull(paths.read("component-transaction"))
+            }
+            val archive = File(paths.downloads, "fixture.tgz")
+            val payload = "corrupt-test-archive".toByteArray()
+            val download = Downloader({ url ->
+                object : java.net.HttpURLConnection(url) {
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy() = false
+                    override fun getResponseCode() = 200
+                    override fun getContentLengthLong() = payload.size.toLong()
+                    override fun getHeaderField(name: String?) = null
+                    override fun getInputStream() = payload.inputStream()
+                }
+            }) { _, _ -> }
+            val failure = runCatching {
+                runtime.mutation.withLock {
+                    runtime.components.replaceEngine(version) {
+                        check(!original.exists())
+                        download.fetch("https://nodejs.org/dist/component-fixture.tar.gz", archive,
+                            "0".repeat(64), payload.size.toLong())
+                        marker(candidate, "unverified")
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException && failure.message.orEmpty().contains("SHA-256"))
+            assertFalse(archive.exists())
+            checkRollback()
+
+            val job = launch {
+                runtime.mutation.withLock {
+                    runtime.components.replaceEngine(version) {
+                        check(!original.exists())
+                        marker(candidate, "cancelled")
+                        currentCoroutineContext().job.cancel()
+                    }
+                }
+            }
+            job.join()
+            assertTrue(job.isCancelled)
+            checkRollback()
+        } finally { cleanup(runtime, directory) }
+    }
+
     /** Synthetic interrupted rename journal, not a simulated package installation. */
     @Test fun interruptedUbuntuSwapRestoresPreviousAndRetainsIndependentNode():Unit=runBlocking {
         val context=InstrumentationRegistry.getInstrumentation().targetContext

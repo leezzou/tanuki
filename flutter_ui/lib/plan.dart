@@ -6,6 +6,12 @@ bool _isPlan(Wire row) =>
 bool _isDeepSeek(Wire row) =>
     row['account'] == true && row['provider'] == 'deepseek-login';
 
+bool _needsAudience(Wire row) =>
+    (_isDeepSeek(row) || _isPlan(row)) &&
+    row['signedIn'] == true &&
+    row['visible'] is List &&
+    (row['visible'] as List).isEmpty;
+
 bool _usingPlan(ChatModel chat) =>
     !chat.has('remote') &&
     (chat.has('cli')
@@ -184,32 +190,76 @@ class _AccountControlsState extends State<_AccountControls>
   }
 
   Future<void> _welcome() async {
-    if (welcoming || chat.has('remote') || !mounted) return;
+    if (!mounted || welcoming || widget.deepSeek || chat.has('remote')) return;
     welcoming = true;
+    final turn = generation;
+    final scope = chat.text('agentScope');
+    final id = frame['profileId'];
+    bool current() =>
+        mounted &&
+        turn == generation &&
+        !chat.has('remote') &&
+        scope == chat.text('agentScope');
+    Wire? candidate() => widget.rows
+        .where(
+          (row) =>
+              id is String &&
+              id.isNotEmpty &&
+              row['id'] == id &&
+              row['revision'] is String &&
+              (row['revision'] as String).isNotEmpty &&
+              row['available'] == true &&
+              row['enabled'] != false &&
+              _needsAudience(row),
+        )
+        .firstOrNull;
     try {
-      final confirmed = await showDialog<bool>(
+      // 先等父页面展示新账号，不用列表顺序猜测刚完成授权的账号。
+      if (WidgetsBinding.instance.hasScheduledFrame) {
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      if (!current() || ModalRoute.of(context)?.isCurrent != true) return;
+      final target = candidate();
+      final audience = target == null
+          ? ''
+          : '「${target['name']}」尚未开放给任何助手。\n\n';
+      final choose = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
           scrollable: true,
           title: const Text('已连接 ChatGPT 方案'),
-          content: const Text(
-            '选择这个账号的模型后，请求会使用你的 ChatGPT 方案额度或点数。你可以在 ChatGPT 设置中查看和管理用量。',
+          content: Text(
+            '${audience}选择这个账号的模型后，请求会使用你的 ChatGPT 方案额度或点数。你可以在 ChatGPT 设置中查看和管理用量。',
           ),
           actions: [
+            if (target != null)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('稍后设置'),
+              ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('知道了'),
+              onPressed: () => Navigator.pop(ctx, target != null),
+              child: Text(target == null ? '知道了' : '选择助手'),
             ),
           ],
         ),
       );
-      if (confirmed == true && mounted && !chat.has('remote')) {
-        final next = await chat.query('hubPlanWelcomed');
-        if (mounted && next is Map) {
-          setState(() => frame = Wire.from(next));
-          await widget.reload();
-        }
+      if (choose == null || !current()) return;
+      final next = await chat.query('hubPlanWelcomed');
+      if (!current() || next is! Map) return;
+      setState(() => frame = Wire.from(next));
+      await widget.reload();
+      if (!choose || target == null || !current()) return;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!current() ||
+          frame['profileId'] != id ||
+          frame['stage'] != 'connected' ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      final latest = candidate();
+      if (latest != null && latest['revision'] == target['revision']) {
+        await widget.scope(latest);
       }
     } on PlatformException {
       if (mounted) setState(() => problem = '暂时无法保存提示设置');
@@ -234,6 +284,8 @@ class _AccountControlsState extends State<_AccountControls>
     try {
       final reply = await chat.query(_method(method), {
         if (row != null) 'profileId': row['id'],
+        if (widget.deepSeek && method == 'hubPlanStart' && row != null)
+          'revision': row['revision'],
         if (name != null) 'name': name,
         if (retry) 'retry': true,
       });
@@ -325,8 +377,42 @@ class _AccountControlsState extends State<_AccountControls>
       return;
     }
     if (key == 'refresh') await _execute('hubPlanRefresh', row: row);
-    if (key == 'login')
-      await _execute('hubPlanStart', row: widget.deepSeek ? null : row);
+    if (key == 'login') {
+      if (!widget.deepSeek || row['canRenew'] == true) {
+        await _execute('hubPlanStart', row: row);
+        return;
+      }
+      // 旧记录没有可验证的账号标识，不能把新凭据交给原来的助手。
+      if (widget.rows.length >= 32) {
+        chat.message('账号已达上限，请先移除不再使用的已退出记录');
+        return;
+      }
+      final scope = chat.text('agentScope');
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: const Text('添加新的 DeepSeek 账号？'),
+          content: Text('无法核对「${row['name']}」的原身份。旧记录和分配保持不变，新账号登录后请重新选择助手。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('添加新账号'),
+            ),
+          ],
+        ),
+      );
+      if (mounted &&
+          confirmed == true &&
+          !chat.has('remote') &&
+          scope == chat.text('agentScope'))
+        await _execute('hubPlanStart');
+      return;
+    }
     if (key == 'remove') {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -353,6 +439,7 @@ class _AccountControlsState extends State<_AccountControls>
   Future<void> _select(Wire row) async {
     if (row['signedIn'] != true) return _menu('login', row);
     if (row['available'] == false) return _menu('refresh', row);
+    if (_needsAudience(row)) return widget.scope(row);
     final target = chat.has('cli') ? chat.text('program') : 'DSH';
     if ((chat.has('cli') || _dshInstalled(chat)) && !_canChoose(row, target))
       return widget.scope(row);
@@ -369,11 +456,15 @@ class _AccountControlsState extends State<_AccountControls>
       row['name'] as String,
       disabled ? null : () => _select(row),
       detail: !active
-          ? '已退出 · 点此重新登录'
+          ? widget.deepSeek && row['canRenew'] != true
+                ? '已退出 · 点此添加新账号'
+                : '已退出 · 点此重新登录'
           : row['enabled'] == false
           ? '已暂停'
           : row['available'] == false
           ? (row['issue'] as String? ?? '点此刷新模型')
+          : _needsAudience(row)
+          ? '$count 个模型 · 点此选择助手'
           : '$count 个模型 · 切换模型',
       end: PopupMenuButton<String>(
         enabled: !disabled,
@@ -415,15 +506,13 @@ class _AccountControlsState extends State<_AccountControls>
           if (widget.rows.length < 32 || pending)
             _HubRow(
               Icons.person_outline_rounded,
-              connected ? '添加 DeepSeek 账号' : '登录 DeepSeek',
+              widget.rows.isNotEmpty ? '添加 DeepSeek 账号' : '登录 DeepSeek',
               working || pending ? null : () => _execute('hubPlanStart'),
               detail: pending
                   ? status
                   : issue.isNotEmpty
                   ? issue
-                  : connected
-                  ? null
-                  : '可供多个 Agent 使用',
+                  : '登录后选择可使用此账号的助手',
               end: pending && (frame['canCancel'] == true || problem != null)
                   ? TextButton(
                       onPressed: working
@@ -468,7 +557,7 @@ class _AccountControlsState extends State<_AccountControls>
                 Padding(
                   padding: const EdgeInsets.only(top: 2, bottom: 6),
                   child: Text(
-                    '授权给本机助手，可按渠道调整可见范围。',
+                    '新账号默认不共享，登录后选择可用助手。',
                     style: theme.textTheme.bodySmall,
                   ),
                 ),

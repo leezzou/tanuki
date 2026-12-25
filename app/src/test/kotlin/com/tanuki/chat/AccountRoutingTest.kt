@@ -21,9 +21,14 @@ class AccountRoutingTest {
     private val second = "deepseek-" + "e".repeat(32)
     private val models = mapOf("flash" to "F", "pro" to "P")
 
+    private fun allowCodex(key: String) {
+        store.deepSeek(key, models)
+        store.changeAccess(key, mapOf("visible" to listOf("CODEX")))
+    }
+
     @Test fun duplicateAssignmentsNeverFallBackToVendorLogin() {
-        store.deepSeek(id, models)
-        store.deepSeek(second, models)
+        allowCodex(id)
+        allowCodex(second)
         val rows = JSONArray(vault.get("profiles"))
         rows.objects().forEach { it.put("agents", JSONArray(listOf("CODEX"))) }
         vault.put("profiles", rows.toString())
@@ -32,7 +37,7 @@ class AccountRoutingTest {
     }
 
     @Test fun staleAvailabilityCannotReenableSignedOutAccountOrAnotherIdentity() {
-        store.deepSeek(id, models)
+        allowCodex(id)
         store.assign(codex, id, "flash")
         val bound = requireNotNull(store.binding(codex))
         val row = store.get(id).put("signedIn", false)
@@ -54,7 +59,7 @@ class AccountRoutingTest {
     private fun official() = CliSelection.checked("phone", "phone", "", null, null, true)
 
     @Test fun zeroOrPartialPayloadCannotResetTheSelectedChannel() {
-        store.deepSeek(id, models)
+        allowCodex(id)
         val selected = select()
         store.applySelection(codex, selected)
         fun attempt(scope: String? = "phone", profile: String = id, version: String? = "v", model: String? = "flash", reset: Boolean = false) {
@@ -73,8 +78,8 @@ class AccountRoutingTest {
     }
 
     @Test fun delayedConnectCannotChargeAnotherKeyOrUseVendorLogin() {
-        store.deepSeek(id, models)
-        store.deepSeek(second, models)
+        allowCodex(id)
+        allowCodex(second)
         val chosen = select()
         store.applySelection(codex, chosen)
         val first = requireNotNull(store.binding(codex, chosen))
@@ -91,8 +96,8 @@ class AccountRoutingTest {
     }
 
     @Test fun failedFirstConnectRetainsSelectionUntilSuccessfulRetry() {
-        store.deepSeek(id, models)
-        store.deepSeek(second, models)
+        allowCodex(id)
+        allowCodex(second)
         val chosen = select()
         store.applySelection(codex, chosen)
         val thread = AgentThread(codex).apply { pinSelection(chosen) }
@@ -115,7 +120,7 @@ class AccountRoutingTest {
             val pinned = requireNotNull(requestedCliDefault(call, false, "phone"))
             store.applySelection(codex, official())
             assertNull(store.binding(codex, pinned))
-            store.deepSeek(id, models)
+            allowCodex(id)
             store.assign(codex, id, "pro")
             assertThrows(IllegalStateException::class.java) { store.binding(codex, pinned) }
             assertEquals(id, store.binding(codex)?.id)
@@ -135,7 +140,7 @@ class AccountRoutingTest {
     }
 
     @Test fun switchingModelsOrNarrowingAccessDuringLaunchIsNotImplicitConsent() {
-        store.deepSeek(id, models)
+        allowCodex(id)
         val chosen = select(model = "pro")
         store.applySelection(codex, chosen)
         store.applySelection(codex, select())
@@ -151,7 +156,7 @@ class AccountRoutingTest {
             "model" to "flash", "models" to listOf("flash","pro"), "apiKey" to "fixture-original")
         val channel = store.save(seed)
         val chosen = select(channel)
-        store.deepSeek(id, models)
+        allowCodex(id)
         store.applySelection(codex, select())
         store.save(seed + mapOf("id" to channel, "apiKey" to "fixture-rotated"))
         assertThrows(IllegalStateException::class.java) { store.applySelection(codex, chosen) }

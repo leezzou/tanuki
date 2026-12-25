@@ -119,11 +119,6 @@ class MainActivity : ComponentActivity() {
             check(!environmentBlocksFileWrites(manager.state.value, updates.hasActiveOperation)) {
                 "环境操作正在进行，文件可继续浏览；请等待操作完成后再写入。"
             }
-            val idleServices = setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED)
-            check(!manager.hasLiveChild && manager.state.value.service in idleServices) {
-                com.tanuki.ui.FileAccessPresentation.writeNotice(
-                    manager.state.value.service !in idleServices, manager.localAgentCount > 0)
-            }
         }, manager.workspaceStorage, phoneRoots = { PhoneStorageAccess.roots(this) }, requirePhoneWrite = {
             check(PhoneStorageAccess.isWriteGranted(this)) { "手机存储写权限已撤销，源文件未删除" }
         })
@@ -303,7 +298,11 @@ class MainActivity : ComponentActivity() {
         if (requestNotifications && (name in setOf("INIT", "DSH_INSTALL", "START", "BASE", "HEALTH", "BACKGROUND", "SLIM", "RECOVERY_TRIAL", "RECOVERY_SAFE") || name.startsWith("UBUNTU_") || name.startsWith("NODE_") || name in setOf("DSH_UNINSTALL","DSH_SWITCH")) && android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
-        val request = if (name == "START") manager.startServiceIntent() else Intent(this, RuntimeService::class.java).setAction(name)
+        val request = when (name) {
+            "START" -> manager.startServiceIntent()
+            "STOP" -> manager.stopServiceIntent()
+            else -> Intent(this, RuntimeService::class.java).setAction(name)
+        }
         startForegroundService(request.apply { version?.let { putExtra("version",it) } })
     }
 
@@ -875,12 +874,15 @@ class MainActivity : ComponentActivity() {
                         confirmButton = { TextButton(onClick = { notices = null }) { Text("关闭") } })
                 }
                 confirmation?.let { command ->
+                    // 对话框打开时就绑定这一次运行，等待确认期间的新会话不受旧请求影响。
+                    val stopRequest = remember(command) { if (command == "STOP") manager.stopServiceIntent() else null }
                     AlertDialog(onDismissRequest = { confirmation = null; pendingFailureRetry = null }, title = { Text(confirmationTitle(command)) },
                         text = { Text(confirmationMessage(command, selected, pendingFailureRetry?.takeIf { it.command == command }?.version)) },
                         confirmButton = {
                             TextButton(onClick = {
                                 when (command) {
-                                    "INIT", "BASE", "DSH_INSTALL", "STOP", "SLIM", "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
+                                    "STOP" -> startForegroundService(requireNotNull(stopRequest))
+                                    "INIT", "BASE", "DSH_INSTALL", "SLIM", "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
                                     "DSH_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version ?: selected?.version)
                                     "DSH_SWITCH" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
                                     "DSH_REINSTALL" -> selected?.let { updates.install(it,true) }
@@ -943,7 +945,7 @@ class MainActivity : ComponentActivity() {
     private fun confirmationTitle(command: String): String = when (command) {
         "INIT", "BASE" -> "准备基础环境"
         "DSH_INSTALL" -> "安装 DeepSeek Harness"
-        "STOP" -> "停止服务"
+        "STOP" -> "停止 DSH"
         "RESTART" -> "重启服务"
         "RECOVERY_TRIAL" -> "尝试恢复正常模式"
         "RECOVERY_SAFE" -> "退出试用并回到安全模式"
@@ -968,11 +970,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun confirmationMessage(command: String, release: Release?, targetVersion: String? = null): String = when (command) {
+        "STOP" -> "将中断本次 DSH 任务，操作不会自动重放。其他 Agent、终端和下载可继续运行。"
         "DSH_INSTALL" -> "从 npm 获取官方 DSH 最新版，校验后安装并启动。已有的 DSH 会话按原版本修复。"
         "INIT", "BASE" -> "下载所选 Ubuntu Base ${manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64 精简镜像，不含桌面。${if(command=="INIT") "随后安装 Node.js、npm、Python、Git 和编译工具。Agent 可在下一步选装。" else "本次只验证 App 内 Linux 启动。"}\n\nUbuntu 下载源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}；Node.js 下载源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。每个版本使用对应官方 SHA-256 校验。建议预留 4 GB 空间；模型上下文会发送至你选择的服务商。"
         "UBUNTU_INSTALL", "UBUNTU_REINSTALL" -> "下载 Ubuntu Base ${targetVersion ?: manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}。验证该镜像对应的官方 SHA-256 后安装基础工具。${if(command=="UBUNTU_REINSTALL") "Ubuntu 内自行安装的软件与系统修改会被替换。" else ""}\n\n独立 Node.js、DSH 引擎、配置、会话与项目保留；失败时恢复原 Ubuntu。请先停止 DSH。"
         "UBUNTU_UNINSTALL" -> "移除 Ubuntu 镜像及其中安装的软件。Node.js 将迁移并保留在独立目录；DSH 程序、配置、会话、快照和项目保留。重新安装 Ubuntu 后才能再次运行 DSH。请先停止服务。"
-        "NODE_INSTALL", "NODE_REINSTALL" -> "下载 Node.js ${targetVersion ?: manager.components.selected(RuntimeComponent.NODE).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。验证该版本压缩包、pnpm 和 DSH 的兼容性后再替换；失败时保留当前 Node。Ubuntu、DSH 程序、配置、会话与项目保留。请先停止服务。"
+        "NODE_INSTALL", "NODE_REINSTALL" -> "下载 Node.js ${targetVersion ?: manager.components.selected(RuntimeComponent.NODE).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。校验压缩包并检查运行工具。已安装 DSH 时还会检查兼容性；失败时保留当前 Node。Ubuntu、DSH 程序、配置、会话与项目保留。请先停止服务。"
         "NODE_UNINSTALL" -> "只移除 Node.js 与 pnpm 工具层，保留 Ubuntu、DSH 程序、配置、会话与项目。重新安装 Node.js 后才能再次运行 DSH。请先停止服务。"
         "DSH_UNINSTALL" -> "卸载 DSH ${targetVersion ?: release?.version ?: ""} 的备用程序目录，保留配置、会话、插件、Skill、项目、数据快照和其他已安装版本。当前使用版本不能卸载；卸载失败会回滚并保留原程序。请先停止服务。"
         "DSH_SWITCH" -> "切换到已安装 DSH ${targetVersion ?: "所选版本"}；执行兼容性检查并保留切换前快照。请先停止服务。"
@@ -994,7 +997,7 @@ class MainActivity : ComponentActivity() {
         val lines=mutableListOf<String>()
         val directories=listOf(
             "Linux 环境" to manager.paths.runtime, "DSH 程序" to manager.paths.engines,
-            "配置、会话和扩展" to manager.paths.data, "工作区" to manager.paths.workspaces,
+            "配置、会话和扩展" to manager.paths.data, "工作区" to manager.backends.current.workspace.projectsRoot(),
             "下载缓存" to manager.paths.downloads, "私有备份" to manager.paths.backups, "日志" to manager.paths.logs
         )
         for((name,path) in directories) {
@@ -1307,8 +1310,12 @@ class MainActivity : ComponentActivity() {
         }
     }
     private suspend fun exportProjects(uri: Uri, transferId: Long) = manager.mutation.withLock {
+        val request = WorkspaceTicket(manager.workspaceStorage.workspace, WorkspaceUse.EXPORT)
+        request.checkAccess()
+        val projects = request.workspace.pinRoot()
         contentResolver.openOutputStream(uri, "w")!!.use { output ->
-            com.tanuki.storage.ProjectArchive.write(manager.paths.workspaces, manager.paths.base, output) { manager.fileTransfers.update(transferId, it) }
+            request.checkAccess()
+            com.tanuki.storage.ProjectArchive.write(projects.checkCurrent(), manager.paths.base, output) { manager.fileTransfers.update(transferId, it) }
         }
         manager.event("项目导出完成，不含 DSH 私有数据")
     }

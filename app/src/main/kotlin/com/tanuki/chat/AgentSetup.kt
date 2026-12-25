@@ -7,10 +7,21 @@ import com.tanuki.runtime.AgentProgram
 import kotlinx.coroutines.*
 import java.io.InputStream
 
+/** 仅认可安装清单核验的本机受管版本。外部命令仍可使用个人登录。 */
+internal fun managedAntigravity(row: Frame?, local: Boolean): Boolean {
+    if (!local || row?.get("program") != AgentProgram.ANTIGRAVITY.name || row["state"] != "INSTALLED" ||
+        row["source"] !in setOf("LOCAL", "ONLINE", "OFFLINE")) return false
+    val version = row["version"] as? String ?: return false
+    if (!AgentUpgrade.valid(version)) return false
+    val (major, minor, patch) = version.split('.').map(String::toInt)
+    return major > 1 || major == 1 && (minor > 6 || minor == 6 && patch >= 4)
+}
+
 /** 一条 SSH 连接或本机同时只运行一个安装器。只投影固定状态，绝不显示远端原文。 */
 internal class AgentSetup(
     private val scope: CoroutineScope,
     private val changed: () -> Unit,
+    private val recheckAgy: suspend () -> Unit = {},
     private val open: suspend (AgentProgram, Boolean) -> AgentPipe
 ) {
     private val states = mutableMapOf<AgentProgram, Frame>()
@@ -20,6 +31,20 @@ internal class AgentSetup(
         private set
     var onlineCheck = false
         private set
+
+    @Volatile private var antigravity: Frame? = null
+    fun verifiedAgy(local: Boolean) = managedAntigravity(antigravity, local)
+
+    private fun record(program: AgentProgram, row: Frame) {
+        states[program] = row
+        if (program == AgentProgram.ANTIGRAVITY) antigravity = row
+    }
+
+    fun invalidateAntigravity() {
+        val key = AgentProgram.ANTIGRAVITY
+        record(key, mapOf("program" to key.name, "state" to "FAILED"))
+        changed()
+    }
 
     fun frames() = states.values.toList()
 
@@ -47,7 +72,7 @@ internal class AgentSetup(
                 // 重开面板的本地检测只验证安装状态，不丢掉刚查询到的同版本升级结果。
                 val keep = (!online || item["source"] == "LOCAL") && prior?.get("state") == "INSTALLED" && item["version"] != null &&
                     prior["version"] == item["version"] && prior["source"] in setOf("ONLINE","OFFLINE")
-                states[program] = if (keep) requireNotNull(prior) else item + ("program" to program.name)
+                record(program, if (keep) requireNotNull(prior) else item + ("program" to program.name))
             }
         } finally {
             checking = false
@@ -75,7 +100,7 @@ internal class AgentSetup(
         var received = 0L
         var total = 0L
         fun update() {
-            states[program] = buildMap {
+            record(program, buildMap {
                 put("program", program.name)
                 put("state", status)
                 if (upgrade != null) {
@@ -95,7 +120,7 @@ internal class AgentSetup(
                     put("received", received)
                     put("total", total)
                 }
-            }
+            })
             changed()
         }
         update()
@@ -133,6 +158,9 @@ internal class AgentSetup(
                 active = null
                 if (scope.isActive) update()
             }
+            // 安装/单项检测回执没有版本，读回本机清单后才开放模型渠道。
+            if (scope.isActive && program == AgentProgram.ANTIGRAVITY && status == "INSTALLED" && upgrade == null)
+                recheckAgy()
         }
     }
 }

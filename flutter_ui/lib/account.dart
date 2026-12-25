@@ -78,6 +78,12 @@ class _AccountsState extends State<_Accounts> {
       if (mounted && request == _request)
         setState(() {
           data = result;
+          // 首个账号授权成功后仍留在登录页，直接展示选择助手的入口。
+          if (_view == null &&
+              !chat.has('remote') &&
+              records(data?['profiles']).isEmpty) {
+            _view = _AccountView.signIn;
+          }
           final plan = result['planState'];
           _planState = plan is Map ? Wire.from(plan) : const {};
           final deepSeek = result['deepSeekState'];
@@ -103,7 +109,8 @@ class _AccountsState extends State<_Accounts> {
       ),
     );
     if (mounted && saved == true) {
-      if (_view != _AccountView.agents) _view = _AccountView.channels;
+      if (_view != _AccountView.agents || target == 'ANTIGRAVITY')
+        _view = _AccountView.channels;
       await _load();
     }
   }
@@ -124,17 +131,31 @@ class _AccountsState extends State<_Accounts> {
 
   Future<void> _access(Wire row, [bool? enabled]) async {
     if (working || chat.has('remote')) return;
+    final scope = chat.text('agentScope');
+    final targets = clients
+        .where(
+          (id) => id != 'ANTIGRAVITY' || row['canGrantAntigravity'] == true,
+        )
+        .toList();
     final values = enabled == null
         ? await Navigator.of(context).push<Wire>(
-            MaterialPageRoute(builder: (_) => _ChannelScope(row, clients)),
+            MaterialPageRoute(builder: (_) => _ChannelScope(row, targets)),
           )
         : <String, dynamic>{'enabled': enabled};
-    if (!mounted || values == null || chat.has('remote')) return;
+    if (!mounted ||
+        values == null ||
+        chat.has('remote') ||
+        scope != chat.text('agentScope'))
+      return;
     setState(() => working = true);
     try {
       final saved = await chat.tryAction('hubAccess', {
         'profileId': row['id'],
         'access': values,
+        if (values['antigravity'] == true) ...{
+          'scope': scope,
+          'revision': row['revision'],
+        },
       });
       if (!mounted) return;
       if (saved)
@@ -357,6 +378,7 @@ class _AccountsState extends State<_Accounts> {
                         _load,
                         (agent) => _edit(null, agent),
                         _chooseModel,
+                        () => setState(() => _view = _AccountView.channels),
                       )
                     else if (view == _AccountView.channels && rows.isEmpty)
                       _HubGroup('', [
@@ -388,7 +410,14 @@ class _AccountsState extends State<_Accounts> {
                                 '已暂停'
                               else if (clients.isNotEmpty) ...[
                                 '${_channelModels(row).length} 个模型',
-                                '${clients.where((id) => _canChoose(row, id)).length} 个助手可见',
+                                if (!remote &&
+                                    (_needsAudience(row) ||
+                                        (row['account'] != true &&
+                                            row['visible'] is List &&
+                                            (row['visible'] as List).isEmpty)))
+                                  '点此选择助手'
+                                else
+                                  '${clients.where((id) => _canChoose(row, id)).length} 个助手可见',
                               ] else ...[
                                 _modelLabel(row['model'] as String),
                                 if (row['linked'] == true) 'DSH',
@@ -590,6 +619,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
     ...extras,
   };
   void _clearList() {
+    // 更换服务时旧模型限制失效。要求重新选择助手，不能把限量授权扩大为全部模型。
+    if (_creating && _limits.isNotEmpty) assigned.removeAll(_limits.keys);
+    _limits.clear();
     extras.clear();
     model.clear();
   }
@@ -637,14 +669,60 @@ class _ProfileEditorState extends State<_ProfileEditor>
       _dshInstalled(widget.chat) &&
       !widget.chat.has('cli') &&
       !widget.chat.has('remote') &&
-      (widget.profile == null || widget.profile?['linked'] == true);
+      widget.profile?['linked'] == true;
   bool get canDsh =>
       (_dshInstalled(widget.chat) || widget.profile?['linked'] == true) &&
       !widget.chat.has('remote') &&
       !widget.chat.has('cli') &&
       (widget.profile == null || _canChoose(widget.profile!, 'DSH'));
+  bool get _creating => widget.profile == null;
+  late bool _useForNewChats =
+      widget.target != null && widget.target != 'ANTIGRAVITY';
+  final _limits = <String, List<String>>{};
+  List<String> get _granted => assigned.where(allowed.contains).toList();
+  Map<String, List<String>> get _activeLimits {
+    final models = selectedModels.toSet();
+    return {
+      for (final id in _granted)
+        if (_limits[id] case final ids?)
+          id: ids.where(models.contains).toList(),
+    };
+  }
+
+  Future<void> _restrict() async {
+    final grants = _granted;
+    if (grants.isEmpty || selectedModels.isEmpty) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (reveal) setState(() => reveal = false);
+    final row = <String, dynamic>{
+      'name': name.text.trim().isEmpty
+          ? _channelNames[provider]!
+          : name.text.trim(),
+      'models': selectedModels.toList(),
+      'modelAccess': _activeLimits,
+      'visible': grants,
+    };
+    final result = await Navigator.of(
+      context,
+    ).push<Wire>(MaterialPageRoute(builder: (_) => _ChannelScope(row, grants)));
+    if (!mounted || result == null) return;
+    final active = (result['visible'] as List).cast<String>().toSet();
+    final limits = result['modelAccess'] as Map;
+    setState(() {
+      for (final id in grants) {
+        if (!active.contains(id)) assigned.remove(id);
+        if (limits[id] case final List models when active.contains(id)) {
+          _limits[id] = models.cast<String>();
+        } else {
+          _limits.remove(id);
+        }
+      }
+    });
+  }
+
   late final assigned = <String>{
-    if (widget.target case final String target) target,
+    if (widget.target case final String target when target != 'ANTIGRAVITY')
+      target,
     ...?(widget.profile?['agents'] as List?)?.cast<String>(),
   };
   List<String> get allowed =>
@@ -652,6 +730,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
           .cast<String>()
           .where(
             (agent) =>
+                agent != 'ANTIGRAVITY' &&
                 (widget.data['accessClients'] != null ||
                     _supportsEndpoint(agent, provider, base.text.trim())) &&
                 (widget.profile == null || _canChoose(widget.profile!, agent)),
@@ -725,10 +804,24 @@ class _ProfileEditorState extends State<_ProfileEditor>
       chat.message('更改供应商或地址后，请重新填写 API Key');
       return;
     }
+    final limits = _activeLimits;
+    if (!discover &&
+        _creating &&
+        limits.values.any((values) => values.isEmpty)) {
+      chat.message('可用模型已变化，请重新选择每个助手可用的模型');
+      return;
+    }
     final data = {
       if (!discover) 'useDsh': canDsh && useDsh,
       'profile': {
-        if (widget.profile != null) 'id': widget.profile!['id'],
+        if (widget.profile != null) ...{
+          'id': widget.profile!['id'],
+          if (!discover) 'revision': widget.profile!['revision'],
+        },
+        if (!discover && _creating) ...{
+          'visible': [..._granted, if (canDsh && useDsh) 'DSH'],
+          'modelAccess': limits,
+        },
         'name': name.text.trim().isEmpty
             ? _channelNames[provider]
             : name.text.trim(),
@@ -739,15 +832,19 @@ class _ProfileEditorState extends State<_ProfileEditor>
         'apiKey': secret.text.trim(),
         'noAuth': noAuth,
         'clearKey': clear,
-        'agents': assigned
-            .where(
-              (id) =>
-                  ((widget.data['compatible'] as Map)[provider] as List)
-                      .contains(id) &&
-                  (allowed.contains(id) ||
-                      widget.data['accessClients'] != null),
-            )
-            .toList(),
+        'agents': [
+          if ((widget.profile?['agents'] as List?)?.contains('ANTIGRAVITY') ==
+              true)
+            'ANTIGRAVITY',
+          for (final id in assigned)
+            if ((!_creating || _useForNewChats) &&
+                id != 'ANTIGRAVITY' &&
+                ((widget.data['compatible'] as Map)[provider] as List).contains(
+                  id,
+                ) &&
+                (allowed.contains(id) || widget.data['accessClients'] != null))
+              id,
+        ],
       },
     };
     // 清除当前输入框的焦点记录，避免选模弹层收起后又恢复密钥键盘。
@@ -1193,8 +1290,8 @@ class _ProfileEditorState extends State<_ProfileEditor>
 
   String get _saveLabel {
     if (canDsh && useDsh) return '保存并使用';
-    if (widget.target == null) return '保存';
-    final programs = assigned.where(allowed.contains).toList();
+    if (!_creating || !_useForNewChats) return '保存';
+    final programs = _granted;
     return switch (programs.length) {
       0 => '保存',
       1 => '保存并分配给 ${_sourceName(programs.single)}',
@@ -1205,7 +1302,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
   Widget _sharing() {
     final linked = widget.profile?['linked'] == true;
     final theme = Theme.of(context);
-    return _group('默认使用此渠道', [
+    return _group(_creating ? '允许使用的助手' : '默认使用此渠道', [
+      if (widget.target == 'ANTIGRAVITY')
+        const Text('保存后，在渠道的可见范围中单独开放 Antigravity。'),
       if (canDsh) ...[
         SwitchListTile.adaptive(
           contentPadding: EdgeInsets.zero,
@@ -1223,7 +1322,10 @@ class _ProfileEditorState extends State<_ProfileEditor>
         const Divider(),
         const SizedBox(height: 12),
       ],
-      Text('勾选后，将此渠道设为助手的新对话默认值。', style: theme.textTheme.bodySmall),
+      if (!_creating)
+        Text('勾选后，将此渠道设为助手的新对话默认值。', style: theme.textTheme.bodySmall)
+      else if (_granted.isEmpty && !(canDsh && useDsh))
+        Text('未选择时仅保存渠道。', style: theme.textTheme.bodySmall),
       const SizedBox(height: 8),
       Wrap(
         spacing: 8,
@@ -1239,11 +1341,39 @@ class _ProfileEditorState extends State<_ProfileEditor>
                     assigned.add(id);
                   } else {
                     assigned.remove(id);
+                    _limits.remove(id);
                   }
                 }),
               ),
         ],
       ),
+      if (_creating && _granted.isNotEmpty) ...[
+        const SizedBox(height: 8),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('设为新对话默认渠道'),
+          value: _useForNewChats,
+          onChanged: (value) => setState(() => _useForNewChats = value),
+        ),
+        if (selectedModels.length > 1 || _activeLimits.isNotEmpty)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('按助手限制模型'),
+            subtitle: Text(
+              _activeLimits.isEmpty
+                  ? '全部模型'
+                  : _activeLimits.values.any((v) => v.isEmpty)
+                  ? '模型已移除，请重新选择'
+                  : _activeLimits.entries
+                        .map(
+                          (e) => '${_sourceName(e.key)} · ${e.value.length} 个',
+                        )
+                        .join('，'),
+            ),
+            onTap: selectedModels.isEmpty ? null : _restrict,
+            trailing: const Icon(Icons.chevron_right_rounded),
+          ),
+      ],
     ]);
   }
 
@@ -1428,7 +1558,11 @@ class _ModelPickerState extends State<_ModelPicker> {
       return [];
     return compatible
         .whereType<String>()
-        .where((id) => _canChoose(row, id))
+        .where(
+          (id) =>
+              (id != 'ANTIGRAVITY' || data?['managedAntigravity'] == true) &&
+              _canChoose(row, id),
+        )
         .toList();
   }
 
@@ -1528,6 +1662,10 @@ class _ModelPickerState extends State<_ModelPicker> {
       data = null;
     });
     try {
+      if (refreshAccounts && !remote && program == 'ANTIGRAVITY') {
+        await chat.action('agentInventory');
+        if (!active()) return;
+      }
       var channels = remote
           ? <String, dynamic>{}
           : Wire.from(await chat.query('hubProfiles') as Map);
@@ -1538,6 +1676,10 @@ class _ModelPickerState extends State<_ModelPicker> {
       if (refreshAccounts && !remote) {
         var changed = false;
         for (final row in records(channels['profiles'])) {
+          if (program == 'ANTIGRAVITY' &&
+              (channels['managedAntigravity'] != true ||
+                  row['antigravity'] != true))
+            continue;
           if (!_isDeepSeek(row) ||
               row['enabled'] == false ||
               row['signedIn'] != true ||
@@ -1573,6 +1715,10 @@ class _ModelPickerState extends State<_ModelPicker> {
       final saved = records(channels['profiles']);
       final requested = saved
           .where((row) {
+            if (program == 'ANTIGRAVITY' &&
+                (channels['managedAntigravity'] != true ||
+                    row['antigravity'] != true))
+              return false;
             if (!_isPlan(row) ||
                 row['enabled'] == false ||
                 row['signedIn'] != true)
@@ -1670,6 +1816,8 @@ class _ModelPickerState extends State<_ModelPicker> {
     final program = cli ? chat.text('program') : 'DSH';
     if (widget.profileId != null && widget.profileId != row['id']) return false;
     if (independent) return _clients(row).isNotEmpty;
+    if (program == 'ANTIGRAVITY' && data?['managedAntigravity'] != true)
+      return false;
     if (!_canChoose(row, program)) return false;
     if (!cli)
       return row['account'] == true ||
@@ -2145,7 +2293,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                                 ),
                           detail: '启用渠道或调整可见范围',
                         ),
-                      if (emptyLocal && chat.text('program') != 'ANTIGRAVITY')
+                      if (emptyLocal)
                         _HubRow(
                           Icons.login_rounded,
                           '账号登录',
@@ -2172,14 +2320,13 @@ class _ModelPickerState extends State<_ModelPicker> {
                                   'ANTIGRAVITY',
                                 ),
                           detail: '在本机登录终端中授权',
-                        )
-                      else
-                        _HubRow(
-                          Icons.add_rounded,
-                          '填写 API Key',
-                          data == null || working ? null : _add,
-                          detail: '添加渠道并从供应商获取模型',
                         ),
+                      _HubRow(
+                        Icons.add_rounded,
+                        '填写 API Key',
+                        data == null || working ? null : _add,
+                        detail: '添加渠道并从供应商获取模型',
+                      ),
                     ]),
                   if (cli && remote) const Text('远程 CLI 使用目标主机的模型配置。'),
                   if (!cli && !online && !independent)

@@ -390,16 +390,28 @@ internal class AgentPool(
         }
     }
 
+    private fun issue(binding: ChannelBinding) =
+        if (binding.agent == AgentProgram.ANTIGRAVITY && !managedAntigravityReady) CliSession.AGY_VERSION
+        else binding.issue(accounts)
+
     // 对同一账号的所有活动窗口同步提示。授权仍逐次检查，不从界面状态推断权限。
     suspend fun refreshChannels() {
         if (remote || !sameHost()) return
         val bindings = all.values.mapNotNull { it.channel }.distinct()
         if (bindings.isEmpty()) return
-        val issues = withContext(agentStorageIo) { bindings.associateWith { it.issue(accounts) } }
+        val issues = withContext(agentStorageIo) { bindings.associateWith(::issue) }
         for (thread in all.values) {
             val issue = issues[thread.channel] ?: continue
             if (issue != thread.channelIssue) {
                 thread.channelIssue = issue
+                if (issue.isNotEmpty() && thread.running) {
+                    // 不能等到下一轮才停止计费。只取消仍使用失效渠道的当前回合。
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        try { cancel(thread) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* 保留失效提示，后续授权仍须重新核对。 */ }
+                    }
+                }
                 changed()
             }
         }
@@ -471,13 +483,18 @@ internal class AgentPool(
 
     fun cancelCodexLogin() { loginJob?.cancel() }
 
-    val setup = AgentSetup(scope, ::changed) { program, install ->
+    val managedAntigravityReady get() = setup.verifiedAgy(!remote && sameHost())
+
+    val setup: AgentSetup = AgentSetup(scope, ::changed, recheckAgy = {
+        if (!remote && sameHost()) refreshPrograms()
+    }) { program, install ->
         runtime.openAgentSetup(program, install, connectionId)
     }
 
     suspend fun refreshPrograms(online: Boolean = false, only: AgentProgram? = null) {
         check(sameHost())
         setup.refresh(online) { runtime.openAgentInventory(connectionId, online, only) }
+        if (all.values.any { it.channel?.agent == AgentProgram.ANTIGRAVITY }) refreshChannels()
     }
 
     fun upgrade(program: AgentProgram, version: AgentUpgrade, scope: String) {
@@ -496,6 +513,14 @@ internal class AgentPool(
         changed()
     }
 
+    suspend fun startIndependent(source: AgentThread) {
+        check(current === source && sameHost())
+        val selected = if (!remote && source.program == AgentProgram.ANTIGRAVITY)
+            withContext(agentStorageIo) { accounts.freshSelection(source.program) } else null
+        check(current === source && sameHost())
+        start(source.program, confirmed = selected)
+    }
+
     fun start(program: AgentProgram, initialDraft: String = "", selectNew: Boolean = true,
               choice: AgentModelChoice? = null, confirmed: CliSelection? = null) {
         if (choice != null || confirmed != null) check(!remote && sameHost())
@@ -506,7 +531,9 @@ internal class AgentPool(
         check(all.values.count { it.live || it.loading } < 5) { "请先关闭一个外部会话" }
         val thread = AgentThread(program).apply {
             draft = initialDraft
-            (confirmed ?: choice?.let(CliSelection::launched))?.let(::pinSelection)
+            val selected = confirmed ?: choice?.let(CliSelection::launched)
+            if (selected != null) pinSelection(selected)
+            else if (!remote && program == AgentProgram.ANTIGRAVITY) pinSelection(CliSelection.personal())
         }
         all[thread.id] = thread
         connect(thread, selectNew, choice)
@@ -542,7 +569,16 @@ internal class AgentPool(
             try {
                 closing?.join()
                 ensureActive()
+                // 应用进程重建后恢复受管会话，先补齐本机安装清单。
+                if (!remote && program == AgentProgram.ANTIGRAVITY && previous.startsWith("managed|") && !managedAntigravityReady) {
+                    withContext(Dispatchers.Main) {
+                        if (sameHost() && thread.job === owner && !managedAntigravityReady) refreshPrograms()
+                    }
+                }
                 val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
+                    if (program == AgentProgram.ANTIGRAVITY && (choice != null || confirmed?.pick != null ||
+                            previous.startsWith("managed|")) && !managedAntigravityReady)
+                        throw CliSession.Failure(CliSession.AGY_VERSION)
                     val bound = try {
                         if (choice == null) accounts.binding(program, confirmed) else {
                             check(sameHost() && owner.isActive && previous.isEmpty())
@@ -553,6 +589,8 @@ internal class AgentPool(
                     } catch (_: Exception) {
                         throw CliSession.Failure("渠道已暂停或不再可用，请切换模型")
                     }
+                    if (program == AgentProgram.ANTIGRAVITY && bound != null && !managedAntigravityReady)
+                        throw CliSession.Failure(CliSession.AGY_VERSION)
                     if (bound != null) Triple("managed|${bound.revision}|${bound.model}", bound.config(), bound)
                     else {
                         val (binding, settings) = accounts.connection(program)
@@ -581,18 +619,27 @@ internal class AgentPool(
                     val authorize: (suspend () -> JSONObject)? = channel?.let { source ->
                         suspend {
                             check(sameHost() && owner.isActive)
+                            check(program != AgentProgram.ANTIGRAVITY || managedAntigravityReady)
                             source.authorize(accounts)
                         }
                     }
-                    val tools = if (remote) null else {
+                    val agy = program == AgentProgram.ANTIGRAVITY
+                    val tools = if (remote || agy && channel == null) null else {
                         val live = { sameHost() && owner.isActive }
                         runtime.extensions.bind(program,thread.id,runtime.deviceTools.forAgent(program,live),live)
                     }
-                    CliSession(program, pipe, connectionId != null, authorize, tools) { event ->
+                    val verifyTools: (suspend () -> Boolean)? = if (channel == null) null else {
+                        suspend {
+                            sameHost() && owner.isActive && (!agy || managedAntigravityReady) &&
+                                withContext(agentStorageIo) { channel.issue(accounts).isEmpty() }
+                        }
+                    }
+                    CliSession(program, pipe, connectionId != null, authorize, tools, verifyTools) { event ->
                         withContext(Dispatchers.Main) {
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }
-                            if (event["reason"] == "channel") refreshChannels()
+                            if (event["reason"] == "agyVersion") setup.invalidateAntigravity()
+                            if (event["reason"] == "channel" || event["reason"] == "agyVersion") refreshChannels()
                             changed()
                         }
                     }.use { session ->
@@ -609,6 +656,11 @@ internal class AgentPool(
                 failure = e.message
             } catch (e: CliSession.Failure) {
                 failure = e.message
+                if (program == AgentProgram.ANTIGRAVITY && e.message == CliSession.AGY_VERSION && managedAntigravityReady) {
+                    withContext(Dispatchers.Main) {
+                        if (sameHost() && thread.job === owner) setup.invalidateAntigravity()
+                    }
+                }
             } catch (_: Exception) {
                 // 外部程序报错可能包含环境变量、登录链接或主机路径，只展示固定提示。
             } finally {
@@ -648,7 +700,7 @@ internal class AgentPool(
         val sending = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 thread.channel?.let { source ->
-                    val issue = withContext(agentStorageIo) { source.issue(accounts) }
+                    val issue = withContext(agentStorageIo) { issue(source) }
                     if (thread.session !== session || thread.attempt != attempt || !thread.running) return@launch
                     check(sameHost())
                     thread.channelIssue = issue

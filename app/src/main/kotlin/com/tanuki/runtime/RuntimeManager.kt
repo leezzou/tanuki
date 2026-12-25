@@ -117,8 +117,18 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     @Volatile private var externalBusy: () -> Boolean = { false }
     @Volatile private var stopping = false
     @Volatile private var runtimeGeneration = 0L
+    private val foreground = ForegroundGeneration()
     @Volatile private var child: Child? = null
-    val workspaceStorage = WorkspaceStorage(paths)
+    val workspaceStorage = WorkspaceStorage(paths) { backends.current.workspace }
+    internal fun workspaceActivity(): WorkspaceActivity {
+        val snapshot = state.value
+        return WorkspaceActivity(
+            busy = snapshot.operationActive,
+            service = snapshot.service !in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED),
+            clients = localAgentCount > 0, child = hasLiveChild,
+            phone = snapshot.remote.usingPhone, stopped = backends.stopped,
+        )
+    }
     val requiredTools = MutableStateFlow(RequiredToolsStatus())
     internal val localAgentCount: Int get() = localAgents.count
     internal val localAgentCounts get() = localAgents.counts
@@ -920,6 +930,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     }
     /** 用于拒绝用户停止或主机变化之前排队的启动请求。 */
     @Synchronized fun startRequestGeneration(): Long = runtimeGeneration
+    internal fun stopServiceIntent(): Intent =
+        Intent(context, RuntimeService::class.java).setAction("STOP")
+            .putExtra(STOP_REQUEST_GENERATION, startRequestGeneration())
     fun startServiceIntent(early: Boolean = false): Intent = startServiceIntent(early, startRequestGeneration())
     private fun startServiceIntent(early: Boolean, generation: Long): Intent =
         Intent(context, RuntimeService::class.java).setAction(if (early) "START_EARLY" else "START")
@@ -1153,7 +1166,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                 paths.root, listOf("/opt/node/bin/node") + dshArguments,
                                 home = if (safe) paths.safeHome else paths.home,
                                 guestData = if (safe) safeDshData else paths.dshData,
-                                projects = paths.workspaces, engines = paths.engines,
+                                projects = mode.workspace.projectsRoot(), engines = paths.engines,
                                 phoneFiles = !safe, startupTools = startupTools, startupConfig = startupConfig,
                                 kind = CommandKind.SESSION
                             ))
@@ -1308,8 +1321,23 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         val kind = failurePolicy.classify(evidence)
                         synchronized(this@RuntimeManager) {
                             if (runtimeGeneration == attempt.trace.snapshot().attemptId && !stopping) {
-                                fail(t)
-                                applyFailure(kind, result)
+                                if (!launched && t is com.tanuki.storage.WorkspaceBudgetExceeded) {
+                                    // 本机配额需要用户主动调整。保留具体原因，不触发故障重启或安全模式。
+                                    val message = checkNotNull(t.message)
+                                    val problem = AppFailure(
+                                        FailureDomain.FILE, FailureCause.DISK, "项目空间超出预算", message, message,
+                                        FailureAction(FailureActionKind.OPEN_STORAGE, "查看存储占用"),
+                                        occurredAtMillis = System.currentTimeMillis()
+                                    )
+                                    runCatching { paths.atomic("service", "failed") }
+                                    runCatching { paths.atomic("last-error", message) }
+                                    state.update { it.copy(service = ServiceState.FAILED, webHealthy = false,
+                                        error = message, failure = problem, failureRevision = it.failureRevision + 1) }
+                                    event(message)
+                                } else {
+                                    fail(t)
+                                    applyFailure(kind, result)
+                                }
                             }
                         }
                     }
@@ -1383,20 +1411,39 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         stopRuntime(userRequested = false, expected = expected, reason = reason)
         return true
     }
-    fun stopAfterServiceLoss(): Job {
-        val expectedGeneration = synchronized(this) { runtimeGeneration }
-        return scope.launch {
-            try { stopRuntime(userRequested = false, expectedGeneration = expectedGeneration) }
+    @Synchronized internal fun foregroundAttached() = foreground.attach()
+
+    private fun hasDshService() = child != null || serverJob?.isActive == true || hasPendingAutoRestart ||
+        state.value.service in setOf(ServiceState.STARTING, ServiceState.RUNNING)
+
+    internal fun foregroundDetached(owner: Long, idleExit: Boolean) {
+        val generation = synchronized(this) {
+            if (!foreground.detach(owner) || idleExit || !hasDshService()) return
+            runtimeGeneration
+        }
+        scope.launch {
+            // 给系统替换服务的回调留出时间，执行时在锁内再次确认原服务仍未被接管。
+            delay(500)
+            try { stopRuntime(userRequested = false, expectedGeneration = generation, missingOwner = owner) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Throwable) { fail(error) }
         }
     }
+
+    internal suspend fun stopServiceRequest(generation: Long) =
+        stopRuntime(userRequested = true, expectedGeneration = generation)
+
     suspend fun stop(userRequested: Boolean = true) = stopRuntime(userRequested)
-    private suspend fun stopRuntime(userRequested: Boolean, expected: Child? = null, reason: String? = null, expectedGeneration: Long? = null) = stopMutex.withLock {
+    private suspend fun stopRuntime(
+        userRequested: Boolean, expected: Child? = null, reason: String? = null,
+        expectedGeneration: Long? = null, missingOwner: Long? = null,
+    ) = stopMutex.withLock {
         val caller = currentCoroutineContext()[Job]
         // 先捕获当前错误身份并使旧代次失效，再发布 STOPPING；不能用停止后的文本猜归属。
         val (stopState, stopGeneration) = synchronized(this) {
-            if ((expected != null && child !== expected) || (expectedGeneration != null && runtimeGeneration != expectedGeneration)) return@withLock
+            if (expected != null && child !== expected) return@withLock
+            if (expectedGeneration != null && !acceptServiceStop(expectedGeneration, runtimeGeneration, hasDshService())) return@withLock
+            if (missingOwner != null && !foreground.lost(missingOwner)) return@withLock
             val previous = UserStopState(state.value)
             stopping = true
             // 停止入口优先于自动重启/试用计时，避免用户停止后又被后台拉起。

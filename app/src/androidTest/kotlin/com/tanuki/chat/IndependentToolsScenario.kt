@@ -1,6 +1,7 @@
 package com.tanuki.chat
 
 import com.tanuki.agents.DeviceTools
+import com.tanuki.agents.DeviceToolPolicy
 import com.tanuki.agents.LocalExtensions
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.RuntimeManager
@@ -45,7 +46,7 @@ internal class IndependentToolsScenario(
     """.trimIndent()
 
     suspend fun setup(scope: CoroutineScope): DeviceTools {
-        check(program == AgentProgram.CODEX || program == AgentProgram.CLAUDE)
+        check(program in DeviceToolPolicy.supported)
         check(path.mkdir())
         val user = listOf(program.name)
         library.manage("hubExtLocalSkill",mapOf("op" to "create","revision" to 0L,"name" to "code",

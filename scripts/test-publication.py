@@ -226,6 +226,30 @@ class PublicationTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", directory], check=True, env=env, capture_output=True)
         return root, env
 
+    def test_index_batch_keeps_duplicate_names_and_rejects_unexpected_objects(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root, env = self.make_git_fixture(directory)
+            def store_blob(data):
+                return subprocess.run(["git", "hash-object", "-w", "--stdin"], input=data,
+                                      cwd=root, env=env, capture_output=True, check=True).stdout.decode().strip()
+            fake = ("sk-" + "q" * 32).encode()
+            clean, bad = store_blob(b"ok"), store_blob(fake)
+            names = [("a.txt", clean), ("b.txt", bad), ("c.txt", clean), ("d.txt", bad)]
+            with patch.object(SCAN, "ROOT", root):
+                result = SCAN.scan_index(names, ())
+                self.assertEqual(["[index] b.txt", "[index] d.txt"], sorted(row[0] for row in result))
+                self.assertTrue(all(rule=="api-key" for _, _, rule in result))
+                with patch.object(SCAN, "MAX_ARCHIVE_BYTES", 2):
+                    result = SCAN.scan_index(names, ())
+                    self.assertEqual([("[index] b.txt", 0, "file-limit"),
+                                      ("[index] d.txt", 0, "file-limit")], sorted(result))
+                self.assertEqual([], SCAN.scan_index([], ()))
+                with self.assertRaises(ValueError):
+                    SCAN.scan_index([("a.txt", "0" * len(clean))], ())
+                with self.assertRaises(ValueError):
+                    SCAN.scan_index([("a.txt", clean+"\n"+bad)], ())
+
     def test_index_secret_is_found_when_worktree_has_been_cleaned(self):
         with tempfile.TemporaryDirectory() as directory:
             root, env = self.make_git_fixture(directory)

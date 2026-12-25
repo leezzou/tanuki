@@ -86,12 +86,21 @@ void main() {
         if (method == 'hubPlanState') return state;
         actions.add((method, args));
         switch (method) {
+          case 'hubAccess':
+            final index = profiles.indexWhere(
+              (row) => row['id'] == args['profileId'],
+            );
+            profiles[index] = {
+              ...profiles[index],
+              ...Wire.from(args['access'] as Map),
+            };
+            return true;
           case 'hubPlanStart':
             state = {'stage': 'pending', 'canCancel': true};
           case 'hubPlanCancel':
             state = {'stage': 'idle'};
           case 'hubPlanWelcomed':
-            state = {'stage': 'connected', 'welcome': false};
+            state = {...state, 'welcome': false};
           case 'hubPlanLogout':
             profiles[0] = {
               ...profiles[0],
@@ -147,6 +156,106 @@ void main() {
     await tap(tester, '账号登录');
     expect(find.text('已连接 ChatGPT 方案'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  Future<void> newPlan(
+    WidgetTester t, {
+    bool welcome = true,
+    bool another = false,
+  }) async {
+    await mount(t);
+    await tap(t, '登录 / API Key');
+    chat.apply({'installed': false, 'online': false, 'agentReady': false});
+    await t.pumpAndSettle();
+    await tap(t, 'Continue with ChatGPT');
+    state = {'stage': 'connected', 'profileId': id, 'welcome': welcome};
+    if (another) {
+      profiles.add({
+        ...profile(),
+        'id': 'plan-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        'name': '另一个账号',
+        'visible': <String>[],
+        'modelAccess': {},
+      });
+    }
+    profiles.add({...profile(), 'visible': <String>[], 'modelAccess': {}});
+    await t.pump(const Duration(seconds: 2));
+    await t.pumpAndSettle();
+  }
+
+  testWidgets('ChatGPT 首次授权后可直接选择助手，未安装环境也能只开放给 Codex', (t) async {
+    await newPlan(t, another: true);
+    expect(find.text('已连接 ChatGPT 方案'), findsOneWidget);
+    expect(find.textContaining('方案额度'), findsOneWidget);
+    expect(find.textContaining('「工作账号」尚未开放'), findsOneWidget);
+    await tap(t, '选择助手');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsOneWidget);
+    expect(actions.where((a) => a.$1 == 'hubAccess'), isEmpty);
+    final toggle = find.descendant(
+      of: find.widgetWithText(ListTile, 'Codex'),
+      matching: find.byType(Switch),
+    );
+    await t.tap(toggle);
+    await t.pumpAndSettle();
+    await tap(t, '保存');
+    final request = actions.singleWhere((a) => a.$1 == 'hubAccess').$2;
+    expect(request['profileId'], id);
+    expect(request['access']['visible'], ['CODEX']);
+    expect(
+      actions.where(
+        (a) => {
+          'hubApplyDsh',
+          'hubSelectCli',
+          'hubBindAgent',
+          'start',
+          'agent',
+        }.contains(a.$1),
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('选择稍后设置或退出范围页都不共享，账号页和渠道页能重新选择助手', (t) async {
+    await newPlan(t);
+    await tap(t, '稍后设置');
+    expect(actions.last.$1, 'hubPlanWelcomed');
+    expect(find.text('2 个模型 · 点此选择助手'), findsOneWidget);
+    await tap(t, '工作账号');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsOneWidget);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    await tap(t, '按渠道');
+    expect(find.text('2 个模型 · 点此选择助手'), findsOneWidget);
+    expect(actions.where((a) => a.$1 == 'hubAccess'), isEmpty);
+    expect(refreshes, isEmpty);
+  });
+
+  testWidgets('非首次添加的 ChatGPT 账号也直接提供选择助手入口', (t) async {
+    await newPlan(t, welcome: false);
+    expect(find.text('已连接 ChatGPT 方案'), findsNothing);
+    expect(find.text('2 个模型 · 点此选择助手'), findsOneWidget);
+    await tap(t, '工作账号');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsOneWidget);
+    expect(actions.where((a) => a.$1 == 'hubAccess'), isEmpty);
+    expect(refreshes, isEmpty);
+  });
+
+  testWidgets('授权提示停留时若账号已更新，不用旧提示继续分配', (t) async {
+    await newPlan(t);
+    profiles[0] = {...profiles[0], 'revision': 'newer'};
+    await tap(t, '选择助手');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsNothing);
+    expect(find.text('2 个模型 · 点此选择助手'), findsOneWidget);
+    expect(actions.where((a) => a.$1 == 'hubAccess'), isEmpty);
+  });
+
+  testWidgets('授权提示期间切到其他主机不继续旧账号分配', (t) async {
+    await newPlan(t);
+    chat.apply({'remote': true, 'agentScope': 'new-host'});
+    await tap(t, '选择助手');
+    expect(actions.where((a) => a.$1 == 'hubAccess'), isEmpty);
+    expect(actions.where((a) => a.$1 == 'hubPlanWelcomed'), isEmpty);
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsNothing);
   });
 
   testWidgets('方案按账号管理，更新、改名和登出只操作所选记录', (tester) async {

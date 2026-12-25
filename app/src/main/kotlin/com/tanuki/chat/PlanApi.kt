@@ -6,6 +6,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 
 /** 只暴露固定用途的方法。调用方不能指定认证域名、请求路径或额外 HTTP 头。 */
@@ -18,7 +21,7 @@ internal interface PlanApi {
 
     fun revoke(form: Map<String, String>)
 
-    fun stream(token: String, payload: ByteArray, started: () -> Unit, output: OutputStream)
+    suspend fun stream(token: String, payload: ByteArray, started: () -> Unit, output: OutputStream)
 }
 
 internal class PlanApiFailure(val status: Int, val limited: Boolean = status == 429) :
@@ -38,7 +41,7 @@ internal object OpenAiPlanApi : PlanApi {
         address: String,
         token: String? = null,
         payload: ByteArray? = null,
-        stream: Boolean = false,
+        owner: CoroutineScope? = null,
         consume: (InputStream) -> T,
     ): T {
         require(
@@ -46,8 +49,11 @@ internal object OpenAiPlanApi : PlanApi {
                 setOf(PLAN_TOKEN, PLAN_REVOKE, PLAN_KEYS, "$PLAN_API/models", "$PLAN_API/responses")
         )
         require((token != null) == address.startsWith("$PLAN_API/"))
+        val stream = owner != null
         val connection = URL(address).openConnection() as HttpsURLConnection
+        val transport = owner?.streamTransport(connection::disconnect)
         try {
+            owner?.ensureActive()
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.allowUserInteraction = false
@@ -74,7 +80,8 @@ internal object OpenAiPlanApi : PlanApi {
                 )
                 connection.doOutput = true
                 connection.setFixedLengthStreamingMode(payload.size)
-                connection.outputStream.use { it.write(payload) }
+                owner?.ensureActive()
+                connection.outputStream.use { owner?.ensureActive(); it.write(payload) }
             }
             val status = connection.responseCode
             if (status != 200) {
@@ -97,9 +104,10 @@ internal object OpenAiPlanApi : PlanApi {
             ) {
                 throw PlanApiFailure(502)
             }
+            owner?.ensureActive()
             return connection.inputStream.use(consume)
         } finally {
-            connection.disconnect()
+            if (transport != null) transport.close() else connection.disconnect()
         }
     }
 
@@ -127,13 +135,13 @@ internal object OpenAiPlanApi : PlanApi {
     override fun revoke(form: Map<String, String>) =
         request(PLAN_REVOKE, payload = planForm(form).toByteArray()) { Unit }
 
-    override fun stream(
+    override suspend fun stream(
         token: String,
         payload: ByteArray,
         started: () -> Unit,
         output: OutputStream,
-    ) {
-        request("$PLAN_API/responses", token, payload, stream = true) { data ->
+    ) = coroutineScope {
+        request("$PLAN_API/responses", token, payload, owner = this) { data ->
             started()
             val buffer = ByteArray(16384)
             var remaining = 32 * 1024 * 1024
@@ -142,6 +150,7 @@ internal object OpenAiPlanApi : PlanApi {
                 if (count < 0) break
                 remaining -= count
                 check(remaining >= 0)
+                ensureActive()
                 output.write(buffer, 0, count)
                 output.flush()
             }

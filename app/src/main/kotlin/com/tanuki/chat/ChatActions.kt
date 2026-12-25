@@ -269,7 +269,9 @@ internal class ChatActions(
                     dsh.select(target)
                 }
             }
-            "create" -> if (agent != null) agents.start(agent.program) else if (online) dsh.createSession() else start()
+            "create" -> if (agent != null) {
+                agents.startIndependent(agent)
+            } else if (online) dsh.createSession() else start()
             "rename" -> {
                 val target = str("target")
                 val title = str("title").trim()

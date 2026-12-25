@@ -44,7 +44,18 @@ function check(ok) {
   if (!ok) throw new Error('无效请求');
 }
 
-function findBinary() {
+// 受管 Antigravity 至少要有 1.6.4 的单轮设置和自定义 Gemini 模型能力。
+// 个人终端仍可使用 PATH；受管渠道只交给豆芽安装器核验过的官方入口。
+const agyVersionError=Symbol('agyVersion');
+let agyMinimum=[1,6,4];
+
+function resolveBinary(managed) {
+  if (!managed || program!=='ANTIGRAVITY') return findBinary();
+  try { return findBinary(true); }
+  catch { throw agyVersionError; }
+}
+
+function findBinary(agy = false) {
   check(process.argv.length === 2 && Object.hasOwn(commands,program));
   const command = commands[program];
   const home = fs.realpathSync(process.env.HOME);
@@ -63,11 +74,21 @@ function findBinary() {
     const modules = path.join(root,version,'node_modules');
     const entry = fs.realpathSync(path.join(modules,'.bin',command));
     check(entry.startsWith(modules + '/') && executable(entry));
+    if (agy) {
+      check(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/.test(version));
+      const v=version.split('.').map(Number);
+      const diff=v.findIndex((n,i)=>n!==agyMinimum[i]);
+      check(diff<0 || v[diff]>agyMinimum[diff]);
+      const bin=path.join(modules,'.bin');
+      check(entry===path.join(modules,'antigravity') && fs.realpathSync(bin)===bin &&
+        fs.readlinkSync(path.join(bin,command))==='../antigravity');
+      agyMinimum=v;
+    }
     managedBinary = true;
     return entry;
   }
   // 内置版消失时不能把渠道凭据交给 PATH 上的另一个同名命令。
-  check(!managedBinary);
+  check(!managedBinary && !agy);
   for (const dir of [...(process.env.PATH || '').split(':'),path.join(home,'.local/bin')]) {
     if (!path.isAbsolute(dir)) continue;
     const candidate = path.join(dir,command);
@@ -84,10 +105,11 @@ function validSession(value) {
 function init(frame) {
   const managed=frame.managed===true;
   if (managed) {
-    check(typeof managedGateway!=='undefined' && program!=='ANTIGRAVITY' &&
+    check(typeof managedGateway!=='undefined' &&
       frame.model && frame.profileRevision && !frame.apiKey && !frame.baseUrl && !frame.noAuth);
-    const provider=program==='CLAUDE'?'anthropic':program==='GEMINI'?'google':'openai';
+    const provider=program==='CLAUDE'?'anthropic':(program==='GEMINI'||program==='ANTIGRAVITY')?'google':'openai';
     // 初始配置不含真实地址或密钥。这里的占位值只用于生成 CLI 参数，启动前一定替换。
+    if (program==='ANTIGRAVITY') check(validGatewayModel(frame.model));
     frame={...frame,provider,apiKey:randomUUID(),baseUrl:'http://127.0.0.1:1/v1'};
   }
   const model = frame.model ?? '', baseUrl = frame.baseUrl ?? '';
@@ -108,7 +130,7 @@ function init(frame) {
   }
   if (frame.sessionId) {
     check(validSession(frame.sessionId));
-    if (!localGoose) sessionId = frame.sessionId;
+    if (!localGoose && !(managed && program==='ANTIGRAVITY')) sessionId = frame.sessionId;
   }
   // 受管会话还需保留已确认的文字。首个渠道请求被拒绝时，厂商会话可能已在本地写下提问。
   if (frame.history != null && (!sessionId || managed)) {
@@ -119,7 +141,7 @@ function init(frame) {
     }
     trimHistory();
   }
-  binary = findBinary();
+  binary = resolveBinary(managed);
   const profileRevision = frame.profileRevision ?? '';
   check(typeof profileRevision === 'string' && profileRevision.length <= 256 && !/[\x00-\x1f\x7f]/.test(profileRevision));
   const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision,managed};
@@ -161,11 +183,14 @@ function sdkRoot(baseUrl,version) {
   return new URL(base).pathname.endsWith(version) ? base.slice(0,-version.length) : base;
 }
 
+function validGatewayModel(model) {
+  return typeof model==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_:./+@-]{0,179}$/.test(model) &&
+    model.split('/').every(part => part && part !== '.' && part !== '..');
+}
+
 // Pi 用自己的 SDK 追加 /v1/messages，OpenCode 只追加 /messages。两者的 Google 地址都含版本。
 function gatewayProfile(env,{model,apiKey,provider,baseUrl},turn) {
-  check(Object.hasOwn(providerKeys,provider) && apiKey);
-  check(/^[a-zA-Z0-9][a-zA-Z0-9_:./+@-]{0,179}$/.test(model) &&
-    model.split('/').every(part => part && part !== '.' && part !== '..'));
+  check(Object.hasOwn(providerKeys,provider) && apiKey && validGatewayModel(model));
   if (!turn) return;
   // CLI 只拿到当轮回环令牌。文件、进程环境和命令行均不含渠道密钥。
   env.DOUYA_GATEWAY_KEY = turn.token;
@@ -284,7 +309,20 @@ function environment(settings,turn) {
       break;
     }
     case 'ANTIGRAVITY':
-      check(!apiKey && !baseUrl);
+      if (!settings.managed) {
+        check(!apiKey && !baseUrl);
+        break;
+      }
+      // 官方 Gemini 端点使用当轮回环凭据。独立目录不加载个人登录、工作区配置或之前的服务。
+      check(apiKey===turn.token && baseUrl===turn.origin && provider==='google');
+      env.HOME=turn.temp=fs.mkdtempSync(path.join(env.HOME,'agy-turn-'));
+      env.TMPDIR=path.join(env.HOME,'tmp');
+      turn.cwd=path.join(env.HOME,'workspaces');
+      for (const dir of [env.TMPDIR,turn.cwd]) fs.mkdirSync(dir,{mode:0o700});
+      env.GEMINI_API_KEY=apiKey;
+      env.GOOGLE_GEMINI_BASE_URL=baseUrl;
+      env.AGY_CLI_DISABLE_AUTO_UPDATE='true';
+      turn.agy={tools:[],allow:[]};
       break;
     case 'CUSTOM':
       set('DOUYA_MODEL',model);
@@ -344,8 +382,14 @@ function invocation(text) {
       if (sessionId) args.push('--session',sessionId);
       break;
     case 'ANTIGRAVITY':
-      args = ['--input-format','stream-json','--output-format','stream-json',...modelArgs];
-      if (sessionId) args.push('--conversation',sessionId);
+      args = ['--input-format','stream-json','--output-format','stream-json'];
+      if (config.managed) {
+        // 已授权模型使用官方自定义模型 URI。共享服务会缓存上次的地址和工具，故每轮独立运行。
+        args.push('--no-server','--disable-slash-commands','--model','gemini-api://localhost/models/'+model);
+      } else {
+        args.push(...modelArgs);
+        if (sessionId) args.push('--conversation',sessionId);
+      }
       text = JSON.stringify({event:'user',message:{content:text}});
       break;
     case 'GOOSE':
@@ -438,7 +482,9 @@ function readEvent(turn,event) {
       if (type === 'text') append(event.part?.text);
       break;
     case 'ANTIGRAVITY':
-      if (event.event === 'init') remember(event.conversation_id);
+      // 受管模式下不得把 CLI 本地回退内容当作所选渠道的回答。
+      if (config.managed && !turn.authorized) break;
+      if (!config.managed && event.event === 'init') remember(event.conversation_id);
       if (event.event === 'step_update' && event.step_update?.step_type === 'agent_response') {
         append(event.step_update.text_delta);
       }
@@ -534,6 +580,7 @@ function finish(turn,code) {
     return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
   }
   if (turn.denied) return send({type:'error',reason:'channel'});
+  if (turn.agyVersion) return send({type:'error',reason:'agyVersion'});
   if (code>0 && turn.workspaceProc && !turn.answer && !turn.id && !turn.authorized && limitedWorkspace())
     return send({type:'error',reason:'workspaceProc'});
   if (incomplete) return error(failure);
@@ -623,7 +670,7 @@ function prompt(text,approve,tools) {
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
   const request = invocation(text);
   const turn = active = {text,workspace,id:request.id,buffer:'',answer:'',pending:''};
-  if (tools?.length && typeof douyaToolHost !== 'undefined') {
+  if (tools?.length && typeof douyaToolHost !== 'undefined' && (program!=='ANTIGRAVITY'||config.managed)) {
     turn.device = douyaToolHost.create(program,tools,send,()=>active===turn && !turn.stopping && !turn.cancelled);
   }
   const proxy = config.managed || (config.baseUrl && (program === 'PI' || program === 'OPENCODE'));
@@ -634,7 +681,7 @@ function prompt(text,approve,tools) {
     if (req.url==='/tools' && turn.device) return void douyaToolHost.handle(turn.device,req,res);
     if (!proxy) { res.writeHead(404); return res.end(); }
     if (config.managed) {
-      managedGateway.handle({req,res,token:turn.token,model:config.model,authorize:()=>authorize(turn),
+      managedGateway.handle({req,res,token:turn.token,model:config.model,antigravity:turn.agy?.tools,authorize:()=>authorize(turn),
         live:()=>active===turn && !turn.stopping,onDenied:()=>{turn.denied=true;}});
     } else {
       try { forward(turn,req,res); } catch { res.destroy(); }
@@ -684,7 +731,7 @@ function launch(turn,{args,input}) {
   let child;
   try {
     // 自行安装的程序固定原路径，受管程序每轮启动前重新解析已核验版本。
-    if (managedBinary) binary = findBinary();
+    if (managedBinary) binary = resolveBinary(config.managed);
     if (config.managed && program === 'CODEX') {
       // 每轮网关都使用随机端口，端口只对本次 exec 有效。凭据通过临时环境变量传递。
       const endpoint = JSON.stringify(turn.origin+'/v1');
@@ -693,10 +740,19 @@ function launch(turn,{args,input}) {
     }
     const env=environment(config,turn);
     if (turn.device) douyaToolHost.configure(turn,program,args,env);
+    if (turn.agy) {
+      const deny=['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','download_url(*)'];
+      if (!turn.agy.allow.length) deny.push('mcp(*)');
+      args.push('--settings',JSON.stringify({modelProvider:'gemini',agentMode:'',
+        permissions:{deny,allow:turn.agy.allow}}));
+    }
     const inspect=limitedWorkspace();
-    child = spawn(binary,args,{env,stdio:['pipe','pipe',inspect?'pipe':'ignore'],detached:true});
+    child = spawn(binary,args,{env,cwd:turn.cwd,stdio:['pipe','pipe',inspect?'pipe':'ignore'],detached:true});
     if (inspect) checkWorkspaceError(child.stderr,turn);
-  } catch { return finish(turn,1); }
+  } catch (cause) {
+    turn.agyVersion=cause===agyVersionError;
+    return finish(turn,1);
+  }
   turn.child = child;
   child.once('error',() => { turn.failed = true; });
   child.stdin.on('error',() => {});
@@ -740,7 +796,11 @@ function handle(line) {
     }
     check(frame.type === 'prompt' && !active);
     prompt(frame.text,frame.trustWorkspace,frame.deviceTools);
-  } catch {
+  } catch (cause) {
+    if (cause===agyVersionError) {
+      send({type:'error',reason:'agyVersion'});
+      return shutdown();
+    }
     if (config) error('无法执行此请求，请检查消息与会话状态');
     else {
       error('找不到可用的命令或配置不兼容，请检查安装和模型设置');

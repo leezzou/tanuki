@@ -18,6 +18,7 @@ class CliSessionTest {
     private class Harness(
         remote: Boolean, program: AgentProgram = AgentProgram.CODEX,
         tools: DeviceTools? = null,
+        verify: (suspend () -> Boolean)? = null,
         authorize: (suspend () -> JSONObject)? = null
     ) : AgentPipe {
         val client = Channel<JSONObject>(Channel.UNLIMITED)
@@ -32,12 +33,52 @@ class CliSessionTest {
                 reset()
             }
         }
-        val cli = CliSession(program, this, remote, authorize, tools) { events.trySend(it) }
+        val cli = CliSession(program, this, remote, authorize, tools, verify) { events.trySend(it) }
         fun send(frame: String) {
             writer.write((frame + "\n").toByteArray())
             writer.flush()
         }
         override fun close() { writer.close(); input.close() }
+    }
+
+    @Test fun cancelledChannelCheckDoesNotReleaseALateCredentialOrAuthorizeTools() = runBlocking {
+        withTimeout(5_000) {
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var calls = 0
+            val h = Harness(false) {
+                calls++
+                started.complete(Unit)
+                release.await()
+                JSONObject().put("provider", "openai").put("apiKey", "synthetic-only")
+            }
+            val worker = launch(Dispatchers.IO) { runCatching { h.cli.run(JSONObject().put("managed", true)) } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                h.cli.prompt("模拟请求")
+                h.client.receive()
+                val request = """{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}"""
+                h.send(request)
+                started.await()
+                h.cli.cancel()
+                assertEquals("cancel", h.client.receive().getString("type"))
+                release.complete(Unit)
+                assertTrue(h.client.receive().isNull("route"))
+                h.send(request)
+                assertTrue(h.client.receive().isNull("route"))
+                assertEquals(1, calls)
+                h.send("""{"type":"done","reason":"cancelled"}""")
+                assertEquals("cancelled", h.events.receive()["reason"])
+                h.cli.prompt("主动发起新回合")
+                h.client.receive()
+                h.send(request)
+                assertFalse(h.client.receive().isNull("route"))
+                assertEquals(2, calls)
+                assertEquals("authorized", h.events.receive()["type"])
+            } finally { release.complete(Unit); h.cli.close(); worker.cancelAndJoin() }
+        }
     }
 
     @Test fun channelGrantIsOncePerTurnAndNeverContainsCredentials() = runBlocking {
@@ -193,6 +234,32 @@ class CliSessionTest {
         }
     }
 
+    @Test fun antigravityVersionFailureRecommendsInstallWithoutImplyingLogin() = runBlocking {
+        withTimeout(5000) {
+            for (started in listOf(false,true)) {
+                val h = Harness(false, AgentProgram.ANTIGRAVITY) { error("不应发起渠道请求") }
+                val worker = async(Dispatchers.IO) {
+                    runCatching { h.cli.run(JSONObject().put("managed",true).put("profileRevision","r|demo").put("model","demo")) }
+                }
+                try {
+                    h.client.receive()
+                    if (started) {
+                        h.send("""{"type":"ready"}""")
+                        h.events.receive()
+                        h.cli.prompt("测试")
+                        h.client.receive()
+                    }
+                    h.send("""{"type":"error","reason":"agyVersion","message":"private"}""")
+                    val message = if (started) h.events.receive()["message"].toString()
+                        else worker.await().exceptionOrNull()?.message.orEmpty()
+                    assertTrue(message.contains("1.6.4"))
+                    assertFalse(message.contains("登录"))
+                    assertFalse(message.contains("private"))
+                } finally { h.cli.close(); worker.cancelAndJoin() }
+            }
+        }
+    }
+
     @Test fun methodsAreScopedAndReadDoesNotImplyControl() {
         val policy = DeviceToolPolicy
         assertEquals(emptySet<String>(), policy.offered("off", "off", "off"))
@@ -229,6 +296,67 @@ class CliSessionTest {
     }
 
     private val toolRequest = """{"type":"device","tool":"browser_view","method":"snapshot","request":"11111111-1111-1111-1111-111111111111","params":{}}"""
+
+    @Test fun managedToolRejectsExpiredChannelDuringTurn() = runBlocking {
+        withTimeout(5_000) {
+            var live = true
+            val tools = LocalTools().apply { receive = { JSONObject().put("ok",true) } }
+            val h = Harness(false, AgentProgram.CODEX, tools, { live }, { JSONObject() })
+            val worker = launch(Dispatchers.IO) { runCatching { h.cli.run(JSONObject().put("managed",true)) } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                h.cli.prompt("模拟请求")
+                h.client.receive()
+                h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                assertFalse(h.client.receive().isNull("route"))
+                assertEquals("authorized", h.events.receive()["type"])
+                live = false
+                h.send(toolRequest)
+                assertTrue(h.client.receive().optBoolean("denied"))
+                assertEquals(0, tools.calls)
+            } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
+    }
+
+    @Test fun antigravityToolsRequireExplicitGrantsAndLiveManagedChannel() = runBlocking {
+        withTimeout(5000) {
+            val agy = AgentProgram.ANTIGRAVITY
+            assertTrue(agy in DeviceToolPolicy.supported)
+            for (kind in DeviceToolPolicy.modes.keys) assertEquals("off", DeviceToolPolicy.initial(agy, kind))
+            assertEquals("control", DeviceToolPolicy.initial(AgentProgram.CODEX, "browser"))
+            for (managed in listOf(false,true)) {
+                var allowed = true
+                val tools = LocalTools().apply { receive = { JSONObject().put("ok",true) } }
+                val authorize: (suspend () -> JSONObject)? = if (managed) ({ JSONObject() }) else null
+                val h = Harness(false, agy, tools, { allowed }, authorize)
+                val config = if (!managed) JSONObject() else JSONObject()
+                    .put("managed",true).put("profileRevision","r|vendor/pro").put("model","vendor/pro")
+                val reader = launch(Dispatchers.IO) { runCatching { h.cli.run(config) } }
+                try {
+                    assertFalse(h.client.receive().has("deviceTools"))
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("测试")
+                    assertEquals(managed, h.client.receive().has("deviceTools"))
+                    h.send(toolRequest)
+                    assertTrue(h.client.receive().getBoolean("denied"))
+                    if (managed) {
+                        h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                        assertFalse(h.client.receive().isNull("route"))
+                        assertEquals("authorized", h.events.receive()["type"])
+                        h.send(toolRequest)
+                        assertTrue(h.client.receive().has("chunk"))
+                        allowed = false
+                        h.send(toolRequest)
+                        assertTrue(h.client.receive().getBoolean("denied"))
+                    }
+                    assertEquals(if (managed) 1 else 0, tools.calls)
+                } finally { h.cli.close(); reader.cancelAndJoin() }
+            }
+        }
+    }
 
     @Test fun scopedToolReturnsOnlyToOriginAndCannotRegrantUntilNextTurn() = runBlocking {
         withTimeout(5000) {

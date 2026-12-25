@@ -19,9 +19,21 @@ internal class CliSession(
     private val remote: Boolean,
     private val authorize: (suspend () -> JSONObject)? = null,
     private val tools: DeviceTools? = null,
+    private val verifyTools: (suspend () -> Boolean)? = null,
     private val emit: suspend (Map<String, Any?>) -> Unit
 ) : Closeable {
     internal class Failure(message: String) : IllegalStateException(message)
+    companion object {
+        const val AGY_VERSION = "请在豆芽中安装或更新官方 Antigravity CLI 至 1.6.4 或更高版本，再重新检测"
+    }
+
+    private val agy get() = program == AgentProgram.ANTIGRAVITY
+    private suspend fun allowedTools(): Boolean {
+        if (agy && (remote || authorize == null || verifyTools == null)) return false
+        return verifyTools?.invoke() ?: true
+    }
+    private fun agyVersion(frame: JSONObject) = agy && !remote && authorize != null &&
+        frame.optString("type") == "error" && frame.optString("reason") == "agyVersion"
     private val closed = AtomicBoolean()
     private val waiting = AtomicBoolean()
     private val stopping = AtomicBoolean()
@@ -41,7 +53,7 @@ internal class CliSession(
         check(ready && waiting.compareAndSet(false, true))
         try {
             stopping.set(false)
-            permitted = if (remote) emptySet() else tools?.beginTurn().orEmpty()
+            permitted = if (remote || tools == null || !allowedTools()) emptySet() else tools.beginTurn()
             val frame = JSONObject().put("type", "prompt").put("text", text)
             if (permitted.isNotEmpty()) frame.put("deviceTools", org.json.JSONArray(permitted))
             if (trustWorkspace) frame.put("trustWorkspace", true)
@@ -66,6 +78,15 @@ internal class CliSession(
     suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
         require((authorize != null) == config.optBoolean("managed"))
         require(!remote || (authorize == null && tools == null))
+        if (agy) {
+            require(listOf("apiKey","baseUrl","noAuth","provider").none(config::has))
+            if (authorize == null) require(!config.has("model") && !config.has("profileRevision"))
+            else {
+                val model = config.optString("model")
+                val revision = config.optString("profileRevision")
+                require(model.isNotBlank() && revision.substringBefore('|').isNotBlank() && revision.substringAfter('|', "") == model)
+            }
+        }
         require(!remote || config.keys().asSequence().all { it == "history" || it == "sessionId" })
         val closer = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { close() }
@@ -81,6 +102,7 @@ internal class CliSession(
                 val frame = parse(line)
                 val kind = frame.getString("type")
                 if (!ready) {
+                    if (agyVersion(frame)) throw Failure(AGY_VERSION)
                     if (kind != "ready") throw Failure("无法启动 ${program.title}，请先检测或安装官方 CLI")
                     ready = true
                     timer.cancel()
@@ -94,11 +116,19 @@ internal class CliSession(
                         check(!remote && authorize != null)
                         val request = frame.getString("request")
                         check(request.matches(Regex("[a-f0-9-]{36}")))
-                        val access = try { authorize.invoke() } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { JSONObject.NULL }
-                        write(JSONObject().put("type","access").put("request",request).put("route",access))
+                        val route = try {
+                            if (stopping.get()) null else authorize.invoke()
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                        // 查密钥时允许用户立即停止。与停止串行提交，不能把迟到的许可交给已取消的回合。
+                        val granted = commands.withLock {
+                            val access = route?.takeIf { !stopping.get() } ?: JSONObject.NULL
+                            write(JSONObject().put("type","access").put("request",request).put("route",access))
+                            access !== JSONObject.NULL
+                        }
+                        if (!granted) permitted = emptySet()
                         // 只通知第一次有效授权，绝不把临时凭据发给聊天界面。
-                        if (!authorized && access !== JSONObject.NULL) {
+                        if (!authorized && granted) {
                             authorized = true
                             emit(mapOf("type" to "authorized"))
                         }
@@ -122,6 +152,7 @@ internal class CliSession(
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
                         val request = gemini && !remote && reason == "workspaceTrust"
                         val message = when {
+                            agyVersion(frame) -> AGY_VERSION
                             !remote && authorize != null && reason == "channel" ->
                                 "此渠道不可用，请检查账号、模型和可见范围"
                             limited -> "Claude Code 无法打开工作区，当前环境缺少进程目录。请在设置 → 运行环境选择免 Root 方式"
@@ -131,6 +162,7 @@ internal class CliSession(
                             else -> "本轮未完成，请检查 ${program.title} 的登录、模型或网络"
                         }
                         emit(mapOf("type" to kind, "reason" to when {
+                            agyVersion(frame) -> "agyVersion"
                             limited -> "workspaceProc"
                             request -> "workspaceTrust"
                             !remote && authorize != null && reason == "channel" -> reason
@@ -164,10 +196,10 @@ internal class CliSession(
             name in permitted && name in tools.names()
         fun response() = JSONObject().put("type", "deviceResult").put("request", request)
         fun reject() = write(response().put("denied", true))
-        if (!authorized || params.toString().toByteArray().size > 65536 || !alive()) return reject()
+        if (!authorized || params.toString().toByteArray().size > 65536 || !alive() || !allowedTools()) return reject()
         val result = tools.invoke(name, method, params, ::alive)
         val bytes = result.toString().toByteArray()
-        if (bytes.size > 12 * 1024 * 1024) return reject()
+        if (bytes.size > 12 * 1024 * 1024 || !allowedTools()) return reject()
         var start = 0
         while (start < bytes.size) {
             if (!alive()) return reject()

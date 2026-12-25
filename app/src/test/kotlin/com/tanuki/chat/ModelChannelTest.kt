@@ -122,6 +122,47 @@ class ModelChannelTest {
         assertTrue(profiles.pendingScopes().isEmpty())
     }
 
+    @Test fun billingCredentialChangeBlocksUntilBothSettingsAndKeyAreUpdated() = runBlocking {
+        val profiles = AccountProfiles(InMemoryPlanVault())
+        val input = mapOf("name" to "测试", "provider" to "openai", "apiKey" to "old-fixture",
+            "baseUrl" to "https://unit.invalid/v1", "model" to "demo-a",
+            "models" to listOf("demo-a", "demo-b"), "agents" to listOf("CODEX"))
+        val id = profiles.save(input)
+        profiles.linked(id, true)
+        profiles.saveFromEditor(input + mapOf("id" to id, "revision" to profiles.get(id).getString("revision"),
+            "apiKey" to "new-fixture"), true)
+        var reject = "settings/mutate"
+        var writes = 0
+        val transport = object : DshTransport {
+            override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
+            override suspend fun call(method: String, args: JSONObject): Any? {
+                check(method != reject)
+                return when (method) {
+                    "settings/describe" -> describe()
+                    "settings/mutate" -> Unit
+                    "credentials/set" -> {
+                        assertEquals("new-fixture", args.getString("value"))
+                        writes++
+                    }
+                    else -> fail("更换密钥不能自动改投其他模型或重发旧消息")
+                }
+            }
+            override fun live(sessionId: String) = emptyFlow<DshLiveEvent>()
+            override fun reset() = Unit
+        }
+        for (failure in listOf("settings/mutate", "credentials/set")) {
+            reject = failure
+            ModelChannel.syncPending(transport, profiles, id)
+            assertEquals(0, writes)
+            assertEquals(DshModelStatus.SYNCING, DshModelStatus.of(profiles.get(id), "demo-b"))
+        }
+        reject = ""
+        ModelChannel.syncPending(transport, profiles, id)
+        ModelChannel.syncPending(transport, profiles, id)
+        assertEquals(1, writes)
+        assertEquals(DshModelStatus.READY, DshModelStatus.of(profiles.get(id), "demo-b"))
+    }
+
     @Test fun existingModelsAreMergedWithoutRedirectingEarlierConversations() = runBlocking {
         val base = "https://example.org/v1"
         val profile = profile("openai", base)

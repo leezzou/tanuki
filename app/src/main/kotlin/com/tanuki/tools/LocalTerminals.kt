@@ -5,6 +5,7 @@ import java.io.Closeable
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -95,10 +96,16 @@ internal class LocalTerminal(
             } finally {
                 withContext(NonCancellable) {
                     output.flush()
-                    finish(code)
-                    writes.cancel()
-                    writer.cancel()
-                    pipe.close()
+                    val last = finish(code)
+                    try {
+                        writes.cancel()
+                        writer.cancel()
+                        pipe.close()
+                    } finally {
+                        if (last != null) {
+                            try { deliver(last, exited()) } finally { last.close() }
+                        }
+                    }
                 }
             }
         }
@@ -116,7 +123,7 @@ internal class LocalTerminal(
     }
 
     @Synchronized fun attach(): TerminalFeed {
-        current?.close()
+        current?.cancel()
         val feed = Channel<Map<String,Any?>>(32)
         check(feed.trySend(mapOf("type" to "snapshot", "info" to info(), "screen" to screen.toString(),
             "writable" to running)).isSuccess)
@@ -141,34 +148,54 @@ internal class LocalTerminal(
         check(current === feed && running && writes.trySend(request).isSuccess) { "请重新连接终端" }
     }
 
-    @Synchronized private fun emit(frame: Map<String,Any?>) {
-        if (!running) return
-        val data = frame["data"] as String
-        screen.append(data)
-        val excess = screen.length - 65536
-        if (excess > 0) {
-            val offset = if (screen[excess].isLowSurrogate()) excess + 1 else excess
-            screen.delete(0, offset)
+    private suspend fun emit(frame: Map<String,Any?>) {
+        val feed = synchronized(this) {
+            if (!running) return
+            screen.append(frame["data"] as String)
+            val excess = screen.length - 65536
+            if (excess > 0) {
+                val offset = if (screen[excess].isLowSurrogate()) excess + 1 else excess
+                screen.delete(0, offset)
+            }
+            current
+        } ?: return
+        deliver(feed, frame)
+    }
+
+    // 等待显示端腾出位置时不能持锁阻塞输入、切换或关闭。短暂停顿向 PTY 施加背压，
+    // 长时间无读者只断开该接收器；读取进程继续保留有限快照，重连不补发任何输入。
+    private suspend fun deliver(feed: TerminalFeed, frame: Map<String,Any?>) {
+        if (feed.trySend(frame).isSuccess) return
+        try {
+            if (withTimeoutOrNull(3000) { feed.send(frame) } != null) return
+        } catch (_: ClosedSendChannelException) {
+            // 连接已被替换。
+        } catch (_: CancellationException) {
+            // 通道被页面取消不能连带关闭 PTY；读取协程本身被取消则正常退出。
+            currentCoroutineContext().ensureActive()
         }
-        // 若显示端长时间跟不上，断开该接收器。重新连接将取得一致快照，不跳过任何中间帧。
-        if (current?.trySend(frame)?.isFailure == true) {
-            current?.close()
-            current = null
+        synchronized(this) {
+            if (current === feed) current = null
+            feed.close()
         }
     }
 
-    @Synchronized private fun finish(code: Int?) {
+    @Synchronized private fun finish(code: Int?): TerminalFeed? {
+        if (!running) return null
         running = false
         exitCode = code
-        current?.trySend(mapOf("type" to "state", "info" to info(), "writable" to false))
-        current?.close()
-        current = null
+        return current.also { current = null }
     }
+
+    private fun exited() = mapOf("type" to "state", "info" to info(), "writable" to false)
 
     override fun close() {
         reader.cancel()
         writer.cancel()
         pipe.close()
-        synchronized(this) { screen.clear(); finish(exitCode) }
+        synchronized(this) {
+            screen.clear()
+            finish(exitCode)?.let { it.trySend(exited()); it.close() }
+        }
     }
 }

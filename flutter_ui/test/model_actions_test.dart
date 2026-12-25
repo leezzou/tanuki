@@ -31,6 +31,7 @@ void main() {
     bool switchToCli = false,
     bool signedIn = false,
     bool independent = false,
+    bool agy = false,
     bool emptyDeepSeek = false,
     bool restrictCodex = false,
     List<Wire>? models,
@@ -81,6 +82,7 @@ void main() {
           return discovered ?? ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
           return {
+            if (agy) 'managedAntigravity': true,
             if (foreignAuthorization)
               'deepSeekState': {'stage': 'pending', 'canCancel': false},
             'profiles': [
@@ -99,10 +101,15 @@ void main() {
                       ? <String>[]
                       : ['ds-coding', 'ds-other', 'ds-hidden'],
                   'model': 'ds-coding',
-                  'visible': ['CLAUDE', 'CODEX'],
+                  if (agy) ...{
+                    'antigravity': true,
+                    'canGrantAntigravity': true,
+                  },
+                  'visible': ['CLAUDE', 'CODEX', if (agy) 'ANTIGRAVITY'],
                   'modelAccess': {
                     'CLAUDE': ['ds-other'],
                     'CODEX': ['ds-coding'],
+                    if (agy) 'ANTIGRAVITY': ['ds-coding'],
                   },
                 },
               if (signedIn)
@@ -146,7 +153,12 @@ void main() {
             ],
             'compatible': {
               'deepseek-account': ['QWEN', 'CODEX'],
-              'deepseek-login': ['CLAUDE', 'CODEX', 'QWEN'],
+              'deepseek-login': [
+                'CLAUDE',
+                'CODEX',
+                'QWEN',
+                if (agy) 'ANTIGRAVITY',
+              ],
               'openai': ['CODEX'],
               'magpie': ['PI', 'OPENCODE', 'CLAUDE', 'GEMINI'],
               'google': ['GEMINI'],
@@ -691,6 +703,34 @@ void main() {
     });
   });
 
+  testWidgets('Antigravity 可在本机渠道与个人账号间明确切换，保留 API Key 入口', (tester) async {
+    await mount(
+      tester,
+      {
+        'id': 'agy-thread',
+        'program': 'ANTIGRAVITY',
+        'agent': 'Antigravity',
+        'cli': true,
+      },
+      independent: true,
+      agy: true,
+    );
+    await tap(tester, picker);
+    expect(find.text('Antigravity 官方账号'), findsOneWidget);
+    expect(find.text('使用 CLI 自带设置'), findsOneWidget);
+    expect(find.text('填写 API Key'), findsOneWidget);
+    expect(find.text('ds-other'), findsNothing);
+    await tap(tester, 'ds-coding');
+    await tap(tester, '确认切换');
+    expect(writes.single, {
+      'id': 'agy-thread',
+      'profileId': 'deepseek-independent',
+      'revision': 'local-revision',
+      'scope': 'phone',
+      'model': 'ds-coding',
+    });
+  });
+
   testWidgets('复用已保存凭据只给当前 CLI 选择另一个模型', (tester) async {
     await mount(tester, {
       'id': 'cli1',
@@ -912,9 +952,11 @@ void main() {
       await tap(tester, label);
     }
     expect(find.text('用于本机 DSH'), findsNothing);
-    await tap(tester, '保存');
+    await tap(tester, '设为新对话默认渠道');
+    await tap(tester, '保存并分配给 2 个 Agent');
     expect(writes.single['useDsh'], false);
     final profile = writes.single['profile'];
+    expect(profile['visible'], unorderedEquals(['PI', 'OPENCODE']));
     expect(profile['agents'], unorderedEquals(['PI', 'OPENCODE']));
     expect(profile['baseUrl'], 'http://127.0.0.1:3425/v1');
     expect(profile['model'], 'vendor/model');
@@ -944,7 +986,7 @@ void main() {
         await tester.enterText(input, value);
         await tester.pumpAndSettle();
       }
-      if (!enabled) await tap(tester, '用于本机 DSH');
+      if (enabled) await tap(tester, '用于本机 DSH');
       await tap(tester, enabled ? '保存并使用' : '保存');
       expect(calls, ['hubProfiles', 'hubSave', 'hubProfiles']);
       final write = writes.single;
@@ -1013,7 +1055,7 @@ void main() {
     expect(calls, isNot(contains('loginCodex')));
     expect(writes, isEmpty);
   });
-  testWidgets('按 Agent 同时列出 DSH 与仅支持官方账号的助手，点选不会静默安装', (t) async {
+  testWidgets('按 Agent 同时列出 DSH 与 Antigravity，选择官方登录不会静默安装', (t) async {
     await mount(t, {
       'id': 's',
       'installed': true,
@@ -1030,6 +1072,10 @@ void main() {
     await t.binding.handlePopRoute();
     await t.pumpAndSettle();
     await tap(t, 'Antigravity');
+    expect(find.text('设置渠道可见范围'), findsOneWidget);
+    expect(find.text('检测安装版本'), findsOneWidget);
+    expect(find.byTooltip('安装 Antigravity'), findsNothing);
+    await tap(t, '登录 Antigravity');
     expect(find.byTooltip('安装 Antigravity'), findsOneWidget);
     expect(find.text('登录终端'), findsNothing);
     expect(calls, isNot(contains('installAgent')));

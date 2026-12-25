@@ -62,7 +62,7 @@ internal class PlanFixture(private val app: TanukiApp) : Closeable {
                     )
             }
 
-            override fun stream(
+            override suspend fun stream(
                 token: String,
                 payload: ByteArray,
                 started: () -> Unit,
@@ -162,10 +162,15 @@ internal class PlanFixture(private val app: TanukiApp) : Closeable {
         check(service.refresh(id).isBlank())
         val view = profiles.list().single()
         check((view["models"] as List<*>).toSet() == setOf(model, other))
+        check((view["visible"] as List<*>).isEmpty())
         check("fixture-access" !in view.toString() && "fixture-renew" !in view.toString())
     }
 
     fun binding(agent: AgentProgram): ChannelBinding {
+        profiles.changeAccess(
+            id,
+            mapOf("visible" to listOf(agent.name), "antigravity" to (agent == AgentProgram.ANTIGRAVITY)),
+        )
         profiles.assign(agent, id, model)
         val binding = checkNotNull(profiles.binding(agent))
         check(binding.plan && binding.model == model)
@@ -188,6 +193,8 @@ internal class PlanFixture(private val app: TanukiApp) : Closeable {
             }
         }
         check(ChannelHost.ready(20_000)) { "DSH 适配器没有注册" }
+        expectCatalog(emptySet())
+        profiles.changeAccess(id, mapOf("visible" to listOf("DSH")))
         expectCatalog(setOf(model, other))
         profiles.changeAccess(id, mapOf("modelAccess" to mapOf("DSH" to listOf(model))))
         expectCatalog(setOf(model))

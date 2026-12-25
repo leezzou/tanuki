@@ -4,6 +4,8 @@ import com.tanuki.download.Downloader
 import com.tanuki.storage.SafeTar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -182,16 +184,19 @@ class RuntimeComponents(private val manager: RuntimeManager) {
      */
     suspend fun downloadArtifact(component: RuntimeComponent): File = downloadArtifact(component, selected(component))
     private suspend fun downloadArtifact(component: RuntimeComponent, artifact: RuntimeArtifact): File {
+        currentCoroutineContext().ensureActive()
         val cached=File(paths.downloads,artifact.cacheName)
         if(Files.exists(cached.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             check(Files.isRegularFile(cached.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) { "下载缓存路径被重定向，已保留原文件" }
         }
         if(cached.isFile && cached.length()==artifact.size && Downloader.hash(cached)==artifact.sha256) {
+            currentCoroutineContext().ensureActive()
             manager.state.update { it.copy(bytes=artifact.size,total=artifact.size,phasePercent=null,
                 download=RuntimeDownloadProgress(component.name.lowercase(),"已校验缓存",artifact.size,artifact.size,0,true)) }
             manager.event("复用已校验的 ${artifact.cacheName}")
             return cached
         }
+        currentCoroutineContext().ensureActive()
         val options=sources(component,artifact)
         val mode=choice(component).mode
         val sample=if(mode==AUTO) freshSample(component,options) ?: measure(component,artifact,options)
@@ -199,6 +204,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val ordered=orderedSources(component,options,mode,sample)
         var last:Throwable?=null
         for((index,source) in ordered.withIndex()) {
+            currentCoroutineContext().ensureActive()
             try {
                 manager.event("下载 ${artifact.cacheName}：${source.title}")
                 val file=manager.download(source.url,artifact.cacheName,artifact.sha256,component.name.lowercase(),source.title,expectedSize=source.expectedBytes)
@@ -336,6 +342,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         // 安装/重装会重写 component-transaction；必须先恢复待处理的卸载或其他中断事务，
         // 恢复失败时不得覆盖旧日志。栅栏在同一个 mutation 内执行。
         DshComponentJournal.recoverThenWrite({ recover() }) {
+            currentCoroutineContext().ensureActive()
             val (destination,previous)=swapTargets(name,version)
             owned(destination);owned(previous)
             check(!previous.exists()) { "存在待恢复的组件，请重新打开应用完成恢复" }
@@ -345,6 +352,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             try {
                 if(destination.exists())check(destination.renameTo(previous)) { "无法保留旧组件，未进行替换" }
                 block()
+                // 候选写完时也可能刚收到取消。进入不可取消的提交区前，仍有机会按既有日志恢复。
+                currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
                     paths.atomic("component-transaction",journal.put("phase","committed").toString())
                     remove(previous)

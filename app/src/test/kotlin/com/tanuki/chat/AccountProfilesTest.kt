@@ -22,7 +22,10 @@ class AccountProfilesTest {
         val row = store.launchOptions().single()
         assertTrue((row["agents"] as List<*>).isEmpty())
         assertNull(store.binding(AgentProgram.CODEX))
+        assertEquals(emptyList<String>(), row["visible"])
         val pick = AgentModelChoice(id, row["revision"] as String, "ds-b")
+        assertTrue(runCatching { store.bindChoice(AgentProgram.CODEX, pick) }.isFailure)
+        store.changeAccess(id, mapOf("visible" to listOf("CODEX", "CLAUDE")))
         val codex = store.bindChoice(AgentProgram.CODEX, pick)
         assertTrue(codex.hosted)
         assertFalse(codex.plan)
@@ -42,6 +45,37 @@ class AccountProfilesTest {
         store.changeAccess(id, mapOf("enabled" to false))
         assertTrue(runCatching { store.bindChoice(AgentProgram.CLAUDE, pick) }.isFailure)
         assertTrue(runCatching { store.binding(AgentProgram.CLAUDE) }.isFailure)
+    }
+
+    @Test fun editorNeverGrantsUnselectedClientsAndCanSaveWithoutAssigning() {
+        val input = profile + mapOf("models" to listOf("test/model", "test/b"), "agents" to emptyList<String>())
+        val id = store.saveFromEditor(input, false)
+        assertTrue(ChannelAccess.visible(store.get(id)).isEmpty())
+        val other = store.saveFromEditor(input + mapOf("visible" to listOf("CODEX", "CLAUDE"),
+            "modelAccess" to mapOf("CODEX" to listOf("test/b"))), false)
+        val row = store.get(other)
+        assertTrue(ChannelAccess.allowed(row, "CODEX", "test/b"))
+        assertFalse(ChannelAccess.allowed(row, "CODEX", "test/model"))
+        assertTrue(ChannelAccess.allowed(row, "CLAUDE", "test/model"))
+        assertFalse(ChannelAccess.allowed(row, "QWEN"))
+        assertFalse(ChannelAccess.allowed(row, "DSH"))
+        assertFalse(ChannelAccess.allowed(row, "ANTIGRAVITY"))
+        assertTrue(row.getJSONArray("agents").strings().isEmpty())
+        assertThrows(IllegalArgumentException::class.java) {
+            store.saveFromEditor(input + mapOf("agents" to listOf("QWEN"),"visible" to listOf("CODEX")), false)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            store.saveFromEditor(input + ("visible" to listOf("DSH")), false)
+        }
+        val dsh = store.saveFromEditor(input+("visible" to listOf("DSH")), true)
+        assertEquals(listOf("DSH"), ChannelAccess.visible(store.get(dsh)))
+        assertThrows(IllegalArgumentException::class.java) {
+            store.saveFromEditor(input + ("visible" to listOf("ANTIGRAVITY")), false)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            store.saveFromEditor(input + mapOf("id" to other,"visible" to listOf("GEMINI")), false)
+        }
+        assertEquals(listOf("CODEX", "CLAUDE"),ChannelAccess.visible(store.get(other)))
     }
 
     @Test fun launchDoesNotExposeOrSilentlyChangeAnApiKey() {
@@ -181,6 +215,30 @@ class AccountProfilesTest {
         assertEquals(old, store.connection(AgentProgram.CODEX).first)
         store.save(profile + mapOf("id" to id, "apiKey" to "rotated-fixture"))
         assertNotEquals(old, store.connection(AgentProgram.CODEX).first)
+    }
+
+    @Test fun linkedCredentialRequiresConsentAndFreshReceiptEvenWithIdenticalModels() {
+        val id = store.save(profile)
+        store.linked(id, true)
+        fun edit(key: String) = profile + mapOf("id" to id, "revision" to store.get(id).getString("revision"),
+            "apiKey" to key, "name" to "仅修改名称")
+        fun status() = DshModelStatus.of(store.get(id), "test/model")
+        store.saveFromEditor(edit(""), false)
+        assertTrue(store.pendingScopes().isEmpty())
+        assertTrue(runCatching { store.saveFromEditor(edit("rotated"), false) }.isFailure)
+        assertTrue(runCatching { store.saveFromEditor(edit("") + ("noAuth" to true), false) }.isFailure)
+        assertEquals("hidden-example", store.get(id).getString("apiKey"))
+        store.saveFromEditor(edit("rotated"), true)
+        val stale = store.pendingScopes().single()
+        assertEquals(DshModelStatus.SYNCING, status())
+        store.saveFromEditor(edit("next-rotation"), true)
+        assertFalse(store.scopeApplied(stale))
+        assertEquals(DshModelStatus.SYNCING, status())
+        assertTrue(store.scopeApplied(store.pendingScopes().single()))
+        assertEquals(DshModelStatus.READY, status())
+        store.saveFromEditor(edit("") + ("noAuth" to true), true)
+        assertEquals(DshModelStatus.SYNCING, status())
+        assertFalse(store.pendingScopes().single().has("apiKey"))
     }
 
     @Test fun linkedProviderCannotBeRedirectedAndDetachedAddressGetsNewRoute() {

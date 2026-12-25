@@ -12,23 +12,29 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 
+internal const val STOP_REQUEST_GENERATION = "runtime-stop-generation"
+
 class RuntimeService : Service() {
     private val manager get() = (application as TanukiApp).runtime
     private val appUpdates get() = (application as TanukiApp).appUpdates
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var wake: PowerManager.WakeLock? = null
     private var wakeRenewal: Job? = null
-    private var lastStartId=0
+    private val starts = kotlinx.coroutines.flow.MutableStateFlow(0)
+    private var owner = -1L
     private var idleExit=false
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("runtime", "本机开发环境", NotificationManager.IMPORTANCE_LOW))
         startForeground(1, notification("准备运行环境"))
+        owner = manager.foregroundAttached()
         scope.launch {
             var notifiedAt = 0L
             combine(manager.state, manager.fileTransfers.state, appUpdates.state, manager.localAgentCounts,
                 manager.control.backgroundState) { snapshot, transfers, apk, _, _ -> Triple(snapshot, transfers, apk) }
-                .collectLatest { (s, transfers, apk) ->
+                .combine(starts) { snapshot, startId -> snapshot to startId }
+                .collectLatest { (packet, startId) ->
+                val (s, transfers, apk) = packet
                 val now = android.os.SystemClock.elapsedRealtime()
                 if ((!s.operationActive && !apk.busy) || now - notifiedAt >= 500) {
                     getSystemService(NotificationManager::class.java).notify(1, notification(when {
@@ -48,12 +54,17 @@ class RuntimeService : Service() {
                     }, s, transfers, apk))
                     notifiedAt = now
                 }
-                val needed = s.operationActive || apk.busy || transfers.isNotEmpty() || s.service == ServiceState.RUNNING || manager.hasPendingAutoRestart
-                if (needed) keepAwake() else releaseWake()
-                if(idle(s)) {
+                val policy = retention(s)
+                if (policy.keepAwake) keepAwake() else releaseWake()
+                if (startId > 0 && policy.idle) {
                     delay(500)
-                    while(idle(manager.state.value) && (manager.hasActiveOperation || (application as TanukiApp).updates.hasActiveOperation || appUpdates.hasActiveOperation))delay(100)
-                    if(idle(manager.state.value) && stopSelfResult(lastStartId)){idleExit=true;stopForeground(STOP_FOREGROUND_REMOVE)}
+                    while (startId == starts.value && retention(manager.state.value).idle &&
+                        (manager.hasActiveOperation || (application as TanukiApp).updates.hasActiveOperation ||
+                            appUpdates.hasActiveOperation)) delay(100)
+                    if (startId == starts.value && retention(manager.state.value).idle && stopSelfResult(startId)) {
+                        idleExit = true
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
                 }
             }
         }
@@ -64,7 +75,7 @@ class RuntimeService : Service() {
         val target = Intent(this, MainActivity::class.java)
         if (apk.busy && !snapshot.operationActive) target.action = com.tanuki.update.UpdateNotifier.OPEN_APP_UPDATE
         val content = PendingIntent.getActivity(this, 0, target, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stop = PendingIntent.getService(this, 1, Intent(this, RuntimeService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val action = if (apk.busy && !snapshot.operationActive) "查看应用更新" else "返回豆芽"
         val active = snapshot.operationActive || apk.busy || transfers.isNotEmpty()
         val first = transfers.firstOrNull()
         val fraction = if (snapshot.operationActive) snapshot.measuredFraction()
@@ -86,10 +97,14 @@ class RuntimeService : Service() {
                         setUsesChronometer(true)
                     }
                 }
-            }.addAction(Notification.Action.Builder(null, "停止（可能中断任务）", stop).build()).build()
+            }.addAction(Notification.Action.Builder(null, action, content).build()).build()
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId=startId
+        if (idleExit) {
+            startForeground(1, notification("准备运行环境"))
+            idleExit = false
+        }
+        starts.value = startId
         when (intent?.action) {
             "INIT" -> manager.initialize()
             "RUNTIME_REPAIR" -> manager.backends.current.repair()
@@ -124,12 +139,14 @@ class RuntimeService : Service() {
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Throwable) { manager.fail(error) }
             }
-            "STOP" -> scope.launch {
-                try {
-                    manager.cancel(); (application as TanukiApp).updates.cancel(); appUpdates.cancel()
-                    manager.stop(); releaseWake(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: Throwable) { manager.fail(error) }
+            "STOP" -> {
+                // 旧通知没有代次，不能把它当作用户对当前 DSH 的停止确认。
+                val generation = intent.getLongExtra(STOP_REQUEST_GENERATION, -1L)
+                if (generation >= 0) manager.scope.launch {
+                    try { manager.stopServiceRequest(generation) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Throwable) { manager.fail(error) }
+                }
             }
         }
         return START_NOT_STICKY
@@ -139,7 +156,10 @@ class RuntimeService : Service() {
         catch (error: Exception) { manager.fail(error, "component-${component.name.lowercase()}") }
     }
     private fun watchingClients() = manager.control.background && manager.localAgentCount > 0
-    private fun idle(s:Snapshot)=!watchingClients() && !s.operationActive && !appUpdates.state.value.busy && manager.fileTransfers.state.value.isEmpty() && !manager.hasPendingAutoRestart && s.service in setOf(ServiceState.STOPPED,ServiceState.FAILED,ServiceState.INTERRUPTED)
+    private fun retention(s: Snapshot) = runtimeRetention(
+        s.service, s.operationActive || appUpdates.state.value.busy || manager.fileTransfers.state.value.isNotEmpty(),
+        watchingClients(), manager.hasPendingAutoRestart,
+    )
     private fun keepAwake() {
         if (wakeRenewal?.isActive == true) return
         val lease = wake ?: getSystemService(PowerManager::class.java)
@@ -159,8 +179,8 @@ class RuntimeService : Service() {
     }
     override fun onDestroy() {
         releaseWake();scope.cancel()
-        // An intentionally idle service must not cancel work belonging to its replacement.
-        if(!idleExit){manager.cancel();(application as TanukiApp).updates.cancel();appUpdates.cancel();manager.stopAfterServiceLoss()}
+        // 安装、更新、终端及 Agent 都有独立的生命周期，服务替换不代表用户取消。
+        manager.foregroundDetached(owner, idleExit)
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = null

@@ -3,6 +3,8 @@ part of 'main.dart';
 // 入口、渠道分配与当前会话共用同一份可见范围。宿主仍会独立校验每次变更。
 List<Wire> _agentOptions(Wire data, String program) =>
     records(data['profiles']).where((p) {
+      if (program == 'ANTIGRAVITY' && data['managedAntigravity'] != true)
+        return false;
       if (!_canChoose(p, program)) return false;
       final kind = p['provider'];
       if (!(((data['compatible'] as Map? ?? {})[kind] as List?)?.contains(
@@ -30,6 +32,15 @@ List<String> _scopeModels(Wire row, String program) {
 
 bool _canChoose(Wire row, String program) {
   if (row['enabled'] == false || row['available'] == false) return false;
+  if (program == 'ANTIGRAVITY' &&
+      (row['antigravity'] != true ||
+          row['canGrantAntigravity'] != true ||
+          row['shared'] != true ||
+          row['signedIn'] == false ||
+          row['revision'] is! String ||
+          (row['revision'] as String).isEmpty ||
+          row['visible'] is! List))
+    return false;
   if (row['visible'] case final List visible when !visible.contains(program))
     return false;
   if (row['shared'] == true || (row['modelAccess'] as Map?)?[program] != null) {
@@ -259,6 +270,9 @@ class _ChannelScope extends StatefulWidget {
 class _ChannelScopeState extends State<_ChannelScope> {
   late final active =
       ((widget.row['visible'] as List?)?.cast<String>() ?? widget.clients)
+          .where(
+            (id) => id != 'ANTIGRAVITY' || widget.row['antigravity'] == true,
+          )
           .toSet();
   late final catalog = _channelModels(widget.row);
   late final limits = <String, List<String>>{
@@ -302,7 +316,8 @@ class _ChannelScopeState extends State<_ChannelScope> {
 
   @override
   Widget build(BuildContext context) {
-    final all = active.containsAll(widget.clients);
+    final bulk = widget.clients.where((id) => id != 'ANTIGRAVITY');
+    final all = active.containsAll(bulk);
     final theme = Theme.of(context);
     return StudioBackdrop(
       child: Scaffold(
@@ -316,6 +331,8 @@ class _ChannelScopeState extends State<_ChannelScope> {
               onPressed: () => Navigator.of(context).pop(<String, dynamic>{
                 'visible': widget.clients.where(active.contains).toList(),
                 'modelAccess': limits,
+                if (widget.clients.contains('ANTIGRAVITY'))
+                  'antigravity': active.contains('ANTIGRAVITY'),
               }),
               child: const Text('保存'),
             ),
@@ -345,11 +362,18 @@ class _ChannelScopeState extends State<_ChannelScope> {
                     SwitchListTile.adaptive(
                       value: all,
                       onChanged: (v) => setState(() {
-                        for (final id in widget.clients) {
+                        for (final id in bulk) {
                           _enable(id, v);
                         }
                       }),
-                      title: const Text('全部助手'),
+                      title: Text(
+                        widget.clients.contains('ANTIGRAVITY')
+                            ? '其他所有助手'
+                            : '全部助手',
+                      ),
+                      subtitle: widget.clients.contains('ANTIGRAVITY')
+                          ? const Text('Antigravity 单独授权')
+                          : null,
                     ),
                     for (final id in widget.clients)
                       ListTile(

@@ -204,7 +204,17 @@ Future<void> chooseAgent(
       ),
     );
     if (!context.mounted || result == null || changed) return;
-    if (result == 'login') {
+    if (result == 'codexReady') {
+      // 登录不改变渠道。回到普通选择器重新查询分配，用户再决定是否启动。
+      if (loginProgram != 'CODEX' ||
+          chat.text('codexLogin') != 'success' ||
+          chat.has('remote') ||
+          chat.has('sshOnly') ||
+          chat.has('relayOnly') ||
+          !_agentReady(chat))
+        return;
+      await chooseAgent(context, chat);
+    } else if (result == 'login') {
       if (loginProgram == null ||
           loginProgram == 'CODEX' ||
           loginProgram == 'CUSTOM' ||
@@ -401,12 +411,39 @@ class _AgentPickerState extends State<_AgentPicker> {
   bool refreshing = false;
   String? refreshIssue;
   Wire options = const {};
+  (Object?, Object?)? _agySeen;
+
+  (Object?, Object?) _agyVersion() {
+    final row = chat
+        .rows('agentSetup')
+        .where((item) => item['program'] == 'ANTIGRAVITY')
+        .firstOrNull;
+    return (row?['state'], row?['version']);
+  }
+
+  // 安装或更新结束后，重新读取这台设备当前版本获准使用的渠道。
+  void _onAgyVersion() {
+    if (!mounted ||
+        _agySeen == null ||
+        scanning ||
+        busy ||
+        loadingOptions ||
+        refreshing ||
+        remote ||
+        !widget.current() ||
+        _agySeen == _agyVersion())
+      return;
+    _readOptions();
+  }
 
   bool _assigned(String program) => records(
     options['profiles'],
   ).any((row) => (row['agents'] as List?)?.contains(program) == true);
 
   bool _refreshable(Wire row, String program) {
+    if (program == 'ANTIGRAVITY' &&
+        (options['managedAntigravity'] != true || row['antigravity'] != true))
+      return false;
     final visible = row['visible'];
     final limit = (row['modelAccess'] as Map?)?[program];
     return (_isDeepSeek(row) || _isPlan(row)) &&
@@ -426,6 +463,8 @@ class _AgentPickerState extends State<_AgentPicker> {
         widget.preparing ||
         optionsFailed ||
         !const {'INSTALLED', 'AVAILABLE'}.contains(state['state']))
+      return false;
+    if (program == 'ANTIGRAVITY' && options['managedAntigravity'] != true)
       return false;
     final empty = _agentOptions(options, program).isEmpty;
     if (empty && _assigned(program)) return true;
@@ -497,6 +536,7 @@ class _AgentPickerState extends State<_AgentPicker> {
         return;
       }
       options = Wire.from(response);
+      _agySeen = _agyVersion();
     } on PlatformException {
       optionsFailed = true;
     } finally {
@@ -512,7 +552,12 @@ class _AgentPickerState extends State<_AgentPicker> {
     Wire? bound,
     bool useDefault = false,
   }) async {
-    if (loadingOptions || refreshing || busy || !widget.current()) return;
+    if (widget.loginOnly ||
+        loadingOptions ||
+        refreshing ||
+        busy ||
+        !widget.current())
+      return;
     if (widget.preparing) {
       Navigator.pop(ctx, program);
       return;
@@ -563,6 +608,7 @@ class _AgentPickerState extends State<_AgentPicker> {
     super.initState();
     // 初次进入可能仍在启动 DSH。只等到可用时检测一次，不随对话帧重复发请求。
     chat.addListener(_whenReady);
+    chat.addListener(_onAgyVersion);
     _whenReady();
   }
 
@@ -610,6 +656,7 @@ class _AgentPickerState extends State<_AgentPicker> {
   @override
   void dispose() {
     chat.removeListener(_whenReady);
+    chat.removeListener(_onAgyVersion);
     super.dispose();
   }
 
@@ -623,7 +670,9 @@ class _AgentPickerState extends State<_AgentPicker> {
           if (widget.updateOnly) 'program': widget.updateProgram,
         });
       } else {
-        await Future.wait([chat.action('agentInventory'), _readOptions()]);
+        // 受管渠道以这次安装清单核验的版本为准。
+        await chat.action('agentInventory');
+        if (mounted && widget.current()) await _readOptions();
       }
     } finally {
       if (mounted) setState(() => scanning = false);
@@ -1025,13 +1074,20 @@ class _AgentPickerState extends State<_AgentPicker> {
                 !missingModels &&
                 channels.isEmpty));
     final model = selected == null ? '' : _choiceFor(selected, program);
+    final personalAgy =
+        program == 'ANTIGRAVITY' &&
+        !remote &&
+        !widget.loginOnly &&
+        !widget.updateOnly &&
+        ok &&
+        options['managedAntigravity'] != true;
     final unavailable = missingModels && channels.isEmpty;
-    final blocked = unavailable && _assigned(program);
+    final blocked = (unavailable || personalAgy) && _assigned(program);
     final launch =
         locked ||
             widget.updateOnly ||
             waiting ||
-            (widget.loginOnly && (!widget.codexOnly || auth != 'success')) ||
+            widget.loginOnly ||
             missing ||
             (widget.preparing && !ok)
         ? null
@@ -1043,7 +1099,13 @@ class _AgentPickerState extends State<_AgentPicker> {
             label,
             channels,
             bound: selected,
-            useDefault: unavailable,
+            useDefault:
+                unavailable ||
+                personalAgy ||
+                (localCodex &&
+                    auth == 'success' &&
+                    channels.isEmpty &&
+                    chat.text('agentScope').isNotEmpty),
           );
     return Column(
       children: [
@@ -1065,6 +1127,8 @@ class _AgentPickerState extends State<_AgentPicker> {
                       Text(
                         ok && optionsFailed
                             ? '${_setupLabel(state, command)} · 账号读取失败，点按重试'
+                            : personalAgy
+                            ? '本机渠道需要豆芽安装的 1.6.4 或更高版本'
                             : blocked
                             ? '已选渠道不可用'
                             : unavailable
@@ -1073,6 +1137,11 @@ class _AgentPickerState extends State<_AgentPicker> {
                             ? selected == null
                                   ? '选择模型 · ${channels.length} 个渠道'
                                   : "${selected['name']} · ${_channelLabel(selected, model)}"
+                            : localCodex &&
+                                  installed &&
+                                  !widget.loginOnly &&
+                                  auth == 'success'
+                            ? 'ChatGPT · Codex 专用'
                             : (localCodex || widget.loginOnly) &&
                                   state['state'] == 'AVAILABLE'
                             ? localCodex
@@ -1135,7 +1204,7 @@ class _AgentPickerState extends State<_AgentPicker> {
               )
             else if (package != null &&
                 !installed &&
-                (!ok || localCodex || widget.loginOnly))
+                (!ok || localCodex || personalAgy || widget.loginOnly))
               Tooltip(
                 message: '安装 $label',
                 child: TextButton(
@@ -1150,8 +1219,14 @@ class _AgentPickerState extends State<_AgentPicker> {
                 onPressed: locked ? null : () => Navigator.pop(ctx, 'login'),
                 child: const Text('登录终端'),
               )
-            else if (!widget.updateOnly &&
-                (!widget.loginOnly || auth == 'success'))
+            else if (widget.codexOnly && installed && auth == 'success')
+              TextButton(
+                onPressed: locked
+                    ? null
+                    : () => Navigator.pop(ctx, 'codexReady'),
+                child: const Text('完成'),
+              )
+            else if (!widget.updateOnly && !widget.loginOnly)
               TextButton(
                 onPressed: launch,
                 child: Text(
@@ -1159,7 +1234,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                       ? '选用'
                       : blocked
                       ? '管理'
-                      : unavailable
+                      : unavailable || personalAgy
                       ? '自带设置'
                       : '启动',
                 ),
@@ -1182,6 +1257,11 @@ class _AgentPickerState extends State<_AgentPicker> {
                 style: TextStyle(color: colors.error),
               ),
             ),
+          ),
+        if (widget.codexOnly && installed && auth == 'success')
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text('专用登录已完成，原渠道保持不变。请在助手列表确认渠道。'),
           ),
         if (localCodex && installed && chat.has('codexInUse') && !waiting) ...[
           if (widget.loginOnly || _openAgents(chat).isEmpty)

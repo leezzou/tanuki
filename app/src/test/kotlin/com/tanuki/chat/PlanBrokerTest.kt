@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.net.URI
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -71,7 +72,7 @@ class PlanBrokerTest {
                 if (failRevoke) throw PlanApiFailure(503)
             }
 
-            override fun stream(
+            override suspend fun stream(
                 token: String,
                 payload: ByteArray,
                 started: () -> Unit,
@@ -106,7 +107,40 @@ class PlanBrokerTest {
         }
         record.withTokens(grant, 1000, false).write(vault, id)
         profiles.plan(id, linkedMapOf("m1" to "One", "m2" to "Two"), renewed = true)
+        profiles.changeAccess(id, mapOf("visible" to listOf("CODEX", "DSH")))
         return PlanSelection(id, profiles.get(id).getString("revision"), "m1", "CODEX")
+    }
+
+    private val issuer by lazy { SyntheticPlanIssuer() }
+
+    private suspend fun signIn(
+        previous: String? = null,
+        subject: String = "synthetic",
+        client: String = "oaiapp_test",
+    ): String {
+        val attempt = broker.authorization(15473, previous)
+        val state = URI(attempt.url).rawQuery.split('&').single { it.startsWith("state=") }
+        val callback =
+            checkNotNull(attempt.callback("/auth/callback?$state&code=fixture&client_id=$client"))
+        val claims =
+            JSONObject()
+                .put("iss", PLAN_ISSUER)
+                .put("sub", subject)
+                .put("aud", client)
+                .put("nonce", attempt.nonce)
+                .put("exp", now + 300)
+                .put("iat", now)
+        val login =
+            object : PlanApi by api {
+                override fun keys() = issuer.jwks
+
+                override fun exchange(form: Map<String, String>): JSONObject {
+                    assertEquals("authorization_code", form["grant_type"])
+                    assertEquals(client, form["client_id"])
+                    return syntheticGrant().put("id_token", issuer.signed(claims))
+                }
+            }
+        return PlanBroker(vault, login, { now }, {}).complete(attempt, callback, previous) { true }
     }
 
     private suspend fun ask(selection: PlanSelection) {
@@ -121,6 +155,89 @@ class PlanBrokerTest {
         )
         assertTrue(opened)
         assertTrue(bytes.toString().contains("response.completed"))
+    }
+
+    @Test
+    fun newPlanListsModelsPrivatelyAndRequiresAnExplicitGrant() = runBlocking {
+        val account = signIn()
+        assertTrue(ChannelAccess.visible(profiles.get(account)).isEmpty())
+        assertEquals("", broker.refresh(account))
+        val row = profiles.get(account)
+        assertEquals(listOf("m1", "m2"), ChannelAccess.catalog(row))
+        assertTrue(ChannelAccess.visible(row).isEmpty())
+        assertTrue(broker.catalog().isEmpty())
+        val selected = PlanSelection(account, row.getString("revision"), "m1", "CODEX")
+        for (agent in ChannelAccess.all) {
+            assertFalse(ChannelAccess.allowed(row, agent))
+            assertTrue(broker.picker(agent, account) { true }.isEmpty())
+            assertTrue(runCatching { ask(selected.copy(agent = agent)) }.isFailure)
+        }
+        assertEquals(1, listings.get())
+        assertEquals(0, streams.get())
+        profiles.changeAccess(account, mapOf("visible" to listOf("CODEX")))
+        ask(selected)
+        assertTrue(broker.catalog().isEmpty())
+        assertEquals(1, streams.get())
+    }
+
+    @Test
+    fun onlyTheSameVerifiedSubjectAndRegistrationRecoverTheExistingScope() = runBlocking {
+        create()
+        val policy =
+            mapOf(
+                "enabled" to false,
+                "visible" to listOf("CODEX"),
+                "modelAccess" to mapOf("CODEX" to listOf("m2")),
+            )
+        profiles.changeAccess(id, policy)
+        assertTrue(broker.logout(id))
+        val previous = vault.get("profiles")
+        val registration = vault.get("auth_$id")
+        assertTrue(runCatching { signIn(id, "different") }.exceptionOrNull() is PlanAccountMismatch)
+        assertTrue(runCatching { signIn(id, client = "oaiapp_other") }.isFailure)
+        assertEquals(previous, vault.get("profiles"))
+        assertEquals(registration, vault.get("auth_$id"))
+        assertFalse(PlanRegistration.read(vault, id).renewable)
+        assertEquals(id, signIn(id))
+        assertEquals("", broker.refresh(id))
+        val row = profiles.get(id)
+        assertFalse(ChannelAccess.enabled(row))
+        assertEquals(listOf("CODEX"), ChannelAccess.visible(row))
+        assertEquals(listOf("m2"), ChannelAccess.filter(row, "CODEX"))
+        val added = signIn(client = "oaiapp_other")
+        assertNotEquals(id, added)
+        assertTrue(ChannelAccess.visible(profiles.get(added)).isEmpty())
+    }
+
+    @Test
+    fun missingOrMalformedStoredIdentityDoesNotReassignAChannel() = runBlocking {
+        create()
+        val previous = vault.get("profiles")
+        val valid = requireNotNull(vault.get("auth_$id"))
+        for (bad in listOf(null, 42, JSONObject.NULL)) {
+            val damaged = JSONObject(valid).put("sub", bad).toString()
+            vault.put("auth_$id", damaged)
+            assertTrue(runCatching { signIn(id, "42") }.isFailure)
+            assertEquals(previous, vault.get("profiles"))
+            assertEquals(damaged, vault.get("auth_$id"))
+            val cleared = PlanRegistration.read(vault, id).signedOut()
+            assertFalse(cleared.renewable)
+            assertTrue(runCatching { cleared.subject }.isFailure)
+        }
+    }
+
+    @Test
+    fun refreshingOlderPlansPreservesTheirOriginalAudienceWithoutAddingNewClients() {
+        create()
+        val legacy = profiles.get(id).apply { remove("visible") }
+        vault.put("profiles", JSONArray().put(legacy).toString())
+        val prior = ChannelAccess.visible(legacy)
+        assertTrue("CODEX" in prior && "DSH" in prior && ChannelAccess.agy !in prior)
+        profiles.plan(id, mapOf("m1" to "One"), renewed = true)
+        assertEquals(prior, ChannelAccess.visible(profiles.get(id)))
+        profiles.changeAccess(id, mapOf("visible" to emptyList<String>()))
+        profiles.plan(id, mapOf("m1" to "One"), renewed = true)
+        assertTrue(ChannelAccess.visible(profiles.get(id)).isEmpty())
     }
 
     @Test

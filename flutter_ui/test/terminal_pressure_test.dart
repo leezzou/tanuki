@@ -1,0 +1,345 @@
+// 测量使用实际 TerminalPage、StandardMethodCodec 和 xterm。输入均为合成内容。
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tanuki_ui/tools/tools.dart';
+import 'package:tanuki_ui/chat.dart';
+import 'package:tanuki_ui/main.dart';
+import 'package:xterm/xterm.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const methods = MethodChannel('tanuki/tools');
+  const events = MethodChannel('tanuki/tools/events');
+  const row = {
+    'title': 'shell',
+    'id': 'a',
+    'state': 'running',
+    'cols': 80,
+    'rows': 24,
+    'cwd': '/workspaces',
+  };
+  final calls = <MethodCall>[];
+  final writes = calls.where((c) => c.method == 'write');
+  final sizes = calls.where((c) => c.method == 'resize');
+  final receipts = calls.where((c) => c.method == 'displayConsumed');
+  const sequenceKey = 'displaySequence';
+  late String ticket;
+  final view = find.byType(TerminalView);
+  const vsync = Duration(milliseconds: 16);
+  const codec = StandardMethodCodec();
+
+  Future<void> event(Map<String, Object?> payload) =>
+      messenger.handlePlatformMessage(
+        events.name,
+        codec.encodeSuccessEnvelope({'attachment': ticket, ...payload}),
+        (_) {},
+      );
+  Future<void> output(String data) => event({'type': 'output', 'data': data});
+
+  Future<TerminalView> attach(
+    WidgetTester tester, {
+    ChatModel? chat,
+    bool local = true,
+  }) async {
+    addTearDown(tester.view.reset);
+    if (chat == null) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(sessionId: 'p', local: local, onSession: (_) {}),
+        ),
+      );
+    } else {
+      chat.apply({
+        'id': 'synthetic',
+        'baseReady': true,
+        'simple': false,
+        'online': false,
+      });
+      await tester.pumpWidget(DouyaApp(chat: chat));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('终端'));
+    }
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('shell'));
+    await tester.pump();
+    await event({
+      'type': 'snapshot',
+      'info': row,
+      'screen': 'ready\r\n',
+      'writable': true,
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pump();
+    calls.clear();
+    return tester.widget<TerminalView>(view);
+  }
+
+  setUp(() {
+    calls.clear();
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      calls.add(call);
+      if (call.method == 'attach')
+        ticket = call.arguments['attachment'] as String;
+      return call.method == 'terminals'
+          ? [
+              row,
+              {...row, 'title': 'logs', 'id': 'b'},
+            ]
+          : null;
+    });
+  });
+  tearDown(() {
+    messenger.setMockMethodCallHandler(methods, null);
+    messenger.setMockMethodCallHandler(events, null);
+  });
+
+  testWidgets('1 MiB 连续输出按帧解析，保留末尾和每段查询应答', (tester) async {
+    final terminal = (await attach(tester)).terminal;
+    const count = 64;
+    final pages = List.generate(count, (i) {
+      final line = 'output-${i.toString().padLeft(2, '0')}'.padRight(30, '-');
+      // 每包 16 KiB，与宿主 TerminalOutput 的满包相同。每包一个设备状态请求。
+      final tail = 'end-$i'.padRight(26, '_');
+      return '$line\r\n' * 511 + '$tail\x1b[6n\r\n';
+    });
+    expect(pages.fold<int>(0, (n, p) => n + p.length), 1 << 20);
+    int writesToView = 0;
+    terminal.addListener(() => writesToView++);
+    final timer = Stopwatch()..start();
+    int maxCallbackUs = 0, submitted = 0, synchronous = 0;
+    int frames = 0, maxBatches = 0;
+    final frameCosts = <int>[];
+    Future<void> advance() async {
+      final start = timer.elapsedMicroseconds;
+      final before = writesToView;
+      await tester.pump(vsync);
+      final elapsed = timer.elapsedMicroseconds - start;
+      frameCosts.add(elapsed);
+      if (writesToView - before > maxBatches)
+        maxBatches = writesToView - before;
+      frames++;
+    }
+
+    for (int i = 0; i < pages.length; i++) {
+      final before = writesToView;
+      final start = timer.elapsedMicroseconds;
+      await event({
+        'type': 'output',
+        'data': pages[i],
+        if (i.isOdd) sequenceKey: i ~/ 2 + 1,
+      });
+      final elapsed = timer.elapsedMicroseconds - start;
+      submitted += elapsed;
+      synchronous += writesToView - before;
+      if (elapsed > maxCallbackUs) maxCallbackUs = elapsed;
+      if (i.isOdd) {
+        expect(receipts.length, i ~/ 2);
+        await advance();
+        expect(receipts.length, i ~/ 2 + 1);
+        final args = receipts.last.arguments;
+        expect(args[sequenceKey], i ~/ 2 + 1);
+        expect(args['attachment'], ticket);
+        expect(args['local'], true);
+        expect(writes.length, i + 1);
+      }
+    }
+    timer.stop();
+    frameCosts.sort();
+    // Stopwatch 记录主机执行时间，pump 的模拟间隔不计入，不能当作设备帧率。
+    debugPrint(
+      'DOUYA_TERMINAL submitUs=$submitted maxCallbackUs=$maxCallbackUs synchronous=$synchronous frames=$frames p50PumpUs=${frameCosts[15]} p95PumpUs=${frameCosts[30]} maxPumpUs=${frameCosts.last} maxBatches=$maxBatches totalUs=${timer.elapsedMicroseconds} replies=${writes.length}',
+    );
+    expect(writes, hasLength(count));
+    expect(writes.every((c) => c.arguments['typed'] == false), isTrue);
+    expect(terminal.buffer.getText(), contains('end-63'));
+    expect(calls.where((c) => c.method == 'attach'), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    expect(synchronous, 0);
+    expect(maxBatches, 1);
+  });
+
+  testWidgets('输入提前触发解析只回执一次，切换连接不为未解析的旧数据放行', (tester) async {
+    final terminal = (await attach(tester)).terminal;
+    await event({'type': 'output', 'data': '\x1b[?1h', sequenceKey: 1});
+    expect(receipts, isEmpty);
+    terminal.keyInput(TerminalKey.arrowUp);
+    await tester.pump(vsync);
+    expect(writes.single.arguments['data'], '\x1bOA');
+    expect(receipts.single.arguments[sequenceKey], 1);
+    final old = ticket;
+    await event({'type': 'output', 'data': 'stale', sequenceKey: 2});
+    await tester.tap(find.text('logs'));
+    await tester.pump(vsync);
+    expect(ticket, isNot(old));
+    await event({
+      'type': 'output',
+      'data': 'late',
+      'attachment': old,
+      sequenceKey: 3,
+    });
+    await tester.pump(vsync);
+    expect(receipts, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('历史达到 3000 行时，上翻后接收新日志应保持同一行与像素偏移', (tester) async {
+    final widget = await attach(tester);
+    final scroll = widget.scrollController!;
+    final lines = widget.terminal.buffer.lines;
+    for (int i = 0; i < 30; i++) {
+      await output(List.generate(100, (j) => 'log-${i * 100 + j}\r\n').join());
+      await tester.pump(vsync);
+    }
+    expect(lines.length, 3000);
+    final height = tester
+        .state<TerminalViewState>(view)
+        .renderTerminal
+        .lineHeight;
+    scroll.jumpTo(1100 * height + 3);
+    await tester.pump();
+    final old = lines[1100];
+    await output('more\r\n' * 175);
+    await tester.pump(vsync);
+    final index = scroll.offset ~/ height;
+    debugPrint(
+      'DOUYA_TERMINAL history anchor=${old.index} shown=$index offset=${scroll.offset}',
+    );
+    expect(old.attached, isTrue);
+    expect(lines[index], same(old));
+    expect(scroll.offset, closeTo(old.index * height + 3, .01));
+    await output('expired\r\n' * 990);
+    await tester.pump(vsync);
+    expect(old.attached, isFalse);
+    expect(scroll.offset, 0);
+    await tester.tap(find.byTooltip('回到底部'));
+    await tester.pump();
+    await output('tail\r\n' * 110);
+    await tester.pump(vsync);
+    expect(scroll.position.extentAfter, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('压力回显期间每个按键保持原顺序，自动查询回复不能冒充输入', (tester) async {
+    final terminal = (await attach(tester)).terminal;
+    for (int i = 1; i <= 32; i++) {
+      await output('z' * 16384);
+      await event({
+        'type': 'output',
+        'data': 'z' * 16380 + '\x1b[6n',
+        sequenceKey: i,
+      });
+      terminal.textInput('键盘$i');
+      await tester.pump(vsync);
+      expect(receipts.length, i);
+      final got = writes.toList();
+      expect(got.length, 2 * i);
+      expect(got[got.length - 2].arguments['typed'], false);
+      expect(got.last.arguments['typed'], true);
+      expect(got.last.arguments['data'], '键盘$i');
+    }
+    expect(
+      receipts.map((e) => e.arguments[sequenceKey]),
+      List.generate(32, (i) => i + 1),
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('有输出待解析时，括号粘贴 4096 字节完整一次送达，超限拒绝且不裁剪', (tester) async {
+    final terminal = (await attach(tester)).terminal;
+    await output('x' * 16384);
+    await event({
+      'type': 'output',
+      'data': 'z' * 16376 + '\x1b[?2004h',
+      sequenceKey: 1,
+    });
+    final text = '🌱' * 1021;
+    terminal.paste(text);
+    await tester.pump(vsync);
+    expect(receipts.single.arguments[sequenceKey], 1);
+    expect(writes.single.arguments['data'], '\x1b[200~$text\x1b[201~');
+    expect(writes.single.arguments['typed'], true);
+    terminal.paste('$text界');
+    await tester.pumpAndSettle();
+    expect(writes, hasLength(1));
+    expect(find.textContaining('4096'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('断连保留最后画面，待确认多行输入和未答复的终端查询不得重发', (tester) async {
+    final terminal = (await attach(tester)).terminal;
+    terminal.paste('first\nsecond');
+    await tester.pumpAndSettle();
+    expect(find.text('粘贴多行或控制字符？'), findsOneWidget);
+    await output('x' * 16384);
+    await event({
+      'type': 'output',
+      'data': '\r\nfinal🌱\x1b[6n',
+      sequenceKey: 1,
+    });
+    await event({'type': 'disconnected'});
+    await tester.pump();
+    await tester.tap(find.text('粘贴'));
+    await tester.pumpAndSettle();
+    expect(terminal.buffer.getText(), contains('final🌱'));
+    expect(writes, isEmpty);
+    expect(receipts, hasLength(1));
+    terminal.textInput('late');
+    await tester.pump(vsync);
+    expect(writes, isEmpty);
+    expect(find.textContaining('已断开'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('远端输出即使含同名字段也不发送本机消费回执', (tester) async {
+    final widget = await attach(tester, local: false);
+    await event({'type': 'output', 'data': 'remote', sequenceKey: 1});
+    await tester.pump(vsync);
+    expect(widget.terminal.buffer.getText(), contains('remote'));
+    expect(receipts, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('软键盘折返和日志滚动同时发生，不重建终端、不失焦、不发过渡尺寸', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(700, 500);
+    final chat = ChatModel(dispatch: (_, _) async => null);
+    final widget = await attach(tester, chat: chat);
+    final original = tester.state(view);
+    final terminal = widget.terminal;
+    final focus = widget.focusNode!;
+    focus.requestFocus();
+    await tester.pump();
+    final initial = terminal.viewHeight;
+    final heights = <double>[];
+    for (int i = 0; i <= 24; i++) {
+      final step = i <= 12 ? i : 24 - i;
+      chat.keyboardPixels.value = 27 * step;
+      await output('$i\r\n' * 80);
+      await tester.pump(vsync);
+      heights.add(tester.getSize(view).height);
+      expect(tester.state(view), same(original));
+      expect(focus.hasFocus, isTrue);
+      expect(terminal.viewHeight, initial);
+      expect(sizes, isEmpty);
+      expect(tester.takeException(), isNull);
+    }
+    await tester.pump(const Duration(milliseconds: 180));
+    debugPrint(
+      'DOUYA_TERMINAL keyboardFrames=${heights.length} resize=${sizes.length} focus=${focus.hasFocus} extentAfter=${widget.scrollController!.position.extentAfter}',
+    );
+    expect(heights.sublist(0, 12), heights.reversed.take(12).toList());
+    for (int i = 1; i <= 12; i++)
+      expect(heights[i], lessThanOrEqualTo(heights[i - 1] + .01));
+    expect(widget.scrollController!.position.extentAfter, lessThan(1));
+    expect(calls.where((c) => c.method == 'attach'), isEmpty);
+    expect(sizes, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    chat.dispose();
+  });
+}

@@ -37,6 +37,7 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
     private val localPages = mutableSetOf<String>()
     private var local: LocalTerminal? = null
     private var feed: TerminalFeed? = null
+    private var display: TerminalDisplay? = null
     private var owner: String? = null
     private var attachment: String? = null
 
@@ -153,26 +154,37 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
                 val tab = tabs.find(str("id"))
                 detach()
                 val stream = tab.attach()
+                val window = TerminalDisplay()
+                display = window
                 local = tab
                 feed = stream
                 owner = page
                 attachment = ticket
                 reader = scope.launch {
+                    var exited = false
                     try {
                         for (frame in stream) {
                             if (feed !== stream || !localHost() || page !in localPages) break
-                            sink?.success(frame + ("attachment" to ticket))
+                            if (!window.send(frame) { sink?.success(it + ("attachment" to ticket)) }) break
+                            if (frame["writable"] == false) exited = true
                             yield()
                         }
                     } finally {
                         stream.cancel()
                         if (feed === stream) {
                             feed = null
-                            if (tab.info()["state"] == "running")
-                                sink?.success(mapOf("type" to "disconnected", "attachment" to ticket))
+                            display = null
+                            // 以实际送达的终态为准，不能把传输中断误判为已经完成。
+                            if (!exited) sink?.success(mapOf("type" to "disconnected", "attachment" to ticket))
                         }
                     }
                 }
+                Unit
+            }
+            "displayConsumed" -> {
+                // 迟到的回执不能替新连接放行，即使两者都从第一批开始。
+                if (owner == page && str("attachment") == attachment)
+                    display?.consumed(requireNotNull(call.argument<Number>("displaySequence")).toLong())
                 Unit
             }
             "write", "resize" -> {
@@ -223,6 +235,7 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         local = null
         feed?.cancel()
         feed = null
+        display = null
         reader?.cancel()
         reader = null
     }

@@ -16,7 +16,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import com.tanuki.runtime.WorkspaceTicket
+import com.tanuki.runtime.WorkspaceUse
+import com.tanuki.runtime.WorkspaceView
+import com.tanuki.runtime.requireWorkspaceSegment as segment
+import com.tanuki.runtime.reservedWorkspaceEntry as reserved
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.File
@@ -36,15 +40,29 @@ enum class FileLocation(val title: String, val guestPath: String, val writable: 
     UBUNTU("Ubuntu 文件", "/", false), PHONE("手机存储", "/phone", false)
 }
 
-class WorkspaceFileManager(
+class WorkspaceFileManager private constructor(
     private val paths: Paths,
-    private val mutation: Mutex = Mutex(),
-    private val requireIdle: () -> Unit = {},
-    private val storage: WorkspaceStorage = WorkspaceStorage(paths),
-    val location: FileLocation = FileLocation.WORKSPACE,
-    private val phoneRoots: () -> Map<String, File> = { emptyMap() },
-    private val requirePhoneWrite: () -> Unit = { error("请先授予手机存储写权限，再移动文件") },
+    private val requireIdle: () -> Unit,
+    private val storage: WorkspaceStorage,
+    val location: FileLocation,
+    private val phoneRoots: () -> Map<String, File>,
+    private val requirePhoneWrite: () -> Unit,
+    private val access: WorkspaceIoGate,
+    private val ticket: WorkspaceTicket?,
 ) {
+    private val files get() = ticket?.workspace
+
+    constructor(
+        paths: Paths,
+        mutation: Mutex = Mutex(),
+        requireIdle: () -> Unit = {},
+        storage: WorkspaceStorage = WorkspaceStorage(paths),
+        location: FileLocation = FileLocation.WORKSPACE,
+        phoneRoots: () -> Map<String, File> = { emptyMap() },
+        requirePhoneWrite: () -> Unit = { error("请先授予手机存储写权限，再移动文件") },
+    ) : this(paths, requireIdle, storage, location, phoneRoots, requirePhoneWrite,
+        WorkspaceIoGate(mutation, requireIdle), null)
+
     data class Entry(val path: String, val name: String, val directory: Boolean, val bytes: Long, val linked: Boolean, val modified: Long = 0, val deletable: Boolean = false)
     data class Preview(val text: String? = null, val image: Bitmap? = null, val revision: String? = null)
     enum class FileKind { TEXT, IMAGE, AUDIO, VIDEO, PDF, DOCX, DOC, XLSX, OTHER }
@@ -52,7 +70,17 @@ class WorkspaceFileManager(
     data class TextPage(val text: String, val offset: Long, val nextOffset: Long, val totalBytes: Long,
                         val encoding: String, val hasMore: Boolean, val revision: String? = null,
                         val binary: Boolean = false)
-    fun inLocation(value: FileLocation) = WorkspaceFileManager(paths, mutation, requireIdle, storage, value, phoneRoots, requirePhoneWrite)
+    // 不同位置共用文件锁。每次操作才解析后端，缓存页面不会持有已经停用的后端。
+    fun inLocation(value: FileLocation) = scoped(value, null)
+    private fun scoped(value: FileLocation, backend: WorkspaceTicket?) =
+        WorkspaceFileManager(paths, requireIdle, storage, value, phoneRoots, requirePhoneWrite, access, backend)
+    private val view get() = when (location) {
+        FileLocation.WORKSPACE -> WorkspaceView.PROJECTS
+        FileLocation.HOME -> WorkspaceView.HOME
+        FileLocation.UBUNTU -> WorkspaceView.SYSTEM
+        FileLocation.PHONE -> error("手机存储不属于 Linux 挂载视图")
+    }
+
     fun guestPath(relative: String): String {
         if (location == FileLocation.PHONE && relative.isNotEmpty()) {
             val key = relative.substringBefore('/')
@@ -67,28 +95,11 @@ class WorkspaceFileManager(
         /** 分类委托给集中的 [FileTypeCatalog]：扩展名优先于 MIME，避免 `.ts` 等冲突被当成媒体。 */
         internal fun classifyFileKind(name: String, mime: String?): FileKind = FileTypeCatalog.kind(name, mime)
     }
-    private val access = WorkspaceIoGate(mutation, requireIdle)
     private val noFollow = LinkOption.NOFOLLOW_LINKS
-    private val internalName = Regex("^\\.(?:proot\\.)?l2s\\..*")
-    private fun reserved(name: String) = internalName.matches(name) || name.startsWith(".workspace-tmp-")
-    private fun segment(name: String) {
-        require(name.isNotBlank() && name != "." && name != ".." &&
-            name.none { it == '/' || it == '\\' || it == '\u0000' } && !reserved(name)) { "名称无效或属于内部存储条目" }
-    }
-    // 按启动器挂载显示客体路径；不暴露 /dev、/proc、/sys 或含连接凭据的 browser-tools 挂载。
-    private val mounts get() = when (location) {
-        FileLocation.WORKSPACE -> mapOf("" to paths.workspaces)
-        FileLocation.HOME -> mapOf("" to paths.home)
-        FileLocation.UBUNTU -> mapOf("" to paths.root, "workspaces" to paths.workspaces,
-            "home/tanuki" to paths.home, "dsh-data" to paths.dshData, "opt/node" to paths.node,
-            "opt/pnpm" to paths.pnpm, "opt/engines" to paths.engines, "tmp" to paths.guestTmp)
-        FileLocation.PHONE -> phoneRoots()
-    }
-    private fun root(): Path = paths.workspaces.toPath().toRealPath()
     private fun resolve(relative: String, entry: Boolean = false): Path {
         require(relative.isNotEmpty() || !entry) { "不能修改位置根目录" }
-        if (relative.isNotEmpty()) relative.split('/').forEach(::segment)
         if (location == FileLocation.PHONE) {
+            if (relative.isNotEmpty()) relative.split('/').forEach(::segment)
             val key = relative.substringBefore('/')
             val volume = phoneRoots()[key] ?: throw IOException("存储卷不可用，请检查存储权限或重新选择")
             var result = volume.toPath().toRealPath()
@@ -100,24 +111,7 @@ class WorkspaceFileManager(
             }
             return result
         }
-        val binding = mounts.keys.filter { it.isEmpty() || relative == it || relative.startsWith("$it/") }.maxBy { it.length }
-        val bound = mounts.getValue(binding).toPath()
-        val logicalBase = paths.base.toPath().toAbsolutePath().normalize()
-        val base = logicalBase.toRealPath()
-        check(bound.normalize().startsWith(logicalBase)) { "目录超出允许范围" }
-        var checked = base
-        for (part in logicalBase.relativize(bound)) {
-            checked = checked.resolve(part)
-            check(Files.isDirectory(checked, noFollow) && !Files.isSymbolicLink(checked)) { "目录尚未安装、已移除或被重定向" }
-        }
-        val tail = if (binding.isEmpty()) relative else relative.removePrefix(binding).removePrefix("/")
-        var result = checked
-        val parts = tail.split('/')
-        if (tail.isNotEmpty()) parts.forEachIndexed { index, part ->
-            result = result.resolve(part)
-            if (index < parts.lastIndex) check(Files.isDirectory(result, noFollow) && !Files.isSymbolicLink(result)) { "不能通过链接访问目录" }
-        }
-        return result
+        return checkNotNull(files).resolve(view, relative)
     }
     /** 相对路径使用 /，空字符串表示当前位置根目录。 */
     private fun directory(relative: String): Path = resolve(relative).also {
@@ -135,21 +129,27 @@ class WorkspaceFileManager(
             val store = paths.linkStore.toPath()
             val approvedStore = !Files.isSymbolicLink(store) && Files.isDirectory(store, noFollow) &&
                 target.parent == store.toRealPath()
-            check(target.startsWith(root()) || approvedStore ||
-                (location != FileLocation.WORKSPACE && mounts.values.any { root ->
-                    !Files.isSymbolicLink(root.toPath()) && root.isDirectory && target.startsWith(root.toPath().toRealPath())
-                })) {
+            check(approvedStore || checkNotNull(files).allowsPayload(view, target)) {
                 "链接内容超出当前位置和允许的硬链接存储"
             }
             return target
         }
         throw IOException("不支持此文件类型，或文件已不存在")
     }
-    private suspend fun <T> io(growing: Boolean = false, writing: Boolean = true, block: suspend () -> T): T = withContext(Dispatchers.IO) {
-        if (writing) check(location.writable) { "此位置只读；请在工作区编辑项目文件" }
+    private suspend fun <T> io(
+        growing: Boolean = false, writing: Boolean = true, block: suspend WorkspaceFileManager.() -> T,
+    ): T = withContext(Dispatchers.IO) {
+        if (writing) check(location.writable) { "此位置只读，请在工作区编辑项目文件" }
+        val use = if (writing) WorkspaceUse.EDIT else WorkspaceUse.PREVIEW
+        val request = if (location == FileLocation.PHONE) null else WorkspaceTicket(storage.workspace, use)
+        request?.checkAccess()
         access.withAccess(writing) {
-            if (growing) storage.requireCanStart()
-            block()
+            request?.checkAccess()
+            if (growing) {
+                storage.requireCanStart()
+                request?.checkAccess()
+            }
+            scoped(location, request).block()
         }
     }
 
@@ -197,9 +197,9 @@ class WorkspaceFileManager(
             }
         }
         // 实际挂载内容优先于镜像中的空挂载目录。
-        for ((mount, physical) in mounts) {
+        for (mount in files?.visibleMounts(view).orEmpty()) {
             val prefix = if (directory.isEmpty()) "" else "$directory/"
-            if (mount.isNotEmpty() && mount.startsWith(prefix) && physical.isDirectory) {
+            if (mount.startsWith(prefix)) {
                 val name = mount.removePrefix(prefix).substringBefore('/')
                 if (name.isNotEmpty()) entries[name] = Entry(child(name), name, true, 0, false)
             }
@@ -237,7 +237,13 @@ class WorkspaceFileManager(
             channel.force(true)
         }
     }
+    private fun checkWrite() {
+        check(location == FileLocation.WORKSPACE)
+        checkNotNull(ticket).checkAccess()
+        requireIdle()
+    }
     private fun publish(stage: Path, target: Path) {
+        checkWrite()
         check(!Files.exists(target, noFollow)) { "同名条目已存在，未覆盖" }
         // 同目录发布明确不覆盖；ATOMIC_MOVE 可能允许替换，故此处不使用。
         Files.move(stage, target)
@@ -434,6 +440,7 @@ class WorkspaceFileManager(
             Files.setPosixFilePermissions(stage, Files.getPosixFilePermissions(target, noFollow))
             storage.requireCanCommitImport()
             currentCoroutineContext().ensureActive()
+            checkWrite()
             // 编辑仅替换已核对的原版本，与不覆盖的新建/复制操作区分。
             Files.move(stage, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { Files.deleteIfExists(stage) }
@@ -472,7 +479,9 @@ class WorkspaceFileManager(
 
     suspend fun workspaceConflicts(sources: List<String>, targetDirectory: String): List<WorkspaceConflict> = withContext(Dispatchers.IO) {
         access.withAccess(writing = false) {
-            val target = inLocation(FileLocation.WORKSPACE).directory(targetDirectory)
+            val request = WorkspaceTicket(storage.workspace, WorkspaceUse.PREVIEW)
+            request.checkAccess()
+            val target = scoped(FileLocation.WORKSPACE, request).directory(targetDirectory)
             WorkspaceTransfer.conflicts(sources.map(::phoneSource), target)
         }
     }
@@ -486,14 +495,25 @@ class WorkspaceFileManager(
         onPhase: (String) -> Unit = {},
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): WorkspaceTransferReport = withContext(Dispatchers.IO) {
-        requireIdle()
-        mutation.withLock {
-            requireIdle()
+        val request = WorkspaceTicket(storage.workspace, WorkspaceUse.EDIT)
+        request.checkAccess()
+        access.withAccess(writing = true) {
+            request.checkAccess()
             if (mode == WorkspaceTransferMode.MOVE) requirePhoneWrite()
             storage.requireCanStart()
-            val workspace = inLocation(FileLocation.WORKSPACE)
+            request.checkAccess()
+            val workspace = scoped(FileLocation.WORKSPACE, request)
             val folder = workspace.directory(targetDirectory)
-            val folderKey = Files.readAttributes(folder, BasicFileAttributes::class.java, noFollow).fileKey()
+            val folderKey = checkNotNull(Files.readAttributes(folder, BasicFileAttributes::class.java, noFollow).fileKey()) {
+                "无法确认目标目录身份，操作已取消"
+            }
+            fun checkDestination() {
+                workspace.checkWrite()
+                check(workspace.directory(targetDirectory) == folder &&
+                    Files.readAttributes(folder, BasicFileAttributes::class.java, noFollow).fileKey() == folderKey) {
+                    "目标目录已被替换，操作已取消"
+                }
+            }
             val resolved = sources.map { relative -> phoneSource(relative).also { inspectTree(it, rejectLinks = true) } }
             if (mode == WorkspaceTransferMode.MOVE) check(resolved.all { Files.isWritable(it.parent) &&
                 (!Files.isDirectory(it, noFollow) || Files.isWritable(it)) }) { "所选条目不可删除，请改用复制到工作区" }
@@ -501,15 +521,13 @@ class WorkspaceFileManager(
                 WorkspaceTransfer.execute(
                     resolved, folder, targetDirectory, mode, decisions,
                     beforePublish = {
-                        requireIdle()
-                        check(workspace.directory(targetDirectory) == folder &&
-                            Files.readAttributes(folder, BasicFileAttributes::class.java, noFollow).fileKey() == folderKey) {
-                            "目标目录已被替换，操作已取消"
-                        }
+                        checkDestination()
                         // 暂存已在工作区内，实际容量统计只计算一次；拒绝时还没有发布或删源。
                         storage.requireCanCommitImport()
+                        checkDestination()
                     },
                     beforeDelete = { source ->
+                        checkDestination()
                         requirePhoneWrite()
                         val index = resolved.indexOf(source)
                         check(index >= 0 && phoneSource(sources[index]) == source) { "手机存储卷已变化，源文件未删除" }
@@ -534,6 +552,7 @@ class WorkspaceFileManager(
         val source = resolve(relative, true)
         inspectTree(source)
         currentCoroutineContext().ensureActive()
+        checkWrite()
         try { removeTree(source) } // 不跟随链接删除共享内容，只删除发布条目本身。
         catch (error: IOException) { throw IOException("删除未完成，部分条目可能已删除；请刷新检查", error) }
     }

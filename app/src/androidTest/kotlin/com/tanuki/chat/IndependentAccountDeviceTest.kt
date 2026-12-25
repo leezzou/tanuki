@@ -93,6 +93,12 @@ class IndependentAccountDeviceTest {
         try {
             val device = local?.setup(this) ?: scenario?.tools
             val id = service.deepSeek.connect("fixture-deepseek")
+            check(ChannelAccess.visible(profiles.get(id)).isEmpty())
+            profiles.changeAccess(id, mapOf(
+                "visible" to listOf(program.name),
+                "antigravity" to (program == AgentProgram.ANTIGRAVITY)
+            ))
+            check(ChannelAccess.visible(profiles.get(id)) == listOf(program.name))
             val row = profiles.launchOptions().single()
             check((row["models"] as List<*>).size == 2 && "fixture-deepseek" !in row.toString())
             val choice = AgentModelChoice(id, row["revision"] as String, api.model)
@@ -119,7 +125,9 @@ class IndependentAccountDeviceTest {
                     cli = CliSession(program, pipe, false, {
                         stage("authorization")
                         link.authorize(profiles)
-                    }, device) { event ->
+                    }, device, verifyTools = {
+                        withContext(agentStorageIo) { link.issue(profiles).isEmpty() }
+                    }) { event ->
                         when (event["type"]) {
                             "ready" -> {
                                 stage("ready")
@@ -133,7 +141,7 @@ class IndependentAccountDeviceTest {
                             "done" -> done.send(true)
                             "error" -> {
                                 // 仅模拟器的指定合成回合会代为确认。先收到真实挑战，原文与原会话都不能更换。
-                                if (browser && program == AgentProgram.GEMINI && !confirmed &&
+                                if ((browser || extensions) && program == AgentProgram.GEMINI && !confirmed &&
                                     event["reason"] == "workspaceTrust") {
                                     check(output.isEmpty() && api.calls.get() == 0)
                                     confirmed = true
@@ -193,7 +201,7 @@ class IndependentAccountDeviceTest {
             return JSONObject().put("data",JSONArray().put(JSONObject().put("id","deepseek-test"))
                 .put(JSONObject().put("id",model)))
         }
-        override fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
+        override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
             val turn = calls.incrementAndGet()
             val text = data.toString(Charsets.UTF_8)
             val input = JSONObject(text)
