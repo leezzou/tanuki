@@ -77,7 +77,11 @@ internal class WaitingDshModels(private val vault: SecretVault) {
 
     // 仅更新编辑页关联的预选状态。查看不占用下一次对话的归属，也不触发同步。
     fun peek(id: String, session: String?): WaitingDshModel? =
-        read()?.takeIf { it.id == id && (it.owner.isEmpty() || it.owner == session) }
+        inspect(session)?.takeIf { it.id == id }
+
+    /** 团队页只读，不接管尚未分配的预选，也不清空主会话的首发回执。 */
+    fun inspect(session: String?): WaitingDshModel? =
+        read()?.takeIf { it.owner.isEmpty() || it.owner == session }
 
     fun forSession(session: String?): WaitingDshModel? {
         val choice = read() ?: return null

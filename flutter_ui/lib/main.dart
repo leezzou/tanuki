@@ -437,11 +437,85 @@ class _WorkbenchState extends State<Workbench> {
   GlobalKey<ScaffoldState> get _scaffold => chat.home;
   ChatModel get chat => widget.chat;
 
+  bool _newCliBusy = false;
+
+  Future<void> _newLocalConversation() async {
+    if (_newCliBusy) return;
+    _newCliBusy = true;
+    final source = chat.id;
+    final scope = chat.text('agentScope');
+    bool current() =>
+        mounted &&
+        source == chat.id &&
+        chat.has('cli') &&
+        !_computerSession(chat) &&
+        scope.isNotEmpty &&
+        scope == chat.text('agentScope');
+    try {
+      await chat.query('create');
+    } on PlatformException catch (error) {
+      final details = error.details;
+      if (error.code != 'confirm_cli_channel' ||
+          details is! Map ||
+          details['review'] is! String ||
+          details['label'] is! String ||
+          details['model'] is! String ||
+          details['startDsh'] is! bool) {
+        if (mounted) chat.reportActionError(error);
+        return;
+      }
+      if (!mounted || !current()) return;
+      final starts = details['startDsh'] == true;
+      final answer = await showDialog<bool>(
+        context: context,
+        animationStyle: panelMotion(context),
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: Text(starts ? '启动本机 DSH？' : '新对话使用默认渠道？'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                details['label'] as String,
+                style: Theme.of(ctx).textTheme.titleMedium,
+              ),
+              Text(details['model'] as String),
+              const SizedBox(height: 12),
+              Text(starts ? '将使用其中已登录的账号。原对话和草稿保留。' : '这个选择和当前对话不同，原对话和草稿保留。'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(starts ? '启动并新建' : '确认新建'),
+            ),
+          ],
+        ),
+      );
+      if (answer == true && current()) {
+        await chat.tryAction('create', {'review': details['review']});
+      }
+    } on MissingPluginException {
+      if (mounted) chat.message('没有连接 Android 宿主');
+    } finally {
+      _newCliBusy = false;
+    }
+  }
+
   void _open(String method) {
     FocusManager.instance.primaryFocus?.unfocus();
     if ((method == 'create' || method == 'refresh') &&
         _waitingComputerDsh(chat)) {
       chat.action('hosts');
+    } else if (method == 'create' &&
+        chat.has('cli') &&
+        !_computerSession(chat)) {
+      unawaited(_newLocalConversation());
     } else if (method == 'model') {
       showModelPicker(context, chat);
     } else if (method == 'agents' ||

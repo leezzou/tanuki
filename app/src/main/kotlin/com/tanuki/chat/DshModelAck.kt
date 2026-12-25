@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import com.tanuki.web.DshModelSelection
 import com.tanuki.web.DshTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -74,6 +75,10 @@ internal suspend fun DshTransport.selectAndConfirm(
 // 只有带序号的实时投影 next 能说明下轮实际选择。历史 lastUsed、迁移缓存和全局默认均不能替代。
 internal suspend fun DshTransport.confirmNext(
     session: String, choice: DshModelSelection, minimum: Long, verify: suspend () -> Unit
+): DshModelProjection = readNext(session, choice, minimum, verify)
+
+private suspend fun DshTransport.readNext(
+    session: String, expected: DshModelSelection?, minimum: Long, verify: suspend () -> Unit
 ): DshModelProjection {
     verify()
     val snapshot = call("session/projections", JSONObject().put("request", JSONObject().put("sessionId", session)))
@@ -82,9 +87,63 @@ internal suspend fun DshTransport.confirmNext(
     if (snapshot.opt("kind") != "sequenced" || (seq !is Int && seq !is Long) || (seq as Number).toLong() < minimum)
         throw DshSelectionChanged()
     val selection = snapshot.opt("values").forSession(session).opt("modelSelection").forSession(session)
-    selection.opt("next").matchesSelection(session, choice)
+    val next = selection.opt("next").forSession(session)
+    fun identifier(field: String) = (next.opt(field) as? String)
+        ?.takeIf { it.isNotBlank() && it == it.trim() && it.none(Char::isISOControl) } ?: throw DshSelectionChanged()
+    val choice = expected ?: DshModelSelection(identifier("provider"), identifier("model"))
+    next.matchesSelection(session, choice)
     verify()
     return DshModelProjection(session, choice, seq.toLong(), SessionPermissions.current(snapshot))
+}
+
+// 团队消息不得认领尚未分配的预选。已应用的预选仍归主对话，团队页只复核，不消费。
+private fun AccountProfiles.teamReceipt(session: String): DshModelAck? {
+    val pick = waiting.receipt(session)
+    if (pick != null && pick.sequence == null) throw DshSelectionChanged()
+    waiting.inspect(session)?.let { pending ->
+        if (pending.owner != session || pick == null || pending.id != pick.id ||
+            pending.revision != pick.revision || pending.model != pick.selection.model) throw DshSelectionChanged()
+    }
+    return pick
+}
+
+/** 主助手与可续聊成员可能使用不同模型。核对各自的真实下一轮，并在投递前一起复查授权。 */
+internal suspend fun DshTransport.submitLocalTeam(
+    profiles: AccountProfiles, parent: String, child: String?, current: () -> Boolean, submit: suspend () -> Unit
+): Boolean {
+    fun verify() { if (!current()) throw DshSelectionChanged() }
+    try {
+        verify()
+        val sessions = listOfNotNull(parent, child)
+        val picks = withContext(agentStorageIo) { sessions.associateWith(profiles::teamReceipt) }
+        val projections = sessions.map { session ->
+            val pick = picks.getValue(session)
+            readNext(session, pick?.selection, pick?.sequence ?: 0, ::verify)
+        }
+        // 成员保留创建时的渠道。主助手换渠道后，旧成员的授权不能当成本次同意。
+        if (child != null && projections.first().selection.provider != projections.last().selection.provider)
+            throw DshSelectionChanged()
+        withContext(agentStorageIo) {
+            for ((session, choice) in projections) {
+                val pick = profiles.teamReceipt(session)
+                if (pick != picks.getValue(session)) throw DshSelectionChanged()
+                val checked = pick ?: run {
+                    val account = when {
+                        choice.provider.startsWith("douya-") -> profiles.find(choice.provider.removePrefix("douya-"))
+                        choice.provider == ChannelAccess.DEEPSEEK -> profiles.findAccount(choice.provider)
+                        else -> null
+                    }
+                    DshModelAck(session, choice, account?.getString("id"), account?.getString("revision"))
+                }
+                checked.authorize(profiles)
+            }
+        }
+        verify()
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { return false }
+    // 投递本身失败不能报成渠道问题，也不能自动重发。
+    submit()
+    return true
 }
 
 /** 所有调用由工作台的 mutations 串行化。只有首次授权发送才解除固定，不在刷新时重复选模。 */

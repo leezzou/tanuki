@@ -43,7 +43,16 @@ class _CallPageState extends State<CallPage> {
           session != chat.id ||
           chat.has('remote'))
         return;
-      setState(() => _channels = options);
+      // 麦克风授权可能晚于密钥轮换。保留选择时的版本，缺少票据时不能发起通话。
+      final selectable = options.where((row) {
+        final revision = row['revision'];
+        final edit = row['editRevision'];
+        return revision is String &&
+            revision.trim().isNotEmpty &&
+            edit is String &&
+            edit.trim().isNotEmpty;
+      }).toList();
+      setState(() => _channels = selectable);
     } on PlatformException {
       if (mounted && turn == _generation)
         setState(() => _error = '无法读取本机渠道，请解锁设备后重试');
@@ -137,6 +146,8 @@ class _CallPageState extends State<CallPage> {
     await chat.action('call', {
       'realtime': {
         'id': selected['id'],
+        'revision': selected['revision'],
+        'editRevision': selected['editRevision'],
         'name': selected['name'],
         'endpoint': selected['endpoint'],
         'noAuth': selected['noAuth'] == true,

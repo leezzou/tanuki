@@ -26,7 +26,11 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** 当前 DSH 进程的 loopback 地址与带启动 token 的官方入口地址。 */
-data class DshEndpoint(val origin: String, val launchUrl: String) {
+data class DshEndpoint(
+    val origin: String,
+    val launchUrl: String,
+    val accountIssue: ((String) -> String?)? = null,
+) {
     /** 默认 data class toString 会带出启动 token；显式脱敏，避免误日志。 */
     override fun toString(): String = "DshEndpoint(origin=$origin, launchUrl=<redacted>)"
 }
@@ -79,7 +83,37 @@ internal object DshTurnFailure {
     private val code = Regex("""\b(?:EXDEV|EROFS|ENOSPC|EDQUOT|EACCES|EPERM|EEXIST|EIO|ENOENT|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN)\b""")
     private val status = Regex("""\b(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|error|request failed with status)[:= ]+([45]\d\d)\b""", RegexOption.IGNORE_CASE)
 
-    fun describe(raw: Any?): String {
+    fun describe(raw: Any?, accountIssue: (() -> String?)? = null): String {
+        // 不接受远程主机声明本机账号状态，也不从模型错误正文、URL 或日志猜测拒绝来源。
+        if (accountIssue != null && raw is String) {
+            when (raw) {
+                "本机账号请求未完成" -> return when (accountIssue()) {
+                    "403R-D" -> "DeepSeek 拒绝了请求（403），请检查当前账号的模型权限"
+                    "403R-P" -> "ChatGPT 拒绝了请求（403），请检查账号授权和模型权限"
+                    "403" -> "本机未确认账号授权，请在账号与模型中检查 DSH 的使用权限"
+                    "422L" -> "消息或工具格式不兼容，本次请求未发送"
+                    "400", "422" -> "请求格式不兼容，请检查模型是否支持当前消息和工具"
+                    "401" -> "账号认证失败，请在账号与模型中重新登录"
+                    "409" -> "账号或授权可能已变更，请在账号与模型中检查 DSH 的使用权限"
+                    "404" -> "找不到模型或接口，请刷新账号的模型列表后重新选择"
+                    "413" -> "请求过大，请缩短消息或新建对话"
+                    "429-D" -> "DeepSeek 请求受限，请稍后重试或检查额度"
+                    "429-P" -> "ChatGPT 请求受限，请稍后重试或检查额度"
+                    "402" -> "请检查账号的余额和可用额度"
+                    "408", "504" -> "等待回复超时，请检查网络和会话状态"
+                    "500", "502", "503" -> "账号服务暂时不可用，请检查网络或稍后重试"
+                    else -> "本次请求未完成，请先刷新会话再重试"
+                }
+                "账号暂不可用，请在账号与模型中刷新" -> return "请在账号与模型中检查登录和 DSH 的授权范围"
+                "请稍后重试或检查 DeepSeek 额度", "请在 ChatGPT 用量设置中检查额度" ->
+                    return "请求受限，请稍后重试或检查额度"
+                "消息或工具格式不兼容，本次请求未发送" -> return "消息或工具格式不兼容，本次请求未发送"
+                "账号请求过大，本次请求未发送" -> return "请求过大，请缩短消息或新建对话"
+                "账号渠道的回复中断" -> return "回复中断或格式异常，请先检查本轮输出"
+                "无法连接账号渠道" -> return "无法连接账号渠道，请检查本机运行环境"
+                "此渠道暂只支持文字与工具" -> return "当前账号渠道仅支持文字和工具"
+            }
+        }
         val text = (raw as? String)?.take(2048).orEmpty()
         val lower = text.lowercase()
         val log = ".jsonl" in lower || "/sessions/" in lower
@@ -587,7 +621,10 @@ class DshNativeClient private constructor(
                 }
                 "api-session/error" -> {
                     if (frame.args.length() < 1 || frame.args.optString(0) != sessionId) return null
-                    DshLiveEvent.Failure(DshTurnFailure.describe(frame.args.opt(1)))
+                    val consume = peer.endpoint.accountIssue
+                    if (consume != null && endpointProvider() != peer.endpoint) return null
+                    val issue = consume?.let { read -> { read(sessionId) } }
+                    DshLiveEvent.Failure(DshTurnFailure.describe(frame.args.opt(1), issue))
                 }
                 else -> null
             }

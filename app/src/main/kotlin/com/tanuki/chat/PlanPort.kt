@@ -7,6 +7,8 @@ import com.tanuki.runtime.RuntimeManager
 import com.tanuki.runtime.Snapshot
 import com.tanuki.runtime.usingPhone
 import java.io.InputStream
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +19,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
-// 未核身的连接只得到拒绝。核身后只传递固定状态，不把渠道正文、路径或例外内容送入 CLI。
+// 未核身的连接只得到拒绝。核身后只传递固定状态，不把渠道正文、路径或例外内容送入 CLI 或 DSH。
 internal fun hostedFailure(error: Exception, verified: Boolean): Int {
     if (!verified) return 403
     return when (error) {
@@ -39,10 +41,37 @@ internal fun hostedStatus(error: Exception, verified: Boolean, negotiated: Boole
     else if (negotiated && verified && error is LocalDeepSeekFormat) "422L"
     else hostedFailure(error, verified).toString()
 
+/** 随已核验的 DSH 连接失效。状态仅供同会话一次读取，不在会话历史中附加任何标记。 */
+internal class DshAccountIssues(val scope: String, private val now: () -> Long) {
+    private class Issue(val status: String, val until: Long)
+    private val issues = linkedMapOf<String, Issue>()
+
+    @Synchronized
+    fun clear(tag: String) { issues.remove(tag) }
+
+    @Synchronized
+    fun record(tag: String, status: String, deepSeek: Boolean) {
+        val at = now()
+        issues.entries.removeAll { it.value.until <= at }
+        if (issues.size >= 64) issues.remove(issues.keys.first())
+        val suffix = if (status != "403R" && status != "429") "" else if (deepSeek) "-D" else "-P"
+        issues[tag] = Issue(status + suffix, at + 15000)
+    }
+
+    @Synchronized
+    fun consume(sessionId: String): String? {
+        if (sessionId.length !in 1..128) return null
+        val tag = MessageDigest.getInstance("SHA-256").digest("$scope/$sessionId".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return issues.remove(tag)?.takeIf { it.until > now() }?.status
+    }
+}
+
 /** 与本机引擎既有的握手复用同一个 UID 校验入口。DSH 只能通过当前登记进程使用自己的模型。 */
 internal object PlanPort {
     internal class Peer(val host: String, val socket: LocalSocket) {
         val pid = socket.peerCredentials.pid
+        val issues = DshAccountIssues(UUID.randomUUID().toString(), SystemClock::elapsedRealtime)
 
         fun reply(record: String) =
             synchronized(this) {
@@ -75,6 +104,13 @@ internal object PlanPort {
         peer.compareAndSet(remote, null)
     }
 
+    fun consumeIssue(sessionId: String): String? {
+        val remote = peer.get() ?: return null
+        val owner = host ?: return null
+        val issue = remote.issues.consume(sessionId)
+        return issue?.takeIf { host === owner && peer.get() === remote && owner.state.value.remote.usingPhone }
+    }
+
     fun refresh() {
         val owner = host ?: return
         val service = owner.broker
@@ -83,6 +119,8 @@ internal object PlanPort {
             publishing.withLock {
                 if (host !== owner || peer.get() !== remote) return@withLock
                 val rows = runCatching { service.catalog() }.getOrElse { emptyList() }
+                // 旧适配器会忽略该字段，保持原来的 dsh 请求。
+                rows.forEach { it.put("failureScope", remote.issues.scope) }
                 val data = JSONArray(rows).toString().toByteArray()
                 if (host !== owner || peer.get() !== remote) return@withLock
                 try {
@@ -114,6 +152,7 @@ internal object PlanPort {
         var started = false
         var verified = false
         var negotiated = false
+        var recordIssue: ((String) -> Unit)? = null
         fun status(code: String) {
             check(!started)
             started = true
@@ -135,7 +174,8 @@ internal object PlanPort {
                         negotiated = fields[1] == "cli2"
                         checkNotNull(passes.consume(fields[2]))
                     }
-                    fields.size == 6 && fields[1] == "dsh" -> {
+                    (fields.size == 6 && fields[1] == "dsh") ||
+                        (fields.size == 7 && fields[1] == "dsh2") -> {
                         require(
                             remote != null &&
                                 remote.host == fields[2] &&
@@ -143,6 +183,16 @@ internal object PlanPort {
                                 remote.pid == socket.peerCredentials.pid &&
                                 validHostedId(fields[3])
                         )
+                        if (fields[1] == "dsh2") {
+                            val tag = fields[5]
+                            require(tag.matches(Regex("[0-9a-f]{64}")))
+                            remote.issues.clear(tag)
+                            recordIssue = { code ->
+                                if (local() && peer.get() === remote) {
+                                    remote.issues.record(tag, code, validDeepSeekId(fields[3]))
+                                }
+                            }
+                        }
                         null
                     }
                     else -> error("无效的请求")
@@ -181,7 +231,11 @@ internal object PlanPort {
                 }
             }
         } catch (failure: Exception) {
-            if (!started) status(hostedStatus(failure, verified, negotiated))
+            if (!started) {
+                // 在通知 DSH 之前留存状态。细分来源不经过会话事件或模型历史。
+                recordIssue?.invoke(hostedStatus(failure, verified, negotiated = true))
+                status(hostedStatus(failure, verified, negotiated))
+            }
         }
     }
 }

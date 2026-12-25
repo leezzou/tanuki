@@ -4,6 +4,7 @@ package com.tanuki.runtime
 data class OperationTiming(val startedAtMillis: Long = 0, val lastActivityAtMillis: Long = 0)
 
 val Snapshot.operationActive: Boolean get() {
+    if (versionActivity != null) return true
     // 失败后可能保留最后的安装阶段；互斥操作已结束时不能把它继续显示成运行中。
     if (failedOperation != null && operation == null && service !in setOf(ServiceState.STARTING, ServiceState.STOPPING)) return false
     return operation != null ||

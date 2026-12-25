@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-25 本机扩展和项目
+
+[0.1.44](https://github.com/leezzou/tanuki/releases/tag/v0.1.44) 对应 bf0525da7ee0bbc56a3070abd8ac9063e3dbb241，由 [PR #135](https://github.com/leezzou/tanuki/pull/135) 合入。开发签名 ARM64 包版本码 49，29113788 字节，SHA-256 为 dbc83cd2080f93328da2ea2109552e6a895c0966dd026c82f7839ef0b055f9ed。模拟器覆盖七种官方 CLI 操作受控浏览器，Codex 和 Claude Code 的本机 MCP、技能和项目操作，结果与旧构建差别见[测试报告](TEST-REPORT.md)。
+
+后续加入 Antigravity 设备授权、按助手配置模型、会话分组和运行访问契约。手机工具的权限不自动授予远程或自定义命令。CLI 自有登录与手机渠道分开管理，不能凭相同名称认定是原账号。通用密钥给 DSH 同步前仍需核对授权。Android 文档与共享存储由宿主处理。普通 chroot 缺少私有 proc 时 Claude 可能无法启动。真实账号、低版本系统、真机 Root、弱网和语音回声仍需设备验证，见[运行架构](RUNTIME-ARCHITECTURE.md)。
+
 ## 2026-12-25 助手工具和设备权限
 
 [0.1.43](https://github.com/leezzou/tanuki/releases/tag/v0.1.43) 对应 aac0625e3c2ba33e552590902bc62f03edead4a7，开发签名发布含六份附件。该版在无 DSH 环境中让三款 CLI 访问受控 WebView，分开手机工具、浏览器查看与操作授权，按轮清理工具连接。后续扩展到更多助手，MCP、技能和项目也可单独配置。权限、归档边界和实测范围分别见[工作台工具](WORKBENCH-TOOLS.md)、[工作台](WORKBENCH.md)、[测试记录](TEST-REPORT.md)。

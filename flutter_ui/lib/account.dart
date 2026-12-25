@@ -1682,6 +1682,10 @@ Future<void> showModelPicker(
     }
     return;
   }
+  if (destination == _LocalModelAction.agent && chat.has('cli')) {
+    await chooseAgent(context, chat);
+    return;
+  }
   if (destination is! _AccountView) return;
   if (onAccounts != null) {
     onAccounts(destination);
@@ -1699,6 +1703,8 @@ bool _modelMatches(String id, String filter) =>
     filter.isEmpty ||
     id.toLowerCase().contains(filter) ||
     _modelLabel(id).toLowerCase().contains(filter);
+
+enum _LocalModelAction { agent }
 
 class _ModelPicker extends StatefulWidget {
   const _ModelPicker(this.chat, this.profileId, this.forDsh, this.origin);
@@ -2123,6 +2129,48 @@ class _ModelPickerState extends State<_ModelPicker> {
     final scope = chat.text('agentScope');
     if (independent) {
       if (saved) await _assign(row);
+      return;
+    }
+    if (cli && !remote && saved && _usesDshLogin(row) && !online) {
+      // 一次模型选择不授予启动服务的权限。保留现有对话，交由助手选择页单独确认。
+      final installed = chat.has('installed');
+      final action = await showDialog<Object>(
+        context: context,
+        animationStyle: panelMotion(context),
+        builder: (ctx) => AlertDialog(
+          title: Text(installed ? '本机 DSH 尚未运行' : '本机尚未安装 DSH'),
+          scrollable: true,
+          content: Text(
+            installed
+                ? '这个账号由本机 DSH 管理。可在选择助手时确认启动，也可独立登录 DeepSeek。当前对话和草稿保留。'
+                : '这个账号由本机 DSH 管理。可直接在手机登录 DeepSeek，当前对话和草稿保留。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            if (installed)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, _LocalModelAction.agent),
+                child: const Text('选择 Agent'),
+              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, _AccountView.signIn),
+              child: const Text('独立登录'),
+            ),
+          ],
+        ),
+      );
+      if (mounted &&
+          action != null &&
+          !_changed &&
+          cli &&
+          source == chat.id &&
+          scope == chat.text('agentScope') &&
+          !remote) {
+        Navigator.pop(context, action);
+      }
       return;
     }
     final deferDsh = !cli && saved && !online;

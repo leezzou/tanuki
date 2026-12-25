@@ -31,12 +31,14 @@ import kotlinx.coroutines.withContext
 /** Flutter 只持有显示数据与页面代号。主机变更时，旧页面不能操作新主机上的同名会话。 */
 class ToolsBridge private constructor(
     activity: Activity, messenger: BinaryMessenger, private val transport: DshTransport,
-    sshTerminalOwner: (String) -> Int?, private val dedicatedSsh: RemoteHostController?
+    sshTerminalOwner: (String) -> Int?, private val dedicatedSsh: RemoteHostController?,
+    private val grantTeam: TeamPromptGrant = { _, _, _ -> false }
 ) {
     constructor(
         activity: Activity, messenger: BinaryMessenger, transport: DshTransport,
-        sshTerminalOwner: (String) -> Int? = { null }
-    ) : this(activity, messenger, transport, sshTerminalOwner, null)
+        sshTerminalOwner: (String) -> Int? = { null },
+        grantTeam: TeamPromptGrant = { _, _, _ -> false }
+    ) : this(activity, messenger, transport, sshTerminalOwner, null, grantTeam)
 
     internal companion object {
         /** 独立 SSH 宿主只绑定构造时已验证的连接，禁止回落到应用的手机工作区或 DSH。 */
@@ -169,7 +171,7 @@ class ToolsBridge private constructor(
             "team" -> api.team(session)
             "teamMode" -> api.setTeamMode(session, requireNotNull(call.argument<Boolean>("previous")))
             "history" -> api.history(session, str("child"), str("mode"))
-            "prompt" -> api.prompt(session, call.argument("child"), str("delivery"), str("text").trim())
+            "prompt" -> api.prompt(session, call.argument("child"), str("delivery"), str("text").trim(), grantTeam)
             "interrupt" -> api.interrupt(session, str("child"))
             else -> throw IllegalArgumentException()
         }
@@ -350,6 +352,9 @@ class ToolsBridge private constructor(
     private class LocalFailure(val reason: String) : Exception()
 
     private fun message(error: Exception) = when (error) {
+        is TeamPromptDenied -> if (error.child)
+            "无法确认团队计费渠道，请回到主对话重新选择模型，再由主助手委派。"
+            else "无法确认计费渠道，请回到主对话重新选择模型。"
         is LocalFailure -> error.reason
         is SshTerminalUnavailable -> "SSH 连接已断开或电脑已切换，请重新打开终端。"
         is Unavailable -> "当前服务不可用或主机已切换。请确认助手正常运行，重新打开此页。"

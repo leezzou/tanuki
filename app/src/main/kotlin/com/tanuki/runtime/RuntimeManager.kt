@@ -10,6 +10,9 @@ import android.webkit.WebView
 import com.tanuki.BuildConfig
 import com.tanuki.download.Downloader
 import com.tanuki.storage.SafeTar
+import com.tanuki.storage.DataSnapshots
+import com.tanuki.storage.SnapshotFormat
+import com.tanuki.storage.FirstDshSwitch
 import com.tanuki.storage.WorkspaceStorage
 import com.tanuki.storage.WorkspaceCapacity
 import com.tanuki.update.OfficialDsh
@@ -163,11 +166,20 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         runCatching { backends.reconcileBoot() }.onFailure { event("暂时无法确认系统重启，保留后台任务保护") }
         val componentRecovery=runCatching { components.recover() }
         val restoreRecovery = runCatching {
-            if (JSONObject(paths.read("restore-transaction") ?: "{}").optString("phase") != "prepared") null
-            else backends.changes.commit {
-                backends.changes.requireReady()
-                com.tanuki.storage.DataSnapshots.recoverPreparedRestore(paths)
+            if (componentRecovery.isFailure) {
+                // 纯组件故障保留原修复入口。存在另一项未完成事务时，禁止由其推断主目录。
+                check(SnapshotFormat.stateText(paths.state, SnapshotFormat.UPDATE) == null &&
+                    DataSnapshots.restorePhase(paths) in setOf(null, "verified")) { "请先完成组件修复，再恢复数据" }
+                null
+            } else {
+                FirstDshSwitch.settleInterrupted(paths, backends.changes)
+                DataSnapshots.recoverAtStartup(paths, backends.changes)
             }
+        }
+        val firstSwitch = runCatching {
+            if (componentRecovery.isSuccess && restoreRecovery.isSuccess)
+                FirstDshSwitch.recoverAtStartup(paths, backends.changes)
+            else FirstDshSwitch.Result.NONE
         }
         val meta = paths.metadata()
         val metadataExists=File(paths.state,"installed.json").exists()
@@ -195,17 +207,24 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             recovery = restoredRecovery)
         // 本地磁盘恢复不能覆盖期间已建立的远程连接或其渲染失败状态。
         state.update { current -> restoredSnapshot.copy(remote = current.remote, web = current.web, events = current.events) }
-        val updateJournal=paths.read("update-transaction")
-        if(updateJournal!=null) {
-            val phase=runCatching { JSONObject(updateJournal).optString("phase") }.getOrDefault("unknown")
-            if(phase=="staging") {
-                File(paths.state,"update-transaction").delete()
-                state.update { it.copy(update=UpdateState.FAILED,error="上次候选安装或检查已中断，当前版本未切换，可以重试") }
-            }else state.update { it.copy(update=UpdateState.RECOVERY_REQUIRED,error="更新中断；正式数据可能已迁移，请检查当前版本或恢复匹配快照") }
+        when (firstSwitch.getOrNull()) {
+            FirstDshSwitch.Result.FIRST_INSTALL -> state.update {
+                it.copy(update = UpdateState.FAILED, stage = "上次 DSH 安装未切换，已保留备用程序，可重新安装")
+            }
+            FirstDshSwitch.Result.STAGING -> state.update {
+                it.copy(update = UpdateState.FAILED, error = "上次候选安装或检查已中断，当前版本未切换，可以重试")
+            }
+            FirstDshSwitch.Result.SWITCHING -> state.update {
+                it.copy(update = UpdateState.RECOVERY_REQUIRED, error = "更新中断，请检查当前版本或恢复匹配快照")
+            }
+            FirstDshSwitch.Result.NONE, null -> Unit
         }
-        val restorePhase=runCatching { JSONObject(paths.read("restore-transaction") ?: "{}").optString("phase") }.getOrDefault("unknown")
-        if(restorePhase=="switched")state.update { it.copy(update=UpdateState.RESTORED_PENDING_CHECK,stage=restoreRecovery.getOrNull() ?: "数据已恢复，等待启动检查") }
-        restoreRecovery.exceptionOrNull()?.let { error -> state.update { it.copy(update=UpdateState.RECOVERY_REQUIRED,error=Redact.text(error.message ?: "数据恢复中断")) } }
+        val restorePhase = runCatching { DataSnapshots.restorePhase(paths) }.getOrDefault("unknown")
+        if (restorePhase == "switched" && state.value.update != UpdateState.RECOVERY_REQUIRED) {
+            state.update { it.copy(update = UpdateState.RESTORED_PENDING_CHECK,
+                stage = restoreRecovery.getOrNull() ?: "数据已恢复，等待启动检查") }
+        }
+        (restoreRecovery.exceptionOrNull() ?: firstSwitch.exceptionOrNull())?.let { error -> state.update { it.copy(update=UpdateState.RECOVERY_REQUIRED,error=Redact.text(error.message ?: "数据恢复中断")) } }
         if(paths.read("transaction")=="background-probe")state.update { it.copy(stage="上次后台自检未完整结束，未自动重放") }
         componentRecovery.exceptionOrNull()?.let { error -> state.update { it.copy(environment=EnvironmentState.REPAIR,error=Redact.text(error.message ?: "组件恢复未完成")) } }
         components.refresh(false)
@@ -227,6 +246,14 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         // 生产入口在 IO 调度器运行。宿主探测失败不能让账号、远程电脑或文件浏览进入恢复模式。
         if (backgroundRecovery) backends.tracking.inspect()
         restoreInitialState()
+        // 初始化已持有 mutation。导入恢复和必要的统计完成后再放行，不能二次抢锁。
+        try {
+            if (workspaceStorage.recoverInterruptedImport()) {
+                event("已清理上次未提交的项目导入，现有项目保留")
+                workspaceStorage.refresh()
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Throwable) { event("项目导入恢复需要处理：${error.message ?: "请检查存储"}") }
     }) { error ->
         state.update { it.copy(environment = EnvironmentState.REPAIR, update = UpdateState.RECOVERY_REQUIRED,
             operation = null, stage = "运行环境恢复未完成", error = Redact.text(error.message ?: "恢复失败，已保留现有数据")) }
@@ -238,18 +265,6 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     catch (_: Throwable) { false }
 
     init {
-        scope.launch {
-            if (!awaitInitialized()) return@launch
-            mutation.withLock {
-                try {
-                    if (workspaceStorage.recoverInterruptedImport()) {
-                        event("已清理上次未提交的项目导入，现有项目保留")
-                        workspaceStorage.refresh()
-                    }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: Throwable) { event("项目导入恢复需要处理：${error.message ?: "请检查存储"}") }
-            }
-        }
         log.append("app start uid=${Process.myUid()} pid=${Process.myPid()} debuggable=${BuildConfig.DEBUG} target=${context.applicationInfo.targetSdkVersion} sdk=${Build.VERSION.SDK_INT}")
         scope.launch {
             val clock = OperationClock()
@@ -553,10 +568,21 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             stage = "基础环境已就绪", error = "", failure = null) }
     }
 
+    /** 持有环境锁后复核磁盘，不允许从另一个安装入口绕过恢复与启动验收。 */
+    internal fun canActivateDsh(): Boolean {
+        if (state.value.update.protectsData) return false
+        val allowed = runCatching {
+            SnapshotFormat.stateText(paths.state, "update-transaction") == null &&
+                DataSnapshots.restorePhase(paths) in setOf(null, "verified")
+        }.getOrDefault(false)
+        if (!allowed) state.update { if (it.update.protectsData) it else it.copy(update = UpdateState.RECOVERY_REQUIRED) }
+        return allowed
+    }
+
     /** 只有用户单独确认安装 DSH 才会访问它的发行清单或写入版本元数据。 */
     fun installDsh() = launchExclusive("component-install-dsh") {
         check(components.baseReady()) { "请先准备基础环境" }
-        check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复" }
+        check(canActivateDsh()) { "请先处理上次更新恢复或完成启动检查" }
         val existing = if (File(paths.state, "installed.json").exists()) paths.metadata() else null
         val selected = initializationDshVersion(existing, DshVersions.installedVersions(paths.engines), DSH)
         if (!requiredTools.value.passed) ensureUbuntuTools()
@@ -1268,6 +1294,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         ensureWorkspaceSupport()
                         clearLocalEndpoint()
                         val v = paths.metadata().getString("dsh")
+                        if (!safe && state.value.update == UpdateState.RESTORED_PENDING_CHECK) {
+                            DataSnapshots.requireRestoredDsh(paths, v)
+                        }
                         attempt.trace.phase(StartupStage.COMPATIBILITY)
                         components.checkDshNodeCompatibility(v)
                         check(paths.base.usableSpace > WorkspaceCapacity.DISK_RESERVE) { "设备剩余空间不足 64 MiB，请先清理存储" }
@@ -1389,8 +1418,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         }
                         if(state.value.update==UpdateState.RESTORED_PENDING_CHECK) {
                             if (failurePolicy.canVerifyRestoredData(preparedReady.mode)) {
-                                val restored=JSONObject(paths.read("restore-transaction") ?: "{}")
-                                paths.atomic("restore-transaction",restored.put("phase","verified").toString())
+                                DataSnapshots.verifyRestoredDsh(paths, v)
                                 state.update { it.copy(update=UpdateState.SUCCESS) }
                                 event("恢复后的版本已通过本机启动检查，可在聊天中核对会话内容")
                             } else {

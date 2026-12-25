@@ -1,4 +1,7 @@
 // 仅将宿主给出的本机渠道登记为 DSH 模型。令牌与远端连接始终留在 Android 宿主。
+import {createHash} from 'node:crypto';
+
+const textOnly=Symbol();
 function requirePlan(ok) {
   if (!ok) throw Error('账号暂不可用，请在账号与模型中刷新');
 }
@@ -10,7 +13,7 @@ function generation(options,gateway,deepSeek) {
       if (part.type==='text') content.push({type:'text',text:part.text});
       else if (part.type==='tool-call') {
         content.push({type:part.type,id:part.id,name:part.name,arguments:part.arguments});
-      } else if (part.type==='image'||part.type==='file') throw Error('此渠道暂只支持文字与工具');
+      } else if (part.type==='image'||part.type==='file') throw textOnly;
     }
     return {role:message.role,toolCallId:message.toolCallId,content};
   });
@@ -60,12 +63,29 @@ export function planAdapter(ctx,address,host,gateway) {
     requirePlan(selected && (!expected || expected===selected) && selected.models.has(model));
     const route={provider:'plan-dsh',address,host,id:selected.id,revision:selected.revision};
     const deepSeek=selected.id.startsWith('deepseek-');
-    const body=generation(options,gateway,deepSeek);
-    const response=await gateway.planStream(route,body,signal);
+    // 标记只走已核验的本机套接字。DSH 会保存 Error.message，不把标记、正文或异常写进去。
+    const session=options.sessionId;
+    if (selected.failureScope && typeof session==='string' && /^[\x21-\x7e]{1,128}$/.test(session)) {
+      route.sessionTag=createHash('sha256').update(selected.failureScope+'/'+session).digest('hex');
+    }
+    let body,response;
+    try { body=generation(options,gateway,deepSeek); }
+    catch (error) {
+      if (error===textOnly) throw Error('此渠道暂只支持文字与工具');
+      throw Error('消息或工具格式不兼容，本次请求未发送');
+    }
+    try { response=await gateway.planStream(route,body,signal); }
+    catch (error) {
+      if (gateway.isTooLarge?.(error)) throw Error('账号请求过大，本次请求未发送');
+      throw Error('无法连接账号渠道');
+    }
     try {
+      if (response.statusCode!==200 && route.sessionTag) throw Error('本机账号请求未完成');
       if (response.statusCode===429) throw Error(deepSeek?'请稍后重试或检查 DeepSeek 额度':'请在 ChatGPT 用量设置中检查额度');
       requirePlan(response.statusCode===200);
-      yield* planChunks(deepSeek?gateway.translated(response,'messages'):gateway.responseEvents(response));
+      try {
+        yield* planChunks(deepSeek?gateway.translated(response,'messages'):gateway.responseEvents(response));
+      } catch { throw Error('账号渠道的回复中断'); }
     } finally { response.destroy(); }
   }
   const adapter={
@@ -106,9 +126,11 @@ export function planAdapter(ctx,address,host,gateway) {
         const route='douya-'+id;
         requirePlan(!next.has(route));
         const before=catalog.get(route);
-        if (before?.revision===revision && before.name===name &&
+        const failureScope=typeof row.failureScope==='string' &&
+          /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(row.failureScope)?row.failureScope:undefined;
+        if (before?.revision===revision && before.name===name && before.failureScope===failureScope &&
             JSON.stringify([...before.models])===JSON.stringify([...models])) next.set(route,before);
-        else next.set(route,{id,name,revision,models});
+        else next.set(route,{id,name,revision,models,failureScope});
       }
       const old=catalog;
       catalog=next;

@@ -9,7 +9,8 @@ import java.io.ByteArrayInputStream
 import com.tanuki.web.DshWebSocketFrames
 
 class RealtimeEndpointTest {
-    private val row = mapOf("id" to "one", "name" to "演示", "provider" to "openai", "hasKey" to true)
+    private val row = mapOf("id" to "one", "name" to "演示", "provider" to "openai", "hasKey" to true,
+        "revision" to "original")
     private fun selection(form: Frame) = RealtimeSelection.read(form + ("model" to "gpt-realtime-2.1"))
     private fun profile() = JSONObject(row).put("apiKey", "synthetic-secret")
 
@@ -25,6 +26,23 @@ class RealtimeEndpointTest {
         assertThrows(Exception::class.java) { pick.authorize(profile().put("apiKey", "synthetic\r\nheader")) }
         assertThrows(Exception::class.java) { RealtimeSelection.read(option + ("model" to "demo&other=x")) }
     }
+    @Test fun 语音确认只允许原密钥版本且不能复用暂停前的选择() {
+        val option = checkNotNull(realtimeOption(row))
+        assertNull(realtimeOption(row - "revision"))
+        for (field in listOf("revision", "editRevision")) {
+            assertThrows(Exception::class.java) { selection(option - field) }
+            assertThrows(Exception::class.java) { selection(option + (field to " ")) }
+        }
+        val pick = selection(option)
+        assertThrows(Exception::class.java) {
+            pick.authorize(profile().put("apiKey", "second-fixture").put("revision", "replacement"))
+        }
+        assertThrows(Exception::class.java) { pick.authorize(profile().put("enabled", false)) }
+        assertThrows(Exception::class.java) { pick.authorize(profile().put("editRevision", "resumed")) }
+        val fresh = checkNotNull(realtimeOption(row + ("editRevision" to "resumed")))
+        selection(fresh).authorize(profile().put("editRevision", "resumed"))
+    }
+
     @Test fun customGatewayRequiresExplicitSecureAccountAndPreservesPath() {
         val details = row + mapOf("baseUrl" to "https://example.org:444/prefix/v1", "provider" to "magpie",
             "noAuth" to true, "hasKey" to false)

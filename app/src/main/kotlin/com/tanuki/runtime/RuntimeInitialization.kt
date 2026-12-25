@@ -1,8 +1,11 @@
 package com.tanuki.runtime
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -11,7 +14,7 @@ internal class RuntimeInitialization(
     scope: CoroutineScope,
     mutation: Mutex,
     background: Boolean,
-    initialize: () -> Unit,
+    initialize: suspend () -> Unit,
     onFailure: (Throwable) -> Unit,
 ) {
     private val completion = CompletableDeferred<Unit>()
@@ -19,11 +22,13 @@ internal class RuntimeInitialization(
     val succeeded: Boolean get() = completion.isCompleted && !completion.isCancelled
 
     init {
+        check(mutation.tryLock()) { "运行环境恢复无法获得独占锁" }
         if (!background) {
-            initialize()
+            // 同步夹具构造完即可使用。磁盘操作仍在 IO 执行，异常按原约定直接抛出。
+            try { runBlocking(Dispatchers.IO) { initialize() } }
+            finally { mutation.unlock() }
             completion.complete(Unit)
         } else {
-            check(mutation.tryLock()) { "运行环境恢复无法获得独占锁" }
             val released = AtomicBoolean(false)
             fun finish(error: Throwable?) {
                 if (!released.compareAndSet(false, true)) return
@@ -34,6 +39,9 @@ internal class RuntimeInitialization(
                 try {
                     initialize()
                     finish(null)
+                } catch (cancelled: CancellationException) {
+                    // 由完成回调解锁，宿主退出不应记成环境损坏。
+                    throw cancelled
                 } catch (error: Throwable) {
                     try { onFailure(error) } finally { finish(error) }
                 }

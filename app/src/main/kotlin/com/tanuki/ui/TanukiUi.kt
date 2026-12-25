@@ -136,6 +136,7 @@ data class TanukiUiCallbacks(
     val retryFailure: (FailureRetry) -> Unit = { command(it.command) },
     val selectSource: (RuntimeComponent, String) -> Unit = { _, _ -> },
     val reinstallDsh: (Release) -> Unit = { },
+    val repairDshProgram: (Release) -> Unit = { },
     val uninstallDsh: (Release?) -> Unit = { },
     val cacheDsh: (Release) -> Unit = { },
     val loadInstalledDsh: suspend () -> InstalledDshInventory = { InstalledDshInventory() },
@@ -545,7 +546,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         ?: model.versions.firstOrNull { it.version == s.dsh }
         ?: model.versions.firstOrNull { it.version == RuntimeManager.DSH }
         ?: model.versions.firstOrNull { it.version == s.candidate } ?: model.versions.firstOrNull()
-    val actionsEnabled = s.tanukiIdle && s.update != UpdateState.RECOVERY_REQUIRED
+    val actionsEnabled = s.tanukiIdle && !s.update.protectsData
     val activeFailure = s.displayFailure()
     val ubuntuFailure = activeFailure?.takeIf { it.componentId == "ubuntu" }
     val nodeFailure = activeFailure?.takeIf { it.componentId == "node" }
@@ -558,7 +559,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
 
     val currentVersion = comps.repairableDsh ?: s.dsh.takeIf { it.matches(DSH_VERSION) }
     val currentRelease = model.versions.firstOrNull { it.version == currentVersion }
-    val dshSwitching = s.update in setOf(UpdateState.STAGING, UpdateState.TESTING, UpdateState.BACKUP, UpdateState.SWITCHING)
+    val dshSwitching = (s.versionActivity ?: s.update) in setOf(UpdateState.STAGING, UpdateState.TESTING, UpdateState.BACKUP, UpdateState.SWITCHING)
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
     if(!guided)Text("运行组件",Modifier.padding(start=16.dp),style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
     Surface(
@@ -642,6 +643,9 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             Caption("解析、校验与安装无法准确估算总量；上方显示耗时和当前进展。")
         }
         DshUpdateStatus(model.dshUpdateCheck, c.checkDshUpdate)
+        if (s.update == UpdateState.RESTORED_PENDING_CHECK) {
+            Caption("数据已恢复。请正常启动 DSH 完成检查，再切换或卸载版本。")
+        }
         if (s.update == UpdateState.AVAILABLE && s.service == ServiceState.RUNNING && s.candidate.isNotBlank()) {
             Caption("DSH ${s.candidate} 已发布。本机停止且没有任务后自动升级。")
             TextButton(onClick = { c.command("STOP") }) { Text("确认任务已完成并停止服务") }
@@ -666,9 +670,12 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         }
         if(comps.repairableDsh != null && !guided) {
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
-                OutlinedButton(onClick={currentRelease?.let(c.reinstallDsh)},
-                    enabled=currentRelease!=null && actionsEnabled && comps.ubuntuInstalled && comps.nodeInstalled,
-                    modifier=Modifier.weight(1f).heightIn(min=48.dp),shape=MaterialTheme.shapes.medium) { Text("重新安装") }
+                val repairOnly = s.update.protectsData
+                OutlinedButton(onClick={currentRelease?.let(if (repairOnly) c.repairDshProgram else c.reinstallDsh)},
+                    enabled=currentRelease!=null && s.tanukiIdle && comps.ubuntuInstalled && comps.nodeInstalled,
+                    modifier=Modifier.weight(1f).heightIn(min=48.dp), shape=MaterialTheme.shapes.medium) {
+                    Text(if (repairOnly) "仅修复同版程序" else "重新安装")
+                }
                 // 当前使用版本禁止卸载；多余版本统一在“已安装版本”中管理。
                 TextButton(onClick={showInstalledDsh=true},enabled=s.tanukiIdle,modifier=Modifier.heightIn(min=48.dp)) { Text("管理版本") }
             }
@@ -723,7 +730,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             OutlinedButton(enabled=selected!=null && s.tanukiIdle && comps.ubuntuInstalled && comps.nodeInstalled,
                 modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),onClick={selected?.let(c.cacheDsh);showVersions=false}) { Text("安装为备用程序") }
             if(selected!=null && selected.version in comps.installedDshVersions && selected.version != s.dsh) {
-                TextButton(enabled=s.tanukiIdle,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),
+                TextButton(enabled=actionsEnabled,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),
                     onClick={c.uninstallDsh(selected);showVersions=false}) { Text("卸载该备用版本") }
             }
             if(selected!=null && selected.version == s.dsh && selected.version in comps.installedDshVersions) {
@@ -734,14 +741,14 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         confirmButton = {
             Row {
                 TextButton(enabled = selected != null && s.tanukiIdle && comps.ubuntuInstalled && comps.nodeInstalled &&
-                    s.update != UpdateState.RECOVERY_REQUIRED,
+                    !s.update.protectsData,
                     onClick = { selected?.let(c.install); showVersions = false }) { Text("安装并使用") }
             }
         },
         dismissButton = { TextButton(onClick = { showVersions = false }) { Text("取消") } })
     if(showInstalledDsh) DshVersionManagerDialog(
         activeVersion = s.dsh,
-        idle = s.tanukiIdle,
+        idle = s.tanukiIdle && !s.update.protectsData,
         inventoryKey = comps.installedDshVersions,
         load = c.loadInstalledDsh,
         onSwitch = c.switchInstalledDsh,
@@ -921,9 +928,9 @@ private fun SettingsPage(
         ActionRow("导出项目", "不含助手的对话与密钥；分享前请检查项目中的敏感文件", enabled = s.tanukiIdle) { c.command("EXPORT") }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         TanukiDetails("应用数据备份") {
-            ActionRow("备份应用数据", "包含配置、账号信息、扩展和对话", enabled = s.tanukiIdle) { c.command("BACKUP") }
-            ActionRow("恢复应用数据", "覆盖备份后的配置和对话，项目文件保持当前内容", enabled = s.tanukiIdle) { c.command("RESTORE") }
-            Caption("应用数据备份只保存在应用内，卸载即丢失；不能代替项目导出。")
+            ActionRow("备份应用数据", "包含本机 Linux 主目录、CLI 安装与登录信息，以及 DSH 私有数据", enabled = s.tanukiIdle) { c.command("BACKUP") }
+            ActionRow("恢复应用数据", "整份替换本机 Linux 私有数据，保留替换前的副本", enabled = s.tanukiIdle) { c.command("RESTORE") }
+            Caption("不含手机独立账号、CLI 对话列表、项目和基础环境。快照仅保存在应用内，卸载即丢失。")
         }
     }
 }

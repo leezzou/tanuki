@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
 import com.tanuki.agents.DeviceTools
+import com.tanuki.storage.DataSnapshots
 import com.tanuki.runtime.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,7 +93,9 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var live = false
     var loading = true
     var running = false
+    private var cliReselect = false
     var error = ""
+        set(value) { field = value; cliReselect = false }
     var draft = ""
     var lastUsed = 0L
     // 仅在无消息、未命名的归档中显示草稿第一行，用于在侧栏区分同名助手。
@@ -335,7 +338,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     // 旧连接取消和管道退出是异步的，不能把旧连接的清理结果写到刚刚恢复的会话里。
     fun finishConnection(
         owner: Job, failure: String?, remote: Boolean = false, browserInterrupted: Boolean = false,
-        onDisconnected: () -> Unit = {}
+        reselect: Boolean = false, onDisconnected: () -> Unit = {}
     ): Boolean {
         if (job !== owner) return false
         val connected = live
@@ -355,6 +358,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             else if (connected && !remote && browserInterrupted) CliSession.interruptedPage(program)
             else if (connected) "进程已断开，可点按继续对话"
             else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
+        cliReselect = reselect && !remote && !connected && !owner.isCancelled
         live = false
         if (connected) onDisconnected()
         return true
@@ -377,7 +381,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "draft" to if (staged?.composerEdit == edit) "" else draft,
             "edit" to edit, "stream" to stream.toString(),
             "history" to if (staged == null) history.toList() else history + staged.row,
-            "approval" to "", "error" to error, "trustMarker" to trustMarker
+            "approval" to "", "error" to error, "trustMarker" to trustMarker, "cliReselect" to cliReselect
         )
     }
 }
@@ -461,9 +465,9 @@ internal class AgentPool(
     }
 
     fun addMember(program: AgentProgram, choice: AgentModelChoice? = null, confirmed: CliSelection? = null,
-                  customRevision: String? = null) {
+                  customRevision: String? = null, permission: DshStartPermission? = null) {
         check(sameHost() && !rounds.active)
-        start(program, selectNew = false, choice = choice, confirmed = confirmed, customRevision = customRevision)
+        start(program, selectNew = false, choice = choice, confirmed = confirmed, customRevision = customRevision, permission = permission)
     }
 
     // 即使从 A 切到 B 再回到 A，也要重新预览，不能带回旧页面的导入票据。
@@ -499,7 +503,7 @@ internal class AgentPool(
         }
     }
 
-    val accounts = AccountProfiles(store.vault)
+    val accounts = if (remote) AccountProfiles(store.vault) else AccountProfiles(store.vault, runtime.paths)
     private val archive = AgentArchive(store.names, store.vault, if (remote) runtime.state.value.remote.let {
         "ssh:${it.agentScope}:${it.fingerprint}"
     } else "phone")
@@ -641,9 +645,11 @@ internal class AgentPool(
     }
 
     private val projectReview = ProjectReviewGate()
+    private val startReview = CliStartReview()
 
     fun select(id: String?) {
         if (current?.id != id) {
+            startReview.invalidate()
             customWindow++
             current?.models?.leave()
             projectReview.invalidate()
@@ -652,30 +658,45 @@ internal class AgentPool(
         changed()
     }
 
-    suspend fun startIndependent(source: AgentThread) {
+    suspend fun startIndependent(source: AgentThread, review: String? = null) {
         check(current === source && sameHost())
         val customIdentity = source.customIdentity
-        if (remote) return start(source.program, customIdentity = customIdentity)
+        if (remote) {
+            if (review != null) throw CliSelectionChanged()
+            return start(source.program, customIdentity = customIdentity)
+        }
         val window = customWindow
         val previous = source.models.pinned
         val route = source.route
-        val selected = try {
-            withContext(agentStorageIo) { accounts.independentSelection(source.program, previous, route) }
+        val ticket = source.models.ticket
+        val (selected, target) = try {
+            withContext(agentStorageIo) {
+                val selection = accounts.independentSelection(source.program, previous, route)
+                selection to accounts.conversationRoute(source.program, selection)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             throw CliSelectionChanged()
         }
         if (current !== source || window != customWindow || !sameHost() || source.route != route ||
-            source.customIdentity != customIdentity || previous !== source.models.pinned) throw CliSelectionChanged()
-        // 已知渠道仅核对原选择和授权，不再查询或修改默认项。未绑定时则必须确认直到连接仍未被绑定。
-        if (selected.pick != null) startPinned(source.program, selected, customIdentity = customIdentity)
+            source.customIdentity != customIdentity || previous !== source.models.pinned ||
+            source.models.ticket != ticket) throw CliSelectionChanged()
+        val generation = if (target.binding?.needsLocalDsh == true) {
+            val engine = runtime.boundDshState()
+            if (!engine.usable && !engine.canStart) throw CliServiceUnavailable()
+            engine.generation.takeUnless { engine.usable }
+        } else null
+        val permission = startReview.authorize(NewCliRoute(source.id, scopeId, ticket, source.program,
+            previous?.pick, selected.pick, target.label, generation), review)
+        // 确认只针对本次选择，不能写回默认项或传给稍后重连的进程。
+        if (selected.pick != null) startPinned(source.program, selected, customIdentity = customIdentity, permission = permission)
         else start(source.program, confirmed = selected, customIdentity = customIdentity)
     }
 
     fun start(program: AgentProgram, initialDraft: String = "", selectNew: Boolean = true,
               choice: AgentModelChoice? = null, confirmed: CliSelection? = null,
-              customRevision: String? = null, customIdentity: String? = null) {
+              customRevision: String? = null, customIdentity: String? = null, permission: DshStartPermission? = null) {
         check(sameHost())
         check(if (remote) choice == null && confirmed == null else (choice != null) xor (confirmed != null))
         check(!relayOnly)
@@ -690,7 +711,7 @@ internal class AgentPool(
             if (selected != null) pinSelection(selected, fromPicker = choice != null)
         }
         all[thread.id] = thread
-        connect(thread, selectNew)
+        connect(thread, selectNew, permission)
     }
 
     /** 提交须回传本次审阅编号，不接收路径、版本或替换文本。停止本对话的空闲进程后才能申请独占提交。 */
@@ -757,7 +778,7 @@ internal class AgentPool(
         connect(child)
     }
 
-    fun connect(thread: AgentThread, selectNew: Boolean = true) {
+    fun connect(thread: AgentThread, selectNew: Boolean = true, permission: DshStartPermission? = null) {
         check(!relayOnly)
         val program = thread.program
         check(all[thread.id] === thread && !thread.live && thread.job?.isActive != true && setup.active != program)
@@ -777,9 +798,11 @@ internal class AgentPool(
         val closing = thread.job
         val customRevision = thread.customRevision
         val customIdentity = thread.customIdentity
+        val workspace = if (remote) null else runtime.backends.workspaceGeneration.value
         val next = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val owner = coroutineContext.job
             var failure: String? = null
+            var reselect = false
             var reserved: AgentPipe? = null
             var browserInterrupted = false
             try {
@@ -816,6 +839,9 @@ internal class AgentPool(
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (_: LegacyDshChanged) {
+                        reselect = true
+                        throw CliSession.Failure("本机 DSH 的登录可能已变化，原对话仅供查看。请重新选择助手和模型")
                     } catch (_: Exception) {
                         throw CliSession.Failure("渠道已变更、暂停或不再可用，请重新选择助手和模型")
                     }
@@ -826,15 +852,19 @@ internal class AgentPool(
                         val fixed = pinned ?: confirmed ?: choice?.let(CliSelection::launched)
                         val (binding, settings, guard) = accounts.directConnection(program,fixed)
                         val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
-                        Triple(cliRoute(binding, settings, login),settings,guard)
+                        val currentLogin = if (settings.optString("baseUrl").isEmpty())
+                            DataSnapshots.cliSessionLogin(runtime.paths, login.orEmpty()) else login
+                        Triple(cliRoute(binding, settings, currentLogin),settings,guard)
                     }
                 }
                 if (previous.isNotEmpty() && previous != route) {
+                    // 旧归档没有固定模型时仍须核对原路由。个人登录、SSH 和临时断连保持原重试入口。
+                    reselect = previous.startsWith("managed|") && channel?.needsLocalDsh == true
                     failure = "登录或渠道已变更，历史仅供查看。请新建对话"
                     return@launch
                 }
-                if (channel != null && !channel.ensureEngine(runtime)) {
-                    failure = "账号渠道需要本机 DSH，请启动正常模式后重试"
+                if (channel != null && !channel.ensureEngine(runtime, permission)) {
+                    failure = if (channel.needsLocalDsh) DSH_SIGN_IN_NEEDED else "当前主机已变化，请重新选择助手"
                     return@launch
                 }
                 val effort = channel != null && program == AgentProgram.CODEX && withContext(agentStorageIo) {
@@ -860,6 +890,9 @@ internal class AgentPool(
                 (reserved ?: runtime.openProgram(program, connectionId)).use { pipe ->
                     reserved = null
                     ensureActive()
+                    // 读取登录代次与拿到进程租约之间可能已完成快照恢复。此时不能把历史发给替换后的主目录。
+                    if (workspace != null && runtime.backends.workspaceGeneration.value != workspace)
+                        throw CliSession.Failure("本机环境已变化，请重新打开对话")
                     val authorize: (suspend () -> JSONObject)? = channel?.takeUnless { it.direct }?.let { source ->
                         suspend {
                             if (program == AgentProgram.ANTIGRAVITY) recheckAgyIfNeeded()
@@ -918,7 +951,7 @@ internal class AgentPool(
             } finally {
                 runCatching { reserved?.close() }
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    val finished = thread.finishConnection(owner, failure, remote, browserInterrupted) {
+                    val finished = thread.finishConnection(owner, failure, remote, browserInterrupted, reselect) {
                         // 仅原连接仍在使用时收尾。重新打开后须重新审阅，不恢复旧连接的确认权限。
                         if (current === thread) projectReview.invalidate()
                         save(thread)
@@ -935,7 +968,7 @@ internal class AgentPool(
     }
 
     private fun startPinned(program: AgentProgram, selection: CliSelection, draft: String = "", closing: Job? = null,
-                            customIdentity: String? = null) {
+                            customIdentity: String? = null, permission: DshStartPermission? = null) {
         check(!remote && sameHost() && setup.active != program)
         check(all.values.count { it.live || it.loading } < 5)
         val next = AgentThread(program).also {
@@ -946,7 +979,7 @@ internal class AgentPool(
             it.job = closing
         }
         all[next.id] = next
-        connect(next)
+        connect(next, permission = permission)
     }
 
     fun chooseModel(id: String, ticket: String, selection: CliSelection, keep: Boolean) {
@@ -984,6 +1017,7 @@ internal class AgentPool(
                     source.loading || setup.active == source.program || rounds.active || projectReview.busy ->
                     "会话已变化，未切换模型"
                 target == null -> "渠道或授权已变更，请重新选择模型"
+                target.binding?.needsLocalDsh == true && !runtime.boundDshState().usable -> DSH_SIGN_IN_NEEDED
                 request.keep && (original == null || target.binding?.copy(model = original.model) != original) ->
                     "当前渠道已变化，请重新选择模型"
                 source.program == AgentProgram.ANTIGRAVITY && request.selection.pick != null && !managedAntigravityReady ->
@@ -1155,6 +1189,7 @@ internal class AgentPool(
         changed()
     }
     override fun close() {
+        startReview.invalidate()
         projectReview.invalidate()
         if (!remote) all.keys.forEach { runtime.extensions.projectTools.revoke(it) }
         // 在旧连接的异步清理之前截取最后可见文本，避免随后覆盖已重开的同一会话。

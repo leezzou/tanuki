@@ -33,6 +33,8 @@ import com.journeyapps.barcodescanner.CameraPreview
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
 import com.tanuki.runtime.ComputerTarget
 import com.tanuki.runtime.RemoteWizardValidation
+import com.tanuki.ui.ComputerPreparation
+import com.tanuki.ui.TanukiResponsiveActionRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,8 +104,35 @@ private fun SecureComputerSheet(
     }
 }
 
+private enum class ScanStep { PREPARE, SCAN, HELP }
+
 @Composable
-internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode: (ComputerCode) -> Unit) {
+internal fun ComputerScanner(
+    startGuide: Boolean = false, onCancel: () -> Unit, onAddress: () -> Unit, onCode: (ComputerCode) -> Unit
+) {
+    var step by remember { mutableStateOf(if (startGuide) ScanStep.PREPARE else ScanStep.SCAN) }
+    // 帮助和相机不叠放。离开扫码页即注销识别回调、销毁预览并清空本次输入。
+    if (step != ScanStep.SCAN) {
+        val source = step
+        val scanning = source == ScanStep.HELP
+        SecureComputerSheet(
+            if (scanning) "二维码在哪？" else "电脑怎么准备？",
+            close = {
+                if (step == source) {
+                    if (scanning) step = ScanStep.SCAN else onCancel()
+                }
+            },
+            closeLabel = if (scanning) "返回扫码" else "取消"
+        ) {
+            ComputerPreparation(
+                onAddress = { if (step == source) onAddress() },
+                onScan = { if (step == source) step = ScanStep.SCAN },
+                fromScanner = scanning
+            )
+        }
+        return
+    }
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -113,13 +142,12 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
     var permitted by remember { mutableStateOf(context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var reading by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf(false) }
-    var help by remember { mutableStateOf(false) }
     var pasted by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var closed by remember { mutableStateOf(false) }
     DisposableEffect(Unit) { onDispose { closed = true; pasted = "" } }
     fun accept(text: String, typed: Boolean = false) {
-        if (closed) return
+        if (closed || step != ScanStep.SCAN) return
         try {
             currentCode(if (typed) readPastedComputerCode(text) else readComputerCode(text))
             closed = true
@@ -127,10 +155,12 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
         catch (_: Exception) { error = "配对码无效，请刷新后重新扫码" }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (closed || step != ScanStep.SCAN) return@rememberLauncherForActivityResult
         permitted = granted
         if (!granted) error = "未获得相机权限，可从图片识别或粘贴链接"
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (closed || !reading || step != ScanStep.SCAN) return@rememberLauncherForActivityResult
         if (uri == null) { reading = false; return@rememberLauncherForActivityResult }
         scope.launch {
             try {
@@ -146,22 +176,18 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
         }
     }
     SecureComputerSheet("扫码连接电脑", close = { closed = true; onCancel() }) {
-        Text("电脑已开 SSH？可以直接粘贴登录地址。", style = MaterialTheme.typography.bodyMedium)
-        Text("DSH Go 电脑版请打开「设备 → 连接手机」。", style = MaterialTheme.typography.bodyMedium)
-        TextButton(onClick = { help = !help }) {
-            Text(if (help) "收起说明" else "电脑上怎么生成二维码？")
-        }
-        if (help) {
-            Text("电脑开启 SSH 并安装 Node.js 后，从豆芽发布页下载 douya-ssh.mjs，进入下载目录运行",
-                style = MaterialTheme.typography.bodyMedium)
-            Text("node douya-ssh.mjs", fontFamily = FontFamily.Monospace)
-            Text("手机和电脑连接同一 Wi-Fi。", style = MaterialTheme.typography.bodySmall)
-            androidx.compose.foundation.text.selection.SelectionContainer {
-                Text("github.com/leezzou/tanuki/releases", style = MaterialTheme.typography.bodySmall)
-            }
-            Text("也支持 DSH Remote 和自建中继。", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = { closed = true; onAddress() }, enabled = !closed && !reading) {
-                Text("直接输入电脑地址")
+        if (!manual && !reading) {
+            Text("DSH Go 电脑版请打开「设备 → 连接手机」。", style = MaterialTheme.typography.bodyMedium)
+            TanukiResponsiveActionRow {
+                TextButton(onClick = {
+                    if (!closed && !manual && !reading) step = ScanStep.HELP
+                }) { Text("二维码在哪？") }
+                TextButton(onClick = {
+                    if (!closed && !reading && step == ScanStep.SCAN) {
+                        closed = true
+                        onAddress()
+                    }
+                }) { Text("直接输入电脑地址") }
             }
         }
         if (manual) {
@@ -179,6 +205,8 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
             Text("正在识别配对码")
         } else if (camera && permitted && state == Lifecycle.State.RESUMED && error == null) {
             // 每个可见代次只接收一帧。页面退出或转入后台即停止解码并释放摄像头。
+            fun visible() = step == ScanStep.SCAN && !closed && !reading && !manual && error == null &&
+                lifecycle.currentState == Lifecycle.State.RESUMED
             AndroidView(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).aspectRatio(1f),
                 factory = { owner ->
@@ -194,15 +222,14 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
                             override fun previewStopped() = Unit
                             override fun cameraClosed() = Unit
                             override fun cameraError(cause: Exception) {
-                                if (isAttachedToWindow && !closed && !reading && !manual)
+                                if (isAttachedToWindow && visible())
                                     error = "相机暂不可用，请从图片识别或重新扫码"
                             }
                         })
                         decodeSingle { result ->
-                            if (isAttachedToWindow && !closed && !reading && !manual && error == null &&
-                                lifecycle.currentState == Lifecycle.State.RESUMED) accept(result.text)
+                            if (isAttachedToWindow && visible()) accept(result.text)
                         }
-                        post { if (isAttachedToWindow && !closed && !reading && !manual) resume() }
+                        post { if (isAttachedToWindow && visible()) resume() }
                     }
                 },
                 onRelease = { it.stopDecoding(); it.pause() }
@@ -211,6 +238,7 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
             Text("当前设备没有相机，可从图片识别。")
         } else if (!permitted) {
             Button(onClick = {
+                if (closed || reading || manual || step != ScanStep.SCAN) return@Button
                 error = null
                 try { permission.launch(Manifest.permission.CAMERA) }
                 catch (_: Exception) { error = "相机不可用，请从图片识别" }
@@ -223,6 +251,7 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
             }
         }
         OutlinedButton(onClick = {
+            if (closed || reading || step != ScanStep.SCAN) return@OutlinedButton
             error = null
             manual = false
             pasted = ""
@@ -230,7 +259,12 @@ internal fun ComputerScanner(onCancel: () -> Unit, onAddress: () -> Unit, onCode
             try { picker.launch("image/*") }
             catch (_: Exception) { reading = false; error = "无法打开图片选择器" }
         }, enabled = !reading, modifier = Modifier.fillMaxWidth()) { Text("从图片识别") }
-        TextButton(onClick = { pasted = ""; manual = !manual; error = null }, enabled = !reading) {
+        TextButton(onClick = {
+            if (closed || reading || step != ScanStep.SCAN) return@TextButton
+            pasted = ""
+            manual = !manual
+            error = null
+        }, enabled = !reading) {
             Text(if (manual) "返回扫码" else "粘贴配对链接")
         }
     }

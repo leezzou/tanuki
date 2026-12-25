@@ -47,6 +47,67 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final empty in [false, true]) {
+    testWidgets('归档授权变化时只打开助手选择页，保留草稿和${empty ? '空历史' : '原对话'}', (
+      tester,
+    ) async {
+      await mount(tester);
+      chat.apply({
+        'cli': true,
+        'agentScope': 'phone',
+        'agentReady': true,
+        'program': 'CODEX',
+        'live': false,
+        'loading': false,
+        'error': '本机登录已变化',
+        'cliReselect': true,
+        if (empty) 'history': <Wire>[],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('继续对话'), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      if (!empty) expect(find.textContaining(answer), findsWidgets);
+      calls.clear();
+      await tester.tap(find.text('重新选择助手'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择 Agent'), findsWidgets);
+      expect(calls.map((entry) => entry.$1), isNot(contains('refresh')));
+      expect(calls.map((entry) => entry.$1), isNot(contains('agent')));
+      expect(calls.map((entry) => entry.$1), isNot(contains('send')));
+      expect(chat.input.text, '我自己的问题');
+      expect(chat.text('id'), 'one');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('换主机后忽略旧重选按钮，SSH 仍可继续原会话', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'cli': true,
+      'agentScope': 'phone',
+      'agentReady': true,
+      'live': false,
+      'error': '登录已变化',
+      'cliReselect': true,
+    });
+    await tester.pumpAndSettle();
+    final action = tester
+        .widget<TextButton>(find.widgetWithText(TextButton, '重新选择助手'))
+        .onPressed!;
+    calls.clear();
+    chat.apply({'agentScope': 'another'});
+    action();
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(calls, isEmpty);
+    chat.apply({'remote': true, 'sshOnly': true});
+    await tester.pumpAndSettle();
+    expect(find.text('重新选择助手'), findsNothing);
+    await tester.tap(find.text('继续对话'));
+    await tester.pumpAndSettle();
+    expect(calls.map((e) => e.$1), ['refresh']);
+  });
+
   testWidgets('引用保留原有文字和选区，撤销恢复草稿，不会发送', (tester) async {
     await mount(tester);
     chat.input.selection = const TextSelection(baseOffset: 1, extentOffset: 3);

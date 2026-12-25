@@ -54,10 +54,14 @@ internal class RealtimeRunner(
             check(outbound.trySend(stamp to event.toString()).isSuccess)
         }
         val opened = CompletableDeferred<Unit>()
+        // 撤权时即使 TLS 握手或收发阻塞，也由独立协程先断开本次连接。
+        val transport = streamTransport(link::close)
         val reader = network {
             ensureActive()
             check(permitted())
             link.open(credentials)
+            ensureActive()
+            check(permitted())
             opened.complete(Unit)
             while (isActive) {
                 val text = link.receive()
@@ -89,6 +93,8 @@ internal class RealtimeRunner(
             ensureActive()
             check(permitted())
             device.start()
+            ensureActive()
+            check(permitted())
             device.listen(true)
             val block = ByteArray(REALTIME_FRAME)
             var offset = 0
@@ -140,8 +146,8 @@ internal class RealtimeRunner(
             generation.incrementAndGet()
             outbound.cancel()
             inbound.cancel()
+            transport.close()
             runCatching { device.close() }
-            runCatching { link.close() }
         }
     }
 }

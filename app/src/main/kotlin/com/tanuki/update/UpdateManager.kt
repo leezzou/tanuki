@@ -2,6 +2,7 @@ package com.tanuki.update
 
 import com.tanuki.runtime.*
 import com.tanuki.storage.DataSnapshots
+import com.tanuki.storage.SnapshotFormat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -17,14 +18,24 @@ data class Release(val version: String, val integrity: String, val source: Strin
 /** 获得独占租约后才进入恢复。旧监护者或离线复核占用时保留原状态及全部文件。 */
 internal suspend fun restorePrivateSnapshot(paths: Paths, changes: RuntimeChanges, state: MutableStateFlow<Snapshot>) {
     changes.withDataFiles {
+        val before = state.value
         state.update { it.copy(update = UpdateState.RESTORING, failedOperation = null) }
         try {
-            DataSnapshots.restore(paths)
+            val version = DataSnapshots.restore(paths)
             changes.invalidateWorkspace()
-            state.update { it.copy(dsh = paths.metadata().getString("dsh"),
-                update = UpdateState.RESTORED_PENDING_CHECK, error = "", failure = null) }
+            state.update {
+                if (version == null) it.copy(update = before.update, stage = "本机私有数据已恢复", error = "", failure = null)
+                else it.copy(dsh = version, update = UpdateState.RESTORED_PENDING_CHECK, error = "", failure = null)
+            }
         } catch (error: Throwable) {
-            state.update { it.copy(update = UpdateState.RECOVERY_REQUIRED) }
+            // 未进入切换的错误不把已有 CLI、终端锁死。日志缺损或准备记录仍在时不猜测目录归属。
+            val safe = DataSnapshots.canResumeAfterRejectedRestore(paths)
+            if (!safe) changes.invalidateWorkspace()
+            state.update { it.copy(
+                update = if (safe || before.update == UpdateState.RESTORED_PENDING_CHECK) before.update
+                    else UpdateState.RECOVERY_REQUIRED,
+                failedOperation = before.failedOperation
+            ) }
             throw error
         }
     }
@@ -45,7 +56,7 @@ class UpdateManager(
     fun cancel() { job?.cancel() }
     private fun keepForeground():Boolean = try {
         manager.context.startForegroundService(android.content.Intent(manager.context,RuntimeService::class.java).setAction("KEEPALIVE"));true
-    }catch(t:Throwable){manager.fail(t);manager.state.update { it.copy(update=UpdateState.FAILED) };false}
+    }catch(t:Throwable){manager.fail(t);manager.state.update { it.versionStep(UpdateState.FAILED) };false}
     suspend fun awaitIdle() { job?.join() }
     /** 前台查询不抢启动锁。已有会话继续使用原引擎，服务停止并释放环境后才会切换。 */
     @Synchronized fun onForeground() {
@@ -175,7 +186,19 @@ class UpdateManager(
         }
     }
 
-    @Synchronized fun check() {
+    fun check() = checkVersions { registry() }
+
+    private fun registry(): JSONObject {
+        val connection = URL("https://registry.npmjs.org/@deepseek-ai%2Fdsh").openConnection() as HttpURLConnection
+        connection.connectTimeout = 20000; connection.readTimeout = 20000; connection.instanceFollowRedirects = false
+        return try {
+            check(connection.responseCode == 200) { "官方版本检查 HTTP ${connection.responseCode}" }
+            val bytes = connection.inputStream.use { it.readBytesLimited(8 * 1024 * 1024) }
+            JSONObject(bytes.toString(Charsets.UTF_8))
+        } finally { connection.disconnect() }
+    }
+
+    @Synchronized internal fun checkVersions(fetch: suspend () -> JSONObject) {
         if (job?.isActive == true) return
         job = manager.scope.launch {
             if (!manager.awaitInitialized()) return@launch
@@ -184,15 +207,9 @@ class UpdateManager(
             manager.versionGate.withLock {
                 val startedAt = System.currentTimeMillis()
                 val retryId = manager.beginOperationRetry(::check)
-                manager.state.update { it.copy(update = UpdateState.CHECKING, stage = "获取官方 DSH 版本列表", error = "", failure = null, download = null, bytes = 0, total = -1, phasePercent = null) }
+                manager.state.update { it.versionStep(UpdateState.CHECKING).copy(stage = "获取官方 DSH 版本列表", error = "", failure = null, download = null, bytes = 0, total = -1, phasePercent = null) }
                 try {
-                    val connection = URL("https://registry.npmjs.org/@deepseek-ai%2Fdsh").openConnection() as HttpURLConnection
-                    connection.connectTimeout = 20000; connection.readTimeout = 20000; connection.instanceFollowRedirects = false
-                    val metadata = try {
-                        check(connection.responseCode == 200) { "官方版本检查 HTTP ${connection.responseCode}" }
-                        val bytes = connection.inputStream.use { it.readBytesLimited(8 * 1024 * 1024) }
-                        JSONObject(bytes.toString(Charsets.UTF_8))
-                    } finally { connection.disconnect() }
+                    val metadata = fetch()
                     val versions = metadata.getJSONObject("versions")
                     val ordered = versions.keys().asSequence().filter { it.matches(DshVersions.VERSION) }
                         .sortedWith { a,b -> VersionOrder.compare(b,a) }.toList()
@@ -210,16 +227,17 @@ class UpdateManager(
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Throwable) { }
                     manager.paths.atomic("releases.json", metadata.toString())
-                    manager.state.update { it.copy(candidate = candidate, stage = "官方版本列表已更新", update = if (candidate == it.dsh) UpdateState.CURRENT else UpdateState.AVAILABLE) }
+                    manager.state.update { it.versionStep(if (candidate == it.dsh) UpdateState.CURRENT else UpdateState.AVAILABLE)
+                        .copy(candidate = candidate, stage = "官方版本列表已更新") }
                     manager.event("官方 npm 版本检查完成：$candidate")
                     manager.completeOperationRetry(retryId)
                 } catch (cancelled: CancellationException) {
-                    manager.state.update { it.copy(update = UpdateState.UNCHECKED, stage = "版本检查已取消，可重新获取") }
+                    manager.state.update { it.versionStep(UpdateState.UNCHECKED).copy(stage = "版本检查已取消，可重新获取") }
                     manager.recordOperationFailure(retryId, cancelled = true)
                     throw cancelled
                 } catch (t: Throwable) {
                     manager.fail(t, "dsh-check")
-                    manager.state.update { it.copy(update = UpdateState.CHECK_FAILED, stage = "官方版本获取失败，可重试") }
+                    manager.state.update { it.versionStep(UpdateState.CHECK_FAILED).copy(stage = "官方版本获取失败，可重试") }
                     manager.recordOperationFailure(retryId)
                 }
             }
@@ -233,11 +251,39 @@ class UpdateManager(
         require(URL(source).protocol=="https" && URL(source).host=="registry.npmjs.org")
         return Release(version,dist.getString("integrity"),source,item.optJSONObject("engines")?.optString("node") ?: "未声明","官方 npm 发行版",false)
     }
+    private fun requireFirstInstall() {
+        val paths = manager.paths
+        check(SnapshotFormat.stateText(paths.state, "installed.json") == null &&
+            SnapshotFormat.directory(paths.data) && SnapshotFormat.directory(paths.dshData) &&
+            paths.dshData.list()?.isEmpty() == true) { "现有会话缺少版本信息，已保留数据；请恢复匹配元数据" }
+    }
+
+    private fun pendingSwitch(): String {
+        val paths = manager.paths
+        check(DataSnapshots.restorePhase(paths) in setOf(null, "verified")) { "请先完成中断的数据恢复" }
+        val journal = checkNotNull(SnapshotFormat.stateJson(paths.state, "update-transaction")) { "没有中断的更新事务" }
+        check(journal.opt("phase") == "switching") { "此事务不在切换阶段，可重新选择版本" }
+        val version = checkNotNull(SnapshotFormat.stateJson(paths.state, "installed.json")?.let(SnapshotFormat::version))
+        check(version == journal.opt("candidate")) { "当前版本尚未切换，请恢复匹配快照或重试安装" }
+        return version
+    }
+
+    private fun finishVerifiedSwitch(version: String) {
+        val state = manager.state.value
+        check(state.service == ServiceState.RUNNING && state.webHealthy &&
+            manager.failurePolicy.canVerifyRestoredData(state.recovery.mode) && version == pendingSwitch()) {
+            "请正常启动当前版本，完成数据检查"
+        }
+        manager.paths.deleteState("update-transaction")
+        check(SnapshotFormat.stateText(manager.paths.state, "update-transaction") == null)
+    }
+
     @Synchronized fun install(release: Release, reinstall: Boolean = false) {
         val expectedGeneration = manager.startRequestGeneration()
-        if (job?.isActive == true || !keepForeground()) return
+        if (job?.isActive == true || manager.state.value.update.protectsData || !keepForeground()) return
         job = manager.scope.launch {
             if (!manager.awaitInitialized()) return@launch
+            var staging: String? = null
             val retryId = manager.beginOperationRetry { install(release, reinstall) }
             try {
                 manager.mutation.withLock {
@@ -245,8 +291,12 @@ class UpdateManager(
                         manager.completeOperationRetry(retryId)
                         return@launch
                     }
+                    // 先于下载和写日志复核，排队时可能刚刚完成恢复。拒绝不接管其他事务。
+                    if (!manager.canActivateDsh()) {
+                        manager.completeOperationRetry(retryId)
+                        return@launch
+                    }
                     check(manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING) && !manager.hasLiveChild) { "请确认停止服务后再安装，可能中断任务" }
-                    check(manager.state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先处理上次更新恢复" }
                     manager.backends.requireIdle()
                     manager.components.refresh(false)
                     check(manager.components.baseReady()) { "请先安装 Ubuntu 和 Node.js" }
@@ -256,7 +306,7 @@ class UpdateManager(
                     val previous=old.optString("dsh")
                     if(hasMetadata) {
                         check(VersionOrder.compare(release.version,previous)>=0) { "现有数据由 DSH $previous 使用过；安装旧版前需恢复该版本的匹配数据快照" }
-                    } else check(manager.paths.dshData.listFiles().orEmpty().isEmpty()) { "现有会话缺少版本信息，已保留数据；请恢复匹配元数据" }
+                    } else requireFirstInstall()
                     if (reinstall) {
                         check(DshVersions.reinstallVersion(manager.paths.engines,old) == release.version) {
                             "无法核对当前 DSH 或目录已变化，请检查版本和环境"
@@ -264,7 +314,9 @@ class UpdateManager(
                         check(releases.value.any { it.version == release.version && it.source == release.source &&
                             it.integrity == release.integrity && it.node == release.node }) { "请重新获取官方版本，再确认修复" }
                     }
-                    manager.paths.atomic("update-transaction", JSONObject().put("candidate", release.version).put("phase", "staging").toString())
+                    val prepared = JSONObject().put("candidate", release.version).put("phase", "staging").toString()
+                    DataSnapshots.commit(manager.paths, "update-transaction", prepared)
+                    staging = prepared
                     manager.state.update { it.copy(update = UpdateState.STAGING,stage="准备 DSH ${release.version}",error="",failure=null,download=null,bytes=0,total=-1) }
                     manager.components.ensureDshNode(release.node)
                     manager.ensurePnpm()
@@ -283,41 +335,73 @@ class UpdateManager(
                             DataSnapshots.create(manager.paths)
                         } else null
                         val journal=JSONObject().put("candidate",release.version).put("phase","switching")
-                        snapshot?.let { journal.put("snapshot",it.name) }
-                        manager.paths.atomic("update-transaction",journal.toString())
+                        if (snapshot != null) journal.put("snapshot", snapshot.name)
+                        else {
+                            requireFirstInstall()
+                            journal.put("firstInstall", true)
+                        }
+                        DataSnapshots.commit(manager.paths, "update-transaction", journal.toString())
                         manager.state.update { it.copy(update = UpdateState.SWITCHING, stage = "切换到 DSH ${release.version}", phasePercent = null, download = null, bytes = 0, total = -1) }
                         val metadata=old.put("ready",true).put("ubuntu",manager.components.installedUbuntuVersion()).put("node",manager.components.installedNodeVersion()).put("dsh",release.version)
-                        manager.paths.atomic("installed.json",metadata.toString())
+                        DataSnapshots.commit(manager.paths, "installed.json", metadata.toString())
                     }
                     manager.components.refresh()
                 }
                 manager.start(expectedGeneration = expectedGeneration)
                 withTimeout(200000) { while (manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.FAILED, ServiceState.INTERRUPTED)) delay(250) }
                 check(manager.state.value.service == ServiceState.RUNNING) { "新版本使用正式数据启动失败；请恢复匹配快照" }
-                File(manager.paths.state, "update-transaction").delete()
+                finishVerifiedSwitch(release.version)
                 manager.state.update { it.copy(update = UpdateState.SUCCESS,stage="DSH ${release.version} 安装与本机启动检查完成",error="",failure=null) }
                 manager.event("DSH 已安装，本机服务检查通过")
                 manager.completeOperationRetry(retryId)
             } catch (t: Throwable) {
+                // 只有本次确实提交的 staging 才可清除。switching、损坏或未知日志必须保留。
+                val safe = runCatching {
+                    val journal = SnapshotFormat.stateText(manager.paths.state, "update-transaction")
+                    if (journal != null) {
+                        check(journal == staging)
+                        manager.paths.deleteState("update-transaction")
+                        check(SnapshotFormat.stateText(manager.paths.state, "update-transaction") == null)
+                    }
+                    DataSnapshots.canResumeAfterRejectedRestore(manager.paths)
+                }.getOrDefault(false)
+                manager.state.update {
+                    if (it.update.protectsData) it
+                    else it.copy(update = if (safe) UpdateState.FAILED else UpdateState.RECOVERY_REQUIRED)
+                }
                 manager.fail(t)
-                manager.components.refresh()
-                val journal = manager.paths.read("update-transaction")
-                val switched = journal?.let { runCatching { JSONObject(it).optString("phase") == "switching" }.getOrDefault(true) } ?: false
-                manager.state.update { it.copy(update = if (switched) UpdateState.RECOVERY_REQUIRED else UpdateState.FAILED) }
-                if (!switched) {
-                    File(manager.paths.state, "update-transaction").delete()
-                    manager.recordOperationFailure(retryId, cancelled = t is CancellationException)
-                } else manager.completeOperationRetry(retryId)
+                runCatching { manager.components.refresh() }
+                if (safe) manager.recordOperationFailure(retryId, cancelled = t is CancellationException)
+                else manager.completeOperationRetry(retryId)
             }
         }
     }
-    /** Install a program without opening current userdata; also makes old snapshot engines available. */
-    @Synchronized fun stage(release: Release) {
+    /** 私有目录和更新、恢复日志保持原样。修复只允许使用本人确认过的同版本官方程序。 */
+    fun stage(release: Release) = prepareProgram(release, repair = false)
+    fun repairProgram(release: Release) = prepareProgram(release, repair = true)
+
+    private fun mayReplaceProgram(release: Release, repair: Boolean): Boolean {
+        val paths = manager.paths
+        if (repair) {
+            check(manager.state.value.update.protectsData &&
+                release.version == DshVersions.reinstallVersion(paths.engines, paths.metadata())) {
+                "恢复状态或目标版本已变化，请重新确认"
+            }
+        } else {
+            val target = File(paths.engines, release.version)
+            if (DshVersions.isInstalled(paths.engines, release.version) ||
+                !SnapshotFormat.directory(target) || !SnapshotFormat.regular(File(target, ".installed"))) return false
+        }
+        check(releases.value.any { it.version == release.version && it.source == release.source &&
+            it.integrity == release.integrity && it.node == release.node }) { "请重新获取官方版本，再确认修复" }
+        return true
+    }
+
+    @Synchronized private fun prepareProgram(release: Release, repair: Boolean) {
         if(job?.isActive==true || !keepForeground())return
-        val previousUpdate=manager.state.value.update
         job=manager.scope.launch {
             if (!manager.awaitInitialized()) return@launch
-            val retryId = manager.beginOperationRetry { stage(release) }
+            val retryId = manager.beginOperationRetry { prepareProgram(release, repair) }
             try {
                 manager.mutation.withLock {
                     if (manager.rejectLocalAgentMutation()) {
@@ -329,20 +413,27 @@ class UpdateManager(
                     manager.components.refresh(false)
                     check(manager.components.baseReady()) { "请先安装 Ubuntu 和 Node.js" }
                     manager.components.checkNodeRange(release.node)
-                    manager.state.update { it.copy(update=UpdateState.STAGING,stage="安装 DSH ${release.version} 备用程序",error="",failure=null,download=null,bytes=0,total=-1) }
+                    val replace = mayReplaceProgram(release, repair)
+                    val label = if (replace) "修复" else "安装备用"
+                    manager.state.update { it.versionStep(UpdateState.STAGING).copy(
+                        stage="$label DSH ${release.version}", error="", failure=null, download=null, bytes=0, total=-1) }
                     manager.ensurePnpm()
-                    manager.installEngine(release.version,release.integrity)
-                    manager.state.update { it.copy(update=UpdateState.TESTING,stage="检查备用 DSH ${release.version}") }
-                    test(release.version)
+                    manager.installEngine(release.version, release.integrity, replaceExisting = replace) { candidate ->
+                        manager.state.update { it.versionStep(UpdateState.TESTING).copy(stage="隔离检查 DSH ${release.version}") }
+                        test(release.version, candidate)
+                        if (replace) check(mayReplaceProgram(release, repair)) { "目标程序已经变化，请重新确认" }
+                    }
                     manager.components.refresh()
+                    manager.state.update { it.versionStep(UpdateState.AVAILABLE).copy(
+                        stage="DSH ${release.version} 程序已就绪，数据版本未切换", error="", failure=null) }
                 }
-                manager.state.update { it.copy(update=if(previousUpdate==UpdateState.RECOVERY_REQUIRED)previousUpdate else UpdateState.AVAILABLE,stage="DSH ${release.version} 备用程序已安装，未切换数据版本",error="",failure=null) }
-                manager.event("备用 DSH ${release.version} 安装与隔离启动检查完成；正式数据未切换")
+                manager.event("DSH ${release.version} 隔离启动检查完成，正式数据未切换")
                 manager.completeOperationRetry(retryId)
             } catch(t:Throwable) {
-                manager.fail(t);manager.components.refresh()
-                manager.state.update { it.copy(update=if(previousUpdate==UpdateState.RECOVERY_REQUIRED)previousUpdate else UpdateState.FAILED) }
-                if (previousUpdate != UpdateState.RECOVERY_REQUIRED) manager.recordOperationFailure(retryId, cancelled = t is CancellationException)
+                manager.state.update { it.versionStep(UpdateState.FAILED) }
+                manager.fail(t)
+                runCatching { manager.components.refresh() }
+                if (!manager.state.value.update.protectsData) manager.recordOperationFailure(retryId, cancelled = t is CancellationException)
                 else manager.completeOperationRetry(retryId)
             }
         }
@@ -378,20 +469,25 @@ class UpdateManager(
     }
     @Synchronized fun resumeInterrupted() {
         val expectedGeneration = manager.startRequestGeneration()
-        if(job?.isActive==true || !keepForeground())return
+        if (job?.isActive == true || !keepForeground()) return
         job=manager.scope.launch {
-            if (!manager.awaitInitialized()) return@launch
+            if (!manager.awaitInitialized() || manager.state.value.update != UpdateState.RECOVERY_REQUIRED) return@launch
             manager.state.update { it.copy(failedOperation = null) }
             try {
-                val journal=JSONObject(manager.paths.read("update-transaction") ?: error("没有中断的更新事务"))
-                check(journal.optString("phase")=="switching") { "此事务不在切换阶段，可重新选择版本" }
-                check(journal.getString("candidate")==manager.paths.metadata().getString("dsh")) { "当前版本尚未切换，请恢复匹配快照或重试安装" }
-                check(JSONObject(manager.paths.read("restore-transaction") ?: "{}").optString("phase")!="prepared") { "请先完成中断的数据恢复" }
-                manager.state.update { it.copy(update=UpdateState.TESTING) }
+                val version = manager.mutation.withLock {
+                    check(manager.state.value.update == UpdateState.RECOVERY_REQUIRED && !manager.hasLiveChild &&
+                        manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING)) {
+                        "请先停止 DSH，再检查中断的切换"
+                    }
+                    manager.backends.requireIdle()
+                    val current = pendingSwitch()
+                    manager.state.update { it.copy(update = UpdateState.TESTING) }
+                    current
+                }
                 manager.start(expectedGeneration = expectedGeneration)
                 withTimeout(200000){while(manager.state.value.service !in setOf(ServiceState.RUNNING,ServiceState.FAILED,ServiceState.INTERRUPTED))delay(200)}
                 check(manager.state.value.service==ServiceState.RUNNING && manager.state.value.webHealthy) { "当前版本未通过 Web 启动检查，恢复入口已保留" }
-                File(manager.paths.state,"update-transaction").delete()
+                finishVerifiedSwitch(version)
                 manager.state.update { it.copy(update=UpdateState.SUCCESS,error="",failure=null) }
                 manager.event("中断更新已通过本机启动检查，保留当前版本与数据；未回滚项目")
             }catch(t:Throwable){manager.fail(t);manager.state.update { it.copy(update=UpdateState.RECOVERY_REQUIRED) }}
@@ -406,7 +502,9 @@ class UpdateManager(
                     if (manager.rejectLocalAgentMutation()) return@launch
                     check(!manager.hasLiveChild && manager.state.value.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING)) { "请先停止服务" }
                     restorePrivateSnapshot(manager.paths, manager.backends.changes, manager.state)
-                    manager.event("已恢复匹配程序和数据快照，项目目录未回滚；请启动服务验收")
+                    manager.event(if (manager.state.value.update == UpdateState.RESTORED_PENDING_CHECK)
+                        "已恢复匹配程序和数据快照，项目目录未回滚；请启动服务验收"
+                    else "本机 Linux 私有数据已恢复，项目目录未回滚；可重新打开助手")
                 }
             } catch (t: Throwable) { manager.fail(t) }
         }

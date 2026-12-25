@@ -2,8 +2,9 @@
 // 使用合成数据验证已授权渠道。模型和浏览器都不出本机。
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {Readable} from 'node:stream';
-import {randomUUID} from 'node:crypto';
+import {Duplex,Readable} from 'node:stream';
+import net from 'node:net';
+import {createHash,randomUUID} from 'node:crypto';
 import gateway from '../app/src/main/assets/cli/model-gateway.cjs';
 import {planAdapter,planChunks} from '../app/src/main/assets/dsh-startup/douya-plan.mjs';
 import {replies} from '../app/src/main/assets/dsh-startup/douya-account.mjs';
@@ -115,7 +116,7 @@ test('协议失败、提前结束及不可信的地址不会产生正常完成',
   }
 });
 
-function fixture() {
+function fixture(bridge) {
   const route={id:'plan-'+randomUUID().replaceAll('-',''),name:'测试渠道',revision:randomUUID(),models:{[model]:'测试模型'}};
   const snapshot={requests:[],providers:[],registered:0,closed:0,code:200};
   const llm={registerAdapter(ids,adapter){
@@ -130,7 +131,7 @@ function fixture() {
     snapshot.requests.push({route,body});
     return response(snapshot.events??[completed()],snapshot.code);
   }};
-  const plans=planAdapter({llm},'douya-host-'+randomUUID(),'douya-llm-'+randomUUID(),stub);
+  const plans=planAdapter({llm},'douya-host-'+randomUUID(),'douya-llm-'+randomUUID(),bridge??stub);
   plans.update([route]);
   const provider='douya-'+route.id;
   const options={model,provider,messages,tools:[tool],system:'约束'};
@@ -174,13 +175,88 @@ test('DSH 只调用当前开放的渠道，同一目录更新可继续，暂停�
 test('不降级使用其他账号，不把上游的失败信息传给模型',async()=>{
   const {options,snapshot,adapter}=fixture();
   snapshot.code=429;
-  await assert.rejects(collect(adapter.stream(options)),/额度/);
+  await assert.rejects(collect(adapter.stream(options)),{message:'请在 ChatGPT 用量设置中检查额度'});
   snapshot.code=403;
-  await assert.rejects(collect(adapter.stream(options)),/暂不可用/);
+  await assert.rejects(collect(adapter.stream(options)),{message:'账号暂不可用，请在账号与模型中刷新'});
   await assert.rejects(collect(adapter.stream({...options,messages:[
     {role:'user',content:[{type:'file',url:'file:///ignored'}]}
   ]})),/文字/);
   assert.equal(snapshot.requests.length,2);
+});
+
+test('DSH 仅协商后关联会话，失败不重发，错误和记录均不携带连接或会话标记',async t=>{
+  let header;
+  const requests=[];
+  t.mock.method(net,'createConnection',({path})=>{
+    assert.match(path,/^\0douya-host-/);
+    const socket=new Duplex({
+      read(){},
+      write(chunk,_,done) {
+        if (chunk.toString().startsWith('plan ')) requests.push(chunk.toString().trim().split(' '));
+        else {
+          socket.push(header.slice(0,2));
+          socket.push(header.slice(2)+'\nsynthetic-private-body');
+          socket.push(null);
+        }
+        done();
+      }
+    });
+    socket.setTimeout=()=>socket;
+    queueMicrotask(()=>socket.emit('connect'));
+    return socket;
+  });
+  const {plans,route,adapter,options}=fixture(gateway);
+  const old=await adapter.prepareCall(options.provider,model);
+  const deepSeek={...route,id:route.id.replace('plan-','deepseek-')};
+  const scope='8adf0000-0000-0000-a111-111111111111',session='synthetic-session';
+  const denied='账号暂不可用，请在账号与模型中刷新';
+  const failed='本机账号请求未完成',invalid='无法连接账号渠道';
+  for (const [row,failureScope,sessionId,line,expected,negotiated] of [
+    [route,undefined,session,'403',denied,false], [deepSeek,true,session,'403',denied,false],
+    [deepSeek,'-'.repeat(36),session,'403',denied,false],
+    [route,scope,undefined,'403',denied,false], [route,scope,'bad\nid','403',denied,false],
+    [deepSeek,scope,session,'403',failed,true], [route,scope,session,'422',failed,true],
+    [deepSeek,scope,session,'429',failed,true], [route,scope,session,'504',failed,true],
+    [deepSeek,scope,session,'403R',invalid,true], [route,scope,session,'422L',invalid,true],
+    [deepSeek,scope,session,'403 extra',invalid,true],
+    [route,scope,session,'200','账号渠道的回复中断',true]
+  ]) {
+    plans.update([{...row,failureScope}]);
+    header=line;
+    const provider='douya-'+row.id;
+    const prepared=await adapter.prepareCall(provider,model);
+    await assert.rejects(collect(prepared.stream({...options,provider,sessionId})),{message:expected});
+    assert.equal(requests.length,1);
+    const request=requests.shift();
+    assert.equal(request[1],negotiated?'dsh2':'dsh');
+    assert.ok(request.join(' ').length<256);
+    assert.equal(request.length,negotiated?7:6);
+    assert.equal(request[3],row.id);
+    assert.equal(request[4],row.revision);
+    if (negotiated) {
+      assert.equal(request[5],createHash('sha256').update(scope+'/'+sessionId).digest('hex'));
+      assert.equal(request[5],'3db60737e98eac470b35c353af2d925f51e6a42e106d07d3b43ac8a32c9e00c0');
+      assert.ok(!request.join(' ').includes(scope) && !request.join(' ').includes(sessionId));
+    }
+  }
+  await assert.rejects(collect(old.stream(options)),/暂不可用/);
+  assert.deepEqual(requests,[]);
+});
+
+test('DSH 不回传渠道异常内容，发送前格式错误与回复中断分开处理',async()=>{
+  let calls=0;
+  const fail=()=>{throw Error('synthetic-private-detail HTTP 403');};
+  const {adapter,options}=fixture({...gateway,async planStream(){++calls;fail();}});
+  await assert.rejects(collect(adapter.stream(options)),{message:'无法连接账号渠道'});
+  assert.equal(calls,1);
+  await assert.rejects(collect(adapter.stream({...options,messages:[]})),{message:'消息或工具格式不兼容，本次请求未发送'});
+  assert.equal(calls,1);
+  const huge=fixture(gateway);
+  await assert.rejects(collect(huge.adapter.stream({...huge.options,messages:[
+    {role:'user',content:[{type:'text',text:'a'.repeat(8*1024*1024)}]}
+  ]})),{message:'账号请求过大，本次请求未发送'});
+  const broken=fixture({...gateway,async planStream(){return response([completed()]);},responseEvents:fail});
+  await assert.rejects(collect(broken.adapter.stream(broken.options)),{message:'账号渠道的回复中断'});
 });
 
 test('DSH 传入的系统消息和开发者消息保持角色与顺序，工具返回仍是普通输出',async()=>{

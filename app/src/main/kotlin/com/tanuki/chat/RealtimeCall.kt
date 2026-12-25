@@ -32,23 +32,30 @@ internal class RealtimeCall(
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 check(local && selected() == session)
-                val credentials = withContext(agentStorageIo) { pick.authorize(agents.accounts.get(pick.id)) }
-                ensureActive()
-                check(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && selected() == session)
-                val audio = RealtimeAudio(activity.applicationContext)
                 val owner = coroutineContext.job
-                val runner = RealtimeRunner(RealtimeSocket(), audio, {
-                    owner.isActive && local && audio.hasFocus &&
-                        activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                }) { frame ->
-                    scope.launch {
-                        if (owner.isActive && owner === job) {
-                            if (selected() == session && local) emit(frame) else hangup()
+                ActiveModelRequests.voice(agents.accounts, pick) { credentials ->
+                    val grant = coroutineContext.job
+                    check(owner === job && local && selected() == session &&
+                        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+                    val audio = RealtimeAudio(activity.applicationContext)
+                    val runner = RealtimeRunner(RealtimeSocket(), audio, {
+                        grant.ensureActive()
+                        local && audio.hasFocus &&
+                            activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    }) { frame ->
+                        scope.launch {
+                            if (grant.isActive && owner === job) {
+                                if (selected() == session && local) emit(frame) else hangup()
+                            }
                         }
                     }
+                    live = runner
+                    runner.run(credentials)
                 }
-                live = runner
-                runner.run(credentials)
+            } catch (_: VoiceChannelChanged) {
+                if (isActive && job === coroutineContext.job && selected() == session && local) {
+                    emit(realtimeFrame("error", "语音渠道已变更或暂停，请点「实时语音」重新选择"))
+                }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 // 网络和厂商错误可能含原请求，统一转换为本地提示。

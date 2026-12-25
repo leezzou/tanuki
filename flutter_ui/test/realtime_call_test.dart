@@ -7,6 +7,7 @@ import 'package:tanuki_ui/main.dart';
 void main() {
   final requests = <(String, Wire)>[];
   late ChatModel chat;
+  String? revision;
   const endpoint = 'wss://voice.example/team/v1/realtime';
 
   Future<void> mount(
@@ -18,6 +19,7 @@ void main() {
     tester.view.physicalSize = const Size(370, 720);
     addTearDown(tester.view.reset);
     requests.clear();
+    revision = 'first';
     chat = ChatModel(
       dispatch: (method, args) async {
         requests.add((method, args));
@@ -26,6 +28,8 @@ void main() {
             if (!empty)
               {
                 'id': 'synthetic',
+                if (revision != null) 'revision': revision,
+                'editRevision': 'edit-$revision',
                 'name': '测试渠道',
                 'endpoint': endpoint,
                 'noAuth': false,
@@ -78,6 +82,8 @@ void main() {
       'id': 'current',
       'realtime': {
         'id': 'synthetic',
+        'revision': 'first',
+        'editRevision': 'edit-first',
         'name': '测试渠道',
         'endpoint': endpoint,
         'noAuth': false,
@@ -99,6 +105,27 @@ void main() {
       'hangup',
     ]);
   });
+  testWidgets('缺失连接版本的渠道不可选，重新选择只传新授权', (tester) async {
+    await mount(tester);
+    revision = null;
+    await tap(tester, '实时语音');
+    expect(find.text('选择语音渠道'), findsNothing);
+    revision = 'first';
+    await tap(tester, '实时语音');
+    await tap(tester, '选择语音渠道');
+    await tap(tester, '测试渠道');
+    revision = 'second';
+    await tap(tester, '实时语音');
+    expect(find.text(endpoint), findsNothing);
+    await tap(tester, '选择语音渠道');
+    await tap(tester, '测试渠道');
+    await tap(tester, '开始实时语音');
+    await tap(tester, '确认并连接');
+    final request = requests.singleWhere((e) => e.$1 == 'call').$2;
+    expect(request['realtime'], containsPair('revision', 'second'));
+    expect(request['realtime'], containsPair('editRevision', 'edit-second'));
+  });
+
   testWidgets('远程对话不读取本机渠道并保留原语音模式', (tester) async {
     await mount(tester, remote: true);
     expect(find.text('实时语音'), findsNothing);

@@ -7,6 +7,33 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class HostedFailureTest {
+    @Test fun dshFailureOnlyMatchesTheActiveConnectionAndSessionOnce() {
+        var now = 1L
+        val scope = "8adf0000-0000-0000-a111-111111111111"
+        val state = DshAccountIssues(scope) { now }
+        val other = DshAccountIssues("6ace0000-0000-0000-a111-111111111111") { now }
+        val tag = "3db60737e98eac470b35c353af2d925f51e6a42e106d07d3b43ac8a32c9e00c0"
+        state.record(tag, "403R", true)
+        assertEquals(null, state.consume("other"))
+        assertEquals("403R-D", state.consume("synthetic-session"))
+        assertEquals(null, state.consume("synthetic-session"))
+        other.record(tag, "403R", true)
+        assertEquals(null, other.consume("synthetic-session"))
+        state.record(tag, "403R", false)
+        assertEquals("403R-P", state.consume("synthetic-session"))
+        state.record(tag, "403", true)
+        assertEquals("403", state.consume("synthetic-session"))
+        state.record(tag, "429", true)
+        state.clear(tag)
+        assertEquals(null, state.consume("synthetic-session"))
+        state.record(tag, "429", false)
+        now += 20000
+        assertEquals(null, state.consume("synthetic-session"))
+        state.record(tag, "403R", false)
+        repeat(64) { state.record(it.toString().padStart(64, '0'), "403", false) }
+        assertEquals(null, state.consume("synthetic-session"))
+    }
+
     @Test fun onlyLocalDeepSeekValidationHasTheLocalMarker() {
         val bad = """{"model":"deepseek-flash","messages":[{"role":"user","content":[{"type":"host_path"}]}]}"""
         val local = runCatching {

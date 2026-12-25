@@ -65,7 +65,9 @@ class _SessionTerminal extends _TerminalScreen {
   final _incoming = StringBuffer();
   int? _frame;
   Timer? _early;
-  bool _usedIdle = false;
+  final _idle = TerminalIdleBudget();
+  bool Function()? allowExtra;
+  bool _largePlain = false;
   VoidCallback? _afterParse;
   _HistoryScroll? history;
   bool responding = false;
@@ -73,6 +75,85 @@ class _SessionTerminal extends _TerminalScreen {
   VoidCallback? modifierChanged;
   ValueChanged<String>? checkPaste;
   bool _pasting = false;
+
+  // xterm 4 的 Terminal.write 用 EscapeParser 处理整块后通知视图。使用同一个公开
+  // 解析器跨批接续，避免大段普通日志先转成整型列表再逐字判断转义和字符宽度。
+  late final _stream = EscapeParser(this);
+  bool _inEscape = false;
+
+  @override
+  void write(String data) {
+    _printedLast = false;
+    var offset = 0;
+    if (data.length >= 512 &&
+        history != null &&
+        !_inEscape &&
+        !insertMode &&
+        !isUsingAltBuffer) {
+      offset = _plainPrefix(data);
+    }
+    _largePlain = offset == data.length && data.length >= 16384;
+    if (offset < data.length) {
+      _inEscape = true;
+      _stream.write(offset == 0 ? data : data.substring(offset));
+      // 未闭合的 CSI、OSC 或字符集指定会回滚至该序列开头，后续批次交还原解析器。
+      _inEscape = _stream.tokenBegin == _stream.tokenEnd;
+    }
+    // ESC 的结束字母本身也是 ASCII。只认可直接填入或被解析器独立消费的末字，宽度由单元数据决定。
+    if (data.isNotEmpty &&
+        (offset == data.length || _stream.tokenEnd - _stream.tokenBegin == 1)) {
+      final last = data.codeUnitAt(data.length - 1);
+      _printedLast = (last >= 0x20 && last <= 0x7e) || last >= 0xa0;
+    }
+    notifyListeners();
+  }
+
+  int _plainPrefix(String data) {
+    final target = buffer;
+    final width = viewWidth;
+    if (width < 3) return 0;
+    // DEC 线框等字符集会改写码位。只在可打印 ASCII 全部原样映射时整行填充。
+    for (var ch = 0x20; ch <= 0x7e; ch++) {
+      if (target.charset.translate(ch) != ch) return 0;
+    }
+    final style = cursor;
+    var pos = 0;
+    while (pos < data.length) {
+      var code = data.codeUnitAt(pos);
+      if (code == 0x0d || code == 0x0a) {
+        if (code == 0x0d) {
+          carriageReturn();
+        } else {
+          lineFeed();
+        }
+        pos++;
+        continue;
+      }
+      if (code < 0x20 || code > 0x7e) break;
+      final x = target.cursorX;
+      // 最后一列与待折行状态有相同的公开光标值。让 xterm 完成折行和滚动。
+      if (x == width - 1) {
+        writeChar(code);
+        pos++;
+        continue;
+      }
+      final line = target.currentLine;
+      final end = pos + width - x;
+      var col = x;
+      pos++;
+      while (pos < end && pos < data.length) {
+        final next = data.codeUnitAt(pos);
+        if (next < 0x20 || next > 0x7e) break;
+        line.setCell(col++, code, 1, style);
+        code = next;
+        pos++;
+      }
+      // 每段末字仍走 xterm，保留 REP 使用的上一字符以及行末待折行状态。
+      target.setCursorX(col);
+      writeChar(code);
+    }
+    return pos;
+  }
 
   // 未满批的连续数据按帧合并。缓冲有上限，状态变化和输入前必须先处理已有数据。
   void enqueue(String data, {VoidCallback? afterParse}) {
@@ -83,12 +164,12 @@ class _SessionTerminal extends _TerminalScreen {
     if (afterParse != null) _afterParse = afterParse;
     _frame ??= WidgetsBinding.instance.scheduleFrameCallback((_) {
       _frame = null;
-      _usedIdle = false;
       drain();
+      _idle.reset();
     });
-    // 宿主正在等待这一批的回执。只在前台空闲时提前解析一批，让重绘仍由下一帧合并。
+    // 前台空闲时可提前解析尾包，后续普通输出还要逐批检查耗时与交互状态。
     // 用事件而非连续微任务，先让已经排队的按键、状态切换和布局有机会执行。
-    if (afterParse != null && !_usedIdle) {
+    if (afterParse != null && _idle.canQueue) {
       _early ??= Timer(Duration.zero, _drainIdle);
     }
   }
@@ -113,15 +194,40 @@ class _SessionTerminal extends _TerminalScreen {
         _reading != null) {
       return;
     }
-    _usedIdle = true;
-    drain();
+    if (_idle.extra &&
+        (!_idle.canQueue ||
+            binding.transientCallbackCount > 1 ||
+            isUsingAltBuffer ||
+            _inEscape ||
+            insertMode ||
+            !autoWrapMode ||
+            originMode ||
+            viewWidth < 24 ||
+            buffer.marginTop != 0 ||
+            buffer.marginBottom != viewHeight - 1 ||
+            modifier != null ||
+            _pasting ||
+            allowExtra?.call() != true))
+      return;
+    final time = Stopwatch()..start();
+    final data = _incoming.toString();
+    if (_idle.extra &&
+        !_idle.acceptsExtra(data, View.of(context).display.refreshRate))
+      return;
+    _parse(data);
+    _idle.parsed(time.elapsedMicroseconds, plain: _largePlain);
   }
 
   void drain() {
+    // 键盘、粘贴和状态变化要求立即解析已有数据，余下时间不再续批。
+    _idle.interrupt();
     _early?.cancel();
     _early = null;
     if (_incoming.isEmpty) return;
-    final data = _incoming.toString();
+    _parse(_incoming.toString());
+  }
+
+  void _parse(String data) {
     _incoming.clear();
     final done = _afterParse;
     _afterParse = null;
@@ -145,6 +251,67 @@ class _SessionTerminal extends _TerminalScreen {
         current.readingAt < 0)
       return null;
     return current;
+  }
+
+  // xterm 改列宽时会重排文字，但可能沿用旧的光标列。只跟踪主屏最末折行中
+  // 可以确认的追加位置，编辑器定位、受限滚动区和未完成的控制序列沿用原行为。
+  bool _printedLast = false;
+
+  CellAnchor? _appendPoint(int width) {
+    final b = mainBuffer;
+    if (!_printedLast ||
+        history == null ||
+        !reflowEnabled ||
+        width == viewWidth ||
+        width < 2 ||
+        _inEscape ||
+        isUsingAltBuffer ||
+        insertMode ||
+        originMode ||
+        !autoWrapMode ||
+        b.marginTop != 0 ||
+        b.marginBottom != viewHeight - 1 ||
+        b.absoluteCursorY != b.height - 1 ||
+        b.cursorX <= 0) {
+      return null;
+    }
+    final line = b.currentLine;
+    if (!line.isWrapped || line.length < viewWidth) return null;
+    final end = line.getTrimmedLength(viewWidth);
+    // xterm 把零宽码点的起始列视作行尾，不能据此推断追加位置。
+    if (end < viewWidth && line.getCodePoint(end) != 0) return null;
+    if (end == viewWidth && b.cursorX == viewWidth - 1) {
+      // xterm 4 将待折行和明确定位到末列显示为同一列。只在重排时从内部列左移一格，
+      // 再用不夹到末列的 cursorGoForward 原样还原，不触碰保存的光标、样式或选区。
+      b.moveCursorX(-1);
+      final pendingWrap = b.cursorX == viewWidth - 1;
+      b.cursorGoForward();
+      if (!pendingWrap) return null;
+    } else if (end != b.cursorX) {
+      return null;
+    }
+    return line.createAnchor(end);
+  }
+
+  @override
+  void _resizeScreen(int width, int height, int? pixelWidth, int? pixelHeight) {
+    final point = _appendPoint(width);
+    try {
+      super._resizeScreen(width, height, pixelWidth, pixelHeight);
+      final b = mainBuffer;
+      if (point == null ||
+          !point.attached ||
+          point.y != b.height - 1 ||
+          point.y != b.absoluteCursorY ||
+          point.x <= 0 ||
+          point.x > viewWidth ||
+          point.x != b.currentLine.getTrimmedLength(viewWidth))
+        return;
+      b.setCursorX(point.x);
+      if (point.x == viewWidth) b.cursorGoForward();
+    } finally {
+      point?.dispose();
+    }
   }
 
   double? _lastHeight;
@@ -230,6 +397,7 @@ class _SessionTerminal extends _TerminalScreen {
     _incoming.clear();
     _afterParse = null;
     history = null;
+    allowExtra = null;
     modifierChanged = null;
     checkPaste = null;
     modifier = null;
@@ -237,6 +405,7 @@ class _SessionTerminal extends _TerminalScreen {
   }
 
   void toggle(String name) {
+    _idle.interrupt();
     modifier = modifier == name ? null : name;
     modifierChanged?.call();
   }

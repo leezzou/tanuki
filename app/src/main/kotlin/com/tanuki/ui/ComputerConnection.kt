@@ -13,7 +13,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -120,10 +123,26 @@ internal fun ComputerDialog(
     model: TanukiUiModel,
     c: TanukiUiCallbacks,
     onClose: () -> Unit,
-    onConnected: () -> Unit
+    onConnected: () -> Unit,
+    onScan: (() -> Unit)? = null,
+    handshake: ComputerHandshake = directHandshake
+) {
+    // 更换地址卡要清空输入，但在前一次拨号退出前仍需阻止二次检查。
+    val scope = rememberCoroutineScope()
+    val checker = remember(scope, handshake) { ComputerConnectionCheck(scope, handshake) }
+    key(initialAddress) {
+        ComputerForm(initialAddress, model, c, onClose, onConnected, onScan, checker)
+    }
+}
+
+@Composable
+private fun ComputerForm(
+    initialAddress: String, model: TanukiUiModel, c: TanukiUiCallbacks, onClose: () -> Unit,
+    onConnected: () -> Unit, onScan: (() -> Unit)?, checker: ComputerConnectionCheck
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val checkState = checker.state.collectAsState().value
     var target by remember { mutableStateOf(initialAddress) }
     var account by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -142,6 +161,19 @@ internal fun ComputerDialog(
     val busy = model.remoteBusy || reading
     val cancelId = model.remoteCancellableId.takeIf { mine }
     var confirmSwitch by remember { mutableStateOf<Int?>(null) }
+    val canGuide = !busy && model.remotePendingFingerprint == null && confirmSwitch == null
+    val currentGuide by rememberUpdatedState(canGuide)
+    val showingGuide = help && canGuide
+    val canCheck = canGuide && !help && (submitted == null || mine && failure?.retryable == true)
+    // 只在同一次表单、同一个目标和同一主机状态下接受点击及检查结果。
+    val visit = remember(parsed, canCheck, model.remote.agentConnectionId, model.remote.agentScope,
+        model.remote.phase, model.remoteAttemptReceipt) { Any() }
+    val currentVisit by rememberUpdatedState(visit)
+    var checkedHere by remember(checker, visit) { mutableStateOf(false) }
+    DisposableEffect(checker, visit) { onDispose { checker.clear() } }
+    // 身份确认和连接优先，旧页面回调不能把正在确认的连接改成扫码。
+    LaunchedEffect(canGuide) { if (!canGuide) help = false }
+    DisposableEffect(Unit) { onDispose { help = false } }
     fun edit() { submitted = null; problem = "" }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null || !useKey) {
@@ -164,14 +196,16 @@ internal fun ComputerDialog(
     }
 
     fun close() {
+        if (showingGuide) { help = false; return }
         if (reading) return
         if (cancelId != null) {
             if (!c.cancelRemoteAttempt(cancelId)) return
         } else if (busy || pending != null) return
+        checker.clear()
         onClose()
     }
     fun submit(replacing: Int? = null) {
-        if (busy || model.remotePendingFingerprint != null || failure?.retryable == false) return
+        if (help || busy || checker.state.value.busy || model.remotePendingFingerprint != null || failure?.retryable == false) return
         val destination = parsed ?: run {
             problem = "请输入电脑 IP、主机名或 SSH 登录地址"
             return
@@ -182,6 +216,7 @@ internal fun ComputerDialog(
         val config = destination.config(user,if (useKey) RemoteAuthType.PRIVATE_KEY else RemoteAuthType.PASSWORD,
             password,key?.text.orEmpty(),pass)
         config.validationError()?.let { problem = it; return }
+        checker.clear()
         val currentId = model.remote.agentConnectionId
         if (model.remote.sshConnected && currentId != null && currentId != replacing) {
             confirmSwitch = currentId
@@ -202,15 +237,23 @@ internal fun ComputerDialog(
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()
                 .widthIn(max = 640.dp).padding(horizontal = 20.dp)) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 66.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (pending == null) "连接电脑" else "确认电脑身份",
-                        style = MaterialTheme.typography.titleLarge,modifier = Modifier.weight(1f))
+                    val title = when {
+                        pending != null -> "确认电脑身份"
+                        showingGuide -> "电脑怎么准备？"
+                        else -> "连接电脑"
+                    }
+                    Text(title, style = MaterialTheme.typography.titleLarge,modifier = Modifier.weight(1f))
                     TextButton(onClick = ::close,enabled = !busy || cancelId != null) {
-                        Text(if (busy && cancelId != null) "取消连接" else "取消")
+                        Text(when {
+                            busy && cancelId != null -> "取消连接"
+                            showingGuide -> "返回"
+                            else -> "取消"
+                        })
                     }
                 }
                 val scroll = rememberScrollState()
-                LaunchedEffect(pending, cancelId) {
-                    if (pending != null) scroll.scrollTo(0)
+                LaunchedEffect(pending, cancelId, help) {
+                    if (pending != null || help) scroll.scrollTo(0)
                 }
                 Column(Modifier.weight(1f).verticalScroll(scroll),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -220,7 +263,39 @@ internal fun ComputerDialog(
                             addressCard = initialAddress.startsWith("ssh://") &&
                                 target == initialAddress && submitted?.sshPort == 22
                         )
+                    } else if (showingGuide) {
+                        ComputerPreparation(
+                            onAddress = { help = false },
+                            onScan = onScan?.let { launch ->
+                                {
+                                    if (help && currentGuide) {
+                                        help = false
+                                        launch()
+                                    }
+                                }
+                            }
+                        )
                     } else {
+                        val outcome = checkState.result.takeIf { checkedHere }
+                        val checking = outcome == ComputerCheckResult.CHECKING
+                        TanukiResponsiveActionRow {
+                            TextButton(onClick = { if (currentGuide) help = true }, enabled = canGuide) {
+                                Text(if (outcome?.failed == true) "如何开启远程登录？" else "地址和用户名在哪？")
+                            }
+                            TextButton(
+                                enabled = canCheck && parsed != null && (!checkState.busy || checking),
+                                onClick = {
+                                    if (parsed != null && visit === currentVisit && canCheck &&
+                                        checker.state.value === checkState) {
+                                        if (checking) checker.clear()
+                                        else if (checker.start(parsed)) {
+                                            checkedHere = true
+                                            edit()
+                                        }
+                                    }
+                                }
+                            ) { Text(if (checking) "取消检查" else "检查连接") }
+                        }
                         if (initialAddress.isNotEmpty() && initialAddress == target) {
                             Text(
                                 if (initialAddress.startsWith("ssh://")) "请核对电脑地址和用户名，确认手机与电脑在同一局域网"
@@ -230,7 +305,10 @@ internal fun ComputerDialog(
                         }
                         OutlinedTextField(value = target, onValueChange = {
                             if (it.length <= 384) {
-                                if (target != it) { password = ""; key = null; pass = "" }
+                                if (target != it) {
+                                    checker.clear()
+                                    password = ""; key = null; pass = ""
+                                }
                                 target = it
                                 edit()
                             }
@@ -239,6 +317,19 @@ internal fun ComputerDialog(
                             supportingText = { Text(if (parsed == null) "也可粘贴 ssh 用户名@地址，支持指定端口"
                                 else "${parsed.host} · SSH ${parsed.port}") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                        if (canCheck && checkState.busy && outcome == null) {
+                            Text("正在结束上次检查…", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (canCheck) outcome?.let { result ->
+                            if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text(result.message, style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                color = when {
+                                    result.failed -> MaterialTheme.colorScheme.error
+                                    checking -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    else -> MaterialTheme.colorScheme.primary
+                                })
+                        }
                         OutlinedTextField(value = parsed?.user ?: account,
                             onValueChange = {
                                 if (it.length <= 64) {
@@ -252,6 +343,7 @@ internal fun ComputerDialog(
                             trailingIcon = parsed?.user?.let { current ->
                                 @Composable {
                                     TextButton(onClick = {
+                                        checker.clear()
                                         account = current
                                         target = parsed.address
                                         edit()
@@ -302,12 +394,10 @@ internal fun ComputerDialog(
                         }
                         failure?.changedKey?.let { HostKeyRecoveryAction(it, c, !busy) }
                         if (failure?.retryable != false) Button(onClick = { submit() },
-                            enabled = !busy && model.remotePendingFingerprint == null && (!useKey || key != null),
+                            enabled = !busy && !checkState.busy && model.remotePendingFingerprint == null && (!useKey || key != null),
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                             Text(if (busy) "请稍候" else if (failure != null) "重新连接" else "连接")
                         }
-                        TextButton(onClick = { help = !help }) { Text(if (help) "收起" else "如何找到电脑地址和用户名？") }
-                        if (help) ComputerGuide()
                     }
                     Spacer(Modifier.height(14.dp))
                 }
@@ -326,19 +416,5 @@ internal fun ComputerDialog(
             }) { Text("继续连接") } },
             dismissButton = { TextButton(onClick = { confirmSwitch = null }) { Text("取消") } }
         )
-    }
-}
-
-@Composable
-internal fun ComputerGuide() {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("手机和电脑连上同一 Wi-Fi。部分电脑不会自动出现，知道地址就能手动连接。")
-        Text("Mac",style = MaterialTheme.typography.titleSmall)
-        Text("打开「系统设置 → 通用 → 共享 → 远程登录」。把这里显示的 ssh 命令填进电脑地址。")
-        Text("Linux",style = MaterialTheme.typography.titleSmall)
-        Text("确认 SSH 服务已启动。在终端运行 hostname -I 查看局域网地址，运行 whoami 查看用户名。")
-        Text("Windows",style = MaterialTheme.typography.titleSmall)
-        Text("启用 OpenSSH 服务器后，在命令提示符运行 ipconfig 查看 IPv4 地址，运行 echo %USERNAME% 查看用户名。请用账号密码登录，不能用 PIN。")
-        Text("普通 Windows 连接可用终端。运行助手需要连接到带 Node.js 的 Linux 环境，例如 WSL 中的 SSH 服务。")
     }
 }

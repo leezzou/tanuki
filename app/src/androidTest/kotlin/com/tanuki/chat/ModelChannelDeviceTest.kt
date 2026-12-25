@@ -1,5 +1,7 @@
 package com.tanuki.chat
 
+import android.content.pm.ApplicationInfo
+import android.os.Build
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.TanukiApp
 import com.tanuki.runtime.*
@@ -18,7 +20,9 @@ import java.util.UUID
 
 /** 仅限隔离模拟器。默认只检查合成配置。需显式指定单独的回环测试才发出一次模型请求。 */
 class ModelChannelDeviceTest {
+    @Test fun localPlanFailureRoundTrip() = isolated("plan-errors")
     @Test fun localPlanRoundTrip() = isolated("plan")
+    @Test fun localTeamGrantRoundTrip() = isolated("team-grant")
     @Test fun localQuestionRoundTrip() = isolated("questions")
     @Test fun localTeamModeRoundTrip() = isolated("team")
     @Test fun localModelChannelRoundTrip() = isolated("synthetic")
@@ -29,6 +33,12 @@ class ModelChannelDeviceTest {
         assumeTrue(args.getString("douyaFixture") == "isolated" && args.getString("douyaChannel") == mode)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         check(context.packageName.endsWith(".rewrite.workspacecheck"))
+        val failures = mode == "plan-errors"
+        if (failures) {
+            check(com.tanuki.benchmarkDevice(args.getString("douyaFixture"), context.packageName,
+                context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0,
+                Build.TYPE, Build.HARDWARE, Build.SUPPORTED_64_BIT_ABIS.firstOrNull()))
+        }
         val runtime = (context.applicationContext as TanukiApp).runtime
         // hasActiveOperation 包含 mutation.isLocked，必须在获取本测试的租约前检查。
         check(runtime.awaitInitialized())
@@ -37,6 +47,11 @@ class ModelChannelDeviceTest {
             runtime.requireLocalAgentsIdle()
             check(!runtime.hasLiveChild && !runtime.state.value.operationActive && runtime.state.value.remote.usingPhone)
             val version = args.getString("engineVersion") ?: RuntimeManager.DSH
+            if (failures) {
+                check(runtime.state.value.service == ServiceState.STOPPED && runtime.fileTransfers.state.value.isEmpty())
+                check(DshVersions.isInstalled(runtime.paths.engines, version))
+                check(!ChannelHost.ready(150))
+            }
             val entry = RuntimeFailurePolicy().startArguments(version, false, false)
             val tmp = runtime.paths.guestTmp.toPath()
             check(!Files.isSymbolicLink(tmp))
@@ -45,10 +60,23 @@ class ModelChannelDeviceTest {
             try {
                 // tawcroot 需要标准挂载，故只在本次 Node 进程加载 DSH 前重新指定数据目录。
                 for (name in listOf("home", "dsh", "work")) check(File(dir, name).mkdir())
-                val original = checkNotNull(DshStartup.prepare(context, runtime.paths))
                 val harness = File(dir, "tools").apply { check(mkdir()) }
-                for (name in DshStartup.components + "channel-address") {
-                    File(original.parentFile, name).copyTo(File(harness, name))
+                if (failures) {
+                    // 只在本次临时目录内准备启动组件，不修改已安装的 DSH 或正式启动缓存。
+                    for (name in DshStartup.components) {
+                        val folder = when (name) {
+                            "model-gateway.cjs" -> "cli"
+                            "douya-mcp.mjs" -> "tools"
+                            else -> "dsh-startup"
+                        }
+                        context.assets.open("$folder/$name").use { File(harness, name).writeBytes(it.readBytes()) }
+                    }
+                    File(harness, "channel-address").writeText(ChannelHost.address)
+                } else {
+                    val original = checkNotNull(DshStartup.prepare(context, runtime.paths))
+                    for (name in DshStartup.components + "channel-address") {
+                        File(original.parentFile, name).copyTo(File(harness, name))
+                    }
                 }
                 val startup = File(harness, DshStartup.SCRIPT_NAME)
                 // 使用隔离的挂载副本，不改变生产启动参数、Direct 入口检查或真实数据目录。
@@ -58,6 +86,13 @@ class ModelChannelDeviceTest {
                     process.env.PWD = '/tmp/${dir.name}/work';
                     if (require('node:worker_threads').isMainThread) process.chdir(process.env.PWD);
                 """.trimIndent())
+                if (failures) startup.appendText("\n" + """
+                    for (const key of ['XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','XDG_CACHE_HOME','TMPDIR']) {
+                        const path = process.env.HOME + '/' + key;
+                        require('node:fs').mkdirSync(path,{recursive:true});
+                        process.env[key]=path;
+                    }
+                """.trimIndent())
                 val selected = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.TAWCROOT
                 var runningEndpoint: DshEndpoint? = null
                 suspend fun withEngine(engine: EngineLaunchMode, block: suspend (DshNativeClient) -> Unit) {
@@ -65,8 +100,11 @@ class ModelChannelDeviceTest {
                         phoneFiles = true, startupTools = startup, startupConfig = DshStartupConfig(), launchMode = engine)
                     process = child
                     check(child.launchMode == engine)
-                    exercise(child, block) { runningEndpoint = it }
+                    exercise(child, block, failures) { runningEndpoint = it }
                     check(!child.process.isAlive)
+                    if (failures) withTimeout(5_000) {
+                        while (ChannelHost.ready(100)) delay(50)
+                    }
                 }
                 if (mode == "gateway") {
                     val sessions = mutableListOf<String>()
@@ -74,10 +112,20 @@ class ModelChannelDeviceTest {
                     // 关闭原服务后再读，防止只验证了进程内的缓存。
                     val next = args.getString("readMode")?.let(EngineLaunchMode::valueOf) ?: selected
                     withEngine(next) { client -> sessions.forEach { verifyMessages(client, it) } }
-                } else if (mode == "plan") {
+                } else if (failures) {
+                    PlanFixture(context.applicationContext as TanukiApp, refuseRequests = true).use { fixture ->
+                        fixture.connect()
+                        val sessions = mutableListOf<String>()
+                        withEngine(selected) { sessions.addAll(fixture.exerciseFailures(it)) }
+                        check(sessions.size == 2)
+                        withEngine(selected) { client ->
+                            sessions.forEach { fixture.verifyFailureHistory(client, it) }
+                        }
+                    }
+                } else if (mode == "plan" || mode == "team-grant") {
                     PlanFixture(context.applicationContext as TanukiApp).use { fixture ->
                         fixture.connect()
-                        withEngine(selected) { client -> fixture.exercise(client) }
+                        withEngine(selected) { client -> fixture.exercise(client, team = mode == "team-grant") }
                     }
                 } else if (mode == "questions") {
                     withEngine(selected) { client -> exerciseQuestion(client, requireNotNull(runningEndpoint)) }
@@ -110,7 +158,8 @@ class ModelChannelDeviceTest {
     }
 
     private suspend fun exercise(
-        child: Child, block: suspend (DshNativeClient) -> Unit, connected: (DshEndpoint) -> Unit,
+        child: Child, block: suspend (DshNativeClient) -> Unit,
+        failures: Boolean, connected: (DshEndpoint) -> Unit,
     ) = coroutineScope {
         val endpoint = CompletableDeferred<DshEndpoint>()
         val address = Regex("""(http://127\.0\.0\.1:\d+)/[^\s\u001B]+""")
@@ -121,7 +170,10 @@ class ModelChannelDeviceTest {
                     lines.forEach { line ->
                         if (stderr && line.startsWith("TANUKI_IDENTITY ")) child.observe(line)
                         if (!endpoint.isCompleted && "dsh web:" in line) {
-                            address.find(line)?.let { endpoint.complete(DshEndpoint(it.groupValues[1], it.value)) }
+                            address.find(line)?.let {
+                                endpoint.complete(DshEndpoint(it.groupValues[1], it.value,
+                                    if (failures) PlanPort::consumeIssue else null))
+                            }
                         }
                     }
                 }

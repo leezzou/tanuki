@@ -401,7 +401,9 @@ const managedGateway = (() => {
     } else {
       ensure(route.provider==='plan-dsh' && /^douya-llm-[a-f0-9-]{36}$/.test(route.host) &&
         /^(?:plan|deepseek)-[a-f0-9]{32}$/.test(route.id) && uuid.test(route.revision));
-      request=['plan','dsh',route.host,route.id,route.revision].join(' ');
+      const tag=route.sessionTag;
+      ensure(tag===undefined || typeof tag==='string' && /^[a-f0-9]{64}$/.test(tag));
+      request=['plan',tag?'dsh2':'dsh',route.host,route.id,route.revision,...(tag?[tag]:[])].join(' ');
     }
     const payload=Buffer.from(JSON.stringify(body));
     ensure(!signal?.aborted);
@@ -1657,6 +1659,7 @@ const managedGateway = (() => {
       res.writeHead(400,{'content-type':'application/json','x-should-retry':'false'}).end('{"error":{"message":"Channel unavailable"}}');
     }
   }
-  return {handle,acceptsEffort,requestOf,outgoing,translated,sourceFor,destination,incoming,sendReply,responseRequest,planStream,responseEvents};
+  return {handle,acceptsEffort,requestOf,outgoing,translated,sourceFor,destination,incoming,sendReply,responseRequest,planStream,responseEvents,
+    isTooLarge:error=>error===tooLarge};
 })();
 if (typeof module !== 'undefined') module.exports=managedGateway;

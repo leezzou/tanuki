@@ -12,6 +12,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolsApiTest {
+    private val approved: TeamPromptGrant = { _, _, submit -> submit(); true }
+
     @Test fun teamModeRequiresCurrentHealthyProjectionAndReadsBackOfficialState() = runBlocking {
         var flag = false
         val calls = mutableListOf<String>()
@@ -98,8 +100,8 @@ class ToolsApiTest {
             if (method == "subagents/prompt") JSONObject().put("messageId", "m1")
             else JSONObject().put("accepted", true)
         }
-        api.prompt("parent", null, "queue", "分工")
-        api.prompt("parent", "child", "steer", "检查")
+        api.prompt("parent", null, "queue", "分工", approved)
+        api.prompt("parent", "child", "steer", "检查", approved)
         api.interrupt("parent", "child")
         assertEquals(listOf("session/prompt", "subagents/prompt", "subagents/interruptByUser"), calls.map { it.first })
         val args = calls[1].second.getJSONObject("request")
@@ -110,11 +112,11 @@ class ToolsApiTest {
         assertEquals(setOf("childSessionId"), calls.last().second.keys().asSequence().toSet())
         assertEquals("child", calls.last().second.getString("childSessionId"))
         assertTrue(runCatching { api.interrupt("parent", "unknown") }.isFailure)
-        assertTrue(runCatching { api.prompt("parent", "once", "queue", "abc") }.isFailure)
+        assertTrue(runCatching { api.prompt("parent", "once", "queue", "abc", approved) }.isFailure)
         assertEquals(3, calls.size)
-        assertTrue(runCatching { api.prompt("parent", "parent", "queue", "abc") }.isFailure)
+        assertTrue(runCatching { api.prompt("parent", "parent", "queue", "abc", approved) }.isFailure)
         val refused = ToolsApi { _, _ -> JSONObject().put("accepted", false) }
-        assertTrue(runCatching { refused.prompt("parent", null, "queue", "abc") }.isFailure)
+        assertTrue(runCatching { refused.prompt("parent", null, "queue", "abc", approved) }.isFailure)
     }
 
     @Test fun childHistoryUsesDirectParentAndExactCut() = runBlocking {

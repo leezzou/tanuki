@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-0252-runtime-workspace.md",
-  "recordSha256": "9ade934b6f063447732ff62e23214cd308ece1d9dff81afa2b16081b02391d75",
-  "sourceFingerprint": "b2335e74c60b71f6f33261e6d68975d8de6432a8d7ac8338ee4f52202aa43bdd",
-  "evidenceFingerprint": "e00d5d96152d4bed652a38813b32c4b7808ecc83ac657bc6ed89e9e28abd3ec2",
-  "fileCount": 1429
+  "record": "docs/handoffs/20261226-0434-channel-feedback.md",
+  "recordSha256": "5dd8d434fcd39788840fbfeb0ab7c45f394187edcad4ae209de4a70f36f18e3f",
+  "sourceFingerprint": "7ab629cc503b2a3f4470c983e0106c7151b1ef234d83a9240b8ed303182e5d11",
+  "evidenceFingerprint": "bfe74cf0381de7d924f1e4885117ed7897e6df37fc6c545de2364d2c5b71bfba",
+  "fileCount": 1452
 }

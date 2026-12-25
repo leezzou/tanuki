@@ -38,11 +38,15 @@ void main() {
         (_) {},
       );
 
-  Future<Terminal> attach(WidgetTester tester, {bool writable = true}) async {
+  Future<Terminal> attach(
+    WidgetTester tester, {
+    bool writable = true,
+    bool local = false,
+  }) async {
     addTearDown(tester.view.resetViewInsets);
     await tester.pumpWidget(
       MaterialApp(
-        home: TerminalPage(sessionId: 'p', onSession: (_) {}),
+        home: TerminalPage(sessionId: 'p', local: local, onSession: (_) {}),
       ),
     );
     await tester.pumpAndSettle();
@@ -72,6 +76,201 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(methods, null);
     messenger.setMockMethodCallHandler(events, null);
+  });
+
+  for (final layout in [false, true]) {
+    testWidgets('环形历史滚满后改列宽仍按原顺序读写并保留选区，布局重排=$layout', (tester) async {
+      final terminal = await attach(tester, local: true);
+      final controller = tester
+          .widget<TerminalView>(find.byType(TerminalView))
+          .controller!;
+      terminal.resize(10, 6);
+      final buffer = terminal.mainBuffer;
+      buffer.clear();
+      buffer.setCursor(0, 0);
+      final data =
+          List.generate(3005, (n) => n.toString().padLeft(10, '_')).join() +
+          'END';
+      terminal.write(data);
+      expect(buffer.height, 3000);
+      final text = buffer.getText();
+      expect(text == data.substring(60), isTrue);
+      controller.setSelection(
+        buffer.createAnchor(2, 105),
+        buffer.createAnchor(9, 105),
+      );
+      final selected = buffer.getText(controller.selection!);
+      expect(selected, isNotEmpty);
+      if (layout) {
+        terminal.resize(20, 6, 8, 16);
+        await tester.pump(const Duration(milliseconds: 120));
+      } else {
+        terminal.resize(20, 6);
+      }
+      expect(buffer.height, 1500);
+      for (var i = 0; i < buffer.height; i++) {
+        if (buffer.lines[i].index != i) fail('物理行 $i 与逻辑行不一致');
+      }
+      expect(buffer.getText() == text, isTrue);
+      expect(buffer.getText(controller.selection!), selected);
+      controller.clearSelection();
+      terminal.write('!');
+      expect(buffer.getText() == '$text!', isTrue);
+      terminal.resize(9, 6);
+      expect(buffer.height, 3000);
+      expect(buffer.getText(), endsWith('END!'));
+      for (var i = 0; i < buffer.height; i++) {
+        if (buffer.lines[i].index != i) fail('缩窄后物理行 $i 与逻辑行不一致');
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('环形历史清除滚动区后，切到备用屏再改列宽不破坏主屏', (tester) async {
+    final terminal = await attach(tester, local: true);
+    terminal.resize(32, 6);
+    terminal.write('log\r\n' * 97 + 'done');
+    final buffer = terminal.mainBuffer;
+    buffer.clearScrollback();
+    expect(buffer.height, 6);
+    final text = buffer.getText();
+    terminal.write('\x1b[?1049h');
+    expect(terminal.isUsingAltBuffer, isTrue);
+    terminal.resize(40, 6);
+    terminal.write('\x1b[?1049l');
+    expect(terminal.isUsingAltBuffer, isFalse);
+    expect(buffer.getText(), text);
+    terminal.write('!');
+    expect(buffer.getText(), endsWith('done!'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final (kind, prefix, tail) in [
+    ('普通输出', '', 'abcdefghij' * 25),
+    ('批量 ASCII', '', 'abcdefghij' * 250),
+    ('中文宽字符', '', '终端输出中' * 25),
+    ('跨批宽字符', 'abcdefghij' * 249 + 'abcdefgh', '界'),
+    ('跨批表情', 'abcdefghij' * 24 + 'abcdefgh', '🚀'),
+  ]) {
+    testWidgets('首次写满再改宽不会覆盖末行文字：$kind', (tester) async {
+      final terminal = await attach(tester, local: true);
+      terminal.resize(10, 6);
+      final buffer = terminal.mainBuffer;
+      buffer.clear();
+      buffer.setCursor(0, 0);
+      if (prefix.isNotEmpty) terminal.write(prefix);
+      terminal.write(tail);
+      expect(buffer.cursorX, 9);
+      terminal.resize(18, 6);
+      terminal.write('!');
+      expect(buffer.getText(), '$prefix$tail!');
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('末列折行判定保留程序保存的光标，布局重排后依旧能恢复', (tester) async {
+    final terminal = await attach(tester, local: true);
+    terminal.resize(10, 6);
+    final buffer = terminal.mainBuffer;
+    buffer.clear();
+    buffer.setCursor(0, 0);
+    terminal.write('\x1b[2;3H\x1b7\x1b[1;1H');
+    final text = 'abcdefghij' * 25;
+    terminal.write(text);
+    terminal.resize(18, 6, 8, 16);
+    await tester.pump(const Duration(milliseconds: 120));
+    terminal.write('!');
+    expect(buffer.getText(), '$text!');
+    terminal.write('\x1b8');
+    expect((buffer.cursorX, buffer.cursorY), (2, 1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('末列明确定位或改写倒数第二格不触发待折行', (tester) async {
+    final terminal = await attach(tester, local: true);
+    final buffer = terminal.mainBuffer;
+    for (final edit in ['\x1b[10G', '\x1b[9GX']) {
+      terminal.resize(10, 6);
+      buffer.clear();
+      buffer.setCursor(0, 0);
+      terminal.write('abcdefghij' * 25);
+      terminal.write(edit);
+      expect(buffer.cursorX, 9);
+      terminal.resize(18, 6);
+      expect(buffer.cursorX, 9);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final finalWidth in [11, 20]) {
+    testWidgets('追加光标随折行重排，反复变宽变窄和选区均能保留，末宽=$finalWidth', (tester) async {
+      final terminal = await attach(tester, local: true);
+      terminal.resize(10, 6);
+      final buffer = terminal.mainBuffer;
+      buffer.clear();
+      buffer.setCursor(0, 0);
+      final text = 'abcdefghij' * 25 + 'END';
+      terminal.write(text);
+      final controller = tester
+          .widget<TerminalView>(find.byType(TerminalView))
+          .controller!;
+      controller.setSelection(
+        buffer.createAnchor(2, 10),
+        buffer.createAnchor(5, 10),
+      );
+      final selected = buffer.getText(controller.selection!);
+      expect(selected, 'cde');
+      // 253 个字符恰好排满 11 列，继续输出时应自然折行。改回其他宽度则须跟随末格。
+      for (final width in [20, 11, 24, 13, 11, 20, finalWidth]) {
+        terminal.resize(width, 6);
+        expect(buffer.getText(controller.selection!), selected);
+      }
+      terminal.write('!');
+      expect(buffer.getText(), '$text!');
+      expect(buffer.getText(controller.selection!), selected);
+      controller.clearSelection();
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('追加光标不改定位编辑、受限滚动区、插入模式或明确指定的最后一列', (tester) async {
+    final terminal = await attach(tester, local: true);
+    final buffer = terminal.mainBuffer;
+    void seed() {
+      terminal.resize(10, 6);
+      buffer.clear();
+      buffer.setCursor(0, 0);
+      terminal.write('abcdefghij' * 25 + 'END');
+    }
+
+    seed();
+    terminal.write('\x1b[2G');
+    terminal.resize(20, 6);
+    expect(buffer.cursorX, 1);
+    seed();
+    // 与文字末尾恰好同一列也不能把程序定位当成连续追加。
+    terminal.write('\x1b[4G');
+    terminal.resize(20, 6);
+    expect(buffer.cursorX, 3);
+    seed();
+    terminal.write('\x1b[2;5r\x1b[6;4H');
+    terminal.resize(20, 6);
+    expect(buffer.cursorX, 3);
+    seed();
+    terminal.write('\x1b[4h');
+    terminal.resize(20, 6);
+    expect(buffer.cursorX, 3);
+    terminal.write('\x1b[4l');
+    seed();
+    terminal.resize(11, 6);
+    terminal.write('\x1b[11G');
+    terminal.resize(20, 6);
+    expect(buffer.cursorX, 10);
+    seed();
+    terminal.write('\x1b[?1049h');
+    terminal.resize(20, 6);
+    expect(buffer.cursorX, 3);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('字号调整保留原终端和控制权，避免重复建立连接', (tester) async {

@@ -23,6 +23,27 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class DshNativeApiTest {
+    @Test fun accountErrorsRequireExactLocalSignalsAndOnlyShowFixedDescriptions() {
+        val signal = "本机账号请求未完成"
+        for ((code, expected) in listOf(
+            "403R-D" to "DeepSeek", "403R-P" to "ChatGPT", "403" to "本机",
+            "422L" to "未发送", "422" to "格式", "400" to "格式", "401" to "重新登录",
+            "409" to "授权", "404" to "模型", "413" to "过大",
+            "429-D" to "DeepSeek", "429-P" to "ChatGPT", "402" to "额度",
+            "408" to "超时", "504" to "超时", "503" to "暂时不可用",
+        )) {
+            assertTrue(code, expected in DshTurnFailure.describe(signal) { code })
+            assertTrue("未完成" in DshTurnFailure.describe("$signal synthetic-private-body") { fail(); null })
+            assertTrue("未完成" in DshTurnFailure.describe("synthetic $signal") { fail(); null })
+        }
+        assertTrue("未完成" in DshTurnFailure.describe(signal))
+        assertTrue("未完成" in DshTurnFailure.describe(signal) { "403R" })
+        assertTrue("未完成" in DshTurnFailure.describe(signal) { "https://synthetic.invalid/" })
+        assertTrue("授权" in DshTurnFailure.describe("账号暂不可用，请在账号与模型中刷新") { null })
+        assertTrue("额度" in DshTurnFailure.describe("请稍后重试或检查 DeepSeek 额度") { null })
+        assertTrue("未完成" in DshTurnFailure.describe("请稍后重试或检查 DeepSeek 额度"))
+    }
+
     @Test fun turnFailureClassifiesStorageAndNeverPassesHostTextThrough() {
         val fixtures = listOf(
             "EXDEV: link /data/sessions/synthetic/session.v1.jsonl" to "保存会话",

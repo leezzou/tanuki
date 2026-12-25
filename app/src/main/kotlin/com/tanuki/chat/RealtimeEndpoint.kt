@@ -7,6 +7,8 @@ import org.json.JSONObject
 internal fun realtimeOption(row: Frame): Frame? {
     if (row["enabled"] == false || row["available"] == false) return null
     if (row["provider"] !in listOf("openai", "magpie")) return null
+    val revision = (row["revision"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+    val edit = (row["editRevision"] as? String)?.takeIf { it.isNotBlank() } ?: revision
     val noAuth = row["noAuth"] == true
     val custom = (row["baseUrl"] as? String).orEmpty()
     if (noAuth && custom.isBlank() || !noAuth && row["hasKey"] != true) return null
@@ -17,26 +19,34 @@ internal fun realtimeOption(row: Frame): Frame? {
     val path = uri.rawPath
     if (!Regex("(/[a-zA-Z0-9._~-]+)*").matches(path) || path.split('/').any { it == "." || it == ".." }) return null
     return mapOf("id" to row["id"], "name" to row["name"], "noAuth" to noAuth,
+        "revision" to revision, "editRevision" to edit,
         "endpoint" to "wss://${uri.rawAuthority}$path/realtime")
 }
 
 internal class RealtimeSelection private constructor(val id: String, val model: String, private val choice: Frame) {
+    val revision get() = choice.getValue("revision") as String
+
     companion object {
         private val validModel = Regex("[a-zA-Z0-9][a-zA-Z0-9_./:+@-]{0,127}")
         fun read(args: Frame): RealtimeSelection {
             val id = args["id"] as String
             val model = args["model"] as String
             require(id.length in 1..64 && model.matches(validModel))
+            for (field in listOf("revision", "editRevision")) {
+                val value = args[field] as? String
+                require(!value.isNullOrBlank() && value.length <= 128)
+            }
             return RealtimeSelection(id, model, args - "model")
         }
     }
 
-    /** 授权返回后按原选择重新核查主机、端口、路径及认证方式，防止另一个窗口已更换服务。 */
+    /** 麦克风授权可能迟到。原地址更换密钥或暂停后恢复，也必须重新选择。 */
     fun authorize(profile: JSONObject): RealtimeCredentials {
         require(ChannelAccess.enabled(profile) && ChannelAccess.available(profile))
         val key = profile.optString("apiKey").takeIf { !profile.isNull("apiKey") }.orEmpty()
         val actual = realtimeOption(mapOf(
             "id" to profile.getString("id"), "name" to profile.getString("name"),
+            "revision" to profile.getString("revision"), "editRevision" to ChannelAccess.editRevision(profile),
             "provider" to profile.getString("provider"), "baseUrl" to profile.optString("baseUrl"),
             "noAuth" to profile.optBoolean("noAuth"), "hasKey" to key.isNotEmpty()
         ))

@@ -3,6 +3,7 @@ package com.tanuki.chat
 import android.content.Context
 import android.util.AtomicFile
 import com.tanuki.runtime.*
+import com.tanuki.storage.DataSnapshots
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,6 +52,8 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 /** 在选择器打开后更换密钥、删除模型或收紧范围时，不得借旧选择启动新的付费连接。 */
 internal data class AgentModelChoice(val id: String, val revision: String, val model: String)
 
+internal class LegacyDshChanged : IllegalStateException()
+
 internal fun resolvedCliRoute(route: String) = route.isNotBlank() && route != "pending" && route != "invalid"
 
 /** 切换确认页的原始选择。只有主动恢复 CLI 自带设置才能传空渠道。 */
@@ -72,7 +75,10 @@ internal class CliSelection private constructor(val pick: AgentModelChoice?) {
 }
 
 /** 除显式同步至本机 DSH 外，配置只用于新建本机 CLI 进程。读回给界面的投影不含密钥。 */
-internal class AccountProfiles(private val vault: SecretVault) {
+internal class AccountProfiles(private val vault: SecretVault, private val dshHome: (() -> String)?) {
+    constructor(vault: SecretVault) : this(vault, null)
+    constructor(vault: SecretVault, paths: Paths) : this(vault, { DataSnapshots.cliSessionLogin(paths, "") })
+
     val waiting = WaitingDshModels(vault)
     companion object {
         val compatible = mapOf(
@@ -89,10 +95,30 @@ internal class AccountProfiles(private val vault: SecretVault) {
         fun forHost(verifiedAgy: Boolean) = if (verifiedAgy) shared else withoutAgy
         private fun validModel(model: String) = ChannelAccess.valid(model)
     }
-    private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
-    private fun write(rows: List<JSONObject>) {
+    // 加密账号库不随快照替换，但旧 DSH 的登录会换人。仅核对这类账号，旧设备无恢复记录时保留原版本。
+    private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects().onEach { row ->
+        if (dshHome == null || !row.optBoolean("account") || row.isHosted()) return@onEach
+        val home = try { dshHome.invoke() } catch (_: Exception) {
+            // 恢复未完成或记录损坏只阻断本机 DSH，独立账号和 API Key 仍可用。
+            row.put("unverifiedDsh", true)
+            return@onEach
+        }
+        row.remove("unverifiedDsh")
+        if (row.optString("dshHome") == home) return@onEach
+        // 未写回时，多窗口重读也须看到同一新票据。连接版本同时用于归档、子进程目录和逐次授权。
+        val revision = UUID.nameUUIDFromBytes("dsh:$home:${row.getString("revision")}".toByteArray()).toString()
+        row.put("dshHome", home).put("revision", revision).remove("editRevision")
+        // 保留原分配占位，防止隐式改用 CLI 个人账号。目录刷新和重新启用渠道不能代替用户选择。
+        row.put("reviewDsh", JSONObject().also { pending ->
+            row.getJSONArray("agents").strings().forEach { pending.put(it, true) }
+        })
+    }
+
+    private fun pendingDsh(row: JSONObject, agent: String) = row.optJSONObject("reviewDsh")?.has(agent) == true
+
+    private fun write(rows: List<JSONObject>, removed: JSONObject? = null) {
         vault.put("profiles", JSONArray(rows).toString())
-        ActiveModelRequests.changed(rows)
+        ActiveModelRequests.changed(rows, removed)
     }
     // 保持已有会话的连接身份，避免旧设置页覆盖之后保存的渠道、授权和默认绑定。
     private fun edited(row: JSONObject) {
@@ -100,7 +126,11 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
-    fun list() = records().map(ChannelAccess::projection)
+    fun list() = records().map { row ->
+        val visible = ChannelAccess.projection(row)
+        val pending = row.getJSONArray("agents").strings().filter { pendingDsh(row, it) }
+        if (pending.isEmpty()) visible else visible + ("reviewDsh" to pending)
+    }
 
     // 旧版脚本的自设地址没有平台凭据，仅保留已明确分配给 CUSTOM 的私有配置。
     private fun localCustom(row: JSONObject) = !row.has("models") && !row.optBoolean("account") &&
@@ -112,7 +142,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
 
     // 本机 DSH 的授权由进程持有。只能启动明确分配过的助手和模型，撤权后不能改选目录首项。
     private fun boundDshModel(row: JSONObject, agent: String): String? {
-        if (agent !in row.getJSONArray("agents").strings()) return null
+        if (pendingDsh(row, agent) || agent !in row.getJSONArray("agents").strings()) return null
         val model = row.optJSONObject("choices")?.optString(agent).orEmpty().ifEmpty { row.optString("model") }
         return model.takeIf { ChannelAccess.valid(it) && ChannelAccess.allowed(row, agent, it) }
     }
@@ -426,7 +456,8 @@ internal class AccountProfiles(private val vault: SecretVault) {
             row.put("agents", JSONArray(assigned - agents.toSet()))
             for (agent in agents) row.optJSONObject("choices")?.remove(agent)
         }
-        write(listOf(record) + others)
+        // 曾同步到 DSH 的渠道更换服务时会换编号。成功保存后通知使用旧编号的语音连接。
+        write(listOf(record) + others, old?.takeIf { id != next })
         return record
     }
     // 一个渠道只存一份凭据。独立的模型选择不改其他 Agent 的连接和会话标识。
@@ -458,8 +489,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
     // 账号页还允许用户主动选择旧版 DSH 登录和自定义 CLI，安装引导仍只允许 bindChoice。
     fun applySelection(program: AgentProgram, selection: CliSelection) {
         val pick = selection.pick
-        if (pick != null) check(get(pick.id).getString("revision") == pick.revision)
-        assign(program, pick?.id.orEmpty(), pick?.model)
+        assign(program, pick?.id.orEmpty(), pick?.model, pick?.revision)
     }
 
     private fun validate(program: AgentProgram, profile: JSONObject, model: String?) {
@@ -477,6 +507,8 @@ internal class AccountProfiles(private val vault: SecretVault) {
     private fun pinned(program: AgentProgram, selection: CliSelection): JSONObject? {
         val pick = selection.pick ?: return null
         val profile = get(pick.id)
+        if (profile.getString("revision") != pick.revision && profile.has("dshHome") &&
+            !profile.optBoolean("unverifiedDsh")) throw LegacyDshChanged()
         check(profile.getString("revision") == pick.revision && validModel(pick.model))
         validate(program, profile, pick.model)
         // 普通 CLI 不得因旧渠道缺少凭据而借用个人官方登录。自定义 CLI 保留显式的无密钥配置。
@@ -492,9 +524,17 @@ internal class AccountProfiles(private val vault: SecretVault) {
         return ConversationRoute(profile.getString("name"), binding(program, profile, checkNotNull(selection.pick).model))
     }
 
-    fun assign(program: AgentProgram, id: String, model: String? = null) {
+    fun assign(program: AgentProgram, id: String, model: String? = null) = assign(program, id, model, null)
+
+    private fun assign(program: AgentProgram, id: String, model: String?, revision: String?) {
         val rows = records()
-        if (id.isNotEmpty()) validate(program, rows.single { it.getString("id") == id }, model)
+        if (id.isNotEmpty()) {
+            val selected = rows.single { it.getString("id") == id }
+            if (revision != null) check(selected.getString("revision") == revision)
+            if (pendingDsh(selected, program.name)) check(revision != null && model != null)
+            validate(program, selected, model)
+            selected.optJSONObject("reviewDsh")?.remove(program.name)
+        }
         for (profile in rows) {
             val assigned = profile.getJSONArray("agents").strings()
             val selected = profile.getString("id") == id
@@ -532,14 +572,16 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val row = rows.single { it.getString("id") == id }
         if (ticket != null) checkedEdit(row,ticket)
         require(!row.optBoolean("linked") && !row.optBoolean("account"))
-        write(rows.filterNot { it === row })
+        write(rows.filterNot { it === row }, row)
         waiting.drop(id)
         return row
     }
     private fun assigned(program: AgentProgram): JSONObject? {
         val rows = records().filter { program.name in it.getJSONArray("agents").strings() }
         check(rows.size <= 1) { "存在多个默认渠道，请重新选择" }
-        return rows.singleOrNull()
+        return rows.singleOrNull()?.also {
+            if (pendingDsh(it, program.name)) throw LegacyDshChanged()
+        }
     }
 
     // 仅为新对话固定用户当前指定的渠道，旧对话和分支继续使用原有选择。
