@@ -8,7 +8,9 @@
 
 **最终集成验证：** 完整 JVM **1408 tests / 144 XML / 0 failures / 0 errors / 0 skipped**；lint **0 errors / 117 warnings / 2 hints**。 本轮在合并工作树无过滤执行JVM/lint，BUILD SUCCESSFUL（59s）。普通release构建成功（15s，增量；package任务实际执行），既有开发证书由私有缓存init显式引用；APK身份/签名与六附件清单已独立核验。设备、Android仪器、真实链路未执行，API Key/真实模型/账号/真机仍暂停。
 
-入口：**设置 → 应用更新 → 检查更新**。这里更新 Tanuki APK，不是「组件维护与诊断」中的 DSH/Ubuntu/Node 更新。
+到 **设置 → 应用更新 → 检查更新** 下载豆芽 APK。下载期间可以保留会话。安装前，在同页「已打开」确认关闭各个本机 Agent，点「停止本机 DSH」。安装条件随实际进程退出重新计算，仍在进行的文件传输、登录或维护操作需要先结束。关闭会保留对话记录。
+
+更新官方 CLI 时请用对话「⋯ → 更新 Agent」，可以保持对话打开。更新本机 DSH 请用「设置 → 本机引擎」。详见[工作台操作](WORKBENCH.md#选择其他-agent)。
 
 ## 更新页信息层级
 

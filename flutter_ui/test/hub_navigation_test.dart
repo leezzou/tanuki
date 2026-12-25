@@ -70,7 +70,7 @@ void main() {
       ('Codex login', '账号与模型'),
       ('ChatGPT sign in', '账号与模型'),
       ('Claude api_key', '账号与模型'),
-      ('Qwen install', '安装与切换 Agent'),
+      ('Qwen install', 'Agent 管理'),
       ('DSH model', '账号与模型'),
       ('Antigravity 登录', '账号与模型'),
       ('Skills', 'MCP 与技能'),
@@ -80,7 +80,7 @@ void main() {
       ('逐个 选模', '账号与模型'),
       ('深色　主题', '外观与字号'),
       ('Ｃｏｄｅｘ　登陆', '账号与模型'),
-      ('claude 安装', '安装与切换 Agent'),
+      ('claude 安装', 'Agent 管理'),
       ('api-key', '账号与模型'),
       ('清除 缓存', '存储与空间'),
     ]) {

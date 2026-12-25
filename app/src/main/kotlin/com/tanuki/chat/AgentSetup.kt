@@ -1,6 +1,7 @@
 package com.tanuki.chat
 
 import com.tanuki.runtime.AgentBusy
+import com.tanuki.runtime.AgentUpgrade
 import com.tanuki.runtime.AgentPipe
 import com.tanuki.runtime.AgentProgram
 import kotlinx.coroutines.*
@@ -17,39 +18,57 @@ internal class AgentSetup(
         private set
     var checking = false
         private set
+    var onlineCheck = false
+        private set
 
     fun frames() = states.values.toList()
 
     /** 每次打开选择器只用一次只读检查。整批验证后再提交，不混合两个主机或两次检测的状态。 */
-    suspend fun refresh(inspect: suspend () -> AgentPipe) {
+    suspend fun refresh(online: Boolean = false, inspect: suspend () -> AgentPipe) {
         if (active != null || checking || !scope.isActive) return
         checking = true
+        onlineCheck = online
         changed()
         try {
             val results = try {
-                withTimeout(40_000L) { exchange(inspect) { readAgentInventory(it) } }
+                withTimeout(40_000L) { exchange(inspect) { readProgramInventory(it) } }
             } catch (_: TimeoutCancellationException) {
-                AgentProgram.entries.associateWith { "TIMEOUT" }
+                AgentProgram.entries.associateWith { mapOf("state" to "TIMEOUT") }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: AgentBusy) {
-                AgentProgram.entries.associateWith { "BUSY" }
+                AgentProgram.entries.associateWith { mapOf("state" to "BUSY") }
             } catch (_: Exception) {
-                AgentProgram.entries.associateWith { "FAILED" }
+                AgentProgram.entries.associateWith { mapOf("state" to "FAILED") }
             }
             if (!scope.isActive) return
-            results.forEach { (program, status) ->
-                states[program] = mapOf("program" to program.name, "state" to status)
+            results.forEach { (program, item) ->
+                val prior = states[program]
+                // 重开面板的本地检测只验证安装状态，不丢掉刚查询到的同版本升级结果。
+                val keep = (!online || item["source"] == "LOCAL") && prior?.get("state") == "INSTALLED" && item["version"] != null &&
+                    prior["version"] == item["version"] && prior["source"] in setOf("ONLINE","OFFLINE")
+                states[program] = if (keep) requireNotNull(prior) else item + ("program" to program.name)
             }
         } finally {
             checking = false
+            onlineCheck = false
             if (scope.isActive) changed()
         }
     }
 
-    fun begin(program: AgentProgram, install: Boolean) {
+    fun upgrade(program: AgentProgram, version: AgentUpgrade, start: suspend () -> AgentPipe) {
+        val row = requireNotNull(states[program])
+        require(program != AgentProgram.CUSTOM && row["state"] == "INSTALLED" &&
+            row["version"] == version.from && row["targetVersion"] == version.target)
+        begin(program, true, version, start)
+    }
+
+    fun begin(program: AgentProgram, install: Boolean) = begin(program, install, null) { open(program, install) }
+
+    private fun begin(program: AgentProgram, install: Boolean, upgrade: AgentUpgrade?, startPipe: suspend () -> AgentPipe) {
         check(active == null && !checking && scope.isActive)
         require(!install || program != AgentProgram.CUSTOM)
+        val previous = states[program].orEmpty()
         active = program
         val start = System.nanoTime()
         var status = "START"
@@ -59,6 +78,18 @@ internal class AgentSetup(
             states[program] = buildMap {
                 put("program", program.name)
                 put("state", status)
+                if (upgrade != null) {
+                    val success = status == "INSTALLED"
+                    put("version", if (success) upgrade.target else upgrade.from)
+                    put("targetVersion", upgrade.target)
+                    put("source", previous["source"])
+                    if (success) put("updated", true)
+                    else if (active == null) {
+                        // 更新失败时旧版本仍有效，允许继续使用及重新检查。
+                        put("state", "INSTALLED")
+                        put("updateError", status)
+                    }
+                }
                 put("elapsed", ((System.nanoTime() - start) / 1_000_000_000L).toInt())
                 if (total > 0L && status == "DOWNLOAD") {
                     put("received", received)
@@ -72,7 +103,7 @@ internal class AgentSetup(
             val tick = launch { while (isActive) { delay(1000); update() } }
             try {
                 status = withTimeout(if (install) 760_000L else 40_000L) {
-                    exchange({ open(program, install) }) { input ->
+                    exchange(startPipe) { input ->
                         readSetup(input, { bytes, size ->
                             withContext(Dispatchers.Main.immediate) {
                                 received = bytes
@@ -117,7 +148,7 @@ private suspend fun <T> exchange(open: suspend () -> AgentPipe, consume: suspend
     }
 
 private val checkResults = setOf("INSTALLED", "AVAILABLE", "MISSING", "NO_NODE", "OLD_NODE", "UNSUPPORTED", "FAILED")
-private val installResults = checkResults + setOf("NO_NPM", "NETWORK_ERROR", "SERVER_ERROR", "TLS_ERROR",
+private val installResults = checkResults + setOf("CHANGED", "NO_NPM", "NETWORK_ERROR", "SERVER_ERROR", "TLS_ERROR",
     "HASH_MISMATCH", "NO_SPACE", "DOWNLOAD_TIMEOUT", "UNPACK_FAILED", "NPM_FAILED")
 
 /** SSH 对端只可回传有限的标识符和数值，拒绝带正文的消息、额外字段和无界输入。 */
@@ -125,10 +156,10 @@ private class SetupReader(input: InputStream) {
     private val stream = input.buffered()
     fun line(): String {
         val text = StringBuilder()
-        repeat(40) {
+        repeat(76) {
             val byte = stream.read()
             if (byte == 10) return text.toString()
-            require(byte in 65..90 || byte in 48..57 || byte == 95 || byte == 32)
+            require(byte in 65..90 || byte in 48..57 || byte == 95 || byte == 32 || byte == 46)
             text.append(byte.toChar())
         }
         error("安装响应过长")
@@ -136,20 +167,37 @@ private class SetupReader(input: InputStream) {
     fun end() = require(stream.read() == -1)
 }
 
-internal fun readAgentInventory(input: InputStream): Map<AgentProgram, String> {
+internal fun readAgentInventory(input: InputStream): Map<AgentProgram, String> =
+    readProgramInventory(input).mapValues { (_, row) -> row.getValue("state") as String }
+
+internal fun readProgramInventory(input: InputStream): Map<AgentProgram, Frame> {
     val reader = SetupReader(input)
     require(reader.line() == "START")
-    val results = mutableMapOf<AgentProgram, String>()
+    val results = mutableMapOf<AgentProgram, Frame>()
     for (index in AgentProgram.entries.indices) {
         val line = reader.line()
         if (index == 0 && line == "NO_NODE") {
             reader.end()
-            return AgentProgram.entries.associateWith { "NO_NODE" }
+            return AgentProgram.entries.associateWith { mapOf("state" to "NO_NODE") }
         }
-        val key = AgentProgram.valueOf(line.substringBefore(' '))
-        val state = line.substringAfter(' ')
+        val fields = line.split(' ')
+        require(fields.size == 2 || fields.size == 5)
+        val key = AgentProgram.valueOf(fields[0])
+        val state = fields[1]
         require(state in checkResults && key !in results)
-        results[key] = state
+        results[key] = buildMap {
+            put("state", state)
+            if (fields.size == 5) {
+                require(state == "INSTALLED" && key != AgentProgram.CUSTOM)
+                val version = fields[2]
+                val target = fields[3]
+                require(AgentUpgrade.valid(version) && fields[4] in setOf("LOCAL", "ONLINE", "OFFLINE"))
+                if (version != target) AgentUpgrade(version, target)
+                put("version", version)
+                put("targetVersion", target)
+                put("source", fields[4])
+            }
+        }
     }
     require(reader.line() == "DONE")
     reader.end()

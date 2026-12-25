@@ -4,6 +4,7 @@ import com.tanuki.runtime.*
 import com.tanuki.storage.DataSnapshots
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -21,6 +22,8 @@ class UpdateManager(
     @Volatile private var job: Job? = null
     @Volatile private var foreground = false
     private var latestCheck: Job? = null
+    private val querying = MutableStateFlow<Job?>(null)
+    internal val checkingLatest = querying.map { it != null }
     val hasActiveOperation: Boolean get() = job?.isActive == true
     fun cancel() { job?.cancel() }
     private fun keepForeground():Boolean = try {
@@ -37,6 +40,9 @@ class UpdateManager(
             val current = manager.state.value.dsh
             if (!current.matches(DshVersions.VERSION)) return@launch
             val checkedAt = System.currentTimeMillis()
+            val query = coroutineContext.job
+            ensureActive()
+            querying.value = query
             val release = try {
                 OfficialDsh.latest()
             } catch (cancelled: CancellationException) {
@@ -46,6 +52,8 @@ class UpdateManager(
                 manager.state.update { OfficialDsh.publish(it, current, null) }
                 manager.event("官方 DSH 最新版检查失败，保留当前版本：" + Redact.text(error.message.orEmpty()).take(160))
                 return@launch
+            } finally {
+                querying.compareAndSet(query, null)
             }
             ensureActive()
             try { onCheckCompleted(release.version, checkedAt) }

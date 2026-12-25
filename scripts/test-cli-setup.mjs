@@ -17,10 +17,10 @@ const login = asset('codex-login');
 
 const programs = {
   CODEX: ['codex', '@openai/codex', '0.180.0'],
-  CLAUDE: ['claude', '@anthropic-ai/claude-code-', '2.1.357'],
+  CLAUDE: ['claude', '@anthropic-ai/claude-code-', '2.1.358'],
   GEMINI: ['gemini', '@google/gemini-cli', '0.74.1'],
   OPENCODE: ['opencode', 'opencode-', '1.19.6'],
-  QWEN: ['qwen','@qwen-code/qwen-code','0.31.0']
+  QWEN: ['qwen','@qwen-code/qwen-code','0.31.1']
 };
 
 function fixture(t, workspace = 'work') {
@@ -685,4 +685,134 @@ test('受管 Gemini 每次取用授权且不重叠 API 版本，暂停后同一�
     } else assert.deepEqual(await read(),{type:'error',reason:'channel'});
   }
   assert.equal(calls,1);
+});
+
+function previousVersion(agents,key,version) {
+  const base=join(agents,key);
+  const current=join(base,'current');
+  const old=fs.readlinkSync(current);
+  const target=join(base,version);
+  fs.renameSync(join(base,old),target);
+  fs.unlinkSync(current);
+  fs.symlinkSync(version,current);
+  const meta=join(target,'node_modules',programs[key][1],'package.json');
+  const details=JSON.parse(fs.readFileSync(meta));
+  details.version=details.version.replace(old,version);
+  fs.writeFileSync(meta,JSON.stringify(details));
+  return {base,current,old};
+}
+
+test('已安装版本可比较；升级仅切换当前链接，拒绝旧确认或回退', t=>{
+  const {run,mock,agents}=fixture(t);
+  mock();
+  assert.equal(run(['INSTALL','QWEN']).at(-1),'INSTALLED');
+  const {base,current,old}=previousVersion(agents,'QWEN','0.9.9');
+  assert.equal(run(['CHECK','QWEN']).at(-1),'INSTALLED');
+  assert.ok(run(['INVENTORY']).includes('QWEN INSTALLED 0.9.9 '+old+' LOCAL'));
+  assert.equal(run(['UPDATE','QWEN','0.9.8',old]).at(-1),'CHANGED');
+  assert.equal(run(['UPDATE','QWEN','0.9.9','0.9.8']).at(-1),'CHANGED');
+  assert.equal(run(['UPDATE','QWEN','0.9.9',old+';false']).at(-1),'UNSUPPORTED');
+  assert.equal(fs.readlinkSync(current),'0.9.9');
+  mock('fail');
+  assert.equal(run(['UPDATE','QWEN','0.9.9',old]).at(-1),'NPM_FAILED');
+  assert.equal(fs.readlinkSync(current),'0.9.9');
+  mock();
+  assert.deepEqual(run(['UPDATE','QWEN','0.9.9',old]),['START','DOWNLOAD','VERIFY','INSTALLED']);
+  assert.equal(fs.readlinkSync(current),old);
+  assert.ok(fs.existsSync(join(base,'0.9.9/node_modules/.bin/qwen')));
+  previousVersion(agents,'QWEN','9.0.0');
+  assert.equal(run(['INSTALL','QWEN']).at(-1),'INSTALLED');
+  assert.ok(run(['INVENTORY']).includes('QWEN INSTALLED 9.0.0 9.0.0 LOCAL'));
+  assert.equal(fs.readlinkSync(current),'9.0.0');
+});
+
+test('手动联网检查逐项隔离，官方元数据或签名无效时不激活', t=>{
+  const {run,mock,agents,work,home,bin}=fixture(t);
+  mock();
+  for(const p of ['CODEX','GEMINI']) assert.equal(run(['INSTALL',p]).at(-1),'INSTALLED');
+  const latest=programs.GEMINI[2];
+  function probe(args,dist) {
+    const pre="globalThis.fetch=async(url,options)=>{if(options.redirect!=='error'||!url.startsWith('https://registry.npmjs.org/')) process.exit(9);"+
+      "if(!url.includes('gemini-cli'))throw Error('private');"+
+      "return new Response(JSON.stringify("+JSON.stringify({name:'@google/gemini-cli',version:'9.8.7',dist})+"));};\n";
+    const result=spawnSync(process.execPath,['-e',pre+source,'--',...args],{
+      cwd:work,env:{HOME:home,PATH:bin},encoding:'utf8',timeout:10000
+    });
+    assert.equal(result.status,0,result.stderr);
+    return result.stdout.trim().split('\n');
+  }
+  const dist={tarball:'https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-9.8.7.tgz',
+    integrity:'sha512-'+Buffer.alloc(64).toString('base64'),signatures:[{sig:'not-signed'}]};
+  const focused=probe(['UPDATES','GEMINI'],dist);
+  assert.ok(focused.includes('CODEX INSTALLED '+programs.CODEX[2]+' '+programs.CODEX[2]+' LOCAL'));
+  assert.ok(focused.includes('GEMINI INSTALLED '+latest+' '+latest+' OFFLINE'));
+  assert.equal(run(['UPDATES','CUSTOM']).at(-1),'UNSUPPORTED');
+  const rows=probe(['UPDATES'],dist);
+  assert.ok(rows.includes('GEMINI INSTALLED '+latest+' '+latest+' OFFLINE'));
+  assert.ok(rows.includes('CODEX INSTALLED '+programs.CODEX[2]+' '+programs.CODEX[2]+' OFFLINE'));
+  assert.ok(rows.includes('QWEN MISSING'));
+  for(const data of [dist,{...dist,tarball:'https://bad.invalid/archive'}]) {
+    assert.equal(probe(['UPDATE','GEMINI',latest,'9.8.7'],data).at(-1),'HASH_MISMATCH');
+  }
+  assert.deepEqual(fs.readdirSync(join(agents,'GEMINI')).sort(),[latest,'current']);
+});
+
+test('同一已打开的对话在下一轮使用新版，本轮仍由原进程完成', {timeout:12000}, async t=>{
+  const {home,send,read,turn}=harness(t,'QWEN','qwen','process.exit(11)');
+  const root=join(home,'.local/share/douya-cli/QWEN');
+  function install(version) {
+    const bin=join(root,version,'node_modules/.bin');
+    fs.mkdirSync(bin,{recursive:true});
+    const event={type:'assistant',message:{content:[{type:'text',text:version}]}};
+    fs.writeFileSync(join(bin,'qwen'),'#!'+process.execPath+'\n'+
+      'require("node:fs").writeFileSync('+JSON.stringify(join(root,'started'))+',"1");'+
+      'setTimeout(()=>console.log('+JSON.stringify(JSON.stringify(event))+'),130)',{mode:0o700});
+    fs.symlinkSync(version,join(root,'next'));
+    fs.renameSync(join(root,'next'),join(root,'current'));
+  }
+  install('1.0.0');
+  send({type:'init'});
+  assert.equal((await read()).type,'ready');
+  const first=turn('first');
+  for(let n=0;n<300&&!fs.existsSync(join(root,'started'));n++)await new Promise(r=>setTimeout(r,10));
+  assert.ok(fs.existsSync(join(root,'started')));
+  install('1.1.0');
+  assert.equal((await first)[0].text,'1.0.0');
+  assert.equal((await turn('second'))[0].text,'1.1.0');
+});
+
+test('受管程序采用经注册表签名校验的新版，二次查询有变化时拒绝旧确认', t=>{
+  const {home,work,bin,mock,run,agents}=fixture(t);
+  mock();
+  assert.equal(run(['INSTALL','QWEN']).at(-1),'INSTALLED');
+  const {current}=previousVersion(agents,'QWEN','0.9.8');
+  // 官方公开发布记录中的签名样本。全程使用内存清单，安装仍由合成 npm 验证锁文件。
+  const release={
+    "name": "@qwen-code/qwen-code",
+    "version": "0.31.1",
+    "dist": {
+      "integrity": "sha512-8pJ7lhaeu+T/1uMYBtdOqYoozdyFFnoicKNDKqcmq6X1UWhvuAmO/X0h0ZMVmOL34EHnMlmcbvfkii8IJJ9luw==",
+      "tarball": "https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.31.1.tgz",
+      "signatures": [
+        {
+          "sig": "MEUCIQDGthhwhgRB0GUmUCY0/wGNCrc1d/36JVuNMgxRnst2mAIgEr/ROeeXPBKWtk/akBQIdPRXCy1Tewp3UsvY4h5ukfw="
+        }
+      ]
+    }
+  };
+  const older=source.replace("say('START');","pins['@qwen-code/qwen-code'][0]='0.9.8';say('START');");
+  function request(args) {
+    const pre="globalThis.fetch=async url=>{if(url!=='https://registry.npmjs.org/@qwen-code/qwen-code/latest')throw Error();"+
+      "return new Response(JSON.stringify("+JSON.stringify(release)+"));};\n";
+    const result=spawnSync(process.execPath,['-e',pre+older,'--',...args],{
+      cwd:work,env:{HOME:home,PATH:bin},encoding:'utf8',timeout:10000
+    });
+    assert.equal(result.status,0,result.stderr);
+    return result.stdout.trim().split('\n');
+  }
+  assert.ok(request(['UPDATES','QWEN']).includes('QWEN INSTALLED 0.9.8 0.31.1 ONLINE'));
+  assert.equal(request(['UPDATE','QWEN','0.9.8','0.31.0']).at(-1),'CHANGED');
+  assert.equal(fs.readlinkSync(current),'0.9.8');
+  assert.equal(request(['UPDATE','QWEN','0.9.8','0.31.1']).at(-1),'INSTALLED');
+  assert.equal(fs.readlinkSync(current),'0.31.1');
 });

@@ -101,6 +101,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     val workspaceStorage = WorkspaceStorage(paths)
     val requiredTools = MutableStateFlow(RequiredToolsStatus())
     internal val localAgentCount: Int get() = localAgents.count
+    internal val localAgentCounts get() = localAgents.counts
     internal val hasLiveChild: Boolean get() = child != null || localAgentCount != 0
     internal val hasPendingAutoRestart: Boolean get() = autoRestartJob?.isActive == true
     val components = RuntimeComponents(this)
@@ -242,10 +243,18 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         return openProgram(AgentProgram.entries.single { it.argv == args }, null)
     }
 
-    internal suspend fun openAgentInventory(connectionId: Int?): AgentPipe {
-        val request = withContext(Dispatchers.IO) { AgentSetupRequest.inventory(context) }
+    internal suspend fun openAgentInventory(connectionId: Int?, online: Boolean = false, only: AgentProgram? = null): AgentPipe {
+        val request = withContext(Dispatchers.IO) { AgentSetupRequest.inventory(context, online, only) }
         return agentAccess.open(connectionId, request.program, false) {
             if (connectionId == null) localAgentPipe(request.program.argv, request)
+            else remoteHost.openAgentSetup(request, connectionId)
+        }
+    }
+
+    internal suspend fun openAgentUpdate(program: AgentProgram, upgrade: AgentUpgrade, connectionId: Int?): AgentPipe {
+        val request = withContext(Dispatchers.IO) { AgentSetupRequest.update(context, program, upgrade) }
+        return agentAccess.update(connectionId, program) {
+            if (connectionId == null) localAgentPipe(program.argv, request)
             else remoteHost.openAgentSetup(request, connectionId)
         }
     }

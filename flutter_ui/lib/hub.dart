@@ -161,7 +161,8 @@ class _HubPageState extends State<_HubPage> {
     '账号与模型' =>
       '登录 授权 设备码 dsh api key apikey 填key 填写密钥 供应商 模型渠道 共享 按 agent 逐个 分配 选模 切换模型 chatgpt '
           '${_channelNames.values.join(' ')} ${_agentPrograms.map((p) => p.$2).join(' ')}',
-    '安装与切换 Agent' => _agentPrograms.map((p) => p.$2).join(' '),
+    'Agent 管理' =>
+      '安装 切换 install update close 更新 关闭 停止 已打开 检查更新 ${_agentPrograms.map((p) => p.$2).join(' ')}',
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
     '本机引擎' =>
@@ -336,7 +337,6 @@ class _HubPageState extends State<_HubPage> {
         ),
       ];
       final model = chat.text('currentModel');
-      final agent = chat.text('agent');
       final groups = <String, List<_HubRow>>{
         '账号与助手': [
           _HubRow(
@@ -349,9 +349,11 @@ class _HubPageState extends State<_HubPage> {
           ),
           _HubRow(
             Icons.smart_toy_outlined,
-            '安装与切换 Agent',
+            'Agent 管理',
             () => chooseAgent(context, chat),
-            detail: agent.isEmpty || chat.id.isEmpty ? null : '当前使用 $agent',
+            detail: _openAgents(chat).isEmpty
+                ? '安装、切换和更新'
+                : '已打开 ${_openAgents(chat).length} 个 · 更新与关闭',
           ),
           _HubRow(
             Icons.extension_outlined,
@@ -548,10 +550,30 @@ class _RuntimePage extends StatelessWidget {
     builder: (context, _) {
       final busy = chat.has('busy');
       final next = chat.has('updateAvailable');
+      final checking = chat.has('dshChecking');
+      final local =
+          !chat.has('remote') && !chat.has('sshOnly') && !chat.has('relayOnly');
+      final open = local && _openAgents(chat).isNotEmpty;
+      final online = chat.has('online') && local;
+      final waitingFor = switch ((open, online)) {
+        (true, true) => '关闭 Agent 并停止 DSH 后更新',
+        (true, false) => '关闭 Agent 后更新',
+        (false, true) => '停止服务后自动更新',
+        (false, false) => '空闲时自动更新',
+      };
+      final updateInfo = checking
+          ? '正在检查官方版本'
+          : next
+          ? '${chat.text('candidate')} · $waitingFor'
+          : switch (chat.text('dshUpdate')) {
+              'CURRENT' => '已是最新版本',
+              'CHECK_FAILED' => '未能检查更新，请重试',
+              'SUCCESS' => '已更新',
+              _ => '自动跟随官方 latest',
+            };
       final autoStart = chat.flag('autoStart');
       void toggleStart(bool value) =>
           chat.action('hubOption', {'key': 'autoStart', 'enabled': value});
-      final online = chat.has('online') && !chat.has('remote');
       return StudioBackdrop(
         child: Scaffold(
           backgroundColor: Colors.transparent,
@@ -564,6 +586,7 @@ class _RuntimePage extends StatelessWidget {
           body: ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              if (local) _RunningAgents(chat),
               _HubGroup('运行环境', [
                 _HubRow(
                   Icons.power_settings_new_rounded,
@@ -599,14 +622,20 @@ class _RuntimePage extends StatelessWidget {
                   Icons.bolt_rounded,
                   'DSH · ${chat.text('dsh')}',
                   null,
-                  detail: next
-                      ? '${chat.text('candidate')} · 停止服务后自动更新'
-                      : '自动跟随官方 latest',
-                  end: IconButton(
-                    tooltip: '检查更新',
-                    icon: const Icon(Icons.refresh_rounded),
-                    onPressed: busy ? null : () => chat.action('hubCheck'),
-                  ),
+                  detail: updateInfo,
+                  end: !local
+                      ? const SizedBox.shrink()
+                      : checking
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => chat.action('hubCheck'),
+                          child: const Text('检查更新'),
+                        ),
                 ),
                 if (busy && chat.has('preparingComponents')) ...[
                   _PreparationStatus(chat),
@@ -633,7 +662,9 @@ class _RuntimePage extends StatelessWidget {
                     online
                         ? Icons.stop_circle_outlined
                         : Icons.play_circle_outline_rounded,
-                    online ? '停止本机服务' : _prepareLabel(chat),
+                    online
+                        ? (next && !open ? '停止并更新 DSH' : '停止本机服务')
+                        : _prepareLabel(chat),
                     () => chat.action(online ? 'hubStop' : 'hubPrepare'),
                   ),
               ]),

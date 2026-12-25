@@ -21,7 +21,7 @@ const maxHistory = 128 * 1024;
 const failure = '运行失败，请检查登录、模型和工作区权限';
 const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const error = message => send({type:'error',message});
-let config, active, sessionId, binary, closing = false;
+let config, active, sessionId, binary, managedBinary = false, closing = false;
 let history = [];
 let trustRequest, trustedFolder;
 
@@ -55,12 +55,16 @@ function findBinary() {
   };
   if (program !== 'CUSTOM' && fs.lstatSync(current,{throwIfNoEntry:false})) {
     const version = fs.readlinkSync(current);
-    check(/^\d+\.\d+\.\d+$/.test(version) && fs.realpathSync(current) === path.join(root,version));
+    // 只读一次原子链接。即使下一瞬间切换版本，本轮仍使用完整的原目录。
+    check(/^\d+\.\d+\.\d+$/.test(version) && fs.realpathSync(path.join(root,version)) === path.join(root,version));
     const modules = path.join(root,version,'node_modules');
     const entry = fs.realpathSync(path.join(modules,'.bin',command));
     check(entry.startsWith(modules + '/') && executable(entry));
+    managedBinary = true;
     return entry;
   }
+  // 内置版消失时不能把渠道凭据交给 PATH 上的另一个同名命令。
+  check(!managedBinary);
   for (const dir of [...(process.env.PATH || '').split(':'),path.join(home,'.local/bin')]) {
     if (!path.isAbsolute(dir)) continue;
     const candidate = path.join(dir,command);
@@ -624,6 +628,8 @@ function prompt(text,approve) {
 function launch(turn,{args,input}) {
   let child;
   try {
+    // 自行安装的程序固定原路径，受管程序每轮启动前重新解析已核验版本。
+    if (managedBinary) binary = findBinary();
     child = spawn(binary,args,{env:environment(config,turn),stdio:['pipe','pipe','ignore'],detached:true});
   } catch { return finish(turn,1); }
   turn.child = child;

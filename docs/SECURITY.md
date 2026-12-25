@@ -6,7 +6,9 @@
 
 本机 DSH 由 APK 中的 Android ELF supervisor 通过 tawcroot 启动，Direct 可选。兼容性检查失败时自动回退到 Bionic PRoot 和 APK 中的 PRoot ELF loader。详见[本机启动方式](RUNTIME-LAUNCH.md)。从 0.1.23 起侧载包采用 targetSdk 28，以允许 Direct 加载私有运行库。使用旧目标版本会改变系统的执行和权限兼容行为，系统可能显示旧应用提醒。不得依赖这些启动方式来隔离不可信代码。无需 Root、Termux App、关闭 SELinux 或修改系统镜像。
 
-外部 Agent 仅在用户确认后安装到所选主机。内置脚本固定 npm 包、版本、平台和 SHA-512，使用独立临时 HOME、缓存和配置执行 `npm ci --ignore-scripts`，校验入口后原子切换。安装器只返回限定的阶段标识，原始诊断不进入聊天。SSH 主机、命令和 npm 自身仍须可信。运行后的 Agent 可使用所选账号的权限访问项目和 HOME，遵循各自的授权配置。
+外部 Agent 仅在用户确认后安装或更新到所选主机。自动检测只查当前安装。点击检查更新时由目标主机查询已装内置程序的官方元数据。首次安装及随 APK 分发的更新使用内置版本和摘要。联网更新限定三段数字版本、平台和包名，更新时重新获取并匹配确认的精确版本。npm 对照预置的[注册表签名公钥](https://registry.npmjs.org/-/npm/v1/keys)验证包名、版本和 SHA-512，拒绝重定向元数据和不同归档地址。密钥轮换时需核验并更新公钥。Goose 和 Pi 从各自 GitHub 正式发布中取得固定文件名及 SHA-256，Antigravity 读取 Google 平台清单并匹配版本、平台路径和 SHA-512。后两类信任官方 HTTPS 清单，摘要用于完整性校验。
+
+使用独立临时 HOME、缓存和配置执行 `npm ci --ignore-scripts`，校验入口后原子切换。每轮只从已选受管目录解析可执行文件，不会在受管目录消失后回退到 PATH 上的同名程序。安装器只返回限定的状态、版本和进度，原始诊断不进入聊天。SSH 主机、命令和 npm 自身仍须可信。运行后的 Agent 可使用所选账号的权限访问项目和 HOME，遵循各自的授权配置。
 
 PRoot 不隔离恶意插件与 App 自己的数据，也不提供恶意代码执行的完整边界。官方 DSH 默认权限与审批不被外壳关闭。所选版本的 Linux 沙箱链为 bwrap / Landlock，本模拟器实际返回 `LANDLOCK_ENFORCEMENT=unusable`，首页与诊断保留此结果。不能把程序成功启动当作沙箱成功；不使用假 runner 冒充隔离，也不静默切换 danger-full-access。
 

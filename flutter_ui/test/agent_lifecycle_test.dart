@@ -1,0 +1,238 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tanuki_ui/chat.dart';
+import 'package:tanuki_ui/main.dart';
+
+const _one = {
+  'id': 'a',
+  'cwd': 'Qwen Code',
+  'program': 'QWEN',
+  'title': '检查代码',
+  'external': true,
+  'archived': false,
+  'connection': 'A:1',
+  'live': true,
+  'running': true,
+};
+const _two = {
+  'id': 'b',
+  'cwd': 'Codex',
+  'program': 'CODEX',
+  'title': '检查代码',
+  'external': true,
+  'archived': false,
+  'connection': 'B:2',
+  'live': true,
+};
+const _update = {
+  'program': 'QWEN',
+  'state': 'INSTALLED',
+  'version': '0.9.8',
+  'targetVersion': '0.10.0',
+  'source': 'ONLINE',
+};
+const _base = {
+  'id': 'a',
+  'cli': true,
+  'live': true,
+  'running': true,
+  'program': 'QWEN',
+  'host': '本机',
+  'online': true,
+  'agentScope': 'pool',
+  'agent': 'Qwen Code',
+  'title': '检查代码',
+  'agentSetup': [_update],
+  'sessions': [_one, _two],
+};
+
+void main() {
+  late ChatModel chat;
+  late List<(String, Wire)> calls;
+  Future<void> mount(
+    WidgetTester tester, {
+    Wire extras = const {},
+    double width = 375,
+    double scale = 1,
+  }) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = Size(width, 812);
+    addTearDown(tester.view.reset);
+    calls = [];
+    chat = ChatModel(
+      dispatch: (method, args) async {
+        calls.add((method, args));
+      },
+    );
+    chat.apply({..._base, ...extras});
+    tester.platformDispatcher.textScaleFactorTestValue = scale;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> tap(WidgetTester t, Finder f) async {
+    await t.ensureVisible(f);
+    await t.pumpAndSettle();
+    await t.tap(f);
+    await t.pumpAndSettle();
+  }
+
+  List<(String, Wire)> lifecycle() => calls
+      .where(
+        (c) => const {
+          'agentUpdates',
+          'installAgent',
+          'updateAgent',
+          'archiveAgent',
+          'archiveAgents',
+          'closeAgent',
+          'stop',
+          'agent',
+          'hubStop',
+          'hubCheck',
+        }.contains(c.$1),
+      )
+      .toList();
+
+  testWidgets('当前 Agent 可关闭，二次确认中断回复，绝不顺带删除历史或关闭同名成员', (t) async {
+    await mount(t);
+    await tap(t, find.byTooltip('关闭 Agent'));
+    expect(find.textContaining('当前回复'), findsOneWidget);
+    expect(find.text('彻底删除'), findsNothing);
+    await tap(t, find.text('取消'));
+    expect(lifecycle(), isEmpty);
+    await tap(t, find.byTooltip('更多功能'));
+    await tap(t, find.text('关闭 Agent'));
+    await tap(t, find.text('确认关闭'));
+    expect(lifecycle().single.$1, 'archiveAgent');
+    expect(lifecycle().single.$2, {
+      'id': 'a',
+      'target': 'a',
+      'scope': 'pool',
+      'connection': 'A:1',
+    });
+  });
+
+  testWidgets('对话工具可联网检查并直接更新正在回答的程序，只发确认的两个版本号', (t) async {
+    await mount(t);
+    await tap(t, find.byTooltip('更多功能'));
+    await tap(t, find.text('更新 Agent'));
+    expect(lifecycle().single.$1, 'agentUpdates');
+    expect(lifecycle().single.$2['program'], 'QWEN');
+    expect(find.textContaining('0.9.8 → 0.10.0'), findsOneWidget);
+    await tap(t, find.byTooltip('更新 Qwen Code'));
+    expect(find.textContaining('下一条消息'), findsOneWidget);
+    expect(lifecycle(), hasLength(1));
+    await tap(t, find.text('确认更新'));
+    expect(lifecycle().map((e) => e.$1), ['agentUpdates', 'updateAgent']);
+    expect(lifecycle().last.$2, {
+      'id': 'a',
+      'scope': 'pool',
+      'program': 'QWEN',
+      'version': '0.9.8',
+      'targetVersion': '0.10.0',
+    });
+    chat.apply({
+      'agentSetup': [
+        {
+          ..._update,
+          'state': 'DOWNLOAD',
+          'received': 6,
+          'total': 10,
+          'elapsed': 2,
+        },
+      ],
+    });
+    await t.pump();
+    expect(find.textContaining('60%'), findsOneWidget);
+    expect(find.byTooltip('更新 Qwen Code'), findsNothing);
+    chat.apply({
+      'agentSetup': [
+        {..._update, 'version': '0.10.0', 'updated': true},
+      ],
+    });
+    await t.pumpAndSettle();
+    expect(find.textContaining('已更新'), findsOneWidget);
+    expect(find.byTooltip('更新 Qwen Code'), findsNothing);
+  });
+
+  testWidgets('运行列表可单独关后台与全部关闭，旧确认不能中断新一轮', (t) async {
+    await mount(t);
+    await tap(t, find.byTooltip('切换 Agent'));
+    expect(find.text('关闭'), findsNWidgets(2));
+    await tap(t, find.text('关闭').last);
+    await tap(t, find.text('确认关闭'));
+    expect(lifecycle().single.$2['target'], 'b');
+    await tap(t, find.text('关闭全部'));
+    chat.apply({
+      'sessions': [
+        _one,
+        {..._two, 'connection': 'B:3'},
+      ],
+    });
+    await t.pump();
+    await tap(t, find.text('确认关闭'));
+    expect(lifecycle(), hasLength(1));
+    await tap(t, find.text('关闭全部'));
+    await tap(t, find.text('确认关闭'));
+    expect(lifecycle().last.$1, 'archiveAgents');
+    expect(lifecycle().last.$2['connections'], {'a': 'A:1', 'b': 'B:3'});
+  });
+
+  testWidgets('相同名字的主机重连后不执行旧更新确认，远端不提供本机停止操作', (t) async {
+    await mount(t, extras: {'remote': true, 'sshOnly': true, 'online': false});
+    await tap(t, find.byTooltip('切换 Agent'));
+    expect(find.text('关闭 DSH'), findsNothing);
+    await tap(t, find.byTooltip('更新 Qwen Code'));
+    chat.apply({'agentScope': 'replacement'});
+    await t.pump();
+    await tap(t, find.text('确认更新'));
+    expect(lifecycle(), isEmpty);
+  });
+
+  testWidgets('检查失败保留启动，不把网络不可用显示为最新，窄屏可检查和关闭', (t) async {
+    await mount(
+      t,
+      width: 320,
+      scale: 1.45,
+      extras: {
+        'agentSetup': [
+          {..._update, 'source': 'OFFLINE', 'targetVersion': '0.9.8'},
+          {'program': 'CUSTOM', 'state': 'AVAILABLE'},
+        ],
+      },
+    );
+    await tap(t, find.byTooltip('切换 Agent'));
+    expect(find.textContaining('未能检查更新'), findsOneWidget);
+    expect(find.textContaining('已是最新'), findsNothing);
+    expect(find.byTooltip('更新 自定义 CLI'), findsNothing);
+    await tap(t, find.text('检查更新'));
+    expect(lifecycle().single.$1, 'agentUpdates');
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('本机 DSH 提供检查和停止入口，停止服务和关闭外部 Agent 分开', (t) async {
+    await mount(
+      t,
+      extras: {
+        'id': 'dsh',
+        'cli': false,
+        'agent': 'DSH',
+        'program': '',
+        'running': false,
+        'dsh': '0.3.0',
+        'installed': true,
+      },
+    );
+    await tap(t, find.byTooltip('更多功能'));
+    await tap(t, find.text('更新 DSH'));
+    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('关闭全部'), findsOneWidget);
+    expect(lifecycle().single.$1, 'hubCheck');
+    await tap(t, find.text('停止本机服务'));
+    expect(lifecycle().last.$1, 'hubStop');
+    expect(lifecycle().length, 2);
+  });
+}

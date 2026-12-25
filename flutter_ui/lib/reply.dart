@@ -139,6 +139,7 @@ class _ReplyMenu extends StatelessWidget {
                           'FAILED' => '失败',
                           'SUCCESS' => '已完成',
                           'RUNNING' => '进行中',
+                          'CANCELLED' => '已中断',
                           _ => '状态未知',
                         },
                       ),

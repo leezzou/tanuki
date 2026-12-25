@@ -23,6 +23,7 @@ part 'composer.dart';
 part 'questions.dart';
 part 'call.dart';
 part 'agents.dart';
+part 'agent_lifecycle.dart';
 part 'parallel.dart';
 part 'hub.dart';
 part 'hub_chrome.dart';
@@ -228,6 +229,18 @@ class _WorkbenchState extends State<Workbench> {
     } else if (method == 'agents' ||
         (method == 'create' && chat.has('sshOnly') && !chat.has('cli'))) {
       chooseAgent(context, chat);
+    } else if (method == 'closeCurrent') {
+      final active = _currentAgent(chat);
+      if (active != null) closeExternal(context, chat, active);
+    } else if (method == 'agentUpdate') {
+      if (chat.has('cli') && !chat.has('relayOnly')) {
+        chooseAgent(context, chat, updateProgram: chat.text('program'));
+      }
+    } else if (method == 'dshUpdate') {
+      if (!chat.has('remote') && !chat.has('sshOnly')) {
+        _pushHub(context, _RuntimePage(chat));
+        if (!chat.has('busy')) chat.action('hubCheck');
+      }
     } else if (method == 'settings') {
       showDouyaSettings(context, chat);
     } else if (method == 'workspace') {
@@ -297,6 +310,20 @@ class _WorkbenchState extends State<Workbench> {
         : [
             if (available) ('details', Icons.timeline_rounded, '会话详情'),
             ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
+            if (chat.has('cli') &&
+                chat.text('program').isNotEmpty &&
+                chat.text('program') != 'CUSTOM')
+              ('agentUpdate', Icons.system_update_alt_rounded, '更新 Agent'),
+            if (_currentAgent(chat) != null)
+              ('closeCurrent', Icons.power_settings_new_rounded, '关闭 Agent'),
+            if (!chat.has('cli') &&
+                !chat.has('remote') &&
+                !chat.has('sshOnly') &&
+                chat.text('dsh').isNotEmpty) ...[
+              ('dshUpdate', Icons.system_update_alt_rounded, '更新 DSH'),
+              if (nativeDsh)
+                ('hubStop', Icons.power_settings_new_rounded, '关闭 DSH'),
+            ],
             ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
             ('hosts', Icons.dns_outlined, '远程主机'),
             ('peers', Icons.groups_outlined, '并行协作'),
@@ -548,7 +575,17 @@ class _WorkbenchState extends State<Workbench> {
                                       chat.has('cli') ? 'peers' : 'terminal',
                                     ),
                                   ),
-                                if (viewport.width >= 358 &&
+                                if (viewport.width >= 320 &&
+                                    !chat.has('relayOnly') &&
+                                    _currentAgent(chat) != null)
+                                  IconButton(
+                                    tooltip: '关闭 Agent',
+                                    icon: const Icon(
+                                      Icons.power_settings_new_rounded,
+                                    ),
+                                    onPressed: () => _open('closeCurrent'),
+                                  )
+                                else if (viewport.width >= 358 &&
                                     id.isNotEmpty &&
                                     chat.flag('simple'))
                                   IconButton(
@@ -1130,7 +1167,7 @@ class _SessionsState extends State<_Sessions> {
                                 ),
                           trailing: external
                               ? IconButton(
-                                  tooltip: archived ? '删除归档' : '结束会话',
+                                  tooltip: archived ? '删除归档' : '关闭此 Agent',
                                   icon: Icon(
                                     archived
                                         ? Icons.delete_outline_rounded

@@ -333,6 +333,7 @@ internal class WorkspaceHub(
             "engines" to EngineLaunchMode.entries.map { mapOf("name" to it.name, "label" to it.title,
                 "restriction" to EngineLaunchPreferences.restriction(runtime.context, it)) },
             "ubuntu" to s.ubuntu, "node" to s.node, "dsh" to s.dsh, "candidate" to s.candidate,
+            "dshUpdate" to s.update.name,
             "updateAvailable" to (s.update == UpdateState.AVAILABLE && s.candidate.isNotBlank()),
             "preparingComponents" to s.preparingComponents, "phasePercent" to s.phasePercent,
             "serviceStarting" to (s.remote.usingPhone && s.service == ServiceState.STARTING),
@@ -404,7 +405,12 @@ internal class WorkspaceHub(
                 revision++
                 null
             }
-            "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubCancel", "hubRemote", "hubCheck", "hubStop" -> {
+            "hubCheck", "hubStop" -> {
+                check(!agents.remote && runtime.state.value.remote.usingPhone)
+                command(call.method)
+                null
+            }
+            "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubCancel", "hubRemote" -> {
                 command(call.method)
                 null
             }

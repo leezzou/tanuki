@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-0652-first-frame.md",
-  "recordSha256": "86d507c2c2938f16ec82baa1f31e61096c70085f07f2852b10309f76cff86a59",
-  "sourceFingerprint": "83e63fde06aac8fd64bf56e4e34097f6039cd4d038ee16b241d2b993f7d362b5",
-  "evidenceFingerprint": "035aef102c1ab15bc1cf6436134e38d2c408c6efbe7b5504984e72c258e108f7",
-  "fileCount": 1179
+  "record": "docs/handoffs/20261225-1016-agent-lifecycle.md",
+  "recordSha256": "4c706e0fef57eb1708fd17e13a8284c825268b4b69d61240716ac0405b02fec9",
+  "sourceFingerprint": "4628d514fbeac766242ad57f390a6596b5afdb460da0966bba1946c808d43337",
+  "evidenceFingerprint": "755cad5d4f39665eb9db944dc0c7fb5efb59c263a8b6193d3912f5f8fa39e758",
+  "fileCount": 1183
 }
