@@ -183,6 +183,7 @@ void main() {
   });
 
   testWidgets('输入提前触发解析只回执一次，切换连接不为未解析的旧数据放行', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final terminal = (await attach(tester)).terminal;
     await event({'type': 'output', 'data': '\x1b[?1h', sequenceKey: 1});
     expect(receipts, isEmpty);
@@ -328,6 +329,145 @@ void main() {
     await tester.pump(vsync);
     await tester.pump(vsync);
   }
+
+  for (final ssh in [false, true]) {
+    testWidgets('前台空闲时只提前处理一个尾包，下一批仍等帧，保持查询应答顺序 ssh=$ssh', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final chat = ssh ? null : ChatModel(dispatch: (_, _) async => null);
+      final term = await attach(
+        tester,
+        chat: chat,
+        local: !ssh,
+        sshScope: ssh ? 'computer-a' : null,
+      );
+      final times = <int>[];
+      const packet = 16 * 1024;
+      Future<void> batch(int sequence) async {
+        final tail = '\r\nlast-$sequence\x1b[6n';
+        await output('z' * packet);
+        await event({
+          'type': 'output',
+          'data': 'z' * (packet - tail.length) + tail,
+          sequenceKey: sequence,
+        });
+      }
+
+      final timer = Stopwatch()..start();
+      for (var step = 0; step < 16; step++) {
+        final first = step * 2 + 1;
+        await batch(first);
+        expect(receipts.length, first - 1);
+        // 事件队列在帧前运行。宿主只有在收到上一批解析回执后才会投递下一批。
+        Timer(Duration.zero, () async {
+          times.add(receipts.length);
+          if (receipts.length != first) return;
+          await batch(first + 1);
+          Timer(Duration.zero, () => times.add(receipts.length));
+        });
+        await tester.pump(vsync);
+        expect(times, [first, first]);
+        times.clear();
+        expect(receipts.length, first + 1);
+        expect(writes.length, first + 1);
+      }
+      debugPrint(
+        'DOUYA_TERMINAL idleSsh=$ssh simulatedFrames=16 simulatedBytes=1048576 receipts=${receipts.length} totalHostUs=${timer.elapsedMicroseconds}',
+      );
+      expect(term.terminal.buffer.getText(), contains('last-32'));
+      expect(
+        receipts.map((m) => m.arguments[sequenceKey]),
+        List.generate(32, (i) => i + 1),
+      );
+      for (final receipt in receipts) {
+        expect(receipt.arguments['attachment'], ticket);
+        expect(receipt.arguments['sshScope'], ssh ? 'computer-a' : null);
+        if (ssh) expect(receipt.arguments['page'], page);
+      }
+      expect(
+        calls
+            .where((m) => m.method == 'write' || m.method == 'displayConsumed')
+            .map((m) => m.method),
+        List.generate(64, (i) => i.isEven ? 'write' : 'displayConsumed'),
+      );
+      expect(writes.every((m) => m.arguments['typed'] == false), isTrue);
+      await tester.pumpWidget(const SizedBox());
+      chat?.dispose();
+    });
+  }
+
+  testWidgets('窗口失焦、遮挡或未收到手机尾包时只走原来的显示帧', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final term = await attach(tester);
+    int? early;
+    await event({'type': 'output', 'data': 'focus', sequenceKey: 1});
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    Timer(Duration.zero, () => early = receipts.length);
+    await tester.pump(vsync);
+    expect(early, 0);
+    expect(receipts.length, 1);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.tap(find.byTooltip('终端选项'));
+    await tester.pumpAndSettle();
+    await event({'type': 'output', 'data': 'covered', sequenceKey: 2});
+    Timer(Duration.zero, () => early = receipts.length);
+    await tester.pump(vsync);
+    expect(early, 1);
+    expect(receipts.length, 2);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    bool? written;
+    await output('unmarked');
+    Timer(
+      Duration.zero,
+      () => written = term.terminal.buffer.getText().contains('unmarked'),
+    );
+    await tester.pump(vsync);
+    expect(written, false);
+    expect(term.terminal.buffer.getText(), contains('unmarked'));
+    expect(receipts.length, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('回看、滚动和布局尚未稳定时不提前消耗显示额度', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final term = await attach(tester);
+    final scroll = term.scrollController!;
+    Future<void> slow(int sequence) async {
+      int? early;
+      await event({
+        'type': 'output',
+        'data': 'more\r\n',
+        sequenceKey: sequence,
+      });
+      Timer(Duration.zero, () => early = receipts.length);
+      await tester.pump(vsync);
+      expect(early, sequence - 1);
+      expect(receipts.length, sequence);
+    }
+
+    await output('previous\r\n' * 150);
+    await tester.pump(vsync);
+    expect(scroll.position.maxScrollExtent, greaterThan(300));
+    scroll.jumpTo(160);
+    await tester.pump();
+    await slow(1);
+    expect(scroll.position.pixels, closeTo(160, .01));
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    final drag = await tester.startGesture(tester.getCenter(view));
+    await drag.moveBy(const Offset(0, 40));
+    await drag.moveBy(const Offset(0, 40));
+    expect(scroll.position.isScrollingNotifier.value, isTrue);
+    await slow(2);
+    await drag.up();
+    await tester.pumpAndSettle();
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump(vsync);
+    await slow(3);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('只有本机后台显示超时才用新票据恢复，未确认输入、历史查询和焦点都不重放', (tester) async {
     final original = await attach(tester);

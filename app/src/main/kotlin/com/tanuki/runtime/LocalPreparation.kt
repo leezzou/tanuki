@@ -12,7 +12,7 @@ internal val RemoteHostStatus.usingPhone: Boolean
 fun localPreparationAction(snapshot: Snapshot, components: ComponentInventory, tools: RequiredToolsStatus): LocalPreparationAction {
     if (!snapshot.remote.usingPhone || snapshot.operationActive) return LocalPreparationAction.BUSY
     if (snapshot.update == UpdateState.RECOVERY_REQUIRED) return LocalPreparationAction.RECOVERY
-    val installed = components.ubuntuInstalled && components.nodeInstalled &&
+    val installed = components.developmentReady &&
         snapshot.environment == EnvironmentState.READY
     if (!installed) return LocalPreparationAction.INITIALIZE
     if (!tools.passed || !tools.ubuntuMarker.startsWith("${components.ubuntuVersion} ")) return LocalPreparationAction.TOOLS

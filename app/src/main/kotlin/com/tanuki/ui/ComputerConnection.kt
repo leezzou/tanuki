@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -12,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -28,7 +30,15 @@ internal const val HOST_KEY_HELP = "Mac 或 Linux 在电脑终端运行下方命
 internal const val HOST_KEY_COMMAND = "for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \"\$key\"; done"
 
 @Composable
-internal fun HostKeyHelp() {
+internal fun HostKeyHelp(addressCard: Boolean = false) {
+    var manual by remember(addressCard) { mutableStateOf(!addressCard) }
+    if (addressCard) {
+        Text("请在电脑二维码下方找到 SHA256，逐字核对上面的完整指纹。", style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { manual = !manual }) {
+            Text(if (manual) "收起核对命令" else "电脑没有显示指纹？")
+        }
+        if (!manual) return
+    }
     var windows by remember { mutableStateOf(false) }
     Text(if (windows) "在电脑的 PowerShell 运行下方命令，核对其中一条 SHA256 与手机完全一致。" else HOST_KEY_HELP,
         style = MaterialTheme.typography.bodySmall)
@@ -37,6 +47,70 @@ internal fun HostKeyHelp() {
             style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
     }
     TextButton(onClick = { windows = !windows }) { Text(if (windows) "查看 Mac / Linux 命令" else "查看 Windows 命令") }
+}
+
+/** 确认只清掉这个地址的旧记录。再次连接时仍走完整的首次确认。 */
+@Composable
+internal fun HostKeyRecoveryAction(review: HostKeyReview, c: TanukiUiCallbacks, enabled: Boolean) {
+    var open by remember(review) { mutableStateOf(false) }
+    OutlinedButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Text("核对电脑身份")
+    }
+    if (!open) return
+    var checked by remember(review) { mutableStateOf(false) }
+    var saving by remember(review) { mutableStateOf(false) }
+    var failed by remember(review) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    Dialog(
+        onDismissRequest = { if (!saving) open = false },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false)
+    ) {
+        Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("这台电脑的密钥已变化", style = MaterialTheme.typography.titleMedium)
+                Text(review.address)
+                Text("旧指纹", style = MaterialTheme.typography.labelLarge)
+                Text(review.previous, style = MaterialTheme.typography.bodySmall,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                Text("新指纹 · 尚未信任", style = MaterialTheme.typography.labelLarge)
+                Text(review.observed, style = MaterialTheme.typography.bodySmall,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                HostKeyHelp()
+                Text("此地址和端口的所有用户共用旧指纹。登录配置和现有连接将保留，下次连接仍需确认身份。",
+                    style = MaterialTheme.typography.bodySmall)
+                Row(
+                    modifier = Modifier.toggleable(checked, enabled = enabled && !saving && !failed,
+                        role = Role.Checkbox, onValueChange = { checked = it }).heightIn(min = 48.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Checkbox(checked, onCheckedChange = null, enabled = enabled && !saving && !failed)
+                    Text("已在电脑上核对新指纹，确认是本人更换", style = MaterialTheme.typography.bodySmall)
+                }
+                if (failed) Text("记录已变化或未能保存。请关闭并重新核对电脑。", color = MaterialTheme.colorScheme.error)
+                Button(
+                    enabled = enabled && checked && !saving && !failed,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        if (!enabled || !checked || saving || failed) return@Button
+                        saving = true
+                        scope.launch {
+                            try {
+                                if (c.forgetChangedHostKey(review)) open = false else failed = true
+                            } finally {
+                                saving = false
+                            }
+                        }
+                    }
+                ) { Text("仅忘记旧指纹") }
+                TextButton(onClick = { open = false }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+                    Text("暂不处理")
+                }
+            }
+        }
+    }
 }
 
 /** 临时输入不放入 SavedState，也不在主机、认证方式或对话框之间复用。 */
@@ -97,7 +171,7 @@ internal fun ComputerDialog(
         onClose()
     }
     fun submit(replacing: Int? = null) {
-        if (busy || model.remotePendingFingerprint != null) return
+        if (busy || model.remotePendingFingerprint != null || failure?.retryable == false) return
         val destination = parsed ?: run {
             problem = "请输入电脑 IP、主机名或 SSH 登录地址"
             return
@@ -141,12 +215,16 @@ internal fun ComputerDialog(
                 Column(Modifier.weight(1f).verticalScroll(scroll),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (pending != null) {
-                        HostKeyConfirmationCard(pending, model.remotePendingHost, cancelId, c)
+                        HostKeyConfirmationCard(
+                            pending, model.remotePendingHost, cancelId, c,
+                            addressCard = initialAddress.startsWith("ssh://") &&
+                                target == initialAddress && submitted?.sshPort == 22
+                        )
                     } else {
                         if (initialAddress.isNotEmpty() && initialAddress == target) {
                             Text(
                                 if (initialAddress.startsWith("ssh://")) "请核对电脑地址和用户名，确认手机与电脑在同一局域网"
-                                else "已从同一 Wi-Fi 选择电脑，请先核对地址",
+                                else "请核对电脑地址与端口后再登录",
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
@@ -209,6 +287,8 @@ internal fun ComputerDialog(
                             singleLine = true, modifier = Modifier.fillMaxWidth(),enabled = !busy && (!useKey || key != null),
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                        if (!useKey) Text("Windows 请用账户密码，不能用开机 PIN。", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("连接成功后，登录信息加密保存在这台手机上。",style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (busy) {
@@ -217,8 +297,11 @@ internal fun ComputerDialog(
                         } else if (problem.isNotEmpty() || failure != null || (mine && model.remoteError.isNotEmpty())) {
                             Text(problem.ifEmpty { failure?.reason ?: model.remoteError },color = MaterialTheme.colorScheme.error)
                             failure?.suggestion?.takeIf { it.isNotBlank() }?.let { Text(it,style = MaterialTheme.typography.bodyMedium) }
+                        } else if (mine && !model.remoteAttemptSucceeded && model.remoteMessage.isNotBlank()) {
+                            Text(model.remoteMessage, style = MaterialTheme.typography.bodyMedium)
                         }
-                        Button(onClick = { submit() },
+                        failure?.changedKey?.let { HostKeyRecoveryAction(it, c, !busy) }
+                        if (failure?.retryable != false) Button(onClick = { submit() },
                             enabled = !busy && model.remotePendingFingerprint == null && (!useKey || key != null),
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                             Text(if (busy) "请稍候" else if (failure != null) "重新连接" else "连接")

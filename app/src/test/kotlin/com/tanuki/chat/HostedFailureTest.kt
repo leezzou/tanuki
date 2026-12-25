@@ -7,6 +7,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class HostedFailureTest {
+    @Test fun onlyLocalDeepSeekValidationHasTheLocalMarker() {
+        val bad = """{"model":"deepseek-flash","messages":[{"role":"user","content":[{"type":"host_path"}]}]}"""
+        val local = runCatching {
+            deepSeekRequest("deepseek-flash",bad.toByteArray(),allowThinking=false)
+        }.exceptionOrNull() as Exception
+        assertEquals("422L",hostedStatus(local,verified=true,negotiated=true))
+        assertEquals("403",hostedStatus(local,verified=false,negotiated=true))
+        assertEquals("422",hostedStatus(local,verified=true,negotiated=false))
+        assertEquals("422",hostedStatus(PlanApiFailure(422),verified=true,negotiated=true))
+    }
+
     @Test fun keepKnownErrorsDistinctFromPermissionFailures() {
         for (code in listOf(400,401,402,403,404,408,409,413,422,429,500,502,503,504)) {
             assertEquals(code, hostedFailure(PlanApiFailure(code), true))

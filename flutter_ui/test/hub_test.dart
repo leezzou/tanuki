@@ -1,5 +1,8 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
@@ -7,11 +10,14 @@ import 'package:tanuki_ui/main.dart';
 void main() {
   late ChatModel chat;
   late List<(String, Wire)> calls;
+  late Wire launchOptions;
   setUp(() {
     calls = [];
+    launchOptions = {'profiles': []};
     chat = ChatModel(
       dispatch: (method, args) async {
         calls.add((method, args));
+        if (method == 'hubLaunchOptions') return launchOptions;
         if (method == 'hubProfiles')
           return {
             'profiles': [],
@@ -157,11 +163,86 @@ void main() {
     expect(find.text('准备就绪'), findsOneWidget);
     await tap(tester, '进入工作台');
     expect(calls.map((e) => e.$1), ['hubDone']);
+    expect(find.text('工作台'), findsOneWidget);
+    expect(find.text('文件管理器'), findsOneWidget);
+    expect(find.text('浏览器'), findsOneWidget);
+    expect(find.text('交互式终端'), findsOneWidget);
   });
 
-  testWidgets('引导选用 Codex 后同一请求进入新会话，不带旧会话编号二次退出', (tester) async {
+  testWidgets('宿主先结束引导再回执时只打开一次工作台，返回后仍能进入新对话', (tester) async {
+    final done = Completer<void>();
+    late ChatModel local;
+    local = ChatModel(
+      dispatch: (method, args) async {
+        calls.add((method, args));
+        if (method == 'hubDone') {
+          local.apply({'needsGuide': false});
+          await done.future;
+        }
+        return null;
+      },
+    );
+    local.apply({
+      'id': '',
+      'agentScope': 'phone',
+      'needsGuide': true,
+      'guideStep': 'ENVIRONMENT',
+      'online': false,
+      'baseReady': true,
+      'agentReady': true,
+      'prepare': 'CHOOSE_AGENT',
+    });
+    await tester.pumpWidget(DouyaApp(chat: local));
+    await tap(tester, '暂不安装');
+    await tap(tester, '下一步');
+    await tester.tap(find.text('进入工作台'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('工作台'), findsNothing);
+    done.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('工作台'), findsOneWidget);
+    expect(calls.where((e) => e.$1 == 'hubDone'), hasLength(1));
+    local.navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('工作台'), findsNothing);
+    expect(find.text('选择 Agent'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+    local.dispose();
+  });
+
+  testWidgets('退出引导未成功时保留进入工作台按钮供重试', (tester) async {
+    final local = ChatModel(
+      dispatch: (method, args) async {
+        if (method == 'hubDone')
+          throw PlatformException(code: 'offline', message: '暂时未能进入工作台');
+        return null;
+      },
+    );
+    local.apply({
+      'id': '',
+      'agentScope': 'phone',
+      'needsGuide': true,
+      'guideStep': 'ENVIRONMENT',
+      'online': false,
+      'baseReady': true,
+      'agentReady': true,
+      'prepare': 'CHOOSE_AGENT',
+    });
+    await tester.pumpWidget(DouyaApp(chat: local));
+    await tap(tester, '暂不安装');
+    await tap(tester, '下一步');
+    await tap(tester, '进入工作台');
+    expect(find.text('工作台'), findsNothing);
+    expect(find.text('进入工作台'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    local.dispose();
+  });
+
+  Future<void> prepareCodex(WidgetTester tester) async {
     chat.apply({
       'id': '',
+      'agentScope': 'phone',
       'agentReady': true,
       'baseReady': true,
       'installed': false,
@@ -179,9 +260,78 @@ void main() {
     expect(find.text('用 ChatGPT 登录'), findsNothing);
     await tap(tester, '选用');
     await tap(tester, '下一步');
+    expect(calls.where((e) => e.$1 == 'agentInventory'), hasLength(1));
+    expect(calls.where((e) => e.$1 == 'agent'), isEmpty);
+    calls.clear();
+  }
+
+  testWidgets('引导选用 Codex 后同一请求进入新会话，不带旧会话编号二次退出', (tester) async {
+    await prepareCodex(tester);
     await tap(tester, '开始对话');
-    expect(calls.map((e) => e.$1), ['agentInventory', 'agent']);
-    expect(calls.last.$2, {'id': '', 'program': 'CODEX', 'finishGuide': true});
+    expect(calls.map((e) => e.$1), ['hubLaunchOptions', 'agent']);
+    expect(calls.last.$2, {
+      'id': '',
+      'program': 'CODEX',
+      'finishGuide': true,
+      'scope': 'phone',
+      'useDefault': true,
+    });
+  });
+
+  testWidgets('引导遇到已暂停的默认渠道或不完整结果时不启动也不恢复个人计费', (tester) async {
+    await prepareCodex(tester);
+    for (final result in <Wire>[
+      {
+        'profiles': [
+          {
+            'id': 'fixture',
+            'enabled': false,
+            'agents': ['CODEX'],
+          },
+        ],
+      },
+      {},
+    ]) {
+      launchOptions = result;
+      calls.clear();
+      await tap(tester, '开始对话');
+      expect(calls.map((e) => e.$1), ['hubLaunchOptions']);
+      expect(find.text('开始对话'), findsOneWidget);
+    }
+  });
+
+  testWidgets('引导最后一步选择模型后固定本机、账号、原版本和模型', (tester) async {
+    await prepareCodex(tester);
+    launchOptions = {
+      'profiles': [
+        {
+          'id': 'fixture',
+          'name': '测试渠道',
+          'revision': 'fixture-v',
+          'provider': 'openai',
+          'visible': ['CODEX'],
+          'agents': [],
+          'model': 'flash',
+          'models': ['flash', 'pro'],
+          'shared': true,
+        },
+      ],
+      'compatible': {
+        'openai': ['CODEX'],
+      },
+    };
+    await tap(tester, '开始对话');
+    expect(calls.map((e) => e.$1), ['hubLaunchOptions']);
+    await tap(tester, 'pro');
+    expect(calls.last.$2, {
+      'id': '',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'profileId': 'fixture',
+      'model': 'pro',
+      'revision': 'fixture-v',
+      'finishGuide': true,
+    });
   });
 
   testWidgets('无 DSH 的工作台新建入口只打开 Agent 选择器', (tester) async {
@@ -298,6 +448,26 @@ void main() {
     await tap(tester, '取消准备');
     expect(calls.last.$1, 'hubCancel');
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('运行环境直达项目与备份，恢复入口分开显示且不会启动助手', (tester) async {
+    chat.apply({
+      'online': false,
+      'installed': false,
+      'runtimeControls': false,
+      'prepare': 'CHOOSE_AGENT',
+    });
+    await open(tester, showDouyaWorkspace);
+    await tap(tester, '运行环境');
+    expect(find.text('打开豆芽时启动 DSH'), findsNothing);
+    expect(find.text('运行状态与备份'), findsNothing);
+    await tap(tester, '项目与备份');
+    expect(calls.last.$1, 'backups');
+    expect(find.text('运行状态与恢复'), findsNothing);
+    chat.apply({'dshUpdate': 'RECOVERY_REQUIRED'});
+    await tester.pumpAndSettle();
+    await tap(tester, '运行状态与恢复');
+    expect(calls.map((e) => e.$1), ['backups', 'workspace']);
   });
 
   testWidgets('设置搜索直达偏好，工作台保留浏览器和文件', (tester) async {

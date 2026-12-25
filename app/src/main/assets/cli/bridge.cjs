@@ -103,7 +103,58 @@ function validSession(value) {
     && !/^(?:latest|last|\d{1,6})$/i.test(value);
 }
 
+// 仅接受本机宿主已经预览、确认、重新比对过的副本。SSH 桥不含 managedGateway。
+// 内容只从 init 管道进入内存。只在收到提问后发送给固定的解释器，不落盘、不进命令行。
+function customCopy(frame) {
+  if (!Object.hasOwn(frame,'customScript')) return;
+  const value=frame.customScript;
+  check(program==='CUSTOM' && process.argv.length===2 && typeof managedGateway!=='undefined' &&
+    !Object.hasOwn(frame,'apiKey') && value && Object.keys(value).sort().join(',')==='identity,kind,sha256,source');
+  const {kind,sha256,source,identity}=value;
+  check(typeof identity==='string' && /^[0-9a-f-]{36}$/.test(identity));
+  check(typeof source==='string' && source.length<=87384 && typeof sha256==='string');
+  const bytes=Buffer.from(source,'base64');
+  check(bytes.length>0 && bytes.length<=65536 && bytes.toString('base64')===source &&
+    require('node:crypto').createHash('sha256').update(bytes).digest('hex')===sha256);
+  const body=bytes.toString('utf8');
+  check(Buffer.from(body).equals(bytes) && body.trim() && !/[\p{Cf}\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)/u.test(body));
+  let executable, args, payload=bytes;
+  if (kind==='python') {
+    executable='/usr/bin/python3';
+    args=['-I','-u','-c',[
+      'import hashlib, os, sys',
+      'with os.fdopen(3, "rb") as stream: data=stream.read()',
+      'if hashlib.sha256(data).hexdigest()!=sys.argv[1]: sys.exit(74)',
+      'sys.argv=["douya-agent.py"]',
+      'exec(compile(data.decode("utf-8"),sys.argv[0],"exec"),{"__name__":"__main__", "__file__":sys.argv[0]})'
+    ].join('\n'),sha256];
+  } else if (kind==='sh' || kind==='bash') {
+    executable=kind==='bash'?'/bin/bash':'/bin/sh';
+    // 管道末尾加一次性结束标记，保留尾部换行，拒绝执行中途截断的代码。
+    const marker=randomUUID();
+    payload=Buffer.concat([bytes,Buffer.from(marker)]);
+    args=[...(kind==='bash'?['--noprofile','--norc']:[]),'-c',
+      'src=$(/bin/cat <&3) || exit 74; exec 3<&-; case "$src" in *"$1") src=${src%"$1"};; *) exit 74;; esac; shift; eval "$src"',
+      'douya-agent.'+kind,marker];
+  } else {
+    check(kind==='cjs' || kind==='mjs');
+    executable=process.execPath;
+    args=['-e',[
+      'const fs=require("node:fs"), bytes=fs.readFileSync(3); fs.closeSync(3);',
+      'if (require("node:crypto").createHash("sha256").update(bytes).digest("hex")!==process.argv[1]) process.exit(74);',
+      'process.argv=[process.execPath,"douya-agent.'+kind+'"];',
+      kind==='mjs'?'import("data:text/javascript;base64,"+bytes.toString("base64"));':
+        'new Function("require","module","exports","__filename","__dirname",bytes.toString("utf8").replace(/^#![^\\n]*/,""))'+
+        '(require,module,module.exports,process.argv[1],process.cwd());'
+    ].join('\n'),'--',sha256];
+  }
+  fs.accessSync(executable,fs.constants.X_OK);
+  check(fs.statSync(executable).isFile());
+  return {executable,args,payload,identity};
+}
+
 function init(frame) {
+  const copy=customCopy(frame);
   const managed=frame.managed===true;
   if (managed) {
     check(typeof managedGateway!=='undefined' &&
@@ -142,10 +193,11 @@ function init(frame) {
     }
     trimHistory();
   }
-  binary = resolveBinary(managed);
+  binary = copy?.executable ?? resolveBinary(managed);
   const profileRevision = frame.profileRevision ?? '';
   check(typeof profileRevision === 'string' && profileRevision.length <= 256 && !/[\x00-\x1f\x7f]/.test(profileRevision));
-  const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision,managed};
+  const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision,managed,copy,
+    waitForModelStart:managed && (program==='CODEX' || frame.waitForModelStart===true)};
   if (!managed) environment(result);
   config = result;
   send({type:'ready'});
@@ -231,7 +283,11 @@ function environment(settings,turn) {
   const set = (k,v) => { if (v) env[k] = v; };
   const separate = (program === 'PI' || program === 'OPENCODE') && apiKey;
   if (separate && program === 'OPENCODE') env.OPENCODE_DISABLE_PROJECT_CONFIG = env.OPENCODE_PURE = '1';
-  if (baseUrl || separate) {
+  if (settings.copy) {
+    // 独立 HOME 只减少误读官方配置，不是沙箱。不得继承可能带账号口令的代理地址。
+    env.HOME=isolatedHome('custom',provider,[settings.copy.identity,profileRevision,model]);
+    for (const key of Object.keys(env)) if (key.startsWith('XDG_') || /_PROXY$/i.test(key)) delete env[key];
+  } else if (baseUrl || separate) {
     env.HOME = settings.managed ? isolatedHome('managed',provider,[profileRevision,model])
       : isolatedHome(baseUrl,provider,separate ? [profileRevision,model] : []);
     for (const k of Object.keys(env)) if (k.startsWith('XDG_')) delete env[k];
@@ -603,8 +659,9 @@ function finish(turn,code) {
   if (turn.agyVersion) return send({type:'error',reason:'agyVersion'});
   if (code>0 && turn.workspaceProc && !turn.answer && !turn.id && !turn.authorized && limitedWorkspace())
     return send({type:'error',reason:'workspaceProc'});
-  if (incomplete && config.managed && !turn.authorized && turn.modelStatus===413)
-    return send({type:'error',reason:'requestTooLarge'});
+  if (incomplete && config.managed && turn.localLimit)
+    return send(!turn.modelStarted && !turn.toolCompleted
+      ? {type:'error',reason:'requestTooLarge'} : {type:'error',reason:'modelIncomplete',cause:'localLimit'});
   if (turn.modelIncomplete) {
     // Codex 只上报完整的助手块。中断时补回尚未显示的正文，仍走分片和凭据过滤。
     if(turn.partialResponse && !turn.answer)readEvent(turn,{type:'item.completed',
@@ -693,6 +750,7 @@ function authorize(turn) {
 }
 
 function prompt(text,approve,tools,reasoningEffort) {
+  if (program==='CUSTOM') check(!tools?.length);
   if(reasoningEffort!==undefined)
     check(config.managed && program==='CODEX' && managedGateway.acceptsEffort(config.model,reasoningEffort));
   const pending = trustRequest;
@@ -706,11 +764,12 @@ function prompt(text,approve,tools,reasoningEffort) {
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
   const request = invocation(text);
   const turn = active = {text,workspace,id:request.id,buffer:'',answer:'',pending:''};
+  // 本机授权只签发临时票据，待最终请求体校验通过后再提交通知。
+  if (config.waitForModelStart) turn.pendingModel=true;
   if (config.managed && program==='CODEX') {
     turn.reasoningEffort=reasoningEffort;
     // Codex 在请求模型前就把输入写入自己的线程。只有通过本地思考校验才可保留该线程。
     // 即使界面未提供强度选项，CLI 仍可按自己的设置请求思考。
-    turn.pendingModel=true;
     turn.conversation={};
     if (reasoningThread && sessionId===reasoningThread.id) turn.previous=reasoningThread;
     reasoningThread=undefined;
@@ -734,6 +793,7 @@ function prompt(text,approve,tools,reasoningEffort) {
         claudeTools:program==='CLAUDE'?(turn.device?.names??[]):undefined,
         onReasoningUnavailable:reason=>{turn.reasoningError=reason;},
         onModelStart:()=>{
+          turn.modelStarted=true;
           if (!turn.pendingModel) return;
           turn.pendingModel=false;
           send({type:'modelStarted'});
@@ -745,8 +805,9 @@ function prompt(text,approve,tools,reasoningEffort) {
           if(program==='CODEX' && partial) turn.partialResponse=partial;
           turn.modelStopped=true;
         },
-        onModelStatus:status=>{
+        onModelStatus:(status,origin)=>{
           if (turn.modelStopped) return;
+          if (status===413 && origin==='local') turn.localLimit=true;
           turn.modelStatus=status===200?0:status;
           // 账号请求失败后由用户决定是否重试。Claude 可能在首次失败后自行切换成非流式请求。
           if (turn.modelStatus && (turn.hosted || program==='CLAUDE' || turn.toolCompleted ||
@@ -824,7 +885,9 @@ function launch(turn,{args,input}) {
         permissions:{deny,allow:turn.agy.allow}}));
     }
     const inspect=limitedWorkspace();
-    child = spawn(binary,args,{env,cwd:turn.cwd,stdio:['pipe','pipe',inspect?'pipe':'ignore'],detached:true});
+    const stdio=['pipe','pipe',inspect?'pipe':'ignore'];
+    if (config.copy) stdio.push('pipe');
+    child = spawn(binary,config.copy?.args??args,{env,cwd:turn.cwd,stdio,detached:true});
     if (inspect) checkWorkspaceError(child.stderr,turn);
   } catch (cause) {
     turn.agyVersion=cause===agyVersionError;
@@ -839,6 +902,11 @@ function launch(turn,{args,input}) {
     try { consume(turn,chunk); } catch { turn.failed = true; stop(turn); }
   });
   child.once('close',code => finish(turn,code));
+  if (config.copy) {
+    const code = child.stdio[3];
+    code.on('error',()=>{ turn.failed=true; stop(turn); });
+    code.end(config.copy.payload);
+  }
   child.stdin.end(input);
 }
 

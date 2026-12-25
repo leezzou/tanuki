@@ -50,9 +50,16 @@ internal object RootPermission {
     }
 }
 
+// 只读清单与终端使用同一客体的普通用户。写操作和登录仍持互斥的兼容装载器租约。
+internal val CommandKind.inPrivilegedGuest: Boolean get() = when (this) {
+    CommandKind.INVENTORY, CommandKind.BRIDGE, CommandKind.SESSION, CommandKind.TERMINAL, CommandKind.PROBE -> true
+    CommandKind.CLIENT, CommandKind.MAINTENANCE -> false
+}
+
 internal abstract class PrivilegedBackend(
-    owner: RuntimeCoordinator, id: String, title: String
+    owner: RuntimeCoordinator, id: String, title: String, lockSlot: Int
 ) : LinuxBackend(owner, id, title) {
+    private val supervisor = RuntimeSupervisor.privileged(lockSlot)
     final override fun restriction(): String? {
         val access = owner.rootAccess
         val kernel = access.kernel
@@ -65,14 +72,18 @@ internal abstract class PrivilegedBackend(
     }
 
     final override fun getCapabilities() = RuntimeCapabilities(
-        true, true, false, title, owner.compatible.title, privateProc = owner.rootAccess.kernel?.privateProc == true
+        owner.terminalStatus(id), supervisor, false, title, owner.compatible.title,
+        privateProc = owner.rootAccess.kernel?.privateProc == true,
+        requiredNamespaces = when {
+            restriction() != null -> emptyList()
+            id == RootLaunch.CONTAINER -> listOf("mnt","pid","ipc","uts")
+            owner.rootAccess.kernel?.privateProc == true -> listOf("mnt","pid")
+            else -> listOf("mnt")
+        }
     )
 
-    // apt、安装器与登录适配器保留独立的无特权装载器。会话、终端、功能探测在所选客体运行。
-    final override fun loader(command: GuestCommand): LinuxBackend = when (command.kind) {
-        CommandKind.MAINTENANCE, CommandKind.CLIENT -> owner.compatible
-        else -> this
-    }
+    final override fun loader(command: GuestCommand): LinuxBackend =
+        if (command.kind.inPrivilegedGuest) this else owner.compatible
 
     final override fun plan(layout: GuestLayout): EngineLaunchPlan {
         // 保留本次探测的能力快照。操作期间的授权撤销不能使私有进程目录悄然降级。
@@ -91,7 +102,7 @@ internal abstract class PrivilegedBackend(
 }
 
 internal class DroidSpacesBackend(owner: RuntimeCoordinator) :
-    PrivilegedBackend(owner, RootLaunch.CONTAINER, "DroidSpaces")
+    PrivilegedBackend(owner, RootLaunch.CONTAINER, "DroidSpaces", lockSlot = 2)
 
 internal class ChrootBackend(owner: RuntimeCoordinator) :
-    PrivilegedBackend(owner, RootLaunch.COMPAT, "chroot")
+    PrivilegedBackend(owner, RootLaunch.COMPAT, "chroot", lockSlot = 1)

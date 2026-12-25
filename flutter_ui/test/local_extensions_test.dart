@@ -15,6 +15,7 @@ void main() {
     WidgetTester tester, {
     bool ready = true,
     bool selectionRequired = false,
+    bool projectRequired = false,
     bool empty = false,
     bool dsh = false,
     bool ssh = false,
@@ -91,6 +92,7 @@ void main() {
             case 'read':
               return {'body': instruction};
             case 'probe':
+              if (projectRequired) return {'ok': false, 'issue': 'project'};
               if (selectionRequired) return {'ok': false, 'issue': 'selection'};
               return {'ok': true, 'count': 4, 'ms': 21};
             case 'access':
@@ -258,6 +260,16 @@ void main() {
     await tap(tester, find.byTooltip('停用 docs'));
     expect(servers.first['enabled'], false);
     expect(servers.first['agents'], ['PI']);
+  });
+
+  testWidgets('项目映射失效不能误报 MCP 服务错误或自动重试', (tester) async {
+    await open(tester, projectRequired: true);
+    await menu(tester, 'docs');
+    await text(tester, '检测连接');
+    await text(tester, '确认检测');
+    expect(find.textContaining('重新选择或取消项目映射'), findsOneWidget);
+    expect(find.textContaining('检查服务配置'), findsNothing);
+    expect(calls.where((entry) => entry.$2['op'] == 'probe'), hasLength(1));
   });
 
   testWidgets('手动选择失效时提示检查运行方式，不误报 MCP 配置错误', (tester) async {

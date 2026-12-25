@@ -112,15 +112,52 @@ class _PreparationStatusState extends State<_PreparationStatus> {
   }
 }
 
+// 组件准备情况与启动许可分开判断。手动选择失效时检测到的候选方式不能代替用户确认。
+bool _localBasePrepared(ChatModel chat) =>
+    !(chat.has('busy') && chat.has('preparingComponents')) &&
+    !chat.has('remote') &&
+    !chat.has('sshOnly') &&
+    !chat.has('relayOnly') &&
+    (chat.has('baseReady') ||
+        chat.has('online') ||
+        chat.text('prepare') == 'CHOOSE_AGENT');
+
+enum _RuntimeIssue {
+  npm('npm 需要修复', '在运行环境中修复 Node.js，原有项目和账号会保留。'),
+  unavailable('重新检测运行方式', '暂时没有可用的运行方式，请重新检测。'),
+  manual('已选运行方式不可用', '请重新选择运行方式，或检查授权后继续。'),
+  stopped('本机环境已停止', '请先启动已安装的环境，再继续设置。');
+
+  const _RuntimeIssue(this.title, this.detail);
+  final String title;
+  final String detail;
+}
+
+_RuntimeIssue? _localRuntimeIssue(ChatModel chat) {
+  if (!chat.has('remote') &&
+      !chat.has('sshOnly') &&
+      !chat.has('relayOnly') &&
+      !chat.has('busy') &&
+      chat.has('npmMissing'))
+    return _RuntimeIssue.npm;
+  if (!_localBasePrepared(chat)) return null;
+  if (chat.has('engineUnavailable')) return _RuntimeIssue.unavailable;
+  if (chat.has('engineFallback')) return _RuntimeIssue.manual;
+  if (chat.has('runtimeStopped')) return _RuntimeIssue.stopped;
+  return null;
+}
+
 // 用户明确选择 DSH 时直接进入会话，已有会话沿用原来的选择。
 Future<void> _startDshConversation(ChatModel chat) async {
   if (!chat.has('online') ||
+      _localRuntimeIssue(chat) != null ||
       chat.has('remote') ||
       chat.has('cli') ||
       chat.has('creating'))
     return;
   if (chat.id.isEmpty && !await _openFirstSession(chat)) return;
   if (chat.has('online') &&
+      _localRuntimeIssue(chat) == null &&
       !chat.has('remote') &&
       !chat.has('cli') &&
       chat.has('needsGuide')) {
@@ -141,6 +178,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
   ChatModel get chat => widget.chat;
   int continuation = 2;
   String? program;
+  String? customRevision;
   bool opening = false;
 
   void _back(int step) {
@@ -158,46 +196,101 @@ class _DouyaSetupState extends State<DouyaSetup> {
   void _pick() => chooseAgent(
     context,
     chat,
-    onPrepared: (selected) {
+    onPrepared: (selected, revision) {
       if (mounted)
         setState(() {
           program = selected;
+          customRevision = revision;
           continuation = 3;
         });
     },
   );
 
   Future<void> _finish() async {
-    if (opening) return;
+    if (opening || _localRuntimeIssue(chat) != null) return;
     final selected = program;
     if (selected == null) {
-      await chat.action('hubDone');
+      // 宿主可能先推送引导已结束的状态，使本组件早于回执销毁。只在原来的会话页打开工作台。
+      final source = chat;
+      final scope = source.text('agentScope');
+      final origin = ModalRoute.of(context);
+      final navigator = Navigator.of(context);
+      setState(() => opening = true);
+      try {
+        if (await source.tryAction('hubDone', const {}) &&
+            navigator.mounted &&
+            origin?.isCurrent == true &&
+            source.text('agentScope') == scope) {
+          unawaited(
+            navigator.push(_hubRoute(_HubPage(chat: source, settings: false))),
+          );
+        }
+      } finally {
+        if (mounted) setState(() => opening = false);
+      }
       return;
     }
     if (selected == 'DSH' && chat.has('online')) {
       await _startDshConversation(chat);
       return;
     }
-    final scope = chat.text('agentScope');
-    final source = chat.id;
+    final target = chat;
+    final scope = target.text('agentScope');
+    final source = target.id;
+    var interrupted = false;
     bool current() =>
         mounted &&
-        scope == chat.text('agentScope') &&
-        chat.id == source &&
-        !chat.has('remote') &&
-        !chat.has('sshOnly') &&
-        _agentReady(chat);
+        !interrupted &&
+        identical(chat, target) &&
+        continuation == 4 &&
+        program == selected &&
+        target.has('needsGuide') &&
+        target.text('guideStep') == 'ENVIRONMENT' &&
+        scope == target.text('agentScope') &&
+        target.id == source &&
+        _localBasePrepared(target) &&
+        _localRuntimeIssue(target) == null &&
+        _agentReady(target);
+    // 选模弹窗或查询尚未返回时一旦失去启动条件，即便环境稍后恢复，也必须重新点击。
+    void observe() {
+      if (!current()) interrupted = true;
+    }
+
+    target.addListener(observe);
     setState(() => opening = true);
     try {
       final args = <String, dynamic>{'program': selected};
-      if (selected != 'DSH' && scope.isNotEmpty) {
+      if (selected != 'DSH') {
+        if (scope.isEmpty) {
+          chat.message('尚未确认当前主机，请重新选择助手');
+          return;
+        }
         if (selected == 'ANTIGRAVITY') {
           await chat.action('agentInventory');
           if (!current()) return;
         }
         final response = await chat.query('hubLaunchOptions', {'scope': scope});
         if (!current()) return;
-        final available = _agentOptions(Wire.from(response as Map), selected);
+        if (response is! Map || response['profiles'] is! List) {
+          chat.message('账号读取失败，请重试');
+          return;
+        }
+        final options = Wire.from(response);
+        // 引导不启动额外的 DSH 服务。保留已分配记录，不能因过滤而改用 CLI 个人账号。
+        final available = _agentOptions(
+          options,
+          selected,
+        ).where((row) => !_usesDshLogin(row)).toList();
+        if (selected == 'CUSTOM') {
+          final custom = options['customCli'] as Map?;
+          if (custom?['enabled'] != true ||
+              customRevision == null ||
+              custom?['revision'] != customRevision) {
+            chat.message('自定义 CLI 已变化，请返回重新选择');
+            return;
+          }
+          args.addAll({'scope': scope, 'customRevision': customRevision});
+        }
         if (available.isNotEmpty) {
           if (!mounted) return;
           final pick = await _pickLaunchModel(
@@ -213,7 +306,13 @@ class _DouyaSetupState extends State<DouyaSetup> {
             'model': pick.$2,
             'scope': scope,
           });
-        } else if (selected == 'ANTIGRAVITY') {
+        } else {
+          if (records(options['profiles']).any(
+            (row) => (row['agents'] as List?)?.contains(selected) == true,
+          )) {
+            chat.message('已选渠道不可用，请返回「账号与模型」重新选择');
+            return;
+          }
           args.addAll({'scope': scope, 'useDefault': true});
         }
       }
@@ -222,6 +321,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
     } on PlatformException catch (error) {
       if (mounted) chat.reportActionError(error);
     } finally {
+      target.removeListener(observe);
       if (mounted) setState(() => opening = false);
     }
   }
@@ -229,14 +329,11 @@ class _DouyaSetupState extends State<DouyaSetup> {
   @override
   Widget build(BuildContext context) {
     final second = chat.text('guideStep') == 'ENVIRONMENT';
-    final ready =
-        !chat.has('remote') &&
-        (chat.has('baseReady') ||
-            chat.has('online') ||
-            chat.text('prepare') == 'CHOOSE_AGENT');
+    final issue = _localRuntimeIssue(chat);
+    // 运行环境页只负责恢复启动条件。返回后保留已选助手和原步骤，不代用户继续。
     final step = !second
         ? 0
-        : ready
+        : issue == null && _localBasePrepared(chat)
         ? continuation
         : 1;
     final motion = MediaQuery.disableAnimationsOf(context)
@@ -250,7 +347,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
       guide: true,
       height: short ? 42 : 48,
     );
-    final mainAction = step == 0 ? null : _command(step);
+    final mainAction = step == 0 || issue != null ? null : _command(step);
     return PopScope(
       canPop: !second,
       onPopInvokedWithResult: (popped, _) {
@@ -431,6 +528,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
       onPressed: blocked
           ? null
           : () {
+              if (_localRuntimeIssue(chat) != null) return;
               switch (step) {
                 case 1:
                   chat.action('hubPrepare');
@@ -475,8 +573,10 @@ class _SetupContents extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final available = chat.number('space') / 1073741824;
-    final ready =
-        (chat.has('online') || chat.has('baseReady')) && !chat.has('remote');
+    final online = chat.has('online');
+    final ready = _localBasePrepared(chat);
+    final issue = _localRuntimeIssue(chat);
+    final recovery = step == 0 ? null : issue;
     final abi = chat.text('deviceAbi');
     final memory = chat.number('deviceMemory') / 1073741824;
     final device = [
@@ -536,49 +636,67 @@ class _SetupContents extends StatelessWidget {
           const SizedBox(height: 19),
         ],
         Text(
-          ['欢迎使用豆芽', '准备本机环境', '选择你的助手', '账号与模型', '准备就绪'][step],
+          recovery?.title ??
+              ['欢迎使用豆芽', '准备本机环境', '选择你的助手', '账号与模型', '准备就绪'][step],
           style: theme.textTheme.headlineSmall?.copyWith(
             fontWeight: FontWeight.w700,
           ),
         ),
         const SizedBox(height: 8),
         Text(
-          [
-            '想在哪里运行助手？',
-            busy ? '准备期间可以先设置账号和模型。' : '安装 Ubuntu、Node.js、Python、Git 和编译工具。',
-            '基础环境已就绪。可以安装多个 Agent，或稍后再选。',
-            selected.isEmpty
-                ? '先添加账号或 API Key，稍后再分配给助手。'
-                : '为 $selected 选择账号和可用模型，也可以稍后设置。',
-            selected.isEmpty ? '从工作台打开文件或选择助手。' : '接下来使用 $selected。',
-          ][step],
+          recovery?.detail ??
+              [
+                '想在哪里运行助手？',
+                busy
+                    ? '准备期间可以先设置账号和模型。'
+                    : '安装 Ubuntu、Node.js、Python、Git 和编译工具。',
+                chat.has('baseReady')
+                    ? '基础环境已就绪。可以安装多个 Agent，或稍后再选。'
+                    : online
+                    ? '本机服务已连接。可以选用已有助手，稍后检查基础环境。'
+                    : '可以先选择助手，稍后检查基础环境。',
+                selected.isEmpty
+                    ? '先添加账号或 API Key，稍后再分配给助手。'
+                    : '为 $selected 选择账号和可用模型，也可以稍后设置。',
+                selected.isEmpty ? '从工作台打开文件或选择助手。' : '接下来使用 $selected。',
+              ][step],
           style: theme.textTheme.bodyMedium?.copyWith(
             fontSize: 15,
             color: colors.onSurfaceVariant,
           ),
         ),
         SizedBox(height: short ? 16 : 30),
-        if (step == 0) ...[
-          _SetupTile(
-            Icons.phone_android_rounded,
-            '使用本机',
-            chat.has('remote')
-                ? '请先断开远程连接'
-                : abi.isNotEmpty && !chat.has('arm64')
-                ? '需要 ARM64 设备'
-                : ready && chat.has('engineUnavailable')
-                ? '重新检测运行方式'
-                : ready
-                ? ['本机已就绪', ?modeHint].join(' · ')
-                : device.isNotEmpty
-                ? [?modeHint, device].join(' · ')
-                : '在手机上运行，建议预留 4 GB',
-            chat.has('remote') || (abi.isNotEmpty && !chat.has('arm64'))
-                ? null
-                : ready && chat.has('engineUnavailable')
-                ? () => _pushHub(context, _RuntimePage(chat))
-                : () => chat.action('hubNext'),
-          ),
+        if (step == 0 || recovery != null) ...[
+          if (recovery != null)
+            _SetupTile(
+              Icons.layers_outlined,
+              '运行环境',
+              null,
+              () => _pushHub(context, _RuntimePage(chat)),
+            )
+          else
+            _SetupTile(
+              Icons.phone_android_rounded,
+              '使用本机',
+              chat.has('remote')
+                  ? '请先断开远程连接'
+                  : abi.isNotEmpty && !chat.has('arm64')
+                  ? '需要 ARM64 设备'
+                  : issue != null
+                  ? issue.title
+                  : ready && chat.has('baseReady')
+                  ? ['本机已就绪', ?modeHint].join(' · ')
+                  : ready && online
+                  ? '本机服务已连接'
+                  : device.isNotEmpty
+                  ? [?modeHint, device].join(' · ')
+                  : '在手机上运行，建议预留 4 GB',
+              chat.has('remote') || (abi.isNotEmpty && !chat.has('arm64'))
+                  ? null
+                  : issue != null
+                  ? () => _pushHub(context, _RuntimePage(chat))
+                  : () => chat.action('hubNext'),
+            ),
           const SizedBox(height: 12),
           _SetupTile(
             Icons.dns_outlined,

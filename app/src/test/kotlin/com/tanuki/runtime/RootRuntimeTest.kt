@@ -5,6 +5,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RootRuntimeTest {
+    @Test fun compatibilityClientAndPrivilegedMountNeverShareWritersInEitherOrder() {
+        val compat = BackendRegistration("PROOT", RuntimeSupervisor.APP)
+        val direct = BackendRegistration("DIRECT", RuntimeSupervisor.APP)
+        assertEquals(direct.id, direct.leaseOwner(compat).id)
+        for (id in listOf(RootLaunch.COMPAT, RootLaunch.CONTAINER)) {
+            val selected = BackendRegistration(id, RuntimeSupervisor.privileged(7))
+            val mount = selected.leaseOwner(selected)
+            val client = selected.leaseOwner(compat)
+            assertEquals(id, mount.id)
+            assertEquals(7,mount.supervisor.slot)
+            assertEquals(0,client.supervisor.slot)
+            assertNotEquals(client, mount)
+            assertNotEquals(client.id, compat.id)
+            assertTrue(runCatching { compat.leaseOwner(selected) }.isFailure)
+            val guards = mutableListOf<RuntimeWriter?>()
+            val leases = FilesystemLeases { _, owner -> guards.add(owner); java.io.Closeable { } }
+            for ((first, other) in listOf(client to mount, mount to client)) {
+                leases.acquire("qa", first).use {
+                    leases.acquire("qa", first).use { assertEquals(2, leases.count("qa")) }
+                    assertTrue(runCatching { leases.acquire("qa", other) }.isFailure)
+                    assertEquals(1, leases.count("qa"))
+                }
+                leases.acquire("qa", other).close()
+            }
+            assertEquals(listOf(client, mount, mount, client), guards)
+        }
+    }
+
     @Test fun probesRequireTheHostAndFunctionalKernelSupport() {
         assertNull(RootKernel.decode("uid=0(root)"))
         assertNull(RootKernel.decode("DOUYA_ROOT_V1 8191\nuntrusted"))
@@ -44,9 +72,9 @@ class RootRuntimeTest {
     }
 
     @Test fun onlyPrivilegedProbesCheckNamespaceAndDescriptorContracts() {
-        val ordinary = RuntimeCapabilities(true, false, false, "local", "local")
+        val ordinary = RuntimeCapabilities(true, RuntimeSupervisor.APP, false, "local", "local")
         assertEquals("", ordinary.processFileProbe())
-        val limited = ordinary.copy(privileged = true)
+        val limited = ordinary.copy(supervisor = RuntimeSupervisor.privileged(1))
         assertTrue(limited.processFileProbe().contains("fs.existsSync('/proc/self')"))
         val isolated = limited.copy(privateProc = true).processFileProbe()
         assertTrue("process.ppid !== 1" in isolated)
@@ -110,28 +138,28 @@ class RootRuntimeTest {
         val active = mutableListOf<String?>()
         val gate = FilesystemLeases { id, name ->
             val guard = RuntimeLock.acquire(id,name)
-            active.add(name)
-            java.io.Closeable { guard.close(); active.remove(name) }
+            active.add(name?.id)
+            java.io.Closeable { guard.close(); active.remove(name?.id) }
         }
         try {
-            val first = gate.acquire(root,RootLaunch.COMPAT)
-            val second = gate.acquire(root,RootLaunch.COMPAT)
+            val first = gate.acquire(root,RuntimeWriter(RootLaunch.COMPAT, RuntimeSupervisor.privileged(1)))
+            val second = gate.acquire(root,RuntimeWriter(RootLaunch.COMPAT, RuntimeSupervisor.privileged(1)))
             first.close()
             assertEquals(listOf(RootLaunch.COMPAT),active)
-            assertThrows(IllegalStateException::class.java) { gate.acquire(root,RootLaunch.CONTAINER) }
+            assertThrows(IllegalStateException::class.java) { gate.acquire(root,RuntimeWriter(RootLaunch.CONTAINER, RuntimeSupervisor.privileged(2))) }
             second.close()
             assertTrue(active.isEmpty())
             assertThrows(IllegalStateException::class.java) {
-                gate.transition(root) { check(active.size == 1 && active[0] == null); error("\u6a21\u62df\u5931\u8d25") }
+                gate.transition(root) { check(active.size == 1 && active[0] == null); error("模拟失败") }
             }
             assertTrue(active.isEmpty())
-            gate.acquire(root,RootLaunch.CONTAINER).use { assertEquals(listOf(RootLaunch.CONTAINER),active) }
-            gate.acquire(root,"DIRECT").use { assertEquals(listOf("DIRECT"),active) }
+            gate.acquire(root,RuntimeWriter(RootLaunch.CONTAINER, RuntimeSupervisor.privileged(2))).use { assertEquals(listOf(RootLaunch.CONTAINER),active) }
+            gate.acquire(root,RuntimeWriter("DIRECT")).use { assertEquals(listOf("DIRECT"),active) }
             val lock = File(dir,".runtime.lock")
             assertTrue(lock.delete())
             val marker = File(dir,"marker").apply { writeText("unchanged") }
             java.nio.file.Files.createSymbolicLink(lock.toPath(), marker.toPath())
-            assertThrows(IllegalStateException::class.java) { gate.acquire(root,"PROOT") }
+            assertThrows(IllegalStateException::class.java) { gate.acquire(root,RuntimeWriter("PROOT")) }
             assertEquals("unchanged",marker.readText())
             java.nio.file.Files.delete(lock.toPath())
         } finally {

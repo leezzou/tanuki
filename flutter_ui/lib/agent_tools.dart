@@ -302,7 +302,9 @@ class _AgentToolsPageState extends State<_AgentToolsPage> {
                     style: Theme.of(ctx).textTheme.titleMedium,
                   ),
                   const SizedBox(height: 12),
-                  const Text('列出目录、读取和新建文件都需逐次确认，不会覆盖文件。应用进程结束后授权失效。'),
+                  const Text(
+                    '查看目录、读取和新建文件都需逐次确认。对已有文件的修改需你审核后才能应用。应用进程结束后授权失效。',
+                  ),
                 ],
               ),
               actions: [

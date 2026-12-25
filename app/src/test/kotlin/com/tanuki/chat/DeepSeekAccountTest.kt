@@ -152,6 +152,38 @@ class DeepSeekAccountTest {
         }
     }
 
+    @Test fun 服务401应原样报告并中断同一旧授权的另一请求而403保留账号() = runBlocking {
+        withTimeout(5000) {
+            val id = broker.connect(grant)
+            val row = profiles.changeAccess(id, mapOf("visible" to listOf("CLAUDE", "CODEX")))
+            val selected = PlanSelection(id, row.getString("revision"), model, "CLAUDE")
+            suspend fun send(choice: PlanSelection) = runCatching {
+                broker.stream(choice, body, {}, ByteArrayOutputStream())
+            }
+            service.status = 403
+            val refusal = send(selected).exceptionOrNull()
+            assertTrue(refusal is PlanApiFailure && refusal.status == 403)
+            assertTrue(profiles.get(id).optBoolean("signedIn"))
+
+            val entered = CompletableDeferred<Unit>()
+            service.status = 200
+            service.onRequest = {
+                entered.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+            val other = async { send(selected.copy(agent = "CODEX")) }
+            try {
+                entered.await()
+                service.status = 401
+                val expired = send(selected).exceptionOrNull()
+                assertTrue(expired is PlanApiFailure && expired.status == 401)
+                assertFalse(profiles.get(id).optBoolean("signedIn"))
+                assertNull(vault.get("auth_$id"))
+                assertTrue(other.await().exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            } finally { other.cancel() }
+        }
+    }
+
     @Test fun 暂时断网保留缓存而拒绝授权会使既有会话失效() = runBlocking {
         val id = broker.connect(grant)
         profiles.changeAccess(id,mapOf("visible" to listOf("CODEX")))
@@ -331,6 +363,45 @@ class DeepSeekAccountTest {
         assertThrows(Exception::class.java) { deepSeekRequest("other",body, allowThinking = false) }
     }
 
+    @Test fun 普通账号模式只接受紧随工具调用的完整回执() = runBlocking {
+        val id = broker.connect(grant)
+        val row = profiles.changeAccess(id, mapOf("visible" to listOf("CLAUDE")))
+        val selected = PlanSelection(id, row.getString("revision"), model, "CLAUDE")
+        fun turn(role: String, vararg blocks: JSONObject) = JSONObject().put("role",role)
+            .put("content",JSONArray(blocks.toList()))
+        fun call(id: String) = JSONObject().put("type","tool_use").put("name","weather")
+            .put("id",id).put("input",JSONObject())
+        fun result(id: String) = JSONObject().put("type","tool_result")
+            .put("tool_use_id",id).put("content","synthetic")
+        val note = JSONObject().put("type","text").put("text","note")
+        val one = turn("assistant",call("a"))
+        val two = turn("assistant",call("a"),call("b"))
+        val first = turn("user",result("a"))
+        suspend fun send(vararg turns: JSONObject) {
+            val request = JSONObject(String(body))
+            turns.forEach { request.getJSONArray("messages").put(it) }
+            broker.stream(selected, request.toString().toByteArray(), {}, ByteArrayOutputStream())
+        }
+        suspend fun denied(vararg turns: JSONObject) {
+            val failure = runCatching { send(*turns) }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+        }
+        denied(first)
+        denied(one)
+        denied(two,first)
+        denied(one,turn("user",result("b")))
+        denied(one,turn("user",result("a"),result("a")))
+        denied(turn("assistant",call("a"),call("a")),first)
+        denied(one,turn("user",note),first)
+        denied(one,turn("assistant",note),first)
+        denied(two,turn("user",result("b"),note,result("a")))
+        denied(two,turn("user",result("b")),first)
+        assertEquals(0,service.requests)
+        // 并行结果顺序、失败回执和另一次独立调用复用编号均不应影响合法历史。
+        send(two,turn("user",result("b").put("is_error",true),result("a"),note),one,first)
+        assertEquals(1,service.requests)
+    }
+
     @Test fun 搜索只能在成功的回执里引用本次已声明的客户端工具() {
         val name = "mcp__douya__browser_view"
         fun request() = JSONObject("""{
@@ -365,5 +436,86 @@ class DeepSeekAccountTest {
         denied { it.getJSONArray("messages").getJSONObject(0).put("content",JSONArray().put(ref(it))) }
         denied { it.put("system",JSONArray().put(ref(it))) }
         denied { it.getJSONArray("messages").getJSONObject(1).put("content",JSONArray().put(ref(it))) }
+    }
+
+    @Test fun 只有已授权的Claude可在Flash会话中按原序加载已声明的延迟工具() = runBlocking {
+        val flash = "deepseek-flash"
+        val name = "mcp__douya__browser_view"
+        fun request() = JSONObject("""{
+          "model":"$flash","system":"初始说明","messages":[
+            {"role":"user","content":"查看"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"ToolSearch","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"已完成"}]},
+            {"role":"system","content":[{"type":"text","text":"仅本轮"},
+              {"type":"tool_addition","tool":{"type":"tool_reference","name":"$name"}}]},
+            {"role":"user","content":"继续"}
+          ],"tools":[{"name":"ToolSearch","input_schema":{"type":"object"}},
+            {"name":"$name","defer_loading":true,"input_schema":{"type":"object"}}]
+        }""")
+        val received = mutableListOf<JSONObject>()
+        val simulated = object : DeepSeekApi by service {
+            override fun list(token: String) = JSONObject("""{"data":[{"id":"$flash"},{"id":"deepseek-v4-pro"}]}""")
+            override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
+                assertEquals(grant, token)
+                received.add(JSONObject(String(data)))
+                started()
+            }
+        }
+        val account = DeepSeekBroker(vault,simulated)
+        val id = account.connect(grant)
+        val row = profiles.changeAccess(id,mapOf("visible" to listOf("CLAUDE","CODEX")))
+        val route = PlanSelection(id,row.getString("revision"),flash,"CLAUDE")
+        suspend fun send(data: JSONObject, target: PlanSelection = route) =
+            account.stream(target,data.toString().toByteArray(),{},ByteArrayOutputStream())
+        fun system(data: JSONObject) = data.getJSONArray("messages").getJSONObject(3)
+        fun addition(data: JSONObject) = system(data).getJSONArray("content").getJSONObject(1)
+        fun tool(data: JSONObject) = data.getJSONArray("tools").getJSONObject(1)
+        suspend fun denied(change: (JSONObject) -> Unit) {
+            val data = request()
+            change(data)
+            assertTrue(runCatching { send(data) }.isFailure)
+        }
+        send(request())
+        val saved = received.single()
+        assertEquals("初始说明",saved.getString("system"))
+        assertEquals("仅本轮",system(saved).getJSONArray("content").getJSONObject(0).getString("text"))
+        assertEquals(name,addition(saved).getJSONObject("tool").getString("name"))
+        assertEquals("继续",saved.getJSONArray("messages").getJSONObject(4).getString("content"))
+        assertTrue(tool(saved).getBoolean("defer_loading"))
+        denied { it.put("system",system(it).getJSONArray("content")) }
+        denied { system(it).put("role","user") }
+        denied { it.getJSONArray("messages").put(0,system(it)) }
+        denied { it.getJSONArray("messages").put(2,system(it)) }
+        denied { tool(it).getJSONObject("input_schema").put("properties",JSONArray()) }
+        denied { tool(it).getJSONObject("input_schema").put("required","name") }
+        denied { tool(it).put("model","other") }
+        denied { it.getJSONArray("tools").getJSONObject(0).put("name","deepseek_read_url") }
+        denied {
+            it.getJSONArray("messages").getJSONObject(1).getJSONArray("content").getJSONObject(0).put("name",name)
+        }
+        denied {
+            val result = it.getJSONArray("messages").getJSONObject(2).getJSONArray("content").getJSONObject(0)
+            result.put("content",JSONArray("""[{"type":"tool_reference","tool_name":"ToolSearch"}]"""))
+        }
+        denied { addition(it).put("type","tool_removal") }
+        denied { addition(it).put("definition",tool(it)) }
+        denied { addition(it).getJSONObject("tool").put("type","tool_definition") }
+        denied { addition(it).getJSONObject("tool").put("name",name.uppercase()) }
+        denied { addition(it).getJSONObject("tool").put("tool_name",name) }
+        denied { addition(it).getJSONObject("tool").remove("name") }
+        denied { addition(it).getJSONObject("tool").put("name","ToolSearch") }
+        denied { tool(it).put("type","deepseek_web_search") }
+        denied { tool(it).remove("input_schema") }
+        denied { tool(it).put("defer_loading",false) }
+        denied { tool(it).put("defer_loading","true") }
+        denied { it.getJSONArray("tools").put(tool(it)) }
+        denied { it.getJSONArray("tools").remove(0) }
+        denied { it.put("tool_choice",JSONObject().put("type","none")) }
+        assertTrue(runCatching { send(request(),route.copy(agent="CODEX")) }.isFailure)
+        val pro = route.copy(model="deepseek-v4-pro")
+        assertTrue(runCatching { send(request().put("model",pro.model),pro) }.isFailure)
+        profiles.changeAccess(id,mapOf("visible" to listOf("CODEX")))
+        assertTrue(runCatching { send(request()) }.isFailure)
+        assertEquals(1,received.size)
     }
 }

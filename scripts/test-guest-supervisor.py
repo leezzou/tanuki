@@ -207,15 +207,33 @@ os._exit(0)
         self.assertFalse(alive(owner) or alive(child) or self.locked())
         self.assertEqual(b'', self.lease.read_bytes())
 
-    def test_unsupported_kernel_marks_only_unsafe_edits(self):
-        out = subprocess.run([self.legacy, '/bin/true'], env=self.env, capture_output=True, timeout=2)
-        self.assertEqual(0, out.returncode)
-        self.assertEqual(b'', out.stdout)
-        self.assertIn(b'DOUYA_REAPER unsupported\n', out.stderr)
-        self.assertEqual(bytes.fromhex('0000000cfffffff3'), self.lease.read_bytes())
+    def test_tracking_probe_needs_no_guest_or_lease(self):
+        for binary, status in ((self.binary,0),(self.legacy,78)):
+            out = subprocess.run([binary, '--probe-tracking'], env={}, capture_output=True, timeout=2)
+            self.assertEqual(status, out.returncode)
+            self.assertEqual(b'', out.stdout)
+        self.assertEqual(b'', self.lease.read_bytes())
+
+    def test_unsupported_kernel_cannot_start_or_poison_an_install(self):
+        # 兼容性检查和实际命令都必须在启动客体前失败。重进应用不能触发重启循环。
+        for retry in range(2):
+            for command in (['/bin/true'], ['/bin/sh','-c','touch started; sleep 1 &']):
+                out = subprocess.run([self.legacy, *command], env=self.env, cwd=self.work, capture_output=True, timeout=2)
+                self.assertEqual(78, out.returncode)
+                self.assertNotIn(b'TANUKI_IDENTITY', out.stderr)
+                self.assertIn(b'DOUYA_REAPER unsupported', out.stderr)
+                self.assertFalse((self.work / 'started').exists())
+                self.assertEqual(b'', self.lease.read_bytes())
+                self.assertFalse(self.locked())
+        # 能力恢复的下个进程可以使用原锁，不解除或覆盖此前未知任务留下的记录。
         with self.start('/bin/true') as normal:
             self.assertEqual(0, normal.wait(2))
-        self.assertEqual(bytes.fromhex('0000000cfffffff3'), self.lease.read_bytes())
+        self.assertEqual(b'', self.lease.read_bytes())
+        evidence = bytes(8)+bytes.fromhex('0000000cfffffff3')
+        self.lease.write_bytes(evidence)
+        out = subprocess.run([self.binary, '--probe-tracking'], env=self.env, capture_output=True, timeout=2)
+        self.assertEqual(0, out.returncode)
+        self.assertEqual(evidence, self.lease.read_bytes())
 
     def test_children_file_missing_still_checks_kernel_parentage(self):
         with self.start(sys.executable, '-I', '-c', SESSION, 'exit', binary=self.fallback) as proc:
@@ -231,7 +249,7 @@ os._exit(0)
                 self.assertEqual(0,proc.wait(2.5))
                 self.assertTrue(alive(broker))
                 self.assertIn(b'DOUYA_REAPER shared_ipc',proc.stderr.read())
-                self.assertEqual(bytes.fromhex("0000000cfffffff3"),self.lease.read_bytes())
+                self.assertEqual(bytes(16)+bytes.fromhex("0000000cfffffff3"),self.lease.read_bytes())
                 deadline = time.monotonic() + 3
                 while alive(broker) and time.monotonic() < deadline:
                     time.sleep(.02)
@@ -285,6 +303,21 @@ os._exit(0)
             self.assertFalse(alive(child))
             self.assertIn(b'DOUYA_REAPER marker_failed', proc.stderr.read())
             self.assertEqual(0, self.lease.stat().st_size)
+
+    def test_another_runtime_must_finish_before_a_compatibility_client(self):
+        # 本机兼容装载器不碰已挂载的同一可写系统。顺序相反也由特权监护者检查。
+        with self.lease.open('r+b') as guard:
+            for slot in (1, 2, 5, 67):
+                with self.subTest(slot=slot):
+                    fcntl.lockf(guard, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, slot)
+                    try:
+                        with self.start('/bin/true') as other:
+                            self.assertEqual(71, other.wait(2))
+                            self.assertEqual(b'DOUYA_REAPER lease\n', other.stderr.read())
+                    finally:
+                        fcntl.lockf(guard, fcntl.LOCK_UN, 1, slot)
+            with self.start('/bin/true') as allowed:
+                self.assertEqual(0, allowed.wait(2))
 
     def test_exclusive_owner_is_incompatible(self):
         with self.lease.open('r+b') as lock:

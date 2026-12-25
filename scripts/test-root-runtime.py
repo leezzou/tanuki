@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import os
 import re
@@ -37,12 +38,39 @@ def build(binary, compiler):
     return binary.read_bytes()
 
 
-def benchmark_source():
-    # 使用同一份设备测试中的工作负载。缺失时失败，防止基准逐渐偏离。
+def benchmark_source(kind="workload"):
+    # 两条固定命令均取自设备测试，禁止从参数接收源代码、命令或路径。
     source = (ROOT / "app/src/androidTest/kotlin/com/tanuki/RuntimeBackendDeviceTest.kt").read_text()
-    code = source.split("fun commandBenchmarks()", 1)[1].split('"""', 2)[1]
-    require("douya-check-" in code and "--offline" in code and "--ignore-scripts" in code, "需重新核对工作负载")
+    body = source.split("fun commandBenchmarks()", 1)[1].split("RuntimePerformance(", 1)[0]
+    require(kind in ("workload", "start"), "未知基准")
+    name = "code" if kind == "workload" else "startup"
+    code = body.split(f'val {name} = """', 1)[1].split('"""', 1)[0]
+    if kind == "workload":
+        require(all(part in code for part in (
+            "douya-check-", "--offline", "--ignore-scripts", "nodePeakKiB", "shellHot"
+        )), "需重新核对工作负载")
+    else:
+        require("DOUYA_NODE_READY" in code, "缺少启动标记")
     return textwrap.dedent(code).strip()
+
+
+METRICS = ("shell", "shellHot", "files", "git", "npm", "guestMs", "nodeUserUs", "nodeSystemUs", "nodePeakKiB")
+
+
+def benchmark_result(data):
+    # 只处理白名单数值。无权限取得的峰值内存使用 JSON null，不用零填充。
+    lines = data.splitlines()
+    require(lines and 1 <= len(lines[-1]) <= 1024, "缺少基准结果")
+    result = json.loads(lines[-1])
+    require(isinstance(result, dict) and set(result) == set(METRICS), "工作负载结果缺失")
+    for key in METRICS:
+        value = result[key]
+        if key == "nodePeakKiB" and value is None:
+            continue
+        require(type(value) in (int, float) and 0 <= value < 10**12 and math.isfinite(value), "基准值不合法")
+        if key.startswith("node"):
+            require(type(value) is int and (key != "nodePeakKiB" or value > 0), "进程指标不合法")
+    return result
 
 
 def terminal(command):
@@ -176,14 +204,28 @@ class Device:
         return result.stdout
 
     def measure(self, mode, flags):
+        # ADB 外部墙钟含传输；只有 Node 内部工作负载跨启动方式使用同一计时边界。
+        start = self.guest(["/opt/node/bin/node", "-e", benchmark_source("start")], mode, flags=flags)
         cli = self.guest(["/opt/node/bin/node", "-e", benchmark_source()], mode, flags=flags)
-        for _ in range(3):
-            before = time.perf_counter()
+        meta = dict(version=2, transport="adb", engine="CHROOT" if mode == 1 else "DROIDSPACES",
+                    privateProc=mode == 2 or bool(flags & 32))
+        samples = []
+        for n in range(1, 4):
+            before = time.perf_counter_ns()
+            ready = self.run(start)
+            start_ms = round((time.perf_counter_ns() - before) / 1e6, 3)
+            require(ready.splitlines()[-1:] == [b"DOUYA_NODE_READY"], "启动负载未完成")
+            before = time.perf_counter_ns()
             data = self.run(cli)
-            elapsed = round((time.perf_counter() - before)*1000, 1)
-            result = json.loads(data.splitlines()[-1])
-            require(set(result) == {"shell", "files", "git", "npm"}, "工作负载结果缺失")
-            print(json.dumps(dict(transport="adb", totalMs=elapsed, **result)))
+            total_ms = round((time.perf_counter_ns() - before) / 1e6, 3)
+            row = dict(startMs=start_ms, totalMs=total_ms, **benchmark_result(data))
+            samples.append(row)
+            print(json.dumps(dict(**meta, status="sample", run=n, **row)))
+        medians = {}
+        for key in samples[0]:
+            values = [row[key] for row in samples]
+            medians[key] = statistics.median(values) if None not in values else None
+        print(json.dumps(dict(**meta, status="median", runs=len(samples), **medians)))
         pty = (ROOT / "app/src/main/assets/cli/guest_pty.py").read_text()
         terminal(self.guest(["/usr/bin/python3", "-I", "-u", "-c", pty, "SHELL"], mode, flags=flags))
 
@@ -203,6 +245,9 @@ class Device:
             modes.append((2, 0))
         else:
             print("DroidSpaces unavailable")
+            if bench:
+                print(json.dumps(dict(version=2, transport="adb", engine="DROIDSPACES",
+                                      status="untested", reason="kernel_missing")))
         self.run(self.command(["prepare", "guest"]))
         self.run(self.guest(["/bin/true"], 2, flags=32), False)
         if not bits & 4:

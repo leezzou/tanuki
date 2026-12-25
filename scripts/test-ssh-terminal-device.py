@@ -25,6 +25,7 @@ class Endpoint(paramiko.ServerInterface):
         self.auth = []
         self.pty = []
         self.sizes = set()
+        self.grid = {}
         self.shells = []
         self.closed = set()
         self.first_closed = threading.Event()
@@ -59,18 +60,25 @@ class Endpoint(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED
 
     def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
-        if term != b"xterm-256color" or (width, height) != (80, 24):
+        name = self.names[channel.get_id()]
+        # 当前页的第二个窗口沿用 A 真正交给服务器的尺寸。新页面单独测量。
+        expected = self.grid.get("A") if name == "B" else (80, 24)
+        if (term != b"xterm-256color" or name in self.grid or (width, height) != expected or
+                name == "B" and ("A" not in self.sizes or expected == (80, 24))):
             self.errors.append("initial-size")
             return False
-        self.pty.append(self.names[channel.get_id()])
+        self.grid[name] = (width, height)
+        self.pty.append(name)
         return True
 
     def check_channel_window_change_request(self, channel, width, height, pixelwidth, pixelheight):
-        if not 2 <= width <= 500 or not 1 <= height <= 200:
+        name = self.names[channel.get_id()]
+        if (name not in self.grid or self.grid[name] == (width, height) or
+                not 2 <= width <= 500 or not 1 <= height <= 200):
             self.errors.append("resize")
             return False
-        if (width, height) != (80, 24):
-            self.sizes.add(self.names[channel.get_id()])
+        self.grid[name] = (width, height)
+        self.sizes.add(name)
         return True
 
     def check_channel_exec_request(self, channel, command):
@@ -225,7 +233,7 @@ def run(serial):
         raise RuntimeError(f"Android SSH 终端未通过，连接次数 {len(endpoints)}，完成 {finished}，"
                            f"失败阶段 {stages[:3]}，测试代码行号 {lines[:6]}")
     check_server(endpoints)
-    print("OK (1 test) 真实 Flutter SSH 终端，三窗口、输入路由、解析应答、尺寸、退出码、关页释放、断开失效")
+    print("OK (1 test) 真实 Flutter SSH 终端，三窗口、输入路由、解析应答、网格复用与字号重排、退出码、关页释放、断开失效")
 
 
 if __name__ == "__main__":

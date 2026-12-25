@@ -62,6 +62,30 @@ void main() {
     await t.tap(find.text('远程主机'));
     expect(actions, ['hosts']);
   });
+  testWidgets('设置无需搜索就能连接电脑，已连接后原位管理，两处搜索结果唯一', (t) async {
+    await open(t, settings: true);
+    expect(find.text('连接电脑').hitTestable(), findsOneWidget);
+    expect(find.text('运行环境').hitTestable(), findsOneWidget);
+    await t.tap(find.text('连接电脑'));
+    expect(actions, ['hosts']);
+    for (final (keyword, label) in [('SSH', '连接电脑'), ('环境', '运行环境')]) {
+      await query(t, keyword);
+      expect(find.text(label), findsOneWidget);
+    }
+    await query(t, '');
+    chat.apply({
+      'remote': true,
+      'host': '测试电脑',
+      'sshOnly': true,
+      'online': false,
+    });
+    await t.pumpAndSettle();
+    expect(find.text('连接电脑'), findsNothing);
+    expect(find.text('远程主机').hitTestable(), findsOneWidget);
+    await t.tap(find.text('远程主机'));
+    expect(actions, ['hosts', 'hosts']);
+  });
+
   testWidgets('设置直达账号，跨页搜索支持常用别名，清空能回到概览', (t) async {
     await open(t, settings: true);
     expect(find.text('账号与模型').hitTestable(), findsOneWidget);

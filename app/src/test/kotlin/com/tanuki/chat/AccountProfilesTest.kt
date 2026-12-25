@@ -2,6 +2,12 @@ package com.tanuki.chat
 
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.SecretVault
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -15,6 +21,139 @@ class AccountProfilesTest {
     private val store = AccountProfiles(vault)
     private val profile = mapOf("name" to "测试", "baseUrl" to "http://127.0.0.1:3425/v1", "provider" to "openai",
         "model" to "test/model", "apiKey" to "hidden-example", "agents" to listOf("CODEX", "QWEN"))
+
+    @Test fun sharedCredentialKeepsActiveModelsButRejectsOldFormsAndRevokedAccess(): Unit = runBlocking {
+        val values = profile + mapOf("agents" to listOf("CODEX","CLAUDE"),
+            "models" to listOf("test/model","test/b","test/c"))
+        val id = store.saveFromEditor(values,false)
+        store.assign(AgentProgram.CLAUDE,id,"test/b")
+        val before = store.list().single()
+        fun form(row: Frame) = values + mapOf("id" to id,"apiKey" to "",
+            "revision" to (row["editRevision"] ?: row["revision"]),"model" to "test/c")
+        val codex = checkNotNull(store.binding(AgentProgram.CODEX))
+        val claude = checkNotNull(store.binding(AgentProgram.CLAUDE))
+        val scope = this
+        suspend fun inFlight(channel: ChannelBinding): Job {
+            val ready = CompletableDeferred<Unit>()
+            val job = scope.launch {
+                ActiveModelRequests.run(PlanSelection(id,channel.revision,channel.model,channel.agent.name)) {
+                    ready.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            withTimeout(5_000) { ready.await() }
+            return job
+        }
+        val first = inFlight(codex)
+        val second = inFlight(claude)
+        try {
+            val oldForm = form(before)
+            store.saveFromEditor(oldForm,false)
+            val updated = store.list().single()
+            assertEquals(before["revision"], updated["revision"])
+            assertNotEquals(oldForm["revision"],updated["editRevision"])
+            assertEquals("test/c",store.binding(AgentProgram.CODEX)?.model)
+            assertEquals(claude,store.binding(AgentProgram.CLAUDE))
+            assertEquals("test/model",codex.model)
+            assertTrue(first.isActive && second.isActive)
+            assertEquals("",codex.issue(store))
+            assertEquals("",claude.issue(store))
+            assertTrue(runCatching { store.saveFromEditor(oldForm + ("model" to "test/model"),false) }.isFailure)
+            assertTrue(runCatching {
+                store.changeAccess(id,mapOf("enabled" to false),oldForm.getValue("revision") as String)
+            }.isFailure)
+            val keep = listOf("test/model","test/c")
+            store.saveFromEditor(form(updated) + ("models" to keep),false)
+            withTimeout(5_000) { second.join() }
+            assertTrue(first.isActive && second.isCancelled)
+            assertEquals("模型不可用",claude.issue(store))
+            val rekey = form(store.list().single()) + mapOf("models" to keep,"apiKey" to "new-fixture")
+            store.saveFromEditor(rekey,false)
+            withTimeout(5_000) { first.join() }
+            assertTrue(first.isCancelled)
+            assertEquals("渠道已变更",codex.issue(store))
+            assertNotEquals(codex.revision,store.binding(AgentProgram.CODEX)?.revision)
+        } finally { first.cancel(); second.cancel() }
+    }
+
+    @Test fun oldVisibilityPageCannotRestoreDeepSeekOrPlanAuthorization() {
+        val catalog = mapOf("one" to "One","two" to "Two")
+        for (id in listOf("deepseek-" + "a".repeat(32),"plan-" + "b".repeat(32))) {
+            fun publish(values: Map<String,String> = catalog, renewed:Boolean=false) {
+                if (id.startsWith("plan-")) store.plan(id,values,renewed=renewed)
+                else store.deepSeek(id,values,renewed=renewed)
+            }
+            fun ticket() = ChannelAccess.editRevision(store.get(id))
+            val both = mapOf("visible" to listOf("CODEX","CLAUDE"))
+            publish()
+            store.changeAccess(id,both,ticket())
+            val first = AgentModelChoice(id,store.get(id).getString("revision"),"one")
+            val codex = store.bindChoice(AgentProgram.CODEX,first)
+            val claude = store.bindChoice(AgentProgram.CLAUDE,first.copy(model="two"))
+            val pending = ticket()
+            val stale = both + mapOf("modelAccess" to mapOf("CLAUDE" to listOf("two")))
+            store.changeAccess(id,mapOf("visible" to listOf("CLAUDE")),pending)
+            assertThrows(IllegalStateException::class.java) { store.changeAccess(id,stale,pending) }
+            assertNotEquals(pending,ticket())
+            assertEquals("渠道未开放",codex.issue(store))
+            assertThrows(IllegalStateException::class.java) { codex.requireAvailable(store) }
+            claude.requireAvailable(store)
+            assertEquals(claude,store.binding(AgentProgram.CLAUDE))
+            assertEquals(first.revision,store.get(id).getString("revision"))
+            val beforeUpdate = ticket()
+            publish()
+            assertEquals(beforeUpdate,ticket())
+            val reduced = mapOf("two" to "Two")
+            publish(reduced)
+            assertThrows(IllegalStateException::class.java) { store.changeAccess(id,both,beforeUpdate) }
+            claude.requireAvailable(store)
+            val beforeLogin = ticket()
+            publish(reduced,renewed=true)
+            assertThrows(IllegalStateException::class.java) { store.changeAccess(id,both,beforeLogin) }
+            assertNotEquals(first.revision,store.get(id).getString("revision"))
+            assertFalse(ChannelAccess.allowed(store.get(id),"CODEX"))
+            store.changeAccess(id,both,ticket())
+            assertTrue(ChannelAccess.allowed(store.get(id),"CODEX"))
+        }
+    }
+
+    @Test fun staleDeepSeekCatalogPageCannotReplayGrantsAfterSignOut() {
+        val id = store.account("deepseek-account","测试",listOf("one"))
+        fun ticket() = ChannelAccess.editRevision(store.get(id))
+        val old = ticket()
+        val patch = mapOf("visible" to listOf("CODEX"))
+        store.changeAccess(id,mapOf("visible" to emptyList<String>()),old)
+        assertThrows(IllegalStateException::class.java) { store.changeAccess(id,patch,old) }
+        val disabled = ticket()
+        store.account("deepseek-account","测试",emptyList(),"需要登录")
+        store.account("deepseek-account","测试",listOf("one"))
+        assertThrows(IllegalStateException::class.java) { store.changeAccess(id,patch,disabled) }
+        assertFalse(ChannelAccess.allowed(store.get(id),"CODEX"))
+    }
+
+    @Test fun obsoleteRemovalDialogCannotDeleteOrDetachANewerKey() {
+        val input = profile + mapOf("agents" to listOf("CODEX"))
+        val id = store.saveFromEditor(input, false)
+        fun ticket() = ChannelAccess.editRevision(store.get(id))
+        val original = ticket()
+        store.saveFromEditor(input + mapOf("id" to id, "revision" to original, "apiKey" to "new-fixture-key"), false)
+        val replacement = ticket()
+        assertNotEquals(original, replacement)
+        assertThrows(IllegalStateException::class.java) { store.remove(id, original) }
+        assertEquals(replacement,ticket())
+        store.linked(id,true)
+        val before = ticket()
+        store.changeAccess(id,mapOf("enabled" to false),before)
+        assertThrows(IllegalStateException::class.java) { store.forDetach(id,before) }
+        assertThrows(IllegalStateException::class.java) { store.linked(id,false,before) }
+        assertThrows(IllegalArgumentException::class.java) { store.remove(id,ticket()) }
+        assertTrue(store.forDetach(id,ticket()).getBoolean("linked"))
+        store.linked(id,false,ticket())
+        assertThrows(IllegalStateException::class.java) { store.forDetach(id,ticket()) }
+        assertThrows(IllegalStateException::class.java) { store.remove(id,replacement) }
+        store.remove(id,ticket())
+        assertNull(store.find(id))
+    }
 
     @Test fun staleVisibilityEditorCannotAuthorizeAReplacementCredential() {
         val id = store.saveFromEditor(profile + mapOf("agents" to emptyList<String>()), false)
@@ -179,7 +318,7 @@ class AccountProfilesTest {
         val id = store.save(profile)
         val original = store.connection(AgentProgram.CODEX).first
         store.assign(AgentProgram.QWEN, id, "test/fast")
-        store.chooseDsh(id, "test/deep")
+        store.chooseDsh(AgentModelChoice(id, store.get(id).getString("revision"), "test/deep"))
         assertEquals("test/fast", store.connection(AgentProgram.QWEN).second.getString("model"))
         assertEquals("test/deep", store.selected(id, "DSH").getString("model"))
         assertEquals("test/model", store.connection(AgentProgram.CODEX).second.getString("model"))
@@ -194,7 +333,7 @@ class AccountProfilesTest {
 
     @Test fun tappingTheSameRouteKeepsTheIndividualModelUntilExplicitlyReset() {
         val id = store.save(profile)
-        store.chooseDsh(id, "test/deep")
+        store.chooseDsh(AgentModelChoice(id, store.get(id).getString("revision"), "test/deep"))
         store.assign(AgentProgram.QWEN, id, "test/fast")
         val before = store.connection(AgentProgram.QWEN).first
         store.assign(AgentProgram.QWEN, id)
@@ -234,7 +373,7 @@ class AccountProfilesTest {
     @Test fun linkedCredentialRequiresConsentAndFreshReceiptEvenWithIdenticalModels() {
         val id = store.save(profile)
         store.linked(id, true)
-        fun edit(key: String) = profile + mapOf("id" to id, "revision" to store.get(id).getString("revision"),
+        fun edit(key: String) = profile + mapOf("id" to id, "revision" to ChannelAccess.editRevision(store.get(id)),
             "apiKey" to key, "name" to "仅修改名称")
         fun status() = DshModelStatus.of(store.get(id), "test/model")
         store.saveFromEditor(edit(""), false)
@@ -294,17 +433,17 @@ class AccountProfilesTest {
         assertFalse(view.toString().contains("hidden-example"))
         assertThrows(IllegalArgumentException::class.java) { store.assign(AgentProgram.CODEX,id,"test/model") }
         assertThrows(IllegalArgumentException::class.java) { store.assign(AgentProgram.CLAUDE,id,"v2") }
-        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(id,"zzz") }
+        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(AgentModelChoice(id, store.get(id).getString("revision"), "zzz")) }
         store.assign(AgentProgram.GOOSE,id,"v3")
         assertEquals("v3",store.connection(AgentProgram.GOOSE).second.getString("model"))
         store.changeAccess(id,mapOf("enabled" to false))
         assertFalse(store.list().single()["enabled"] as Boolean)
         assertThrows(IllegalStateException::class.java) { store.connection(AgentProgram.GOOSE) }
-        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(id,"v2") }
+        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(AgentModelChoice(id, store.get(id).getString("revision"), "v2")) }
         store.changeAccess(id,mapOf("enabled" to true,"visible" to listOf("GOOSE","QWEN")))
         assertEquals("v3",store.connection(AgentProgram.GOOSE).second.getString("model"))
         assertThrows(IllegalStateException::class.java) { store.connection(AgentProgram.CODEX) }
-        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(id,"v2") }
+        assertThrows(IllegalArgumentException::class.java) { store.chooseDsh(AgentModelChoice(id, store.get(id).getString("revision"), "v2")) }
         assertFalse(store.list().toString().contains("hidden-example"))
     }
 

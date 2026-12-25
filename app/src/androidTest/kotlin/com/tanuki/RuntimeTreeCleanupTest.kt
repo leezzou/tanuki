@@ -144,7 +144,7 @@ class RuntimeTreeCleanupTest {
                         assertNull(files.refusal(WorkspaceUse.EDIT))
                         val attach = assertThrows(IllegalStateException::class.java) { owner.attach(backend) }
                         val launch = assertThrows(IllegalStateException::class.java) {
-                            owner.launch(backend, request) { error("不应创建任何进程") }
+                            owner.launch(backend, backend, request) { error("不应创建任何进程") }
                         }
                         assertTrue(attach.message.orEmpty().contains("正在切换运行方式"))
                         assertEquals(attach.message, launch.message)

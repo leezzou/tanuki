@@ -32,6 +32,9 @@ internal class LocalAgentLeases(
     private val scope: CoroutineScope,
     private val onStopFailure: () -> Unit
 ) {
+    // 每次尝试准入都换代，避免确认页打开期间短任务启动又退出后复用旧确认。
+    private val requests = java.util.concurrent.atomic.AtomicLong()
+    val requestGeneration get() = requests.get()
     private val leases = MutableStateFlow(0)
     val counts = leases.asStateFlow()
     val count get() = leases.value
@@ -41,6 +44,7 @@ internal class LocalAgentLeases(
     }
 
     suspend fun open(admit: suspend () -> Unit, spawn: suspend () -> LocalAgentChild): AgentPipe {
+        requests.incrementAndGet()
         var pending: Pipe? = null
         try {
             return withContext(Dispatchers.IO) {

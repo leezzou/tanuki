@@ -45,6 +45,7 @@ internal suspend fun <T> verifiedBackend(
         if (probe()) preferred else compatible
     } catch (e: CancellationException) { throw e }
     catch (e: EngineProbeCleanupFailure) { throw e }
+    catch (e: LaunchSelectionRequired) { throw e }
     catch (_: Exception) { compatible }
 }
 

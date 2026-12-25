@@ -65,11 +65,22 @@ data class RemoteFailureInfo(
     val kind: RemoteFailureKind,
     val reason: String,
     val suggestion: String,
-    val retryable: Boolean = true
+    val retryable: Boolean = true,
+    val changedKey: HostKeyReview? = null
 ) {
     val stageLabel: String get() = stage?.label ?: "连接"
 
     val message: String get() = "$reason；$suggestion"
+}
+
+/** 仅指向本次直连失败和当时的旧信任记录，不包含用户名或登录凭据。 */
+class HostKeyReview internal constructor(
+    internal val receipt: Long,
+    internal val saved: RemoteHostStorage.StoredFingerprint,
+    internal val address: String,
+    internal val observed: String
+) {
+    internal val previous: String get() = saved.value
 }
 
 /**
@@ -138,7 +149,7 @@ object RemoteConnectionErrors {
                 stage = RemoteConnectionStage.SSH_HANDSHAKE,
                 kind = RemoteFailureKind.HOST_KEY,
                 reason = "远程主机密钥已变化：与已保存记录不一致，已拒绝连接",
-                suggestion = "这可能是主机重装，也可能是中间人攻击。请先在远程主机核对新的 SHA256 指纹；确认安全后删除旧连接再重新添加",
+                suggestion = "可能是电脑重装，也可能有人冒充电脑。请在电脑上核对新指纹，无法确认变更原因时请停止连接。",
                 retryable = false
             )
         }

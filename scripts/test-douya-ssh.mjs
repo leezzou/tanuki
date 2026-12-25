@@ -2,7 +2,12 @@
 // 全部使用合成的网卡、登录名和交互输入，不读取开发机账号、连接信息或密钥。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {createHash, generateKeyPairSync} from 'node:crypto';
+import {lstat, mkdir, mkdtemp, open, rm, symlink, writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {spawnSync} from 'node:child_process';
+import {hostPublicFingerprints} from './douya-ssh.mjs';
 import {connectionLink, terminalCode, run} from './douya-ssh.mjs';
 
 const addr=(address,extra={})=>({address,family:'IPv4',internal:false,...extra});
@@ -107,3 +112,117 @@ test('渲染的二维码与已用 ZXing 解码核验的合成样例一致',async
   assert.match(grid,/^[ ▀▄█\n]+$/u);
   assert.equal(createHash('sha256').update(grid).digest('hex'),'ea3801874bd3e4f50383c885fd0917ab02d1923a26c0ca9d201b7a5d7fa507b5');
 });
+
+// 只在临时目录生成测试公钥。私钥不落盘，外部工具仅接收公钥文本。
+function syntheticKey() {
+  const {publicKey}=generateKeyPairSync('ed25519');
+  const raw=Buffer.from(publicKey.export({format:'jwk'}).x,'base64url');
+  const blob=Buffer.concat([Buffer.from([0,0,0,11]),Buffer.from('ssh-ed25519'),Buffer.from([0,0,0,32]),raw]);
+  const line='ssh-ed25519 '+blob.toString('base64')+' 不公开测试注释\n';
+  const digest='SHA256:'+createHash('sha256').update(blob).digest('base64url').replaceAll('-','+').replaceAll('_','/');
+  const check=spawnSync('ssh-keygen',['-l','-E','sha256','-f','-'],{input:line,encoding:'utf8'});
+  if (!check.error || check.error.code!=='ENOENT') {
+    assert.equal(check.status,0);
+    assert.equal(check.stdout.split(/\s+/)[1],digest);
+  }
+  return {line,digest};
+}
+test('默认端口的交互式终端附带指纹，不改变地址卡、不回显公钥或系统目录',async()=>{
+  const {line,digest}=syntheticKey();
+  const accessed=[];
+  const system=fixture({platform:'linux',columns:88,interactive:true,write:()=>{},
+    files:{
+      lstat:async path=>{accessed.push(path);return {isFile:()=>true,size:Buffer.byteLength(line),ino:1,dev:2};},
+      open:async path=>{
+        assert.equal(path,'/etc/ssh/ssh_host_ed25519_key.pub');
+        return {stat:async()=>({isFile:()=>true,size:Buffer.byteLength(line),ino:1,dev:2}),
+          read:async buf=>({bytesRead:Buffer.from(line).copy(buf)}),close:async()=>{}};
+      }
+    }});
+  const out=[];
+  assert.equal(await run([],{...system,write:s=>out.push(s)}),0);
+  const text=out.join('');
+  assert.ok(text.includes(direct+'\n'));
+  assert.ok(text.includes('ED25519  '+digest));
+  assert.doesNotMatch(text,/不公开测试注释|ssh-ed25519|\/etc\/ssh/);
+  assert.deepEqual(accessed.map(x=>x.split('/').at(-1)).sort(),
+    ['ssh_host_ecdsa_key.pub','ssh_host_ed25519_key.pub','ssh_host_rsa_key.pub']);
+  for (const [args,interactive] of [[['--help'],true],[['--address-only'],true],[['--port','2222'],true],[[],false]]) {
+    accessed.length=0;
+    assert.equal(await run(args,{...system,interactive}),0);
+    assert.deepEqual(accessed,[]);
+  }
+});
+test('只接受系统公开主机文件，忽略软链接、超限文件、类型错位、多行和不完整公钥',async t=>{
+  const {line,digest}=syntheticKey();
+  const sandbox=await mkdtemp(join(tmpdir(),'douya-fingerprint-'));
+  t.after(()=>rm(sandbox,{recursive:true,force:true}));
+  await mkdir(join(sandbox,'keys'));
+  const pathOf=path=>join(sandbox,'keys',path.split('/').at(-1));
+  const files={lstat:path=>lstat(pathOf(path)),open:(path,flags)=>open(pathOf(path),flags)};
+  const read=()=>hostPublicFingerprints('linux',files);
+  const target=pathOf('ssh_host_ed25519_key.pub');
+  await writeFile(pathOf('ssh_host_rsa_key.pub'),line);
+  await symlink(pathOf('ssh_host_rsa_key.pub'),target);
+  assert.deepEqual(await read(),[]);
+  await rm(target);
+  for (const bad of [line+line,line.replace('ssh-ed25519','ssh-rsa'),line+'x'.repeat(8200),
+    line.split(' ')[0]+' '+line.split(' ')[1].slice(0,-4),'synthetic-private-data']) {
+    await writeFile(target,bad);
+    assert.deepEqual(await read(),[]);
+  }
+  await writeFile(target,line);
+  assert.deepEqual(await read(),['ED25519  '+digest]);
+});
+test('Windows 只请求本地标准公开路径，异常时可继续核对，绝不尝试共享路径',async()=>{
+  const paths=[];
+  const files={lstat:async path=>{paths.push(path);throw Error('不可公开内容');}};
+  assert.deepEqual(await hostPublicFingerprints('win32',files,'C:\\ProgramData'),[]);
+  assert.equal(paths.length,3);
+  assert.ok(paths.every(path=>/^C:\\ProgramData\\ssh\\ssh_host_(ecdsa|ed25519|rsa)_key\.pub$/.test(path)));
+  for (const path of ['\\\\server\\ProgramData','D:\\other','C:\\ProgramData\\..\\other','']) {
+    paths.length=0;
+    assert.deepEqual(await hostPublicFingerprints('win32',files,path),[]);
+    assert.deepEqual(paths,[]);
+  }
+});
+
+// 只把临时生成的公钥送到 OpenSSH，覆盖常见的 RSA 和三种曲线。
+function syntheticEcOrRsa(curve) {
+  const {publicKey}=curve ? generateKeyPairSync('ec',{namedCurve:curve}) :
+    generateKeyPairSync('rsa',{modulusLength:2048});
+  const jwk=publicKey.export({format:'jwk'});
+  const binary=x=>Buffer.from(x,'base64url');
+  const integer=x=>{
+    const value=binary(x);
+    return value[0]&128 ? Buffer.concat([Buffer.from([0]),value]) : value;
+  };
+  const name=curve ? 'nistp'+jwk.crv.slice(2) : '';
+  const algorithm=curve ? 'ecdsa-sha2-'+name : 'ssh-rsa';
+  const fields=curve ? [Buffer.from(name),Buffer.concat([Buffer.from([4]),binary(jwk.x),binary(jwk.y)])] :
+    [integer(jwk.e),integer(jwk.n)];
+  const payload=Buffer.concat([Buffer.from(algorithm),...fields].flatMap(field=>{
+    const len=Buffer.alloc(4);
+    len.writeUInt32BE(field.length);
+    return [len,field];
+  }));
+  return algorithm+' '+payload.toString('base64')+' fixture\r\n';
+}
+for (const curve of ['prime256v1','secp384r1','secp521r1',null]) {
+  test('标准公钥文件与 OpenSSH 显示一致 '+(curve||'RSA'),async t=>{
+    const kind=curve?'ecdsa':'rsa';
+    const line=syntheticEcOrRsa(curve);
+    const check=spawnSync('ssh-keygen',['-l','-E','sha256','-f','-'],{input:line,encoding:'utf8'});
+    if (check.error?.code==='ENOENT') return t.skip('未安装 OpenSSH');
+    assert.equal(check.status,0);
+    const expected=check.stdout.split(/\s+/)[1];
+    const sandbox=await mkdtemp(join(tmpdir(),'douya-host-pub-'));
+    t.after(()=>rm(sandbox,{recursive:true,force:true}));
+    const local=path=>join(sandbox,path.split('/').at(-1));
+    await writeFile(join(sandbox,'ssh_host_'+kind+'_key.pub'),line);
+    const result=await hostPublicFingerprints('darwin',{
+      lstat:path=>lstat(local(path)),open:(path,flags)=>open(local(path),flags)
+    });
+    assert.deepEqual(result,[kind.toUpperCase()+'  '+expected]);
+  });
+}

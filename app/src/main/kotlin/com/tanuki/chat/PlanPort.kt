@@ -33,9 +33,10 @@ internal fun hostedFailure(error: Exception, verified: Boolean): Int {
     }
 }
 
-// 只有新版的本机桥认识 403R。提供方拒绝须有真实的 API 状态，未核验的连接始终返回无详情的 403。
+// 只有协商后的本机桥认识来源标记。403R 是服务端拒绝，422L 是发出前的格式检查。
 internal fun hostedStatus(error: Exception, verified: Boolean, negotiated: Boolean): String =
     if (negotiated && verified && error is PlanApiFailure && error.status == 403) "403R"
+    else if (negotiated && verified && error is LocalDeepSeekFormat) "422L"
     else hostedFailure(error, verified).toString()
 
 /** 与本机引擎既有的握手复用同一个 UID 校验入口。DSH 只能通过当前登记进程使用自己的模型。 */

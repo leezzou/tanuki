@@ -1,5 +1,8 @@
 package com.tanuki.relay
 
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -47,9 +50,22 @@ private class PairFlow(first: PairCode) {
     }
 }
 
+// 配对链接和登录资料只由电脑页管理。只接收已验证的连接结果，不把启动页面当成连接成功。
+@Composable
+internal fun rememberComputerVisit(onVerified: () -> Unit): (String) -> Unit {
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK) onVerified()
+    }
+    return { id -> launcher.launch(RelayActivity.visit(context, id)) }
+}
+
 /** 所有电脑码共用一条本地识别路径，只在独立确认页同意后才访问网络。 */
 @Composable
-internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onAddress: (String) -> Unit) {
+internal fun ComputerPairing(
+    enabled: Boolean, onSshRelay: (String) -> Unit, onAddress: (String) -> Unit, onVerified: () -> Unit
+) {
+    val visit = rememberComputerVisit(onVerified)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val hosts = remember(context) { PairedHosts(context) }
@@ -68,7 +84,7 @@ internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onA
     fun connect(id: String) {
         if (!accept) { failure = "请先完成当前连接"; return }
         try {
-            RelayActivity.open(context, id)
+            visit(id)
         } catch (_: Exception) { failure = "无法打开已配对电脑，请重试" }
     }
     LaunchedEffect(hosts, reload) {
@@ -122,9 +138,9 @@ internal fun ComputerPairing(enabled: Boolean, onSshRelay: (String) -> Unit, onA
             if (accept && scanning) onAddress("")
             scanning = false
         }
-    ) { text ->
+    ) { target: ComputerCode ->
         pairRequire(accept && scanning, "请先完成当前连接")
-        when (val target = readComputerCode(text)) {
+        when (target) {
             is ComputerCode.Desktop -> link = target.link
             is ComputerCode.Remote -> flow = PairFlow(target.code)
             is ComputerCode.Ssh -> onSshRelay(target.link)

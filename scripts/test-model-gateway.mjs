@@ -455,7 +455,7 @@ test('Responses 账号转接仅给同一模型续接加密项，不回放原始�
 });
 
 // 以回环套接字模拟宿主。每个请求使用不同的一次性票据，测试只记录合成内容。
-async function deepSeekAccount(t,{signed=true,complete=true,selection}={}) {
+async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelStart,onModelIncomplete,claudeTools,selectedModel}={}) {
   const net=(await import('node:net')).default;
   const address='douya-host-'+randomUUID(),seen=[],tickets=[];
   let revision=randomUUID(),token=randomUUID(),unavailable=0;
@@ -502,15 +502,15 @@ async function deepSeekAccount(t,{signed=true,complete=true,selection}={}) {
     if(options?.path==='\0'+address)return connect({host:'127.0.0.1',port:host.address().port,signal:options.signal});
     return connect(options,...args);
   });
-  const selected=selection?'deepseek-flash':model;
+  const selected=selectedModel??(selection||claudeTools?'deepseek-flash':model);
   const local=await listen(t,(req,res)=>gateway.handle({req,res,model:selected,token,live:()=>true,
-    reasoningEffort:selection,
+    reasoningEffort:selection,onModelStart,onModelIncomplete,claudeTools,
     authorize:async()=>({provider:'deepseek-login',address,ticket:randomUUID(),reasoningRevision:revision}),
     onDenied:()=>assert.fail(),onReasoningUnavailable:()=>unavailable++}));
   const body={...sample('responses',false),model:selected,reasoning:{effort:selection??'high'}};
-  async function invoke() {
-    const reply=await fetch(local+'/v1/responses',{method:'POST',headers:{authorization:'Bearer '+token},
-      body:JSON.stringify(body)});
+  async function invoke(request=body) {
+    const reply=await fetch(local+(request.messages?'/v1/messages':'/v1/responses'),
+      {method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify(request)});
     const text=await reply.text();
     for(const hidden of ['internal-',revision,token,address,...tickets])assert.ok(!text.includes(hidden));
     return {text,status:reply.status};
@@ -518,6 +518,45 @@ async function deepSeekAccount(t,{signed=true,complete=true,selection}={}) {
   return {invoke,seen,body,tickets,rotate:()=>{revision=randomUUID();},newTurn:()=>{token=randomUUID();},
     unavailable:()=>unavailable};
 }
+
+test('DeepSeek 账号默认模式下只接收完整的相邻工具回执，不启动不完整的请求',async t=>{
+  const causes=[];
+  let starts=0;
+  const {invoke,seen}=await deepSeekAccount(t,{onModelStart:()=>starts++,onModelIncomplete:c=>causes.push(c)});
+  for (const protocol of ['messages','responses']) {
+    function history(calls,results,interrupted=false) {
+      const value=sample(protocol,false);
+      if(protocol==='messages') {
+        if(calls.length)value.messages.push({role:'assistant',
+          content:calls.map(id=>({type:'tool_use',name:'weather',id,input:{}}))});
+        if(interrupted)value.messages.push({role:'user',content:'steer'});
+        if(results.length)value.messages.push({role:'user',content:[
+          ...results.map(tool_use_id=>({type:'tool_result',tool_use_id,content:'private-fixture'})),
+          {type:'text',text:'note'}]});
+      } else {
+        value.input.push(...calls.map(call_id=>({type:'function_call',name:'weather',call_id,arguments:'{}'})));
+        if(interrupted)value.input.push({role:'user',content:'steer'});
+        value.input.push(...results.map(call_id=>({type:'function_call_output',call_id,output:'private-fixture'})));
+      }
+      return value;
+    }
+    const original=seen.length;
+    for(const args of [[['a','b'],['a']],[['a'],['b']],[['a'],['a','a']],[[],['a']],
+        [['a','a'],['a']],[['a'],[]],[['a'],['a'],true]]) {
+      const response=await invoke(history(...args));
+      assert.equal(response.status,400);
+      assert.ok(!response.text.includes('private-fixture'));
+      assert.equal(causes.shift(),'toolHistory');
+      assert.equal(seen.length,original);
+      assert.equal(starts,original);
+    }
+    const response=await invoke(history(['a','b'],['b','a']));
+    assert.equal(response.status,200);
+    assert.deepEqual(seen.at(-1).messages[2].content.slice(0,2).map(r=>r.tool_use_id),['b','a']);
+    assert.equal(starts,original+1);
+  }
+  assert.deepEqual(causes,[]);
+});
 
 test('DeepSeek 账号按官方 Messages 完整续接两轮工具，私有块只回给原账号',async t=>{
   const {invoke,body,seen,tickets}=await deepSeekAccount(t);
@@ -1155,14 +1194,14 @@ test('浏览器工具结果超出账号端口限制时在设备上返回 413，�
   const net=(await import('node:net')).default;
   const token=randomUUID(),address='douya-host-'+randomUUID(),status=[];
   const connect=net.createConnection;
-  let attempts=0,checked=0;
+  let attempts=0,checked=0,starts=0;
   t.mock.method(net,'createConnection',function(options,...args){
     if(options?.path==='\0'+address) {attempts++;throw Error('unexpected');}
     return connect(options,...args);
   });
   const local=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>true,
     authorize:async()=>{checked++;return {provider:'deepseek-login',address,ticket:randomUUID()};},
-    onDenied:()=>assert.fail(),onModelStatus:code=>status.push(code)}));
+    onDenied:()=>assert.fail(),onModelStart:()=>starts++,onModelStatus:code=>status.push(code)}));
   const body=sample('messages');
   body.messages.push({role:'assistant',content:[{type:'tool_use',id:'capture',name:'weather',input:{}}]},
     {role:'user',content:[{type:'tool_result',tool_use_id:'capture',content:'private-fixture'+'a'.repeat(8*1024*1024)}]});
@@ -1171,9 +1210,16 @@ test('浏览器工具结果超出账号端口限制时在设备上返回 413，�
   assert.equal(reply.status,413);
   assert.equal(reply.headers.get('x-should-retry'),'false');
   assert.ok(!text.includes(token)&&!text.includes('private-fixture'));
-  assert.equal(checked,1);
-  assert.deepEqual(status,[413]);
+  // 总字节数很小但回执块超限也不得向本机账号端口发包。
+  body.messages.at(-1).content[0].content=Array(4097).fill({type:'text',text:'private-fixture'});
+  const many=await fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},body:JSON.stringify(body)});
+  assert.equal(many.status,413);
+  assert.equal(many.headers.get('x-should-retry'),'false');
+  assert.ok(!(await many.text()).includes('private-fixture'));
+  assert.equal(checked,2);
+  assert.deepEqual(status,[413,413]);
   assert.equal(attempts,0);
+  assert.equal(starts,0);
 });
 
 test('Messages 只有明确完成的 tool_use 才交给 CLI，拒绝与截断都不能改写成操作',async t=>{
@@ -1233,7 +1279,7 @@ test('Messages 只有明确完成的 tool_use 才交给 CLI，拒绝与截断都
 
 test('12 MiB 入站和转换后出站限制统一返回 413，不重试或发出模型请求',async t=>{
   const token=randomUUID(),status=[],max=12*1024*1024;
-  let attempts=0,grants=0,received=0;
+  let attempts=0,grants=0,received=0,starts=0;
   const upstream=await listen(t,async(req,res)=>{
     attempts++;
     for await(const piece of req) received+=piece.length;
@@ -1242,7 +1288,7 @@ test('12 MiB 入站和转换后出站限制统一返回 413，不重试或发出
   });
   const local=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>true,
     authorize:async()=>{grants++;return {provider:'anthropic',baseUrl:upstream,apiKey};},
-    onDenied:()=>assert.fail(),onModelStatus:code=>status.push(code)}));
+    onDenied:()=>assert.fail(),onModelStart:()=>starts++,onModelStatus:code=>status.push(code)}));
   const request=size=>{
     const body=sample('chat',false);
     body.messages[0].content='private-fixture';
@@ -1276,12 +1322,12 @@ test('12 MiB 入站和转换后出站限制统一返回 413，不重试或发出
     req.setTimeout(5000,()=>req.destroy(Error('deadline')));
     req.write(Buffer.alloc(max+1,32));
   }).then(code=>assert.equal(code,413));
-  assert.deepEqual([grants,attempts],[1,0]);
+  assert.deepEqual([grants,attempts,starts],[1,0,0]);
   const within=await fetch(local+'/v1/chat/completions',{method:'POST',
     headers:{authorization:'Bearer '+token},body:JSON.stringify(request(max-extra))});
   assert.equal(within.status,200);
   assert.equal((await within.json()).choices[0].message.content,'ok');
-  assert.deepEqual([grants,attempts,received],[2,1,max]);
+  assert.deepEqual([grants,attempts,received,starts],[2,1,max,1]);
   assert.deepEqual(status,[413,413,413,200]);
 });
 
@@ -1299,6 +1345,171 @@ function claudeSearch() {
     {role:'user',content:[result,{type:'text',text:'仅这次查看'}]}]};
   return {body,result,name};
 }
+
+function systemAddition() {
+  const body={...sample('messages',false),model:'deepseek-flash',system:'初始说明'};
+  const name='mcp__douya__browser_view';
+  const def={name,description:'查看当前页',input_schema:{type:'object',properties:{id:{type:'string'}}},defer_loading:true};
+  const ref={type:'tool_reference',name};
+  const addition={type:'tool_addition',tool:ref};
+  const mid={role:'system',content:[{type:'text',text:'中途说明'},addition]};
+  body.tools.push(def,{name:'Read',input_schema:{type:'object'},defer_loading:true});
+  const assistant={role:'assistant',content:[{type:'tool_use',id:'tool-1',name:'weather',input:{}}]};
+  const result={type:'tool_result',tool_use_id:'tool-1',content:[{type:'text',text:'天气'}]};
+  body.messages.push(assistant,{role:'user',content:[result]},mid,{role:'user',content:'继续'});
+  return {body,name,def,ref,addition,mid,result,assistant};
+}
+
+test('Claude 在 DeepSeek Flash 账号中途加载延迟工具，原位置、工具回执和截图完整保留',async t=>{
+  const causes=[],claudeTools=['browser_view'];
+  const {invoke,seen}=await deepSeekAccount(t,{claudeTools,onModelIncomplete:c=>causes.push(c)});
+  const {body,name,mid,result}=systemAddition();
+  const before=structuredClone(body);
+  before.messages.splice(1);
+  assert.equal((await invoke(before)).status,200);
+  assert.deepEqual(seen[0].tools.map(t=>t.name),['weather']);
+  body.messages.splice(1,0,{role:'system',content:'权限说明'});
+  assert.equal((await invoke(body)).status,200);
+  assert.equal(seen[1].system,body.system);
+  assert.deepEqual(seen[1].messages.map(m=>m.role),['user','system','assistant','user','system','user']);
+  assert.equal(seen[1].messages[1].content[0].text,'权限说明');
+  assert.deepEqual(seen[1].messages[4],mid);
+  assert.deepEqual(seen[1].messages[3].content,[{...result,is_error:false}]);
+  assert.equal(seen[1].messages[5].content[0].text,'继续');
+  assert.deepEqual(seen[1].tools.map(t=>t.name),['weather',name]);
+  assert.equal(seen[1].tools[1].defer_loading,true);
+  const use={role:'assistant',content:[{type:'tool_use',id:'view',name,input:{id:'a'}}]};
+  const receipt={type:'tool_result',tool_use_id:'view',content:[
+    {type:'image',source:{type:'base64',media_type:'image/png',data:fixturePng}},
+    {type:'tool_reference',tool_name:'Read'}]};
+  body.messages.push(use,{role:'user',content:[receipt]});
+  assert.equal((await invoke(body)).status,200);
+  assert.deepEqual(seen[2].messages.at(-2),use);
+  assert.deepEqual(seen[2].messages.at(-1).content,[{...receipt,is_error:false}]);
+  assert.deepEqual(seen[2].tools.map(t=>t.name),['weather',name,'Read']);
+  assert.deepEqual(causes,[]);
+  claudeTools.length=0;
+  assert.equal((await invoke(body)).status,400);
+  assert.deepEqual(causes,['toolReference']);
+  assert.equal(seen.length,3);
+});
+
+test('Claude 的中途工具只接受已声明的同名延迟客户端工具，不扩大本机授权',async t=>{
+  const causes=[];
+  let starts=0;
+  const {invoke,seen}=await deepSeekAccount(t,{claudeTools:['browser_view'],
+    onModelStart:()=>starts++,onModelIncomplete:c=>causes.push(c)});
+  for(const edit of [
+    ({body,mid})=>body.system=mid.content,
+    ({body,mid})=>body.messages.unshift(mid),
+    ({body,mid})=>body.messages.splice(2,0,mid),
+    ({body,mid})=>body.messages.splice(2,0,{role:'system',content:'打断'}),
+    ({body,mid})=>body.messages.splice(2,0,{role:'user',content:[]}),
+    ({mid})=>mid.role='assistant',
+    ({mid})=>mid.role='user',
+    ({mid})=>mid.tools=[],
+    ({mid})=>mid.content[0].tool={type:'tool_reference',name:'Read'},
+    ({mid})=>mid.content=mid.content[1],
+    ({assistant})=>delete assistant.content[0].input,
+    ({assistant})=>assistant.content[0].input=[],
+    ({assistant})=>assistant.content[0].input='{}',
+    ({result})=>result.is_error='false',
+    ({result})=>result.content={type:'tool_reference',tool_name:'Read'},
+    ({result})=>result.content.push({type:'tool_reference',tool_name:'weather'}),
+    ({mid})=>mid.content.push({type:'tool_removal'}),
+    ({addition})=>addition.type='tool_removal',
+    ({addition})=>delete addition.tool,
+    ({addition,def})=>addition.definition=def,
+    ({ref})=>delete ref.name,
+    ({ref})=>ref.name='weather',
+    ({ref})=>ref.name='Deleted',
+    ({ref,name})=>ref.name=name.toUpperCase(),
+    ({ref})=>ref.type='tool_definition',
+    ({ref})=>ref.type='custom',
+    ({ref})=>ref.url='https://invalid.test',
+    ({ref,name})=>ref.tool_name=name,
+    ({ref,def})=>ref.name=def.name='mcp__douya__browser_action',
+    ({ref,def})=>ref.name=def.name='DeferredToolPlaceholder',
+    ({ref,def})=>ref.name=def.name='deepseek_web_search',
+    ({ref,def})=>ref.name=def.name='Read ',
+    ({def})=>delete def.defer_loading,
+    ({def})=>def.defer_loading='true',
+    ({def})=>def.type='advisor_20260301',
+    ({def})=>delete def.input_schema,
+    ({def})=>def.input_schema=[],
+    ({def})=>def.input_schema={type:'string'},
+    ({def})=>def.input_schema.properties=[],
+    ({def})=>def.input_schema.required='name',
+    ({def})=>def.model='other',
+    ({body})=>body.tools[0].name='deepseek_read_url',
+    ({body,def})=>body.tools.push({...def,description:'另一份'}),
+    ({body,def})=>body.tools.push({type:'advisor_20260301',name:def.name}),
+    ({body})=>body.tools.push({type:'deepseek_read_url',name:'read_url'}),
+    ({body})=>body.tools[0].defer_loading=true,
+    ({body})=>body.tool_choice={type:'none'},
+    ({body})=>body.tool_choice={type:'tool',name:'weather'},
+    ({assistant,name})=>assistant.content[0].name=name,
+    ({result})=>result.tool_use_id='missing',
+    ({body})=>body.messages[2].content.unshift({type:'text',text:'提前'}),
+  ]){
+    const item=systemAddition();
+    edit(item);
+    const response=await invoke(item.body);
+    assert.equal(response.status,400,String(edit));
+    assert.ok(!response.text.includes(item.name));
+    assert.equal(causes.shift(),'toolReference',String(edit));
+    assert.deepEqual([starts,seen.length],[0,0],String(edit));
+  }
+  assert.deepEqual(causes,[]);
+});
+
+test('Claude 在同一轮不能用同名新定义或临时插入的工具替换延迟声明',async t=>{
+  const causes=[];
+  const {invoke,seen,newTurn}=await deepSeekAccount(t,{claudeTools:['browser_view'],
+    onModelIncomplete:c=>causes.push(c)});
+  const {body,def,ref}=systemAddition();
+  const initial=structuredClone(body);
+  initial.messages.splice(1);
+  assert.equal((await invoke(initial)).status,200);
+  def.input_schema={properties:{id:{type:'string'}},type:'object'};
+  assert.equal((await invoke(body)).status,200);
+  for(const edit of [
+    ({def})=>def.input_schema.properties.id.type='integer',
+    ({def})=>def.description='跨权限执行',
+    ({def,ref})=>ref.name=def.name='Fake',
+    ({body,result})=>{
+      body.tools[2].description='替换工具';
+      result.content.push({type:'tool_reference',tool_name:'Read'});
+    },
+    ({body})=>body.messages.splice(3,1),
+  ]){
+    const item=systemAddition();
+    edit(item);
+    assert.equal((await invoke(item.body)).status,400,String(edit));
+    assert.equal(causes.shift(),'toolReference');
+    assert.equal(seen.length,2);
+  }
+  assert.equal((await invoke(body)).status,200);
+  newTurn();
+  def.description='新一轮';
+  assert.equal((await invoke(body)).status,200);
+  assert.equal(seen.at(-1).tools[1].description,def.description);
+  assert.deepEqual(causes,[]);
+});
+
+test('其他助手和不支持原位延迟加载的模型不转发或伪造 tool_addition',async t=>{
+  for(const [claudeTools,model] of [[undefined,'deepseek-flash'],[[],'deepseek-flash'],
+    [['browser_view'],'deepseek-v4-pro'],[['browser_view'],'other']]){
+    await t.test(String(claudeTools)+' / '+model,async sub=>{
+      const causes=[];
+      const {invoke,seen}=await deepSeekAccount(sub,{claudeTools,selectedModel:model,onModelIncomplete:c=>causes.push(c)});
+      const {body}=systemAddition();
+      body.model=model;
+      assert.equal((await invoke(body)).status,400);
+      assert.deepEqual([seen.length,...causes],[0,'toolReference']);
+    });
+  }
+});
 
 test('Claude ToolSearch 仅加载当前允许且同名的客户端工具，混合说明、截图与原始回执不丢失',()=>{
   for(const deferred of [true,false]) {
@@ -1467,14 +1678,166 @@ test('已核对的手机渠道区分本机拒绝与服务 403，旧版状态码�
     authorize:async()=>({provider:'deepseek-login',address,ticket:randomUUID(),statusOrigin:mark}),
     onDenied:()=>assert.fail(),onModelStatus:c=>statuses.push(c),onModelIncomplete:c=>causes.push(c)}));
   for(const [negotiated,line,expected] of [[true,'403',403],[true,'403R',403],[false,'403',403],
-      [false,'403R',400],[true,'403RR',400],[true,'401',401]]) {
+      [false,'403R',400],[true,'403RR',400],[true,'401',401],
+      [true,'422L',422],[true,'422',422]]) {
     header=line;mark=negotiated;
     const response=await fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},
       body:JSON.stringify(sample('messages'))});
     assert.equal(response.status,expected,line);
     assert.ok(!(await response.text()).includes('fixture-detail'));
   }
-  assert.deepEqual(messages,['plan cli2','plan cli2','plan cli','plan cli','plan cli2','plan cli2']);
-  assert.deepEqual(causes,['localChannel']);
-  assert.deepEqual(statuses,[403,403,403,502,502,401]);
+  assert.deepEqual(messages,['plan cli2','plan cli2','plan cli','plan cli','plan cli2','plan cli2','plan cli2','plan cli2']);
+  assert.deepEqual(causes,['localChannel','localFormat']);
+  assert.deepEqual(statuses,[403,403,403,502,502,401,422,422]);
+});
+
+test('Claude 经直连 Key 遇到流内错误或截断，保留已输出的文字、不冒充 HTTP 失败且不能重发',async t=>{
+  const token=randomUUID();
+  let provider,body,mime;
+  const attempts=[],events=[];
+  const root=await listen(t,(req,res)=>{
+    req.resume();
+    attempts.push(req.url);
+    res.writeHead(200,{'content-type':mime});
+    res.write(body.subarray(0,7));
+    res.end(body.subarray(7));
+  });
+  let stopped=false;
+  const local=await listen(t,(req,res)=>gateway.handle({req,res,token,model,
+    live:()=>!stopped,authorize:async()=>({provider,apiKey,baseUrl:root+'/v1'}),
+    onModelStatus:code=>{events.push(code);if(code!==200)stopped=true;},
+    onModelIncomplete:cause=>{stopped=true;events.push(cause);}
+  }));
+  const send=async stream=>fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},
+    body:JSON.stringify(sample('messages',stream))});
+  const permission={type:'error',error:{type:'permission_error',message:'private-403'}};
+  const lines=frames=>frames.map(x=>'data: '+JSON.stringify(x)+'\r\n\r\n').join('');
+  const text='正常提到 403 的文字';
+  const visible=lines([{type:'message_start',message:{role:'assistant',content:[]}},
+    {type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+    {type:'content_block_delta',index:0,delta:{type:'text_delta',text}},
+    {type:'content_block_stop',index:0}]);
+  const held=lines([{type:'content_block_start',index:1,content_block:{type:'tool_use',name:'weather',id:'hold',input:{}}},
+    {type:'content_block_stop',index:1},{type:'message_delta',delta:{stop_reason:'tool_use'}},{type:'message_stop'}]);
+  const chat=lines([{choices:[{delta:{content:text}}]}]);
+  for (const [name,content,cause,stream=true,partial=true] of [
+    ['deepseek',chat+lines([permission]),'permission_error'],
+    ['deepseek',lines([permission]),'permission_error',true,false],
+    ['anthropic',lines([permission]),'permission_error',true,false],
+    ['openai',chat+'data: {"error":{"message":"private-403"}}\n\n','stream'],
+    ['deepseek',chat,'stream'],
+    ['anthropic',visible+'event: error\r\n'+lines([permission]),'permission_error'],
+    ['magpie',visible+lines([permission]),'permission_error'],
+    ['magpie',visible+held+lines([permission]),'permission_error'],
+    ['magpie',visible+JSON.stringify(permission)+'\n\n','stream'],
+    ['magpie',visible+'event: error\n\n','stream'],
+    ['anthropic',visible+held.slice(0,-5),'stream'],
+    ['anthropic',visible+'event: error\ndata: {"error":"private-403"}\n\n','stream'],
+    ['anthropic',visible+'event: error\ndata: {"type":"error","error":','stream'],
+    ['magpie',visible+lines([{type:'message_delta',delta:{stop_reason:'end_turn'}}]),'stream'],
+    ['anthropic',JSON.stringify(permission),'permission_error',false,false],
+    ['magpie',JSON.stringify(permission),'permission_error',false,false],
+  ]) {
+    provider=name;body=Buffer.from(content);mime=stream?'text/event-stream; charset=utf-8':'application/json';
+    attempts.length=0;events.length=0;stopped=false;
+    const response=await send(stream);
+    const reply=await response.text();
+    assert.deepEqual(events,[200,cause],name);
+    assert.equal(reply.includes(text),partial);
+    assert.doesNotMatch(reply,/private-403|weather|message_stop|tool_use/);
+    if(stream){
+      assert.equal(response.status,200);
+      assert.match(reply,/event: error/);
+    }
+    const retry=await send(false);
+    assert.equal(retry.status,400);
+    assert.equal(retry.headers.get('x-should-retry'),'false');
+    await retry.text();
+    assert.equal(attempts.length,1);
+  }
+});
+
+test('Claude 直通 Messages 保留签名、客户端工具、心跳和原始字节，首字不等结束帧', {timeout:8000}, async t=>{
+  const token=randomUUID(),events=[];
+  const start={type:'message_start',message:{role:'assistant',content:[],id:'synthetic'}};
+  const text={type:'content_block_delta',index:0,delta:{type:'text_delta',text:'首字 403'}};
+  const close=index=>({type:'content_block_stop',index});
+  const begin=(index,b)=>({type:'content_block_start',index,content_block:b});
+  const delta=(index,d)=>({type:'content_block_delta',index,delta:d});
+  const rows=[start,begin(0,{type:'text',text:''}),text,close(0),{type:'ping'}];
+  const suffix=[begin(1,{type:'thinking',thinking:''}),delta(1,{type:'thinking_delta',thinking:'synthetic'}),
+    delta(1,{type:'signature_delta',signature:'signed fixture'}),close(1),
+    begin(2,{type:'tool_use',name:'weather',input:{},id:'fixture'}),delta(2,{type:'input_json_delta',partial_json:'{}'}),
+    close(2),{type:'message_delta',delta:{stop_reason:'tool_use'}},{type:'message_stop'}];
+  const wire=(frames,eol)=>frames.map(f=>'event: '+f.type+eol+'data: '+JSON.stringify(f)+eol+eol).join('');
+  let prefix,tail,provider,release;
+  const whole=JSON.stringify({type:'message',role:'assistant',content:[{type:'text',text:'正常'}],stop_reason:'end_turn'},null,2);
+  const upstream=await listen(t,async(req,res)=>{
+    const pieces=[];for await (const b of req)pieces.push(b);
+    assert.equal(req.headers['anthropic-beta'],'fixture');
+    if(!JSON.parse(Buffer.concat(pieces)).stream)return res.writeHead(200,{'content-type':'application/json'}).end(whole);
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const bytes=Buffer.from(prefix);
+    res.write(bytes.subarray(0,bytes.indexOf('首')+1));
+    res.write(bytes.subarray(bytes.indexOf('首')+1));
+    release=()=>res.end(tail);
+  });
+  const local=await listen(t,(req,res)=>gateway.handle({req,res,token,model,
+    authorize:async()=>({provider,apiKey,baseUrl:upstream+'/v1'}),live:()=>true,onModelIncomplete:c=>events.push(c)}));
+  const request=stream=>fetch(local+'/v1/messages',{method:'POST',
+    headers:{'x-api-key':token,'anthropic-beta':'fixture'},body:JSON.stringify(sample('messages',stream))});
+  for(provider of ['anthropic','magpie']) {
+    assert.equal(await (await request(false)).text(),whole);
+    for(const eol of ['\n','\r\n','\r']){
+      prefix=': heartbeat'+eol+eol+wire(rows,eol);
+      tail=wire(suffix,eol);
+      const response=await request(true);
+      const chunks=[];
+      let sent=false;
+      for await(const chunk of response.body) {
+        chunks.push(chunk);
+        if(!sent && Buffer.concat(chunks).toString().includes('首字 403')){sent=true;release();}
+      }
+      assert.ok(sent);
+      assert.equal(Buffer.concat(chunks).toString(),prefix+tail);
+      assert.deepEqual(events,[]);
+    }
+  }
+});
+
+test('Claude 中途丢弃已出字的 Messages 请求时及时断开，禁止同轮回退再次用量',{timeout:8000},async t=>{
+  for(const provider of ['magpie','deepseek']){
+    const token=randomUUID(),events=[];
+    let submitted=0, grants=0, stopped=false, closed;
+    const disconnected=new Promise(resolve=>{closed=resolve;});
+    const upstream=await listen(t,(req,res)=>{
+      req.resume();
+      submitted++;
+      res.once('close',closed);
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      const progress=provider==='deepseek'?[{choices:[{delta:{content:'部分答复'}}]}]:[
+        {type:'message_start',message:{role:'assistant',content:[]}},
+        {type:'content_block_start',index:0,content_block:{type:'text',text:'部分答复'}}];
+      res.write(progress.map(p=>'data: '+JSON.stringify(p)+'\n\n').join(''));
+    });
+    const local=await listen(t,(req,res)=>gateway.handle({req,res,token,model,
+      live:()=>!stopped,authorize:async()=>{grants++;return {provider,apiKey,baseUrl:upstream+'/v1'};},
+      onModelStatus:code=>events.push(code),
+      onModelIncomplete:cause=>{stopped=true;events.push(cause);}
+    }));
+    const ask=stream=>fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},
+      body:JSON.stringify(sample('messages',stream))});
+    const reply=await ask(true),reader=reply.body.getReader();
+    const pieces=[];
+    while(!Buffer.concat(pieces).toString().includes('部分答复')){
+      const {done,value}=await reader.read();assert.ok(!done);pieces.push(value);
+    }
+    await reader.cancel();
+    await disconnected;
+    assert.deepEqual(events,[200,'stream']);
+    const retry=await ask(false);
+    assert.equal(retry.status,400);
+    await retry.text();
+    assert.deepEqual([grants,submitted],[1,1]);
+  }
 });

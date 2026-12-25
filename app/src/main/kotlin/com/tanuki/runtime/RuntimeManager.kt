@@ -93,7 +93,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     )
     val failurePolicy = RuntimeFailurePolicy()
     private val recoveryState = MutableStateFlow(RuntimeRecoveryState())
-    private var autoRestartJob: Job? = null
+    @Volatile private var autoRestartJob: Job? = null
     private var stabilityJob: Job? = null
     @Volatile private var cookieIsolationFailed = false
     val fileTransfers = FileTransfers { android.os.SystemClock.elapsedRealtime() }
@@ -107,9 +107,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     /** 版本元数据窄锁：切换、卸载与更新检查串行，避免并发读写 installed.json 与 engines。 */
     val versionGate = DshVersionGate()
     private val stopMutex = Mutex()
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
     private val operationRetry = OperationRetry()
-    private var serverJob: Job? = null
+    @Volatile private var serverJob: Job? = null
     private var workspaceMonitor: Job? = null
     private var workspaceRefresh: Job? = null
     private val earlyStartGate = EarlyStartGate()
@@ -132,6 +132,11 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     val requiredTools = MutableStateFlow(RequiredToolsStatus())
     internal val localAgentCount: Int get() = localAgents.count
     internal val localAgentCounts get() = localAgents.counts
+    internal val localAgentGeneration get() = localAgents.requestGeneration
+    internal val localServiceGeneration get() = runtimeGeneration
+    // 这里只看非交互式占用。调用者提交时已持有 mutation，不能把自己的锁当成其他安装任务。
+    internal val localStopBusy get() = hasDshService() || job?.isActive == true || busyForSwitch() ||
+        backends.changes.recoveryPending || state.value.update == UpdateState.RECOVERY_REQUIRED
     internal val hasLiveChild: Boolean get() = child != null || localAgentCount != 0
     internal val hasPendingAutoRestart: Boolean get() = autoRestartJob?.isActive == true
     val components = RuntimeComponents(this)
@@ -170,6 +175,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         val selectedEngine=if(selectedVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))File(paths.engines,selectedVersion) else null
         val installed = components.installedUbuntuVersion()!=null && components.installedNodeVersion()!=null &&
             File(paths.root, ".base-verified").isFile && File(paths.node, "bin/node").isFile
+        val missingNpm = installed && !npmLauncherReady(paths.node)
         val dshInstalled = installed && meta.optBoolean("ready") && meta.has("dsh") && meta.has("node") && meta.has("ubuntu") && File(paths.root, ".base-verified").isFile &&
             selectedEngine!=null &&
             File(selectedEngine,".installed").isFile && File(selectedEngine,"node_modules/@deepseek-ai/dsh/lib/bin.js").isFile
@@ -180,11 +186,11 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         recoveryState.value = restoredRecovery
         if (restoredRecovery != persistedRecovery) runCatching { paths.atomic("failure-state", failurePolicy.encode(restoredRecovery)) }
         val processLossNote = restoredRecovery.mode == RecoveryMode.SAFE && persistedRecovery.mode == RecoveryMode.PROBATION
-        val restoredSnapshot = Snapshot(environment = if (installed) EnvironmentState.READY else if (metadataExists || paths.stage.exists() || paths.read("transaction") != null) EnvironmentState.REPAIR else EnvironmentState.ABSENT,
+        val restoredSnapshot = Snapshot(environment = if (missingNpm) EnvironmentState.REPAIR else if (installed) EnvironmentState.READY else if (metadataExists || paths.stage.exists() || paths.read("transaction") != null) EnvironmentState.REPAIR else EnvironmentState.ABSENT,
             service = if (!dshInstalled) ServiceState.STOPPED else when(previous){"running","starting","interrupted"->ServiceState.INTERRUPTED;"failed"->ServiceState.FAILED;else->ServiceState.STOPPED},
             error = if (processLossNote) "上次正常模式试用期间进程中断，已回到安全模式" else paths.read("last-error") ?: "",
             confinement = runCatching { Confinement.valueOf(paths.read("confinement") ?: "UNKNOWN") }.getOrDefault(Confinement.UNKNOWN),
-            stage = if (installed) "基础环境已安装" else "准备 Ubuntu、Node.js 和开发工具",
+            stage = if (missingNpm) "npm 需要修复" else if (installed) "基础环境已安装" else "准备 Ubuntu、Node.js 和开发工具",
             ubuntu = components.installedUbuntuVersion() ?: meta.optString("ubuntu", "未安装"), node = components.installedNodeVersion() ?: meta.optString("node", "未安装"), dsh = if (dshInstalled) selectedVersion else "未安装",
             recovery = restoredRecovery)
         // 本地磁盘恢复不能覆盖期间已建立的远程连接或其渲染失败状态。
@@ -209,12 +215,19 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             val marker = File(paths.root,".base-verified").takeIf { it.isFile }?.readText().orEmpty()
             val saved = JSONObject(paths.read("required-tools.json") ?: "{}")
             if (marker.isNotEmpty() && saved.optInt("schema") == RuntimeRequirements.PROFILE && saved.optString("ubuntuMarker") == marker) {
-                val missing = saved.optJSONArray("missing")
-                requiredTools.value = RequiredToolsStatus(true, List(missing?.length() ?: 0) { missing!!.getString(it) }, marker, saved.optLong("checkedAt"))
+                val missing = saved.getJSONArray("missing")
+                val checkedAt = saved.getLong("checkedAt")
+                if (checkedAt > 0) requiredTools.value = RequiredToolsStatus(true, List(missing.length()) { missing.getString(it) }, marker, checkedAt)
             }
         }
+        // 冷启动只恢复匹配当前安装的完整回执。无记录的旧设备首次进入界面再离线检查。
+        components.verification.restore(requiredTools.value.passed && state.value.environment == EnvironmentState.READY)
     }
-    private val initialization = RuntimeInitialization(scope, mutation, backgroundRecovery, ::restoreInitialState) { error ->
+    private val initialization = RuntimeInitialization(scope, mutation, backgroundRecovery, {
+        // 生产入口在 IO 调度器运行。宿主探测失败不能让账号、远程电脑或文件浏览进入恢复模式。
+        if (backgroundRecovery) backends.tracking.inspect()
+        restoreInitialState()
+    }) { error ->
         state.update { it.copy(environment = EnvironmentState.REPAIR, update = UpdateState.RECOVERY_REQUIRED,
             operation = null, stage = "运行环境恢复未完成", error = Redact.text(error.message ?: "恢复失败，已保留现有数据")) }
     }
@@ -269,6 +282,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     fun cancel() { job?.cancel() }
 
     private val agentAccess = AgentAccess()
+    internal suspend fun <T> changeCustom(change: suspend () -> T): T = agentAccess.changeCustom(change)
 
     internal suspend fun openProgram(program: AgentProgram, connectionId: Int?): AgentPipe {
         val generation = if (connectionId == null) backends.workspaceGeneration.value else null
@@ -293,41 +307,46 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     }
 
     internal suspend fun openAgentInventory(connectionId: Int?, online: Boolean = false, only: AgentProgram? = null): AgentPipe {
+        val generation = backends.workspaceGeneration.value
         val request = withContext(Dispatchers.IO) { AgentSetupRequest.inventory(context, online, only) }
         return agentAccess.open(connectionId, request.program, false) {
-            if (connectionId == null) localAgentPipe(request.program.argv, request)
+            if (connectionId == null) localAgentPipe(request.program.argv, request, generation)
             else remoteHost.openAgentSetup(request, connectionId)
         }
     }
 
     internal suspend fun openAgentUpdate(program: AgentProgram, upgrade: AgentUpgrade, connectionId: Int?): AgentPipe {
+        val generation = backends.workspaceGeneration.value
         val request = withContext(Dispatchers.IO) { AgentSetupRequest.update(context, program, upgrade) }
         return agentAccess.update(connectionId, program) {
-            if (connectionId == null) localAgentPipe(program.argv, request)
+            if (connectionId == null) localAgentPipe(program.argv, request, generation)
             else remoteHost.openAgentSetup(request, connectionId)
         }
     }
 
     internal suspend fun openAgentSetup(program: AgentProgram, install: Boolean, connectionId: Int?): AgentPipe {
+        val generation = backends.workspaceGeneration.value
         val setup = withContext(Dispatchers.IO) { AgentSetupRequest.load(context, program, install) }
         return agentAccess.open(connectionId, program, install) {
-            if (connectionId == null) localAgentPipe(program.argv, setup)
+            if (connectionId == null) localAgentPipe(program.argv, setup, generation)
             else remoteHost.openAgentSetup(setup, connectionId)
         }
     }
 
     /** 登录与安装互斥，只使用本机受管 CLI，不向 SSH 通道传递授权。 */
     internal suspend fun openCliLogin(program: AgentProgram): AgentPipe {
+        val generation = backends.workspaceGeneration.value
         val request = withContext(Dispatchers.IO) { AgentSetupRequest.login(context, program) }
         return agentAccess.open(null, program, true) {
-            localAgentPipe(program.argv, request)
+            localAgentPipe(program.argv, request, generation)
         }
     }
 
     internal suspend fun openCodexLogin(): AgentPipe {
+        val generation = backends.workspaceGeneration.value
         val request = AgentSetupRequest.codexLogin(context)
         return agentAccess.open(null, AgentProgram.CODEX, true) {
-            localAgentPipe(AgentProgram.CODEX.argv, request)
+            localAgentPipe(AgentProgram.CODEX.argv, request, generation)
         }
     }
 
@@ -352,16 +371,21 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         selectedPipe(backend, launcher::terminal)
 
     private suspend fun localAgentPipe(
-        program: List<String>, setup: AgentSetupRequest?, generation: Long = backends.workspaceGeneration.value
+        program: List<String>, setup: AgentSetupRequest?, generation: Long
     ): AgentPipe {
         val args = AgentProcess.checked(program)
         return try {
             localPipe(setup?.chatBridge == true) {
+                // 宿主可能在选择器打开后才损坏。检查前已持有本机安装租约，绝不跟随被改写的入口。
+                if (setup?.needsNpm == true && !npmLauncherReady(paths.node)) {
+                    components.state.update { it.copy(npmMissing = true) }
+                    throw LocalNpmUnavailable()
+                }
                 launcher.spawnSelectedAgent(args, setup, expectedGeneration = generation)
             }
-        } catch (_: LaunchSelectionRequired) {
+        } catch (selection: LaunchSelectionRequired) {
             // AgentPool 只向对话展示固定的本机准入提示，不把后端不可用误报为未登录。
-            throw AgentBusy(LAUNCH_SELECTION_REQUIRED)
+            throw AgentBusy(selection.notice)
         }
     }
 
@@ -384,7 +408,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             workspaceStorage.requireCanStart()
             checkReady()
             // 仅外部 Agent 不需要安装 DSH。在环境锁内核对基础组件的磁盘标记。
-            check(components.baseReady()) { "请先准备 Ubuntu 和 Node.js" }
+            check(components.canRunNode()) { "请先准备 Ubuntu 和 Node.js" }
         }, spawn = spawn).also { control.watchClients() }
     }
 
@@ -434,14 +458,22 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             if (job?.isActive == true) { event("已有环境操作正在进行"); return }
             job = scope.launch {
                 if (!awaitInitialized()) return@launch
-                if (!mutation.tryLock()) {
+                val base = backends.installation.takeIf { label == "initialize" }
+                if (!mutation.tryLock(base)) {
                     event("另一个操作占用环境，请稍后重试")
                     // 不能只写事件日志：版本按钮失败时用户需要看到中文原因。
                     state.update { it.copy(error = "另一个安装、切换、卸载或更新操作正在进行，请稍后重试", stage = "操作未开始：环境正被其他操作占用") }
                     return@launch
                 }
+                if (components.verification.status.value == BaseStatus.CHECKING) {
+                    mutation.unlock(base)
+                    val message = "本机环境正在检查，请稍后再操作"
+                    event(message)
+                    state.update { it.copy(error = message) }
+                    return@launch
+                }
                 if (label !in setOf("background-probe", "service-http-check") && rejectLocalAgentMutation()) {
-                    mutation.unlock()
+                    mutation.unlock(base)
                     return@launch
                 }
                 val before=state.value
@@ -451,10 +483,13 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                     replay = { launchExclusive(label, retry, block) },
                 ))
                 state.update { it.copy(operation=label,operationRetry=retry,stage=operationLabel(label),bytes=0,total=-1,download=null,phasePercent=null,error="",failure=null) }
+                var hadNode = false
                 try {
+                    if (base != null) hadNode = components.canRunNode()
                     check(child == null || label in setOf("background-probe", "service-http-check")) { "请先停止服务；可能中断正在执行的任务" }
+                    if (label.startsWith("component-")) backends.requireIdle()
                     paths.atomic("transaction", label)
-                    block()
+                    if (base == null) block() else base.during(mutation, block)
                     File(paths.state, "transaction").delete()
                     completeOperationRetry(retryId)
                 } catch (e: CancellationException) {
@@ -472,9 +507,17 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         state.update { it.copy(stage="组件操作失败，请查看错误信息",download=null,bytes=0,total=-1) }
                     } else state.update { if(label=="ubuntu-cache")it.copy(environment=before.environment,stage="Ubuntu 缓存整理失败，详见错误记录") else if (label == "service-http-check") it.copy(webHealthy = false) else if (label in setOf("health", "background-probe")) it.copy(health = HealthState.FAILED) else it.copy(environment = EnvironmentState.FAILED) }
                 } finally {
-                    try { components.refresh(false) } finally {
+                    try {
+                        components.refresh(false)
+                        if (base != null && hadNode) {
+                            val hasNode = components.canRunNode()
+                            val inventory = components.state.value
+                            val unfinished = backends.changes.recoveryPending || components.journalPending()
+                            state.update { it.afterMaintenance(hadNode, hasNode, inventory, unfinished) }
+                        }
+                    } finally {
                         state.update { it.copy(operation=null,operationRetry=null,download=null,bytes=0,total=-1,phasePercent=null) }
-                        mutation.unlock()
+                        mutation.unlock(base)
                     }
                 }
             }
@@ -485,8 +528,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     }
 
     internal fun installBase(baseOnly: Boolean, repair: Boolean) = launchExclusive("initialize") {
-        check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先在运行状态与备份中完成数据恢复" }
+        check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先在运行状态与恢复中完成数据恢复" }
         backends.beforeInstall()
+        if (!baseOnly) components.verification.beginMaintenance()
         if (repair || backends.changes.recoveryPending) {
             phase("恢复未完成的组件事务", EnvironmentState.CHECKING)
             components.recover()
@@ -503,13 +547,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
         ensureUbuntuTools()
         components.ensureNode(preparedTools = requiredTools.value, repair = repair)
-        phase("验证 Node.js、npm 与豆芽 Bridge", EnvironmentState.VERIFYING)
-        val result = diagnostics(baseOnly = true)
-        check(result.exitCode == 0) { "基础环境检查失败：${result.stderr.takeLast(1200)}" }
         components.refresh()
-        check(components.baseReady() && requiredTools.value.passed)
-        phase("检查可用的运行方式", EnvironmentState.VERIFYING)
-        backends.evaluateInstalled()
+        verifyPreparedBase(evaluateBackends = true)
         state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY,
             stage = "基础环境已就绪", error = "", failure = null) }
     }
@@ -535,7 +574,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(result.exitCode == 0) { "健康检查失败: ${result.stderr}" }
         val ubuntuVersion=components.installedUbuntuVersion() ?: error("Ubuntu 镜像版本信息缺失")
         val nodeVersion=components.installedNodeVersion() ?: error("Node.js 版本信息缺失")
-        paths.atomic("installed.json", JSONObject().put("ready", true).put("ubuntu", ubuntuVersion).put("node", nodeVersion).put("dsh", selectedDsh).toString())
+        backends.changes.withDataFiles {
+            paths.atomic("installed.json", JSONObject().put("ready", true).put("ubuntu", ubuntuVersion).put("node", nodeVersion).put("dsh", selectedDsh).toString())
+        }
         components.refresh()
         state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = ubuntuVersion, node = nodeVersion, dsh = selectedDsh, stage = "DSH 已安装", error = "", failure = null) }
         start()
@@ -551,10 +592,49 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(components.baseReady()) { "请先完成 Ubuntu 和 Node.js 安装" }
         val before = state.value.environment
         ensureUbuntuTools()
-        check(requiredTools.value.passed) { "基础工具检查尚未通过" }
+        verifyPreparedBase(evaluateBackends = false)
         state.update { it.copy(stage="基础工具已检查，缺失项已补齐",environment=before,download=null,phasePercent=null) }
     }
+    private suspend fun verifyPreparedBase(evaluateBackends: Boolean) {
+        phase("验证 Node.js、npm 与豆芽 Bridge", EnvironmentState.VERIFYING)
+        components.verification.verify {
+            check(components.toolsMatch()) { "基础工具检查尚未通过" }
+            val result = diagnostics(baseOnly = true)
+            check(result.exitCode == 0) { "基础环境检查失败：${result.stderr.takeLast(1200)}" }
+            if (evaluateBackends) {
+                phase("检查可用的运行方式", EnvironmentState.VERIFYING)
+                backends.evaluateInstalled()
+            }
+            components.baseReady() && components.toolsMatch()
+        }
+    }
+
+    /** 首次展示本机环境时复核旧安装。只用现有普通后端，不访问软件源、不改选项。 */
+    internal suspend fun checkExistingBase(retry: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!awaitInitialized()) return@withContext
+        try {
+            components.verification.inspectExisting(mutation, retry) {
+                val current = state.value
+                if (!current.remote.usingPhone || current.environment != EnvironmentState.READY ||
+                    current.update == UpdateState.RECOVERY_REQUIRED || busyForSwitch() || hasLiveChild ||
+                    backends.stopped || !components.baseReady()) return@inspectExisting null
+                val picker = backends.picker()
+                val backend = picker.decision.active?.let(backends::find) ?: return@inspectExisting null
+                if (picker.fallback || backend.getCapabilities().privileged) return@inspectExisting null
+                BaseReview(backend.attach()) {
+                    RuntimeRequirements(this@RuntimeManager).inspect().isEmpty() &&
+                        components.npmWorks() && backend.healthCheck() && components.toolsMatch()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // 复核失败保留工具清单与检查状态，不覆盖对话或其他操作的错误。
+        }
+    }
+
     internal suspend fun ensureUbuntuTools() {
+        components.verification.beginMaintenance()
         configureMinimalUbuntu()
         RuntimeRequirements(this).ensure()
         ensureWorkspaceSupport()
@@ -644,8 +724,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     fun slimUbuntu() = launchExclusive("ubuntu-cache") {
         check(components.baseReady()) { "请先完成 Ubuntu 初始化" }
         phase("整理 Ubuntu 可重建安装缓存",EnvironmentState.VERIFYING)
-        configureMinimalUbuntu()
-        cleanUbuntuCache()
+        backends.changes.withDataFiles {
+            configureMinimalUbuntu()
+            cleanUbuntuCache()
+        }
         state.update { it.copy(environment=EnvironmentState.READY,stage="Ubuntu 精简策略已启用，默认 apt 安装包缓存已清理；项目和已安装工具保留") }
         event("Ubuntu Base 按需安装工具；保留版权，后续包不默认安装可选文档和翻译")
     }
@@ -653,6 +735,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(awaitInitialized()) { "运行环境恢复未完成，请先处理恢复错误" }
         phase("设备检查", EnvironmentState.CHECKING)
         check(Build.SUPPORTED_ABIS.contains("arm64-v8a")) { "第一版仅支持 ARM64：${Build.SUPPORTED_ABIS.toList()}" }
+        backends.tracking.requireAvailable()
         event(deviceInfo())
         val marker = File(paths.root, ".base-verified")
         val usableSpace = paths.base.usableSpace
@@ -1019,6 +1102,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         externalBusy = signal
     }
     internal fun busyForSwitch() = stopping || state.value.operationActive || externalBusyActive() ||
+        components.verification.status.value == BaseStatus.CHECKING ||
         state.value.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING)
     private fun externalBusyActive(): Boolean = runCatching { externalBusy() }.getOrDefault(false)
     private fun earlyConditions(enabled: Boolean): EarlyRuntimeStart.Conditions {
@@ -1383,9 +1467,9 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             if (runtimeGeneration == attempt.trace.snapshot().attemptId && !stopping) {
                                 if (t is LaunchSelectionRequired && cleanup == null) {
                                     // 后端选择失效不计为 DSH 崩溃。保留偏好和恢复状态，只接受用户的新请求。
-                                    val message = LAUNCH_SELECTION_REQUIRED
+                                    val message = t.notice
                                     val problem = AppFailure(FailureDomain.RUNTIME, FailureCause.COMPATIBILITY,
-                                        "请重新确认运行方式", message, message,
+                                        if (t.project) "请重新确认项目映射" else "请重新确认运行方式", message, message,
                                         FailureAction(FailureActionKind.OPEN_SETTINGS, "打开设置"),
                                         occurredAtMillis = System.currentTimeMillis())
                                     runCatching { paths.atomic("service", "failed") }

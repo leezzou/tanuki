@@ -1,5 +1,11 @@
 part of 'main.dart';
 
+String _accountLabel(ChatModel chat) => chat.has('relayOnly')
+    ? '我的电脑'
+    : _computerSession(chat)
+    ? '手机 API Key'
+    : '登录 / API Key';
+
 /// 登录与切换模型是两个独立操作。已选会话显示实际模型，首次配置保留操作名。
 class _ModelActions extends StatelessWidget {
   const _ModelActions({
@@ -15,7 +21,9 @@ class _ModelActions extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final model = guide ? '' : chat.text('currentModel').trim();
+    final agent = _chooseComputerAgent(chat);
+    final model = guide || agent ? '' : chat.text('currentModel').trim();
+    final label = agent ? '电脑助手' : '切换模型';
     final issue = guide ? '' : chat.text('modelIssue').trim();
     final style = theme.textTheme.labelLarge?.copyWith(
       fontSize: 14,
@@ -51,7 +59,7 @@ class _ModelActions extends StatelessWidget {
         ],
         Flexible(
           child: model.isEmpty
-              ? const FittedBox(fit: BoxFit.scaleDown, child: Text('切换模型'))
+              ? FittedBox(fit: BoxFit.scaleDown, child: Text(label))
               : Text(
                   _modelLabel(model),
                   semanticsLabel: model,
@@ -99,9 +107,7 @@ class _ModelActions extends StatelessWidget {
                               ),
                               const SizedBox(width: 6),
                             ],
-                            Text(
-                              chat.has('relayOnly') ? '我的电脑' : '登录 / API Key',
-                            ),
+                            Text(_accountLabel(chat)),
                           ],
                         ),
                       ),
@@ -110,7 +116,7 @@ class _ModelActions extends StatelessWidget {
                   const SizedBox(width: 8),
                   Flexible(
                     child: Tooltip(
-                      message: '切换模型',
+                      message: label,
                       child: SizedBox(
                         height: height,
                         width: 310,
@@ -157,7 +163,7 @@ class _ComposerModels extends StatelessWidget {
         ? '切换模型'
         : _modelLabel(model);
     final host = chat.has('relayOnly');
-    final label = host ? '我的电脑' : '登录 / API Key';
+    final label = _accountLabel(chat);
     return LayoutBuilder(
       builder: (context, box) {
         final named =

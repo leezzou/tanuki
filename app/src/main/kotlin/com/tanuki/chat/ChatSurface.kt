@@ -56,6 +56,15 @@ internal fun ChatSurface(
     val version by agents.changes.collectAsState()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
+    val connected by rememberUpdatedState(online)
+    // 重连、切到别的助手以及离开后再打开同一编号，都不能让旧选模请求解锁新页面。
+    fun modelSession(): (String) -> Boolean {
+        val generation = controller.selectionGeneration
+        return { expected ->
+            connected && agents.current == null && controller.selectionGeneration == generation &&
+                controller.state.value.selectedId == expected
+        }
+    }
     // 首帧可能先收到历史和草稿。每次切换会话独立等待模型，旧请求完成不解锁新会话。
     val localSession = thread == null && hub != null && online && id.isNotEmpty() && !agents.remote && !agents.relayOnly
     var checkingModel by remember(hub, s.selectedId, online, thread == null, localSession) {
@@ -63,7 +72,7 @@ internal fun ChatSurface(
     }
     LaunchedEffect(hub, s.selectedId, online, thread == null, localSession) {
         try {
-            if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online }, online)
+            if (thread == null) hub?.refreshModel(s.selectedId.takeIf { online }, online, modelSession())
         } finally {
             checkingModel = false
         }
@@ -82,7 +91,7 @@ internal fun ChatSurface(
     val authorizeVoice by rememberUpdatedState(hub)
     val voice = remember {
         VoiceBinding(activity, scope, controller, agents, { session ->
-            authorizeVoice?.authorizeMessage(session) != false
+            authorizeVoice?.authorizeMessage(session, modelSession()) != false
         }) { voiceState = it }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
@@ -132,7 +141,6 @@ internal fun ChatSurface(
     ))
 
     val hubCommand by rememberUpdatedState(onHubCommand)
-    val connected by rememberUpdatedState(online)
     val delta = remember { ChatDeltas() }
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
     val appearance by rememberAppearancePreferenceStore().state.collectAsState()
@@ -236,8 +244,9 @@ internal fun ChatSurface(
                                 activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                         }
                         result.success(true)
-                    } else if (call.method in setOf("send","retryReply","forkReply") && hub?.authorizeMessage(controller.state.value.selectedId) == false) {
-                        result.error("channel_unavailable","此渠道已暂停或未开放，请切换模型",null)
+                    } else if (call.method in setOf("send","retryReply","forkReply") &&
+                        hub?.authorizeMessage(call.argument("id"), modelSession()) == false) {
+                        result.error("channel_unavailable","请检查当前渠道，重新选择本轮模型",null)
                     } else if (call.method == "forkReply" || call.method == "retryReply" || call.method == "shareReply") {
                         result.success(replies.handle(call, connected))
                     } else if (call.method == "voiceChannels") {
@@ -260,13 +269,13 @@ internal fun ChatSurface(
                     } else if (call.method.startsWith("hub")) {
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
-                        val response = checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand) {
+                        val response = checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession()) {
                             val active = controller.state.value
                             connected && agents.current == null && active.selectedId == selected &&
                                 !active.running && !active.sending && !active.stopping && !active.loading
                         }
                         if (call.method.startsWith("hubDeepSeek") || call.method in setOf("hubAccess", "hubSave", "hubDelete", "hubAccountState",
-                                "hubAccountCancel", "hubProfiles")) agents.refreshChannels()
+                                "hubAccountCancel")) agents.refreshChannels()
                         result.success(response)
                     } else {
                         if (call.method == "call") reader.stop()
@@ -278,7 +287,11 @@ internal fun ChatSurface(
                         result.success(null)
                     }
                 } catch (e: CancellationException) { throw e }
-                catch (_: Exception) {
+                catch (_: DshSelectionChanged) {
+                    result.error("channel_changed", "渠道已变更，请重新选择模型", null)
+                } catch (_: CliSelectionChanged) {
+                    result.error("channel_changed", "无法确认原渠道，请重新选择助手和模型", null)
+                } catch (_: Exception) {
                     val message = when (call.method) {
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
@@ -297,7 +310,9 @@ internal fun ChatSurface(
                         "questionReply" -> "提问状态已变化或未收到确认，请查看当前会话"
                         "hubModels", "hubSavedModels" -> "无法获取模型，请检查地址、协议和密钥"
                         "hubSave" -> "保存失败，请检查名称和模型 ID。更换地址或供应商需重新输入密钥"
-                        "hubApplyDsh", "hubRemoveDsh" -> "未能同步，请打开本机 DSH 对话并检查渠道设置"
+                        "hubDelete", "hubAccess" -> "渠道已变化或无法保存，请重新核对渠道"
+                        "hubRemoveDsh" -> "未移除渠道，请核对当前配置和本机 DSH 连接"
+                        "hubApplyDsh" -> "未能同步，请打开本机 DSH 对话并检查渠道设置"
                         else -> "操作未完成，请检查当前会话与连接"
                     }
                     result.error("chat", message, null)

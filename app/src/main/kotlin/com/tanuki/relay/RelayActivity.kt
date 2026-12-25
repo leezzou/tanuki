@@ -31,9 +31,9 @@ class RelayActivity : ComponentActivity() {
         // 非导出页面仅接收本机记录标识。配对码、凭据、服务器和地址都不经过 Intent。
         private const val LOCAL_ID = "pairedComputer"
 
-        internal fun open(context: Context, id: String) {
+        internal fun visit(context: Context, id: String): Intent {
             require(id.length in 1..128)
-            context.startActivity(Intent(context, RelayActivity::class.java).putExtra(LOCAL_ID, id))
+            return Intent(context, RelayActivity::class.java).putExtra(LOCAL_ID, id)
         }
     }
 
@@ -88,6 +88,7 @@ class RelayActivity : ComponentActivity() {
                     registry.connect(id).use { connection ->
                         slot = registry.resumeSlot(connection)
                         desktop = connection
+                        setResult(RESULT_OK)
                         // 打开电脑时只建立已验证的连接，用户选 DSH 后才交给原有聊天页。
                         snapshotFlow { ready?.second }.filterNotNull().first()
                         problem = connection.disconnected()
@@ -128,6 +129,7 @@ class RelayActivity : ComponentActivity() {
                 gateway.verify()
                 pairRequire(hosts.isCurrent(id, credentials), "配对已更改，请重新连接")
                 ready = credentials.hostName to gateway
+                setResult(RESULT_OK)
                 val watch = launch {
                     while (isActive) {
                         delay(45_000)

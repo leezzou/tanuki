@@ -39,10 +39,14 @@ class _TerminalScreen extends Terminal {
       _pending = null;
       _syncAfterLayout = false;
       if ((viewWidth, viewHeight) == size) return synchronize();
-      super.resize(size.$1, size.$2, pixelWidth, pixelHeight);
+      resizeViewport(size.$1, size.$2, pixelWidth, pixelHeight);
       // 延后执行时已经离开布局阶段，需要通知视图刷新可见行和光标。
       notifyListeners();
     });
+  }
+
+  void resizeViewport(int width, int height, int pixelWidth, int pixelHeight) {
+    super.resize(width, height, pixelWidth, pixelHeight);
   }
 
   void detach() {
@@ -107,6 +111,102 @@ class _TerminalPaneState extends State<_TerminalPane>
   bool askingExit = false;
   late final StreamSubscription<dynamic> subscription;
   final focus = FocusNode();
+  _TerminalIme? ime;
+  final candidate = ValueNotifier<String>('');
+  bool requestOnFocus = false;
+  ({int pointer, Offset origin})? tap;
+  Timer? tapLimit;
+
+  void cancelTap() {
+    tapLimit?.cancel();
+    tapLimit = null;
+    tap = null;
+  }
+
+  void closeIme() {
+    requestOnFocus = false;
+    cancelTap();
+    ime?.close();
+    ime = null;
+  }
+
+  void focusChanged() {
+    if (!focus.hasFocus) {
+      closeIme();
+    } else if (requestOnFocus) {
+      // 菜单、弹窗归还焦点时不要自动弹出键盘。只有用户点按输入区或键盘按钮才会设置此标志。
+      showKeyboard();
+    }
+  }
+
+  void showKeyboard() {
+    final current = emulator;
+    if (!mounted || !writable || current == null || ticket == null) return;
+    if (!focus.hasFocus) {
+      requestOnFocus = true;
+      focus.requestFocus();
+      return;
+    }
+    requestOnFocus = false;
+    if (ime?.attached != true) {
+      closeIme();
+      final generation = permissionEpoch;
+      ime = _TerminalIme(
+        current,
+        () =>
+            mounted &&
+            writable &&
+            focus.hasFocus &&
+            generation == permissionEpoch &&
+            emulator == current &&
+            ticket != null,
+        (text) => candidate.value = text,
+      );
+    }
+    ime!.show();
+  }
+
+  // xterm 4 的内部识别器消费点击。旁听短按不会抢走滚动、双击选词和长按选区。
+  void trackTap(PointerDownEvent event) {
+    if (!writable ||
+        tap != null ||
+        controller.selection != null ||
+        event.buttons != 1) {
+      return cancelTap();
+    }
+    tap = (pointer: event.pointer, origin: event.position);
+    // 部分触控事件没有时间戳。仅按住时设置一个超时，松开、移动或离开页面均立即释放。
+    tapLimit = Timer(const Duration(milliseconds: 480), cancelTap);
+  }
+
+  void moveTap(PointerMoveEvent event) {
+    final start = tap;
+    if (start != null && (start.origin - event.position).distance > 14)
+      cancelTap();
+  }
+
+  void releaseTap(PointerUpEvent event) {
+    final start = tap;
+    cancelTap();
+    if (start == null ||
+        start.pointer != event.pointer ||
+        controller.selection != null ||
+        (start.origin - event.position).distance > 14 ||
+        choosing)
+      return;
+    if (ime?.attached != true || MediaQuery.viewInsetsOf(context).bottom == 0)
+      showKeyboard();
+  }
+
+  bool get choosing => ime?.composing == true;
+  void confirmedInput(VoidCallback action) {
+    if (choosing) {
+      _toast(context, '请先完成输入法选词');
+    } else {
+      action();
+    }
+  }
+
   final controller = TerminalController();
   final Map<String, _Row> items = {};
   // 只记录本页收到过可写快照的终端。关闭时不抢占从未选择过的窗口。
@@ -146,8 +246,10 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   void revoke() {
     permissionEpoch++;
+    sizing = null;
     writable = false;
     emulator?.modifier = null;
+    closeIme();
     focus.unfocus();
   }
 
@@ -156,17 +258,23 @@ class _TerminalPaneState extends State<_TerminalPane>
   (String, String)? pausedDisplay;
   int epoch = 0;
   bool writable = false;
-  double fontSize = 13;
+  // xterm 4 的 TerminalStyle 按对象比较。键盘高度改变时沿用原对象，防止每帧清空字形缓存。
+  TerminalStyle terminalStyle = const TerminalStyle(fontSize: 13, height: 1.24);
+  double get fontSize => terminalStyle.fontSize;
+  set fontSize(double value) =>
+      terminalStyle = terminalStyle.copyWith(fontSize: value);
   bool connecting = false;
   bool busy = false;
   String? error;
   (int, int)? remoteSize;
+  Object? sizing;
   _Row? get info => items[selected];
 
   @override
   void initState() {
     super.initState();
     if (widget.local || ssh) WidgetsBinding.instance.addObserver(this);
+    focus.addListener(focusChanged);
     scroll.addListener(scrollChanged);
     subscription = _Tools.events.listen(
       event,
@@ -189,10 +297,13 @@ class _TerminalPaneState extends State<_TerminalPane>
     if (widget.local || ssh) WidgetsBinding.instance.removeObserver(this);
     pausedDisplay = null;
     emulator?.detach();
+    focus.removeListener(focusChanged);
+    closeIme();
     unawaited(subscription.cancel());
     api.close();
     scroll.dispose();
     reviewing.dispose();
+    candidate.dispose();
     controller.dispose();
     focus.dispose();
     super.dispose();
@@ -251,7 +362,21 @@ class _TerminalPaneState extends State<_TerminalPane>
         !mounted)
       return;
     await request(() async {
-      final item = await api.call<_Row>('create', {'cols': 80, 'rows': 24});
+      // 仅沿用当前可写窗口已稳定且宿主已接收的网格。首次创建、旋转中或旧回包未到时重新测量。
+      final measured =
+          (widget.local || ssh) &&
+              writable &&
+              !connecting &&
+              ticket != null &&
+              info?['state'] == 'running' &&
+              sizing == null &&
+              emulator?.settledGrid == remoteSize
+          ? remoteSize
+          : null;
+      final item = await api.call<_Row>('create', {
+        'cols': measured?.$1 ?? 80,
+        'rows': measured?.$2 ?? 24,
+      });
       if (!mounted) return;
       final id = item['id'] as String;
       items[id] = item;
@@ -407,9 +532,11 @@ class _TerminalPaneState extends State<_TerminalPane>
             recent.remove(selected);
           }
           if (value['type'] == 'snapshot') {
+            closeIme();
             emulator?.detach();
             final cols = row['cols'] as int;
             final rows = row['rows'] as int;
+            sizing = null;
             remoteSize = (cols, rows);
             final newTerminal = _SessionTerminal(
               cols,
@@ -448,7 +575,12 @@ class _TerminalPaneState extends State<_TerminalPane>
   void resizeHost(int cols, int rows) {
     if (!writable || remoteSize == (cols, rows)) return;
     remoteSize = (cols, rows);
-    send('resize', {'cols': cols, 'rows': rows});
+    final request = sizing = Object();
+    unawaited(
+      send('resize', {'cols': cols, 'rows': rows}).whenComplete(() {
+        if (identical(sizing, request)) sizing = null;
+      }),
+    );
   }
 
   Future<void> send(String method, _Row fields) async {
@@ -470,7 +602,7 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   void write(String data) {
     if (data.isEmpty || !writable) return;
-    if (utf8.encode(data).length > 4096) {
+    if (data.length > 4096 || utf8.encode(data).length > 4096) {
       _toast(context, '每次最多输入 4096 字节，请分段粘贴。');
       return;
     }
@@ -481,11 +613,13 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   Future<void> paste([String? supplied]) async {
     if (pasting || !writable || ticket == null) return;
+    if (choosing) return _toast(context, '请先完成输入法选词');
     final current = ticket;
     final generation = permissionEpoch;
     bool valid() =>
         mounted &&
         writable &&
+        !choosing &&
         current == ticket &&
         generation == permissionEpoch;
     pasting = true;
@@ -508,6 +642,7 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   KeyEventResult hardware(FocusNode _, KeyEvent event) {
+    if (choosing) return KeyEventResult.skipRemainingHandlers;
     final keys = HardwareKeyboard.instance;
     final v =
         event.logicalKey == LogicalKeyboardKey.keyV &&
@@ -709,7 +844,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                 case 'paste':
                   paste();
                 case 'keyboard':
-                  emulator?.view.currentState?.requestKeyboard();
+                  showKeyboard();
                 case 'rename':
                   rename();
                 case 'attach':
@@ -871,21 +1006,70 @@ class _TerminalPaneState extends State<_TerminalPane>
                   ? Stack(
                       fit: StackFit.expand,
                       children: [
-                        RepaintBoundary(
-                          child: TerminalView(
-                            emulator!,
-                            key: emulator!.view,
-                            controller: controller,
-                            focusNode: focus,
-                            scrollController: scroll,
-                            shortcuts: const {},
-                            onKeyEvent: hardware,
-                            readOnly: !writable,
-                            padding: const EdgeInsets.all(8),
-                            keyboardType: TextInputType.visiblePassword,
-                            textStyle: TerminalStyle(
-                              fontSize: fontSize,
-                              height: 1.24,
+                        // 控制权改变时 xterm 会移除内部 Focus。保留语义边界，让弹窗下的可访问节点不跨父级移动。
+                        Semantics(
+                          container: true,
+                          explicitChildNodes: true,
+                          child: RepaintBoundary(
+                            child: Listener(
+                              onPointerDown: trackTap,
+                              onPointerMove: moveTap,
+                              onPointerCancel: (_) => cancelTap(),
+                              onPointerUp: releaseTap,
+                              child: TerminalView(
+                                emulator!,
+                                key: emulator!.view,
+                                controller: controller,
+                                focusNode: focus,
+                                scrollController: scroll,
+                                shortcuts: const {},
+                                onKeyEvent: hardware,
+                                readOnly: !writable,
+                                padding: const EdgeInsets.all(8),
+                                hardwareKeyboardOnly: true,
+                                textStyle: terminalStyle,
+                              ),
+                            ),
+                          ),
+                        ),
+                        // 组词只在当前输入连接内短暂显示，不占终端行、不发给主机，不进入无障碍或历史。
+                        Positioned(
+                          left: 8,
+                          right: 8,
+                          top: 6,
+                          child: IgnorePointer(
+                            child: ExcludeSemantics(
+                              child: ValueListenableBuilder<String>(
+                                valueListenable: candidate,
+                                builder: (_, text, _) => text.isEmpty
+                                    ? const SizedBox.shrink()
+                                    : Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: colors.primaryContainer,
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
+                                          ),
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                              vertical: 4,
+                                            ),
+                                            child: Text(
+                                              text,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color:
+                                                    colors.onPrimaryContainer,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                              ),
                             ),
                           ),
                         ),
@@ -1004,7 +1188,7 @@ class _TerminalPaneState extends State<_TerminalPane>
               borderRadius: BorderRadius.circular(12),
             ),
           ),
-          onPressed: writable ? press : null,
+          onPressed: writable ? () => confirmedInput(press) : null,
           child: Text(label, maxLines: 1),
         );
     return ListView(
@@ -1025,7 +1209,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                   if (keyboardShown) {
                     focus.unfocus();
                   } else {
-                    terminal.view.currentState?.requestKeyboard();
+                    showKeyboard();
                   }
                 },
         ),

@@ -441,7 +441,7 @@ class _AccountControlsState extends State<_AccountControls>
     if (row['available'] == false) return _menu('refresh', row);
     if (_needsAudience(row)) return widget.scope(row);
     final target = chat.has('cli') ? chat.text('program') : 'DSH';
-    if ((chat.has('cli') || _dshInstalled(chat)) && !_canChoose(row, target))
+    if (!_idleModelSelection(chat) && !_canChoose(row, target))
       return widget.scope(row);
     if (row['enabled'] == false) return widget.scope(row);
     await showModelPicker(context, chat, profileId: row['id'] as String);
@@ -465,6 +465,8 @@ class _AccountControlsState extends State<_AccountControls>
           ? (row['issue'] as String? ?? '点此刷新模型')
           : _needsAudience(row)
           ? '$count 个模型 · 点此选择助手'
+          : _idleModelSelection(chat)
+          ? '$count 个模型 · 分配给助手'
           : '$count 个模型 · 切换模型',
       end: PopupMenuButton<String>(
         enabled: !disabled,

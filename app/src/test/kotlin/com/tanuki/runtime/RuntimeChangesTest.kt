@@ -5,6 +5,9 @@ import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -58,6 +61,38 @@ class RuntimeChangesTest {
         }
     }
 
+    @Test fun dataFilesRequireExclusiveAccessUntilSuspendingWorkFinishes() {
+        val changes = gate()
+        var entered = false
+        fun blocked() {
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { changes.withDataFiles { entered = true } }
+            }
+            assertFalse(entered)
+        }
+        for (slot in listOf(0, 1, 2, 67)) holder(slot) { blocked() }
+        leases.acquire(root, RuntimeWriter("PROOT")).use { blocked() }
+        leases.acquire(root, RuntimeWriter("DIRECT")).use { lease ->
+            lease.withGuard { RuntimeLock.markUntracked(it, 10) }
+        }
+        blocked()
+        RuntimeLock.reconcile(root, 11)
+        runBlocking {
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                changes.withDataFiles {
+                    try { awaitCancellation() }
+                    finally { holder(1, "busy") }
+                }
+            }
+            holder(0, "busy")
+            assertThrows(IllegalStateException::class.java) { leases.acquire(root, RuntimeWriter("DIRECT")) }
+            job.cancelAndJoin()
+            changes.withDataFiles { entered = true }
+        }
+        assertTrue(entered)
+        holder(2)
+    }
+
     @Test fun oldSupervisorBlocksRecoveryBeforeAnyRenameOrDeletionAndRetryReplaysFreshJournal() {
         val changes = gate()
         val live = File(root).apply { mkdirs() }.resolve("image")
@@ -67,7 +102,7 @@ class RuntimeChangesTest {
             check(journal.readText() == "switching")
             check(live.delete() && previous.renameTo(live) && journal.delete())
         }
-        for (slot in listOf(1, 2)) {
+        for (slot in listOf(1, 2, 7, 67)) {
             live.writeText("new")
             previous.writeText("old")
             journal.writeText("switching")
@@ -89,8 +124,8 @@ class RuntimeChangesTest {
     }
 
     @Test fun forcedStopMarksExistingGuardWithoutReleasingAnySharedByteLock() {
-        val a = leases.acquire(root, "PROOT")
-        leases.acquire(root, "PROOT").use {
+        val a = leases.acquire(root, RuntimeWriter("PROOT"))
+        leases.acquire(root, RuntimeWriter("PROOT")).use {
             holder(0, "busy", write = true)
             a.withGuard { RuntimeLock.markUntracked(it,7) }
             holder(0, "busy", write = true)
@@ -100,7 +135,7 @@ class RuntimeChangesTest {
         }
         holder(0, write = true)
         assertThrows(UntrackedRuntimeChildren::class.java) { gate().commit { fail("不能替换仍有写入风险的系统") } }
-        assertThrows(UntrackedRuntimeChildren::class.java) { leases.acquire(root, "DIRECT") }
+        assertThrows(UntrackedRuntimeChildren::class.java) { leases.acquire(root, RuntimeWriter("DIRECT")) }
         // 关闭应用、拒绝读取启动计数、计数回退和同次启动均不能解除保护。
         for (epoch in listOf(-1, 7, 6)) {
             RuntimeLock.reconcile(root,epoch)
@@ -117,7 +152,7 @@ class RuntimeChangesTest {
     }
 
     @Test fun bootRecoveryCannotClearAnotherHoldersUncertainty() {
-        leases.acquire(root, "PROOT").use { it.withGuard { guard -> RuntimeLock.markUntracked(guard,13) } }
+        leases.acquire(root, RuntimeWriter("PROOT")).use { it.withGuard { guard -> RuntimeLock.markUntracked(guard,13) } }
         holder(1) {
             assertThrows(IllegalStateException::class.java) { RuntimeLock.reconcile(root,14) }
             assertEquals(16L, RuntimeLock.path(root).length())
@@ -126,28 +161,91 @@ class RuntimeChangesTest {
         assertEquals(0L, RuntimeLock.path(root).length())
     }
 
-    @Test fun capabilityMarkerIsBoundToBootAndNeverBlocksOrdinaryTasks() {
+    @Test fun stopPlanUsesTheCurrentGuardAndExcludesUnverifiableWriters() {
         val file = RuntimeLock.path(root)
-        file.writeBytes(java.nio.ByteBuffer.allocate(8).putInt(12).putInt(12.inv()).array())
+        val stamp = java.nio.ByteBuffer.allocate(8).putInt(12).putInt(12.inv()).array()
+        fun allows() = leases.inspectLive(root, RuntimeLock::stoppable)
+        assertFalse(allows())
+        file.writeBytes(ByteArray(16) + stamp)
+        val writer = RuntimeWriter("PROOT")
+        leases.acquire(root, writer).use { lease ->
+            leases.acquire(root, writer).use {
+                assertTrue(allows())
+                holder(0, "busy", write = true)
+            }
+            lease.withGuard { RuntimeLock.markUntracked(it, 12) }
+            assertFalse(allows())
+            holder(0, "busy", write = true)
+        }
+        assertFalse(allows())
+        assertThrows(UntrackedRuntimeChildren::class.java) { gate().commit { fail("未确认的后代不得提交停机") } }
+        RuntimeLock.reconcile(root,13)
+        file.writeBytes(stamp)
+        leases.acquire(root, writer).use {
+            assertFalse(allows())
+            holder(0, "busy", write = true)
+        }
+    }
+
+    @Test fun verifiedIpcDoesNotBlockOrdinaryTasksOrEnvironmentTransitions() {
+        val file = RuntimeLock.path(root)
+        file.writeBytes(ByteArray(16)+java.nio.ByteBuffer.allocate(8).putInt(12).putInt(12.inv()).array())
         RuntimeLock.reconcile(root,12)
-        leases.acquire(root, "PROOT").close()
+        leases.acquire(root, RuntimeWriter("PROOT")).close()
         gate().commit { assertThrows(UntrackedRuntimeChildren::class.java) { RuntimeLock.requireTracked(root) } }
         RuntimeLock.reconcile(root,13)
         gate().commit { RuntimeLock.requireTracked(root) }
     }
 
-    @Test fun unverifiedGuestBlocksOnlyAssistedEditsAndDoesNotDropTheExclusiveLock() {
+    @Test fun unverifiedGuestBlocksTransitionsAndKeepsReadOnlyAccess() {
         val changes = gate()
         changes.commit {
             RuntimeLock.requireTracked(root)
             holder(0, "busy")
         }
         File(directory.root, ".runtime.lock").writeBytes(byteArrayOf(1))
-        changes.commit {
-            assertThrows(UntrackedRuntimeChildren::class.java) { RuntimeLock.requireTracked(root) }
-            holder(0, "busy")
+        assertThrows(UntrackedRuntimeChildren::class.java) { changes.commit { fail("不能提交切换") } }
+        leases.acquire(root, RuntimeWriter("PROOT")).use { assertTrue(File(directory.root, ".runtime.lock").length() == 1L) }
+    }
+
+    @Test fun unknownDescendantsPersistAcrossReopeningButVerifiedRebootAllowsRootAgain() {
+        val file = RuntimeLock.path(root)
+        fun stamp(boot: Int) = java.nio.ByteBuffer.allocate(8).putInt(boot).putInt(boot.inv()).array()
+        val local = RuntimeWriter("UNLISTED")
+        val next = RuntimeWriter("NEXT",RuntimeSupervisor.privileged(67))
+        for (marker in listOf(stamp(21), stamp(21)+ByteArray(8)+stamp(20))) {
+            file.writeBytes(marker)
+            for (boot in listOf(-1,20,21)) {
+                RuntimeLock.reconcile(root,boot)
+                val reopened = FilesystemLeases(RuntimeLock::acquire)
+                reopened.acquire(root, local).close()
+                assertThrows(UntrackedRuntimeChildren::class.java) { reopened.acquire(root, next) }
+                assertThrows(UntrackedRuntimeChildren::class.java) { reopened.transition(root) { fail("不能标记停止") } }
+            }
+            RuntimeLock.reconcile(root,22)
+            leases.acquire(root,next).close()
+            assertEquals(0L,file.length())
         }
-        leases.acquire(root, "PROOT").use { assertTrue(File(directory.root, ".runtime.lock").length() == 1L) }
+        file.writeBytes(stamp(13)+stamp(14)+stamp(12))
+        RuntimeLock.reconcile(root,14)
+        assertThrows(UntrackedRuntimeChildren::class.java) { leases.acquire(root, local) }
+        RuntimeLock.reconcile(root,15)
+        leases.acquire(root, local).close()
+    }
+
+    @Test fun additionalSupervisorUsesItsOwnSlotInBothDirections() {
+        val local = RuntimeWriter("NEXT_LOCAL")
+        val next = RuntimeWriter("NEXT_PRIV",RuntimeSupervisor.privileged(67))
+        holder(67) {
+            assertThrows(IllegalStateException::class.java) { leases.acquire(root,local) }
+            leases.acquire(root,next).close()
+        }
+        holder(0) {
+            assertThrows(IllegalStateException::class.java) { leases.acquire(root,next) }
+            leases.acquire(root,local).close()
+        }
+        leases.acquire(root,next).use { holder(67,"busy",write=true) }
+        holder(67,write=true)
     }
 
     @Test fun activeDirectoryChangeBlocksBothAnExternalWriterAndLocalGuestEvenAfterEarlierIdleCheck() {
@@ -158,9 +256,9 @@ class RuntimeChangesTest {
         }
         changes.commit {
             holder(2, "busy")
-            assertThrows(IllegalStateException::class.java) { leases.acquire(root, "PROOT") }
+            assertThrows(IllegalStateException::class.java) { leases.acquire(root, RuntimeWriter("PROOT")) }
         }
-        leases.acquire(root, "PROOT").use {
+        leases.acquire(root, RuntimeWriter("PROOT")).use {
             changes.recover({ false }) { fail("无日志时不应触发恢复") }
             assertThrows(IllegalStateException::class.java) { changes.commit { fail("普通进程占用时不应删除") } }
         }
@@ -169,12 +267,12 @@ class RuntimeChangesTest {
 
     @Test fun installChecksCanAcquireGuestLeaseBetweenTwoExclusiveChanges() = runBlocking {
         val changes = gate()
-        fun cannotLaunch() = assertThrows(IllegalStateException::class.java) { leases.acquire(root, "PROOT") }
+        fun cannotLaunch() = assertThrows(IllegalStateException::class.java) { leases.acquire(root, RuntimeWriter("PROOT")) }
         val steps = mutableListOf<String>()
         changes.replace(
             retain = { cannotLaunch(); steps.add("retain") },
             install = {
-                leases.acquire(root, "PROOT").use { steps.add("guest") }
+                leases.acquire(root, RuntimeWriter("PROOT")).use { steps.add("guest") }
                 changes.commit { cannotLaunch(); steps.add("rename") }
             },
             finish = { cannotLaunch(); steps.add("finish") },
@@ -192,7 +290,7 @@ class RuntimeChangesTest {
                     changes.replace(
                         retain = { journal.writeText("pending") },
                         install = {
-                            leases.acquire(root, "PROOT").use { check(journal.isFile) }
+                            leases.acquire(root, RuntimeWriter("PROOT")).use { check(journal.isFile) }
                             if (cancel) currentCoroutineContext().job.cancel() else error("guest failed")
                         },
                         finish = { fail("失败的候选不能提交") },
@@ -258,18 +356,18 @@ class RuntimeChangesTest {
             busy = false
             val id = transfers.begin("fixture")
             try { rejected() } finally { transfers.finish(id) }
-            leases.acquire(root, "PROOT").use { rejected() }
+            leases.acquire(root, RuntimeWriter("PROOT")).use { rejected() }
             holder(2) { rejected() }
             assertThrows(IllegalStateException::class.java) {
                 changes.withProjectEdit(owner, mutation, transfers, { true }) {
                     assertTrue(Thread.holdsLock(transfers))
                     assertNull(WorkspaceActivity().refusal(WorkspaceUse.EDIT))
-                    assertThrows(IllegalStateException::class.java) { leases.acquire(root, "PROOT") }
-                    assertThrows(IllegalStateException::class.java) { leases.acquire(root, "CHROOT") }
+                    assertThrows(IllegalStateException::class.java) { leases.acquire(root, RuntimeWriter("PROOT")) }
+                    assertThrows(IllegalStateException::class.java) { leases.acquire(root, RuntimeWriter("CHROOT", RuntimeSupervisor.privileged(1))) }
                     error("原件变化")
                 }
             }
-            leases.acquire(root, "PROOT").close()
+            leases.acquire(root, RuntimeWriter("PROOT")).close()
             assertEquals("saved", changes.withProjectEdit(owner, mutation, transfers, { true }) { "saved" })
             assertTrue(mutation.holdsLock(owner))
         } finally { mutation.unlock(owner) }
@@ -285,7 +383,7 @@ class RuntimeChangesTest {
         grants.complete(old)
         val start = changes.workspaceGeneration.value
         assertTrue(start > initial)
-        leases.acquire(root, "CHROOT").close()
+        leases.acquire(root, RuntimeWriter("CHROOT", RuntimeSupervisor.privileged(1))).close()
         changes.commit {}
         assertEquals(start, changes.workspaceGeneration.value)
         grants.disable()
@@ -300,7 +398,7 @@ class RuntimeChangesTest {
 
     @Test fun failedLockNeverRollsBackAnUnrelatedOperation() = runBlocking {
         val changes = gate()
-        leases.acquire(root, "PROOT").use {
+        leases.acquire(root, RuntimeWriter("PROOT")).use {
             val error = runCatching {
                 changes.replace({ fail() }, { fail() }, { fail() }, { fail() })
             }.exceptionOrNull()

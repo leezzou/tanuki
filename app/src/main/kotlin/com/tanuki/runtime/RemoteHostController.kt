@@ -2,6 +2,7 @@ package com.tanuki.runtime
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -34,14 +35,52 @@ data class RemoteHostUiState(
     val failure: RemoteFailureInfo? = null,
     val attemptSucceeded: Boolean = false,
     val localPort: Int? = null,
-    /** 最近一次尝试使用的配置；失败后“重试/返回修改”必须用它，而不是上一次成功的 saved。 */
+    /** 只归属最近一次候选的结果。主机断线会清掉候选，恢复时单独核对 saved。 */
     val attemptConfig: RemoteHostConfig? = null,
     val attemptProfileId: String? = null,
     /** 与已建立连接的 agentConnectionId 分离。仅在这次候选仍可取消时有效。 */
     val cancellableAttemptId: Long? = null,
     /** 终态仍保留本次编号，向导不必保留已被删除的登录凭据来匹配错误。 */
-    val attemptReceipt: Long? = null
+    val attemptReceipt: Long? = null,
+    /** 测试失败后仍只允许重新测试，不能隐式改为连接或安装。 */
+    val attemptTestOnly: Boolean = false
 )
+
+internal enum class RemoteRecoverySource { SAVED, FAILED }
+
+internal data class RemoteRecoveryTarget(
+    val config: RemoteHostConfig, val profileId: String?, val name: String, val testOnly: Boolean,
+    val switching: Boolean
+) {
+    val needsConfirmation get() = switching || config.managed && !(testOnly && config.installLatest)
+    val endpoint: String get() {
+        config.relay?.let { return "${config.user}@${config.displayName()} · ${it.endpointLabel()}" }
+        val host = requireNotNull(config.normalizedHost())
+        val address = if (':' in host) "[$host]" else host
+        return "${config.user}@$address:${config.sshPort}"
+    }
+}
+
+/** 与持久化规则一致，只忽略未启用的认证字段。主机、用途和当前凭据必须逐项相同。 */
+private fun RemoteHostConfig.selectedAuth() = when (auth) {
+    RemoteAuthType.PASSWORD -> copy(privateKey = "", passphrase = "")
+    RemoteAuthType.PRIVATE_KEY -> copy(password = "")
+}
+
+internal fun RemoteHostUiState.recovery(source: RemoteRecoverySource): RemoteRecoveryTarget? {
+    if (busy || pendingFingerprint != null || cancellableAttemptId != null) return null
+    val failed = source == RemoteRecoverySource.FAILED
+    if (failed && (failure == null || attemptReceipt == null || attemptSucceeded)) return null
+    val config = (if (failed) attemptConfig else saved) ?: return null
+    val id = if (failed) attemptProfileId else sourceProfileId
+    if (config.validationError() != null) return null
+    // 过期的命名连接不能降级成无来源的手工配置，也不套用同名连接的新凭据。
+    val profile = id?.let { key ->
+        profiles.singleOrNull { it.id == key && it.config == config.selectedAuth() } ?: return null
+    }
+    val testing = failed && attemptTestOnly
+    return RemoteRecoveryTarget(config, id, profile?.name.orEmpty(), testing, status.sshConnected && !testing)
+}
 
 sealed interface RemoteAttemptResult {
     data class HostKeyConfirmation(val fingerprint: String) : RemoteAttemptResult
@@ -108,6 +147,30 @@ class RemoteHostController(
     // 仅从配置重连的入口沿用已知来源；向导显式传入空 ID 表示新增。
     fun connect(config: RemoteHostConfig, profileId: String? = sourceProfileIdFor(config)) {
         launchAttempt(config, keepTunnel = true, profileId = profileId)
+    }
+
+    /** 旧页面和旧确认弹窗都不能领取新一次的失败。配置只从控制器读取。 */
+    internal fun recoveryTarget(expected: RemoteHostUiState, source: RemoteRecoverySource): RemoteRecoveryTarget? =
+        synchronized(attemptLock) {
+            if (expected !== mutableUi.value || !scope.isActive || editingProfiles || activeAttempt != null) null
+            else expected.recovery(source)
+        }
+
+    internal fun reconnect(
+        expected: RemoteHostUiState, source: RemoteRecoverySource, confirmed: Boolean = false
+    ): Boolean {
+        val request = synchronized(attemptLock) {
+            val target = recoveryTarget(expected, source) ?: return false
+            if (source == RemoteRecoverySource.SAVED && expected.status.sshConnected ||
+                source == RemoteRecoverySource.FAILED && expected.failure?.retryable != true ||
+                target.needsConfirmation && !confirmed) return false
+            reserve(target.config, !target.testOnly, target.profileId)?.also {
+                it.resumeSource = source
+                it.activateProfile = target.profileId != null && !target.testOnly
+            } ?: return false
+        }
+        scope.launch { execute(request) }
+        return true
     }
 
     /** 命名连接同样先领取尝试编号，不能在用户取消后再异步发起连接。 */
@@ -281,7 +344,7 @@ class RemoteHostController(
                 it.copy(
                     busy = false, stage = null, completedStages = emptySet(), localPort = null,
                     failure = null, error = "", attemptSucceeded = false, attemptConfig = null,
-                    attemptProfileId = null, cancellableAttemptId = null, pendingFingerprint = null, pendingHost = "",
+                    attemptTestOnly = false, attemptProfileId = null, cancellableAttemptId = null, pendingFingerprint = null, pendingHost = "",
                     message = if (it.status.sshConnected) "已取消，继续使用当前电脑" else "已取消连接"
                 )
             }
@@ -398,26 +461,66 @@ class RemoteHostController(
         )
     }
 
-    fun forget() {
-        scope.launch { forgetNow() }
+    internal fun forgetAction(expected: RemoteHostUiState): () -> Unit {
+        val version = storage.trustRevision
+        return { scope.launch { forgetNow(expected, version) } }
     }
 
-    internal suspend fun forgetNow() = mutex.withLock {
-        invalidateAttempt()
-        closeTunnel()
-        val cookieError = switchScope(DshCookieIsolation.LOCAL_SCOPE)
-        val cleared = runCatching { storage.clear() }.isSuccess
-        machine.remoteDisconnected(
-            if (cleared) "已清除电脑连接信息，已返回这台手机"
-            else "已断开远程主机，但清除本机配置失败；请重试"
-        )
-        publish(
-            machine.status.copy(error = cookieError.orEmpty()),
-            message = machine.status.message,
-            saved = if (cleared) null else mutableUi.value.saved,
-            error = cookieError ?: if (cleared) "" else "远程主机配置清除失败，请重试",
-            clearAttempt = true
-        )
+    internal suspend fun forgetNow(
+        expected: RemoteHostUiState = mutableUi.value, version: Any = storage.trustRevision
+    ) = mutex.withLock {
+        val saved = expected.saved ?: return@withLock
+        synchronized(attemptLock) {
+            if (expected !== mutableUi.value || !beginProfileEdit()) return@withLock
+        }
+        try {
+            // 不因过期的配置清除弹窗取消新的连接，保留其他电脑所有端口的信任。
+            if (runCatching { storage.clearActive(saved, version) }.isFailure) {
+                mutableUi.update { it.copy(error = "配置已变化或清除失败，请核对后重试") }
+                return@withLock
+            }
+            closeTunnel()
+            val cookieError = switchScope(DshCookieIsolation.LOCAL_SCOPE)
+            machine.remoteDisconnected("已清除电脑连接信息，已返回这台手机")
+            publish(
+                machine.status.copy(error = cookieError.orEmpty()),
+                message = machine.status.message,
+                saved = null,
+                error = cookieError.orEmpty(),
+                clearAttempt = true
+            )
+        } finally {
+            endProfileEdit()
+        }
+    }
+
+    /** 只认领当前失败产生的确认对象。清除后仍由用户手动发起新连接、核对指纹。 */
+    internal suspend fun forgetChangedHostKey(review: HostKeyReview): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            synchronized(attemptLock) {
+                val state = mutableUi.value
+                if (!scope.isActive || state.failure?.changedKey !== review || state.attemptReceipt != review.receipt ||
+                    state.attemptConfig?.hostIdentity() != review.saved.identity || pending != null || !beginProfileEdit()
+                ) return@withLock false
+            }
+            try {
+                currentCoroutineContext().ensureActive()
+                if (!runCatching { storage.forgetIfCurrent(review.saved) }.getOrDefault(false)) return@withLock false
+                val message = "已忘记旧指纹。请重新连接并核对新指纹。"
+                val fallback = machine.status.phase == RemotePhase.FALLBACK && machine.status.error == mutableUi.value.error
+                if (fallback) machine.remoteDisconnected(message)
+                mutableUi.update {
+                    it.copy(
+                        status = if (fallback) machine.status else it.status,
+                        failure = null, error = "", message = message, stage = null, completedStages = emptySet()
+                    )
+                }
+                if (fallback) onStatus(machine.status)
+                true
+            } finally {
+                endProfileEdit()
+            }
+        }
     }
 
     fun close() {
@@ -445,7 +548,7 @@ class RemoteHostController(
                     pendingFingerprint = null, pendingHost = "", stage = RemoteConnectionStage.TCP,
                     completedStages = emptySet(), failure = null, attemptSucceeded = false, localPort = null,
                     attemptConfig = config, attemptProfileId = profileId,
-                    cancellableAttemptId = request.id, attemptReceipt = request.id
+                    cancellableAttemptId = request.id, attemptReceipt = request.id, attemptTestOnly = !keepTunnel
                 )
             }
             request
@@ -471,11 +574,13 @@ class RemoteHostController(
         mutableUi.update { it.copy(cancellableAttemptId = null) }
     }
 
-    private fun rejectStaleProfile(request: Attempt) = owned(request) {
+    private fun rejectStaleProfile(request: Attempt, staleSaved: Boolean = false) = owned(request) {
         activeAttempt = null
         val message = "这条连接已变更或删除，请重新选择"
         mutableUi.update {
             it.copy(busy = false, error = message, message = "", stage = null, attemptProfileId = null,
+                saved = if (staleSaved) null else it.saved,
+                sourceProfileId = if (staleSaved) null else it.sourceProfileId,
                 failure = RemoteConnectionErrors.validation(message), attemptConfig = null, cancellableAttemptId = null, pendingHost = "", pendingFingerprint = null)
         }
         RemoteAttemptResult.Failure(message)
@@ -483,19 +588,25 @@ class RemoteHostController(
 
     private suspend fun execute(request: Attempt): RemoteAttemptResult {
         val config = request.config
+        var savedTrust: RemoteHostStorage.StoredFingerprint? = null
         try {
             return withContext(request.dial) {
                 owned(request) { request.job = coroutineContext[Job] }
                 // 在连接、旧回调重试和确认指纹后都复核来源。草稿测试允许不同于已保存的配置。
                 val source = request.profileId
+                if (request.resumeSource == RemoteRecoverySource.SAVED && !runCatching {
+                        storage.load() == config.selectedAuth().copy(host = config.host.trim()) &&
+                            storage.sourceProfileId() == source
+                    }.getOrDefault(false)) {
+                    return@withContext rejectStaleProfile(request, staleSaved = true)
+                }
                 if (source != null) {
                     val stored = runCatching { profileStore?.load(source) }.getOrNull()
-                    val selected = when (config.auth) {
-                        RemoteAuthType.PASSWORD -> config.copy(privateKey = "", passphrase = "")
-                        RemoteAuthType.PRIVATE_KEY -> config.copy(password = "")
-                    }
-                    if (stored == null || request.keepTunnel && stored.config != selected)
+                    if (stored == null || (request.keepTunnel || request.resumeSource != null) &&
+                        stored.config != config.selectedAuth()) {
+                        if (request.resumeSource != null) refreshProfiles()
                         return@withContext rejectStaleProfile(request)
+                    }
                 }
                 val validation = config.validationError()
                 val identity = config.hostIdentity()
@@ -504,7 +615,7 @@ class RemoteHostController(
                     failWith(RemoteConnectionErrors.validation(validation ?: "远程主机身份无效"), false)
                 }
                 val host = config.displayName()
-                val trusted = request.fingerprint ?: storage.knownFingerprint(identity)
+                val trusted = request.fingerprint ?: storage.readTrust(identity)?.also { savedTrust = it }?.value
                 owned(request) {
                     mutableUi.update { it.copy(
                         message = if (config.relay != null) "正在通过中继 ${config.relay.endpointLabel()} 配对 $host…"
@@ -537,9 +648,25 @@ class RemoteHostController(
             return synchronized(attemptLock) {
                 if (activeAttempt !== request) return RemoteAttemptResult.Failure("连接已取消")
                 activeAttempt = null
-                failWith(RemoteConnectionErrors.from(error, mutableUi.value.stage), request.keepTunnel)
+                val failure = RemoteConnectionErrors.from(error, mutableUi.value.stage)
+                val review = savedTrust?.let { previous -> reviewChangedKey(request, previous, error) }
+                failWith(if (review != null) failure.copy(changedKey = review) else failure, request.keepTunnel)
             }
         }
+    }
+
+    private fun reviewChangedKey(
+        request: Attempt, previous: RemoteHostStorage.StoredFingerprint, error: Throwable
+    ): HostKeyReview? {
+        // 中继按 hostId 绑定；首次握手、人工确认后的二次变化也没有可清除的旧记录。
+        if (request.config.relay != null || error !is RemoteHostKeyChangedException) return null
+        val host = request.config.normalizedHost() ?: return null
+        val fingerprint = Regex("SHA256:[A-Za-z0-9+/]{43}")
+        if (!fingerprint.matches(previous.value) || !fingerprint.matches(error.actualFingerprint) ||
+            error.actualFingerprint == previous.value
+        ) return null
+        val address = (if (':' in host) "[$host]" else host) + ":" + request.config.sshPort
+        return HostKeyReview(request.id, previous, address, error.actualFingerprint)
     }
 
     private suspend fun openAndVerify(
@@ -704,8 +831,11 @@ class RemoteHostController(
                                     stage = null,
                                     kind = RemoteFailureKind.NETWORK,
                                     reason = "SSH 隧道已断开",
-                                    suggestion = "已切回本地运行时；检查网络后重新连接远程主机"
-                                )
+                                    suggestion = "已回到手机工作台，请检查网络后重新连接",
+                                    retryable = false
+                                ),
+                                // 断线属于刚关闭的活动隧道，与最近测试、取消或失败的候选无关。
+                                clearAttempt = true
                             )
                         }
                     }
@@ -777,7 +907,9 @@ class RemoteHostController(
                 attemptSucceeded = attemptSucceeded,
                 localPort = localPort,
                 attemptConfig = if (clearAttempt) null else it.attemptConfig,
-                attemptProfileId = if (clearAttempt) null else it.attemptProfileId
+                attemptProfileId = if (clearAttempt) null else it.attemptProfileId,
+                attemptReceipt = if (clearAttempt) null else it.attemptReceipt,
+                attemptTestOnly = !clearAttempt && it.attemptTestOnly
             )
         }
         onStatus(status)
@@ -855,6 +987,7 @@ class RemoteHostController(
         val dial = SshPendingDial()
         var fingerprint: String? = null
         var activateProfile = false
+        var resumeSource: RemoteRecoverySource? = null
         var job: Job? = null
 
         fun cancel() {

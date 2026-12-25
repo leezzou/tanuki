@@ -129,7 +129,7 @@ class ModelChannelTest {
             "models" to listOf("demo-a", "demo-b"), "agents" to listOf("CODEX"))
         val id = profiles.save(input)
         profiles.linked(id, true)
-        profiles.saveFromEditor(input + mapOf("id" to id, "revision" to profiles.get(id).getString("revision"),
+        profiles.saveFromEditor(input + mapOf("id" to id, "revision" to ChannelAccess.editRevision(profiles.get(id)),
             "apiKey" to "new-fixture"), true)
         var reject = "settings/mutate"
         var writes = 0
@@ -163,6 +163,54 @@ class ModelChannelTest {
         assertEquals(DshModelStatus.READY, DshModelStatus.of(profiles.get(id), "demo-b"))
     }
 
+    private fun actual(model: String = "model-a", provider: String = "douya-demo") =
+        JSONObject().put("provider", provider).put("model", model)
+
+    private fun confirmed() = JSONObject().put("selected", actual())
+
+    private fun projection(next: JSONObject?) = JSONObject().put("kind", "sequenced").put("asOfSeq", 1)
+        .put("values", JSONObject().put("modelSelection", JSONObject().put("next", next).put("lastUsed", actual())))
+
+    private suspend fun tryApplying(ack: Any?, snapshot: Any?): Throwable? {
+        val transport = object : DshTransport {
+            override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
+            override suspend fun call(method: String, args: JSONObject): Any? = when (method) {
+                "settings/describe" -> describe()
+                "settings/mutate", "credentials/set" -> null
+                "session/selectModel", "session/projections" -> {
+                    val request = args.getJSONObject("request")
+                    assertEquals("one", request.getString("sessionId"))
+                    if (method == "session/selectModel") {
+                        assertEquals("model-a", request.getString("model"))
+                        assertEquals("douya-demo", request.getString("provider"))
+                        ack
+                    } else snapshot
+                }
+                else -> error("选模不得回退到默认目录或提交消息")
+            }
+            override fun live(sessionId: String) = emptyFlow<DshLiveEvent>()
+            override fun reset() = Unit
+        }
+        return runCatching { ModelChannel.applyDsh(transport, profile("openai", null), "one", false) }.exceptionOrNull()
+    }
+
+    @Test fun dshKeyCannotAcceptMissingOrDifferentAcknowledgement() = runBlocking {
+        for (ack in listOf(null, actual(), JSONObject().put("selected", actual("model-b")),
+                JSONObject().put("selected", actual(provider = "douya-other")),
+                confirmed().put("sessionId", "two"))) {
+            assertTrue(tryApplying(ack, projection(actual())) is DshSelectionChanged)
+        }
+    }
+
+    @Test fun dshKeyCannotSendOnOldProjectionDespiteValidReceipt() = runBlocking {
+        for (view in listOf(projection(actual("model-b")), projection(actual(provider = "other")),
+                projection(null), null, projection(actual()).put("sessionId", "two"),
+                projection(actual()).put("kind", "migration-required"), projection(actual()).put("asOfSeq", -1))) {
+            assertTrue(tryApplying(confirmed(), view) is DshSelectionChanged)
+        }
+        assertNull(tryApplying(confirmed(), projection(actual())))
+    }
+
     @Test fun existingModelsAreMergedWithoutRedirectingEarlierConversations() = runBlocking {
         val base = "https://example.org/v1"
         val profile = profile("openai", base)
@@ -187,7 +235,9 @@ class ModelChannelTest {
                         assertFalse(args.toString().contains("fixture-key"))
                         entry.put("models", models)
                     }
-                    "credentials/set", "session/selectModel" -> Unit
+                    "credentials/set" -> Unit
+                    "session/selectModel" -> return confirmed()
+                    "session/projections" -> return projection(actual())
                     else -> fail("不应先删除在用凭据")
                 }
                 return null
@@ -300,6 +350,8 @@ class ModelChannelTest {
                             assertFalse(args.toString().contains("fixture-key"))
                         }
                         "credentials/set" -> assertEquals("fixture-key", args.getString("value"))
+                        "session/selectModel" -> return confirmed()
+                        "session/projections" -> return projection(actual())
                     }
                     return null
                 }
@@ -308,7 +360,7 @@ class ModelChannelTest {
             }
             ModelChannel.applyDsh(transport, profile(provider, base), "local-session", false)
             assertEquals(listOf("settings/describe", "settings/mutate",
-                "credentials/set", "session/selectModel"), calls)
+                "credentials/set", "session/selectModel", "session/projections"), calls)
         }
     }
 }

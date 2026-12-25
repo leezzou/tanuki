@@ -117,7 +117,7 @@ class AccountRoutingTest {
         for (action in listOf("agent", "parallelAdd")) {
             val args = mapOf("program" to "CODEX", "useDefault" to true, "scope" to "phone")
             val call = MethodCall(action, args)
-            val pinned = requireNotNull(requestedCliDefault(call, false, "phone"))
+            val pinned = requireNotNull(requestedCliLaunch(call, false, "phone"))
             store.applySelection(codex, official())
             assertNull(store.binding(codex, pinned))
             allowCodex(id)
@@ -128,15 +128,232 @@ class AccountRoutingTest {
             store.assign(codex, legacy, "flash")
             assertThrows(IllegalStateException::class.java) { store.binding(codex, pinned) }
             assertEquals(legacy, store.binding(codex)?.id)
-            assertThrows(IllegalArgumentException::class.java) { requestedCliDefault(call, true, "phone") }
-            assertThrows(IllegalArgumentException::class.java) { requestedCliDefault(call, false, "other") }
+            assertThrows(IllegalArgumentException::class.java) { requestedCliLaunch(call, true, "phone") }
+            assertThrows(IllegalArgumentException::class.java) { requestedCliLaunch(call, false, "other") }
             for (key in listOf("profileId", "revision", "model")) {
                 assertThrows(IllegalArgumentException::class.java) {
-                    requestedCliDefault(MethodCall(action, args + (key to "unexpected")), false, "phone")
+                    requestedCliLaunch(MethodCall(action, args + (key to "unexpected")), false, "phone")
                 }
             }
-            assertNull(requestedCliDefault(MethodCall(action, mapOf("program" to "CODEX")), false, "phone"))
+            assertNull(requestedCliLaunch(MethodCall(action, mapOf("program" to "CODEX")), true, "phone"))
         }
+    }
+
+    @Test fun incompleteLocalLaunchCannotConsumeAChannelAssignedByAnotherWindow() {
+        allowCodex(id)
+        store.assign(codex, id, "flash")
+        for (action in listOf("agent", "parallelAdd")) {
+            val args = mapOf("program" to "CODEX", "scope" to "phone")
+            val full = args + mapOf("profileId" to id, "revision" to store.get(id).getString("revision"), "model" to "pro")
+            for (partial in listOf(args - "scope", args, args + ("useDefault" to false), full - "revision",
+                    full - "model", full - "scope", full - "profileId", full + ("model" to "bad value"),
+                    full + ("scope" to "previous"))) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    requestedCliLaunch(MethodCall(action, partial), false, "phone")
+                }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                requestedCliLaunch(MethodCall(action, full), true, "phone")
+            }
+            assertEquals("flash", store.binding(codex)?.model)
+        }
+    }
+
+    @Test fun customProgramWithoutManagedKeyKeepsItsOwnExplicitConfigurationForANewThread() {
+        val program = AgentProgram.CUSTOM
+        val key = store.save(mapOf("provider" to "openai", "name" to "测试 CLI", "agents" to listOf("CUSTOM"),
+            "model" to "local-model", "baseUrl" to "https://example.org/v1"))
+        val selection = store.freshSelection(program)
+        assertEquals(key, selection.pick?.id)
+        assertNull(store.binding(program, selection))
+        assertEquals("local-model", store.conversationCli(program, selection).second.getString("model"))
+        store.remove(key)
+        assertThrows(IllegalStateException::class.java) { store.binding(program, selection) }
+    }
+
+    @Test fun privateEndpointTurnsRequireTheOriginalGrantAndNeverReceiveAGatewayTicket(): Unit = kotlinx.coroutines.runBlocking {
+        val program = AgentProgram.CUSTOM
+        val row = mapOf("provider" to "openai", "name" to "脚本 A", "agents" to listOf("CUSTOM"),
+            "model" to "local-only", "baseUrl" to "https://example.org/v1")
+        val key = store.save(row)
+        val selection = store.freshSelection(program)
+        val (route,config,scope) = store.directConnection(program,selection)
+        val guard = checkNotNull(scope)
+        assertTrue(guard.direct)
+        assertTrue(!config.has("managed") && !config.has("apiKey"))
+        assertEquals("https://example.org/v1",config.getString("baseUrl"))
+        assertEquals(guard.revision,route)
+        assertEquals(guard,store.directConnection(program,null).third)
+        assertTrue(runCatching { guard.authorize(store) }.isFailure)
+        assertTrue(runCatching { guard.config() }.isFailure)
+        assertNull(store.directConnection(program,CliSelection.personal()).third)
+        assertEquals("",guard.issue(store))
+        val old = ChannelAccess.editRevision(store.get(key))
+        store.changeAccess(key,mapOf("enabled" to false),old)
+        assertEquals("渠道已暂停",guard.issue(store))
+        assertThrows(IllegalStateException::class.java) { store.changeAccess(key,mapOf("enabled" to true),old) }
+        store.changeAccess(key,mapOf("enabled" to true,"visible" to emptyList<String>()))
+        assertEquals("渠道未开放",guard.issue(store))
+        store.changeAccess(key,mapOf("visible" to listOf("CUSTOM")))
+        assertEquals("",guard.issue(store))
+        store.save(row + mapOf("name" to "脚本 B", "baseUrl" to "https://other.example.org/v1"))
+        assertEquals("渠道已变更",guard.issue(store))
+        assertTrue(runCatching { store.directConnection(program,selection) }.isFailure)
+        store.remove(key)
+        assertEquals("渠道不可用",guard.issue(store))
+    }
+
+    @Test fun onlyTheAssignedCredentialFreeCustomProfileIsOfferedAndNoEndpointLeaks() {
+        val custom = AgentProgram.CUSTOM
+        val row = mapOf("provider" to "openai", "name" to "本机脚本", "agents" to listOf("CUSTOM"),
+            "model" to "local-only", "baseUrl" to "https://example.org/v1")
+        val key = store.save(row)
+        val unrelated = store.save(row + mapOf("agents" to emptyList<String>(), "name" to "无关地址"))
+        val legacy = store.account("deepseek-account","单独管理", listOf("flash"))
+        val option = store.launchOptions().single()
+        assertEquals(key, option["id"])
+        assertEquals(listOf("CUSTOM"), option["visible"])
+        assertEquals(listOf("CUSTOM"), option["agents"])
+        assertEquals("local-only", option["model"])
+        for (hidden in listOf("apiKey", "baseUrl", "example.org", legacy, unrelated, "无关地址", "单独管理"))
+            assertFalse(option.toString().contains(hidden))
+        val choice = select(key, "local-only").pick!!
+        assertNull(store.launchBinding(custom, choice))
+        assertThrows(IllegalStateException::class.java) { store.bindChoice(custom, choice) }
+        assertTrue(runCatching { store.launchBinding(custom, choice.copy(model = "other")) }.isFailure)
+        assertTrue(runCatching { store.launchBinding(custom, choice.copy(revision = "older")) }.isFailure)
+        assertTrue(runCatching { store.launchBinding(codex, choice) }.isFailure)
+        assertTrue(runCatching { store.launchBinding(custom, select(unrelated, "local-only").pick!!) }.isFailure)
+        store.changeAccess(key, mapOf("visible" to emptyList<String>()))
+        assertTrue(runCatching { store.launchBinding(custom, choice) }.isFailure)
+        assertFalse(store.launchOptions().toString().contains("本机脚本"))
+        store.changeAccess(key, mapOf("visible" to listOf("CUSTOM")))
+        store.assign(custom, "")
+        assertTrue(store.launchOptions().isEmpty())
+        assertTrue(runCatching { store.launchBinding(custom, choice) }.isFailure)
+        for (extra in listOf(mapOf("apiKey" to "test-key-only"), mapOf("noAuth" to true))) {
+            val secretId = store.save(row + extra)
+            val privateChoice = select(secretId, "local-only").pick!!
+            assertTrue(store.launchOptions().isEmpty())
+            assertTrue(runCatching { store.launchBinding(custom, privateChoice) }.isFailure)
+        }
+    }
+
+    @Test fun explicitLaunchAndRetryNeverRewriteANewerDefaultOrChargeIt() {
+        allowCodex(id)
+        allowCodex(second)
+        val initial = select(model = "pro")
+        store.applySelection(codex, initial)
+        val args = mapOf("program" to "CODEX", "scope" to "phone", "profileId" to id,
+            "model" to "pro", "revision" to store.get(id).getString("revision"))
+        for (action in listOf("agent", "parallelAdd")) {
+            val explicit = requireNotNull(requestedCliLaunch(MethodCall(action, args), false, "phone"))
+            assertEquals(initial.pick, explicit.pick)
+            val thread = AgentThread(codex).apply { pinSelection(explicit, fromPicker = true) }
+            store.assign(codex, second, "flash")
+            val newer = vault.get("profiles")
+            repeat(2) {
+                val launch = checkNotNull(store.launchBinding(codex, checkNotNull(thread.pendingLaunch)))
+                assertEquals(id, launch.id)
+                assertEquals("pro", launch.model)
+                assertEquals(newer, vault.get("profiles"))
+            }
+            thread.route = "managed|${explicit.pick!!.revision}|pro"
+            assertNull(thread.pendingLaunch)
+            assertNull(thread.pendingSelection)
+        }
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("flash"))))
+        assertTrue(runCatching { store.launchBinding(codex, initial.pick!!) }.isFailure)
+        assertEquals(second, store.binding(codex)?.id)
+    }
+
+    @Test fun independentChatPinsTheExactNewDefaultOrReusesTheVerifiedOriginalIfUnset() {
+        allowCodex(id)
+        allowCodex(second)
+        val old = select(model = "pro")
+        val route = "managed|${old.pick!!.revision}|pro"
+        val saved = vault.get("profiles")
+        val launch = store.launchBinding(codex, old.pick)
+        assertEquals(saved, vault.get("profiles"))
+        assertNull(store.binding(codex))
+        assertEquals(old.pick, store.independentSelection(codex, old, route).pick)
+        assertNull(store.independentSelection(codex, official(), "default|login").pick)
+        store.assign(codex, second, "flash")
+        val selected = store.independentSelection(codex, old, route)
+        assertEquals(select(second).pick, selected.pick)
+        assertEquals(launch, store.conversationRoute(codex, old).binding)
+        store.assign(codex, id, "flash")
+        val opened = store.conversationRoute(codex, selected).binding
+        assertEquals(second, opened?.id)
+        assertEquals("flash", opened?.model)
+        assertEquals(id, store.binding(codex)?.id)
+        store.changeAccess(second, mapOf("enabled" to false))
+        assertTrue(runCatching { store.conversationRoute(codex, selected) }.isFailure)
+        assertTrue(runCatching { store.independentSelection(codex, selected, "managed|${selected.pick!!.revision}|flash") }.isFailure)
+    }
+
+    @Test fun lostDisabledOrRevokedIdentityNeverUsesVendorOrAnotherAssignedAccount() {
+        val seed = mapOf("provider" to "openai", "name" to "临时渠道", "agents" to emptyList<String>(),
+            "model" to "flash", "models" to listOf("flash","pro"), "apiKey" to "synthetic-only")
+        val key = store.save(seed)
+        val old = select(key, "pro")
+        val route = "managed|${old.pick!!.revision}|pro"
+        fun refused() {
+            assertTrue(runCatching { store.launchBinding(codex, old.pick) }.isFailure)
+            assertTrue(runCatching { store.independentSelection(codex, old, route) }.isFailure)
+        }
+        store.changeAccess(key, mapOf("enabled" to false))
+        refused()
+        store.changeAccess(key, mapOf("enabled" to true, "visible" to emptyList<String>()))
+        refused()
+        store.changeAccess(key, mapOf("visible" to listOf("CODEX")))
+        assertEquals(old.pick, store.independentSelection(codex, old, route).pick)
+        store.save(seed + mapOf("id" to key, "apiKey" to "synthetic-new"))
+        refused()
+        store.remove(key)
+        refused()
+        allowCodex(second)
+        store.assign(codex, second, "pro")
+        refused()
+        assertEquals(second, store.binding(codex)?.id)
+    }
+
+    @Test fun interruptedUnconfirmedArchiveKeepsItsDraftWithoutBorrowingAReplacementAccount() {
+        allowCodex(id)
+        store.assign(codex, id, "flash")
+        for (route in listOf("", "pending", "invalid")) {
+            val thread = AgentThread(codex)
+            AgentArchive.restoreHistory(thread, JSONObject().put("title", "本地历史").put("history", JSONArray())
+                .put("route", route).put("draft", "待核对"))
+            assertThrows(CliSelectionChanged::class.java) { thread.requireLocalSelection() }
+            assertEquals("待核对", thread.draft)
+        }
+        val pending = AgentThread(codex).apply { pinSelection(official()) }
+        pending.requireLocalSelection()
+        assertThrows(IllegalStateException::class.java) { store.binding(codex, pending.pendingSelection) }
+        val archived = AgentThread(codex)
+        val choice = select()
+        AgentArchive.restoreHistory(archived, JSONObject().put("title", "已确认对话").put("history", JSONArray())
+            .put("route", "pending").put("modelPin", CliModelSwitch.encode(choice)))
+        archived.requireLocalSelection()
+        assertEquals(choice.pick, archived.models.pinned?.pick)
+        AgentThread(codex).apply { route = "default|previous" }.requireLocalSelection()
+    }
+
+    @Test fun newChatFromHistoryNeedsEvidenceAndKeepsThePersonalRouteIndependent() {
+        allowCodex(id)
+        val personal = store.independentSelection(codex, null, "default|login")
+        assertNull(personal.pick)
+        store.assign(codex, id, "flash")
+        assertThrows(IllegalStateException::class.java) { store.binding(codex, personal) }
+        assertEquals("default", store.conversationCli(codex, personal).first)
+        for (legacy in listOf("pending", "invalid", "", "managed|someone-else|flash", "managed|${select().pick!!.revision}|pro")) {
+            assertTrue(runCatching { store.independentSelection(codex, null, legacy) }.isFailure)
+        }
+        val saved = "managed|${select().pick!!.revision}|flash"
+        assertEquals(select().pick, store.independentSelection(codex, null, saved).pick)
+        store.applySelection(codex, personal)
+        assertTrue(runCatching { store.independentSelection(codex, null, saved) }.isFailure)
     }
 
     @Test fun switchingModelsOrNarrowingAccessDuringLaunchIsNotImplicitConsent() {
@@ -177,5 +394,81 @@ class AccountRoutingTest {
         assertTrue(binding.account)
         assertFalse(binding.hosted)
         assertThrows(IllegalStateException::class.java) { store.bindChoice(codex, chosen.pick!!) }
+        assertEquals(binding, store.launchBinding(codex, chosen.pick!!))
+    }
+
+    @Test fun boundDshLaunchIsLimitedToEachExplicitClientAndExactModel() {
+        val key = store.account(ChannelAccess.DEEPSEEK,"本机旧登录", listOf("flash","pro","other"))
+        val flash = select(key).pick!!
+        val pro = flash.copy(model = "pro")
+        val claude = AgentProgram.CLAUDE
+        assertTrue(store.launchOptions().isEmpty())
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, flash) }
+        store.applySelection(codex, CliSelection.launched(pro))
+        store.applySelection(claude, CliSelection.launched(flash))
+        val options = store.launchOptions().single()
+        assertEquals(key, options["id"])
+        assertEquals(pro.revision, options["revision"])
+        assertEquals(ChannelAccess.DEEPSEEK, options["provider"])
+        assertEquals(listOf("CODEX", "CLAUDE"), options["visible"])
+        assertEquals(mapOf("CLAUDE" to listOf("flash"), "CODEX" to listOf("pro")), options["modelAccess"])
+        assertFalse(options.toString().contains("other"))
+        for ((client, choice) in listOf(codex to pro, claude to flash)) {
+            for (method in listOf("agent","parallelAdd")) {
+                val args = mapOf("program" to client.name, "scope" to "phone", "profileId" to key,
+                    "revision" to choice.revision, "model" to choice.model)
+                val request = checkNotNull(requestedCliLaunch(MethodCall(method,args),false,"phone"))
+                val bound = requireNotNull(store.launchBinding(client, request.pick!!))
+                assertEquals(choice.model, bound.model)
+                assertEquals(client, bound.agent)
+                assertTrue(bound.account)
+                assertFalse(bound.hosted)
+            }
+        }
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, flash) }
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(claude, pro) }
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, pro.copy(revision = "stale")) }
+        store.assign(codex, key, "flash")
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, pro) }
+        store.assign(codex, "")
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, flash) }
+        assertEquals(listOf("CLAUDE"), store.launchOptions().single()["visible"])
+    }
+
+    @Test fun staleDshBindingCannotFallBackToOtherModelsOrVendorCredentials() {
+        val key = store.account(ChannelAccess.DEEPSEEK,"本机旧登录", listOf("flash","pro"))
+        val choice = select(key).pick!!
+        store.assign(codex, key, "flash")
+        fun blocked() {
+            val option = store.launchOptions().single()
+            assertEquals(listOf("CODEX"), option["agents"])
+            assertEquals(false, option["available"])
+            for (model in listOf("flash", "pro"))
+                assertTrue(runCatching { store.launchBinding(codex, choice.copy(model = model)) }.isFailure)
+            assertTrue(runCatching { store.binding(codex, official()) }.isFailure)
+            assertTrue(runCatching { store.freshSelection(codex) }.isFailure)
+        }
+        store.changeAccess(key, mapOf("enabled" to false))
+        blocked()
+        store.changeAccess(key, mapOf("enabled" to true, "visible" to listOf("CLAUDE")))
+        blocked()
+        store.changeAccess(key, mapOf("visible" to listOf("CODEX"), "modelAccess" to mapOf("CODEX" to listOf("pro"))))
+        blocked()
+        store.changeAccess(key, mapOf("modelAccess" to emptyMap<String, List<String>>()))
+        assertEquals("flash", store.launchBinding(codex, choice)?.model)
+        store.account(ChannelAccess.DEEPSEEK,"本机旧登录", listOf("pro"))
+        blocked()
+        store.account(ChannelAccess.DEEPSEEK,"本机旧登录", listOf("pro","flash"))
+        assertEquals("flash", store.launchBinding(codex, choice)?.model)
+        store.account(ChannelAccess.DEEPSEEK,"本机旧登录", emptyList(),"需要登录")
+        blocked()
+        store.account(ChannelAccess.DEEPSEEK,"本机旧登录", listOf("flash","pro"))
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, choice) }
+        allowCodex(id)
+        val independent = select().pick!!
+        store.applySelection(codex, CliSelection.launched(independent))
+        assertEquals(id, store.launchOptions().single()["id"])
+        assertTrue(store.launchBinding(codex, independent)?.hosted == true)
+        assertThrows(IllegalStateException::class.java) { store.launchBinding(codex, select(key).pick!!) }
     }
 }

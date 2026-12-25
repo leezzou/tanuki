@@ -12,12 +12,24 @@ import java.net.URI
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 
-/** 显式用自带设置仅允许无绑定时连接，绝不解除另一窗口刚选的渠道。 */
-internal fun requestedCliDefault(call: MethodCall, remote: Boolean, scope: String): CliSelection? {
-    if (!call.hasArgument("useDefault")) return null
-    require(!remote && call.argument<Boolean>("useDefault") == true)
-    require(listOf("profileId", "revision", "model").none(call::hasArgument))
-    return CliSelection.checked(call.argument("scope"), scope, "", null, null, true)
+/** 手机每次启动都必须带上当时的选择，包括明确使用未绑定的 CLI。远端不能借用手机渠道。 */
+internal class CliSelectionChanged : IllegalArgumentException()
+
+internal fun requestedCliLaunch(call: MethodCall, remote: Boolean, scope: String): CliSelection? {
+    val profileFields = listOf("profileId", "revision", "model")
+    val personal = call.hasArgument("useDefault")
+    if (remote) {
+        if (personal || call.hasArgument("scope") || profileFields.any(call::hasArgument)) throw CliSelectionChanged()
+        return null
+    }
+    fun value(key: String) = call.argument<Any>(key) as? String
+    if (personal && (call.argument<Any>("useDefault") != true || profileFields.any(call::hasArgument)))
+        throw CliSelectionChanged()
+    return try {
+        CliSelection.checked(value("scope"), scope, value("profileId").orEmpty(), value("revision"), value("model"), personal)
+    } catch (_: IllegalArgumentException) {
+        throw CliSelectionChanged()
+    }
 }
 
 /** 语音只跟随发起时的目标和新的最终消息，迟到的识别结果及旧回复都不再朗读。 */
@@ -182,10 +194,16 @@ internal class ChatActions(
 ) {
     suspend fun dispatch(call: MethodCall) {
         fun str(name: String) = requireNotNull(call.argument<String>(name))
-        fun requested(): AgentModelChoice? {
-            if (listOf("profileId", "revision", "model").none(call::hasArgument)) return null
-            require(!agents.remote && str("scope") == agents.scopeId)
-            return AgentModelChoice(str("profileId"), str("revision"), str("model"))
+        fun customRevision(): String? {
+            if (!call.hasArgument("customRevision")) return null
+            require(!agents.remote && str("program") == "CUSTOM" && str("scope") == agents.scopeId)
+            return str("customRevision").also { require(it.isNotBlank()) }
+        }
+        fun launchCli(program: AgentProgram, member: Boolean) {
+            val selection = requestedCliLaunch(call, agents.remote, agents.scopeId)
+            val personal = selection?.takeIf { it.pick == null }
+            if (member) agents.addMember(program, selection?.pick, personal, customRevision())
+            else agents.start(program, choice = selection?.pick, confirmed = personal, customRevision = customRevision())
         }
         val s = dsh.state.value
         val agent = agents.current
@@ -195,7 +213,7 @@ internal class ChatActions(
         require(str("id") == id)
         when (call.method) {
             "phone" -> activity.startActivity(Intent(activity, PhoneControlActivity::class.java))
-            "workspace", "files", "openBrowser", "settings", "storage", "maintenance", "notifications",
+            "workspace", "files", "openBrowser", "settings", "storage", "backups", "maintenance", "notifications",
             "appearance", "appUpdate", "browserPrefs", "diagnostics" -> navigate(call.method)
             "hosts", "relay" -> hosts()
             "browser" -> browser()
@@ -235,11 +253,9 @@ internal class ChatActions(
                     require(!sshOnly)
                     agents.select(null)
                     if (!online) start() else if (s.selectedId == null) dsh.refresh()
-                } else agents.start(AgentProgram.valueOf(program), choice = requested(),
-                    confirmed = requestedCliDefault(call, agents.remote, agents.scopeId))
+                } else launchCli(AgentProgram.valueOf(program), member = false)
             }
-            "parallelAdd" -> agents.addMember(AgentProgram.valueOf(str("program")), requested(),
-                confirmed = requestedCliDefault(call, agents.remote, agents.scopeId))
+            "parallelAdd" -> launchCli(AgentProgram.valueOf(str("program")), member = true)
             "parallel" -> {
                 agents.rounds.start(
                     str("token"), requireNotNull(call.argument<List<String>>("targets")), str("text"), str("mode"),

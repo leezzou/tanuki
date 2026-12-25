@@ -201,20 +201,26 @@ internal class DeepSeekBroker(
         catch (_: Exception) { false }
     }
 
-    suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) =
-        ActiveModelRequests.run(choice) {
-            val checked = deepSeekRequest(choice.model, data, allowThinking = choice.agent == AgentProgram.CODEX.name)
-            val token = withContext(agentStorageIo) {
-                val row = profiles.get(choice.id)
-                check(row.isDeepSeek() && row.optBoolean("signedIn") && row.getString("revision") == choice.revision)
-                check(ChannelAccess.allowed(row,choice.agent,choice.model))
-                credential(choice.id)
-            }
-            try {
+    suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) {
+        var usedToken: String? = null
+        try {
+            ActiveModelRequests.run(choice) {
+                val checked = deepSeekRequest(choice.model, data,
+                    allowThinking = choice.agent == AgentProgram.CODEX.name,
+                    allowToolAddition = choice.agent == AgentProgram.CLAUDE.name)
+                val token = withContext(agentStorageIo) {
+                    val row = profiles.get(choice.id)
+                    check(row.isDeepSeek() && row.optBoolean("signedIn") && row.getString("revision") == choice.revision)
+                    check(ChannelAccess.allowed(row,choice.agent,choice.model))
+                    credential(choice.id)
+                }
+                usedToken = token
                 api.stream(token,checked,started,output)
-            } catch (e: PlanApiFailure) {
-                if (e.status == 401) invalidate(choice.id,token)
-                throw e
             }
+        } catch (e: PlanApiFailure) {
+            // 先退出本次在途登记。失效操作仍须取消同一旧授权的其他请求，但不能把当前 401 覆盖为取消。
+            if (e.status == 401) usedToken?.let { invalidate(choice.id,it) }
+            throw e
         }
+    }
 }

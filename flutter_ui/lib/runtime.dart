@@ -9,12 +9,47 @@ class _RuntimePanel extends StatefulWidget {
   State<_RuntimePanel> createState() => _RuntimePanelState();
 }
 
-class _RuntimePanelState extends State<_RuntimePanel> {
+typedef _StopPlan = ({String ticket, int terminals, int agents, int running});
+
+_StopPlan? _stopPlan(dynamic raw) {
+  if (raw is! Map) return null;
+  final ticket = raw['ticket'];
+  final terminals = raw['terminals'];
+  final agents = raw['agents'];
+  final running = raw['running'];
+  if (ticket is! String ||
+      ticket.isEmpty ||
+      terminals is! int ||
+      terminals < 0 ||
+      terminals > 6 ||
+      agents is! int ||
+      agents < 0 ||
+      agents > 5 ||
+      agents + terminals == 0 ||
+      running is! int ||
+      running < 0 ||
+      running > agents)
+    return null;
+  return (
+    ticket: ticket,
+    terminals: terminals,
+    agents: agents,
+    running: running,
+  );
+}
+
+class _RuntimePanelState extends State<_RuntimePanel>
+    with WidgetsBindingObserver {
   Wire state = {};
   String action = '';
   String? issue;
   bool blocked = false;
   String? blocker;
+  _StopPlan? plan;
+  DialogRoute<bool>? review;
+  int lifecycle = 0;
+  bool get here =>
+      !chat.has('remote') && !chat.has('sshOnly') && !chat.has('relayOnly');
   Timer? timer;
   bool sampling = false;
   int epoch = 0;
@@ -27,7 +62,8 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   @override
   void initState() {
     super.initState();
-    unawaited(run('read'));
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(run('read', {'enabled': true}));
     timer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (!mounted ||
           busy ||
@@ -41,14 +77,52 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (review == null && ModalRoute.of(context)?.isCurrent != true) {
+      lifecycle++;
+      forgetPlan();
+    }
+  }
+
+  @override
   void didUpdateWidget(_RuntimePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.chat != chat || !here) plan = null;
+    if (widget.busy) forgetPlan();
     if (oldWidget.busy && !widget.busy && action.isEmpty)
       unawaited(run('read'));
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) return;
+    lifecycle++;
+    if (plan == null) return;
+    setState(forgetPlan);
+    final dialog = review;
+    if (dialog != null && dialog.isCurrent)
+      dialog.navigator?.removeRoute(dialog);
+  }
+
+  void forgetPlan() {
+    final old = plan;
+    plan = null;
+    if (old != null) unawaited(discard(old.ticket));
+  }
+
+  Future<void> discard(String ticket) async {
+    try {
+      await query('discardStop', {'ticket': ticket});
+    } catch (_) {
+      // 宿主也在失焦、重新进入和超时后拒绝旧票据。页面不重放请求。
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    forgetPlan();
     epoch++;
     timer?.cancel();
     super.dispose();
@@ -74,6 +148,12 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         }
         setState(() {
           state.addAll(result);
+          if (plan != null &&
+              (result['occupied'] != true ||
+                  result['blocker'] != blocker ||
+                  (result['terminals'] is int &&
+                      result['terminals'] != plan!.terminals)))
+            forgetPlan();
           if (blocked && result['occupied'] == false) {
             blocked = false;
             issue = null;
@@ -94,7 +174,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   Future<void> run(String command, [Wire args = const {}]) async {
     if (!mounted || action.isNotEmpty) return;
     final version = ++epoch;
+    final page = lifecycle;
     setState(() {
+      plan = null;
       action = command;
       issue = null;
       blocked = false;
@@ -103,27 +185,98 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     try {
       final result = await query(command, args);
       if (!mounted || epoch != version) return;
+      if (command == 'confirmStop' &&
+          result['error'] == null &&
+          (result['stopped'] is! bool || result['ready'] is! bool)) {
+        throw StateError('未收到完整的停止结果');
+      }
       final error = result['error'] as String?;
       setState(() {
         if (error == null) {
           state = result;
         } else {
           issue = error;
+          if (command == 'mount' && result['mappedExists'] is bool) {
+            state['mapped'] = result['mapped'];
+            state['mappedExists'] = result['mappedExists'];
+          }
           blocked = result['occupied'] == true;
           blocker = blocked ? result['blocker'] as String? : null;
+          if (command == 'stop' &&
+              page == lifecycle &&
+              here &&
+              !widget.busy &&
+              (blocker == 'TERMINAL' || blocker == 'CLIENTS')) {
+            plan = _stopPlan(result['stopPlan']);
+          }
         }
       });
     } catch (_) {
       if (mounted && epoch == version)
-        setState(() => issue = '暂时无法读取本机环境，请重试。');
+        setState(
+          () => issue = command == 'confirmStop'
+              ? '无法确认停止结果，请查看运行状态。'
+              : '暂时无法读取本机环境，请重试。',
+        );
     } finally {
       if (mounted && epoch == version) setState(() => action = '');
     }
   }
 
+  Future<void> reviewStop() async {
+    final offer = plan;
+    if (offer == null || review != null || busy || !here) return;
+    final description = [
+      if (offer.terminals > 0) '${offer.terminals} 个终端',
+      if (offer.agents > 0) '${offer.agents} 个本机助手会话',
+    ].join('、');
+    final dialog = DialogRoute<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('结束任务并停止环境？'),
+        scrollable: true,
+        content: Text(
+          [
+            '将关闭$description。',
+            if (offer.terminals > 0) '终端内的前台和后台进程都会结束。',
+            if (offer.running > 0) '${offer.running} 个正在回答的助手将中断。',
+            '未保存的工作可能丢失。已保存的项目、聊天记录和输入草稿会保留。',
+          ].join('\n\n'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              if (ModalRoute.of(ctx)?.isCurrent == true)
+                Navigator.pop(ctx, false);
+            },
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (ModalRoute.of(ctx)?.isCurrent == true)
+                Navigator.pop(ctx, true);
+            },
+            child: const Text('确认停止'),
+          ),
+        ],
+      ),
+    );
+    review = dialog;
+    final confirmed = await Navigator.of(context).push(dialog);
+    review = null;
+    if (!mounted || plan != offer) return;
+    if (confirmed != true ||
+        busy ||
+        !here ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      setState(forgetPlan);
+      return;
+    }
+    await run('confirmStop', {'ticket': offer.ticket});
+  }
+
   Widget blockerRow() {
-    final here =
-        !chat.has('remote') && !chat.has('sshOnly') && !chat.has('relayOnly');
     if (here && blocker == 'DSH' && chat.has('online')) {
       return _HubRow(
         Icons.stop_circle_outlined,
@@ -141,7 +294,12 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       return _HubRow(
         Icons.terminal_rounded,
         '查看终端',
-        busy ? null : () => _localTerminal(context, chat),
+        busy
+            ? null
+            : () {
+                setState(forgetPlan);
+                _localTerminal(context, chat);
+              },
         detail: issue,
       );
     }
@@ -151,33 +309,36 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         '查看运行中的助手',
         busy
             ? null
-            : () => showModalBottomSheet<void>(
-                context: context,
-                showDragHandle: true,
-                isScrollControlled: true,
-                sheetAnimationStyle: panelMotion(context),
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.sizeOf(context).height * .80,
-                ),
-                builder: (context) => SafeArea(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: ListenableBuilder(
-                      listenable: chat,
-                      builder: (context, _) =>
-                          chat.has('remote') ||
-                              chat.has('sshOnly') ||
-                              chat.has('relayOnly') ||
-                              _openAgents(chat).isEmpty
-                          ? const Padding(
-                              padding: EdgeInsets.all(16),
-                              child: Text('没有正在运行的本机助手'),
-                            )
-                          : _RunningAgents(chat),
+            : () {
+                setState(forgetPlan);
+                showModalBottomSheet<void>(
+                  context: context,
+                  showDragHandle: true,
+                  isScrollControlled: true,
+                  sheetAnimationStyle: panelMotion(context),
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * .80,
+                  ),
+                  builder: (context) => SafeArea(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: ListenableBuilder(
+                        listenable: chat,
+                        builder: (context, _) =>
+                            chat.has('remote') ||
+                                chat.has('sshOnly') ||
+                                chat.has('relayOnly') ||
+                                _openAgents(chat).isEmpty
+                            ? const Padding(
+                                padding: EdgeInsets.all(16),
+                                child: Text('没有正在运行的本机助手'),
+                              )
+                            : _RunningAgents(chat),
+                      ),
                     ),
                   ),
-                ),
-              ),
+                );
+              },
         detail: issue,
       );
     }
@@ -266,6 +427,22 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   style: Theme.of(ctx).textTheme.titleLarge,
                 ),
               ),
+              _HubRow(
+                Icons.auto_awesome_outlined,
+                '自动选择',
+                () => Navigator.pop(ctx, 'automatic'),
+                detail: state['rootEnabled'] == true
+                    ? '重新检测，优先已授权的 Root 方式'
+                    : state['ready'] == true
+                    ? '重新实测免 Root 方式'
+                    : '安装后按实测结果选择',
+                end: state['requested'] == null
+                    ? Icon(
+                        Icons.check_circle_rounded,
+                        color: Theme.of(ctx).colorScheme.primary,
+                      )
+                    : const SizedBox.shrink(),
+              ),
               for (final engine in engines)
                 _HubRow(
                   Icons.layers_outlined,
@@ -293,7 +470,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                           },
                           if (engine['ms'] != null) '自检 ${engine['ms']} ms',
                         ].join(' · '),
-                  end: engine['id'] == state['active'] && !needsChoice
+                  end: engine['id'] == state['requested'] && !needsChoice
                       ? Icon(
                           Icons.check_circle_rounded,
                           color: Theme.of(ctx).colorScheme.primary,
@@ -322,8 +499,10 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     );
     if (!mounted || busy || choice == null) return;
     // 手选方式失效后，点按当前可用的免 Root 方式也算一次明确确认。
-    if (choice == state['active'] && !needsChoice) return;
-    if (choice == 'root') {
+    if (choice == state['requested'] && !needsChoice) return;
+    if (choice == 'automatic') {
+      await run('automatic', {'enabled': state['rootEnabled'] == true});
+    } else if (choice == 'root') {
       await changeRoot();
     } else if (choice == 'inspect') {
       await run('inspect');
@@ -334,15 +513,37 @@ class _RuntimePanelState extends State<_RuntimePanel> {
 
   Future<void> chooseProject() async {
     if (busy) return;
-    List<String> projects;
+    final version = ++epoch;
+    List<Wire> projects;
+    String remove;
+    String? mapped;
+    bool valid;
     try {
       final result = await query('projects');
-      projects = List<String>.from(result['projects'] as List);
+      mapped = result['mapped'] as String?;
+      valid = result['mappedExists'] == true;
+      projects = records(result['projects']);
+      remove = result['remove'] as String;
+      final tickets = {remove};
+      if (remove.isEmpty ||
+          projects.any(
+            (row) =>
+                row['name'] is! String ||
+                row['ticket'] is! String ||
+                (row['ticket'] as String).isEmpty ||
+                !tickets.add(row['ticket'] as String),
+          )) {
+        throw const FormatException();
+      }
     } catch (_) {
-      if (mounted) setState(() => issue = '无法读取项目目录。');
+      if (mounted && epoch == version) setState(() => issue = '无法读取项目目录。');
       return;
     }
-    if (!mounted || busy) return;
+    if (!mounted || busy || epoch != version) return;
+    setState(() {
+      state['mapped'] = mapped;
+      state['mappedExists'] = valid;
+    });
     final project = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -363,13 +564,20 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   style: Theme.of(ctx).textTheme.titleLarge,
                 ),
               );
-            final name = i == 1 ? null : projects[i - 2];
+            final row = i == 1 ? null : projects[i - 2];
+            final name = row?['name'] as String?;
+            final same = name == mapped;
+            final stale = name != null && same && !valid;
             return _HubRow(
               name == null ? Icons.link_off : Icons.folder_outlined,
-              name ?? '不映射',
-              () => Navigator.pop(ctx, name ?? ''),
-              detail: name == null && projects.isEmpty ? '可在文件管理器中新建项目' : null,
-              end: name == state['mapped']
+              name ?? (mapped == null ? '不映射' : '取消映射'),
+              () => Navigator.pop(ctx, row?['ticket'] as String? ?? remove),
+              detail: stale
+                  ? '同名目录，点按确认重新映射'
+                  : name == null && projects.isEmpty
+                  ? '可在文件管理器中新建项目'
+                  : null,
+              end: same && !stale
                   ? Icon(
                       Icons.check_rounded,
                       color: Theme.of(ctx).colorScheme.primary,
@@ -380,8 +588,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         ),
       ),
     );
-    if (!mounted || busy || project == null) return;
-    await run('mount', {'value': project.isEmpty ? null : project});
+    if (!mounted || busy || project == null || epoch != version) return;
+    // 宿主复核本次选择时看到的目录，不用目录名称代替一次性选择凭据。
+    await run('mount', {'value': project});
   }
 
   Widget toggle(IconData icon, String label, String field, {String? detail}) {
@@ -414,6 +623,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       Icons.build_circle_outlined,
       '检查并修复环境',
       busy ? null : confirmRepair,
+      detail: state['npmMissing'] == true
+          ? 'npm 需要修复，优先使用已装 Node.js 的原版本'
+          : null,
     );
     final stopped = state['stopped'] == true;
     final unavailable = state.containsKey('active') && state['active'] == null;
@@ -426,6 +638,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         .where((e) => e['id'] == state['requested'])
         .firstOrNull?['label'];
     final usage = state['cpu'] as num?;
+    final name = state['mapped'] as String?;
     final status =
         !ready && widget.busy && widget.chat.has('preparingComponents')
         ? '准备中'
@@ -437,18 +650,23 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         ? '需重新检测'
         : stopped
         ? '已停止'
-        : needsChoice
+        : needsChoice || (name != null && state['mappedExists'] != true)
         ? '待确认'
+        : state['baseStatus'] == 'CHECKING'
+        ? '检查中'
         : (state['count'] as int? ?? 0) > 0
         ? '运行中'
-        : '已就绪';
+        : switch (state['baseStatus']) {
+            'VERIFIED' => '已就绪',
+            'FAILED' => '检查未通过',
+            _ => '待检查',
+          };
     final color = Theme.of(context).colorScheme.primary;
     final network = switch (state['online']) {
       true => '在线',
       false => '未连接互联网',
       _ => '未知',
     };
-    final name = state['mapped'] as String?;
     final bootResult = state['bootResult'] as String?;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -459,7 +677,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             '${state['title']} · $status',
             busy ? null : changeEngine,
             detail: [
-              '运行方式',
+              if (!needsChoice) state['requested'] == null ? '自动选择' : '手动选择',
               if (needsChoice)
                 requested == null ? '手动选择暂不可用' : '手选 $requested 暂不可用',
               if (needsChoice && !unavailable) '点按重新选择',
@@ -489,6 +707,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                 ],
               ),
             ),
+          if (needsChoice && !unavailable && state['rootEnabled'] != true)
+            _HubRow(
+              Icons.auto_awesome_outlined,
+              '自动选择免 Root 方式',
+              busy ? null : () => run('automatic', {'enabled': false}),
+              detail: ready ? '按本次实测选择，保留项目与会话' : '安装后按实测结果选择',
+            ),
           if (!ready && repairable && !widget.busy) repair,
           if (ready && unavailable)
             _HubRow(
@@ -496,13 +721,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               '重新检测',
               busy ? null : () => run('inspect'),
             )
-          else if (ready)
+          else if (ready && (active || !needsChoice))
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Wrap(
                 alignment: WrapAlignment.spaceEvenly,
                 children: [
-                  if (active)
+                  if (active && !needsChoice)
                     TextButton.icon(
                       onPressed: busy
                           ? null
@@ -510,7 +735,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                       icon: const Icon(Icons.terminal_rounded),
                       label: const Text('终端'),
                     ),
-                  if (active)
+                  if (active && !needsChoice)
                     TextButton.icon(
                       onPressed: busy ? null : () => run('restart'),
                       icon: const Icon(Icons.restart_alt_rounded),
@@ -531,9 +756,17 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               ),
             ),
           if (issue != null) blockerRow(),
+          if (here && plan != null)
+            _HubRow(
+              Icons.stop_circle_outlined,
+              '结束占用并停止',
+              busy ? null : reviewStop,
+            ),
+          if (action == 'confirmStop')
+            _HubRow(Icons.hourglass_top_rounded, '正在等待本机进程退出…', null),
         ]),
         _HubGroup('', [
-          if (ready)
+          if (ready || name != null)
             _HubRow(
               Icons.folder_open_outlined,
               '项目映射',
@@ -542,7 +775,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   ? '项目目录 · /workspaces'
                   : state['mappedExists'] == true
                   ? '$name → /mnt/project'
-                  : '$name · 已失效',
+                  : '$name · 已失效，点按重选或取消',
             ),
           if (state['canAskRoot'] == true || state['rootEnabled'] == true)
             _HubRow(
@@ -626,7 +859,11 @@ class _RuntimePanelState extends State<_RuntimePanel> {
               Icons.terminal_rounded,
               '终端 ${state['pty']}',
               null,
-              detail: '基础组件维护 ${state['tools']}',
+              detail: switch (state['ptyChecked']) {
+                true => '收发与窗口调整正常 · 基础组件维护 ${state['tools']}',
+                false => '终端检查未通过 · 请检查 Python 与 PTY 支持',
+                _ => '终端待检测 · 基础组件维护 ${state['tools']}',
+              },
             ),
             _HubRow(
               Icons.smartphone_outlined,
@@ -643,12 +880,22 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             ),
             _HubRow(
               Icons.account_tree_outlined,
-              state['rootNamespaces'] == null ? '可见命名空间' : '已验证的命名空间',
+              state['rootNamespaces'] == null ? '可见命名空间' : '内核支持的命名空间',
               null,
               detail: ((state['rootNamespaces'] ?? state['ns']) as List).join(
                 ' · ',
               ),
             ),
+            if (state['rootEnabled'] == true &&
+                state['requiredNamespaces'] is List &&
+                (state['requiredNamespaces'] as List).isNotEmpty)
+              _HubRow(
+                Icons.hub_outlined,
+                '当前方式使用的命名空间',
+                null,
+                detail:
+                    "${(state['requiredNamespaces'] as List).join(' · ')} · 网络与手机共用",
+              ),
             if (state['rootEnabled'] == true &&
                 state['rootPrivateProc'] is bool &&
                 state['active'] == 'CHROOT')

@@ -53,7 +53,15 @@ void main() {
     await tester.pumpAndSettle();
     showDouyaSettings(tester.element(find.byType(Workbench)), chat);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('外观与字号'));
+    final row = find.text('外观与字号');
+    await tester.dragUntilVisible(
+      row,
+      find.byType(CustomScrollView).last,
+      const Offset(0, -160),
+    );
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
+    await tester.tap(row);
     await tester.pumpAndSettle();
   }
 
@@ -102,6 +110,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.last, {'id': '', 'key': 'reset'});
     await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('外观与字号'), findsOneWidget);
+    await tester.dragUntilVisible(
+      find.text('Agent 管理'),
+      find.byType(CustomScrollView).last,
+      const Offset(0, 160),
+    );
     await tester.pumpAndSettle();
     expect(find.text('Agent 管理'), findsOneWidget);
     expect(

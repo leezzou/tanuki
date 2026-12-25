@@ -35,6 +35,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
         val lastUsed = thread.lastUsed
         val session = thread.archiveSession
         val route = thread.route
+        val customIdentity = thread.customIdentity
         val model = thread.activeModel
         val pinned = thread.models.pinned
         val modelPending = thread.models.blocked
@@ -43,6 +44,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
             val value = JSONObject().put("scope", prefix).put("id", id).put("title", name)
                 .put("program", program).put("draft", draft).put("sessionId", session).put("lastUsed", lastUsed)
                 .put("route", route).put("model", model).put("history", rows).put("deliveryVersion", 1)
+            if (customIdentity != null) value.put("customIdentity", customIdentity)
             if (pinned != null) value.put("modelPin", CliModelSwitch.encode(pinned))
             if (modelPending) value.put("modelPending", true)
             vault.put(prefix + id, value.toString())
@@ -81,6 +83,8 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
         fun restoreHistory(thread: AgentThread, obj: JSONObject) {
             thread.loading = false
             thread.route = obj.optString("route")
+            // 旧版的自定义会话只允许交给最初的 PATH 程序。换脚本后仍保留原始历史供查看。
+            if (thread.program == AgentProgram.CUSTOM) thread.customIdentity = obj.optString("customIdentity")
             thread.models.restore(obj)
             thread.draft = obj.optString("draft")
             val title = obj.getString("title")

@@ -235,10 +235,7 @@ class RemoteHostStorage(
             val prior = activePrefix()
             val next = if (prior == PRIMARY) ALTERNATE else PRIMARY
             val source = sourceProfileId?.takeUnless { it.isBlank() }
-            val clean = when (value.auth) {
-                RemoteAuthType.PASSWORD -> value.copy(host = value.host.trim(), privateKey = "", passphrase = "")
-                RemoteAuthType.PRIVATE_KEY -> value.copy(host = value.host.trim(), password = "")
-            }
+            val clean = storedConfig(value)
             // 第一次保存用原有字段名；先显式标空，防止暂存内容被当作旧版记录。
             if (prior == null) select(null)
             try {
@@ -253,6 +250,7 @@ class RemoteHostStorage(
             try {
                 select(next)
                 accept()
+                trustVersion = Any()
             } catch (failure: Exception) {
                 // SharedPreferences 的 commit 失败时，内存值仍可能已变。标记恢复不确定时保留两套完整记录。
                 if (runCatching { select(prior) }.isSuccess) discard(next)
@@ -336,29 +334,76 @@ class RemoteHostStorage(
         }
     }
 
-    fun clear() {
+    private fun storedConfig(value: RemoteHostConfig) = when (value.auth) {
+        RemoteAuthType.PASSWORD -> value.copy(host = value.host.trim(), privateKey = "", passphrase = "")
+        RemoteAuthType.PRIVATE_KEY -> value.copy(host = value.host.trim(), password = "")
+    }
+
+    fun clear() = synchronized(recordLock) {
         clearConfig()
+        trustVersion = Any()
         knownHosts.clear()
+    }
+
+    /** 清除当前配置只涉及该身份，不能因另一台电脑的密钥变化而清空整个信任库。 */
+    internal fun clearActive(expected: RemoteHostConfig, version: Any) = synchronized(recordLock) {
+        check(version === trustVersion && load() == storedConfig(expected)) { "当前配置已变化" }
+        val saved = expected.hostIdentity()?.let(::readTrust)
+        if (saved != null) check(forgetIfCurrent(saved)) { "旧指纹未清除" }
+        try {
+            clearConfig()
+        } catch (e: Exception) {
+            if (saved != null) runCatching { trustFingerprint(saved.identity, saved.value) }
+            throw e
+        }
     }
 
     /** 清理两槽的活动配置与加密凭据，保留其他连接的信任。 */
     fun clearConfig() {
         synchronized(recordLock) {
             config.clear()
+            trustVersion = Any()
             discardSecrets(PRIMARY)
             discardSecrets(ALTERNATE)
         }
     }
 
     /** 连接身份由 [RemoteHostConfig.hostIdentity] 提供；直连为 host:port，中继为 relay:hostId。 */
-    fun knownFingerprint(identity: String): String? = knownHosts.getString(identity)
+    fun knownFingerprint(identity: String): String? = synchronized(recordLock) { knownHosts.getString(identity) }
 
-    fun trustFingerprint(identity: String, fingerprint: String) {
+    // 创建确认按钮只读取内存中的瞬时版本，避免主线程读盘或等待密钥库。
+    internal val trustRevision: Any get() = trustVersion
+
+    internal class StoredFingerprint(val identity: String, val value: String, val version: Any)
+
+    internal fun readTrust(identity: String): StoredFingerprint? = synchronized(recordLock) {
+        knownHosts.getString(identity)?.let { StoredFingerprint(identity, it, trustVersion) }
+    }
+
+    fun trustFingerprint(identity: String, fingerprint: String) = synchronized(recordLock) {
+        trustVersion = Any()
         knownHosts.putString(identity, fingerprint)
     }
 
-    fun forgetFingerprint(identity: String) {
+    fun forgetFingerprint(identity: String) = synchronized(recordLock) {
+        trustVersion = Any()
         knownHosts.remove(identity)
+    }
+
+    /** 同一把锁内核对版本、地址与值，拒绝已被改写后又改回的旧确认。 */
+    internal fun forgetIfCurrent(saved: StoredFingerprint): Boolean = synchronized(recordLock) {
+        if (saved.version !== trustVersion || knownHosts.getString(saved.identity) != saved.value) return false
+        try {
+            forgetFingerprint(saved.identity)
+            check(knownHosts.getString(saved.identity) == null)
+            true
+        } catch (_: Exception) {
+            // SharedPreferences 提交失败时可能已变更内存；不能将失败当作首次连接。
+            runCatching {
+                if (knownHosts.getString(saved.identity) == null) trustFingerprint(saved.identity, saved.value)
+            }
+            false
+        }
     }
 
     fun knownFingerprint(host: String, sshPort: Int): String? = knownFingerprint("$host:$sshPort")
@@ -371,6 +416,8 @@ class RemoteHostStorage(
     companion object {
         // 可能有多个实例共享同一个应用私有存储。读取过程中不可让另一个实例回收刚选中的槽。
         private val recordLock = Any()
+        // 核对弹窗仅在当前进程有效。任何实例更新信任库都会使在途的旧确认失效。
+        @Volatile private var trustVersion = Any()
         private const val KEY_SLOT = "activeSlot"
         private const val PRIMARY = ""
         private const val ALTERNATE = "alternate."

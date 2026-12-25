@@ -81,6 +81,8 @@ import com.tanuki.runtime.RemoteConnectionMethod
 import com.tanuki.runtime.RemoteConnectionStage
 import com.tanuki.runtime.RemoteFailureInfo
 import com.tanuki.runtime.RemoteHostConfig
+import com.tanuki.runtime.RemoteRecoverySource
+import com.tanuki.runtime.recovery
 import com.tanuki.runtime.RemoteHostProfile
 import com.tanuki.runtime.RemoteHostStatus
 import com.tanuki.runtime.RemoteHostWizard
@@ -206,8 +208,12 @@ private fun RemoteHostSettingsContent(
     onConnected: () -> Unit
 ) {
     var wizard by remember { mutableStateOf<WizardSession?>(null) }
-    var confirmForget by remember { mutableStateOf(false) }
-    var pendingConnect by remember { mutableStateOf<RemoteHostProfile?>(null) }
+    var confirmForget by remember(model.remoteHost, model.remote.agentConnectionId, model.remoteAttemptReceipt) {
+        mutableStateOf<(() -> Unit)?>(null)
+    }
+    var pendingConnect by remember(model.remote.agentConnectionId, model.remoteAttemptReceipt) {
+        mutableStateOf<RemoteHostProfile?>(null)
+    }
     var pendingDelete by remember { mutableStateOf<RemoteHostProfile?>(null) }
     var quickAddress by remember { mutableStateOf<String?>(null) }
     var scanNotice by remember { mutableStateOf("") }
@@ -228,9 +234,17 @@ private fun RemoteHostSettingsContent(
     }
     val connectionsEnabled = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     val saved = model.remoteHost
-    val savedProfile = model.remoteProfiles.firstOrNull { it.id == model.remoteSourceProfileId }
-    val failedConfig = model.remoteAttemptConfig
-    val failedProfile = model.remoteProfiles.firstOrNull { it.id == model.remoteAttemptProfileId }
+    // 屏幕快照只能用于显示，重试和编辑还要向控制器出示生成当前按钮的同一份状态。
+    val controller = (LocalContext.current.applicationContext as com.tanuki.TanukiApp).runtime.remoteHost
+    val active by controller.ui.collectAsState()
+    val expected = active.takeIf {
+        it.status == model.remote && it.attemptReceipt == model.remoteAttemptReceipt &&
+            it.failure === model.remoteFailure && it.saved == saved && it.profiles == model.remoteProfiles &&
+            it.sourceProfileId == model.remoteSourceProfileId && connectionsEnabled
+    }
+    val last = remember(expected) { expected?.recovery(RemoteRecoverySource.SAVED) }
+    val failed = remember(expected) { expected?.recovery(RemoteRecoverySource.FAILED) }
+    var confirmRetry by remember(active) { mutableStateOf<RemoteRecoverySource?>(null) }
 
     fun canOpenWizard(): Boolean {
         if (RemoteWizardAttemptGuard.canOpen(currentModel.remoteBusy, currentModel.remotePendingFingerprint)) return true
@@ -240,6 +254,20 @@ private fun RemoteHostSettingsContent(
 
     fun openExisting(config: RemoteHostConfig, name: String, id: String?) {
         if (canOpenWizard()) wizard = WizardSession(config, name, id)
+    }
+
+    fun recover(source: RemoteRecoverySource, edit: Boolean = false, confirmed: Boolean = false) {
+        val target = expected?.let { controller.recoveryTarget(it, source) }
+        if (target == null) {
+            scanNotice = "连接已变化，请重新选择电脑"
+            return
+        }
+        scanNotice = ""
+        when {
+            edit -> openExisting(target.config, target.name, target.profileId)
+            target.needsConfirmation && !confirmed -> confirmRetry = source
+            !controller.reconnect(expected, source, confirmed) -> scanNotice = "连接已变化，请重新选择电脑"
+        }
     }
 
     fun openManualWizard() {
@@ -262,17 +290,46 @@ private fun RemoteHostSettingsContent(
             onCancel = { model.remoteCancellableId?.let { c.cancelRemoteAttempt(it) } },
             onDisconnect = c.disconnectRemoteHost,
             onStopManaged = c.stopManagedRemote,
-            onEdit = { saved?.let { openExisting(it, savedProfile?.name.orEmpty(), savedProfile?.id) } },
-            onForget = { confirmForget = true },
-            onConnectSaved = { saved?.let { c.connectRemoteHost(it, model.remoteSourceProfileId) } },
-            onEditFailed = {
-                failedConfig?.let {
-                    openExisting(it, failedProfile?.name.orEmpty(), failedProfile?.id)
-                }
-            },
-            onRetry = { failedConfig?.let { c.connectRemoteHost(it, model.remoteAttemptProfileId) } }
+            onEdit = last?.let { { recover(RemoteRecoverySource.SAVED, edit = true) } },
+            onForget = { confirmForget = c.forgetRemoteHost },
+            onConnectSaved = last?.takeUnless {
+                failed != null && !failed.testOnly && it.config == failed.config && it.profileId == failed.profileId
+            }?.let { { recover(RemoteRecoverySource.SAVED) } }
         )
 
+        // 失败指向候选电脑，与正在使用的电脑分开显示。无有效配置时不提供空操作。
+        model.remoteFailure?.let { failure ->
+            FailurePanel(
+                info = failure,
+                target = when {
+                    failed != null -> {
+                        val action = when {
+                            failed.testOnly -> "测试"
+                            failed.switching -> "切换至"
+                            else -> "连接"
+                        }
+                        "$action ${failed.endpoint} · ${failed.config.serviceLabel()}" +
+                            if (model.remote.sshConnected) "\n仍在使用 ${model.remote.host}" else ""
+                    }
+                    model.remoteAttemptConfig != null && connectionsEnabled -> "这条连接已变化，请重新选择电脑"
+                    else -> null
+                },
+                onRetry = if (failed != null && failure.retryable) {
+                    { recover(RemoteRecoverySource.FAILED) }
+                } else null,
+                onEdit = failed?.let { { recover(RemoteRecoverySource.FAILED, edit = true) } },
+                retryLabel = when {
+                    failed?.testOnly == true -> "重新测试"
+                    failed?.switching == true -> "重试切换"
+                    failed?.config?.installLatest == true -> "连接并准备最新版"
+                    else -> "重试"
+                }
+            )
+        }
+
+        if (failed != null && wizard == null && quickAddress == null) {
+            model.remoteFailure?.changedKey?.let { HostKeyRecoveryAction(it, c, connectionsEnabled) }
+        }
         if (model.remotePendingFingerprint != null && wizard == null && quickAddress == null) {
             HostKeyConfirmationCard(model.remotePendingFingerprint, model.remotePendingHost, model.remoteCancellableId, c)
         }
@@ -289,7 +346,8 @@ private fun RemoteHostSettingsContent(
         com.tanuki.relay.ComputerPairing(
             enabled = connectionsEnabled && wizard == null && quickAddress == null,
             onSshRelay = { openPairingWizard(it) },
-            onAddress = { address -> if (canOpenWizard()) quickAddress = address }
+            onAddress = { address -> if (canOpenWizard()) quickAddress = address },
+            onVerified = c.computerVerified
         )
         LanDiscoveryCard(
             state = discovery,
@@ -332,6 +390,32 @@ private fun RemoteHostSettingsContent(
         )
     }
 
+    confirmRetry?.let { source ->
+        val target = expected?.recovery(source) ?: return@let
+        AlertDialog(
+            onDismissRequest = { confirmRetry = null },
+            title = { Text(if (target.switching) "切换电脑？" else "确认托管 DSH？") },
+            text = {
+                Text(buildString {
+                    appendLine(target.endpoint)
+                    appendLine(target.config.serviceLabel())
+                    if (target.switching) appendLine("切换成功将断开目前的电脑，运行中的任务可能中断。")
+                    when {
+                        target.config.installLatest -> append("需要时将在电脑的用户目录准备最新版 DSH 并启动。")
+                        target.config.managed -> append("将启动或复用托管 DSH，断开后服务会继续运行。")
+                    }
+                }.trimEnd())
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRetry = null
+                    recover(source, confirmed = true)
+                }) { Text(if (target.testOnly) "重新测试" else "连接") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRetry = null }) { Text("取消") } }
+        )
+    }
+
     pendingConnect?.let { profile ->
         AlertDialog(
             onDismissRequest = { pendingConnect = null },
@@ -343,14 +427,16 @@ private fun RemoteHostSettingsContent(
                         profile.config.sshOnly -> "连接「${profile.name}」后，可以打开电脑终端或选择助手。"
                         profile.config.installLatest -> "连接“${profile.name}”并复用托管 DSH。若未运行，将在电脑的用户目录准备最新版并启动。"
                         profile.config.managed -> "将在“${profile.name}”启动或复用托管 DSH。断开后服务继续运行，可在远程主机页手动停止。"
-                        else -> "将切换到“${profile.name}”上的 DSH。本地运行时继续在后台运行，远程连接失败会自动回退本地。"
+                        else -> "将连接“${profile.name}”上的 DSH。连接失败时保留当前工作台。"
                     }
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     pendingConnect = null
-                    if (canOpenWizard()) c.connectRemoteProfile(profile)
+                    if (currentModel.remote.agentConnectionId != model.remote.agentConnectionId ||
+                        currentModel.remoteProfiles.none { it == profile }) scanNotice = "连接已变化，请重新选择电脑"
+                    else if (canOpenWizard()) c.connectRemoteProfile(profile)
                 }, enabled = connectionsEnabled) { Text("连接") }
             },
             dismissButton = { TextButton(onClick = { pendingConnect = null }) { Text("取消") } }
@@ -372,18 +458,20 @@ private fun RemoteHostSettingsContent(
         )
     }
 
-    if (confirmForget) {
+    confirmForget?.let { clear ->
+        val target = saved ?: return@let
+        val label = if (target.relay != null) target.displayName() else "${target.displayName()} · SSH ${target.sshPort}"
         AlertDialog(
-            onDismissRequest = { confirmForget = false },
+            onDismissRequest = { confirmForget = null },
             title = { Text("清除当前活动配置？") },
-            text = { Text("将删除当前活动远程配置和本机保存的主机密钥信任记录，并断开当前远程连接。命名连接库中的其他连接不受影响。") },
+            text = { Text("将断开「$label」，删除其活动登录信息和共用的主机指纹。保留“我的连接”和其他主机的指纹。") },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmForget = false
-                    c.forgetRemoteHost()
+                TextButton(enabled = connectionsEnabled, onClick = {
+                    confirmForget = null
+                    clear()
                 }) { Text("清除") }
             },
-            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { confirmForget = null }) { Text("取消") } }
         )
     }
 }
@@ -504,17 +592,16 @@ private fun StatusCard(
     onCancel: () -> Unit,
     onDisconnect: () -> Unit,
     onStopManaged: (Int) -> Unit,
-    onEdit: () -> Unit,
+    onEdit: (() -> Unit)?,
     onForget: () -> Unit,
-    onConnectSaved: () -> Unit,
-    onEditFailed: () -> Unit,
-    onRetry: () -> Unit
+    onConnectSaved: (() -> Unit)?
 ) {
     val status = model.remote
     val available = !model.remoteBusy && model.remotePendingFingerprint == null
     val saved = model.remoteHost
     var confirmStop by remember(status.managedConnectionId) { mutableStateOf(false) }
     val managedId = status.managedConnectionId
+    if (model.remoteFailure != null && saved == null && !status.sshConnected && !model.remoteBusy) return
     if (status.phase == RemotePhase.LOCAL && saved == null && !model.remoteBusy &&
         model.remoteFailure == null && model.remoteError.isBlank() && model.remoteMessage.isBlank()) return
     if (confirmStop && managedId != null) {
@@ -576,18 +663,11 @@ private fun StatusCard(
             if (model.remoteBusy && model.remoteCancellableId != null) {
                 TextButton(onClick = onCancel) { Text("取消连接") }
             }
-            if (model.remoteMessage.isNotBlank() && !status.sshConnected && !model.remoteBusy &&
+            if (model.remoteMessage.isNotBlank() && (!status.sshConnected || !model.remoteAttemptSucceeded) && !model.remoteBusy &&
                 model.remoteFailure == null && model.remotePendingFingerprint == null && model.remoteError.isBlank()) {
                 Text(model.remoteMessage, style = MaterialTheme.typography.bodySmall)
             }
-            if (model.remoteFailure != null) {
-                FailurePanel(
-                    info = model.remoteFailure,
-                    onRetry = if (model.remoteFailure.retryable) onRetry else null,
-                    onEdit = onEditFailed,
-                    retryLabel = if (model.remoteAttemptConfig?.installLatest == true) "连接并准备最新版" else "重试"
-                )
-            } else if (model.remoteError.isNotBlank()) {
+            if (model.remoteFailure == null && model.remoteError.isNotBlank()) {
                 SelectionContainer {
                     Text(
                         model.remoteError,
@@ -597,7 +677,10 @@ private fun StatusCard(
                 }
             }
 
-            if (saved != null && available && !status.sshConnected && model.remoteAttemptConfig?.takeIf { model.remoteFailure != null } != saved) {
+            if (saved != null && available && !status.sshConnected && onEdit == null) {
+                Text("上次的配置已变化，请从“我的连接”重新选择。", style = MaterialTheme.typography.bodySmall)
+            }
+            if (saved != null && available && !status.sshConnected && onConnectSaved != null) {
                 Button(onClick = onConnectSaved,modifier = Modifier.fillMaxWidth()) {
                     Text(if (saved.installLatest) "连接并准备最新版" else "连接上次的电脑")
                 }
@@ -609,7 +692,7 @@ private fun StatusCard(
                         RemoteFact("主机密钥", status.fingerprint)
                     }
                     if (saved != null) {
-                        TextButton(onClick = onEdit, enabled = available) { Text("编辑配置") }
+                        if (onEdit != null) TextButton(onClick = onEdit, enabled = available) { Text("编辑配置") }
                         TextButton(onClick = onForget, enabled = available) { Text("清除配置与主机密钥") }
                     }
                 }
@@ -671,7 +754,9 @@ private fun SavedProfilesCard(
 }
 
 @Composable
-internal fun HostKeyConfirmationCard(fingerprint: String, host: String, attemptId: Long?, c: TanukiUiCallbacks) {
+internal fun HostKeyConfirmationCard(
+    fingerprint: String, host: String, attemptId: Long?, c: TanukiUiCallbacks, addressCard: Boolean = false
+) {
     var acknowledged by remember(attemptId, host, fingerprint) { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.extraLarge,
@@ -685,7 +770,7 @@ internal fun HostKeyConfirmationCard(fingerprint: String, host: String, attemptI
             SelectionContainer {
                 Text(fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
             }
-            HostKeyHelp()
+            HostKeyHelp(addressCard)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = acknowledged, onCheckedChange = { acknowledged = it })
                 Text("已核对电脑上的指纹，完全一致", style = MaterialTheme.typography.bodySmall)
@@ -720,7 +805,8 @@ private fun RemoteWizardDialog(
     val state by session.machine.state.collectAsState()
     val currentModel by rememberUpdatedState(model)
     val canStartAttempt = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
-    val ownsAttempt = session.attempt.accepts(model.remoteAttemptConfig)
+    val ownsAttempt = session.receipt != null && session.receipt == model.remoteAttemptReceipt &&
+        session.attempt.accepts(model.remoteAttemptConfig)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var keyLoading by remember { mutableStateOf(false) }
@@ -748,19 +834,30 @@ private fun RemoteWizardDialog(
 
     // 只有本向导实际提交过的配置才可接收控制器事件；其他已保存连接的迟到结果全部忽略。
     LaunchedEffect(session, model.remoteAttemptReceipt, model.remotePendingFingerprint) {
-        if (session.attempt.accepts(model.remoteAttemptConfig)) model.remotePendingFingerprint?.let(session.machine::onHostKeyRequired)
+        if (ownsAttempt) model.remotePendingFingerprint?.let(session.machine::onHostKeyRequired)
     }
     LaunchedEffect(session, model.remoteAttemptReceipt, model.remoteStage) {
-        if (session.attempt.accepts(model.remoteAttemptConfig)) model.remoteStage?.let(session.machine::onStage)
+        if (ownsAttempt) model.remoteStage?.let(session.machine::onStage)
     }
     LaunchedEffect(session, model.remoteAttemptReceipt, model.remoteAttemptSucceeded) {
-        if (session.attempt.accepts(model.remoteAttemptConfig) && model.remoteAttemptSucceeded) session.machine.onTestSucceeded(model.remoteLocalPort)
+        if (ownsAttempt && model.remoteAttemptSucceeded) session.machine.onTestSucceeded(model.remoteLocalPort)
     }
     LaunchedEffect(session, model.remoteAttemptReceipt, model.remoteFailure, model.remoteBusy, model.remotePendingFingerprint) {
-        if (session.receipt != null && session.receipt == model.remoteAttemptReceipt) {
+        if (session.receipt != null && session.receipt != model.remoteAttemptReceipt) {
+            // 原连接在测试或指纹确认时断开，向导保留草稿，不接收其它电脑的失败或授权请求。
+            val note = "连接状态已变化，请重新测试。"
+            val current = session.machine.state.value
+            when {
+                current.step == RemoteWizardStep.FINGERPRINT && session.machine.back() -> session.machine.setNotice(note)
+                current.busy -> session.machine.onFailure(com.tanuki.runtime.RemoteConnectionErrors.validation(note))
+            }
+        } else if (session.receipt != null) {
             val failure = model.remoteFailure
             if (failure != null) session.machine.onFailure(failure)
-            else if (!model.remoteBusy && !model.remoteAttemptSucceeded && model.remotePendingFingerprint == null &&
+            else if (ownsAttempt && !model.remoteBusy && !model.remoteAttemptSucceeded &&
+                session.machine.state.value.failure?.changedKey != null && session.machine.back()) {
+                session.machine.setNotice(model.remoteMessage)
+            } else if (!model.remoteBusy && !model.remoteAttemptSucceeded && model.remotePendingFingerprint == null &&
                 session.machine.state.value.busy) {
                 session.machine.onFailure(com.tanuki.runtime.RemoteConnectionErrors.validation("本次连接已结束，请重新测试"))
             }
@@ -833,7 +930,8 @@ private fun RemoteWizardDialog(
 
     fun save(connect: Boolean) {
         if (!canBeginTest()) return
-        if (!session.attempt.accepts(currentModel.remoteAttemptConfig) || !session.machine.state.value.tested) {
+        if (session.receipt == null || session.receipt != currentModel.remoteAttemptReceipt ||
+            !session.attempt.accepts(currentModel.remoteAttemptConfig) || !session.machine.state.value.tested) {
             session.machine.setNotice("请先重新测试当前连接，再保存。")
             return
         }
@@ -916,14 +1014,13 @@ private fun RemoteWizardDialog(
                             }
                         )
                         RemoteWizardStep.FINGERPRINT -> StepFingerprint(session, state)
-                        RemoteWizardStep.TEST -> StepTest(session, state)
-                        RemoteWizardStep.DONE -> StepDone(
-                            model = model,
-                            session = session,
-                            state = state,
-                            onRetryConnect = { if (canBeginTest()) session.machine.buildConfig()?.let { c.connectRemoteHost(it, state.editingProfileId) } },
-                            onRetest = ::retest
-                        )
+                        RemoteWizardStep.TEST -> {
+                            StepTest(session, state)
+                            if (ownsAttempt && session.receipt == model.remoteAttemptReceipt) {
+                                model.remoteFailure?.changedKey?.let { HostKeyRecoveryAction(it, c, canStartAttempt) }
+                            }
+                        }
+                        RemoteWizardStep.DONE -> StepDone(session, state, ownsAttempt)
                     }
                     Spacer(Modifier.height(12.dp))
                 }
@@ -1622,11 +1719,9 @@ private fun StageRow(stage: RemoteConnectionStage, status: RemoteStageStatus) {
 
 @Composable
 private fun StepDone(
-    model: TanukiUiModel,
     session: WizardSession,
     state: com.tanuki.runtime.RemoteWizardState,
-    onRetryConnect: () -> Unit,
-    onRetest: () -> Unit
+    current: Boolean
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -1634,16 +1729,19 @@ private fun StepDone(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("测试通过", style = MaterialTheme.typography.titleMedium)
+            Text(if (current) "测试通过" else "测试已过期，请重新测试", style = MaterialTheme.typography.titleMedium)
             Text(
-                if (state.draft.sshOnly) "SSH 认证成功。新建对话时将启动所选 Agent。"
+                if (!current) "草稿已保留。核对电脑与账号后重新测试。"
+                else if (state.draft.sshOnly) "SSH 认证成功。新建对话时将启动所选 Agent。"
                 else if (state.draft.installLatest) "SSH、Node.js 和 npm 检查通过。尚未下载安装。"
                 else if (state.draft.managed) "托管 DSH 已就绪。关闭向导后仍会运行，连接后可手动停止。"
                 else "SSH 认证与远程 DSH 探测均成功。",
                 style = MaterialTheme.typography.bodySmall
             )
-            state.localPort?.let { RemoteFact("本机隧道", "127.0.0.1:$it") }
-            state.hostKeyFingerprint?.let { RemoteFact("主机密钥", it) }
+            if (current) {
+                state.localPort?.let { RemoteFact("本机隧道", "127.0.0.1:$it") }
+                state.hostKeyFingerprint?.let { RemoteFact("主机密钥", it) }
+            }
         }
     }
 
@@ -1658,21 +1756,13 @@ private fun StepDone(
         modifier = Modifier.fillMaxWidth()
     )
     Text(
-        if (state.draft.sshOnly) "保存并连接后，可在聊天页使用远程 Agent。断开后恢复本地 DSH。"
+        if (state.draft.sshOnly) "保存并连接后，可打开电脑终端或选择助手。断开后回到手机工作台。"
         else if (state.draft.installLatest) "仅保存不会安装。连接时复用运行中的 DSH，下次启动时检查最新版。断开后服务继续运行。"
         else "保存并连接后切换到远程 DSH，本地运行时继续在后台运行。可在“我的连接”里编辑或删除。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 
-    if (model.remoteFailure != null) {
-        FailurePanel(
-            info = model.remoteFailure,
-            onRetry = if (model.remoteFailure.retryable) onRetryConnect else null,
-            onEdit = onRetest,
-            retryLabel = if (state.draft.installLatest) "连接并准备最新版" else "重试"
-        )
-    }
     if (state.notice.isNotBlank()) {
         Text(state.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
     }
@@ -1683,7 +1773,8 @@ private fun FailurePanel(
     info: RemoteFailureInfo,
     onRetry: (() -> Unit)?,
     onEdit: (() -> Unit)?,
-    retryLabel: String = "重试"
+    retryLabel: String = "重试",
+    target: String? = null
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -1692,6 +1783,7 @@ private fun FailurePanel(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (target != null) Text(target, style = MaterialTheme.typography.bodySmall)
             Text("${info.stageLabel}失败", style = MaterialTheme.typography.titleSmall)
             Text(info.reason, style = MaterialTheme.typography.bodyMedium)
             Text("下一步：${info.suggestion}", style = MaterialTheme.typography.bodySmall)
@@ -1848,7 +1940,7 @@ private fun SwitchRow(
 }
 
 private fun RemoteHostConfig.serviceLabel() = when {
-    sshOnly -> "仅 SSH · 远程 Agent"
+    sshOnly -> "SSH · 终端与助手"
     installLatest -> "托管 DSH · 自动安装最新版"
     managed -> "自动托管 DSH"
     else -> "远程 DSH 127.0.0.1:$remoteDshPort"

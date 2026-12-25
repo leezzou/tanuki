@@ -31,7 +31,8 @@ class ModelChannelDeviceTest {
         check(context.packageName.endsWith(".rewrite.workspacecheck"))
         val runtime = (context.applicationContext as TanukiApp).runtime
         // hasActiveOperation 包含 mutation.isLocked，必须在获取本测试的租约前检查。
-        check(runtime.awaitInitialized() && !runtime.hasActiveOperation && runtime.mutation.tryLock())
+        check(runtime.awaitInitialized())
+        com.tanuki.lockIdleFixture(runtime)
         try {
             runtime.requireLocalAgentsIdle()
             check(!runtime.hasLiveChild && !runtime.state.value.operationActive && runtime.state.value.remote.usingPhone)

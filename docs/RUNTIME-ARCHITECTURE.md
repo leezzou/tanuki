@@ -1,5 +1,26 @@
 # 运行环境、程序与模型
 
+## 0.1.48 运行方式与权限
+
+打开豆芽、连接电脑、管理手机账号以及检查应用更新均不启动 Linux。安装基础环境仅准备 Ubuntu ARM64、Node.js、npm、Python、pip、venv、Git、curl、编译工具、依赖和 Bridge。安装与升级 Agent 由用户单独发起。DSH 只在被选用且按启动偏好允许时运行。基础环境的就绪条件不含 DSH。
+
+| 范围 | 上一版的缺口 | 当前实现 |
+| --- | --- | --- |
+| 新增后端 | 进程监护和互斥仍有按名称分支的路径 | [RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 定义安装、生命周期、命令、PTY、挂载、能力和指标。[BackendSelection](../app/src/main/kotlin/com/tanuki/runtime/BackendSelection.kt) 把监护方式和锁位作为注册信息，加载兼容程序时仍保留实际运行方式 |
+| 文件与进程 | 写入可能跨过切换，主进程退出时难以判断孤儿进程 | [RuntimeLock](../app/src/main/kotlin/com/tanuki/runtime/RuntimeLock.kt) 配合本机监护进程持锁至子进程退出。安装和修复共用基础环境维护流程。停止前核对终端和会话，项目映射重新检查目录身份 |
+| 账号与选模 | 陈旧表单可能恢复旧权限，选模操作与实际下一轮目标可能不一致 | 表单版本与授权版本分开。账号、Key、默认模型、可见范围都可以独立管理。变更不借用其他渠道。DSH 用 [DshModelAck](../app/src/main/kotlin/com/tanuki/chat/DshModelAck.kt) 对照会话、渠道、模型、序号与授权 |
+| 电脑 | 地址变更影响上次会话，SSH 检测失败时难进入终端 | SSH 终端可单独打开。原电脑换地址先核对身份并验证连接，再更新原记录。手机账号和设备授权不交给远程助手 |
+
+新后端需提供真实探测和执行方法，注册唯一标识及兼容加载策略。普通装载使用应用监护者。特权后端还需提供独立的正整数锁位、最小权限入口和对应的设备回归。新内核能力涉及挂载或进程隔离时仍需实现并审查原生部分。Agent 与项目工具只使用宿主授予的运行能力。
+
+免 Root 的三种启动方式是不同的实际执行路径。tawcroot 是装载器与系统调用适配组件。豆芽为它实现独立的启动策略，部分操作仍使用 PRoot。Direct 并不依赖已运行的 DSH。具体能力见下文的[运行后端](#0141-本机后端)。Root 方式复用内置受限管理组件，未通过探测就不提升权限。实测方法与数据见[运行基准](RUNTIME-BENCHMARK.md)。
+
+运行时区分 Node 的基本可用性和完整的基础环境检查。启动时复核组件与检查记录，安装中断不把只有 Node 的环境报告成所有工具均已通过。完整就绪记录绑定当前 Ubuntu、Node、npm、工具清单和 Bridge，更新旧环境后会在空闲时进行离线复核。没有安装任何 Agent 的用户仍可打开终端。未验证的本机功能和可用的电脑连接互不阻塞。
+
+各后端单独报告终端装载器与实测状态。手动执行诊断才额外验证 PTY。Node 得分不因终端耗时重新排序。特权后端的命名空间设置取自容器的实际启动要求。DroidSpaces 要求 mnt、pid、ipc、uts。chroot 要求 mnt，具备私有 proc 时也使用 pid。内核即使支持 net，默认连接仍和手机共享网络。
+
+DSH 的选择和发送是两次 RPC。豆芽在本地发送前重新核对，无法排除另一客户端在最后一次核对后抢改同一会话。跨设备使用不同计费渠道时请分开会话。
+
 ## 0.1.47 后端选择与会话边界
 
 [RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 定义安装、生命周期、能力、进程、PTY、工作区与诊断。[RuntimeCoordinator](../app/src/main/kotlin/com/tanuki/runtime/RuntimeCoordinator.kt) 负责注册、选择和排他操作。[SelectedLaunch](../app/src/main/kotlin/com/tanuki/runtime/SelectedLaunch.kt) 绑定本次任务的手动选择和工作区代次。独立终端和 MCP 均在打开管道时复核。只有免 Root 自动选择可以在首个用户请求前换用兼容装载器。

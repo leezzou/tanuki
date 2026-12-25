@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 不访问网络或真实用户配置。伪 npm 按锁生成包目录，并验证调用参数、入口校验与切换失败时的行为。
 import test from 'node:test';
+import {bridgeArgument} from './cli-test-argument.mjs';
 import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -284,7 +285,7 @@ for (const [key,command,entry] of [['PI','pi','pi/pi'],['GOOSE','goose','goose']
 function harness(t,key,command,script,workspace,adapter=bridge) {
   const {home,work,bin} = fixture(t,workspace);
   fs.writeFileSync(join(bin,command),'#!'+process.execPath+'\n'+script,{mode:0o700});
-  const child = spawn(process.execPath,['-e',adapter,'--',key],{
+  const child = spawn(process.execPath,['-e',bridgeArgument(adapter),'--',key],{
     cwd:work,env:{HOME:home,PATH:bin,OPENAI_API_KEY:'synthetic-inherited',OTHER_PRIVATE:'synthetic-parent'}
   });
   t.after(()=>child.kill());
@@ -1201,12 +1202,9 @@ test('Antigravity 拒绝直接注入任意接口和不安全的模型路径',asy
   }
 });
 
-async function localDeviceBridge() {
-  const {gzipSync}=await import('node:zlib');
+function localDeviceBridge() {
   const schema=fs.readFileSync(new URL('../app/src/main/assets/tools/douya-mcp.mjs',import.meta.url),'base64');
-  const source=asset('model-gateway')+"\nconst douyaToolSource='"+schema+"';\n"+asset('local-tools')+'\n'+asset('bridge');
-  return "new Function('require','module',require('node:zlib').gunzipSync(Buffer.from('"+
-    gzipSync(source).toString('base64')+"','base64')).toString())(require,module)";
+  return asset('model-gateway')+"\nconst douyaToolSource='"+schema+"';\n"+asset('local-tools')+'\n'+asset('bridge');
 }
 
 test('受管 Codex 可以先协商 MCP，但只有模型请求放行后才可操作设备',{timeout:16000},async t=>{
@@ -1243,7 +1241,7 @@ test('受管 Codex 可以先协商 MCP，但只有模型请求放行后才可操
     console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));
   }
   const {send,read}=harness(t,'CODEX','codex','('+codex.toString()+')().catch(()=>process.exit(2))',
-    'work',await localDeviceBridge());
+    'work',localDeviceBridge());
   send({type:'init',managed:true,profileRevision:'revision',model:'fixture'});
   assert.equal((await read()).type,'ready');
   send({type:'prompt',text:'fixture',deviceTools:['browser_view']});
@@ -1266,7 +1264,7 @@ test('受管 Codex 可以先协商 MCP，但只有模型请求放行后才可操
 // 模拟 Claude 先执行 MCP 导航，收到错误后尝试改用非流式请求，并把错误输出为助手消息。
 async function browserClaude() {
   const fs=require('node:fs'), assert=require('node:assert/strict');
-  fs.readFileSync(0);
+  const oversized=fs.readFileSync(0,'utf8').includes('超限工具回执');
   const {ANTHROPIC_BASE_URL:base,ANTHROPIC_API_KEY:key,DOUYA_TOOL_LINK:link}=process.env;
   assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
   const [port,secret]=link.split('/');
@@ -1288,6 +1286,7 @@ async function browserClaude() {
       params:{name:'browser_action',arguments:call.input}})});
   const {result}=await (await navigate()).json();
   assert.deepEqual(JSON.parse(result.content[0].text),{accepted:true});
+  if(oversized)result.content.push({type:'text',text:'a'.repeat(8*1024*1024)});
   messages.push({role:'assistant',content:[call]},
     {role:'user',content:[{type:'tool_result',tool_use_id:call.id,content:result.content}]});
   const next=await ask(true), data=await next.text();
@@ -1376,15 +1375,15 @@ test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状�
   const adapter="const net=require('node:net'),connect=net.createConnection;"+
     "net.createConnection=(o,...args)=>o?.path==='\\0"+address+"'?connect({host:'127.0.0.1',port:"+
     server.address().port+",signal:o.signal}):connect(o,...args);\n"+
-    await localDeviceBridge();
+    localDeviceBridge();
   const script='('+browserClaude.toString()+')().catch(()=>process.exit(2))';
   const {send,read,work}=harness(t,'CLAUDE','claude',script,'work',adapter);
-  send({type:'init',managed:true,model:'deepseek-fixture',profileRevision:'fixture-version'});
+  send({type:'init',managed:true,waitForModelStart:true,model:'deepseek-fixture',profileRevision:'fixture-version'});
   assert.equal((await read()).type,'ready');
-  for(code of [422,403,200,400,401,402,404,408,409,413,429,500,502,503,504,200,'refusal','pause_turn','stream','permission_error','max_tokens',200]){
+  for(code of [422,403,200,400,401,402,404,408,409,413,'localLimit',429,500,502,503,504,200,'refusal','pause_turn','stream','permission_error','max_tokens',200]){
     upstream=0;
-    let grants=0, visits=0, text='';
-    send({type:'prompt',text:'打开测试页',deviceTools:['browser_action']});
+    let grants=0, visits=0, starts=0, text='';
+    send({type:'prompt',text:code==='localLimit'?'超限工具回执':'打开测试页',deviceTools:['browser_action']});
     for(;;){
       const event=await read();
       if(event.type==='channel'){
@@ -1392,7 +1391,8 @@ test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状�
         const ticket=randomUUID();
         tickets.add(ticket);
         send({type:'access',request:event.request,route:{provider:'deepseek-login',address,ticket}});
-      }else if(event.type==='device'){
+      }else if(event.type==='modelStarted')assert.equal(++starts,1);
+      else if(event.type==='device'){
         assert.equal(++visits,1);
         assert.equal(event.tool,'browser_action');
         assert.equal(event.method,'navigate');
@@ -1401,7 +1401,16 @@ test('Claude 导航后拒绝重复计费和重复操作，保留模型原始状�
         send({type:'deviceResult',request:event.request,chunk,last:true});
       }else if(event.type==='text')text+=event.text;
       else if(event.type==='error'||event.type==='done'){
-        assert.deepEqual([grants,upstream,tickets.size,visits],[2,2,0,1]);
+        assert.deepEqual([grants,visits,starts],[2,1,1]);
+        if(code==='localLimit'){
+          assert.deepEqual([upstream,tickets.size,text],[1,1,'']);
+          assert.deepEqual(event,{type:'error',reason:'modelIncomplete',cause:'localLimit'});
+          assert.equal(fs.readFileSync(join(work,'blocked'),'utf8'),'413');
+          fs.unlinkSync(join(work,'blocked'));
+          tickets.clear();
+          break;
+        }
+        assert.deepEqual([upstream,tickets.size],[2,0]);
         if(typeof code==='string'){
           assert.equal(text,'部分答复');
           assert.deepEqual(event,{type:'error',reason:'modelIncomplete',cause:code});
@@ -1435,6 +1444,52 @@ test('首个模型请求超限不申请凭据，明确提示本机请求太大',
   send({type:'init',managed:true,model:'fixture',profileRevision:'fixture-version'});
   assert.equal((await read()).type,'ready');
   assert.deepEqual(await turn('大上下文'),[{type:'error',reason:'requestTooLarge'}]);
+});
+
+for(const program of ['CODEX','CLAUDE'])
+test(program+' 首次请求在取得账号票据后本机超限，不提交提问或恢复含未发出内容的线程',{timeout:15000},async t=>{
+  const {randomUUID}=await import('node:crypto');
+  async function oversized(){
+    const fs=require('node:fs'),assert=require('node:assert/strict');
+    const input=fs.readFileSync(0,'utf8');
+    if(input.includes('fixture-next')){
+      assert.ok(!process.argv.includes('existing-session'));
+      assert.ok(input.includes('fixture-history') && !input.includes('fixture-unsent'));
+      fs.writeFileSync('restored','yes',{flag:'wx'});
+      process.exitCode=1;
+      return;
+    }
+    assert.ok(process.argv.includes('existing-session') && input.includes('fixture-unsent'));
+    const cli=process.env.ANTHROPIC_BASE_URL;
+    const url=cli?cli+'/v1/messages':
+      process.argv.find(s=>s.startsWith('model_providers.douya=')).split('base_url="')[1].split('"')[0]+'/responses';
+    const headers=cli?{'x-api-key':process.env.ANTHROPIC_API_KEY}:{authorization:'Bearer '+process.env.DOUYA_GATEWAY_KEY};
+    const body={model:'fixture',[cli?'messages':'input']:[{role:'user',content:'a'.repeat(8*1024*1024)}]};
+    for(const stream of [true,false]){
+      const reply=await fetch(url,{method:'POST',headers,body:JSON.stringify({...body,stream})});
+      assert.equal(reply.status,stream?413:400);
+      assert.equal(reply.headers.get('x-should-retry'),'false');
+      await reply.text();
+    }
+    fs.writeFileSync('checked','yes',{flag:'wx'});
+  }
+  const {send,read,work}=harness(t,program,program.toLowerCase(),
+    '('+oversized.toString()+')().catch(()=>process.exit(2))','work',
+    "require('node:net').createConnection=()=>process.exit(10);"+bridge);
+  send({type:'init',managed:true,waitForModelStart:true,model:'fixture',profileRevision:'v1',
+    sessionId:'existing-session',history:[{role:'user',text:'fixture-history'}]});
+  assert.equal((await read()).type,'ready');
+  send({type:'prompt',text:'fixture-unsent'});
+  const grant=await read();
+  assert.equal(grant.type,'channel');
+  assert.equal(grant.pendingModel,true);
+  send({type:'access',request:grant.request,route:{provider:'deepseek-login',
+    address:'douya-host-'+randomUUID(),ticket:randomUUID(),statusOrigin:true}});
+  assert.deepEqual(await read(),{type:'error',reason:'requestTooLarge'});
+  assert.equal(fs.readFileSync(join(work,'checked'),'utf8'),'yes');
+  send({type:'prompt',text:'fixture-next'});
+  assert.equal((await read()).type,'error');
+  assert.equal(fs.readFileSync(join(work,'restored'),'utf8'),'yes');
 });
 
 test('CLI 组长已退出时只回收管道，延迟强停也要重新检查归属',async()=>{
@@ -1485,7 +1540,7 @@ test('Claude 的旧搜索回执不能恢复本轮未授予的手机工具或触�
     fs.writeFileSync('checked','ok',{flag:'wx'});
   }
   const {send,read,work}=harness(t,'CLAUDE','claude','('+staleSearch.toString()+')().catch(()=>process.exit(1))',
-    'work',await localDeviceBridge());
+    'work',localDeviceBridge());
   send({type:'init',managed:true,model:'fixture',profileRevision:'fixture-version'});
   assert.equal((await read()).type,'ready');
   send({type:'prompt',deviceTools:['browser_view'],text:'查看当前网页'});
@@ -1634,6 +1689,7 @@ test(program+' 首次请求被拒或计划账号断流时，单次授权保留�
     ]:[]),
     ['deepseek-login',null,'channel',''],['deepseek-login','403\n','localChannel',''],
     ['deepseek-login','403R\n',403,''],['deepseek-login','503\n',503,''],
+    ['deepseek-login','422L\n','localFormat',''],['deepseek-login','422\n',422,''],
     ['plan',partial,'stream','部分文字'],['plan',partial+failed,'stream','部分文字'],
     ['plan',partial+cut,'max_tokens','部分文字'],['plan',refusal,'refusal',codex?'':'模型拒绝']
   ]){
@@ -1663,6 +1719,70 @@ test(program+' 首次请求被拒或计划账号断流时，单次授权保留�
         assert.equal(fs.existsSync(join(work,'received')),false);
         assert.equal(fs.readFileSync(join(work,'blocked'),'utf8'),'ok');
         fs.unlinkSync(join(work,'blocked'));
+        break;
+      }
+    }
+  }
+});
+
+test('Claude 经 API Key 导航后流内失败，禁止在本轮再次提交模型或执行导航',{timeout:20000},async t=>{
+  let provider,requests;
+  const server=createServer(async(req,res)=>{
+    const raw=[];for await(const part of req)raw.push(part);
+    const body=JSON.parse(Buffer.concat(raw));
+    const chat=provider==='deepseek';
+    assert.equal(req.url,chat?'/v1/chat/completions':'/v1/messages');
+    assert.equal(body.model,'deepseek-fixture');
+    assert.ok(++requests<=2,'已失败的调用不允许再次计费');
+    const packet=value=>'data: '+JSON.stringify(value)+'\n\n';
+    if(requests===1){
+      const tool={type:'tool_use',name:'mcp__douya__browser_action',id:'nav',
+        input:{action:'navigate',url:'http://127.0.0.1/fixture'}};
+      if(!chat)return res.writeHead(200,{'content-type':'application/json'}).end(
+        JSON.stringify({type:'message',role:'assistant',content:[tool],stop_reason:'tool_use'}));
+      return res.writeHead(200,{'content-type':'text/event-stream'}).end(
+        packet({choices:[{delta:{tool_calls:[{index:0,id:tool.id,type:'function',
+          function:{name:tool.name,arguments:JSON.stringify(tool.input)}}]},finish_reason:'tool_calls'}]}));
+    }
+    assert.equal(chat?body.messages.at(-1).tool_call_id:body.messages.at(-1).content[0].tool_use_id,'nav');
+    const text='部分答复';
+    const frames=chat?[{choices:[{delta:{content:text}}]}]:[
+      {type:'message_start',message:{role:'assistant',content:[]}},
+      {type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+      {type:'content_block_delta',index:0,delta:{type:'text_delta',text}},
+      {type:'content_block_stop',index:0}
+    ];
+    frames.push({type:'error',error:{type:'permission_error',message:'private-403'}});
+    res.writeHead(200,{'content-type':'text/event-stream'}).end(frames.map(packet).join(''));
+  });
+  server.listen(0,'127.0.0.1');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  await once(server,'listening');
+  const baseUrl='http://127.0.0.1:'+server.address().port+'/v1';
+  const script='('+browserClaude.toString()+')().catch(()=>process.exit(2))';
+  for(provider of ['deepseek','anthropic','magpie']){
+    const {send,read,work}=harness(t,'CLAUDE','claude',script,'work',localDeviceBridge());
+    send({type:'init',managed:true,waitForModelStart:true,model:'deepseek-fixture',profileRevision:'fixture-version'});
+    assert.equal((await read()).type,'ready');
+    requests=0;
+    let grants=0,visits=0,starts=0,text='';
+    send({type:'prompt',text:'打开测试页',deviceTools:['browser_action']});
+    for(;;){
+      const event=await read();
+      if(event.type==='channel'){
+        assert.ok(++grants<=2);
+        send({type:'access',request:event.request,route:{provider,baseUrl,apiKey:'synthetic-credential'}});
+      } else if(event.type==='modelStarted')assert.equal(++starts,1);
+      else if(event.type==='device'){
+        assert.equal(++visits,1);
+        assert.equal(event.method,'navigate');
+        const chunk=Buffer.from(JSON.stringify({ok:true,result:{accepted:true}})).toString('base64');
+        send({type:'deviceResult',request:event.request,chunk,last:true});
+      } else if(event.type==='text')text+=event.text;
+      else if(event.type!=='tool'){
+        assert.deepEqual(event,{type:'error',reason:'modelIncomplete',cause:'permission_error'},provider);
+        assert.deepEqual([requests,grants,visits,starts,text],[2,2,1,1,'部分答复']);
+        assert.equal(fs.readFileSync(join(work,'blocked'),'utf8'),'partial');
         break;
       }
     }

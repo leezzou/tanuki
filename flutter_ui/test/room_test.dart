@@ -18,6 +18,7 @@ void main() {
     addTearDown(tester.view.reset);
     chat = ChatModel(
       dispatch: (method, args) async {
+        if (method == 'hubLaunchOptions') return {'profiles': []};
         calls.add((method, args));
         return null;
       },
@@ -114,6 +115,7 @@ void main() {
     await mount(tester, empty: true);
     chat.apply({
       'agentReady': true,
+      'agentScope': 'phone',
       'agentSetup': [
         {'program': 'QWEN', 'state': 'INSTALLED'},
       ],
@@ -122,7 +124,12 @@ void main() {
     expect(find.text('DSH'), findsNothing);
     await tap(tester, 'Qwen Code');
     expect(calls.map((call) => call.$1), ['agentInventory', 'parallelAdd']);
-    expect(calls.last.$2['program'], 'QWEN');
+    expect(calls.last.$2, {
+      'id': 'base',
+      'program': 'QWEN',
+      'scope': 'phone',
+      'useDefault': true,
+    });
     expect(find.byType(PeerPage), findsOneWidget);
   });
 

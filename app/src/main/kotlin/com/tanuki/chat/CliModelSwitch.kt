@@ -5,7 +5,7 @@ import java.util.UUID
 
 /**
  * 对话内的选模只属于本会话。待切换项不保存凭据、不持有协程，更不保存要重发的消息。
- * 只在主线程推进。离开会话、重连或回合结束后，之前打开的确认页均不能再操作。
+ * 只在主线程推进。离开或重连后旧确认立即失效。仅同一授权、同一轮完整回复可在结束时继续确认。
  */
 internal class CliModelSwitch(private val source: AgentThread) {
     class Request(val selection: CliSelection, val keep: Boolean, val marker: String) {
@@ -19,6 +19,26 @@ internal class CliModelSwitch(private val source: AgentThread) {
         private set
     val blocked get() = queueId.isNotEmpty()
     val ticket get() = "$epoch:${source.marker}:${source.live}:${source.running}:${source.loading}"
+
+    private data class Completed(val running: String, val idle: String, val binding: ChannelBinding, val rows: Int)
+    private var completed: Completed? = null
+
+    // 回执只用于原对话保留文字的选模。不能用于发送、跨账号、另开空白对话或恢复已结束的连接。
+    val completedTicket: String get() {
+        val done = completed ?: return ""
+        if (source.running || blocked || done.idle != ticket || source.history.size != done.rows ||
+            source.channel != done.binding || carryRevision.isEmpty()) return ""
+        return done.running
+    }
+
+    fun finishTurn(success: Boolean) {
+        val before = ticket
+        val normal = success && source.running && !blocked && source.latest.isNotBlank()
+        source.running = false
+        val binding = source.channel
+        completed = if (normal && binding != null && carryRevision.isNotEmpty())
+            Completed(before, ticket, binding, source.history.size) else null
+    }
 
     // 仅记录实际连接对应的选择。新对话的默认渠道可以独立修改。
     var pinned: CliSelection? = null
@@ -69,9 +89,11 @@ internal class CliModelSwitch(private val source: AgentThread) {
     }
 
     fun begin(expected: String, selection: CliSelection, keep: Boolean): Request {
-        check(ticket == expected && pending == null && !source.loading)
+        val finishedHere = keep && expected.isNotEmpty() && completedTicket == expected
+        check((ticket == expected || finishedHere) && pending == null && !source.loading)
         check(!source.running || source.live)
         check(!keep || canCarry(selection))
+        completed = null
         epoch = UUID.randomUUID().toString()
         queueId = UUID.randomUUID().toString()
         problem = ""
@@ -91,6 +113,7 @@ internal class CliModelSwitch(private val source: AgentThread) {
     }
 
     fun leave() {
+        completed = null
         epoch = UUID.randomUUID().toString()
         fail("会话已变化，未切换模型")
     }

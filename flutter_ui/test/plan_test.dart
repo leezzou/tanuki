@@ -324,6 +324,8 @@ void main() {
     expect(actions.last.$1, 'hubApplyDsh');
     expect(actions.last.$2['profileId'], id);
     expect(actions.last.$2['model'], 'gpt-demo-b');
+    expect(actions.last.$2['revision'], 'plan-revision');
+    expect(actions.last.$2['scope'], 'phone');
   });
 
   testWidgets('CLI 可见范围独立，选择需要确认，不携带凭据', (tester) async {

@@ -67,6 +67,17 @@ class SshTerminalDeviceTest {
         val tabs = mutableListOf<String>()
         val tickets = mutableSetOf<String>()
         val resized = mutableSetOf<String>()
+        val created = mutableListOf<Pair<Int,Int>>()
+        val grid = mutableMapOf<String, Pair<Int,Int>>()
+        var fontChange = false
+
+        private fun size(call: MethodCall): Pair<Int,Int> {
+            val cols = call.argument<Int>("cols") ?: 0
+            val rows = call.argument<Int>("rows") ?: 0
+            if (cols !in 2..500 || rows !in 1..200) invalid = true
+            return cols to rows
+        }
+
         val keys = mutableListOf<String>()
         var disposed = false
         var parsed = false
@@ -122,16 +133,39 @@ class SshTerminalDeviceTest {
                 if (page != pages.lastOrNull()) invalid = true
                 when (call.method) {
                     "dispose" -> disposed = true
+                    "create" -> {
+                        val requested = size(call)
+                        // A 和 C 是两个页面的首个窗口。B 必须使用 A 的实测网格，不能先闪回默认值。
+                        val expected = when (created.size) {
+                            0 -> if (pages.size == 1) 80 to 24 else null
+                            1 -> tabs.singleOrNull()?.takeIf { it in resized }?.let(grid::get)
+                            2 -> if (pages.size == 2) 80 to 24 else null
+                            else -> null
+                        }
+                        if (requested != expected || created.size == 1 && requested == (80 to 24)) invalid = true
+                        created.add(requested)
+                    }
                     "attach" -> {
                         if (attachment.isEmpty() || !tickets.add(attachment)) invalid = true
                         ticket = attachment
-                        tabs.add(call.argument<String>("id").orEmpty())
+                        val id = call.argument<String>("id").orEmpty()
+                        if (id !in grid) {
+                            if (created.size != grid.size + 1 || id.isEmpty()) invalid = true
+                            else grid[id] = created.last()
+                        }
+                        tabs.add(id)
                         text = ""
                     }
                     "resize", "write", "displayConsumed" -> {
                         if (attachment != ticket || tabs.isEmpty() || disposed) invalid = true
                         when (call.method) {
-                            "resize" -> resized.add(tabs.last())
+                            "resize" -> {
+                                val id = tabs.last()
+                                val next = size(call)
+                                if (grid[id] == next || id == tabs.getOrNull(1) && !fontChange) invalid = true
+                                grid[id] = next
+                                resized.add(id)
+                            }
                             "displayConsumed" -> acknowledged = true
                             "write" -> {
                                 val data = call.argument<String>("data")
@@ -255,7 +289,11 @@ class SshTerminalDeviceTest {
             fun create(name: String) {
                 tap("新建终端","NEW_$name")
                 tap("新建","CONFIRM_$name")
-                waitFor("PROMPT_$name") { text.contains("~$name-豆芽🌱~") && tabs.lastOrNull() in resized }
+                waitFor("PROMPT_$name") {
+                    text.contains("~$name-豆芽🌱~") &&
+                        if (name == "B") tabs.size == 2 && tabs.last() !in resized
+                        else tabs.lastOrNull() in resized
+                }
             }
             try {
                 tap("电脑终端","OPEN")
@@ -264,7 +302,12 @@ class SshTerminalDeviceTest {
                 tap("Esc","ESC_A")
                 waitFor("XTERM") { parsed && acknowledged && text.contains("~A-PARSED~") }
                 create("B")
-                tap("Tab","TAB_B")
+                // 主动改变 B 的网格，既要验证没有多余首帧 resize，也要让三个窗口都经历真实尺寸更新。
+                tap("终端选项","OPTIONS_B","SSH 2")
+                scenario.onActivity { surface.meter.fontChange = true }
+                tap("放大字号","LARGER_B")
+                waitFor("RESIZE_B") { tabs[1] in resized && grid[tabs[1]] != created[1] }
+                tap("Tab","TAB_B","SSH 2")
                 waitFor("B") { text.contains("~B-TAB~") && !text.contains("~A-") }
                 tap("SSH 1","SELECT_A")
                 waitFor("A_AGAIN") {
@@ -297,7 +340,7 @@ class SshTerminalDeviceTest {
                 scenario.onActivity {
                     with(surface.meter) {
                         check(tabs.size == 6 && tabs.toSet().size == 3 && tabs.last() !in tabs.take(5))
-                        check(tickets.size == 6 && resized.size == 3)
+                        check(tickets.size == 6 && resized.size == 3 && created.size == 3)
                         check(keys == listOf("\u001b","\t","\t","\u001b","\u001b"))
                         rejectExpiredResize()
                         assertValid()

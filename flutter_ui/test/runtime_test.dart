@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +17,15 @@ void main() {
   var refuse = false;
   String? blocker;
   int serviceStopRequests = 0;
+  Wire? stopPlan;
+  String? closeFailure;
+  Completer<void>? finishing;
+  const batch = {
+    'ticket': 'single-use',
+    'terminals': 2,
+    'agents': 3,
+    'running': 1,
+  };
   final recoveryCalls = <String>[];
   String saveStatus = 'saved';
   String listStatus = 'ok';
@@ -34,11 +45,16 @@ void main() {
     bool allow = false,
     bool full = false,
     bool privateProc = false,
+    bool? ptyCheck,
     bool fallback = false,
     bool unavailable = false,
     bool bootEnabled = false,
     bool ready = true,
+    String? baseStatus = 'VERIFIED',
     bool? repairable,
+    bool staleMapping = false,
+    bool rejectMapping = false,
+    bool replacedOnOpen = false,
   }) async {
     t.view.physicalSize = const Size(360, 780);
     t.view.devicePixelRatio = 1;
@@ -50,10 +66,14 @@ void main() {
     var stopped = false;
     var background = false;
     var boot = bootEnabled;
-    String? mapped;
+    String? mapped = staleMapping || replacedOnOpen ? '示例' : null;
+    var mappingRevision = 0;
     refuse = false;
     blocker = null;
     serviceStopRequests = 0;
+    stopPlan = null;
+    closeFailure = null;
+    finishing = null;
     recoveryCalls.clear();
     saveStatus = 'saved';
     listStatus = 'ok';
@@ -111,6 +131,15 @@ void main() {
         if (method != 'hubRuntime') throw StateError('非运行环境请求');
         calls.add(args);
         final action = args['action'];
+        if (action == 'discardStop' || action == 'confirmStop') {
+          expect(args.keys, unorderedEquals(['id', 'action', 'ticket']));
+          expect(args['ticket'], 'single-use');
+          if (action == 'discardStop') return <String, dynamic>{};
+          await finishing?.future;
+          if (closeFailure != null) return {'error': closeFailure};
+          stopped = true;
+          blocker = null;
+        }
         if (blocker != null && (action == 'stop' || action == 'sample')) {
           final reason = blocker == 'DSH' ? '本机 DSH 正在运行。' : '终端正在使用此环境。';
           return {
@@ -118,7 +147,13 @@ void main() {
             'blocker': blocker,
             'blockerText': reason,
             if (action == 'stop') 'error': reason,
+            if (action == 'stop' && stopPlan != null) 'stopPlan': stopPlan,
           };
+        }
+        if (action == 'automatic') {
+          if (refuse) return {'error': '请先关闭本机 Agent 和终端'};
+          requested = null;
+          engine = 'DIRECT';
         }
         if (action == 'select' && refuse) return {'error': '请先关闭本机 Agent 和终端'};
         if (action == 'select') {
@@ -137,11 +172,29 @@ void main() {
         if (action == 'start') stopped = false;
         if (action == 'boot') boot = args['enabled'] as bool;
         if (action == 'background') background = args['enabled'] as bool;
-        if (action == 'projects')
+        if (action == 'projects') {
+          mappingRevision++;
+          if (replacedOnOpen) staleMapping = true;
           return {
-            'projects': ['示例'],
+            'mapped': mapped,
+            'mappedExists': mapped != null && !staleMapping,
+            'projects': [
+              {'name': '示例', 'ticket': 'select-$mappingRevision'},
+            ],
+            'remove': 'remove-$mappingRevision',
           };
-        if (action == 'mount') mapped = args['value'] as String?;
+        }
+        if (action == 'mount') {
+          if (rejectMapping ||
+              ![
+                'select-$mappingRevision',
+                'remove-$mappingRevision',
+              ].contains(args['value'])) {
+            return {'error': '项目已变化，请重新选择。'};
+          }
+          mapped = args['value'] == 'remove-$mappingRevision' ? null : '示例';
+          staleMapping = false;
+        }
         final options = [
           if (root == 'AVAILABLE') ...[
             if (full)
@@ -157,6 +210,7 @@ void main() {
         ];
         return {
           'ready': ready,
+          if (baseStatus != null) 'baseStatus': baseStatus,
           if (repairable != null) 'repairable': repairable,
           'occupied': false,
           'stopped': stopped,
@@ -170,6 +224,11 @@ void main() {
           'verified': !unavailable,
           'hasChecks': true,
           'pty': 'PRoot',
+          'ptyChecked': ptyCheck,
+          if (root == 'AVAILABLE')
+            'rootNamespaces': ['mnt', 'pid', 'uts', 'ipc', 'net'],
+          if (engine == 'DROIDSPACES')
+            'requiredNamespaces': ['mnt', 'pid', 'uts', 'ipc'],
           'tools': 'PRoot',
           'cpu': 4.1,
           'free': 5386952354,
@@ -189,7 +248,7 @@ void main() {
           if (boot) 'bootResult': 'tawcroot 检查通过',
           'background': background,
           'mapped': mapped,
-          'mappedExists': mapped != null,
+          'mappedExists': mapped != null && !staleMapping,
         };
       },
     );
@@ -232,14 +291,47 @@ void main() {
             ? (repairable == true ? 'tawcroot · 待修复' : 'tawcroot · 未安装')
             : unavailable
             ? 'tawcroot · 需重新检测'
-            : fallback
+            : fallback || staleMapping
             ? 'tawcroot · 待确认'
-            : 'tawcroot · 已就绪',
+            : switch (baseStatus) {
+                'VERIFIED' => 'tawcroot · 已就绪',
+                'CHECKING' => 'tawcroot · 检查中',
+                'FAILED' => 'tawcroot · 检查未通过',
+                _ => 'tawcroot · 待检查',
+              },
       ),
       findsOneWidget,
     );
     expect(find.text('高级与诊断'), findsOneWidget);
     expect(find.text('后台运行'), findsNothing);
+  }
+
+  for (final state in [true, false, null]) {
+    testWidgets('终端检查与 Node 探测分别呈现 $state', (t) async {
+      await show(t, ptyCheck: state);
+      await tap(t, '高级与诊断');
+      final expected = state == true
+          ? '收发与窗口调整正常'
+          : state == false
+          ? '终端检查未通过'
+          : '终端待检测';
+      await t.scrollUntilVisible(
+        find.textContaining(expected),
+        280,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await t.pumpAndSettle();
+      expect(find.textContaining(expected), findsOneWidget);
+    });
+  }
+
+  for (final status in [null, 'PENDING', 'CHECKING', 'FAILED', 'VERIFIED']) {
+    testWidgets('已装组件的完整检查状态单独显示 · $status', (t) async {
+      await show(t, baseStatus: status);
+      if (status != 'VERIFIED') {
+        expect(find.textContaining('已就绪'), findsNothing);
+      }
+    });
   }
 
   testWidgets('恢复在明确查看后才可另存，新文件名由本机决定', (t) async {
@@ -338,6 +430,123 @@ void main() {
     expect(find.text('tawcroot · 已停止'), findsOneWidget);
   });
 
+  testWidgets('只从本机停止受阻提示确认，取消与返回均不关闭', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t, scale: 1.35);
+    blocker = 'TERMINAL';
+    stopPlan = batch;
+    expect(find.text('结束占用并停止'), findsNothing);
+    for (final back in [false, true]) {
+      await tap(t, '停止');
+      expect(find.text('查看终端'), findsOneWidget);
+      await tap(t, '结束占用并停止');
+      expect(find.textContaining('2 个终端、3 个本机助手会话'), findsOneWidget);
+      expect(find.textContaining('前台和后台进程'), findsOneWidget);
+      expect(find.textContaining('1 个正在回答'), findsOneWidget);
+      expect(find.textContaining('未保存的工作可能丢失'), findsOneWidget);
+      if (back) {
+        await t.binding.handlePopRoute();
+        await t.pumpAndSettle();
+      } else {
+        await tap(t, '取消');
+      }
+      expect(find.text('结束占用并停止'), findsNothing);
+      expect(find.text('查看终端'), findsOneWidget);
+    }
+    expect(calls.where((r) => r['action'] == 'discardStop'), hasLength(2));
+    expect(calls.where((r) => r['action'] == 'confirmStop'), isEmpty);
+    expect(serviceStopRequests, 0);
+  });
+
+  testWidgets('确认仅传一次票据，等进程回收后才显示环境已停止', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t);
+    blocker = 'CLIENTS';
+    stopPlan = {...batch, 'terminals': 0};
+    finishing = Completer<void>();
+    await tap(t, '停止');
+    await tap(t, '结束占用并停止');
+    expect(find.textContaining('终端内'), findsNothing);
+    await t.tap(find.text('确认停止'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    expect(find.text('正在等待本机进程退出…'), findsOneWidget);
+    expect(find.text('tawcroot · 已停止'), findsNothing);
+    await t.pump(const Duration(seconds: 4));
+    expect(calls.where((r) => r['action'] == 'confirmStop'), hasLength(1));
+    finishing!.complete();
+    await t.pumpAndSettle();
+    expect(find.text('tawcroot · 已停止'), findsOneWidget);
+    expect(calls.where((r) => r['action'] == 'read'), hasLength(1));
+    expect(calls.where((r) => r['action'] == 'stop'), hasLength(1));
+    expect(calls.where((r) => r['action'] == 'confirmStop'), hasLength(1));
+    expect(serviceStopRequests, 0);
+  });
+
+  testWidgets('停止票据失效不会自动重试或沿用原票据', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t);
+    blocker = 'TERMINAL';
+    closeFailure = '占用或页面状态已变化。请重新查看本机任务。';
+    stopPlan = batch;
+    await tap(t, '停止');
+    await tap(t, '结束占用并停止');
+    await tap(t, '确认停止');
+    await t.pump(const Duration(seconds: 7));
+    await t.pumpAndSettle();
+    expect(find.text(closeFailure!), findsOneWidget);
+    expect(find.text('tawcroot · 已停止'), findsNothing);
+    expect(find.text('结束占用并停止'), findsNothing);
+    expect(calls.where((r) => r['action'] == 'stop'), hasLength(1));
+    expect(calls.where((r) => r['action'] == 'confirmStop'), hasLength(1));
+  });
+
+  testWidgets('切到后台收回确认，返回后只保留单独管理入口', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t);
+    blocker = 'TERMINAL';
+    stopPlan = batch;
+    await tap(t, '停止');
+    await tap(t, '结束占用并停止');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(find.text('确认停止'), findsNothing);
+    expect(find.text('结束占用并停止'), findsNothing);
+    expect(find.text('查看终端'), findsOneWidget);
+    expect(calls.where((r) => r['action'] == 'discardStop'), hasLength(1));
+    expect(calls.where((r) => r['action'] == 'confirmStop'), isEmpty);
+  });
+
+  testWidgets('文件、服务、无效数量和远程环境均不提供批量停止', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t);
+    for (final reason in [
+      'FILES',
+      'MAINTENANCE',
+      'DSH',
+      'CLIENTS',
+      'TERMINAL',
+    ]) {
+      blocker = reason;
+      stopPlan = switch (reason) {
+        'CLIENTS' => {...batch, 'running': 4},
+        'TERMINAL' => {...batch, 'terminals': 7},
+        _ => batch,
+      };
+      await tap(t, '停止');
+      expect(find.text('结束占用并停止'), findsNothing);
+    }
+    blocker = 'TERMINAL';
+    stopPlan = batch;
+    chat.apply({'remote': true});
+    await t.pumpAndSettle();
+    if (find.text('停止').evaluate().isNotEmpty) await tap(t, '停止');
+    expect(find.text('结束占用并停止'), findsNothing);
+    expect(calls.where((r) => r['action'] == 'confirmStop'), isEmpty);
+  });
+
   testWidgets('开机检查显示结果，关闭后不再显示旧结果或启动 Agent', (t) async {
     await show(t, bootEnabled: true);
     await tap(t, '高级与诊断');
@@ -353,6 +562,42 @@ void main() {
       calls.where((e) => ['start', 'root'].contains(e['action'])),
       isEmpty,
     );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('可固定当前方式，恢复自动选择会单独实测', (t) async {
+    await show(t);
+    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, 'tawcroot');
+    expect(
+      calls.where((e) => e['action'] == 'select').single['value'],
+      'TAWCROOT',
+    );
+    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, '自动选择');
+    expect(find.text('Direct · 已就绪'), findsOneWidget);
+    expect(calls.where((e) => e['action'] == 'automatic'), hasLength(1));
+    expect(calls.where((e) => e['action'] == 'root'), isEmpty);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('停用手选的 Root 后，自动改用免 Root 必须实测成功，不再次申请权限', (t) async {
+    await show(t, su: true, allow: true);
+    await tap(t, '检测 Root 环境');
+    await tap(t, '继续检测');
+    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, 'chroot');
+    await tap(t, '停用 Root 环境');
+    refuse = true;
+    await tap(t, '自动选择免 Root 方式');
+    expect(find.text('tawcroot · 待确认'), findsOneWidget);
+    expect(find.text('请先关闭本机 Agent 和终端'), findsOneWidget);
+    refuse = false;
+    await tap(t, '自动选择免 Root 方式');
+    expect(find.text('Direct · 已就绪'), findsOneWidget);
+    expect(find.text('自动选择免 Root 方式'), findsNothing);
+    expect(calls.where((e) => e['action'] == 'automatic'), hasLength(2));
+    expect(calls.where((e) => e['action'] == 'root'), hasLength(2));
     await t.pumpWidget(const SizedBox.shrink());
   });
 
@@ -501,6 +746,53 @@ void main() {
       await t.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('列表打开时重新核对，刚被替换的同名项目不能沿用三秒前的勾选', (t) async {
+    await show(t, replacedOnOpen: true);
+    expect(find.text('示例 → /mnt/project'), findsOneWidget);
+    await tap(t, '项目映射');
+    expect(find.textContaining('同名目录'), findsOneWidget);
+    await tap(t, '取消映射');
+    expect(
+      calls.where((e) => e['action'] == 'mount').single['value'],
+      'remove-1',
+    );
+    expect(find.text('项目目录 · /workspaces'), findsOneWidget);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('同名目录替换后旧项目不能打勾，选择与取消都只传本次凭据', (t) async {
+    await show(t, staleMapping: true, scale: 1.3);
+    expect(find.textContaining('已失效'), findsOneWidget);
+    await tap(t, '项目映射');
+    expect(find.textContaining('同名目录'), findsOneWidget);
+    await tap(t, '示例');
+    expect(find.text('示例 → /mnt/project'), findsOneWidget);
+    await tap(t, '项目映射');
+    await tap(t, '取消映射');
+    expect(find.text('项目目录 · /workspaces'), findsOneWidget);
+    expect(calls.where((e) => e['action'] == 'mount').map((e) => e['value']), [
+      'select-1',
+      'remove-2',
+    ]);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('过期项目凭据只拒绝一次，保留原映射提示，不自动发送名称', (t) async {
+    await show(t, staleMapping: true, rejectMapping: true);
+    await tap(t, '项目映射');
+    await tap(t, '示例');
+    expect(find.textContaining('项目已变化'), findsOneWidget);
+    expect(find.textContaining('已失效'), findsOneWidget);
+    expect(
+      calls.where((e) => e['action'] == 'mount').single['value'],
+      'select-1',
+    );
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('窄屏大字号下映射已授权项目和后台开关互不影响', (t) async {
     await show(t, scale: 1.38);

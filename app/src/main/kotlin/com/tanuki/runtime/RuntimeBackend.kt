@@ -20,17 +20,24 @@ internal data class GuestCommand(
     val managed: AgentProgram? = null
 )
 
-internal enum class CommandKind { MAINTENANCE, SESSION, BRIDGE, CLIENT, TERMINAL, PROBE }
+internal enum class CommandKind {
+    MAINTENANCE, SESSION, BRIDGE, CLIENT, INVENTORY, TERMINAL, PROBE;
+    val mapsProject get() = this == SESSION || this == BRIDGE || this == TERMINAL
+}
+
 internal data class GuestLayout(
     val library: String, val base: File, val root: File, val workspace: File,
     val binds: List<String>, val environment: List<String>, val argv: List<String>
 )
 internal data class RuntimeCapabilities(
-    val interactive: Boolean, val privileged: Boolean, val nativeNode: Boolean,
+    val interactive: Boolean?, val supervisor: RuntimeSupervisor, val nativeNode: Boolean,
     val terminalEngine: String, val maintenanceEngine: String,
     val mounts: List<String> = listOf("/workspaces", "/home/tanuki"),
-    val privateProc: Boolean = false
+    val privateProc: Boolean = false,
+    val requiredNamespaces: List<String> = emptyList(),
 ) {
+    val privileged get() = supervisor.privileged
+
     // 内核探测之外，再由真正的普通用户客体检查目录句柄和 PID。失败时不得转成宿主映射。
     fun processFileProbe(): String = when {
         !privileged -> ""
@@ -48,7 +55,7 @@ internal data class RuntimeCapabilities(
         else -> "if (fs.existsSync('/proc/self') || fs.existsSync('/proc/1/root')) process.exit(9)"
     }
 }
-internal data class RuntimeMount(val project: String?)
+internal data class RuntimeMount(val project: String?, val choice: String? = null)
 internal data class RuntimeMetrics(
     val processes: Int, val cpu: Double?, val residentBytes: Long?,
     val storageBytes: Long?, val online: Boolean?, val freeBytes: Long, val memoryBytes: Long
@@ -97,9 +104,10 @@ internal abstract class LinuxBackend(
     private val launcher get() = manager.launcher
     override val workspace: RuntimeWorkspace by lazy { paths.appWorkspace(manager::workspaceActivity) }
 
-    override fun restriction(): String? = mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }
+    override fun restriction(): String? = owner.tracking.restriction ?:
+        mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }
     abstract fun plan(layout: GuestLayout): EngineLaunchPlan
-    /** 同一后端可以提供不同的装载器。工具链维护和普通请求共用同一逻辑租约。 */
+    /** 同一后端可以提供不同的装载器。跨越特权边界时，维护命令与会话不能共用写入租约。 */
     open fun loader(command: GuestCommand): LinuxBackend = this
 
     override suspend fun probe(): BackendProbe {
@@ -130,8 +138,12 @@ internal abstract class LinuxBackend(
     override fun repair() = owner.prepare(this, minimal = false, repair = true)
     override fun uninstall() = owner.uninstall(this)
 
-    override fun spawn(command: GuestCommand): Child = owner.launch(this, command) {
-        launcher.launchChecked(loader(command), command, workspace)
+    override fun spawn(command: GuestCommand): Child {
+        // 用终端自己的装载路径检测，仍保留探测命令的最小映射，不能把 Direct 的 Node 成绩当成终端结果。
+        val selected = loader(if (TerminalProbe.matches(command)) command.copy(kind = CommandKind.TERMINAL) else command)
+        return owner.launch(this, selected, command) {
+            launcher.launchChecked(selected, command, workspace)
+        }
     }
 
     override suspend fun openPty(): AgentPipe = manager.openTerminalPipe(this)
@@ -144,14 +156,14 @@ internal abstract class LinuxBackend(
 }
 
 internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.PROOT) {
-    override fun getCapabilities() = RuntimeCapabilities(true, false, false, title, title)
+    override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, title)
     override fun plan(layout: GuestLayout) = EngineLaunchPlan.proot(layout)
 }
 
 internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT) {
-    override fun getCapabilities() = RuntimeCapabilities(true, false, false, title, owner.compatible.title)
+    override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, owner.compatible.title)
     override fun loader(command: GuestCommand) = when (command.kind) {
-        CommandKind.MAINTENANCE, CommandKind.CLIENT -> owner.compatible
+        CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.INVENTORY -> owner.compatible
         else -> this
     }
     override fun plan(layout: GuestLayout): EngineLaunchPlan {
@@ -162,7 +174,7 @@ internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, 
 
 internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.DIRECT) {
     override fun getCapabilities() =
-        RuntimeCapabilities(true, false, true, owner.compatible.title, owner.compatible.title)
+        RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, true, owner.compatible.title, owner.compatible.title)
     override fun loader(command: GuestCommand) = when (command.kind) {
         CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE -> this
         else -> owner.compatible

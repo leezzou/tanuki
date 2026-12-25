@@ -50,6 +50,7 @@ internal class DesktopDisk(directory: () -> File, factory: (KeyValueStore) -> Se
         { AndroidKeystoreVault(it,"douya.dshgo.desktop.v1") })
 
     private val file by lazy { File(directory(),"desktop-pairs.v1") }
+    private var beforeReplace: (() -> Unit)? = null
     private val vault = factory(object : KeyValueStore {
         override fun getString(key: String): String {
             check(Files.isRegularFile(file.toPath(),NOFOLLOW_LINKS) && file.length() in 1..524288)
@@ -60,6 +61,7 @@ internal class DesktopDisk(directory: () -> File, factory: (KeyValueStore) -> Se
             val tmp = File.createTempFile("desktop-",".tmp",file.parentFile)
             try {
                 tmp.outputStream().use { it.write(value.toByteArray()); it.fd.sync() }
+                beforeReplace?.invoke()
                 Files.move(tmp.toPath(),file.toPath(),StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING)
             } finally {
@@ -74,7 +76,13 @@ internal class DesktopDisk(directory: () -> File, factory: (KeyValueStore) -> Se
         if (Files.notExists(file.toPath(),NOFOLLOW_LINKS)) return null
         return vault.get("devices") ?: throw PairProblem("电脑配对记录无法解密，请检查系统密钥库")
     }
-    override fun write(text: String) = vault.put("devices",text)
+    @Synchronized override fun write(text: String) = vault.put("devices",text)
+
+    /** 加密或同步临时文件可能耗时，直到替换前仍能取消。 */
+    @Synchronized fun writeConfirmed(text: String, confirm: () -> Unit) {
+        beforeReplace = confirm
+        try { write(text) } finally { beforeReplace = null }
+    }
 }
 
 /** 取消时关闭底层流，不能让协程取消后迟到的结果重新发布或补发请求。 */
@@ -94,10 +102,15 @@ internal suspend fun <T> desktopIo(abort: () -> Unit, operation: () -> T): T =
 
 internal class DesktopHosts(
     private val disk: PairDisk,
-    private val sockets: () -> Socket = { Socket(Proxy.NO_PROXY) }
+    private val sockets: () -> Socket,
+    private val elapsed: () -> Long
 ) {
+    constructor(disk: PairDisk, sockets: () -> Socket = { Socket(Proxy.NO_PROXY) }) :
+        this(disk,sockets,{ System.nanoTime() / 1_000_000L })
+
     private var links: () -> List<com.tanuki.lan.LanSubnet> = { emptyList() }
-    constructor(context: Context) : this(DesktopDisk(context.applicationContext)) {
+    constructor(context: Context) : this(DesktopDisk(context.applicationContext),
+        { Socket(Proxy.NO_PROXY) }, { android.os.SystemClock.elapsedRealtime() }) {
         val app = context.applicationContext
         links = {
             runCatching {
@@ -111,18 +124,21 @@ internal class DesktopHosts(
 
     companion object {
         private val lock = Mutex()
+        // 同一进程可有多个界面打开配对库。两次核对间，即使地址被改回原值也不可复用旧确认。
+        private val reviews = mutableMapOf<String,Any>()
         private val changes = MutableSharedFlow<String>(extraBufferCapacity = 32)
         val invalidations = changes.asSharedFlow()
         private val connecting = ConcurrentHashMap<String,Attempt>()
         private val connected = ConcurrentHashMap<String,DesktopConnection>()
     }
 
-    private class Attempt : Closeable {
+    private class Attempt(private val check: () -> Unit = {}) : Closeable {
         private var closed = false
         private var pending: Socket? = null
 
         @Synchronized fun register(socket: Socket) {
             pairRequire(!closed,"配对操作已取消")
+            check()
             pending = socket
         }
         @Synchronized override fun close() {
@@ -139,12 +155,21 @@ internal class DesktopHosts(
         throw PairProblem("无法读取电脑配对记录，请检查系统密钥库")
     }
 
-    private fun write(db: JSONObject) {
+    private fun write(db: JSONObject, id: String, confirm: (() -> Unit)? = null) {
         try {
             val text = db.toString()
             // 写前执行下一次打开所需的全部大小和结构校验，不让单次保存破坏其它电脑的配对。
             PairJson.parse(text,300000)
-            disk.write(text)
+            if (confirm != null && disk is DesktopDisk) disk.writeConfirmed(text,confirm)
+            else {
+                confirm?.invoke()
+                disk.write(text)
+            }
+            reviews.remove(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PairProblem) {
+            throw e
         } catch (_: Exception) {
             throw PairProblem("配对记录未能保存，请检查手机空间和系统密钥库")
         }
@@ -193,8 +218,96 @@ internal class DesktopHosts(
         }
     }
 
+    private fun resumeSerial(row: JSONObject) = if (row.has("resume")) row.objectAt("resume").text("serial") else null
+
+    /** 只读取本机配对。相同公钥的二维码只提供地址，口令在展示核对页前销毁。 */
+    suspend fun reviewAddress(link: DesktopLink): DesktopPairReview {
+        val opened = elapsed()
+        return withContext(Dispatchers.IO) {
+            lock.withLock {
+                val db = read()
+                val id = "desktop:" + link.fingerprint
+                if (!db.has(id)) {
+                    val overlaps = db.keys().asSequence().any { known ->
+                        val other = entry(db,known)
+                        (link.nameSpecified && other.name == link.name) || other.addresses.any { it in link.addresses }
+                    }
+                    // 不同网络中的内网地址可能相同，不能用同名或同地址替换旧配对。
+                    return@withLock if (overlaps) DesktopPairReview.DifferentComputer else DesktopPairReview.NewComputer
+                }
+                link.takeSecret().fill(0)
+                val saved = entry(db,id)
+                pairRequire(saved.key == link.key,"电脑公钥已变化，原配对已保留")
+                val candidates = link.addresses.filterNot { it in saved.addresses }
+                pairRequire(candidates.isNotEmpty(),"这些地址已保存，请从电脑列表连接")
+                val target = DesktopEntry(link.name,saved.key,candidates,link.nameSpecified)
+                val row = db.objectAt(id)
+                val revision = row.text("revision")
+                val client = row.text("client")
+                val resume = resumeSerial(row)
+                val stamp = reviews.getOrPut(id) { Any() }
+                DesktopAddressReview(saved,target,opened,elapsed) { review ->
+                    updateAddress(review,stamp,revision,client,resume)
+                }
+            }
+        }
+    }
+
+    private suspend fun updateAddress(
+        review: DesktopAddressReview, stamp: Any, revision: String, client: String, resume: String?
+    ): DesktopEntry = withContext(Dispatchers.IO) {
+        val old = review.original
+        val id = old.id
+        val attempt = Attempt(review::checkCurrent)
+        fun checkedRow(db: JSONObject): JSONObject {
+            review.checkCurrent()
+            val saved = entry(db,id)
+            val row = db.objectAt(id)
+            pairRequire(reviews[id] === stamp && saved.key == old.key && saved.name == old.name &&
+                saved.addresses == old.addresses && row.text("revision") == revision && row.text("client") == client &&
+                resumeSerial(row) == resume,
+                "配对记录已变化，请重新扫码")
+            pairRequire(connected[id]?.usable() != true,"请先断开这台电脑，再更新地址")
+            return row
+        }
+        try {
+            val identity = lock.withLock {
+                val row = checkedRow(read())
+                pairRequire(connecting.putIfAbsent(id,attempt) == null,"正在连接这台电脑")
+                val publicKey = PairCrypto.decode(client)
+                PairIdentity(PairCrypto.decode(row.text("privateKey")),publicKey)
+            }
+            // 只用已有身份做官方重连。传入配对口令可能重新授权已被电脑撤销的客户端。
+            dial(attempt,review.target,identity).use { channel ->
+                pairRequire(!review.target.nameSpecified || review.target.name == channel.name,
+                    "电脑名称与配对码不符，原配对已保留")
+                pairRequire(channel.address in review.target.addresses,"电脑地址不符，原配对已保留")
+                val updated = DesktopEntry(old.name,old.key,listOf(channel.address))
+                lock.withLock {
+                    val db = read()
+                    val row = checkedRow(db)
+                    // 不替换配对代次、手机身份和恢复记录，也不保存二维码上未经验证的其他地址。
+                    row.put("addresses",JSONArray(updated.addresses))
+                    val context = currentCoroutineContext()
+                    write(db,id) {
+                        context.ensureActive()
+                        pairRequire(connecting[id] === attempt && channel.usable(),"电脑连接已断开，原配对已保留")
+                        review.beginCommit()
+                    }
+                }
+                updated
+            }
+        } finally {
+            attempt.close()
+            connecting.remove(id,attempt)
+        }
+    }
+
     /** 只由用户核对名称、地址、公钥之后的确认按钮调用。成功后不保存单次码或任何会话令牌。 */
-    suspend fun pair(link: DesktopLink): DesktopEntry = withContext(Dispatchers.IO) {
+    suspend fun pair(link: DesktopLink, consent: DesktopPairConsent = DesktopPairConsent()): DesktopEntry =
+        consent.once { pairConfirmed(link,consent) }
+
+    private suspend fun pairConfirmed(link: DesktopLink, consent: DesktopPairConsent): DesktopEntry = withContext(Dispatchers.IO) {
         val target = DesktopEntry(link.name,link.key,link.addresses,link.nameSpecified)
         val id = target.id
         val attempt = Attempt()
@@ -202,12 +315,14 @@ internal class DesktopHosts(
         try {
             lock.withLock {
                 val db = read()
-                pairRequire(!db.has(id),"这台电脑已配对，请从列表连接。需要重新配对时可先移除旧记录")
+                pairRequire(!db.has(id),"这台电脑已配对，请返回列表连接或重新扫码核对新地址")
                 pairRequire(db.length() < 64,"电脑配对记录已满，请先移除不再使用的电脑")
                 pairRequire(connecting.putIfAbsent(id,attempt) == null,"正在连接这台电脑")
             }
             val identity = PairCrypto.generate()
             try {
+                currentCoroutineContext().ensureActive()
+                consent.checkCurrent()
                 val transient = PairIdentity(identity.privateKey.copyOf(),identity.publicKey)
                 dial(attempt,target,transient,secret).use { channel ->
                     val result = DesktopEntry(channel.name,link.key,link.addresses)
@@ -219,7 +334,12 @@ internal class DesktopHosts(
                         db.put(id,JSONObject().put("key",result.key).put("name",result.name)
                             .put("addresses",JSONArray(result.addresses)).put("revision",UUID.randomUUID().toString())
                             .put("client",identity.publicKey.encoded()).put("privateKey",identity.privateKey.encoded()))
-                        write(db)
+                        val context = currentCoroutineContext()
+                        write(db,id) {
+                            context.ensureActive()
+                            pairRequire(connecting[id] === attempt && channel.usable(),"电脑连接已断开，请重新扫码")
+                            consent.beginCommit()
+                        }
                     }
                     result
                 }
@@ -292,7 +412,7 @@ internal class DesktopHosts(
                 lock.withLock {
                     val db = read()
                     val row = device(db)
-                    val stored = if (row.has("resume")) row.objectAt("resume").text("serial") else null
+                    val stored = resumeSerial(row)
                     val active = connected[id]
                     // 确认结束后电脑会先断开。只有此时允许原连接按原代次清理记录。
                     pairRequire(stored == expected && (active === connection || replacement == null && active == null),
@@ -302,7 +422,7 @@ internal class DesktopHosts(
                         pairRequire(connection.usable(),"电脑已断开，未保存会话")
                         row.put("resume",replacement)
                     } else row.remove("resume")
-                    write(db)
+                    write(db,id)
                 }
             }
         }
@@ -314,7 +434,7 @@ internal class DesktopHosts(
             val db = read()
             if (db.has(id)) {
                 db.remove(id)
-                write(db)
+                write(db,id)
             }
             connecting.remove(id)?.close()
             connected.remove(id)?.close()
