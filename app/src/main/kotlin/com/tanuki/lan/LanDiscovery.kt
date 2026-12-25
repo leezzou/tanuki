@@ -1,7 +1,5 @@
 package com.tanuki.lan
 
-import com.tanuki.runtime.RemoteHostAddress
-import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
@@ -10,7 +8,8 @@ import java.util.Locale
  * 手机在同一局域网里发现的一台电脑。
  *
  * 这些字段全部来自 mDNS 广播，只用于“看到并点选”，不是认证凭据：
- * - [hostId] 是电脑端稳定标识，与配对链接中的 host 相同；
+ * - [sshOnly] 表示标准 SSH 公告，未提供的旧协议字段保持空字符串或 0；
+ * - 旧公告的 [hostId] 仅供列表去重，绝不能作为主机认证；
  * - [fingerprint] 只是 hostId 的短摘要，用于界面人工对照；
  * - 真正的信任仍由现有 SSH 主机密钥确认和登录认证建立。
  */
@@ -24,13 +23,17 @@ data class LanDiscoveredHost(
     val fingerprint: String,
     val address: String,
     val online: Boolean = true,
-    val lastSeenMillis: Long = 0L
+    val lastSeenMillis: Long = 0L,
+    val sshOnly: Boolean = false
 ) {
-    /** 同一台电脑可能被重复广播，hostId 是稳定去重键。 */
-    val identity: String get() = hostId.lowercase(Locale.ROOT)
+    val endpoint: String get() = when {
+        address.isEmpty() -> ""
+        ':' in address -> "[$address]:$sshPort"
+        else -> "$address:$sshPort"
+    }
 
-    /** 没有解析到地址时不能直接发起 SSH；界面据此禁用点选。 */
-    val connectable: Boolean get() = address.isNotBlank()
+    val identity: String get() = if (sshOnly) "ssh/$endpoint" else hostId.lowercase(Locale.ROOT)
+    val connectable: Boolean get() = online && sshPort in 1..65535 && address.isNotBlank()
 }
 
 /** 发现列表的纯状态；Android 控制器只负责把 NsdManager 回调转成这些变更。 */
@@ -52,8 +55,18 @@ object LanDiscoveryTxt {
     /** NsdManager 的服务类型不带末尾点；与主机端 `_tanuki-remote._tcp.local` 对应。 */
     const val SERVICE_TYPE = "_tanuki-remote._tcp"
 
-    /** NsdManager 在部分机型上把实例名拼上完整服务后缀，解析前去掉。 */
-    private const val SERVICE_SUFFIX = "._tanuki-remote._tcp.local"
+    /** 标准 Bonjour SSH 服务，无需额外配对工具或 TXT 记录。 */
+    const val SSH_SERVICE_TYPE = "_ssh._tcp"
+
+    /** SSH 的端口只来自系统解析的 SRV，完全不读取 TXT 或猜测其他服务。 */
+    fun parseSsh(serviceName: String, port: Int, address: String?, now: Long = 0L): LanDiscoveredHost? {
+        if (port !in 1..65535 || LanService.SSH.key(serviceName) == null) return null
+        val name = sanitizeName(LanService.SSH.instance(serviceName))
+        val numeric = LanAddress.literal(address)?.hostAddress ?: return null
+        if (name.isBlank()) return null
+        return LanDiscoveredHost(serviceName, name, port, dshPort = 0, hostId = "", protocolVersion = 0,
+            fingerprint = "", address = numeric, lastSeenMillis = now, sshOnly = true)
+    }
 
     private val HOST_ID = Regex("^[0-9a-f]{32}$")
     private val FINGERPRINT = Regex("^[0-9a-f]{16}$")
@@ -85,7 +98,7 @@ object LanDiscoveryTxt {
         if (version != 1) return null
         val fingerprint = txt["fp"]?.trim()?.lowercase(Locale.ROOT) ?: return null
         if (!FINGERPRINT.matches(fingerprint)) return null
-        val name = sanitizeName(txt["name"].orEmpty().ifBlank { instanceName(serviceName) })
+        val name = sanitizeName(txt["name"].orEmpty().ifBlank { LanService.REMOTE.instance(serviceName) })
         if (name.isBlank()) return null
         return LanDiscoveredHost(
             serviceName = serviceName,
@@ -95,7 +108,7 @@ object LanDiscoveryTxt {
             hostId = hostId,
             protocolVersion = version,
             fingerprint = fingerprint,
-            address = usableAddress(address),
+            address = LanAddress.literal(address)?.hostAddress.orEmpty(),
             online = true,
             lastSeenMillis = now
         )
@@ -108,31 +121,10 @@ object LanDiscoveryTxt {
     }.getOrNull()
 
     private fun String?.toPort(): Int? {
-        val value = this?.trim()?.toIntOrNull() ?: return null
+        val raw = this?.trim() ?: return null
+        if (raw.length !in 1..5 || raw.any { it !in '0'..'9' }) return null
+        val value = raw.toInt()
         return value.takeIf { it in 1..65535 }
-    }
-
-    /** 实例名兜底：去掉完整服务后缀，避免列表出现 `电脑._tanuki-remote._tcp.local`。 */
-    private fun instanceName(serviceName: String): String {
-        val trimmed = serviceName.trim()
-        val cut = trimmed.indexOf(SERVICE_SUFFIX, ignoreCase = true)
-        return if (cut > 0) trimmed.substring(0, cut) else trimmed
-    }
-
-    /** 只采用可直接用于既有 SSH 配置的数字地址；不做 DNS 查询，不接受回环/链路本地/组播。 */
-    private fun usableAddress(raw: String?): String {
-        val value = raw?.trim().orEmpty()
-        val normalized = RemoteHostAddress.normalize(value) ?: return ""
-        if (':' in normalized) {
-            // 规范化后只含数字、十六进制和冒号；这里只解析 IPv6 字面量，不会发起 DNS。
-            val address = runCatching { InetAddress.getByName(normalized) }.getOrNull() ?: return ""
-            if (address.isLoopbackAddress || address.isAnyLocalAddress || address.isLinkLocalAddress || address.isMulticastAddress) return ""
-        } else {
-            val octets = normalized.split('.').map { it.toIntOrNull() ?: return "" }
-            if (octets.size != 4 || octets.any { it !in 0..255 }) return ""
-            if (octets[0] == 0 || octets[0] == 127 || octets[0] >= 224 || (octets[0] == 169 && octets[1] == 254)) return ""
-        }
-        return normalized
     }
 
     /** 清洗显示名：控制字符变空格，点/斜杠变连字符，合并空白并限制 63 字节。 */
@@ -140,7 +132,8 @@ object LanDiscoveryTxt {
         val chars = raw.map { char ->
             when {
                 char == '.' || char == '。' || char == '/' || char == '\\' -> '-'
-                char.isISOControl() -> ' '
+                char.isISOControl() || char.category == CharCategory.FORMAT ||
+                    char.category == CharCategory.LINE_SEPARATOR || char.category == CharCategory.PARAGRAPH_SEPARATOR -> ' '
                 else -> char
             }
         }.joinToString("")
@@ -176,7 +169,7 @@ object LanDiscoveryList {
     ): List<LanDiscoveredHost> {
         val incoming = discovered.copy(online = true, lastSeenMillis = now)
         val merged = current.filterNot { it.identity == incoming.identity } + incoming
-        return sort(merged).take(64)
+        return visible(merged)
     }
 
     /** 服务消失时只标离线，等 TTL 到期再移除，避免短暂丢包导致列表跳变。 */
@@ -190,8 +183,16 @@ object LanDiscoveryList {
         }
     )
 
-    /** 扫描结束：清理长时间离线条目；在线条目保持原顺序按名称排序。 */
-    fun finishScan(current: List<LanDiscoveredHost>, now: Long): List<LanDiscoveredHost> = sort(
+    /** 在线优先，同一 SSH 地址的两条在线公告优先保留带扩展信息的一条。 */
+    private fun visible(rows: List<LanDiscoveredHost>): List<LanDiscoveredHost> {
+        val preferred = rows.sortedWith(
+            compareByDescending<LanDiscoveredHost> { it.online }
+                .thenBy { it.sshOnly }.thenByDescending { it.lastSeenMillis }
+        )
+        return sort(preferred.distinctBy { it.identity }.distinctBy { it.endpoint.ifEmpty { it.identity } }).take(64)
+    }
+
+    fun finishScan(current: List<LanDiscoveredHost>, now: Long): List<LanDiscoveredHost> = visible(
         current.filter { now - it.lastSeenMillis <= OFFLINE_TTL_MILLIS }
             .map { it.copy(online = it.online && now - it.lastSeenMillis <= ONLINE_TTL_MILLIS) }
     )
@@ -200,7 +201,7 @@ object LanDiscoveryList {
     fun sort(current: List<LanDiscoveredHost>): List<LanDiscoveredHost> = current.sortedWith(
         compareByDescending<LanDiscoveredHost> { it.online }
             .thenBy { it.name.lowercase(Locale.ROOT) }
-            .thenBy { it.hostId }
+            .thenBy { it.identity }
     )
 }
 
@@ -250,7 +251,7 @@ object LanDiscoveryCopy {
         "${host.name} · ${if (host.online) ONLINE else OFFLINE}"
 
     fun itemSubtitle(host: LanDiscoveredHost): String =
-        "$PLATFORM · 协议 v${host.protocolVersion}"
+        if (host.sshOnly) "SSH · ${host.endpoint}" else "$PLATFORM · 协议 v${host.protocolVersion}"
 }
 
 /** 串行解析队列；停止后旧请求只回收占位，不能借新一轮页面的可见状态写入结果。 */
@@ -262,7 +263,7 @@ internal class LanResolveQueue<T> {
     private var inFlight: Request<T>? = null
 
     fun start() { active = true; epoch++ }
-    fun stop() { active = false; epoch++; pending.clear() }
+    fun stop() { active = false; epoch++; pending.clear(); inFlight?.valid = false }
     fun offer(name: String, value: T) {
         if (active && pending.size < 64 && (inFlight?.name != name || inFlight?.valid == false)) pending[name] = value
     }

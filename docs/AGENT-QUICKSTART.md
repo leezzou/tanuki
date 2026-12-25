@@ -2,11 +2,11 @@
 
 目标：只拿到源码 ZIP、不访问此前聊天或 `.build`，也能定位代码、构建、选择正确的测试入口，并继续维护交接。
 
-当前工作方式见根目录 [AGENTS.md](../AGENTS.md) 开头的说明。旧版 [当前状态](AGENT-STATE.md) 和 [交接机制](HANDOFFS.md) 可供查阅历史验证及发布流程。
+当前工作方式见根目录 [AGENTS.md](../AGENTS.md) 开头的说明。先核对[当前状态](AGENT-STATE.md)和[交接机制](HANDOFFS.md)，再查需要的历史验证及发布流程。
 
 ## 1. 项目是什么
 
-豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 工作台、引导、设置、账号、扩展和对话，使用 Compose 承载高级配置、文件和浏览器。APK 原生 supervisor 默认通过 tawcroot 启动私有 Ubuntu ARM64，再运行 Node 和官方 DSH。Direct 可选，PRoot 负责兼容回退。各方式的适用条件和兼容性自检见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
+豆芽（命名空间为 `com.tanuki`）在 Android Kotlin 宿主中嵌入 Flutter 工作台、引导、设置、账号、扩展和对话，使用 Compose 承载高级配置、文件和浏览器。RuntimeBackend 管理私有 Ubuntu ARM64、Node 和开发工具。普通设备按兼容性与实测耗时选择 tawcroot、Direct 或 PRoot。已授权的 Root 设备另有 DroidSpaces 和 chroot。首次安装不包含 Agent，用户可以先登录或只开终端。普通 SSH 和内网电脑配对不需要手机环境。各方式的适用条件和兼容性自检见 [本机启动方式](RUNTIME-LAUNCH.md)。独立浏览器有自己的 profile、工具连接和系统悬浮窗。
 
 数据与程序分开：`runtime`、`engines`、`userdata`、`workspaces`，模拟硬链接内容另存 `link-store`。升级/卸载组件和卸载 App 不是一回事。不要用清数据或旧快照“修复”用户问题。
 

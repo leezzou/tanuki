@@ -87,6 +87,43 @@ class AgentToolArchiveTest {
         assertEquals(1, AgentArchive.transcript(source.history, 30000).length())
     }
 
+    @Test fun interruptedArchiveKeepsOnlySafeToolStatusAndNeverForwardsApprovalFields() {
+        val owner = kotlinx.coroutines.Job()
+        val source = AgentThread(AgentProgram.CLAUDE).apply {
+            job = owner
+            route = "test"
+            update(mapOf("type" to "ready"))
+            begin("查看项目")
+            tool("提议修改项目文件", "running")
+            update(mapOf("type" to "chunk", "text" to "收到部分结果"))
+        }
+        assertTrue(source.finishConnection(owner, privateValue))
+        val saved = archive(source)
+        assertFalse(saved.toString().contains(privateValue))
+        val opened = restore(saved)
+        assertEquals(mapOf("name" to "提议修改项目文件", "status" to "CANCELLED"), step(opened.history[1]))
+        assertEquals("收到部分结果", opened.history.last()["text"])
+        assertEquals(true, opened.history.last()["interrupted"])
+        assertTrue(runCatching { opened.forkReply(opened.history.last()["seq"] as Int) }.isFailure)
+        val model = AgentArchive.transcript(opened.history, 30000)
+        assertFalse(model.toString().contains(privateValue))
+        assertFalse(model.toString().contains("提议修改项目文件"))
+        assertEquals(2, model.length())
+        owner.complete()
+    }
+
+    @Test fun toolRowsWithExtraTextCannotBecomeModelOrArchiveText() {
+        val fields = mapOf("call" to privateValue, "text" to privateValue, "request" to privateValue,
+            "original" to privateValue, "preview" to privateValue, "approval" to privateValue)
+        val rows = listOf(fields, fields + ("steps" to listOf(mapOf(
+            "name" to "提议修改项目文件", "status" to "running", "output" to privateValue))))
+        val saved = AgentArchive.transcript(rows, 30000, archive = true)
+        assertFalse(saved.toString().contains(privateValue))
+        assertEquals(1, saved.length())
+        assertEquals("CANCELLED", saved.getJSONObject(0).getString("status"))
+        assertEquals(0, AgentArchive.transcript(rows, 30000).length())
+    }
+
     @Test fun storageBoundaryRejectsInjectedStepFieldsAndReusedCallIds() {
         val forged = JSONObject().put("step", privateValue).put("status", privateValue)
             .put("call", privateValue).put("seq", 999).put("output", privateValue)

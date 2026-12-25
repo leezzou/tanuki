@@ -47,7 +47,7 @@ class AgentReconnectTest {
                 withContext(NonCancellable) {
                     closing.complete(Unit)
                     finish.await()
-                    assertFalse(thread.finishConnection(owner, "旧连接失败"))
+                    assertFalse(thread.finishConnection(owner, "旧连接失败") { fail("旧连接不能改写归档") })
                 }
             }
         }
@@ -67,11 +67,39 @@ class AgentReconnectTest {
         assertTrue(thread.live && thread.running)
         assertEquals("新回复", thread.stream.toString())
         assertEquals("", thread.error)
-        assertTrue(thread.finishConnection(current, null))
+        var saved = 0
+        val gate = ProjectReviewGate()
+        val token = gate.issue(thread.id, "draft")
+        assertTrue(thread.finishConnection(current, null) {
+            assertTrue(thread.archived)
+            assertEquals("新回复", thread.history.single()["text"])
+            assertEquals(true, thread.history.single()["interrupted"])
+            saved++
+            gate.invalidate()
+        })
+        assertEquals(1, saved)
+        assertFalse(gate.matches(thread.id, "draft", token))
         assertFalse(thread.live || thread.running)
         assertTrue(thread.stream.isEmpty())
         assertTrue(thread.error.isNotBlank())
         current.complete()
         Unit
+    }
+
+    @Test fun intentionalPauseAndFailedStartupCannotRewriteAnActiveReview() {
+        for (manual in listOf(true, false)) {
+            val thread = AgentThread(AgentProgram.CODEX)
+            val owner = Job()
+            thread.job = owner
+            val gate = ProjectReviewGate()
+            val token = gate.issue(thread.id, "draft")
+            if (manual) {
+                thread.update(mapOf("type" to "ready"))
+                thread.endConnection()
+            }
+            thread.finishConnection(owner, null) { gate.invalidate() }
+            assertTrue(gate.matches(thread.id, "draft", token))
+            owner.complete()
+        }
     }
 }

@@ -62,7 +62,13 @@ def frames(buffer):
 
 
 def send(**event):
-    print(json.dumps(event, ensure_ascii=False), flush=True)
+    # SIGCHLD 可能在大于 PIPE_BUF 的帧写到一半时到达。逐段写完，避免截断 JSON 与尾部字符。
+    view = memoryview((json.dumps(event, ensure_ascii=False) + "\n").encode())
+    while view:
+        count = os.write(1, view)
+        if count <= 0:
+            raise EOFError
+        view = view[count:]
 
 
 def launch(fd, slave, program, home, work, argv):
@@ -93,6 +99,8 @@ def launch(fd, slave, program, home, work, argv):
 def stop(pid):
     # 仅回收尚未 wait 的直属子进程及其进程组，关闭主端还会令前台作业收到 HUP。
     for sig in (signal.SIGHUP, signal.SIGKILL):
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            return
         try:
             os.killpg(pid, sig)
         except ProcessLookupError:
@@ -103,6 +111,36 @@ def stop(pid):
             time.sleep(.01)
 
 
+def receive(fd):
+    try:
+        return os.read(fd, 32768)
+    except BlockingIOError:
+        return None
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
+        return b""
+
+
+def finish(fd, decode, status):
+    # 主程序已退出，但后台作业可能仍持有从端。先排空已经交给 PTY 的尾部字节，
+    # 不等其他写入者关闭；持续输出的后台作业不能无限延长退出。
+    left = 1024 * 1024
+    while left > 0:
+        output = receive(fd)
+        if not output:
+            break
+        left -= len(output)
+        text = decode.decode(output)
+        if text:
+            send(data=text)
+    text = decode.decode(b"", final=True)
+    if text:
+        send(data=text)
+    code = os.waitstatus_to_exitcode(status)
+    send(ok=code == 0, exit=code if code >= 0 else 128 - code)
+
+
 def session():
     home = os.path.realpath(os.environ["HOME"])
     program = sys.argv[1]
@@ -111,12 +149,27 @@ def session():
     pid = None
     buffer, pending = bytearray(), bytearray()
     decode = codecs.getincrementaldecoder("utf-8")("replace")
+    # 唤醒阻塞中的 select。仅结束亲自启动的主进程，复制到后台作业的描述符不决定终端寿命。
+    wake, notify = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    previous = signal.set_wakeup_fd(notify, warn_on_full_buffer=False)
+    signal.signal(signal.SIGCHLD, lambda *_: None)
+    eof = False
     try:
         os.set_blocking(fd, False)
-        while True:
+        while not stopping:
             readable, writable, _ = select.select(
-                ([0] if len(pending) < 131072 else []) + ([fd] if pid else []),
-                [fd] if pending else [], [])
+                [wake] + ([0] if len(pending) < 131072 else []) + ([fd] if pid and not eof else []),
+                [fd] if pending and not eof else [], [])
+            if wake in readable:
+                os.read(wake, 4096)
+                if stopping:
+                    break
+                if pid:
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        pid = None
+                        finish(fd, decode, status)
+                        return
             if 0 in readable:
                 for req in frames(buffer):
                     kind = req["type"]
@@ -137,24 +190,25 @@ def session():
                 except BlockingIOError:
                     pass
             if fd in readable:
-                try:
-                    output = os.read(fd, 32768)
-                except BlockingIOError:
+                output = receive(fd)
+                if output is None:
                     continue
-                except OSError as error:
-                    if error.errno != errno.EIO:
-                        raise
-                    output = b""
-                text = decode.decode(output, final=not output)
-                if text:
-                    send(data=text)
                 if not output:
-                    status = os.waitpid(pid, 0)[1]
+                    eof = True
+                else:
+                    text = decode.decode(output)
+                    if text:
+                        send(data=text)
+            if eof and pid:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
                     pid = None
-                    code = os.waitstatus_to_exitcode(status)
-                    send(ok=code == 0, exit=code if code >= 0 else 128 - code)
+                    finish(fd, decode, status)
                     return
     finally:
+        signal.set_wakeup_fd(previous)
+        os.close(wake)
+        os.close(notify)
         os.close(fd)
         if slave is not None:
             os.close(slave)
@@ -162,8 +216,12 @@ def session():
             stop(pid)
 
 
+stopping = False
+
+
 def leave(*_):
-    raise EOFError
+    global stopping
+    stopping = True
 
 
 signal.signal(signal.SIGHUP, leave)

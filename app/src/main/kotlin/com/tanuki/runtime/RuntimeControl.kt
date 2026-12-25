@@ -7,6 +7,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+internal enum class RuntimeBlocker(val text: String) {
+    TERMINAL("有终端正在运行，请先结束对应标签。"),
+    FILES("文件正在传输，请等待传输完成。"),
+    CLIENTS("助手或本机工具正在使用此环境。"),
+    DSH("本机 DSH 正在运行。"),
+    SERVICE_START("DSH 正在启动，请稍后重试。"),
+    SERVICE_STOP("正在停止 DSH。"),
+    MAINTENANCE("运行环境正在使用，请稍后重试。"),
+}
+
+// 供页面定位占用方，收到操作后仍在运行环境锁内确认，不能用这份状态直接结束进程。
+internal fun runtimeBlocker(
+    service: ServiceState, terminals: Int, clients: Int, transfer: Boolean, maintenance: Boolean,
+): RuntimeBlocker? = when {
+    terminals > 0 -> RuntimeBlocker.TERMINAL
+    transfer -> RuntimeBlocker.FILES
+    clients > 0 -> RuntimeBlocker.CLIENTS
+    service == ServiceState.RUNNING -> RuntimeBlocker.DSH
+    service == ServiceState.STARTING -> RuntimeBlocker.SERVICE_START
+    service == ServiceState.STOPPING -> RuntimeBlocker.SERVICE_STOP
+    maintenance -> RuntimeBlocker.MAINTENANCE
+    else -> null
+}
+
 /** 仅传递显示所需的设备信息和已校验的项目名。错误不向页面返回 URL、宿主路径或命令。 */
 internal class RuntimeControl(private val runtime: RuntimeManager) {
     private val owner get() = runtime.backends
@@ -63,6 +87,12 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(action))
     }
 
+    private fun blocker(terminals: Int) = runtimeBlocker(
+        runtime.state.value.service, terminals, runtime.localAgentCount,
+        runtime.fileTransfers.state.value.isNotEmpty(),
+        runtime.hasLiveChild || runtime.busyForSwitch() || runtime.mutation.isLocked,
+    )
+
     suspend fun handle(action: String, value: String?, enabled: Boolean?): Map<String,Any?> = withContext(Dispatchers.IO) {
         check(runtime.state.value.remote.usingPhone)
         check(runtime.awaitInitialized())
@@ -92,29 +122,27 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
-            val occupied = runtime.hasLiveChild || runtime.fileTransfers.state.value.isNotEmpty() || runtime.busyForSwitch()
-            val error = when {
-                runtime.terminals.list().any { it["state"] == "running" } -> "请先在终端菜单中结束正在运行的标签。"
-                runtime.hasLiveChild -> "请先关闭本机 Agent 和终端，再停止正在运行的服务。"
-                runtime.fileTransfers.state.value.isNotEmpty() -> "请等待文件传输结束。"
-                runtime.busyForSwitch() || runtime.mutation.isLocked -> "运行环境正在使用，请稍后重试。"
+            val blocker = blocker(runtime.terminals.list().count { it["state"] == "running" })
+            val error = blocker?.text ?: when {
                 action == "root" -> "Root 环境未通过检查，仍可使用免 Root 模式。"
                 action == "mount" -> "项目已变化，请重新选择。"
                 action == "select" -> "此运行方式未通过检查，已保留当前选择。"
                 !runtime.components.baseReady() -> "请先安装基础环境。"
                 else -> "运行检查未通过，可在诊断中查看环境状态。"
             }
-            return@withContext mapOf("error" to error,"occupied" to occupied)
+            return@withContext mapOf("error" to error,"occupied" to (blocker != null), "blocker" to blocker?.name)
         }
         val picker = owner.picker()
         val checks = picker.options
         val decision = picker.decision
         val selected = decision.active?.let(owner::find) ?: owner.compatible
         val metrics = selected.getMetrics(action == "usage")
+        val terminals = runtime.terminals.list().count { it["state"] == "running" }
+        val blocker = blocker(terminals)
         val stats = mapOf("bootResult" to bootSummary(), "cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
-            "memory" to metrics.memoryBytes, "occupied" to (runtime.hasLiveChild || runtime.busyForSwitch() ||
-                runtime.fileTransfers.state.value.isNotEmpty()), "terminals" to runtime.terminals.list().count { it["state"] == "running" })
+            "memory" to metrics.memoryBytes, "occupied" to (blocker != null), "terminals" to terminals,
+            "blocker" to blocker?.name, "blockerText" to blocker?.text)
         val rootStatus = owner.rootAccess.status
         if (action == "sample") return@withContext stats + mapOf("rootStatus" to rootStatus.name, "active" to decision.active)
         val root = owner.rootAccess.kernel

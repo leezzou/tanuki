@@ -1,0 +1,318 @@
+package com.tanuki.relay
+
+import android.content.Context
+import com.tanuki.runtime.AndroidKeystoreVault
+import com.tanuki.runtime.KeyValueStore
+import com.tanuki.runtime.SecretVault
+import java.io.Closeable
+import java.io.File
+import java.net.Proxy
+import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption
+import java.util.Collections
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal class DesktopEntry internal constructor(
+    val name: String, internal val key: String, addresses: List<String>, internal val nameSpecified: Boolean = true
+) {
+    val fingerprint = PairCrypto.fingerprint(PairCrypto.decode(key))
+    val id = "desktop:$fingerprint"
+    val addresses: List<String> = Collections.unmodifiableList(addresses.toList())
+
+    init {
+        desktopName(name)
+        require(addresses.size in 1..12 && addresses.all { desktopAddress(it) != null })
+    }
+}
+
+/** 单独的本机密钥、密文文件和设备身份。读取失败绝不按空库处理。 */
+internal class DesktopDisk(directory: () -> File, factory: (KeyValueStore) -> SecretVault) : PairDisk {
+    constructor(context: Context) : this({ context.noBackupFilesDir },
+        { AndroidKeystoreVault(it,"douya.dshgo.desktop.v1") })
+
+    private val file by lazy { File(directory(),"desktop-pairs.v1") }
+    private val vault = factory(object : KeyValueStore {
+        override fun getString(key: String): String {
+            check(Files.isRegularFile(file.toPath(),NOFOLLOW_LINKS) && file.length() in 1..524288)
+            return file.readText()
+        }
+        override fun putString(key: String, value: String) {
+            require(value.length in 1..524288)
+            val tmp = File.createTempFile("desktop-",".tmp",file.parentFile)
+            try {
+                tmp.outputStream().use { it.write(value.toByteArray()); it.fd.sync() }
+                Files.move(tmp.toPath(),file.toPath(),StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                tmp.delete()
+            }
+        }
+        override fun remove(key: String) = error("不能单独清除字段")
+        override fun clear() = error("不能清空密钥")
+    })
+
+    override fun read(): String? {
+        if (Files.notExists(file.toPath(),NOFOLLOW_LINKS)) return null
+        return vault.get("devices") ?: throw PairProblem("电脑配对记录无法解密，请检查系统密钥库")
+    }
+    override fun write(text: String) = vault.put("devices",text)
+}
+
+/** 取消时关闭底层流，不能让协程取消后迟到的结果重新发布或补发请求。 */
+internal suspend fun <T> desktopIo(abort: () -> Unit, operation: () -> T): T =
+    withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { abort() }
+            if (continuation.isActive) {
+                try {
+                    continuation.resume(operation())
+                } catch (e: Exception) {
+                    continuation.resumeWithException(e)
+                }
+            }
+        }
+    }
+
+internal class DesktopHosts(
+    private val disk: PairDisk,
+    private val sockets: () -> Socket = { Socket(Proxy.NO_PROXY) }
+) {
+    private var links: () -> List<com.tanuki.lan.LanSubnet> = { emptyList() }
+    constructor(context: Context) : this(DesktopDisk(context.applicationContext)) {
+        val app = context.applicationContext
+        links = {
+            runCatching {
+                val net = app.getSystemService(android.net.ConnectivityManager::class.java)
+                net?.getLinkProperties(net.activeNetwork)?.linkAddresses.orEmpty().map {
+                    com.tanuki.lan.LanSubnet(it.address, it.prefixLength)
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    companion object {
+        private val lock = Mutex()
+        private val changes = MutableSharedFlow<String>(extraBufferCapacity = 32)
+        val invalidations = changes.asSharedFlow()
+        private val connecting = ConcurrentHashMap<String,Attempt>()
+        private val connected = ConcurrentHashMap<String,DesktopConnection>()
+    }
+
+    private class Attempt : Closeable {
+        private var closed = false
+        private var pending: Socket? = null
+
+        @Synchronized fun register(socket: Socket) {
+            pairRequire(!closed,"配对操作已取消")
+            pending = socket
+        }
+        @Synchronized override fun close() {
+            closed = true
+            runCatching { pending?.close() }
+        }
+    }
+
+    private fun read(): JSONObject = try {
+        disk.read()?.let { PairJson.parse(it,300000) } ?: JSONObject()
+    } catch (e: PairProblem) {
+        throw e
+    } catch (_: Exception) {
+        throw PairProblem("无法读取电脑配对记录，请检查系统密钥库")
+    }
+
+    private fun write(db: JSONObject) {
+        try {
+            disk.write(db.toString())
+        } catch (_: Exception) {
+            throw PairProblem("配对记录未能保存，请检查手机空间和系统密钥库")
+        }
+    }
+
+    private fun entry(db: JSONObject, id: String): DesktopEntry {
+        try {
+            val device = db.objectAt(id)
+            val hosts = device.getJSONArray("addresses")
+            return DesktopEntry(device.text("name"),device.text("key"),
+                (0 until hosts.length()).map { hosts.get(it) as String }).also { require(it.id == id) }
+        } catch (_: Exception) {
+            throw PairProblem("电脑配对记录已变化，请返回刷新")
+        }
+    }
+
+    suspend fun list(): List<DesktopEntry> = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val db = read()
+            db.keys().asSequence().map { entry(db,it) }.sortedBy { it.name }.toList()
+        }
+    }
+
+    private suspend fun dial(
+        attempt: Attempt, target: DesktopEntry, identity: PairIdentity, secret: ByteArray? = null
+    ): DesktopTunnel {
+        var channel: DesktopTunnel? = null
+        try {
+            return withTimeoutOrNull(22000) {
+                desktopIo(attempt::close) {
+                    val local = links()
+                    DesktopTunnel.open(target,identity,secret,sockets,attempt::register) { peer ->
+                        local.any { it.contains(peer) }
+                    }.also {
+                        channel = it
+                        it.begin()
+                    }
+                }
+            } ?: throw PairProblem("电脑连接超时，请检查局域网后重试")
+        } catch (e: Exception) {
+            channel?.close()
+            throw e
+        } finally {
+            identity.privateKey.fill(0)
+            secret?.fill(0)
+        }
+    }
+
+    /** 只由用户核对名称、地址、公钥之后的确认按钮调用。成功后不保存单次码或任何会话令牌。 */
+    suspend fun pair(link: DesktopLink): DesktopEntry = withContext(Dispatchers.IO) {
+        val target = DesktopEntry(link.name,link.key,link.addresses,link.nameSpecified)
+        val id = target.id
+        val attempt = Attempt()
+        val secret = link.takeSecret()
+        try {
+            lock.withLock {
+                val db = read()
+                pairRequire(!db.has(id),"这台电脑已配对，请从列表连接。需要重新配对时可先移除旧记录")
+                pairRequire(db.length() < 64,"电脑配对记录已满，请先移除不再使用的电脑")
+                pairRequire(connecting.putIfAbsent(id,attempt) == null,"正在连接这台电脑")
+            }
+            val identity = PairCrypto.generate()
+            try {
+                val transient = PairIdentity(identity.privateKey.copyOf(),identity.publicKey)
+                dial(attempt,target,transient,secret).use { channel ->
+                    val result = DesktopEntry(channel.name,link.key,link.addresses)
+                    lock.withLock {
+                        val db = read()
+                        pairRequire(connecting[id] === attempt && !db.has(id) && db.length() < 64,
+                            "配对状态已变化，请重新扫码")
+                        currentCoroutineContext().ensureActive()
+                        db.put(id,JSONObject().put("key",result.key).put("name",result.name)
+                            .put("addresses",JSONArray(result.addresses)).put("revision",UUID.randomUUID().toString())
+                            .put("client",identity.publicKey.encoded()).put("privateKey",identity.privateKey.encoded()))
+                        write(db)
+                    }
+                    result
+                }
+            } finally {
+                identity.privateKey.fill(0)
+            }
+        } finally {
+            secret.fill(0)
+            attempt.close()
+            connecting.remove(id,attempt)
+        }
+    }
+
+    suspend fun connect(id: String): DesktopConnection {
+        val attempt = Attempt()
+        var keep = false
+        var tunnel: DesktopTunnel? = null
+        var active: DesktopConnection? = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                val (device,target) = lock.withLock {
+                    val db = read()
+                    val target = entry(db,id)
+                    pairRequire(connected[id]?.usable() != true && connecting.putIfAbsent(id,attempt) == null,
+                        "正在连接这台电脑")
+                    db.objectAt(id) to target
+                }
+                val publicKey = PairCrypto.decode(device.text("client"))
+                val identity = PairIdentity(PairCrypto.decode(device.text("privateKey")),publicKey)
+                val channel = dial(attempt,target,identity)
+                tunnel = channel
+                lock.withLock {
+                    pairRequire(connecting[id] === attempt &&
+                        read().objectAt(id).text("revision") == device.text("revision"),"电脑配对已更改")
+                    currentCoroutineContext().ensureActive()
+                    DesktopConnection(channel) { connected.remove(id,it) }.also {
+                        active = it
+                        connected[id] = it
+                    }
+                }
+            }
+            keep = true
+            return result
+        } finally {
+            connecting.remove(id,attempt)
+            if (!keep) {
+                active?.close()
+                tunnel?.close()
+                attempt.close()
+            }
+        }
+    }
+
+    /** 移除本机保存的身份并关闭当前连接。对端设备列表由电脑所有者自行管理。 */
+    suspend fun forget(id: String) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val db = read()
+            if (db.has(id)) {
+                db.remove(id)
+                write(db)
+            }
+            connecting.remove(id)?.close()
+            connected.remove(id)?.close()
+            changes.tryEmit(id)
+            Unit
+        }
+    }
+}
+
+internal class DesktopConnection internal constructor(
+    private val tunnel: DesktopTunnel,
+    private val onClose: (DesktopConnection) -> Unit
+) : Closeable {
+    val name get() = tunnel.name
+    private val opening = AtomicBoolean()
+    internal fun usable() = tunnel.usable()
+    suspend fun disconnected(): String = tunnel.disconnected()
+
+    suspend fun openChat(): RelayGateway {
+        pairRequire(opening.compareAndSet(false,true) && usable(),"连接已变化，请重新连接")
+        return try {
+            DesktopChat.open(tunnel)
+        } catch (e: CancellationException) {
+            close()
+            throw e
+        } catch (e: PairProblem) {
+            close()
+            throw e
+        } catch (_: Exception) {
+            close()
+            throw PairProblem("电脑上的 DSH 尚未就绪，请检查电脑后重新连接")
+        }
+    }
+
+    override fun close() {
+        tunnel.close()
+        onClose(this)
+    }
+}

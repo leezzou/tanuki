@@ -9,8 +9,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimePolicyTest {
+    @Test fun stoppingNamesTheProcessThatActuallyBlocksTheOperation() {
+        fun blocking(service: ServiceState=ServiceState.STOPPED, terminals: Int=0, clients: Int=0,
+                     transfer: Boolean=false, maintenance: Boolean=false) =
+            runtimeBlocker(service, terminals, clients, transfer, maintenance)
+        assertNull(blocking())
+        assertEquals(RuntimeBlocker.DSH, blocking(ServiceState.RUNNING, maintenance=true))
+        assertEquals(RuntimeBlocker.SERVICE_START, blocking(ServiceState.STARTING))
+        assertEquals(RuntimeBlocker.SERVICE_STOP, blocking(ServiceState.STOPPING))
+        assertEquals(RuntimeBlocker.TERMINAL, blocking(ServiceState.RUNNING,1,2))
+        assertEquals(RuntimeBlocker.CLIENTS, blocking(ServiceState.RUNNING,0,1))
+        assertEquals(RuntimeBlocker.FILES, blocking(ServiceState.RUNNING,transfer=true))
+        assertEquals(RuntimeBlocker.MAINTENANCE, blocking(maintenance=true))
+        assertFalse(RuntimeBlocker.DSH.text.contains("Agent"))
+    }
+
     private fun probe(key: String, ms: Long?, verified: Boolean = true) =
-        BackendProbe(key, verified, ms, if (verified) "" else "检查未通过")
+        BackendProbe(key, verified, ms, if (verified) "" else "检查未通过",
+            privileged = key in setOf(RootLaunch.CONTAINER, RootLaunch.COMPAT))
 
     @Test fun recommendationRequiresWorkingProbesAndHonoursConsent() {
         val probes = listOf(probe("DROIDSPACES", 3), probe("CHROOT", 4),

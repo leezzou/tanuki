@@ -29,6 +29,8 @@ class RelayChannelTest {
         var wrongTarget = false
         var ignoreCalls = false
         var version = "harness.remote.v3"
+        var agentsOnly = false
+        var hasDsh: Boolean? = null
         private lateinit var session: CipherStatePair
         private var outgoing = 0L
         private var incoming = 0L
@@ -112,7 +114,8 @@ class RelayChannelTest {
             val result = when (method) {
                 "harness.transport.describe" -> JSONObject().put("capabilities", JSONArray().put(version).apply {
                     if (version.endsWith("v3")) put("remote.session.list.archive-filter.v1")
-                })
+                    if (agentsOnly) put("dshgo.agents-only.v1")
+                }).apply { hasDsh?.let { put("hasDsh",it) } }
                 "harness.remote.call" -> {
                     val endpoint = args.text("endpoint")
                     events.offer(endpoint)
@@ -202,6 +205,20 @@ class RelayChannelTest {
                 assertTrue(runCatching { gateway.result(name, JSONObject()) }.isFailure)
             }
             assertTrue(wire.events.isEmpty())
+        }
+    }
+
+    @Test fun anAgentsOnlyComputerNeverAppearsAsAWorkingDshChat() = runBlocking {
+        for ((flag,capability) in listOf(false to false, null to true, true to true, false to true)) {
+            val wire = Peer().apply { hasDsh = flag; agentsOnly = capability }
+            RelayChannel(wire, 3000).use { channel ->
+                channel.connect(wire.credentials, "test")
+                val gateway = RelayGateway(channel)
+                val error = runCatching { gateway.verify() }.exceptionOrNull()
+                assertTrue(error is PairProblem && error.message.orEmpty().contains("SSH"))
+                assertTrue(runCatching { gateway.result("session/list", JSONObject()) }.isFailure)
+                assertTrue(wire.events.isEmpty())
+            }
         }
     }
 

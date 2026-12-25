@@ -22,13 +22,24 @@ class RemoteHostProfileStore(
     private val vault: SecretVault
 ) {
     /** 读取全部可解析连接；损坏的单条不会让整个列表不可用。 */
-    fun list(): List<RemoteHostProfile> = ids().mapNotNull { id ->
-        runCatching { load(id) }.getOrNull()
+    @Synchronized fun list(): List<RemoteHostProfile> = ids().mapNotNull { id ->
+        runCatching { read(id, selectedPrefix(id)) }.getOrNull()
     }
 
-    fun load(id: String): RemoteHostProfile? {
+    @Synchronized fun load(id: String): RemoteHostProfile? {
         requireValidId(id)
-        val prefix = prefix(id)
+        if (id !in ids()) return null
+        return read(id, selectedPrefix(id))
+    }
+
+    // 旧版连接没有版本标记，继续读取原位置。指向未知位置时拒绝回退到旧凭据。
+    private fun selectedPrefix(id: String): String = when (config.getString(prefix(id) + KEY_SLOT)) {
+        null, "0" -> prefix(id)
+        "1" -> alternate(id)
+        else -> error("连接存储版本无法识别，请重新配置")
+    }
+
+    private fun read(id: String, prefix: String): RemoteHostProfile? {
         val host = config.getString(prefix + KEY_HOST) ?: return null
         val user = config.getString(prefix + KEY_USER) ?: return null
         val name = config.getString(prefix + KEY_NAME) ?: return null
@@ -88,7 +99,7 @@ class RemoteHostProfileStore(
      * @param id 为空表示新增；非空表示编辑已有连接。
      * @return 写入后的连接（包含生成的 id）。
      */
-    fun save(name: String, value: RemoteHostConfig, id: String? = null): RemoteHostProfile {
+    @Synchronized fun save(name: String, value: RemoteHostConfig, id: String? = null): RemoteHostProfile {
         RemoteWizardValidation.name(name)?.let { throw IllegalArgumentException(it) }
         value.validationError()?.let { throw IllegalArgumentException("连接配置不完整：$it") }
         val trimmedName = name.trim()
@@ -101,9 +112,44 @@ class RemoteHostProfileStore(
             if (id !in existing) throw IllegalArgumentException("要编辑的连接不存在；请刷新后重试")
             id
         }
-        val prefix = prefix(actualId)
+        val clean = when (value.auth) {
+            RemoteAuthType.PASSWORD -> value.copy(privateKey = "", passphrase = "")
+            RemoteAuthType.PRIVATE_KEY -> value.copy(password = "")
+        }
+        val profile = RemoteHostProfile(actualId, trimmedName, clean)
+        val prior = id?.let(::selectedPrefix)
+        val next = if (prior == prefix(actualId)) alternate(actualId) else prefix(actualId)
+        val marker = if (id == null) KEY_IDS else prefix(actualId) + KEY_SLOT
+        val previous = config.getString(marker)
+        val published = when {
+            id == null -> (existing + actualId).joinToString(",")
+            next == prefix(actualId) -> "0"
+            else -> "1"
+        }
+        // 先写另一个位置，回读整套身份与加密凭据，最后只提交一个索引或版本字段。
+        // 写入中途退出也不能让旧电脑看到刚为另一台电脑输入的密码。
+        try {
+            write(next, trimmedName, clean)
+            check(read(actualId, next) == profile)
+        } catch (_: Exception) {
+            discard(next)
+            error("连接配置未能完整保存，原连接保持不变")
+        }
+        try {
+            config.putString(marker, published)
+        } catch (_: Exception) {
+            // SharedPreferences 提交失败时内存值有可能已经改变。恢复失败则保留两份完整记录。
+            val restored = runCatching {
+                if (previous == null) config.remove(marker) else config.putString(marker, previous)
+            }.isSuccess
+            if (restored) discard(next)
+            error("连接配置提交失败，请刷新后核对")
+        }
+        if (prior != null) discard(prior)
+        return profile
+    }
 
-        // 先写凭据，再写非敏感字段，最后把 id 加入索引；读取方不会把半成品当成完整连接。
+    private fun write(prefix: String, trimmedName: String, value: RemoteHostConfig) {
         vault.put(prefix + SECRET_TOKEN, value.token)
         when (value.auth) {
             RemoteAuthType.PASSWORD -> {
@@ -130,7 +176,7 @@ class RemoteHostProfileStore(
         val relay = value.relay
         if (relay == null) {
             config.putString(prefix + KEY_MODE, MODE_DIRECT)
-            runCatching { vault.remove(prefix + SECRET_RELAY_TOKEN) }
+            vault.remove(prefix + SECRET_RELAY_TOKEN)
             RELAY_KEYS.forEach { config.remove(prefix + it) }
         } else {
             vault.put(prefix + SECRET_RELAY_TOKEN, relay.token)
@@ -142,28 +188,23 @@ class RemoteHostProfileStore(
             config.putString(prefix + KEY_MODE, MODE_RELAY)
         }
         if (value.installLatest) config.putString(prefix + KEY_INSTALL_LATEST, "true")
-        val updated = if (actualId in existing) existing else existing + actualId
-        config.putString(KEY_IDS, updated.joinToString(","))
-        return RemoteHostProfile(actualId, trimmedName, value)
+    }
+
+    /** 只清理已经不对外可见的副本。失败的字段会在下一次完整覆盖或用户删除时重新清理。 */
+    private fun discard(prefix: String) {
+        SECRET_KEYS.forEach { runCatching { vault.remove(prefix + it) } }
+        PROFILE_KEYS.forEach { runCatching { config.remove(prefix + it) } }
     }
 
     /** 删除一条连接及其全部加密凭据；活动标记回退到剩余第一条。 */
-    fun delete(id: String) {
+    @Synchronized fun delete(id: String) {
         requireValidId(id)
         val wasActive = activeId() == id
-        val prefix = prefix(id)
-        config.remove(prefix + KEY_NAME)
-        config.remove(prefix + KEY_HOST)
-        config.remove(prefix + KEY_SSH_PORT)
-        config.remove(prefix + KEY_USER)
-        config.remove(prefix + KEY_AUTH)
-        config.remove(prefix + KEY_REMOTE_DSH_PORT)
-        config.remove(prefix + KEY_MODE)
-        config.remove(prefix + KEY_MANAGED)
-        config.remove(prefix + KEY_INSTALL_LATEST)
-        config.remove(prefix + KEY_SSH_ONLY)
-        RELAY_KEYS.forEach { config.remove(prefix + it) }
-        SECRET_KEYS.forEach { runCatching { vault.remove(prefix + it) } }
+        for (location in listOf(prefix(id), alternate(id))) {
+            PROFILE_KEYS.forEach { config.remove(location + it) }
+            SECRET_KEYS.forEach { vault.remove(location + it) }
+        }
+        config.remove(prefix(id) + KEY_SLOT)
         val remaining = ids().filterNot { it == id }
         if (remaining.isEmpty()) {
             config.remove(KEY_IDS)
@@ -175,12 +216,12 @@ class RemoteHostProfileStore(
         }
     }
 
-    fun activeId(): String? {
+    @Synchronized fun activeId(): String? {
         val id = config.getString(KEY_ACTIVE) ?: return null
         return id.takeIf { it in ids() }
     }
 
-    fun activate(id: String) {
+    @Synchronized fun activate(id: String) {
         requireValidId(id)
         if (id !in ids()) throw IllegalArgumentException("要使用的连接不存在；请刷新后重试")
         config.putString(KEY_ACTIVE, id)
@@ -204,10 +245,12 @@ class RemoteHostProfileStore(
     }
 
     private fun prefix(id: String): String = "p.$id."
+    private fun alternate(id: String): String = "p.$id.next."
 
     companion object {
         const val MAX_PROFILES = 50
         private val ID_PATTERN = Regex("[A-Za-z0-9-]{1,64}")
+        private const val KEY_SLOT = "slot"
         private const val KEY_IDS = "ids"
         private const val KEY_ACTIVE = "active"
         private const val KEY_NAME = "name"
@@ -239,6 +282,10 @@ class RemoteHostProfileStore(
             KEY_RELAY_HOST_ID,
             KEY_RELAY_PIN
         )
+        private val PROFILE_KEYS = listOf(
+            KEY_HOST, KEY_NAME, KEY_SSH_PORT, KEY_USER, KEY_AUTH,
+            KEY_REMOTE_DSH_PORT, KEY_MODE, KEY_MANAGED, KEY_INSTALL_LATEST, KEY_SSH_ONLY
+        ) + RELAY_KEYS
         private val SECRET_KEYS = listOf(
             SECRET_PASSWORD,
             SECRET_PRIVATE_KEY,

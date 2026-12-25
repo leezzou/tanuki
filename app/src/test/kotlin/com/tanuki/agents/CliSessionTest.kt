@@ -76,8 +76,91 @@ class CliSessionTest {
                 h.send(request)
                 assertFalse(h.client.receive().isNull("route"))
                 assertEquals(2, calls)
+                h.send("""{"type":"modelStarted"}""")
                 assertEquals("authorized", h.events.receive()["type"])
             } finally { release.complete(Unit); h.cli.close(); worker.cancelAndJoin() }
+        }
+    }
+
+    @Test fun modelErrorIsLocalAndTracksConfirmedNavigationForThisTurnOnly() = runBlocking {
+        val browser = object : DeviceTools {
+            override fun names() = setOf("browser_action")
+            override suspend fun invoke(name: String, method: String, params: JSONObject, active: () -> Boolean) =
+                JSONObject().put("ok", active())
+        }
+        withTimeout(5_000) {
+            val h = Harness(false, AgentProgram.CLAUDE, browser) {
+                JSONObject().put("provider","deepseek-login")
+            }
+            val worker = launch(Dispatchers.IO) { runCatching { h.cli.run(JSONObject().put("managed",true)) } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                for (code in listOf(403,402,422,504,429,999)) {
+                    h.cli.prompt("合成回归")
+                    h.client.receive()
+                    h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                    h.client.receive()
+                    assertEquals("authorized",h.events.receive()["type"])
+                    if (code == 403) {
+                        h.send("""{"type":"device","request":"11111111-1111-1111-1111-111111111111","tool":"browser_action","method":"navigate","params":{"url":"https://example.invalid"}}""")
+                        assertTrue(h.client.receive().getBoolean("last"))
+                    }
+                    h.send("""{"type":"error","reason":"modelRequest","status":$code,"message":"private","provider":"private"}""")
+                    val event = h.events.receive()
+                    val message = event["message"].toString()
+                    assertFalse(message.contains("private"))
+                    assertEquals(code == 403, "浏览器" in message)
+                    assertEquals(code != 999, "DeepSeek" in message && code.toString() in message)
+                    assertEquals(if (code == 999) "" else "modelRequest", event["reason"])
+                    assertTrue(h.events.tryReceive().isFailure)
+                }
+            } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
+    }
+
+    @Test fun localLimitBeforeAuthorizationDoesNotClaimThatAProviderWasCalled() = runBlocking {
+        withTimeout(5_000) {
+            for (remote in listOf(false, true)) {
+                val h = if (remote) Harness(true, AgentProgram.CLAUDE)
+                    else Harness(false, AgentProgram.CLAUDE) { error("本机已拦截超限请求") }
+                val worker = launch(Dispatchers.IO) {
+                    runCatching { if (remote) h.cli.run() else h.cli.run(JSONObject().put("managed", true)) }
+                }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("合成回归")
+                    h.client.receive()
+                    h.send("""{"type":"error","reason":"requestTooLarge","message":"private"}""")
+                    val event = h.events.receive()
+                    assertEquals(if (remote) "" else "requestTooLarge", event["reason"])
+                    assertEquals(!remote, "请求过大" in event["message"].toString())
+                    assertFalse("DeepSeek" in event.toString() || "private" in event.toString())
+                } finally { h.cli.close(); worker.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test fun noRemoteOrUngrantableFrameMayImpersonateAModelError() = runBlocking {
+        withTimeout(5_000) {
+            for (remote in listOf(true,false)) {
+                val h = Harness(remote, AgentProgram.CLAUDE)
+                val worker = launch(Dispatchers.IO) { runCatching { h.cli.run() } }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("合成回归")
+                    h.client.receive()
+                    h.send("""{"type":"error","reason":"modelRequest","status":403,"message":"private"}""")
+                    val event=h.events.receive()
+                    assertEquals("",event["reason"])
+                    assertFalse("403" in event.toString() || "private" in event.toString())
+                } finally { h.cli.close(); worker.cancelAndJoin() }
+            }
         }
     }
 
@@ -159,6 +242,102 @@ class CliSessionTest {
                     assertEquals(allowed,event["reason"] == "workspaceProc")
                     assertEquals(allowed,event["message"].toString().contains("运行环境"))
                     assertFalse(event.toString().contains("private"))
+                } finally { h.cli.close(); reader.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test fun thinkingEffortIsExplicitAndOnlySentForTheCurrentManagedCodexPrompt() = runBlocking {
+        withTimeout(5000) {
+            for (program in listOf(AgentProgram.CODEX, AgentProgram.CLAUDE)) {
+                val h = Harness(false, program, authorize = { JSONObject() })
+                val reader = launch(Dispatchers.IO) {
+                    runCatching { h.cli.run(JSONObject().put("managed", true).put("model", "deepseek-flash")) }
+                }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    val invalid = if (program == AgentProgram.CODEX) "unlisted" else "low"
+                    assertTrue(runCatching { h.cli.prompt("拒绝", reasoningEffort = invalid) }.isFailure)
+                    assertTrue(h.client.tryReceive().isFailure)
+                    if (program == AgentProgram.CODEX) {
+                        for (effort in listOf("none", "low", "high", "max", null)) {
+                            h.cli.prompt("本次消息", reasoningEffort = effort)
+                            val frame = h.client.receive()
+                            if (effort == null) assertFalse(frame.has("reasoningEffort"))
+                            else assertEquals(effort, frame.getString("reasoningEffort"))
+                            h.send("""{"type":"done"}""")
+                            h.events.receive()
+                        }
+                    }
+                } finally { h.cli.close(); reader.cancelAndJoin() }
+            }
+            val personal = Harness(false)
+            val ssh = Harness(true)
+            for (h in listOf(personal, ssh)) {
+                assertTrue(runCatching { h.cli.prompt("拒绝", reasoningEffort = "high") }
+                    .exceptionOrNull() is IllegalArgumentException)
+                h.cli.close()
+            }
+        }
+    }
+
+    @Test fun localCodexPreflightProtectsDraftUntilModelStartAndResetsOnFailure() = runBlocking {
+        withTimeout(5_000) {
+            val h = Harness(false) { JSONObject().put("provider", "deepseek-login") }
+            val reader = launch(Dispatchers.IO) {
+                runCatching { h.cli.run(JSONObject().put("managed", true).put("model", "deepseek-flash")) }
+            }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                assertEquals("ready", h.events.receive()["type"])
+                for (reason in listOf(null, "reasoningContext", "reasoningUnsupported", null)) {
+                    h.cli.prompt("本轮消息", reasoningEffort = if (reason == null) null else "high")
+                    assertEquals("prompt", h.client.receive().getString("type"))
+                    val request = """{"type":"channel","request":"00000000-0000-0000-0000-000000000000","pendingModel":true}"""
+                    h.send(request)
+                    assertFalse(h.client.receive().isNull("route"))
+                    if (reason != null) {
+                        h.send("""{"type":"error","reason":"$reason"}""")
+                        val error = h.events.receive()
+                        assertEquals("error", error["type"])
+                        assertEquals(reason, error["reason"])
+                    } else {
+                        h.send("""{"type":"modelStarted"}""")
+                        assertEquals("authorized", h.events.receive()["type"])
+                        // 工具结果续接需再次校验渠道，不能让同一问题重复提交。
+                        h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000001"}""")
+                        assertFalse(h.client.receive().isNull("route"))
+                        h.send("""{"type":"text","text":"回答"}""")
+                        assertEquals("chunk", h.events.receive()["type"])
+                        h.send("""{"type":"done"}""")
+                        assertEquals("done", h.events.receive()["type"])
+                    }
+                }
+            } finally { h.cli.close(); reader.cancelAndJoin() }
+        }
+    }
+
+    @Test fun onlyManagedLocalCodexReportsUnrecoverableDeepSeekReasoning() = runBlocking {
+        withTimeout(5000) {
+            for (managed in listOf(true, false)) {
+                val authorize: (suspend () -> JSONObject)? = if (managed) ({ JSONObject() }) else null
+                val h = Harness(false, AgentProgram.CODEX, authorize = authorize)
+                val reader = launch(Dispatchers.IO) {
+                    runCatching { h.cli.run(JSONObject().put("managed", managed)) }
+                }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("测试")
+                    h.client.receive()
+                    h.send("""{"type":"error","reason":"reasoningContext","message":"fixture-private"}""")
+                    val event = h.events.receive()
+                    assertEquals(managed, event["message"].toString().contains("思考上下文"))
+                    assertFalse(event.toString().contains("fixture-private"))
                 } finally { h.cli.close(); reader.cancelAndJoin() }
             }
         }
@@ -297,6 +476,41 @@ class CliSessionTest {
 
     private val toolRequest = """{"type":"device","tool":"browser_view","method":"snapshot","request":"11111111-1111-1111-1111-111111111111","params":{}}"""
 
+    @Test fun managedCodexCannotPublishOrOperateBeforeModelStart() = runBlocking {
+        withTimeout(5_000) {
+            val tools = LocalTools().apply { receive = { JSONObject().put("ok",true) } }
+            val h = Harness(false, AgentProgram.CODEX, tools, { true }, { JSONObject() })
+            val worker = launch(Dispatchers.IO) {
+                runCatching { h.cli.run(JSONObject().put("managed",true).put("model","deepseek-chat")) }
+            }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                fun premature() {
+                    h.send("""{"type":"text","text":"未请求模型"}""")
+                    h.send("""{"type":"tool","callId":"old","status":"running"}""")
+                    h.send("""{"type":"session","id":"unconfirmed"}""")
+                }
+                for (reject in listOf(true, false)) {
+                    h.cli.prompt("尚未发送")
+                    h.client.receive()
+                    premature()
+                    h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                    assertFalse(h.client.receive().isNull("route"))
+                    premature()
+                    h.send(toolRequest)
+                    assertTrue(h.client.receive().optBoolean("denied"))
+                    assertEquals(0, tools.calls)
+                    if (reject) h.send("""{"type":"error","reason":"reasoningContext"}""")
+                    else h.send("""{"type":"done"}""")
+                    assertEquals("error", h.events.receive()["type"])
+                    assertTrue(h.events.tryReceive().isFailure)
+                }
+            } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
+    }
+
     @Test fun managedToolRejectsExpiredChannelDuringTurn() = runBlocking {
         withTimeout(5_000) {
             var live = true
@@ -311,6 +525,7 @@ class CliSessionTest {
                 h.client.receive()
                 h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
                 assertFalse(h.client.receive().isNull("route"))
+                h.send("""{"type":"modelStarted"}""")
                 assertEquals("authorized", h.events.receive()["type"])
                 live = false
                 h.send(toolRequest)

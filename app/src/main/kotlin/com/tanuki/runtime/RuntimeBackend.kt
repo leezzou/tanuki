@@ -103,16 +103,17 @@ internal abstract class LinuxBackend(
     open fun loader(command: GuestCommand): LinuxBackend = this
 
     override suspend fun probe(): BackendProbe {
-        restriction()?.let { return BackendProbe(id, false, null, it) }
-        if (!manager.components.baseReady()) return BackendProbe(id, true, null, "安装基础环境后实测")
+        val privileged = getCapabilities().privileged
+        restriction()?.let { return BackendProbe(id, false, null, it, privileged) }
+        if (!manager.components.baseReady()) return BackendProbe(id, true, null, "安装基础环境后实测", privileged)
         val before = android.os.SystemClock.elapsedRealtime()
         val ok = try {
             manager.launcher.probeBackend(this, cli = true, workload = true)
         } catch (e: CancellationException) { throw e }
         catch (e: EngineProbeCleanupFailure) { throw e }
         catch (_: Exception) { false }
-        return if (ok) BackendProbe(id, true, android.os.SystemClock.elapsedRealtime() - before)
-            else BackendProbe(id, false, null, "运行或子进程检查失败")
+        return if (ok) BackendProbe(id, true, android.os.SystemClock.elapsedRealtime() - before, privileged = privileged)
+            else BackendProbe(id, false, null, "运行或子进程检查失败", privileged)
     }
 
     override fun install() = owner.prepare(this, minimal = true)

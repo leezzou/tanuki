@@ -5,7 +5,7 @@ import org.junit.Test
 
 class BackendSelectionTest {
     private fun probe(id: String, elapsed: Long? = null, available: Boolean = true) =
-        BackendProbe(id, available, elapsed)
+        BackendProbe(id, available, elapsed, privileged = id in setOf(RootLaunch.CONTAINER, RootLaunch.COMPAT))
     private val droid = probe("DROIDSPACES", 240)
     private val tawc = probe("TAWCROOT")
     private val direct = probe("DIRECT", 90)
@@ -57,6 +57,23 @@ class BackendSelectionTest {
         assertEquals("DROIDSPACES", installationBackend(listOf(droid, direct), direct.id, true, false))
         assertEquals("DIRECT", installationBackend(listOf(droid, direct), direct.id, true, true))
         assertEquals("DIRECT", installationBackend(listOf(droid, direct), null, false, false))
+    }
+
+    @Test fun additionalPrivilegedBackendCannotBeRecommendedOrRememberedAsUnprivileged() {
+        val container = BackendRegistration("NEXT", privileged = true)
+        val sample = container.checked(BackendProbe("NEXT", true, 7, privileged = false))
+        assertTrue(sample.privileged)
+        val options = listOf(sample, direct, proot)
+        assertFalse(container.visible(false) { fail("拒绝时不应询问特权后端"); null })
+        assertFalse(container.visible(true) { "内核不兼容" })
+        assertTrue(container.visible(true) { null })
+        assertNull(restoredProbe(sample.id, sample.privileged, 7, false))
+        assertEquals("DIRECT", decideBackend(options, sample.id, false).active)
+        assertEquals("DIRECT", installationBackend(options, sample.id, false, true))
+        assertEquals(sample.id, decideBackend(options, sample.id, true).active)
+        assertThrows(IllegalArgumentException::class.java) { container.checked(direct) }
+        val regular = BackendRegistration("DIRECT", privileged = false)
+        assertFalse(regular.checked(direct.copy(privileged = true)).privileged)
     }
 
     @Test fun cachedRejectionsNeverBecomeSuccessOrAuthorizeRoot() {

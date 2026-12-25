@@ -70,7 +70,7 @@ jobs:
       - name: Test phone control client
         run: node scripts/test-phone-control.mjs
       - name: 验证本机助手工具和权限边界
-        run: node --test scripts/test-douya-mcp.mjs scripts/test-mcp-session.mjs scripts/test-model-gateway.mjs scripts/test-plan.mjs
+        run: node --test scripts/test-douya-mcp.mjs scripts/test-mcp-session.mjs scripts/test-model-gateway.mjs scripts/test-plan.mjs scripts/test-douya-account.mjs
       - name: Test managed remote startup
         run: node scripts/test-managed-remote.mjs
       - name: Test Direct Node bridge

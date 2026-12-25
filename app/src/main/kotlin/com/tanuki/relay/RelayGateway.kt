@@ -30,6 +30,9 @@ internal class RelayGateway(private val client: RelayCalls) : DshRemotePeer {
         val capabilities = description.getJSONArray("capabilities")
         require(capabilities.length() in 1..256)
         val features = (0 until capabilities.length()).map { capabilities.get(it) as String }.toSet()
+        pairRequire("dshgo.agents-only.v1" !in features &&
+            (!description.has("hasDsh") || description.opt("hasDsh") == true),
+            "电脑已配对，当前只提供外部 Agent。请用 SSH 连接，或在电脑启动 DSH 后重试")
         val v3 = "harness.remote.v3" in features
         pairRequire(v3 xor ("harness.remote.v1" in features),
             "这台电脑未提供 DSH 会话服务，请在 DSH 中启用最新的 Remote 插件")

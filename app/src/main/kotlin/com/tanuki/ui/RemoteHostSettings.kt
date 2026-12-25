@@ -57,10 +57,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -92,8 +90,6 @@ import com.tanuki.runtime.RemoteStageStatus
 import com.tanuki.runtime.RemoteWizardField
 import com.tanuki.runtime.RemoteWizardStep
 import com.tanuki.runtime.RemoteWizardValidation
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -108,7 +104,7 @@ import kotlinx.coroutines.withContext
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, bottomInset: Dp = 0.dp) {
+internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, bottomInset: Dp = 0.dp, onConnected: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = remember(context) { LanDiscoveryController(context) }
@@ -192,7 +188,8 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
                 c = c,
                 discovery = discovery,
                 access = access,
-                onRefresh = ::requestDiscovery
+                onRefresh = ::requestDiscovery,
+                onConnected = onConnected
             )
         }
     }
@@ -205,15 +202,30 @@ private fun RemoteHostSettingsContent(
     c: TanukiUiCallbacks,
     discovery: LanDiscoveryState,
     access: DiscoveryAccess,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onConnected: () -> Unit
 ) {
     var wizard by remember { mutableStateOf<WizardSession?>(null) }
     var confirmForget by remember { mutableStateOf(false) }
     var pendingConnect by remember { mutableStateOf<RemoteHostProfile?>(null) }
     var pendingDelete by remember { mutableStateOf<RemoteHostProfile?>(null) }
-    var pendingLanHost by remember { mutableStateOf<LanDiscoveredHost?>(null) }
+    var quickAddress by remember { mutableStateOf<String?>(null) }
     var scanNotice by remember { mutableStateOf("") }
     val currentModel by rememberUpdatedState(model)
+    val currentHosts by rememberUpdatedState(discovery.hosts)
+    val onReady by rememberUpdatedState(onConnected)
+    // 连接测试不创建活动连接。仅在本页期间产生新的活动编号时，自动进入这台电脑。
+    var observedConnection by remember { mutableStateOf(model.remote.agentConnectionId) }
+    LaunchedEffect(model.remote.agentConnectionId, model.remoteAttemptSucceeded) {
+        val newId = model.remote.agentConnectionId
+        if (newId != null && newId != observedConnection && model.remoteAttemptSucceeded && model.remote.sshConnected) {
+            observedConnection = newId
+            if (quickAddress == null) {
+                wizard = null
+                onReady()
+            }
+        }
+    }
     val connectionsEnabled = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     val saved = model.remoteHost
     val savedProfile = model.remoteProfiles.firstOrNull { it.id == model.remoteSourceProfileId }
@@ -243,43 +255,11 @@ private fun RemoteHostSettingsContent(
         }
     }
 
-    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
-        // 相机返回时连接状态可能已变化，必须再次检查，不能只依赖打开相机前的按钮状态。
-        if (!canOpenWizard()) return@rememberLauncherForActivityResult
-        val link = result.contents
-        if (link == null) {
-            scanNotice = "扫码已取消，可继续粘贴配对链接。"
-        } else if (RemoteWizardValidation.relayLink(link) != null) {
-            scanNotice = "这个二维码不是有效的电脑配对链接，请扫描电脑端终端显示的二维码。"
-        } else {
-            scanNotice = ""
-            openPairingWizard(link)
-        }
-    }
-    fun scanQr() {
-        if (!canOpenWizard()) return
-        runCatching {
-            scanLauncher.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("扫描电脑端的配对二维码").setBeepEnabled(false)
-                .setBarcodeImageEnabled(false).setOrientationLocked(false)
-                .addExtra("MISSING_CAMERA_PERMISSION_DIALOG_MESSAGE", "未开启相机权限，可以返回后粘贴配对链接。"))
-        }.onFailure { scanNotice = "暂时无法打开相机，可以粘贴配对链接。" }
-    }
-
-    fun openDiscoveredHost(host: LanDiscoveredHost) {
-        if (!canOpenWizard()) return
-        val session = WizardSession()
-        // 发现地址无法直接用于 SSH（例如带 zone 的 IPv6）时退回手动填写，避免死路。
-        wizard = if (session.machine.startFromLanDiscovery(host.address, host.sshPort, host.dshPort, host.name)) {
-            session
-        } else {
-            WizardSession()
-        }
-    }
-
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         StatusCard(
             model = model,
+            onOpen = onConnected,
+            onCancel = { model.remoteCancellableId?.let { c.cancelRemoteAttempt(it) } },
             onDisconnect = c.disconnectRemoteHost,
             onStopManaged = c.stopManagedRemote,
             onEdit = { saved?.let { openExisting(it, savedProfile?.name.orEmpty(), savedProfile?.id) } },
@@ -293,8 +273,8 @@ private fun RemoteHostSettingsContent(
             onRetry = { failedConfig?.let { c.connectRemoteHost(it, model.remoteAttemptProfileId) } }
         )
 
-        if (model.remotePendingFingerprint != null && wizard == null) {
-            HostKeyConfirmationCard(model.remotePendingFingerprint, model.remotePendingHost, c)
+        if (model.remotePendingFingerprint != null && wizard == null && quickAddress == null) {
+            HostKeyConfirmationCard(model.remotePendingFingerprint, model.remotePendingHost, model.remoteCancellableId, c)
         }
 
         if (model.remoteProfiles.isNotEmpty()) {
@@ -306,56 +286,41 @@ private fun RemoteHostSettingsContent(
             )
         }
 
-        ConnectionActions(
-            enabled = connectionsEnabled,
-            onUseQr = ::scanQr,
-            onPaste = { openPairingWizard() },
-            onUseManual = ::openManualWizard
+        com.tanuki.relay.ComputerPairing(
+            enabled = connectionsEnabled && wizard == null && quickAddress == null,
+            onSshRelay = { openPairingWizard(it) },
+            onAddress = { if (canOpenWizard()) quickAddress = "" }
         )
         LanDiscoveryCard(
             state = discovery,
             access = access,
             onRefresh = onRefresh,
-            onSelect = { if (canOpenWizard()) pendingLanHost = it },
-            connectionEnabled = connectionsEnabled,
-        )
-
-        if (scanNotice.isNotBlank()) Text(scanNotice, style = MaterialTheme.typography.bodySmall)
-        SafetyNote()
-    }
-
-    pendingLanHost?.let { host ->
-        AlertDialog(
-            onDismissRequest = { pendingLanHost = null },
-            title = { Text("连接「${host.name}」？") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("${host.address}:${host.sshPort}", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        LanDiscoveryCopy.itemSubtitle(host),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "电脑标识：${host.hostId.take(8)}…（${host.fingerprint}）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "发现信息只用来找到电脑。继续后会进入现有向导；首次连接会显示 SSH 主机密钥指纹，需要你手动核对后再信任。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+            onSelect = { row ->
+                if (canOpenWizard()) {
+                    val online = currentHosts.any { it.connectable && it.identity == row.identity && it.endpoint == row.endpoint }
+                    if (online) {
+                        scanNotice = ""
+                        quickAddress = row.endpoint
+                    } else scanNotice = "电脑地址已变化，请刷新后重选"
                 }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val selected = host
-                    pendingLanHost = null
-                    openDiscoveredHost(selected)
-                }, enabled = connectionsEnabled) { Text("继续配对") }
-            },
-            dismissButton = { TextButton(onClick = { pendingLanHost = null }) { Text("取消") } }
+            connectionEnabled = connectionsEnabled
         )
+        if (scanNotice.isNotBlank()) Text(scanNotice, style = MaterialTheme.typography.bodySmall)
+        TanukiDetails("高级连接") {
+            ActionRow("连接或托管 DSH", "已有服务、自动安装或自定义 SSH", enabled = connectionsEnabled,
+                glyph = TanukiGlyph.Terminal, onClick = ::openManualWizard)
+            ActionRow("SSH 中继链接", "粘贴电脑生成的配对链接", enabled = connectionsEnabled,
+                glyph = TanukiGlyph.Paste, onClick = { openPairingWizard() })
+            SafetyNote()
+        }
+    }
+
+    quickAddress?.let { address ->
+        ComputerDialog(address, model, c, onClose = { quickAddress = null }, onConnected = {
+            quickAddress = null
+            onConnected()
+        })
     }
 
     wizard?.let { session ->
@@ -373,8 +338,9 @@ private fun RemoteHostSettingsContent(
             title = { Text("切换到远程连接？") },
             text = {
                 Text(
+                    (if (model.remote.sshConnected) "切换成功会断开当前电脑，运行中的任务可能中断。\n" else "") +
                     when {
-                        profile.config.sshOnly -> "将通过 SSH 连接“${profile.name}”，仅使用电脑上的外部 Agent。要使用手机上的 DSH，请先断开连接。"
+                        profile.config.sshOnly -> "连接「${profile.name}」后，可以打开电脑终端或选择助手。"
                         profile.config.installLatest -> "连接“${profile.name}”并复用托管 DSH。若未运行，将在电脑的用户目录准备最新版并启动。"
                         profile.config.managed -> "将在“${profile.name}”启动或复用托管 DSH。断开后服务继续运行，可在远程主机页手动停止。"
                         else -> "将切换到“${profile.name}”上的 DSH。本地运行时继续在后台运行，远程连接失败会自动回退本地。"
@@ -446,7 +412,7 @@ private fun LanDiscoveryCard(
                             access == DiscoveryAccess.DEGRADED -> "需要附近设备权限"
                             state.scanning -> "正在查找同一 Wi-Fi 下的电脑…"
                             state.hosts.isEmpty() -> "未发现电脑"
-                            else -> "已发现 ${state.hosts.size} 台 · 每 5 秒自动刷新"
+                            else -> "已发现 ${state.hosts.size} 台"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -463,7 +429,7 @@ private fun LanDiscoveryCard(
 
             when {
                 access == DiscoveryAccess.DEGRADED -> Text(LanDiscoveryCopy.PERMISSION_DENIED, style = MaterialTheme.typography.bodySmall)
-                state.hosts.isEmpty() -> TanukiDetails("如何在电脑上开启发现") { LanEmptyState() }
+                state.hosts.isEmpty() -> TanukiDetails("如何让电脑出现在这里？") { ComputerGuide() }
                 else -> state.hosts.forEach { host ->
                     LanHostRow(host = host, enabled = connectionEnabled, onClick = { onSelect(host) })
                 }
@@ -471,38 +437,6 @@ private fun LanDiscoveryCard(
 
             if (state.error.isNotBlank()) {
                 Text(state.error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-        }
-    }
-}
-
-@Composable
-private fun LanEmptyState() {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            LanDiscoveryCopy.EMPTY_DETAIL,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(Modifier.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                SelectionContainer(Modifier.weight(1f)) {
-                    Text(
-                        LanDiscoveryCopy.HOST_COMMAND,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                TextButton(onClick = {
-                    clipboard.setText(AnnotatedString(LanDiscoveryCopy.HOST_COMMAND))
-                    copied = true
-                }) { Text(if (copied) LanDiscoveryCopy.COPIED else LanDiscoveryCopy.COPY_COMMAND) }
             }
         }
     }
@@ -522,36 +456,12 @@ private fun LanHostRow(host: LanDiscoveredHost, enabled: Boolean, onClick: () ->
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(LanDiscoveryCopy.itemTitle(host), style = MaterialTheme.typography.titleSmall)
                 Text(
-                    LanDiscoveryCopy.itemSubtitle(host),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    if (host.connectable) "${host.address}:${host.sshPort}" else LanDiscoveryCopy.ADDRESS_PENDING,
+                    if (host.connectable) host.endpoint else LanDiscoveryCopy.ADDRESS_PENDING,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             TanukiIcon(TanukiGlyph.Chevron, modifier = Modifier.size(18.dp))
-        }
-    }
-}
-
-/** 扫码/粘贴与手动填写；与局域网列表并列，作为网络不支持发现时的稳定入口。 */
-@Composable
-private fun ConnectionActions(enabled: Boolean, onUseQr: () -> Unit, onPaste: () -> Unit, onUseManual: () -> Unit) {
-    val context = LocalContext.current
-    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            ActionRow("DSH Remote", "扫码配对电脑 · 无需公网 IP", enabled = enabled, glyph = TanukiGlyph.Desktop, onClick = {
-                context.startActivity(android.content.Intent(context, com.tanuki.relay.RelayActivity::class.java))
-            })
-            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow(LanDiscoveryCopy.USE_MANUAL, "SSH · 已有服务或自动托管", enabled = enabled, glyph = TanukiGlyph.Terminal, onClick = onUseManual)
-            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("扫码连接", "SSH 配对码", enabled = enabled, glyph = TanukiGlyph.Scan, onClick = onUseQr)
-            androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("粘贴配对链接", enabled = enabled, glyph = TanukiGlyph.Paste, onClick = onPaste)
         }
     }
 }
@@ -590,6 +500,8 @@ private fun SafetyNote() {
 @Composable
 private fun StatusCard(
     model: TanukiUiModel,
+    onOpen: () -> Unit,
+    onCancel: () -> Unit,
     onDisconnect: () -> Unit,
     onStopManaged: (Int) -> Unit,
     onEdit: () -> Unit,
@@ -599,6 +511,7 @@ private fun StatusCard(
     onRetry: () -> Unit
 ) {
     val status = model.remote
+    val available = !model.remoteBusy && model.remotePendingFingerprint == null
     val saved = model.remoteHost
     var confirmStop by remember(status.managedConnectionId) { mutableStateOf(false) }
     val managedId = status.managedConnectionId
@@ -624,7 +537,8 @@ private fun StatusCard(
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("当前主机状态", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text(if (status.sshConnected) status.host else "上次连接", style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f))
                 Text(
                     phaseLabel(status.phase),
                     style = MaterialTheme.typography.labelLarge,
@@ -632,17 +546,15 @@ private fun StatusCard(
                 )
             }
             if (status.sshConnected) {
-                RemoteFact("远程主机", status.host)
-                status.localPort?.let { RemoteFact("SSH 隧道", "127.0.0.1:$it") }
-                RemoteFact("主机密钥", status.fingerprint)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = onDisconnect, enabled = !model.remoteBusy) { Text("断开连接") }
-                    if (managedId != null) {
-                        TextButton(onClick = { confirmStop = true }, enabled = !model.remoteBusy) { Text("停止托管 DSH") }
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onOpen, enabled = available, modifier = Modifier.weight(1f)) { Text("进入电脑") }
+                    OutlinedButton(onClick = onDisconnect, enabled = available, modifier = Modifier.weight(1f)) { Text("断开连接") }
+                }
+                if (managedId != null) {
+                    TextButton(onClick = { confirmStop = true }, enabled = available) { Text("停止托管 DSH") }
                 }
             }
-            if (saved != null) {
+            if (saved != null && !status.sshConnected) {
                 if (saved.relay != null) {
                     RemoteFact("当前配置", "TLS 中继 · ${saved.relay.endpointLabel()}")
                 } else {
@@ -661,7 +573,11 @@ private fun StatusCard(
                     }
                 }
             }
-            if (model.remoteMessage.isNotBlank() && !(model.remoteBusy && model.remoteAttemptConfig?.installLatest == true)) {
+            if (model.remoteBusy && model.remoteCancellableId != null) {
+                TextButton(onClick = onCancel) { Text("取消连接") }
+            }
+            if (model.remoteMessage.isNotBlank() && !status.sshConnected && !model.remoteBusy &&
+                model.remoteFailure == null && model.remotePendingFingerprint == null && model.remoteError.isBlank()) {
                 Text(model.remoteMessage, style = MaterialTheme.typography.bodySmall)
             }
             if (model.remoteFailure != null) {
@@ -681,17 +597,22 @@ private fun StatusCard(
                 }
             }
 
-            if (saved != null) {
-                OutlinedButton(
-                    onClick = onConnectSaved,
-                    enabled = !model.remoteBusy && !status.sshConnected
-                ) { Text(if (saved.installLatest) "连接并准备最新版" else "连接当前配置") }
+            if (saved != null && available && !status.sshConnected && model.remoteAttemptConfig?.takeIf { model.remoteFailure != null } != saved) {
+                Button(onClick = onConnectSaved,modifier = Modifier.fillMaxWidth()) {
+                    Text(if (saved.installLatest) "连接并准备最新版" else "连接上次的电脑")
+                }
             }
-            if (status.sshConnected || status.phase == RemotePhase.CONNECTING) {
-                TextButton(onClick = { onEdit() }) { Text("查看/编辑当前配置") }
-            }
-            if (saved != null) {
-                TextButton(onClick = onForget, enabled = !model.remoteBusy) { Text("清除当前活动配置与主机密钥") }
+            if (saved != null || status.sshConnected) {
+                TanukiDetails("连接详情") {
+                    if (status.sshConnected) {
+                        status.localPort?.let { RemoteFact("SSH 隧道", "127.0.0.1:$it") }
+                        RemoteFact("主机密钥", status.fingerprint)
+                    }
+                    if (saved != null) {
+                        TextButton(onClick = onEdit, enabled = available) { Text("编辑配置") }
+                        TextButton(onClick = onForget, enabled = available) { Text("清除配置与主机密钥") }
+                    }
+                }
             }
         }
     }
@@ -750,8 +671,8 @@ private fun SavedProfilesCard(
 }
 
 @Composable
-private fun HostKeyConfirmationCard(fingerprint: String, host: String, c: TanukiUiCallbacks) {
-    var acknowledged by remember(fingerprint) { mutableStateOf(false) }
+internal fun HostKeyConfirmationCard(fingerprint: String, host: String, attemptId: Long?, c: TanukiUiCallbacks) {
+    var acknowledged by remember(attemptId, host, fingerprint) { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -759,22 +680,20 @@ private fun HostKeyConfirmationCard(fingerprint: String, host: String, c: Tanuki
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("首次连接：核对远程主机密钥", style = MaterialTheme.typography.titleSmall)
-            if (host.isNotBlank()) Text("远程主机：$host", style = MaterialTheme.typography.bodySmall)
+            Text("首次连接，请核对指纹", style = MaterialTheme.typography.titleSmall)
+            if (host.isNotBlank()) Text("电脑地址  $host", style = MaterialTheme.typography.bodySmall)
             SelectionContainer {
                 Text(fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
             }
-            Text(
-                "请在远程主机执行 ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub（ECDSA 用对应文件）并逐字核对。指纹不一致时不要信任。",
-                style = MaterialTheme.typography.bodySmall
-            )
+            HostKeyHelp()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = acknowledged, onCheckedChange = { acknowledged = it })
-                Text("我已通过独立渠道核对上述 SHA256 指纹", style = MaterialTheme.typography.bodySmall)
+                Text("已核对电脑上的指纹，完全一致", style = MaterialTheme.typography.bodySmall)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = c.confirmRemoteHostKey, enabled = acknowledged) { Text("核对无误，信任并继续") }
-                TextButton(onClick = c.cancelRemoteHostKey) { Text("取消") }
+                Button(onClick = { attemptId?.let(c.confirmRemoteAttempt) },
+                    enabled = acknowledged && attemptId != null) { Text("信任并连接") }
+                TextButton(onClick = { attemptId?.let(c.cancelRemoteAttempt) }) { Text("取消") }
             }
         }
     }
@@ -788,6 +707,7 @@ private class WizardSession(
 ) {
     val machine = RemoteHostWizard(initialConfig, initialName, profileId)
     val attempt = RemoteWizardAttemptGuard()
+    var receipt: Long? = null
 }
 
 @Composable
@@ -827,32 +747,33 @@ private fun RemoteWizardDialog(
     }
 
     // 只有本向导实际提交过的配置才可接收控制器事件；其他已保存连接的迟到结果全部忽略。
-    LaunchedEffect(session, model.remoteAttemptConfig, model.remotePendingFingerprint) {
+    LaunchedEffect(session, model.remoteAttemptReceipt, model.remotePendingFingerprint) {
         if (session.attempt.accepts(model.remoteAttemptConfig)) model.remotePendingFingerprint?.let(session.machine::onHostKeyRequired)
     }
-    LaunchedEffect(session, model.remoteAttemptConfig, model.remoteStage) {
+    LaunchedEffect(session, model.remoteAttemptReceipt, model.remoteStage) {
         if (session.attempt.accepts(model.remoteAttemptConfig)) model.remoteStage?.let(session.machine::onStage)
     }
-    LaunchedEffect(session, model.remoteAttemptConfig, model.remoteAttemptSucceeded) {
+    LaunchedEffect(session, model.remoteAttemptReceipt, model.remoteAttemptSucceeded) {
         if (session.attempt.accepts(model.remoteAttemptConfig) && model.remoteAttemptSucceeded) session.machine.onTestSucceeded(model.remoteLocalPort)
     }
-    LaunchedEffect(session, model.remoteAttemptConfig, model.remoteFailure) {
-        if (session.attempt.accepts(model.remoteAttemptConfig)) model.remoteFailure?.let(session.machine::onFailure)
-    }
-
-    // 每次进入配对链接步骤读一次剪贴板；读不到就保留粘贴框，不阻塞、不报错。
-    // 结果带回 visit，状态机会丢弃离开/返回后迟到的读取。
-    LaunchedEffect(state.step, state.method, state.clipboardVisit) {
-        if (state.step == RemoteWizardStep.HOST_ACCOUNT &&
-            state.method == RemoteConnectionMethod.PAIRING_LINK
-        ) {
-            session.machine.applyClipboardPairing(readPairingClipboard(context), state.clipboardVisit)
+    LaunchedEffect(session, model.remoteAttemptReceipt, model.remoteFailure, model.remoteBusy, model.remotePendingFingerprint) {
+        if (session.receipt != null && session.receipt == model.remoteAttemptReceipt) {
+            val failure = model.remoteFailure
+            if (failure != null) session.machine.onFailure(failure)
+            else if (!model.remoteBusy && !model.remoteAttemptSucceeded && model.remotePendingFingerprint == null &&
+                session.machine.state.value.busy) {
+                session.machine.onFailure(com.tanuki.runtime.RemoteConnectionErrors.validation("本次连接已结束，请重新测试"))
+            }
         }
     }
 
     fun dismiss() {
-        if (state.busy) return
-        if (session.attempt.accepts(currentModel.remoteAttemptConfig) && currentModel.remotePendingFingerprint != null) c.cancelRemoteHostKey()
+        if (state.busy) {
+            val id = currentModel.remoteCancellableId ?: return
+            if (!session.attempt.accepts(currentModel.remoteAttemptConfig) || !c.cancelRemoteAttempt(id)) return
+        } else if (session.attempt.accepts(currentModel.remoteAttemptConfig) && currentModel.remotePendingFingerprint != null) {
+            if (!c.cancelRemoteAttempt(model.remoteCancellableId ?: return)) return
+        }
         onDismiss()
     }
 
@@ -873,7 +794,8 @@ private fun RemoteWizardDialog(
                 com.tanuki.runtime.RemoteConnectionErrors.validation("连接配置不完整，请返回上一步检查主机、账号和认证信息")
             )
         } else if (!session.attempt.submit(config, currentModel.remoteBusy, currentModel.remotePendingFingerprint) {
-                c.testRemoteHost(it, state.editingProfileId)
+                session.receipt = c.testRemoteHost(it, state.editingProfileId)
+                session.receipt != null
             }) {
             // 防御迟到点击：控制器拒绝并发尝试时，不能让向导停在等待别人的结果的状态。
             session.machine.onFailure(com.tanuki.runtime.RemoteConnectionErrors.validation("当前另有连接正在进行，请完成后重新测试"))
@@ -903,7 +825,9 @@ private fun RemoteWizardDialog(
     fun goBack() {
         session.machine.cancelPrivateKeyRead()
         keyLoading = false
-        if (session.machine.state.value.step == RemoteWizardStep.FINGERPRINT && session.attempt.accepts(currentModel.remoteAttemptConfig)) c.cancelRemoteHostKey()
+        if (session.machine.state.value.step == RemoteWizardStep.FINGERPRINT && session.attempt.accepts(currentModel.remoteAttemptConfig)) {
+            if (!c.cancelRemoteAttempt(model.remoteCancellableId ?: return)) return
+        }
         session.machine.back()
     }
 
@@ -921,7 +845,8 @@ private fun RemoteWizardDialog(
 
     Dialog(
         onDismissRequest = { dismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false,
+            securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn)
     ) {
         Surface(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
@@ -943,7 +868,9 @@ private fun RemoteWizardDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    TextButton(onClick = { dismiss() }, enabled = !state.busy) { Text("关闭") }
+                    TextButton(onClick = { dismiss() }, enabled = !state.busy || (ownsAttempt && model.remoteCancellableId != null)) {
+                        Text(if (state.busy && model.remoteCancellableId != null) "取消连接" else "关闭")
+                    }
                 }
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
@@ -1046,9 +973,12 @@ private fun RemoteWizardDialog(
                             TextButton(onClick = ::goBack) { Text("返回修改") }
                             Button(
                                 onClick = {
-                                    if (ownsAttempt && session.machine.confirmFingerprint()) c.confirmRemoteHostKey()
+                                    val id = model.remoteCancellableId
+                                    if (ownsAttempt && id != null && state.canConfirmFingerprint && c.confirmRemoteAttempt(id)) {
+                                        session.machine.confirmFingerprint()
+                                    }
                                 },
-                                enabled = ownsAttempt && state.canConfirmFingerprint,
+                                enabled = ownsAttempt && model.remoteCancellableId != null && state.canConfirmFingerprint,
                                 modifier = Modifier.weight(1f)
                             ) { Text("核对无误，继续测试") }
                         }
@@ -1143,7 +1073,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
     val preview = state.pairingPreview
     Text(
         if (pairing) {
-            "手机已尝试从剪贴板读取配对链接；识别成功会自动填入并算好 6 位码，你只需确认。链接包含一次性密钥，不要截图或转发。"
+            "在电脑上复制一次性配对链接，并核对两端显示的 6 位码。请勿转发链接。"
         } else {
             "填写远程主机的地址和登录账号。端口不确定时先保留默认值。"
         },
@@ -1161,6 +1091,10 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
             supportingText = state.fieldErrors[RemoteWizardField.RELAY_LINK]?.let { message -> { Text(message) } },
             modifier = Modifier.fillMaxWidth()
         )
+        val context = LocalContext.current
+        TextButton(onClick = {
+            session.machine.applyClipboardPairing(readPairingClipboard(context), state.clipboardVisit)
+        }) { Text("从剪贴板粘贴") }
         if (state.clipboardMessage.isNotBlank()) {
             Text(
                 state.clipboardMessage,
@@ -1557,7 +1491,7 @@ private fun StepAuthentication(
             modifier = Modifier.fillMaxWidth()
         )
         Text(
-            "私钥留在手机本地，不会上传；当前支持 RSA/ECDSA 私钥，Ed25519 暂不支持。带口令的私钥必须填写口令。",
+            "私钥只在手机上用于登录。加密私钥需填写口令。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1592,17 +1526,14 @@ private fun StepFingerprint(session: WizardSession, state: com.tanuki.runtime.Re
             }
         }
     }
-    Text(
-        "在远程主机执行：ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub（ECDSA 用 ssh_host_ecdsa_key.pub），逐字核对上面的 SHA256。",
-        style = MaterialTheme.typography.bodySmall
-    )
+    HostKeyHelp()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(
             checked = state.hostKeyAcknowledged,
             onCheckedChange = { session.machine.acknowledgeHostKey(it) }
         )
         Text(
-            "我已通过独立渠道核对上述 SHA256 指纹，确认信任此主机",
+            "已核对电脑上的指纹，完全一致，确认信任此主机",
             style = MaterialTheme.typography.bodySmall
         )
     }
@@ -1942,14 +1873,14 @@ private fun readPairingClipboard(context: Context): String? = runCatching {
     if (clip == null || clip.itemCount == 0) {
         null
     } else {
-        clip.getItemAt(0).coerceToText(context)?.toString()
+        clip.getItemAt(0).text?.takeIf { it.length <= 16 * 1024 }?.toString()
     }
 }.getOrNull()
 
-private data class PickedPrivateKey(val name: String, val text: String)
+internal class PickedPrivateKey(val name: String, val text: String)
 
 /** 私钥文件读取上限与配置校验一致，避免把超大文件读进内存。 */
-private fun readPrivateKey(context: Context, uri: Uri): PickedPrivateKey {
+internal fun readPrivateKey(context: Context, uri: Uri): PickedPrivateKey {
     val name = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null

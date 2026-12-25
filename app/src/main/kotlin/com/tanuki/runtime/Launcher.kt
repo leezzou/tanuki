@@ -65,6 +65,7 @@ data class CommandResult(val exitCode: Int, val stdout: String, val stderr: Stri
 class Child(val process: java.lang.Process, private val log: EventLog, val label: String, val launchMode: EngineLaunchMode? = EngineLaunchMode.PROOT) {
     internal var backendId = launchMode?.name.orEmpty()
     private var onRootDenied: (() -> Unit)? = null
+    internal var beforeForcedStop: (() -> Unit)? = null
     @Volatile private var guest: Pair<Int, Long>? = null
 
     /** 仅限特权启动器的第二行。得到的 PID 只用于统计，停止流程始终验证宿主进程组。 */
@@ -86,6 +87,9 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
         File("/proc/$id/stat").readText().substringAfterLast(") ").split(' ')[19]
     }.getOrNull()
     private val protocol = SupervisorProtocol(AndroidProcess.myPid(), AndroidProcess.myUid())
+    @Synchronized internal fun onProbeTimeout() {
+        if (protocol.abandonPendingRequest()) onRootDenied?.invoke()
+    }
     @Synchronized fun observe(line: String) {
         when (val frame = protocol.accept(line)) {
             is SupervisorFrame.Owner -> {
@@ -105,7 +109,7 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
     suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) {
         stopping = true
         val id = pid.get()
-        // A live Java Process plus matching Linux start time protects against PID reuse.
+        // 子进程存活且启动时间一致时，才可以向已核实的进程发信号。
         val owned = process.isAlive && id > 1 && startTime != null && birth(id) == startTime
         var signalError:android.system.ErrnoException?=null
         fun signal(target:Int,value:Int) {
@@ -118,7 +122,7 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
             File("/proc/$candidate/stat").readText().substringAfterLast(") ").split(' ')
         }.getOrNull()
         fun parent(candidate:Int):Int?=stat(candidate)?.getOrNull(1)?.toIntOrNull()
-        // Retain member birth times so escalation remains safe if the leader exits first.
+        // 即便组长先退出，升级信号前仍须核对原组成员启动时间。
         val members=buildMap<Int,String> {
             if(owned) {
                 startTime?.let { put(id,it) }
@@ -132,15 +136,21 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
         fun groupAlive():Boolean=members.any { (member,born) ->
             stat(member)?.let { it.getOrNull(19)==born && it.getOrNull(2)?.toIntOrNull()==id && it.firstOrNull()!="Z" }==true
         }
-        if (owned) {
-            // Some Android kernels omit task/children; scan visible processes as fallback.
+        if (owned && launchMode != null) {
+            // 普通环境由监护者收养并回收脱离进程组的后代。勿先杀组长或随机选一个后台任务。
+            signal(id, 15)
+        } else if (owned) {
+            // 特权客户端有独立的回收协议。部分内核省略 children，回退到已核实的成员。
             val guest = runCatching { File("/proc/$id/task/$id/children").readText().trim().split(' ').firstOrNull()?.toIntOrNull() }.getOrNull()
                 ?: members.keys.firstOrNull { it!=id && parent(it)==id }
             if (guest != null && guest > 1 && parent(guest)==id) signal(guest,15)
             withTimeoutOrNull(3000) { while (process.isAlive) delay(50) }
             if (groupAlive()) signal(-id,15)
         } else if (process.isAlive) process.destroy()
-        withTimeoutOrNull(1000) { while (process.isAlive || groupAlive()) delay(50) }
+        // 普通监护者需要 1150 毫秒完成清理或持久化未确认标记，额外留出调度与刷盘时间。
+        val grace = if (launchMode != null) 2500L else 1000L
+        withTimeoutOrNull(grace) { while (process.isAlive || groupAlive()) delay(50) }
+        if (launchMode != null && process.isAlive) checkNotNull(beforeForcedStop).invoke()
         if(groupAlive())signal(-id,9)
         if (process.isAlive) {
             if (id > 1 && startTime != null && birth(id) == startTime) signal(id,9)
@@ -352,6 +362,11 @@ class Launcher(private val manager: RuntimeManager) {
                 put("PROOT_TMP_DIR", paths.prootTmp.absolutePath)
                 put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
             }
+            // 仅交给 APK 自带监护者，启动客体前原生层会移除该变量。
+            if (loader !is PrivilegedBackend) {
+                put("DOUYA_GUEST_LEASE", RuntimeLock.path(paths.root.absolutePath).absolutePath)
+                put("DOUYA_GUEST_BOOT", backends.bootCount.toString())
+            }
         }
         val grant = if (loader is PrivilegedBackend) {
             check(backends.rootAccess.allowed) { "Root 授权已失效" }
@@ -455,6 +470,10 @@ class Launcher(private val manager: RuntimeManager) {
         return try {
             val result = withCommandDeadline(12_000) { collect(probe) }
             result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"
+        } catch (timeout: CommandTimeoutException) {
+            // 12 秒自检可能先于原生授权窗口超时。此时取消客户端不会再产生 denied 帧。
+            probe.onProbeTimeout()
+            throw timeout
         } finally {
             if (probe.process.isAlive) {
                 try { probe.stop() }

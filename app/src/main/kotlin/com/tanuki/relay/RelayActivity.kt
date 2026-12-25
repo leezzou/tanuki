@@ -1,6 +1,8 @@
 package com.tanuki.relay
 
 import android.os.Bundle
+import android.content.Context
+import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -24,18 +26,29 @@ import kotlinx.coroutines.flow.first
 
 /** 独立的连接生命周期。只从本机加密存储选取已配对的设备，不接收外部 Intent 参数。 */
 class RelayActivity : ComponentActivity() {
+    companion object {
+        // 非导出页面仅接收本机记录标识。配对码、凭据、服务器和地址都不经过 Intent。
+        private const val LOCAL_ID = "pairedComputer"
+
+        internal fun open(context: Context, id: String) {
+            require(id.length in 1..128)
+            context.startActivity(Intent(context, RelayActivity::class.java).putExtra(LOCAL_ID, id))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val id = intent.getStringExtra(LOCAL_ID)
+        if (id == null || id.length !in 1..128 || savedInstanceState != null) {
+            // 进程被重建时不自动连接或重新启动电脑上的服务。
+            finish()
+            return
+        }
         setContent {
             TanukiTheme {
                 TanukiSystemBars(window, workbench = true)
-                var selected by remember { mutableStateOf<String?>(null) }
-                val id = selected
-                if (id == null) PairingPage(onBack = ::finish, onConnect = { selected = it })
-                else key(id) {
-                    BackHandler { selected = null }
-                    ConnectedDevice(id, onBack = { selected = null })
-                }
+                BackHandler { finish() }
+                ConnectedDevice(id, onBack = ::finish)
             }
         }
     }
@@ -50,6 +63,25 @@ class RelayActivity : ComponentActivity() {
         LaunchedEffect(attempt) {
             problem = null
             progress = "正在核对电脑身份"
+            if (id.startsWith("desktop:")) {
+                try {
+                    DesktopHosts(applicationContext).connect(id).use { connection ->
+                        progress = "正在打开电脑上的 DSH"
+                        val gateway = connection.openChat()
+                        ready = connection.name to gateway
+                        problem = connection.disconnected()
+                    }
+                } catch (_: TimeoutCancellationException) {
+                    problem = "连接超时，请检查同一 Wi-Fi 下的电脑是否在线"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: PairProblem) {
+                    problem = e.message
+                } catch (_: Exception) {
+                    problem = "未能连接电脑，请检查桌面端的配对状态"
+                } finally { ready = null }
+                return@LaunchedEffect
+            }
             val channel = RelayChannel()
             val invalidation = launch(start = CoroutineStart.UNDISPATCHED) {
                 PairedHosts.invalidations.first { it == id }
@@ -105,7 +137,7 @@ class RelayActivity : ComponentActivity() {
                     if (problem == null) CircularProgressIndicator()
                     Text(problem ?: progress, style = MaterialTheme.typography.titleMedium)
                     if (problem != null) Button(onClick = { attempt++ }) { Text("重新连接") }
-                    TextButton(onClick = onBack) { Text("返回我的电脑") }
+                    TextButton(onClick = onBack) { Text("返回电脑列表") }
                 }
             } else key(current.second) {
                 RemoteChat(current.first, current.second, onBack)

@@ -6,7 +6,6 @@ import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** 耗时为相同探测命令的实际结果。基础环境未就绪时只展示初步兼容性。 */
 internal data class BackendProbe(
@@ -14,12 +13,12 @@ internal data class BackendProbe(
     val available: Boolean,
     val elapsedMillis: Long?,
     val reason: String = "",
-    val privileged: Boolean = id in setOf("DROIDSPACES", "CHROOT")
+    val privileged: Boolean
 )
 
 internal fun medianProbe(samples: List<BackendProbe>): BackendProbe {
     val sample = samples.first()
-    require(samples.all { it.id == sample.id })
+    require(samples.all { it.id == sample.id && it.privileged == sample.privileged })
     samples.firstOrNull { !it.available }?.let { return it }
     val times = samples.mapNotNull { it.elapsedMillis }.sorted()
     return sample.copy(elapsedMillis = times.getOrNull(times.size / 2))
@@ -53,15 +52,28 @@ internal class FilesystemLeases(
     @Synchronized
     fun count(root: String): Int = live[root]?.count ?: 0
 
+    /** 只有本次持有者可借原来的文件描述符记账。归还租约后不能改动后来者的文件。 */
+    class Lease(private val guard: Closeable, private val release: () -> Unit) : Closeable {
+        private var closed = false
+        @Synchronized fun withGuard(action: (Closeable) -> Unit) {
+            if (!closed) action(guard)
+        }
+        @Synchronized override fun close() {
+            if (!closed) {
+                closed = true
+                release()
+            }
+        }
+    }
+
     @Synchronized
-    fun acquire(root: String, owner: String): Closeable {
+    fun acquire(root: String, owner: String): Lease {
         check(root !in changing) { "正在切换运行方式，请稍后重试" }
         val slot = live.getOrPut(root) { Holder(owner, 0, lock(root, owner)) }
         check(slot.owner == owner) { "当前文件系统已有其他运行方式占用，请先停止" }
         slot.count++
-        val released = AtomicBoolean()
-        return Closeable {
-            if (released.compareAndSet(false, true)) synchronized(this) {
+        return Lease(slot.guard) {
+            synchronized(this) {
                 check(live[root] === slot && slot.count > 0)
                 if (--slot.count == 0) {
                     live.remove(root)
@@ -71,11 +83,15 @@ internal class FilesystemLeases(
         }
     }
 
-    fun <T> transition(root: String, change: () -> T): T {
+    fun <T> transition(root: String, change: () -> T): T =
+        exclusive(root) { lock(root, null).use { change() } }
+
+    /** 锁状态核对也使用同一份进程内登记，避免在已有活动描述符时重复打开锁文件。 */
+    fun <T> exclusive(root: String, change: () -> T): T {
         synchronized(this) {
             check(root !in live && changing.add(root)) { "运行环境正在使用，请先关闭进程并等待文件操作结束" }
         }
-        return try { lock(root, null).use { change() } } finally { synchronized(this) { changing.remove(root) } }
+        return try { change() } finally { synchronized(this) { changing.remove(root) } }
     }
 }
 

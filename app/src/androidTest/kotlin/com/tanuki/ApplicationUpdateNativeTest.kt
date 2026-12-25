@@ -1,6 +1,5 @@
 package com.tanuki
 
-import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.test.platform.app.InstrumentationRegistry
@@ -13,20 +12,19 @@ import java.io.File
 /** 仅检查当前测试 APK 的公开身份，不请求网络、不启动安装或读取用户资料。 */
 class ApplicationUpdateNativeTest {
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as TanukiApp
-    private fun manager() = ApplicationUpdateManager(app)
-    private fun installed(manager: ApplicationUpdateManager): AppInstallIdentity = manager.javaClass.getDeclaredMethod("installedIdentity").apply { isAccessible = true }.invoke(manager) as AppInstallIdentity
     @Suppress("DEPRECATION")
-    private fun archive(manager: ApplicationUpdateManager): AppInstallIdentity {
+    private fun archive(): AppInstallIdentity {
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
         val info = app.packageManager.getPackageArchiveInfo(app.applicationInfo.sourceDir, flags)!!
-        return manager.javaClass.getDeclaredMethod("identity", PackageInfo::class.java).apply { isAccessible = true }.invoke(manager, info) as AppInstallIdentity
+        return identity(info)
     }
     @Test fun androidArchiveAndInstalledSignerMatchActualPublishedFields() {
-        val manager = manager()
-        val current = installed(manager)
-        val parsed = archive(manager)
+        val current = installedIdentity(app)
+        val parsed = archive()
         assertEquals(current, parsed)
-        assertEquals("com.tanuki.modern.workspacecheck", parsed.packageName)
+        // 检查实际安装的变体。验证包不能把自身冒充为可原地升级的发布版。
+        assertEquals(BuildConfig.APPLICATION_ID, parsed.packageName)
+        assertEquals(app.packageName, parsed.packageName)
         assertEquals(BuildConfig.VERSION_NAME, parsed.versionName)
         assertEquals(BuildConfig.VERSION_CODE.toLong(), parsed.versionCode)
         assertEquals(1, parsed.signers.size)

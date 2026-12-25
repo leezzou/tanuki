@@ -352,6 +352,15 @@ class _ConversationState extends State<Conversation> {
     final starting =
         chat.has('serviceStarting') && !chat.has('cli') && !chat.has('remote');
     final problem = starting ? '' : chat.text('error');
+    final contextMarker = chat.text('contextMarker');
+    final canRestart =
+        chat.effortMarker.isNotEmpty && contextMarker == chat.effortMarker;
+    void restart() {
+      if (contextMarker.isNotEmpty && contextMarker == chat.effortMarker) {
+        chat.action('recoverContext', {'marker': contextMarker});
+      }
+    }
+
     if (starting && rows.isEmpty && stream.isEmpty) {
       return const Center(child: _Sprout(size: 54));
     }
@@ -364,7 +373,11 @@ class _ConversationState extends State<Conversation> {
       final preparing = chat.has('busy') && !online && !ssh;
       final selectAgent = ssh || _chooseAgentFirst(chat);
       final setup =
-          !failed && needsSession && !chat.has('remote') && !_agentReady(chat);
+          !failed &&
+          needsSession &&
+          !ssh &&
+          !chat.has('remote') &&
+          !_agentReady(chat);
       if (!failed && !needsSession) {
         return LayoutBuilder(
           builder: (context, bounds) {
@@ -410,6 +423,8 @@ class _ConversationState extends State<Conversation> {
                           : '暂时无法载入对话'
                     : setup
                     ? '在哪里运行？'
+                    : needsSession && _hasSshTerminal(chat)
+                    ? '已连接 ${chat.text("host")}'
                     : needsSession && selectAgent && !ssh
                     ? '基础环境已就绪'
                     : needsSession
@@ -426,7 +441,7 @@ class _ConversationState extends State<Conversation> {
                     preparing ? '查看准备进度' : '准备本机环境',
                     preparing ? 'runtime' : 'start',
                   ),
-                  (Icons.dns_outlined, '远程主机', '连接电脑或服务器', 'hosts'),
+                  (Icons.dns_outlined, '连接电脑', '扫码或输入 SSH 地址', 'hosts'),
                 ])
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 380),
@@ -457,7 +472,13 @@ class _ConversationState extends State<Conversation> {
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                if (chat.canRecover)
+                if (canRestart)
+                  FilledButton.icon(
+                    onPressed: restart,
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('新建对话'),
+                  )
+                else if (chat.canRecover)
                   FilledButton.icon(
                     onPressed: chat.recoverPrompt,
                     icon: const Icon(Icons.undo_rounded),
@@ -501,6 +522,12 @@ class _ConversationState extends State<Conversation> {
                 Wrap(
                   alignment: WrapAlignment.center,
                   children: [
+                    if (_hasSshTerminal(chat))
+                      TextButton.icon(
+                        onPressed: () => widget.open('terminal'),
+                        icon: const Icon(Icons.terminal_rounded),
+                        label: const Text('电脑终端'),
+                      ),
                     if (!chat.has('relayOnly') && (!selectAgent || failed))
                       TextButton.icon(
                         onPressed: () => widget.open('agents'),
@@ -510,7 +537,7 @@ class _ConversationState extends State<Conversation> {
                     TextButton.icon(
                       onPressed: () => widget.open('hosts'),
                       icon: const Icon(Icons.dns_outlined),
-                      label: const Text('远程主机'),
+                      label: Text(ssh || chat.has('remote') ? '管理连接' : '连接电脑'),
                     ),
                   ],
                 ),
@@ -619,6 +646,8 @@ class _ConversationState extends State<Conversation> {
                         label: '查看权限',
                         onTap: _trustGemini,
                       )
+                    else if (canRestart)
+                      _Notice(message: problem, label: '新建对话', onTap: restart)
                     else if (problem.isNotEmpty)
                       _Notice(
                         message: problem,

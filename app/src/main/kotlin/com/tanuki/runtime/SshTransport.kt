@@ -5,13 +5,19 @@ import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
 import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.Properties
 import java.util.concurrent.atomic.AtomicReference
 
 data class HostKeyProbe(val fingerprint: String)
+
+internal class SshIdentityFailure : Exception("SSH 私钥无法解锁")
 
 /** 已保存的 known_hosts 指纹与本次主机公钥不一致。 */
 class RemoteHostKeyChangedException(val actualFingerprint: String) : Exception("远程主机密钥已变化")
@@ -25,6 +31,7 @@ interface SshTunnel {
     val managed: ManagedDshInstance? get() = null
     suspend fun openAgentSetup(request: AgentSetupRequest): AgentPipe = throw RemoteHostFailure("当前隧道不支持安装")
     suspend fun openAgent(program: List<String>): AgentPipe = throw RemoteHostFailure("当前隧道不支持远程 Agent")
+    suspend fun openPty(cols: Int, rows: Int): SshPty = throw RemoteHostFailure("当前连接不支持 SSH 终端")
     suspend fun checkManagedPrerequisites(): Unit = throw ManagedDshProtocol.failure("")
     suspend fun stopManaged(): Unit = throw RemoteHostFailure("当前连接没有托管 DSH")
     fun isAlive(): Boolean
@@ -78,6 +85,12 @@ class JschSshTransport(
     /** 中继模式把 JSch 的 TCP 目标换成 127.0.0.1 的桥端口；主机密钥仍由指纹仓库校验。 */
     private val dialTarget: ((RemoteHostConfig) -> SshDialTarget)? = null
 ) : StagedSshTransport {
+    internal companion object {
+        // 保持已配对主机的 RSA-SHA2 和 ECDSA 顺序。Android 由 JSch 的 Bouncy Castle 实现处理 Ed25519。
+        const val hostKeyAlgorithms =
+            "rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,ssh-ed25519"
+    }
+
     /** 返回一个只替换 TCP 拨号目标的副本，供中继桥复用同一套 JSch 认证/转发逻辑。 */
     fun dialing(host: String, port: Int): JschSshTransport =
         JschSshTransport(timeoutMs, script) { SshDialTarget(host, port) }
@@ -89,23 +102,20 @@ class JschSshTransport(
         onStage: (RemoteConnectionStage) -> Unit
     ): HostKeyProbe = withContext(Dispatchers.IO) {
         onStage(RemoteConnectionStage.TCP)
-        val session = newSession(JSch(), config)
+        val session = newSession(JSch(), config, onStage)
         val observed = AtomicReference<String>()
-        session.hostKeyRepository = recordingRepository(observed) {
-            // 只有完成密钥交换并拿到主机公钥，才把 SSH 握手标记为完成。
-            onStage(RemoteConnectionStage.SSH_HANDSHAKE)
-        }
+        session.hostKeyRepository = recordingRepository(observed)
         try {
             // 未确认主机时 StrictHostKeyChecking=yes 会在认证前拒绝连接。
             session.connect(timeoutMs)
-        } catch (error: Throwable) {
-            // 预期失败；只要拿到了主机公钥就交给用户确认，不在这里发送凭据。
-            if (error is VirtualMachineError) throw error
+        } catch (error: JSchException) {
+            // 仅忽略发现未受信任的公钥后的预期拒绝。早于公钥的 DNS、网络和协商错误必须保留。
+            if (observed.get() == null) throw error
         } finally {
             runCatching { session.disconnect() }
         }
         val fingerprint = observed.get()
-            ?: throw RemoteHostFailure("无法完成 SSH 主机密钥交换；请确认主机可达，当前切片支持 RSA/ECDSA 主机密钥")
+            ?: throw RemoteHostFailure("无法完成 SSH 主机密钥交换")
         HostKeyProbe(fingerprint)
     }
 
@@ -121,28 +131,34 @@ class JschSshTransport(
     ): SshTunnel = withContext(Dispatchers.IO) {
         onStage(RemoteConnectionStage.TCP)
         val jsch = JSch()
-        val session = newSession(jsch, config)
+        val session = newSession(jsch, config, onStage)
         val repository = checkingRepository(expectedFingerprint) {
-            onStage(RemoteConnectionStage.SSH_HANDSHAKE)
             onStage(RemoteConnectionStage.AUTHENTICATION)
         }
         session.hostKeyRepository = repository
         try {
             // 私钥解析也可能在连接前失败；与 connect 共用清理路径，避免残留会话。
             if (config.auth == RemoteAuthType.PRIVATE_KEY) {
-                val passphrase = config.passphrase.ifBlank { null }?.toByteArray(Charsets.UTF_8)
-                jsch.addIdentity(
-                    "tanuki-remote",
-                    config.privateKey.toByteArray(Charsets.UTF_8),
-                    null,
-                    passphrase
-                )
+                val passphrase = config.passphrase.ifEmpty { null }?.toByteArray(Charsets.UTF_8)
+                val key = config.privateKey.toByteArray(Charsets.UTF_8)
+                try {
+                    jsch.addIdentity("tanuki-remote", key, null, passphrase)
+                    // JSch 对缺口令或错误口令的密钥也可能正常返回，不能等到服务端拒绝才提示。
+                    if (jsch.identityRepository.identities.none { !it.isEncrypted }) throw SshIdentityFailure()
+                } catch (_: JSchException) {
+                    throw SshIdentityFailure()
+                } finally {
+                    key.fill(0)
+                    passphrase?.fill(0)
+                }
             } else {
                 session.setPassword(config.password.toByteArray(Charsets.UTF_8))
             }
             session.connect(timeoutMs)
             if (config.sshOnly) return@withContext JschTunnel(session, 0, script?.let(::ManagedRemote), null)
             val supervisor = if (config.managed) ManagedRemote(script ?: throw ManagedDshProtocol.failure("")) else null
+            // 指令交给远端前先关闭取消窗口，避免误以为能撤销已开始的安装或启动。
+            if (supervisor != null && !config.installLatest) onStage(RemoteConnectionStage.MANAGED_START)
             val managed = supervisor?.start(session, config.installLatest, onStage)
             onStage(RemoteConnectionStage.PORT_FORWARD)
             val localPort = session.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", managed?.remotePort ?: config.remoteDshPort)
@@ -157,12 +173,36 @@ class JschSshTransport(
         }
     }
 
-    private fun newSession(jsch: JSch, config: RemoteHostConfig): Session {
+    private suspend fun newSession(
+        jsch: JSch,
+        config: RemoteHostConfig,
+        onStage: (RemoteConnectionStage) -> Unit
+    ): Session {
         val target = dialTarget?.invoke(config) ?: run {
             val host = config.normalizedHost() ?: throw RemoteHostFailure("远程主机格式无效")
             SshDialTarget(host, config.sshPort)
         }
+        val dial = currentCoroutineContext()[SshPendingDial]
         val session = jsch.getSession(config.user, target.host, target.port)
+        // TCP 接通后立即进入握手阶段。没有收到 SSH 标识时，也能与端口拒连分开提示。
+        session.setSocketFactory(object : SocketFactory {
+            override fun createSocket(host: String, port: Int): Socket {
+                val socket = Socket()
+                try {
+                    dial?.register(socket)
+                    val address = InetSocketAddress(host, port)
+                    dial?.ensureOpen()
+                    socket.connect(address, timeoutMs)
+                    onStage(RemoteConnectionStage.SSH_HANDSHAKE)
+                    return socket
+                } catch (error: Throwable) {
+                    runCatching { socket.close() }
+                    throw error
+                }
+            }
+            override fun getInputStream(socket: Socket) = socket.getInputStream()
+            override fun getOutputStream(socket: Socket) = socket.getOutputStream()
+        })
         session.setConfig(
             Properties().apply {
                 setProperty("StrictHostKeyChecking", "yes")
@@ -170,12 +210,7 @@ class JschSshTransport(
                     "PreferredAuthentications",
                     if (config.auth == RemoteAuthType.PRIVATE_KEY) "publickey" else "password,keyboard-interactive"
                 )
-                // Android 没有 Java 15+ 的 Ed25519 JCE 实现；本切片明确只支持 RSA/ECDSA，
-                // 避免协商到无法验证的主机密钥算法。Ed25519 需要额外 BouncyCastle，后续切片处理。
-                setProperty(
-                    "server_host_key",
-                    "rsa-sha2-512,rsa-sha2-256,ssh-rsa,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521"
-                )
+                setProperty("server_host_key", hostKeyAlgorithms)
             }
         )
         session.setTimeout(timeoutMs)
@@ -185,13 +220,11 @@ class JschSshTransport(
     }
 
     private fun recordingRepository(
-        observed: AtomicReference<String>,
-        onHostKey: () -> Unit
+        observed: AtomicReference<String>
     ): HostKeyRepository =
         object : HostKeyRepository {
             override fun check(host: String, key: ByteArray): Int {
                 observed.compareAndSet(null, HostKeyFingerprint.of(key))
-                if (observed.get() != null) onHostKey()
                 return HostKeyRepository.NOT_INCLUDED
             }
 
@@ -249,6 +282,11 @@ private class JschTunnel(
     override suspend fun openAgent(program: List<String>): AgentPipe {
         check(isAlive())
         return session.openRemoteAgent(program)
+    }
+
+    override suspend fun openPty(cols: Int, rows: Int): SshPty {
+        check(isAlive() && localPort == 0)
+        return session.openSshPty(cols, rows)
     }
 
     override suspend fun checkManagedPrerequisites() {

@@ -19,7 +19,8 @@ internal class RemoteWizardAttemptGuard {
         return true
     }
 
-    fun accepts(config: RemoteHostConfig?): Boolean = config != null && config == submittedConfig
+    // 同一目标重试时字段值可能完全一致，只有本次传给控制器的对象能领取确认或取消动作。
+    fun accepts(config: RemoteHostConfig?): Boolean = config != null && config === submittedConfig
 
     companion object {
         fun canOpen(remoteBusy: Boolean, pendingFingerprint: String?): Boolean = !remoteBusy && pendingFingerprint == null
@@ -137,12 +138,13 @@ data class RemoteHostDraft(
             sshPort = config.sshPort.toString(),
             user = config.user,
             auth = config.auth,
-            password = config.password,
-            privateKey = config.privateKey,
-            privateKeyFileName = if (config.privateKey.isBlank()) "" else "已保存的私钥（不显示内容）",
-            passphrase = config.passphrase,
+            password = if (config.auth == RemoteAuthType.PASSWORD) config.password else "",
+            privateKey = if (config.auth == RemoteAuthType.PRIVATE_KEY) config.privateKey else "",
+            privateKeyFileName = if (config.auth == RemoteAuthType.PRIVATE_KEY && config.privateKey.isNotBlank())
+                "已保存的私钥（不显示内容）" else "",
+            passphrase = if (config.auth == RemoteAuthType.PRIVATE_KEY) config.passphrase else "",
             remoteDshPort = config.remoteDshPort.toString(),
-            token = config.token,
+            token = if (config.sshOnly || config.managed) "" else config.token,
             managed = config.managed,
             sshOnly = config.sshOnly,
             installLatest = config.installLatest,
@@ -152,7 +154,7 @@ data class RemoteHostDraft(
     }
 }
 
-/** 打开配对链接步骤时自动读取剪贴板的结果；UI 只按它显示一行说明。 */
+/** 用户点击粘贴后的处理结果。 */
 enum class PairingClipboardStatus {
     /** 还没读取过剪贴板。 */
     IDLE,
@@ -259,7 +261,7 @@ data class RemoteWizardState(
     val pairingAcknowledged: Boolean = false,
     val clipboardStatus: PairingClipboardStatus = PairingClipboardStatus.IDLE,
     val clipboardMessage: String = "",
-    /** 每次进入配对链接步骤加一；UI 用它触发一次剪贴板读取，并丢弃迟到结果。 */
+    /** 每次进入配对链接步骤加一，用来丢弃迟到的粘贴结果。 */
     val clipboardVisit: Int = 0,
     /** 剪贴板里有新链接但用户已手动编辑时暂存，等用户显式选择是否替换。 */
     val pendingClipboardLink: String = "",
@@ -347,7 +349,7 @@ object RemoteWizardValidation {
             return "私钥文件过大（上限 ${RemoteHostConfig.MAX_PRIVATE_KEY_BYTES / 1024} KiB）；请选择正确的私钥文件"
         }
         if (!text.contains("-----BEGIN ") || !text.contains("PRIVATE KEY-----") || !text.contains("-----END ")) {
-            return "私钥格式无法识别；请选择 OpenSSH 或 PEM 私钥文件（当前支持 RSA/ECDSA）"
+            return "私钥格式无法识别；请选择 OpenSSH 或 PEM 私钥文件"
         }
         return null
     }
@@ -482,16 +484,52 @@ class RemoteHostWizard(
     /** 私钥读取请求版本；步骤/认证/导航变化或新读取都会让旧回调失效。 */
     private var keyReadRequest = 0
 
+    /** 所有编辑入口共用同一套凭据归属检查。中继的 host 只是展示名，真正的目标由配对链接确定。 */
+    private fun RemoteWizardState.edited(
+        next: RemoteHostDraft, nextMethod: RemoteConnectionMethod? = method, pickedName: String? = null
+    ): RemoteWizardState {
+        val old = draft
+        val hostChanged = nextMethod != RemoteConnectionMethod.PAIRING_LINK &&
+            !old.host.trim().equals(next.host.trim(), ignoreCase = true)
+        val targetChanged = method != nextMethod || hostChanged || old.sshPort.trim() != next.sshPort.trim() ||
+            old.user.trim() != next.user.trim() || old.relayUri.trim() != next.relayUri.trim()
+        val authChanged = targetChanged || old.auth != next.auth
+        val serviceChanged = targetChanged || old.remoteDshPort.trim() != next.remoteDshPort.trim() ||
+            old.managed != next.managed || old.sshOnly != next.sshOnly
+        val keyChanged = old.privateKey != next.privateKey
+        if (authChanged || keyChanged || pickedName != null) keyReadRequest++
+
+        // 新建草稿可一次填写目标与新凭据。任何沿用旧值的字段都不能越过所属的主机、账号或服务。
+        fun keep(value: String, previous: String, changed: Boolean) =
+            if (changed && value == previous) "" else value
+        val keyAuth = next.auth == RemoteAuthType.PRIVATE_KEY
+        val clean = next.copy(
+            installLatest = next.managed && !next.sshOnly && !targetChanged && next.installLatest,
+            password = if (keyAuth) "" else keep(next.password, old.password, authChanged),
+            privateKey = if (keyAuth) keep(next.privateKey, old.privateKey, authChanged) else "",
+            privateKeyFileName = if (!keyAuth) "" else pickedName ?:
+                keep(next.privateKeyFileName, old.privateKeyFileName, authChanged || keyChanged),
+            passphrase = if (keyAuth) keep(next.passphrase, old.passphrase, authChanged || keyChanged) else "",
+            token = if (next.sshOnly || next.managed) "" else keep(next.token, old.token, serviceChanged)
+        )
+        return copy(
+            method = nextMethod, draft = clean, fieldErrors = emptyMap(), tested = false, failure = null,
+            stage = null, completedStages = emptySet(), localPort = null, pairingAcknowledged = false,
+            hostKeyAcknowledged = false, hostKeyFingerprint = null
+        )
+    }
+
+    private fun RemoteWizardState.relayEdited(uri: String, code: String) =
+        edited(draft.copy(relayUri = uri, pairingCode = code))
+
     fun selectMethod(method: RemoteConnectionMethod) {
         _state.update {
             if (it.method == method) {
                 it.copy(fieldErrors = it.fieldErrors - RemoteWizardField.METHOD)
             } else {
-                it.copy(
-                    method = method,
-                    draft = it.draft.copy(installLatest = false),
-                    fieldErrors = it.fieldErrors - RemoteWizardField.METHOD,
-                    pairingAcknowledged = false
+                it.edited(it.draft.copy(relayUri = "", pairingCode = ""), method).copy(
+                    pendingClipboardLink = "", autoFilledLink = null,
+                    clipboardStatus = PairingClipboardStatus.IDLE, clipboardMessage = ""
                 )
             }
         }
@@ -523,19 +561,7 @@ class RemoteHostWizard(
     }
 
     fun updateDraft(transform: (RemoteHostDraft) -> RemoteHostDraft) {
-        _state.update {
-            it.copy(
-                // 安装选择只对当前目标和 SSH 用户有效。切换目标后必须重新选择。
-                draft = transform(it.draft).let { next ->
-                    val old = it.draft
-                    if (next.managed && !next.sshOnly && next.host == old.host && next.user == old.user &&
-                        next.sshPort == old.sshPort && next.relayUri == old.relayUri
-                    ) next else next.copy(installLatest = false)
-                },
-                fieldErrors = emptyMap(),
-                pairingAcknowledged = false
-            )
-        }
+        _state.update { it.edited(transform(it.draft)) }
     }
 
     /**
@@ -547,12 +573,7 @@ class RemoteHostWizard(
     fun updateRelayLink(value: String) {
         val parsed = RemoteRelayPairing.parse(value).getOrNull()
         _state.update { current ->
-            current.copy(
-                draft = current.draft.copy(
-                    installLatest = current.draft.installLatest && current.draft.relayUri == value,
-                    relayUri = value,
-                    pairingCode = parsed?.let(RemotePairingCode::of).orEmpty()
-                ),
+            current.relayEdited(value, parsed?.let(RemotePairingCode::of).orEmpty()).copy(
                 fieldErrors = current.fieldErrors -
                     RemoteWizardField.RELAY_LINK - RemoteWizardField.PAIRING_CODE,
                 pairingAcknowledged = false,
@@ -581,14 +602,17 @@ class RemoteHostWizard(
 
         val raw = text.orEmpty().trim()
         if (raw.isEmpty()) {
-            _state.update { it.copy(clipboardStatus = PairingClipboardStatus.EMPTY, clipboardMessage = "") }
+            _state.update {
+                it.copy(clipboardStatus = PairingClipboardStatus.EMPTY,
+                    clipboardMessage = "没有读到配对链接，请手动粘贴。", pendingClipboardLink = "")
+            }
             return false
         }
         if (!raw.startsWith(RemoteRelayPairing.URI_PREFIX)) {
             _state.update {
                 it.copy(
                     clipboardStatus = PairingClipboardStatus.NOT_A_LINK,
-                    clipboardMessage = "剪贴板内容不是配对链接，已保留下面的粘贴框；也可以手动粘贴。",
+                    clipboardMessage = "未识别配对链接，请重新复制或手动粘贴。",
                     pendingClipboardLink = ""
                 )
             }
@@ -612,8 +636,7 @@ class RemoteHostWizard(
                 return false
             }
             _state.update {
-                it.copy(
-                    draft = it.draft.copy(installLatest = false, relayUri = raw, pairingCode = ""),
+                it.relayEdited(raw, "").copy(
                     fieldErrors = it.fieldErrors + (
                         RemoteWizardField.RELAY_LINK to
                             "剪贴板里的配对链接无法解析：$reason；请重新复制电脑上的完整链接，或手动粘贴"
@@ -639,7 +662,7 @@ class RemoteHostWizard(
                         RemoteWizardField.RELAY_LINK - RemoteWizardField.PAIRING_CODE,
                     pairingAcknowledged = false,
                     clipboardStatus = PairingClipboardStatus.AUTO_FILLED,
-                    clipboardMessage = "剪贴板里的配对链接与当前内容一致，已确认 6 位码。",
+                    clipboardMessage = "链接与当前内容一致，请核对两端的 6 位码。",
                     pendingClipboardLink = "",
                     autoFilledLink = raw
                 )
@@ -659,12 +682,7 @@ class RemoteHostWizard(
         }
 
         _state.update {
-            it.copy(
-                draft = it.draft.copy(
-                    installLatest = false,
-                    relayUri = raw,
-                    pairingCode = RemotePairingCode.of(parsed)
-                ),
+            it.relayEdited(raw, RemotePairingCode.of(parsed)).copy(
                 fieldErrors = it.fieldErrors -
                     RemoteWizardField.RELAY_LINK - RemoteWizardField.PAIRING_CODE,
                 pairingAcknowledged = false,
@@ -681,12 +699,12 @@ class RemoteHostWizard(
     /** 用户确认改用剪贴板里暂存的链接；没有暂存内容时返回 false。 */
     fun usePendingClipboardLink(): Boolean {
         val current = _state.value
+        if (current.step != RemoteWizardStep.HOST_ACCOUNT || current.method != RemoteConnectionMethod.PAIRING_LINK) return false
         val pending = current.pendingClipboardLink
         if (pending.isBlank()) return false
         val parsed = RemoteRelayPairing.parse(pending).getOrNull() ?: return false
         _state.update {
-            it.copy(
-                draft = it.draft.copy(installLatest = false, relayUri = pending, pairingCode = RemotePairingCode.of(parsed)),
+            it.relayEdited(pending, RemotePairingCode.of(parsed)).copy(
                 fieldErrors = it.fieldErrors -
                     RemoteWizardField.RELAY_LINK - RemoteWizardField.PAIRING_CODE,
                 pairingAcknowledged = false,
@@ -713,13 +731,7 @@ class RemoteHostWizard(
     }
 
     fun setAuth(auth: RemoteAuthType) {
-        if (_state.value.draft.auth != auth) keyReadRequest++
-        _state.update {
-            it.copy(
-                draft = it.draft.copy(auth = auth),
-                fieldErrors = it.fieldErrors - RemoteWizardField.PASSWORD - RemoteWizardField.PRIVATE_KEY
-            )
-        }
+        if (_state.value.draft.auth != auth) updateDraft { it.copy(auth = auth) }
     }
 
     /** 开始一次异步私钥读取；返回的版本号必须原样交回 [applyPrivateKeyRead]。 */
@@ -739,15 +751,9 @@ class RemoteHostWizard(
         if (request != keyReadRequest) return false
         if (current.step != RemoteWizardStep.AUTHENTICATION) return false
         if (current.draft.auth != RemoteAuthType.PRIVATE_KEY) return false
-        _state.update {
-            it.copy(
-                draft = it.draft.copy(privateKey = privateKey, privateKeyFileName = fileName),
-                fieldErrors = emptyMap(),
-                tested = false,
-                failure = null
-            )
-        }
-        return true
+        return _state.compareAndSet(current, current.edited(
+            current.draft.copy(privateKey = privateKey), pickedName = fileName
+        ))
     }
 
     /** 用户放弃/切换读取时让回调失效。 */
@@ -850,7 +856,7 @@ class RemoteHostWizard(
                 hostKeyFingerprint = if (previous == RemoteWizardStep.AUTHENTICATION) null else it.hostKeyFingerprint,
                 hostKeyAcknowledged = false,
                 pairingAcknowledged = if (previous == RemoteWizardStep.HOST_ACCOUNT) false else it.pairingAcknowledged,
-                // 回到链接步骤时重新读一次剪贴板；已编辑内容由 applyClipboardPairing 保护。
+                // 返回链接步骤后丢弃之前的粘贴结果。
                 clipboardVisit = if (previous == RemoteWizardStep.HOST_ACCOUNT &&
                     it.method == RemoteConnectionMethod.PAIRING_LINK
                 ) {
@@ -1019,9 +1025,9 @@ class RemoteHostWizard(
             sshPort = draft.sshPort.trim().toIntOrNull() ?: return null,
             user = draft.user.trim(),
             auth = draft.auth,
-            password = draft.password,
-            privateKey = draft.privateKey,
-            passphrase = draft.passphrase,
+            password = if (draft.auth == RemoteAuthType.PASSWORD) draft.password else "",
+            privateKey = if (draft.auth == RemoteAuthType.PRIVATE_KEY) draft.privateKey else "",
+            passphrase = if (draft.auth == RemoteAuthType.PRIVATE_KEY) draft.passphrase else "",
             managed = draft.managed,
             sshOnly = draft.sshOnly,
             installLatest = draft.installLatest,
@@ -1058,7 +1064,7 @@ class RemoteHostWizard(
                 draft = initialConfig?.let { RemoteHostDraft.from(it) } ?: RemoteHostDraft(),
                 name = initialName.ifBlank { initialConfig?.displayName().orEmpty() },
                 editingProfileId = initialProfileId,
-                // 编辑已有配对时也在进入链接步骤后读一次剪贴板；已有内容不会被覆盖。
+                // 编辑已有配对时同样分配粘贴请求所属的步骤编号。
                 clipboardVisit = if (method == RemoteConnectionMethod.PAIRING_LINK) 1 else 0
             )
         }

@@ -33,9 +33,69 @@ class ParallelBridgeTest {
             thread.receive(events.receive(), rounds) { }
         }
 
+        fun exit() = bridge.close()
+
         override fun close() {
             bridge.close()
             input.close()
+        }
+    }
+
+    @Test fun abruptEofKeepsTheVisibleReplyWithoutSubmittingItAgain() = runBlocking {
+        withTimeout(8000) {
+            val thread = AgentThread(AgentProgram.CODEX).apply { connection = "first" }
+            val pipe = Pipe(thread)
+            val rounds = ParallelRounds({ true }, { null }, { _, _ -> fail("不可重发") }, {})
+            val worker = async(Dispatchers.IO) { runCatching { pipe.cli.run() }.exceptionOrNull() }
+            thread.job = worker
+            try {
+                assertEquals("init", pipe.commands.receive().getString("type"))
+                pipe.deliver("""{"type":"ready"}""", rounds)
+                thread.begin("合成任务")
+                pipe.cli.prompt("合成任务")
+                assertEquals("prompt", pipe.commands.receive().getString("type"))
+                pipe.deliver("""{"type":"tool","callId":"one","name":"读取页面","status":"completed"}""", rounds)
+                pipe.deliver("""{"type":"tool","callId":"two","name":"提议修改项目文件","status":"running"}""", rounds)
+                pipe.deliver("""{"type":"text","text":"已显示的回答片段🌱"}""", rounds)
+                thread.draft = "下一条草稿"
+                pipe.exit()
+                val failure = worker.await()
+                assertTrue(failure is CliSession.Failure)
+                assertTrue(thread.finishConnection(worker, failure?.message))
+                assertFalse(thread.live || thread.running)
+                assertEquals("下一条草稿", thread.draft)
+                assertEquals(0, thread.response)
+                assertTrue(thread.stream.isEmpty())
+                val last = thread.history.last()
+                assertEquals("已显示的回答片段🌱", last["text"])
+                assertEquals(true, last["partial"])
+                assertEquals(true, last["interrupted"])
+                assertTrue(runCatching { thread.history.retryPrompt(last["seq"] as Int) }.isFailure)
+                val steps = thread.history.mapNotNull { (it["steps"] as? List<*>)?.singleOrNull() as? Map<*, *> }
+                assertEquals(listOf("SUCCESS", "CANCELLED"), steps.map { it["status"] })
+                assertTrue(pipe.commands.tryReceive().isFailure)
+                // 显式重新连接时只传背景，不重发任务，不恢复临时工具或审批。
+                val next = Pipe(thread)
+                val config = JSONObject().put("history", AgentArchive.transcript(thread.history, 30000))
+                val resumed = launch(Dispatchers.IO) { runCatching { next.cli.run(config) } }
+                thread.job = resumed
+                try {
+                    val init = next.commands.receive()
+                    assertEquals("init", init.getString("type"))
+                    assertFalse(init.has("sessionId"))
+                    assertFalse(init.toString().contains("提议修改项目文件"))
+                    next.deliver("""{"type":"ready"}""", rounds)
+                    assertTrue(thread.live && !thread.running)
+                    assertTrue(next.commands.tryReceive().isFailure)
+                    assertEquals("下一条草稿", thread.draft)
+                } finally {
+                    next.cli.close()
+                    resumed.cancelAndJoin()
+                }
+            } finally {
+                pipe.cli.close()
+                worker.cancelAndJoin()
+            }
         }
     }
 

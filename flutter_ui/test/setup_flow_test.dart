@@ -103,7 +103,7 @@ void main() {
   });
   testWidgets('远程选项不进入本机安装，允许跳过引导', (tester) async {
     await show(tester, {});
-    await tester.tap(find.text('连接远程主机'));
+    await tester.tap(find.text('连接电脑'));
     expect(calls.single, 'hubRemote');
     await tester.tap(find.text('稍后设置'));
     expect(calls.last, 'hubSkip');

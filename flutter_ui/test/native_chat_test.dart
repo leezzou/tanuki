@@ -410,7 +410,7 @@ void main() {
     expect(find.text('选择 Agent'), findsOneWidget);
     await tester.tap(find.text('重试'));
     await tester.pump();
-    await tester.tap(find.text('远程主机'));
+    await tester.tap(find.text('连接电脑'));
     expect(calls, ['refresh', 'hosts']);
   });
 
@@ -418,7 +418,7 @@ void main() {
     final chat = await open(tester, {'id': '', 'online': false});
     expect(find.text('在哪里运行？'), findsOneWidget);
     await tester.tap(find.text('准备本机环境'));
-    await tester.tap(find.text('连接电脑或服务器'));
+    await tester.tap(find.text('连接电脑'));
     chat.apply({'busy': true});
     await tester.pump();
     await tester.tap(find.text('查看准备进度'));
@@ -448,6 +448,23 @@ void main() {
       expect(tester.takeException(), isNull);
     }
     expect(calls, ['files', 'openBrowser']);
+  });
+
+  testWidgets('已连接的电脑可直接打开终端或管理原连接', (tester) async {
+    await open(tester, {
+      'id': '',
+      'sshOnly': true,
+      'remote': true,
+      'online': false,
+      'host': '开发机',
+      'agentScope': 'connection-A',
+    });
+    expect(find.text('已连接 开发机'), findsOneWidget);
+    expect(find.text('电脑终端').hitTestable(), findsOneWidget);
+    expect(find.text('连接电脑'), findsNothing);
+    await tester.tap(find.text('管理连接').hitTestable());
+    await tester.pump();
+    expect(calls, ['hosts']);
   });
 
   testWidgets('仅 SSH 首次新建先收起抽屉，取消和选择 Agent 均回到聊天', (tester) async {
@@ -628,7 +645,7 @@ void main() {
       'Agent 团队',
       '语音通话',
       '手机协助',
-      '远程主机',
+      '连接电脑',
       '文件',
       '浏览器',
       '浏览器小窗',

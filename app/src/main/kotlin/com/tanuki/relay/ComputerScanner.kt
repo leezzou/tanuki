@@ -1,0 +1,228 @@
+package com.tanuki.relay
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.zxing.BarcodeFormat
+import com.journeyapps.barcodescanner.BarcodeView
+import com.journeyapps.barcodescanner.CameraPreview
+import com.journeyapps.barcodescanner.DefaultDecoderFactory
+import com.tanuki.runtime.RemoteWizardValidation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal sealed interface ComputerCode {
+    class Remote(val code: PairCode) : ComputerCode
+    class Desktop(val link: DesktopLink) : ComputerCode
+    class Ssh(val link: String) : ComputerCode
+}
+
+internal fun readComputerCode(value: String): ComputerCode {
+    pairRequire(value.length in 1..8192, "请使用电脑生成的配对码")
+    val raw = value.trim()
+    DesktopLink.parse(raw)?.let { return ComputerCode.Desktop(it) }
+    if (raw.startsWith("tanuki-relay://")) {
+        pairRequire(RemoteWizardValidation.relayLink(raw) == null, "SSH 中继码无效，请在电脑上重新生成")
+        return ComputerCode.Ssh(raw)
+    }
+    return try {
+        ComputerCode.Remote(PairCode.read(raw, System.currentTimeMillis()))
+    } catch (_: Exception) {
+        throw PairProblem("无法识别配对码，请在电脑上刷新后重试")
+    }
+}
+
+@Composable
+private fun SecureComputerSheet(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    Dialog(onDismissRequest = close, properties = DialogProperties(
+        usePlatformDefaultWidth = false, dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn
+    )) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
+                .verticalScroll(rememberScrollState()).padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    TextButton(onClick = close) { Text("取消") }
+                }
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ComputerScanner(onCancel: () -> Unit, onCode: (String) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val state by lifecycle.currentStateFlow.collectAsState()
+    val currentCode by rememberUpdatedState(onCode)
+    val camera = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
+    var permitted by remember { mutableStateOf(context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
+    var reading by remember { mutableStateOf(false) }
+    var manual by remember { mutableStateOf(false) }
+    var pasted by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var closed by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { closed = true; pasted = "" } }
+    fun accept(text: String) {
+        if (closed) return
+        try {
+            currentCode(text)
+            closed = true
+        } catch (e: PairProblem) { error = e.message }
+        catch (_: Exception) { error = "配对码无效，请刷新后重新扫码" }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permitted = granted
+        if (!granted) error = "未获得相机权限，可从图片识别或粘贴链接"
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) { reading = false; return@rememberLauncherForActivityResult }
+        scope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    pairRequire(uri.scheme == "content")
+                    checkNotNull(context.contentResolver.openInputStream(uri)).use(::pairImageText)
+                }
+                accept(text)
+            } catch (e: CancellationException) { throw e }
+            catch (e: PairProblem) { error = e.message }
+            catch (_: Exception) { error = "无法识别图片，请选择包含完整配对码的图片" }
+            finally { reading = false }
+        }
+    }
+    SecureComputerSheet("扫码连接电脑", close = { closed = true; onCancel() }) {
+        Text("在 DSH Go 电脑版打开「设备 → 连接手机」，或使用 DSH Remote、SSH 中继的配对码。",
+            style = MaterialTheme.typography.bodyMedium)
+        if (manual) {
+            OutlinedTextField(pasted, onValueChange = {
+                if (it.length <= 8192) { pasted = it; error = null }
+                else { pasted = ""; error = "链接过长，请重新复制" }
+            }, modifier = Modifier.fillMaxWidth(), label = { Text("电脑配对链接") },
+                singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+            Button(onClick = { accept(pasted) }, enabled = pasted.isNotBlank() && !reading,
+                modifier = Modifier.fillMaxWidth()) { Text("识别链接") }
+        } else if (reading) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text("正在识别配对码")
+        } else if (camera && permitted && state == Lifecycle.State.RESUMED && error == null) {
+            // 每个可见代次只接收一帧。页面退出或转入后台即停止解码并释放摄像头。
+            AndroidView(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).aspectRatio(1f),
+                factory = { owner ->
+                    BarcodeView(owner).apply {
+                        decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                        addStateListener(object : CameraPreview.StateListener {
+                            override fun previewSized() = Unit
+                            override fun previewStarted() = Unit
+                            override fun previewStopped() = Unit
+                            override fun cameraClosed() = Unit
+                            override fun cameraError(cause: Exception) {
+                                if (isAttachedToWindow && !closed && !reading && !manual)
+                                    error = "相机暂不可用，请从图片识别或重新扫码"
+                            }
+                        })
+                        decodeSingle { result ->
+                            if (isAttachedToWindow && !closed && !reading && !manual && error == null &&
+                                lifecycle.currentState == Lifecycle.State.RESUMED) accept(result.text)
+                        }
+                        post { if (isAttachedToWindow && !closed && !reading && !manual) resume() }
+                    }
+                },
+                onRelease = { it.stopDecoding(); it.pause() }
+            )
+        } else if (!camera) {
+            Text("当前设备没有相机，可从图片识别。")
+        } else if (!permitted) {
+            Button(onClick = {
+                error = null
+                try { permission.launch(Manifest.permission.CAMERA) }
+                catch (_: Exception) { error = "相机不可用，请从图片识别" }
+            }, modifier = Modifier.fillMaxWidth()) { Text("打开相机扫码") }
+        }
+        error?.let {
+            Text(it, color = MaterialTheme.colorScheme.error)
+            if (!manual && camera && permitted) {
+                TextButton(onClick = { error = null }) { Text("重新扫码") }
+            }
+        }
+        OutlinedButton(onClick = {
+            error = null
+            manual = false
+            pasted = ""
+            reading = true
+            try { picker.launch("image/*") }
+            catch (_: Exception) { reading = false; error = "无法打开图片选择器" }
+        }, enabled = !reading, modifier = Modifier.fillMaxWidth()) { Text("从图片识别") }
+        TextButton(onClick = { pasted = ""; manual = !manual; error = null }, enabled = !reading) {
+            Text(if (manual) "返回扫码" else "粘贴配对链接")
+        }
+    }
+}
+
+@Composable
+internal fun DesktopConfirm(
+    link: DesktopLink, hosts: DesktopHosts, onClose: () -> Unit, onReady: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val currentReady by rememberUpdatedState(onReady)
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var closed by remember { mutableStateOf(false) }
+    DisposableEffect(link) { onDispose { closed = true; link.close() } }
+    SecureComputerSheet("确认电脑", close = { closed = true; onClose() }) {
+        Text(link.name, style = MaterialTheme.typography.titleLarge)
+        Text(link.addresses.joinToString("\n"), fontFamily = FontFamily.Monospace)
+        Text("请确认配对码来自自己的电脑。仅通过局域网连接，配对信息加密保存在本机。")
+        Text("电脑公钥指纹", style = MaterialTheme.typography.labelLarge)
+        Text(link.fingerprint.chunked(8).joinToString(" "), fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodySmall)
+        if (busy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text("正在核对电脑身份并配对")
+        } else if (error != null) {
+            Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
+            Button(onClick = onClose) { Text("返回重新扫码") }
+        } else {
+            Button(onClick = {
+                if (!busy && !closed) {
+                    busy = true
+                    scope.launch {
+                        try {
+                            val entry = hosts.pair(link)
+                            if (!closed) currentReady(entry.id)
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: PairProblem) { error = e.message }
+                        catch (_: Exception) { error = "配对未完成，请确认电脑在线并刷新配对码" }
+                        finally { busy = false }
+                    }
+                }
+            }, modifier = Modifier.fillMaxWidth()) { Text("配对并打开电脑上的 DSH") }
+        }
+    }
+}

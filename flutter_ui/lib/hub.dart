@@ -115,6 +115,10 @@ class _HubPageState extends State<_HubPage> {
   String search = '';
   ChatModel get chat => widget.chat;
   void _tool(String tool) {
+    if (tool == 'terminal' && chat.has('sshOnly')) {
+      _computerTerminal(context, chat);
+      return;
+    }
     if (tool == 'terminal' && _useLocalTerminal(chat)) {
       _localTerminal(context, chat);
       return;
@@ -174,7 +178,7 @@ class _HubPageState extends State<_HubPage> {
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
     '运行环境' =>
       '本机引擎 自动启动 DSH 开机自启 ubuntu node.js proot tawcroot direct root droidspaces chroot 容器 授权 安装 启动 备份 更新 终端 CPU 内存 映射 存储 诊断',
-    '远程主机' => 'ssh DSH Remote 扫码 连接电脑 中继 服务器',
+    '远程主机' || '连接电脑' => 'ssh DSH Remote DSH Go 扫码 连接电脑 远程主机 中继 服务器',
     '交互式终端' => 'terminal shell 命令行',
     '外观与字号' =>
       '主题 颜色 配色 强调色 浅色 深色 暗色 夜间 跟随系统 字号 字体 大小 文字 dark light theme font',
@@ -294,7 +298,7 @@ class _HubPageState extends State<_HubPage> {
       );
       final remoteHost = _HubRow(
         Icons.dns_outlined,
-        '远程主机',
+        remote ? '远程主机' : '连接电脑',
         () => chat.action('hosts'),
         detail: remote
             ? [
@@ -306,7 +310,7 @@ class _HubPageState extends State<_HubPage> {
                 else
                   '未连接',
               ].join(' · ')
-            : 'DSH Remote 扫码、SSH',
+            : '扫码、附近电脑或 SSH 地址',
       );
       final tools = <_HubRow>[
         _HubRow(
@@ -325,7 +329,7 @@ class _HubPageState extends State<_HubPage> {
           Icons.terminal_rounded,
           '交互式终端',
           () => _tool('terminal'),
-          detail: '工作区命令行',
+          detail: _hasSshTerminal(chat) ? '电脑 SSH 终端' : '工作区命令行',
         ),
         _HubRow(
           Icons.graphic_eq_rounded,

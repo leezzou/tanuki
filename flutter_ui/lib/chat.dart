@@ -38,6 +38,76 @@ class ChatModel extends ChangeNotifier {
   List<Wire> sessions = const [];
   int _edit = 0;
   int revision = 0;
+  // 只为下一条手动发送的消息保留强度。换模型、连接或回合时清除，语音和协作任务不继承。
+  String? _effort;
+  bool get effortAvailable =>
+      has('cli') &&
+      !has('remote') &&
+      !has('sshOnly') &&
+      !has('relayOnly') &&
+      !has('agentChannelBlocked') &&
+      has('live') &&
+      has('effortAvailable') &&
+      text('program') == 'CODEX' &&
+      text('currentChannelId').isNotEmpty &&
+      const {
+        'deepseek-flash',
+        'deepseek-v4-pro',
+      }.contains(text('currentModel'));
+  String get effortMarker =>
+      effortAvailable && !has('running') ? text('effortMarker') : '';
+  String? get requestedEffort => effortMarker.isEmpty ? null : _effort;
+  void chooseEffort(String marker, String value) {
+    if (_disposed ||
+        marker.isEmpty ||
+        marker != effortMarker ||
+        !const {'default', 'none', 'low', 'high', 'max'}.contains(value))
+      return;
+    _effort = value == 'default' ? null : value;
+    _publish(editOnly: false);
+  }
+
+  Wire? _projectEdit;
+  (String, String)? _finishedEdit;
+
+  Wire? get projectEdit => _projectEdit;
+
+  // 只同步待确认的名称与编号。完整文本只有用户主动点开且当前项目权限仍有效时才取。
+  void _updateProjectEdit(Wire delta) {
+    final raw = _state.remove('projectEdit');
+    if (!has('cli') ||
+        has('remote') ||
+        has('relayOnly') ||
+        has('sshOnly') ||
+        has('archived') ||
+        _state['localExtensions'] != true ||
+        _state['agentToolsAvailable'] != true ||
+        id.isEmpty) {
+      _projectEdit = null;
+      return;
+    }
+    if (!delta.containsKey('projectEdit')) return;
+    const fields = ['id', 'project', 'path'];
+    if (raw is! Map ||
+        fields.any(
+          (key) => raw[key] is! String || (raw[key] as String).trim().isEmpty,
+        ) ||
+        _finishedEdit == (id, raw['id'])) {
+      _projectEdit = null;
+    } else if (!fields.every((key) => _projectEdit?[key] == raw[key])) {
+      _projectEdit = Map<String, dynamic>.unmodifiable({
+        for (final name in fields) name: raw[name],
+      });
+    }
+  }
+
+  void finishProjectEdit(Wire edit) {
+    if (_disposed || !identical(_projectEdit, edit)) return;
+    _finishedEdit = (id, edit['id'] as String);
+    _projectEdit = null;
+    notifyListeners();
+  }
+
   Wire? _localToolRequest;
   (String, String)? _answeredRequest;
   Wire? get localToolRequest => _localToolRequest;
@@ -211,6 +281,7 @@ class ChatModel extends ChangeNotifier {
 
   void apply(Wire delta, {bool replace = false}) {
     if (_disposed) return;
+    final previousEffortMarker = effortMarker;
     final wasActive = has('running') || has('sending');
     final changedHost =
         delta.containsKey('host') &&
@@ -232,8 +303,10 @@ class ChatModel extends ChangeNotifier {
     if (replace ||
         const ['id', 'host', 'program', 'agent'].any(
           (key) => delta.containsKey(key) && text(key) != (delta[key] ?? ''),
-        ))
+        )) {
       _localToolRequest = null;
+      _projectEdit = null;
+    }
     if (delta.containsKey('id') && id != (delta['id'] ?? '')) {
       if (id.isNotEmpty || changedHost) {
         // 本机服务停止时只保留不依赖具体会话的工作台页面。跨主机不得保留。
@@ -266,7 +339,13 @@ class ChatModel extends ChangeNotifier {
       history = const [];
     }
     _state.addAll(delta);
+    if (replace ||
+        changedHost ||
+        previousEffortMarker != effortMarker ||
+        effortMarker.isEmpty)
+      _effort = null;
     _updateLocalToolRequest(delta);
+    _updateProjectEdit(delta);
     if (delta.containsKey('sessions')) sessions = records(delta['sessions']);
     if (delta.containsKey('history')) {
       history = records(delta['history']);
@@ -396,6 +475,8 @@ class ChatModel extends ChangeNotifier {
 
   Future<bool> tryAction(String method, Wire args) async {
     Wire? sent;
+    final requested = method == 'send' ? requestedEffort : null;
+    final marker = effortMarker;
     try {
       if (method == 'send') {
         if (tooLong ||
@@ -410,6 +491,13 @@ class ChatModel extends ChangeNotifier {
             'attachmentIds': [
               for (final item in rows('attachments')) item['id'],
             ],
+          };
+        }
+        if (requested != null) {
+          args = {
+            ...args,
+            'effortMarker': marker,
+            'reasoningEffort': requested,
           };
         }
         final prompt = args['text'];
@@ -442,6 +530,13 @@ class ChatModel extends ChangeNotifier {
         }
       }
       await query(method, args);
+      if (!_disposed &&
+          requested != null &&
+          marker == effortMarker &&
+          requested == _effort) {
+        _effort = null;
+        _publish(editOnly: false);
+      }
       if (method == 'closeAgent') _longDrafts.remove(args['target']);
       return true;
     } on PlatformException catch (e) {

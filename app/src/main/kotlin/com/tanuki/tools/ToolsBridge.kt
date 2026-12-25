@@ -1,8 +1,12 @@
 package com.tanuki.tools
 
 import android.app.Activity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import com.tanuki.TanukiApp
 import com.tanuki.runtime.RecoveryMode
+import com.tanuki.runtime.RemoteHostController
+import com.tanuki.runtime.RemotePhase
 import com.tanuki.runtime.ServiceState
 import com.tanuki.runtime.usingPhone
 import com.tanuki.web.DshApiException
@@ -25,8 +29,36 @@ import kotlinx.coroutines.yield
 import kotlinx.coroutines.withContext
 
 /** Flutter 只持有显示数据与页面代号。主机变更时，旧页面不能操作新主机上的同名会话。 */
-class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val transport: DshTransport) {
+class ToolsBridge private constructor(
+    activity: Activity, messenger: BinaryMessenger, private val transport: DshTransport,
+    sshTerminalOwner: (String) -> Int?, private val dedicatedSsh: RemoteHostController?
+) {
+    constructor(
+        activity: Activity, messenger: BinaryMessenger, transport: DshTransport,
+        sshTerminalOwner: (String) -> Int? = { null }
+    ) : this(activity, messenger, transport, sshTerminalOwner, null)
+
+    internal companion object {
+        /** 独立 SSH 宿主只绑定构造时已验证的连接，禁止回落到应用的手机工作区或 DSH。 */
+        fun forSshHost(
+            activity: Activity, messenger: BinaryMessenger, transport: DshTransport,
+            controller: RemoteHostController, pageScope: String
+        ): ToolsBridge {
+            val original = controller.ui.value.status
+            require(pageScope.isNotBlank() && original.phase == RemotePhase.SSH_ONLY)
+            val id = requireNotNull(original.agentConnectionId)
+            return ToolsBridge(activity, messenger, transport, { candidate ->
+                val host = controller.ui.value.status
+                id.takeIf {
+                    candidate == pageScope && host.phase == RemotePhase.SSH_ONLY && host.agentConnectionId == id &&
+                        host.agentScope == original.agentScope && host.fingerprint == original.fingerprint
+                }
+            }, controller)
+        }
+    }
+
     private val runtime = (activity.application as TanukiApp).runtime
+    private val lifecycle = (activity as? LifecycleOwner)?.lifecycle
     private val methods = MethodChannel(messenger, "tanuki/tools")
     private val events = EventChannel(messenger, "tanuki/tools/events")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -37,11 +69,23 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
     private val localPages = mutableSetOf<String>()
     private var local: LocalTerminal? = null
     private var feed: TerminalFeed? = null
+    private var pausedDisplay: TerminalFeed? = null
     private var display: TerminalDisplay? = null
     private var owner: String? = null
     private var attachment: String? = null
+    private var activeSsh: SshTerminalPages.Page? = null
+    private val sshPages = SshTerminalPages(
+        scope, sshTerminalOwner, dedicatedSsh?.let { it::openSshPty } ?: runtime::openSshPty
+    ) { page, lost ->
+        if (activeSsh === page) {
+            val ticket = attachment
+            detach()
+            if (lost && ticket != null) sink?.success(page.disconnected(ticket))
+        }
+    }
 
     init {
+        scope.launch { (dedicatedSsh?.ui ?: runtime.state).collect { sshPages.prune() } }
         events.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events }
             override fun onCancel(arguments: Any?) { sink = null; detach() }
@@ -71,15 +115,29 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         fun str(name: String) = requireNotNull(call.argument<String>(name))
         fun size(name: String) = requireNotNull(call.argument<Int>(name))
         val page = str("page")
+        require(page.length in 1..96)
+        val session = str("session")
+        val phone = call.argument<Boolean>("local") == true
+        val sshScope = sshPages.requestScope(page, session, call.argument("sshScope"), phone,
+            page in localPages || page in pages)
+        if (sshScope != null) {
+            if (call.method == "dispose") {
+                sshPages.dispose(page, sshScope)
+                return null
+            }
+            val binding = sshPages.bind(page, sshScope, call.method == "terminals")
+            return terminalCommand(call, page, binding)
+        }
+        if (dedicatedSsh != null) throw SshTerminalUnavailable()
         if (call.method == "dispose") {
             pages.remove(page)
             localPages.remove(page)
             if (owner == page) detach()
             return null
         }
-        val session = str("session")
-        require(page.length in 1..96 && DshComposerProtocol.validSessionId(session))
-        if (call.argument<Boolean>("local") == true) return localCommand(call, page)
+        if (runtime.state.value.remote.phase == RemotePhase.SSH_ONLY) throw SshTerminalUnavailable()
+        require(DshComposerProtocol.validSessionId(session))
+        if (phone) return terminalCommand(call, page, null)
         if (page in localPages) throw Unavailable()
         val endpoint = currentEndpoint() ?: throw Unavailable()
         val binding = session to endpoint
@@ -118,26 +176,40 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         return if (value is Unit) null else value
     }
 
-    private suspend fun localCommand(call: MethodCall, page: String): Any? {
+    private suspend fun terminalCommand(call: MethodCall, page: String, ssh: SshTerminalPages.Page?): Any? {
         fun str(key: String) = requireNotNull(call.argument<String>(key))
         fun size(key: String) = requireNotNull(call.argument<Int>(key))
-        fun localHost() = runtime.state.value.remote.usingPhone && page !in pages
-        if (!localHost()) throw Unavailable()
-        if (call.method == "terminals") localPages.add(page)
-        if (page !in localPages) throw Unavailable()
-        val tabs = runtime.terminals
+        fun current() = ssh?.current() ?: (runtime.state.value.remote.usingPhone && page in localPages)
+        fun active(ticket: String) = owner == page && activeSsh === ssh && attachment == ticket && current()
+        fun publish(ticket: String, frame: Map<String, Any?>) {
+            if (!active(ticket)) return
+            if (ssh == null) sink?.success(frame + ("attachment" to ticket))
+            else ssh.event(ticket, frame)?.let { sink?.success(it) }
+        }
+        if (ssh == null) {
+            if (!runtime.state.value.remote.usingPhone || page in pages) throw Unavailable()
+            if (call.method == "terminals") localPages.add(page)
+            if (page !in localPages) throw Unavailable()
+        } else if (!ssh.current()) throw SshTerminalUnavailable()
+        val tabs = ssh?.tabs ?: runtime.terminals
         val result: Any? = when (call.method) {
             "terminals" -> tabs.list()
             "create" -> {
                 val tab = try { tabs.create(size("cols"), size("rows")) }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
+                    if (ssh != null) {
+                        if (!ssh.current()) throw SshTerminalUnavailable()
+                        if (tabs.list().size >= 6) throw LocalFailure("最多打开 6 个 SSH 终端，请先关闭不用的标签。")
+                        throw LocalFailure("无法打开 SSH 终端，请确认电脑允许交互式登录。")
+                    }
                     if (tabs.list().size >= 6) throw LocalFailure("最多打开 6 个本机终端，请先关闭不用的标签。")
                     if (runtime.backends.stopped) throw LocalFailure("请在运行环境中先启动本机环境。")
                     throw LocalFailure("无法启动终端，请在运行环境中检查 Ubuntu 和 Python。")
                 }
-                if (!localHost() || page !in localPages) {
+                if (!current()) {
                     tabs.close(tab.id)
+                    if (ssh != null) throw SshTerminalUnavailable()
                     throw Unavailable()
                 }
                 tab.info()
@@ -145,37 +217,54 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
             "rename" -> tabs.find(str("id")).rename(str("title").trim())
             "close" -> {
                 val id = str("id")
-                if (local?.id == id) detach()
+                if (local?.id == id && activeSsh === ssh && (ssh == null || owner == page)) detach()
                 tabs.close(id)
             }
-            "attach" -> {
+            "attach", "resumeDisplay" -> {
                 check(sink != null)
                 val ticket = str("attachment")
+                require(ticket.length in 1..192)
                 val tab = tabs.find(str("id"))
-                detach()
-                val stream = tab.attach()
+                val stream = if (call.method == "resumeDisplay") {
+                    // 仅同一页面在前台可以替换自己因后台超时丢失的显示连接。
+                    check(lifecycle?.currentState == Lifecycle.State.RESUMED && active(str("previous")) &&
+                        attachment != ticket && tab === local && feed == null)
+                    tab.resumeDisplay(checkNotNull(pausedDisplay)).also { detach() }
+                } else {
+                    detach()
+                    tab.attach()
+                }
                 val window = TerminalDisplay()
                 display = window
                 local = tab
                 feed = stream
                 owner = page
                 attachment = ticket
+                activeSsh = ssh
                 reader = scope.launch {
                     var exited = false
+                    var paused = false
                     try {
                         for (frame in stream) {
-                            if (feed !== stream || !localHost() || page !in localPages) break
-                            if (!window.send(frame) { sink?.success(it + ("attachment" to ticket)) }) break
+                            if (feed !== stream || !active(ticket)) break
+                            if (!window.send(frame) { publish(ticket, it) }) {
+                                // Android 进入停止状态时 Flutter 不再产生显示帧。前台超时及主动断开仍需手动重连。
+                                paused = lifecycle?.currentState == Lifecycle.State.CREATED &&
+                                    active(ticket) && tab.pauseDisplay(stream)
+                                break
+                            }
                             if (frame["writable"] == false) exited = true
                             yield()
                         }
                     } finally {
                         stream.cancel()
                         if (feed === stream) {
+                            if (ssh != null && !paused) tab.pauseDisplay(stream)
                             feed = null
                             display = null
                             // 以实际送达的终态为准，不能把传输中断误判为已经完成。
-                            if (!exited) sink?.success(mapOf("type" to "disconnected", "attachment" to ticket))
+                            if (paused) pausedDisplay = stream
+                            if (!exited) publish(ticket, mapOf("type" to "disconnected", "displayPaused" to paused))
                         }
                     }
                 }
@@ -183,12 +272,12 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
             }
             "displayConsumed" -> {
                 // 迟到的回执不能替新连接放行，即使两者都从第一批开始。
-                if (owner == page && str("attachment") == attachment)
+                if (active(str("attachment")))
                     display?.consumed(requireNotNull(call.argument<Number>("displaySequence")).toLong())
                 Unit
             }
             "write", "resize" -> {
-                check(owner == page && str("attachment") == attachment)
+                check(active(str("attachment")))
                 val active = checkNotNull(local)
                 val stream = checkNotNull(feed)
                 if (call.method == "write") active.write(stream, str("data"))
@@ -229,10 +318,13 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
     }
 
     private fun detach() {
+        if (activeSsh != null) feed?.let { local?.pauseDisplay(it) }
+        activeSsh = null
         attachment = null
         owner = null
         link = null
         local = null
+        pausedDisplay = null
         feed?.cancel()
         feed = null
         display = null
@@ -244,6 +336,7 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         detach()
         pages.clear()
         localPages.clear()
+        sshPages.close()
         scope.cancel()
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
@@ -255,6 +348,7 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
 
     private fun message(error: Exception) = when (error) {
         is LocalFailure -> error.reason
+        is SshTerminalUnavailable -> "SSH 连接已断开或电脑已切换，请重新打开终端。"
         is Unavailable -> "当前服务不可用或主机已切换。请确认助手正常运行，重新打开此页。"
         is DshApiException -> when (error.code) {
             "terminal/unavailable" -> "此终端已关闭，请刷新列表。"

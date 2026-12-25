@@ -28,6 +28,7 @@ class DeepSeekAccountTest {
         var identity: String? = null
         var offline = false
         var onRequest: suspend () -> Unit = {}
+        var received: JSONObject? = null
         override fun profileId(token: String): String? {
             profileCalls++
             if (offline) throw java.io.IOException()
@@ -45,6 +46,7 @@ class DeepSeekAccountTest {
         override suspend fun stream(token:String, data:ByteArray, started:()->Unit, output:OutputStream) {
             assertEquals(grant,token)
             val request = JSONObject(String(data))
+            received = request
             assertEquals(model,request.getString("model"))
             assertFalse(request.has("headers"))
             assertTrue(request.getBoolean("stream"))
@@ -279,11 +281,53 @@ class DeepSeekAccountTest {
         assertEquals(0, service.requests)
     }
 
+    @Test fun 仅受管Codex按官方协议回传本次思考块且不改变计费账号() = runBlocking {
+        val id = broker.connect(grant)
+        profiles.changeAccess(id, mapOf("visible" to listOf("CODEX", "DSH", "GOOSE")))
+        val selected = PlanSelection(id, profiles.get(id).getString("revision"), model, "CODEX")
+        val input = JSONObject(String(body))
+            .put("thinking", JSONObject().put("type", "enabled"))
+            .put("output_config", JSONObject().put("effort", "high").put("ignored", true))
+        suspend fun send(route: PlanSelection = selected) {
+            broker.stream(route, input.toString().toByteArray(), {}, ByteArrayOutputStream())
+        }
+        send()
+        val initial = requireNotNull(service.received)
+        assertEquals("enabled", initial.getJSONObject("thinking").getString("type"))
+        assertEquals("high", initial.getJSONObject("output_config").getString("effort"))
+        assertFalse(initial.getJSONObject("output_config").has("ignored"))
+        val thought = JSONObject().put("type", "thinking").put("thinking", "fixture")
+            .put("signature", "fixture-proof")
+        val block = JSONObject().put("type", "tool_use").put("name", "weather").put("id", "A")
+            .put("input", JSONObject())
+        val answer = JSONObject().put("type", "tool_result").put("tool_use_id", "A").put("content", "ok")
+        input.getJSONArray("messages")
+            .put(JSONObject().put("role", "assistant").put("content", JSONArray().put(thought).put(block)))
+            .put(JSONObject().put("role", "user").put("content", JSONArray().put(answer)))
+        send()
+        assertEquals("fixture-proof", service.received!!.getJSONArray("messages")
+            .getJSONObject(1).getJSONArray("content").getJSONObject(0).getString("signature"))
+        for (other in listOf("DSH", "GOOSE")) {
+            assertTrue(runCatching { send(selected.copy(agent=other)) }.isFailure)
+        }
+        thought.put("signature", "")
+        assertTrue(runCatching { send() }.isFailure)
+        thought.put("signature", "ok").put("url", "https://invalid.test")
+        assertTrue(runCatching { send() }.isFailure)
+        thought.remove("url")
+        input.getJSONObject("output_config").put("effort", "unknown")
+        assertTrue(runCatching { send() }.isFailure)
+        input.getJSONObject("thinking").put("type", "disabled")
+        assertTrue(runCatching { send() }.isFailure)
+        assertEquals(2, service.requests)
+        assertEquals(id, profiles.list().single()["id"])
+    }
+
     @Test fun 工具不能夹带其他渠道或外部资源() {
         fun send(message: String) = deepSeekRequest(model,JSONObject(String(body))
-            .put("messages",JSONArray(message)).toString().toByteArray())
+            .put("messages",JSONArray(message)).toString().toByteArray(), allowThinking = false)
         assertThrows(Exception::class.java) { send("""[{"role":"system","content":"x"}]""") }
         assertThrows(Exception::class.java) { send("""[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://invalid.test"}}]}]""") }
-        assertThrows(Exception::class.java) { deepSeekRequest("other",body) }
+        assertThrows(Exception::class.java) { deepSeekRequest("other",body, allowThinking = false) }
     }
 }

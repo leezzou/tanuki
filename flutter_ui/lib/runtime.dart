@@ -14,6 +14,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
   String action = '';
   String? issue;
   bool blocked = false;
+  String? blocker;
   Timer? timer;
   bool sampling = false;
   int epoch = 0;
@@ -74,6 +75,10 @@ class _RuntimePanelState extends State<_RuntimePanel> {
           if (blocked && result['occupied'] == false) {
             blocked = false;
             issue = null;
+            blocker = null;
+          } else if (blocked && result['blockerText'] is String) {
+            issue = result['blockerText'] as String;
+            blocker = result['blocker'] as String?;
           }
         });
       }
@@ -91,6 +96,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       action = command;
       issue = null;
       blocked = false;
+      blocker = null;
     });
     try {
       final result = await query(command, args);
@@ -102,6 +108,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
         } else {
           issue = error;
           blocked = result['occupied'] == true;
+          blocker = blocked ? result['blocker'] as String? : null;
         }
       });
     } catch (_) {
@@ -110,6 +117,74 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     } finally {
       if (mounted && epoch == version) setState(() => action = '');
     }
+  }
+
+  Widget blockerRow() {
+    final here =
+        !chat.has('remote') && !chat.has('sshOnly') && !chat.has('relayOnly');
+    if (here && blocker == 'DSH' && chat.has('online')) {
+      return _HubRow(
+        Icons.stop_circle_outlined,
+        '停止 DSH',
+        busy
+            ? null
+            : () {
+                if (chat.has('online') && !chat.has('remote'))
+                  chat.action('hubStop');
+              },
+        detail: issue,
+      );
+    }
+    if (here && blocker == 'TERMINAL') {
+      return _HubRow(
+        Icons.terminal_rounded,
+        '查看终端',
+        busy ? null : () => _localTerminal(context, chat),
+        detail: issue,
+      );
+    }
+    if (here && blocker == 'CLIENTS' && _openAgents(chat).isNotEmpty) {
+      return _HubRow(
+        Icons.hub_outlined,
+        '查看运行中的助手',
+        busy
+            ? null
+            : () => showModalBottomSheet<void>(
+                context: context,
+                showDragHandle: true,
+                isScrollControlled: true,
+                sheetAnimationStyle: panelMotion(context),
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * .80,
+                ),
+                builder: (context) => SafeArea(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: ListenableBuilder(
+                      listenable: chat,
+                      builder: (context, _) =>
+                          chat.has('remote') ||
+                              chat.has('sshOnly') ||
+                              chat.has('relayOnly') ||
+                              _openAgents(chat).isEmpty
+                          ? const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: Text('没有正在运行的本机助手'),
+                            )
+                          : _RunningAgents(chat),
+                    ),
+                  ),
+                ),
+              ),
+        detail: issue,
+      );
+    }
+    return _HubRow(
+      Icons.info_outline,
+      issue!,
+      busy ? null : () => run('read'),
+      end: const Icon(Icons.refresh_rounded),
+    );
   }
 
   String bytes(String name) {
@@ -415,13 +490,7 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                 ],
               ),
             ),
-          if (issue != null)
-            _HubRow(
-              Icons.info_outline,
-              issue!,
-              busy ? null : () => run('read'),
-              end: const Icon(Icons.refresh_rounded),
-            ),
+          if (issue != null) blockerRow(),
         ]),
         _HubGroup('', [
           if (ready)
@@ -463,6 +532,12 @@ class _RuntimePanelState extends State<_RuntimePanel> {
           ),
           if (advanced) ...[
             if (ready) ...[
+              _HubRow(
+                Icons.restore_page_outlined,
+                '恢复项目文件',
+                busy ? null : () => _pushHub(context, _RecoveryPage(chat)),
+                detail: '检查写入中断时保留的副本',
+              ),
               toggle(
                 Icons.notifications_none_rounded,
                 '后台运行',

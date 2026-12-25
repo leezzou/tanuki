@@ -1380,6 +1380,17 @@
     ]
   },
   {
+    "group": "org.bouncycastle",
+    "name": "bcprov-jdk18on",
+    "version": "1.87",
+    "filename": "bcprov-jdk18on-1.87.jar",
+    "sha256": "12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa",
+    "licenses": [],
+    "noticeFiles": [
+      "META-INF_LICENSE.md"
+    ]
+  },
+  {
     "group": "org.jetbrains.kotlin",
     "name": "kotlin-stdlib",
     "version": "2.3.10",

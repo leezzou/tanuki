@@ -1,4 +1,6 @@
 // 测量使用实际 TerminalPage、StandardMethodCodec 和 xterm。输入均为合成内容。
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -28,6 +30,8 @@ void main() {
   final receipts = calls.where((c) => c.method == 'displayConsumed');
   const sequenceKey = 'displaySequence';
   late String ticket;
+  String? host;
+  String? page;
   final view = find.byType(TerminalView);
   const vsync = Duration(milliseconds: 16);
   const codec = StandardMethodCodec();
@@ -35,7 +39,12 @@ void main() {
   Future<void> event(Map<String, Object?> payload) =>
       messenger.handlePlatformMessage(
         events.name,
-        codec.encodeSuccessEnvelope({'attachment': ticket, ...payload}),
+        codec.encodeSuccessEnvelope({
+          'attachment': ticket,
+          if (host != null) 'sshScope': host,
+          if (host != null) 'page': page,
+          ...payload,
+        }),
         (_) {},
       );
   Future<void> output(String data) => event({'type': 'output', 'data': data});
@@ -44,12 +53,18 @@ void main() {
     WidgetTester tester, {
     ChatModel? chat,
     bool local = true,
+    String? sshScope,
   }) async {
     addTearDown(tester.view.reset);
     if (chat == null) {
       await tester.pumpWidget(
         MaterialApp(
-          home: TerminalPage(sessionId: 'p', local: local, onSession: (_) {}),
+          home: TerminalPage(
+            sessionId: sshScope == null ? 'p' : 'ssh',
+            local: local,
+            sshScope: sshScope,
+            onSession: (_) {},
+          ),
         ),
       );
     } else {
@@ -84,8 +99,11 @@ void main() {
     messenger.setMockMethodCallHandler(events, (_) async => null);
     messenger.setMockMethodCallHandler(methods, (call) async {
       calls.add(call);
-      if (call.method == 'attach')
+      if (call.method == 'attach') {
         ticket = call.arguments['attachment'] as String;
+        host = call.arguments['sshScope'] as String?;
+        page = call.arguments['page'] as String?;
+      }
       return call.method == 'terminals'
           ? [
               row,
@@ -294,6 +312,257 @@ void main() {
     expect(writes, isEmpty);
     expect(find.textContaining('已断开'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  final resumes = calls.where((c) => c.method == 'resumeDisplay');
+  void pause(WidgetTester tester) {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+  }
+
+  Future<void> resume(WidgetTester tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(vsync);
+    await tester.pump(vsync);
+  }
+
+  testWidgets('只有本机后台显示超时才用新票据恢复，未确认输入、历史查询和焦点都不重放', (tester) async {
+    final original = await attach(tester);
+    final old = ticket;
+    final previousWrite = Completer<void>();
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      calls.add(call);
+      if (call.method == 'write') await previousWrite.future;
+      return null;
+    });
+    original.focusNode!.requestFocus();
+    original.terminal.textInput('一次');
+    await tester.pump(vsync);
+    expect(writes, hasLength(1));
+    pause(tester);
+    await event({'type': 'output', 'data': 'x' * 16384, sequenceKey: 1});
+    await event({'type': 'output', 'data': '\x1b[6n'});
+    await event({'type': 'disconnected', 'displayPaused': true});
+    expect(resumes, isEmpty);
+    await resume(tester);
+    final args = resumes.single.arguments;
+    expect(args['local'], true);
+    expect(args['id'], 'a');
+    expect(args['previous'], old);
+    expect(args['attachment'], isNot(old));
+    ticket = args['attachment'] as String;
+    await event({'type': 'output', 'attachment': old, 'data': '过期输出'});
+    await event({
+      'type': 'snapshot',
+      'info': row,
+      'screen': '后台末尾🌱\x1b[6n',
+      'writable': true,
+    });
+    await tester.pump(vsync);
+    final current = tester.widget<TerminalView>(view);
+    expect(current.terminal.buffer.getText(), contains('后台末尾🌱'));
+    expect(current.terminal.buffer.getText(), isNot(contains('过期输出')));
+    expect(current.focusNode!.hasFocus, false);
+    expect(current.readOnly, false);
+    original.terminal.textInput('过期输入');
+    previousWrite.completeError(PlatformException(code: 'late'));
+    await tester.pump(vsync);
+    expect(tester.widget<TerminalView>(view).readOnly, false);
+    expect(writes, hasLength(1));
+    expect(resumes, hasLength(1));
+    expect(calls.where((c) => c.method == 'attach'), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('本机普通断开和远端连接都只允许手动重连', (tester) async {
+    for (final local in [true, false]) {
+      await attach(tester, local: local);
+      pause(tester);
+      await event({'type': 'disconnected', if (!local) 'displayPaused': true});
+      await resume(tester);
+      expect(resumes, isEmpty);
+      expect(find.textContaining('已断开'), findsOneWidget);
+      expect(writes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('断开通知迟于前台事件，只尝试一次并可接收已退出进程的最后快照', (tester) async {
+    await attach(tester);
+    pause(tester);
+    await resume(tester);
+    expect(resumes, isEmpty);
+    await event({'type': 'disconnected', 'displayPaused': true});
+    await event({'type': 'disconnected', 'displayPaused': true});
+    await tester.pump(vsync);
+    ticket = resumes.single.arguments['attachment'] as String;
+    await event({
+      'type': 'snapshot',
+      'info': {...row, 'state': 'exited', 'exitCode': 0},
+      'screen': '后台任务已结束',
+      'writable': false,
+    });
+    await tester.pump(vsync);
+    final current = tester.widget<TerminalView>(view);
+    expect(current.readOnly, true);
+    expect(current.terminal.buffer.getText(), contains('后台任务已结束'));
+    pause(tester);
+    await resume(tester);
+    expect(resumes, hasLength(1));
+    expect(writes, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('用户已经切到别的标签，迟到的后台断开通知不能接管现有连接', (tester) async {
+    await attach(tester);
+    final old = ticket;
+    pause(tester);
+    await resume(tester);
+    await tester.tap(find.text('logs'));
+    await tester.pump(vsync);
+    expect(ticket, isNot(old));
+    await event({
+      'type': 'snapshot',
+      'info': {...row, 'title': 'logs', 'id': 'b'},
+      'screen': '第二个终端',
+      'writable': true,
+    });
+    await event({
+      'type': 'disconnected',
+      'displayPaused': true,
+      'attachment': old,
+    });
+    await tester.pump(vsync);
+    final current = tester.widget<TerminalView>(view);
+    expect(current.readOnly, false);
+    expect(current.terminal.buffer.getText(), contains('第二个终端'));
+    expect(resumes, isEmpty);
+    expect(calls.where((c) => c.method == 'attach'), hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('终端被其他页面遮挡时不跳转也不自动恢复', (tester) async {
+    await attach(tester);
+    await tester.tap(find.byTooltip('终端选项'));
+    await tester.pumpAndSettle();
+    pause(tester);
+    await event({'type': 'disconnected', 'displayPaused': true});
+    await resume(tester);
+    expect(find.text('重命名'), findsOneWidget);
+    expect(resumes, isEmpty);
+    expect(calls.where((c) => c.method == 'attach'), isEmpty);
+    await tester.tapAt(const Offset(10, 200));
+    await tester.pumpAndSettle();
+    expect(find.text('重连'), findsOneWidget);
+    pause(tester);
+    await resume(tester);
+    expect(resumes, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('恢复被宿主拒绝时保留原屏，只允许手动处理', (tester) async {
+    await attach(tester);
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      calls.add(call);
+      if (call.method == 'resumeDisplay')
+        throw PlatformException(code: 'stale');
+      return null;
+    });
+    pause(tester);
+    await event({'type': 'disconnected', 'displayPaused': true});
+    await resume(tester);
+    expect(resumes, hasLength(1));
+    expect(tester.widget<TerminalView>(view).readOnly, true);
+    expect(
+      tester.widget<TerminalView>(view).terminal.buffer.getText(),
+      contains('ready'),
+    );
+    pause(tester);
+    await resume(tester);
+    expect(resumes, hasLength(1));
+    expect(calls.where((c) => c.method == 'attach'), isEmpty);
+    expect(writes, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('手机回到前台只恢复同一电脑、同一窗口的显示，不重发输入', (tester) async {
+    final original = await attach(tester, local: false, sshScope: 'computer-a');
+    final old = ticket;
+    original.terminal.textInput('once');
+    await tester.pump();
+    expect(writes, hasLength(1));
+    pause(tester);
+    await event({
+      'type': 'disconnected',
+      'displayPaused': true,
+      'sshScope': 'computer-b',
+    });
+    await event({'type': 'disconnected', 'displayPaused': true});
+    expect(resumes, isEmpty);
+    await resume(tester);
+    final args = resumes.single.arguments;
+    expect(args['sshScope'], 'computer-a');
+    expect(args['previous'], old);
+    expect(args['id'], 'a');
+    expect(args['attachment'], isNot(old));
+    ticket = args['attachment'] as String;
+    await event({
+      'type': 'snapshot',
+      'info': row,
+      'screen': 'current',
+      'writable': true,
+    });
+    await event({'type': 'output', 'attachment': old, 'data': 'stale'});
+    await tester.pump(vsync);
+    final text = tester.widget<TerminalView>(view).terminal.buffer.getText();
+    expect(text, contains('current'));
+    expect(text, isNot(contains('stale')));
+    expect(
+      calls.where((c) => c.method == 'attach' || c.method == 'create'),
+      isEmpty,
+    );
+    expect(writes, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('电脑终端回执和输入都带原始连接标识，断开不自动重连', (tester) async {
+    final term = await attach(tester, local: false, sshScope: 'computer-a');
+    await event({
+      'type': 'output',
+      'page': 'other',
+      'data': 'stale1',
+      sequenceKey: 82,
+    });
+    await event({
+      'type': 'output',
+      'sshScope': 'computer-b',
+      'data': 'stale2',
+      sequenceKey: 83,
+    });
+    await event({'type': 'output', 'data': 'ssh-fixture', sequenceKey: 84});
+    await tester.pump(vsync);
+    await tester.pump(vsync);
+    expect(receipts.single.arguments[sequenceKey], 84);
+    term.terminal.textInput('q');
+    await tester.pump();
+    expect(writes.single.arguments['data'], 'q');
+    await event({'type': 'disconnected', 'displayPaused': false});
+    await tester.pump(vsync);
+    await tester.pump(const Duration(seconds: 2));
+    expect(
+      calls.where((c) => c.method == 'resumeDisplay' || c.method == 'attach'),
+      isEmpty,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(calls.last.method, 'dispose');
+    for (final call in calls) {
+      expect(call.arguments['sshScope'], 'computer-a');
+      expect(call.arguments['local'], isNull);
+    }
   });
 
   testWidgets('远端输出即使含同名字段也不发送本机消费回执', (tester) async {

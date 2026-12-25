@@ -54,7 +54,7 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
             "切换标签", "关闭标签", "点击页面控件", "填写页面内容", "滚动页面", "后退",
             "前进", "刷新页面", "查找页面内容", "缩放页面", "浏览共享目录", "查看文件信息",
             "读取共享文件", "请求读取屏幕", "请求点击控件", "查看 MCP 工具", "调用 MCP 工具",
-            "查看技能", "读取技能", "浏览项目", "读取项目文件", "新建项目文件",
+            "查看技能", "读取技能", "浏览项目", "读取项目文件", "新建项目文件", "提议修改项目文件",
         )
 
         private fun action(value: Any?) = (value as? String)?.takeIf { it in safeActions } ?: "工具"
@@ -97,7 +97,9 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
             val result = ArrayList<JSONObject>()
             for (item in history.asReversed()) {
                 // 模型重连和对话分支只消费正文，不携带本机工具进度，也不为其削减上下文。
-                if (archive && "steps" in item) {
+                if ("steps" in item || "call" in item) {
+                    // 工具卡附带的预览或审批字段不能冒充对话正文进入模型和归档。
+                    if (!archive) continue
                     val step = (item["steps"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: continue
                     if (stepSlots == 0) continue
                     stepSlots--

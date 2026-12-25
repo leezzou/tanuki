@@ -119,14 +119,17 @@ test('本机项目与扩展未获授权时保留工具错误，只将审批结�
       ['permission_denied','workspace_write',{action:'create',path:'demo.txt',text:'fixture'}],
       ['user_denied','mcp_catalog',{server:'demo'}],
       ['create_failed','workspace_write',{action:'create',path:'demo.txt',text:'fixture'}],
+      ['create_uncertain','workspace_write',{action:'create',path:'demo.txt',text:'fixture'}],
     ]){
       code=next;
       const result=await fetch('http://127.0.0.1:'+server.address().port+'/tools',{method:'POST',
         headers:{'content-type':'application/json',authorization:'Bearer '+ctx.secret},
         body:JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name,arguments:args}})});
-      assert.equal((await result.json()).result.isError,true);
+      const reply=(await result.json()).result;
+      assert.equal(reply.isError,true);
+      assert.deepEqual(JSON.parse(reply.content[0].text),{error:next});
     }
-    assert.deepEqual(progress,['running','denied','running','denied','running','failed']);
+    assert.deepEqual(progress,['running','denied','running','denied','running','failed','running','failed']);
   }finally{host.close(ctx);server.close();server.closeAllConnections();}
 });
 
@@ -317,6 +320,71 @@ test('本机 Goose 仅使用豆芽已确认的历史，不执行归档中的旧�
       }
     }finally{child.stdin.end();child.kill();}
   }
+});
+
+test('项目修改只传本轮读取版本和新全文，待审结果不带源码且不提供提交操作',async()=>{
+  const visible=['workspace_read','workspace_write'];
+  const list=await respond({jsonrpc:'2.0',id:70,method:'tools/list'},{},visible);
+  const tool=list.result.tools.find(t=>t.name==='workspace_write');
+  assert.deepEqual(tool.inputSchema.properties.action.enum,['create','propose_edit']);
+  assert.match(tool.description,/create_uncertain.*文件管理器.*不得自动重试/);
+  assert.equal(tool.inputSchema.properties.expectedVersion.type,'string');
+  const calls=[],version='a'.repeat(32);
+  const args={action:'propose_edit',path:'main.py',text:'new-code',expectedVersion:version};
+  const io={local:async(method,params)=>{
+    calls.push([method,params]);
+    return {ok:true,result:{status:'pending_review',applied:false,project:'fixture',path:'main.py',
+      bytes:8,original:'do-not-forward',text:'do-not-forward',id:'host-private'}};
+  }};
+  for(const invalid of [
+    {action:'propose_edit',path:'main.py',text:'new-code'},
+    {...args,action:'create'},{...args,action:'apply'},{...args,action:'commit'},
+    {...args,expectedVersion:''},{...args,expectedVersion:12},{...args,expectedVersion:'A'.repeat(32)},
+    {...args,original:'spoofed'},{...args,project:'other'},{...args,text:'文'.repeat(6000)},
+  ])assert.equal((await invoke('workspace_write',invalid,io,visible)).isError,true);
+  assert.equal((await invoke('workspace_write',args,io,['workspace_read'])).isError,true);
+  assert.equal(calls.length,0);
+  const proposed=await invoke('workspace_write',args,io,visible);
+  assert.deepEqual(calls,[['propose_edit',{path:args.path,text:args.text,expectedVersion:version}]]);
+  assert.deepEqual(JSON.parse(proposed.content[0].text),
+    {status:'pending_review',applied:false,project:'fixture',path:'main.py',bytes:8});
+  assert.doesNotMatch(JSON.stringify(proposed),/new-code|do-not-forward|host-private/);
+  const malformed={local:async()=>({ok:true,result:{status:'applied',text:'do-not-forward'}})};
+  const failure=await invoke('workspace_write',args,malformed,visible);
+  assert.equal(failure.isError,true);
+  assert.doesNotMatch(JSON.stringify(failure),/do-not-forward/);
+});
+
+test('Codex 本机通道传递版本，提议成功仅表示进入待审状态',async()=>{
+  const host=deviceHost(),steps=[],methods=[];
+  const version='f'.repeat(32);
+  const session=host.create('CODEX',['workspace_read','workspace_write'],frame=>{
+    if(frame.type==='tool')steps.push(frame.name);
+    if(frame.type!=='device')return;
+    methods.push([frame.method,frame.params]);
+    const result=frame.method==='read'?{text:'approved-old',version}:
+      {status:'pending_review',applied:false,project:'demo',path:'main.py',bytes:3};
+    host.deliver(session,{request:frame.request,last:true,chunk:Buffer.from(JSON.stringify({ok:true,result})).toString('base64')});
+  },()=>true);
+  const server=http.createServer((req,res)=>host.handle(session,req,res));
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const invokeTool=async(name,args)=>{
+    const reply=await fetch('http://127.0.0.1:'+server.address().port+'/tools',{method:'POST',
+      headers:{'content-type':'application/json',authorization:'Bearer '+session.secret},
+      body:JSON.stringify({jsonrpc:'2.0',id:4,method:'tools/call',params:{name,arguments:args}})});
+    return JSON.parse((await reply.json()).result.content[0].text);
+  };
+  try{
+    const read=await invokeTool('workspace_read',{action:'read',path:'main.py'});
+    assert.equal(read.version,version);
+    const result=await invokeTool('workspace_write',
+      {action:'propose_edit',path:'main.py',expectedVersion:read.version,text:'new'});
+    assert.equal(result.status,'pending_review');
+    assert.equal(result.applied,false);
+    assert.deepEqual(methods,[['read',{path:'main.py'}],['propose_edit',{path:'main.py',expectedVersion:version,text:'new'}]]);
+    assert.deepEqual(steps,['读取项目文件','读取项目文件','提议修改项目文件','提议修改项目文件']);
+  }finally{host.close(session);server.close();server.closeAllConnections();}
 });
 
 test('只有本机显式注册的连接能看到或调用扩展和项目工具',async()=>{

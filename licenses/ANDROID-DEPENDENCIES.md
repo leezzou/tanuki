@@ -1,6 +1,6 @@
 # Android 运行依赖实际清单
 
-由 Gradle modernProbeRuntimeClasspath 实际解析结果生成，共 101 个 AAR/JAR。哈希对应构建缓存中的真实归档；许可证声明来自发布 POM，归档内可识别的 LICENSE / NOTICE 文本一同保留。此表不包含构建工具、测试库或手机首次下载的 Ubuntu / Node / DSH。完整法律审阅仍需核对缺失声明和上游要求。
+由 Gradle modernProbeRuntimeClasspath 实际解析结果生成，共 102 个 AAR/JAR。哈希对应构建缓存中的真实归档；许可证声明来自发布 POM，归档内可识别的 LICENSE / NOTICE 文本一同保留。此表不包含构建工具、测试库或手机首次下载的 Ubuntu / Node / DSH。完整法律审阅仍需核对缺失声明和上游要求。
 
 | 组件 | 发布 POM 的许可声明 | 归档 SHA-256 |
 |---|---|---|
@@ -97,6 +97,7 @@
 | `io.github.kyant0:shapes-android:1.2.0` | The Apache License, Version 2.0 | `df3b36f8c475dc5d8855e2f96af188ab96fca2182aad93e22e1b5d18ef6e169d` |
 | `org.apache.commons:commons-compress:1.27.1` | POM 未声明，需人工核对 | `293d80f54b536b74095dcd7ea3cf0a29bbfc3402519281332495f4420d370d16` |
 | `org.apache.commons:commons-lang3:3.16.0` | POM 未声明，需人工核对 | `08709dd74d602b705ce4017d26544210056a4ba583d5b20c09373406fe7a00f8` |
+| `org.bouncycastle:bcprov-jdk18on:1.87` | POM 未声明，需人工核对 | `12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa` |
 | `org.jetbrains.kotlin:kotlin-stdlib:2.3.10` | Apache-2.0 | `f61662c6d3a2f8ef5bd34362a02d877772c39f393cd394feb259dfaf7f4d8437` |
 | `org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.0` | The Apache License, Version 2.0 | `4c889d1d9803f5f2eb6c1592a6b7e62369ac7660c9eee15aba16fec059163666` |
 | `org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.0` | The Apache License, Version 2.0 | `05b62804441b0c9a1920b6b7d5cf7329a4e24b6258478e32b1f046ca01900946` |

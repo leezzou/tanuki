@@ -27,6 +27,8 @@ part 'call.dart';
 part 'agents.dart';
 part 'agent_tools.dart';
 part 'local_tool_card.dart';
+part 'project_review.dart';
+part 'project_recovery.dart';
 part 'agent_lifecycle.dart';
 part 'parallel.dart';
 part 'hub.dart';
@@ -470,6 +472,8 @@ class _WorkbenchState extends State<Workbench> {
         context,
         MaterialPageRoute<void>(builder: (_) => PeerPage(chat: chat)),
       );
+    } else if (method == 'terminal' && chat.has('sshOnly')) {
+      _computerTerminal(context, chat);
     } else if (method == 'terminal' && _useLocalTerminal(chat)) {
       _localTerminal(context, chat);
     } else if (method == 'terminal' || method == 'team' || method == 'voice') {
@@ -507,7 +511,9 @@ class _WorkbenchState extends State<Workbench> {
       ] else ...[
         _files,
         _browser,
-        if ((available && nativeDsh) || _useLocalTerminal(chat))
+        if ((available && nativeDsh) ||
+            _hasSshTerminal(chat) ||
+            _useLocalTerminal(chat))
           ('terminal', Icons.terminal_rounded, '终端'),
       ],
       if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
@@ -545,7 +551,11 @@ class _WorkbenchState extends State<Workbench> {
         ('peers', Icons.groups_outlined, '并行协作'),
         ('phone', Icons.phone_android_rounded, '手机协助'),
         ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
-        ('hosts', Icons.dns_outlined, '远程主机'),
+        (
+          'hosts',
+          Icons.dns_outlined,
+          chat.has('remote') || chat.has('sshOnly') ? '远程主机' : '连接电脑',
+        ),
         if (available && nativeDsh) ('team', Icons.hub_outlined, 'Agent 团队'),
       ],
     ];
@@ -895,7 +905,18 @@ class _WorkbenchState extends State<Workbench> {
                               chat: chat,
                               request: card,
                             ),
-                            null => Composer(chat: chat, open: _open),
+                            null => switch (chat.projectEdit) {
+                              final Wire edit
+                                  when !chat.has('running') &&
+                                      !chat.has('loading') &&
+                                      !chat.has('sending') =>
+                                _ProjectEditCard(
+                                  key: ValueKey(edit['id']),
+                                  chat: chat,
+                                  edit: edit,
+                                ),
+                              _ => Composer(chat: chat, open: _open),
+                            },
                           },
                         ),
                       ],

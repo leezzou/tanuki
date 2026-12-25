@@ -13,6 +13,11 @@ void main() {
     {'id': 'PROOT', 'label': 'PRoot', 'available': false, 'detail': '未通过检查'},
   ];
   var refuse = false;
+  String? blocker;
+  int serviceStopRequests = 0;
+  final recoveryCalls = <String>[];
+  String saveStatus = 'saved';
+  String listStatus = 'ok';
 
   Future<void> tap(WidgetTester t, String text) async {
     final target = find.text(text).first;
@@ -44,11 +49,74 @@ void main() {
     var boot = bootEnabled;
     String? mapped;
     refuse = false;
+    blocker = null;
+    serviceStopRequests = 0;
+    recoveryCalls.clear();
+    saveStatus = 'saved';
+    listStatus = 'ok';
     chat = ChatModel(
       dispatch: (method, args) async {
+        if (method == 'hubStop') {
+          serviceStopRequests++;
+          return null;
+        }
+        if (method == 'hubRecovery') {
+          final action = args['action'] as String;
+          recoveryCalls.add(action);
+          expect(
+            args.keys,
+            unorderedEquals([
+              'id',
+              'action',
+              if (action == 'preview') 'item',
+              if (action == 'save') 'ticket',
+            ]),
+          );
+          if (action == 'list')
+            return {
+              'status': listStatus,
+              'items': [
+                {
+                  'id': 'opaque1',
+                  'project': '样例',
+                  'path': 'start.js',
+                  'kind': 'original',
+                  'bytes': 65,
+                  'modifiedMs': 0,
+                },
+                {
+                  'id': 'opaque2',
+                  'kind': 'unknown',
+                  'bytes': 31,
+                  'modifiedMs': 0,
+                },
+              ],
+            };
+          if (action == 'preview')
+            return {
+              'status': 'ok',
+              'name': '恢复副本-6aa11.txt',
+              'text': args['item'] == 'opaque1' ? '仅用户可见' : '未知内容',
+              'ticket': 'once',
+            };
+          if (action == 'dismiss') return {'status': 'ok'};
+          if (action == 'save') {
+            expect(args['ticket'], 'once');
+            return {'status': saveStatus, 'name': '恢复副本-6aa11.txt'};
+          }
+        }
         if (method != 'hubRuntime') throw StateError('非运行环境请求');
         calls.add(args);
         final action = args['action'];
+        if (blocker != null && (action == 'stop' || action == 'sample')) {
+          final reason = blocker == 'DSH' ? '本机 DSH 正在运行。' : '终端正在使用此环境。';
+          return {
+            'occupied': true,
+            'blocker': blocker,
+            'blockerText': reason,
+            if (action == 'stop') 'error': reason,
+          };
+        }
         if (action == 'select' && refuse) return {'error': '请先关闭本机 Agent 和终端'};
         if (action == 'select') engine = args['value'] as String;
         if (action == 'root') {
@@ -83,6 +151,7 @@ void main() {
         ];
         return {
           'ready': true,
+          'occupied': false,
           'stopped': stopped,
           'title': options.firstWhere((e) => e['id'] == engine)['label'],
           'engines': options,
@@ -157,6 +226,102 @@ void main() {
     expect(find.text('高级与诊断'), findsOneWidget);
     expect(find.text('后台运行'), findsNothing);
   }
+
+  testWidgets('恢复在明确查看后才可另存，新文件名由本机决定', (t) async {
+    await show(t, scale: 1.25);
+    await tap(t, '高级与诊断');
+    expect(recoveryCalls, isEmpty);
+    await tap(t, '恢复项目文件');
+    expect(recoveryCalls, ['list']);
+    expect(find.text('仅用户可见'), findsNothing);
+    await tap(t, '样例/start.js');
+    expect(find.text('仅用户可见'), findsOneWidget);
+    expect(find.textContaining('恢复副本-6aa11.txt'), findsOneWidget);
+    expect(recoveryCalls, ['list', 'preview']);
+    await tap(t, '另存副本');
+    expect(recoveryCalls.where((op) => op == 'save'), hasLength(1));
+    expect(find.text('仅用户可见'), findsNothing);
+    expect(find.textContaining('已另存'), findsOneWidget);
+    expect(find.text('另存副本'), findsNothing);
+  });
+
+  testWidgets('来源未确认时不猜文件名，离开提醒并清除预览', (t) async {
+    await show(t);
+    await tap(t, '高级与诊断');
+    await tap(t, '恢复项目文件');
+    await tap(t, '来源未确认');
+    expect(find.text('未知内容'), findsOneWidget);
+    for (final phase in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      t.binding.handleAppLifecycleStateChanged(phase);
+      await t.pump();
+    }
+    await t.pumpAndSettle();
+    expect(find.text('未知内容'), findsNothing);
+    expect(find.text('另存副本'), findsNothing);
+    expect(recoveryCalls, contains('dismiss'));
+    expect(recoveryCalls, isNot(contains('save')));
+  });
+
+  testWidgets('保存结果不确定时引导核对，不能重复提交', (t) async {
+    await show(t);
+    saveStatus = 'uncertain';
+    await tap(t, '高级与诊断');
+    await tap(t, '恢复项目文件');
+    await tap(t, '样例/start.js');
+    await tap(t, '另存副本');
+    expect(find.textContaining('先核对'), findsOneWidget);
+    expect(find.textContaining('恢复副本-6aa11.txt'), findsOneWidget);
+    expect(find.text('另存副本'), findsNothing);
+    expect(recoveryCalls.where((op) => op == 'save'), hasLength(1));
+    expect(recoveryCalls.where((op) => op == 'preview'), hasLength(1));
+  });
+
+  testWidgets('恢复目录被占用不显示上轮的列表也不自动重试', (t) async {
+    await show(t);
+    listStatus = 'busy';
+    await tap(t, '高级与诊断');
+    await tap(t, '恢复项目文件');
+    expect(find.text('样例/start.js'), findsNothing);
+    expect(find.textContaining('工作区正被使用'), findsOneWidget);
+    await t.pump(const Duration(seconds: 6));
+    expect(recoveryCalls, ['list']);
+    listStatus = 'ok';
+    await tap(t, '重新检查');
+    expect(find.text('样例/start.js'), findsOneWidget);
+  });
+
+  testWidgets('停止受阻时指明本机服务，选择后才请求关闭且不自动重试', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    await show(t, scale: 1.3);
+    chat.apply({'online': true, 'dshInstalled': true});
+    blocker = 'DSH';
+    await tap(t, '停止');
+    expect(find.text('本机 DSH 正在运行。'), findsOneWidget);
+    expect(serviceStopRequests, 0);
+    await tap(t, '停止 DSH');
+    expect(serviceStopRequests, 1);
+    blocker = 'TERMINAL';
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(calls.any((request) => request['action'] == 'sample'), isTrue);
+    expect(find.text('本机 DSH 正在运行。'), findsNothing);
+    expect(find.text('查看终端'), findsOneWidget);
+    blocker = null;
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(find.text('查看终端'), findsNothing);
+    expect(calls.where((row) => row['action'] == 'stop'), hasLength(1));
+    await tap(t, '停止');
+    expect(find.text('tawcroot · 已停止'), findsOneWidget);
+  });
 
   testWidgets('开机检查显示结果，关闭后不再显示旧结果或启动 Agent', (t) async {
     await show(t, bootEnabled: true);

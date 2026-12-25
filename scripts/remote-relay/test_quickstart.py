@@ -416,6 +416,9 @@ class QuickstartProcessTest(unittest.TestCase):
                 self.assertIn(link, stdout_text)
                 self.assertIn(code, stdout_text)
                 self.assertIn("手机端下一步", stdout_text)
+                self.assertIn("豆芽 → 连接电脑 → 扫码连接电脑", stdout_text)
+                self.assertIn("粘贴配对链接", stdout_text)
+                self.assertNotIn("自动读取剪贴板", stdout_text)
                 self.assertIn("已关闭局域网广播（--no-mdns）", stdout_text)
                 self.assertIn("Ctrl+C", stdout_text)
 

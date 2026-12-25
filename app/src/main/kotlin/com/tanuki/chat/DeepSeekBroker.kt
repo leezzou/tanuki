@@ -1,5 +1,6 @@
 package com.tanuki.chat
 
+import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.SecretVault
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -202,7 +203,7 @@ internal class DeepSeekBroker(
 
     suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) =
         ActiveModelRequests.run(choice) {
-            val checked = deepSeekRequest(choice.model,data)
+            val checked = deepSeekRequest(choice.model, data, allowThinking = choice.agent == AgentProgram.CODEX.name)
             val token = withContext(agentStorageIo) {
                 val row = profiles.get(choice.id)
                 check(row.isDeepSeek() && row.optBoolean("signedIn") && row.getString("revision") == choice.revision)

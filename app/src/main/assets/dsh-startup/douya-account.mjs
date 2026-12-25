@@ -6,6 +6,7 @@ import net from 'node:net';
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
+import {isDeepStrictEqual} from 'node:util';
 
 export const name = 'douya-account';
 export const inject = ['llm'];
@@ -46,45 +47,101 @@ export function generation(provider, request, signal) {
   return opts;
 }
 
+// 核对分片与最终快照。Pi 可能把同一参数解析后重新序列化，空白或键顺序变化仍等价。
+function toolArguments(raw) {
+  check(typeof raw === 'string');
+  let value;
+  try { value=JSON.parse(raw); } catch { throw Error('invalid'); }
+  check(value && typeof value === 'object' && !Array.isArray(value));
+  return value;
+}
+
+function toolChunk(calls, chunk) {
+  const {index,type}=chunk;
+  check(Number.isSafeInteger(index) && index>=0);
+  const previous=calls.get(index);
+  const part=previous ?? {id:'',name:'',raw:''};
+  if (type==='block-start') check(!previous);
+  if (type==='tool-call-delta') {
+    check(!part.call && typeof chunk.argumentsDelta==='string');
+    for (const key of ['id','name']) {
+      const value=chunk[key];
+      if (value===undefined || value==='') continue;
+      check(typeof value==='string' && (!part[key] || value===part[key]));
+      part[key]=value;
+    }
+    part.raw+=chunk.argumentsDelta;
+  }
+  if (type==='block-end') {
+    const {id,name,arguments:args}=chunk.block;
+    check(typeof id==='string' && id.trim() && (!part.id || part.id===id));
+    check(typeof name==='string' && name.trim() && (!part.name || part.name===name));
+    const call={id,name,arguments:args};
+    if (part.call) check(isDeepStrictEqual(part.call,call));
+    else part.call=call;
+  }
+  calls.set(index,part);
+}
+
+// 工具先暂存。上游可能在 block-end 之后才拒绝、截断或报错，不能以单块闭合代替整批成功。
 // 不导出思维内容、供应商原始响应、请求标识或重放状态。
 export async function* replies(stream) {
-  const text = new Set(), complete = new Set(), calls = new Map();
+  const text=new Set(), other=new Set(), calls=new Map();
+  let reason, unsupported=false;
   for await (const chunk of stream) {
-    switch (chunk.type) {
+    check(!reason);
+    const {type,index}=chunk;
+    if (type==='tool-call-delta' || type==='block-start' && chunk.blockType==='tool-call' ||
+        type==='block-end' && chunk.block.type==='tool-call') {
+      check(!other.has(index));
+      toolChunk(calls,chunk);
+      continue;
+    }
+    if (type!=='usage' && type!=='finish') {
+      check(!calls.has(index));
+      other.add(index);
+    }
+    switch (type) {
       case 'text-delta':
-        text.add(chunk.index);
+        text.add(index);
         yield {text:chunk.text};
         break;
-      case 'tool-call-delta': {
-        const call = calls.get(chunk.index) ?? {id:'',name:'',arguments:''};
-        if (chunk.id) call.id = chunk.id;
-        if (chunk.name) call.name = chunk.name;
-        call.arguments += chunk.argumentsDelta ?? '';
-        calls.set(chunk.index,call);
-        break;
-      }
-      case 'block-end': {
-        const b = chunk.block;
-        if (b.type==='text' && !text.has(chunk.index)) yield {text:b.text};
-        if (b.type==='tool-call' && !complete.has(chunk.index)) {
-          complete.add(chunk.index);
-          yield {call:{id:b.id,name:b.name,arguments:b.arguments}};
+      case 'block-end':
+        if (!['text','reasoning'].includes(chunk.block.type)) unsupported=true;
+        if (chunk.block.type==='text' && !text.has(index)) {
+          text.add(index);
+          yield {text:chunk.block.text};
         }
         break;
-      }
+      case 'block-start':
+        if (!['text','reasoning'].includes(chunk.blockType)) unsupported=true;
+        break;
+      case 'reasoning-delta':
+        break;
       case 'usage':
         yield {usage:{input:chunk.usage.inputTokens,output:chunk.usage.outputTokens}};
         break;
-      case 'finish': {
-        const reason=chunk.reason?.kind ?? chunk.reason;
-        check(!['error','cancelled','aborted'].includes(reason));
-        for (const [idx,call] of calls) if (!complete.has(idx)) yield {call};
-        yield {finish:['max-tokens','length'].includes(reason)?'length':'stop'};
-        return;
-      }
+      case 'finish':
+        reason=chunk.reason?.kind ?? chunk.reason;
+        check(!chunk.reason?.failure && ['stop','tool-calls','max-tokens','length'].includes(reason));
+        break;
+      default:
+        throw Error('invalid');
     }
   }
-  throw Error('incomplete');
+  if (!reason) throw Error('incomplete');
+  check((reason==='tool-calls') === (calls.size>0));
+  // 仍可阅读夹有未支持内容的文本，但不能在遗漏部分语义时执行工具。
+  check(!unsupported || !calls.size);
+  const ids=new Set();
+  for (const {call,raw} of calls.values()) {
+    check(call && !ids.has(call.id));
+    ids.add(call.id);
+    const args=toolArguments(call.arguments);
+    if (raw && raw!==call.arguments) check(isDeepStrictEqual(args,toolArguments(raw)));
+  }
+  for (const {call} of calls.values()) yield {call};
+  yield {finish:['max-tokens','length'].includes(reason)?'length':'stop'};
 }
 
 // 连接中断只能重建登记，不能重放已提交的请求。宿主卸载插件时停止退避计时器。

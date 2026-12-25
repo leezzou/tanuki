@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-2016-agent-workspace.md",
-  "recordSha256": "dadb43e1910535cacf09f81d686435bfc5fbeac081b8a5997c13e24e6987b74e",
-  "sourceFingerprint": "330b2d20f8230009e53206eb2cec7b89860e735df02b48472f47bd20334f17db",
-  "evidenceFingerprint": "2a65de96e80d80d7b7f4dff8293d8b3824aa9d3de07d6cff085b380028cf8a4d",
-  "fileCount": 1275
+  "record": "docs/handoffs/20261225-2200-computer-models.md",
+  "recordSha256": "4549fba29653b3218a3982f0b67e2412216930b8176446505584d8f73d56dcf2",
+  "sourceFingerprint": "09e514082ba7986b74216b8e46f2737e2c2bc7c4137b4ad26c6f210576b270a9",
+  "evidenceFingerprint": "0f9246cd5fd8b04223f9020db9ab8a154f748fb97f6de5692bf5eedce025758d",
+  "fileCount": 1347
 }

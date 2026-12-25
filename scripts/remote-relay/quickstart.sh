@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tanuki 远程连接一键启动：证书、钉扎、中继、主机端 agent 和配对提示。
+# 豆芽远程连接一键启动：证书、钉扎、中继、主机端 agent 和配对提示。
 #
 # 默认在 ~/.tanuki-relay 生成/复用自签名证书，后台启动 relay.py 与
 # host_agent.py（自动带 --cert-pin），把配对链接复制到剪贴板并在终端
@@ -38,7 +38,7 @@ CLEANED=0
 
 usage() {
   cat <<'EOF'
-Tanuki 远程连接一键启动
+豆芽远程连接一键启动
 
 用法：
   bash scripts/remote-relay/quickstart.sh [选项]
@@ -408,7 +408,7 @@ if [[ -t 1 ]]; then
   RESET=$'\033[0m'
 fi
 printf '\n%s\n' "${BOLD}============================================================${RESET}"
-printf '%s\n' "${BOLD}  Tanuki 远程连接已就绪${RESET}"
+printf '%s\n' "${BOLD}  豆芽远程连接已就绪${RESET}"
 printf '%s\n\n' "${BOLD}============================================================${RESET}"
 printf '%s\n' "  配对链接（复制到手机；含一次性密钥，勿外传）："
 printf '%s\n\n' "  ${PAIRING_LINK}"
@@ -416,14 +416,14 @@ printf '%s\n\n' "  ${BOLD}6 位核对码：  >>>  ${PAIRING_CODE}  <<<${RESET}"
 if [[ "${NO_MDNS}" -eq 1 ]]; then
   printf '%s\n' "  手机端：已关闭局域网广播（--no-mdns）；请用下面的二维码/链接配对。"
 elif [[ "${MDNS_STATUS}" -eq 1 ]]; then
-  printf '%s\n' "  手机端：打开远程页面，列表里应出现「${DISPLAY_NAME}」；不在同一网络时扫下面的码。"
+  printf '%s\n' "  手机端：打开「连接电脑」可查找「${DISPLAY_NAME}」。通过中继连接请扫码。"
 else
   printf '%s\n' "  注意：mDNS 广播未确认成功，手机可能看不到本机；请用下面的二维码/链接配对。"
 fi
 printf '%s\n' "  手机端下一步："
-printf '%s\n' "    1. 打开 Tanuki → 设置 → 远程主机 → 新增远程连接"
-printf '%s\n' "    2. 选“配对链接”：手机一般会自动读取剪贴板，读不到时粘贴上面的链接"
-printf '%s\n\n' "    3. 核对手机算出的 6 位码与上方一致并确认；首次 SSH 主机密钥确认后进入远程 DSH"
+printf '%s\n' "    1. 打开豆芽 → 连接电脑 → 扫码连接电脑"
+printf '%s\n' "    2. 扫描下方二维码，或点「粘贴配对链接」填入上面的链接"
+printf '%s\n\n' "    3. 核对两端 6 位码，填写电脑账号。首次连接还需核对 SSH 指纹"
 printf '%s\n' "  中继监听：${LISTEN}:${PORT}（主机端连接 127.0.0.1:${PORT}）"
 printf '%s\n' "  配对地址：${PAIRING_ENDPOINT}"
 printf '%s\n' "  配对文件：${PAIRING_FILE}"

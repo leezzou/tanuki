@@ -7,9 +7,9 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimeServicePolicyTest {
-    private val root = BackendProbe("DROIDSPACES", true, 13)
-    private val standard = BackendProbe("TAWCROOT", true, 31)
-    private val failed = BackendProbe("DIRECT", false, null, "不兼容")
+    private val root = BackendProbe("DROIDSPACES", true, 13, privileged = true)
+    private val standard = BackendProbe("TAWCROOT", true, 31, privileged = false)
+    private val failed = BackendProbe("DIRECT", false, null, "不兼容", privileged = false)
 
     @Test fun startupShowsActualChoiceWithoutRewritingTheManualPreference() {
         val options = listOf(root, standard, failed)

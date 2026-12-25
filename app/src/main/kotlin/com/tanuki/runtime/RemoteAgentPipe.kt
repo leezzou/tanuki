@@ -18,8 +18,7 @@ interface AgentPipe : Closeable {
 internal fun remoteAgentCommand(program: List<String>): String {
     val args = AgentProcess.checked(program)
     val target = AgentProgram.entries.single { it.argv == args }
-    val prefix = target.bin("\$HOME")?.let { "$it:" }.orEmpty()
-    return "export PATH=\"${prefix}\$HOME/.local/bin:\$PATH\" && pwd -P && exec " + args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+    return "${sshSearchPath(target)} && pwd -P && exec " + args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
 }
 
 internal suspend fun Session.openRemoteAgent(program: List<String>): AgentPipe =

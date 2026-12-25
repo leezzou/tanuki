@@ -779,7 +779,7 @@ class SetupPresentationTest {
             backToChat(activity)
             assertFalse(nodes().any { matches(it, "搜索设置") })
             instrumentation.runOnMainSync { rec.pendingPage.value = PageDestination.REMOTE }
-            find("手动填写地址")
+            find("输入电脑地址")
             click("返回上一页")
             find("打开合成抽屉")
             assertFalse(nodes().any { matches(it, "搜索设置") })
@@ -830,8 +830,8 @@ class SetupPresentationTest {
             rec.pendingPage.value = PageDestination.REMOTE
             mount(activity, state, rec, night = false, fontScale = 1f)
             // 切到远程页不应自动触发附近设备权限，手动连接必须立即可用。
-            find("远程主机")
-            find("手动填写地址")
+            find("连接电脑")
+            find("输入电脑地址")
             instrumentation.runOnMainSync {
                 org.junit.Assert.assertNull(rec.pendingPage.value)
                 state.value = firstRunModel()
@@ -844,7 +844,7 @@ class SetupPresentationTest {
             find("合成会话甲")
             awaitUiFrame()
             org.junit.Assert.assertNull(rec.pendingPage.value)
-            assertFalse(nodes().any { matches(it, "远程主机") })
+            assertFalse(nodes().any { matches(it, "连接电脑") })
         } finally { cleanup(activity) }
     }
 

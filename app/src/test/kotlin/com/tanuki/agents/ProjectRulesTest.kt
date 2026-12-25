@@ -13,6 +13,33 @@ class ProjectRulesTest {
         method: String = "create",
     ) = ProjectRules.parse(name, method, JSONObject().put("path", path).put("text", text), project)
 
+    @Test fun proposalRequiresAnExactVersionAndOnlyFullText() {
+        fun parse(params: JSONObject, method: String = "propose_edit") =
+            ProjectRules.parse("workspace_write", method, params, "approved")
+        val version = "0123456789abcdef".repeat(2)
+        val proposal = JSONObject().put("path","src/main.py").put("text","你好\n")
+        assertNull(parse(proposal))
+        for (bad in listOf("a".repeat(31),version.uppercase(),"g".repeat(32),true,13,JSONObject.NULL)) {
+            assertNull(parse(proposal.put("expectedVersion",bad)))
+        }
+        val approved = parse(proposal.put("expectedVersion",version))!!
+        assertEquals("你好\n",approved.text)
+        assertEquals(7,approved.bytes)
+        assertNull(parse(proposal,"create"))
+        assertNull(parse(proposal,"apply"))
+        assertNull(parse(proposal,"commit"))
+        assertNull(parse(proposal.put("original","caller")))
+        proposal.remove("original")
+        assertNull(parse(proposal.put("text","🌱".repeat(4097))))
+        assertEquals(16384,parse(proposal.put("text","🌱".repeat(4096)))!!.bytes)
+        assertNull(parse(proposal.put("path","../file")))
+        assertNull(parse(proposal.put("path",".ssh/file")))
+        assertNull(parse(proposal.put("path","")))
+        proposal.put("expectedVersion","b".repeat(32))
+        assertEquals(version,approved.expectedVersion)
+        assertEquals("src/main.py",approved.path)
+    }
+
     @Test fun authorizationUsesAnExactCopyAndByteCount() {
         val params = JSONObject().put("path", "src/main.py").put("text", "好\n")
         val call = ProjectRules.parse("workspace_write", "create", params, "项目")!!

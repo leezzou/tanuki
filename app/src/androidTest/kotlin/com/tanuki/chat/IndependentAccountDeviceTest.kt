@@ -6,6 +6,7 @@ import com.tanuki.agents.CliSession
 import com.tanuki.runtime.*
 import java.io.File
 import java.io.OutputStream
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -75,9 +76,20 @@ class IndependentAccountDeviceTest {
             override fun put(name: String, value: String) { rows[name] = value }
             override fun remove(name: String) { rows.remove(name) }
         }
-        val browser = args.getString("browserTurn") == "yes"
+        val failure = args.getString("browserFailure")
+        if (failure != null) {
+            require(program == AgentProgram.CLAUDE && failure in setOf("402", "403", "422", "timeout", "503"))
+            check(runtime.localAgentCount == 0 && runtime.terminals.list().isEmpty() && !runtime.hasActiveOperation)
+            check(!runtime.backends.stopped && !runtime.backends.current.getCapabilities().privileged)
+            runtime.backends.requireIdle()
+            withTimeout(45_000L) {
+                runtime.openAgentSetup(program, false, null).use { check(readSetup(it.input) {} == "INSTALLED") }
+                while (runtime.localAgentCount != 0 || runtime.hasLiveChild) delay(50)
+            }
+        }
+        val browser = failure != null || args.getString("browserTurn") == "yes"
         require(listOf(tools,browser,extensions).count { it } <= 1)
-        val api = Inference(tools)
+        val api = Inference(tools, failure)
         val service = PlanBroker(vault, OpenAiPlanApi, deepSeekApi = api)
         val profiles = AccountProfiles(vault)
         val start = android.os.SystemClock.elapsedRealtime()
@@ -120,11 +132,14 @@ class IndependentAccountDeviceTest {
                         else -> "Reply DOUYA_OK only."
                     }
                     var confirmed = false
+                    var failureReason = ""
+                    var failureMessage = ""
+                    val grants = AtomicInteger()
                     val done = kotlinx.coroutines.channels.Channel<Boolean>(2)
                     lateinit var cli: CliSession
                     cli = CliSession(program, pipe, false, {
                         stage("authorization")
-                        link.authorize(profiles)
+                        link.authorize(profiles).also { grants.incrementAndGet() }
                     }, device, verifyTools = {
                         withContext(agentStorageIo) { link.issue(profiles).isEmpty() }
                     }) { event ->
@@ -148,7 +163,11 @@ class IndependentAccountDeviceTest {
                                     stage("trust-confirmed")
                                     cli.prompt(task, trustWorkspace = true)
                                 } else {
-                                    stage(if (event["reason"] == "channel") "denied" else "failed")
+                                    if (failure != null) {
+                                        failureReason = event["reason"] as? String ?: ""
+                                        failureMessage = event["message"] as? String ?: ""
+                                        stage("model-error")
+                                    } else stage(if (event["reason"] == "channel") "denied" else "failed")
                                     done.send(false)
                                 }
                             }
@@ -157,6 +176,19 @@ class IndependentAccountDeviceTest {
                     val reader = launch { cli.run(link.config()) }
                     try {
                         val completed = done.receive()
+                        if (failure != null) {
+                            check(!completed && api.injected) { "未触发预期的上游错误" }
+                            check(api.calls.get() == 2 && grants.get() == 2) { "工具完成后不应重试模型调用" }
+                            checkNotNull(scenario).verifyOpenedOnce()
+                            check(output.isEmpty()) { "不应将 API 错误回显为模型回复" }
+                            check(failureReason == "modelRequest")
+                            val status = if (failure == "timeout") "504" else failure
+                            check("DeepSeek" in failureMessage && "浏览器" in failureMessage)
+                            check(Regex("(?<![0-9])$status(?![0-9])").containsMatchIn(failureMessage))
+                            check("登录、模型或网络" !in failureMessage && "Channel unavailable" !in failureMessage)
+                            stage("verified-model-$status")
+                            return@use
+                        }
                         assertTrue("CLI 失败，上游请求次数 ${api.calls.get()}", completed)
                         assertTrue("没有收到合成回复", "DOUYA_OK" in output)
                         assertEquals(if (browser) 6 else if (extensions) 9 else if (tools) 2 else 1, api.calls.get())
@@ -186,12 +218,93 @@ class IndependentAccountDeviceTest {
         }
     }
 
-    private class Inference(private val tools: Boolean) : DeepSeekApi {
+    /** 用实际 CLI 的恢复文件走完三次输入。被本地拒绝的内容不能随下一轮到达合成上游。 */
+    @Test fun rejectedEffortCannotReachNextRequest(): Unit = runBlocking(Dispatchers.IO) {
+        isolated()
+        runtime.backends.requireIdle()
+        val vault = object : SecretVault {
+            private val db = java.util.concurrent.ConcurrentHashMap<String,String>()
+            override fun get(name: String) = db[name]
+            override fun put(name: String, value: String) { db[name] = value }
+            override fun remove(name: String) { db.remove(name) }
+        }
+        val accepted = "CHECK_ACCEPTED_A"
+        val rejected = "CHECK_REJECTED_B"
+        val fresh = "CHECK_CONTINUE_C"
+        val seen = java.util.concurrent.CopyOnWriteArrayList<List<Boolean>>()
+        val api = Inference(false,null,"deepseek-flash") { data ->
+            seen.add(listOf(accepted,rejected,fresh).map { data.contains(it) })
+        }
+        val service = PlanBroker(vault,OpenAiPlanApi,deepSeekApi = api)
+        val profiles = AccountProfiles(vault)
+        val program = AgentProgram.CODEX
+        val id = service.deepSeek.connect("fixture-deepseek")
+        profiles.changeAccess(id,mapOf("visible" to listOf(program.name)))
+        val choice = AgentModelChoice(id,profiles.launchOptions().single()["revision"] as String,api.model)
+        val route = profiles.bindChoice(program,choice)
+        check(route.hosted && route.canChooseEffort(profiles.get(id)) && route.ensureEngine(runtime))
+        val thread = AgentThread(program).apply {
+            channel = route
+            connection = "isolated"
+            activeModel = api.model
+            effortSupported = true
+        }
+        try {
+            PlanPort.attach(runtime,service)
+            withTimeout(150000L) {
+                runtime.openProgram(program,null).use { pipe ->
+                    val events = kotlinx.coroutines.channels.Channel<String>(4)
+                    val cli = CliSession(program,pipe,false,{ route.authorize(profiles) }) { frame ->
+                        thread.update(frame)
+                        when (frame["type"]) {
+                            "ready","done" -> events.send(frame["type"] as String)
+                            "error" -> events.send(frame["reason"] as? String ?: "error")
+                        }
+                    }
+                    val reader = launch { cli.run(route.config()) }
+                    suspend fun ask(text: String, effort: String? = null): String {
+                        thread.draft = text
+                        thread.stageSend(text)
+                        thread.dispatchPrompt()
+                        cli.prompt(text,reasoningEffort=effort)
+                        return events.receive()
+                    }
+                    try {
+                        assertEquals("ready",events.receive())
+                        assertEquals("done",ask(accepted))
+                        assertEquals(listOf(listOf(true,false,false)),seen.toList())
+                        assertEquals("reasoningContext",ask(rejected,"high"))
+                        assertEquals(1,api.calls.get())
+                        val before = thread.draft == rejected && thread.history.none { it["text"] == rejected }
+                        val detached = thread.archiveSession.isEmpty()
+                        assertEquals("done",ask(fresh))
+                        assertEquals(2,api.calls.get())
+                        assertEquals(true,seen[1][0])
+                        assertEquals(false,seen[1][1])
+                        assertEquals(true,seen[1][2])
+                        assertTrue("本地拒绝后应保留草稿且不写入已发送历史",before)
+                        assertTrue("不能恢复含未发送消息的 CLI 线程",detached)
+                    } finally { reader.cancelAndJoin() }
+                }
+                while (runtime.localAgentCount != 0) delay(50)
+            }
+            isolated()
+        } finally {
+            PlanPort.attach(runtime,app.planAccounts.broker)
+            ChannelHost.refreshPlans()
+        }
+    }
+
+    private class Inference(
+        private val tools: Boolean, private val failure: String?,
+        val model: String = "deepseek-test-code", private val inspect: (String) -> Unit = {}
+    ) : DeepSeekApi {
+        @Volatile var injected = false
+            private set
         @Volatile var scenario: BrowserToolScenario? = null
         @Volatile var local: IndependentToolsScenario? = null
         val calls = AtomicInteger()
         private var listModels = false
-        val model = "deepseek-test-code"
         override fun initialize(data: JSONObject): JSONObject = error("无真实授权")
         override fun exchange(data: JSONObject): JSONObject = error("无真实授权")
         override fun cancel(data: JSONObject) = Unit
@@ -205,9 +318,19 @@ class IndependentAccountDeviceTest {
             val turn = calls.incrementAndGet()
             val text = data.toString(Charsets.UTF_8)
             val input = JSONObject(text)
+            inspect(text)
             check(token == "fixture-deepseek" && token !in text)
             check(input.getString("model") == model && input.getBoolean("stream"))
-            val web = scenario?.next(turn, input) ?: local?.next(turn,input)
+            val web = if (failure != null) {
+                val action = checkNotNull(scenario).opening(turn, input)
+                if (turn == 2) {
+                    // 第二次请求已经经过宿主协议校验。仅当模型收到了实际导航回执时才模拟上游失败。
+                    injected = true
+                    if (failure == "timeout") throw SocketTimeoutException()
+                    throw PlanApiFailure(failure.toInt())
+                }
+                checkNotNull(action)
+            } else scenario?.next(turn, input) ?: local?.next(turn,input)
             val invoke = web != null || (tools && turn == 1)
             if (tools && turn == 2) {
                 val blocks = input.getJSONArray("messages").objects().flatMap {

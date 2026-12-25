@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import android.net.LocalSocket
 import android.os.SystemClock
+import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.RuntimeManager
 import com.tanuki.runtime.Snapshot
 import com.tanuki.runtime.usingPhone
@@ -15,6 +16,22 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+
+// 未核身的连接只得到拒绝。核身后只传递固定状态，不把渠道正文、路径或例外内容送入 CLI。
+internal fun hostedFailure(error: Exception, verified: Boolean): Int {
+    if (!verified) return 403
+    return when (error) {
+        is PlanApiFailure -> when (error.status) {
+            400,401,402,403,404,408,409,413,422,429,500,502,503,504 -> error.status
+            else -> 502
+        }
+        is java.net.SocketTimeoutException -> 504
+        is java.io.IOException -> 502
+        is kotlinx.coroutines.CancellationException, is IllegalStateException -> 409
+        is IllegalArgumentException, is org.json.JSONException -> 422
+        else -> 500
+    }
+}
 
 /** 与本机引擎既有的握手复用同一个 UID 校验入口。DSH 只能通过当前登记进程使用自己的模型。 */
 internal object PlanPort {
@@ -79,11 +96,17 @@ internal object PlanPort {
             passes.issue(
                 PlanSelection(binding.id, binding.revision, binding.model, binding.agent.name)
             )
-        return JSONObject().put("provider", if (validDeepSeekId(binding.id)) DEEPSEEK_PROVIDER else "plan").put("address", address).put("ticket", ticket)
+        val deepSeek = validDeepSeekId(binding.id)
+        return JSONObject().put("provider", if (deepSeek) DEEPSEEK_PROVIDER else "plan")
+            .put("address", address).put("ticket", ticket).apply {
+                // 票据只消费一次。另用本次账号授权的随机版本隔离桥内思考记录。
+                if (deepSeek && binding.agent == AgentProgram.CODEX) put("reasoningRevision", binding.revision)
+            }
     }
 
     fun serve(socket: LocalSocket, header: String, input: InputStream) {
         var started = false
+        var verified = false
         fun status(code: Int) {
             check(!started)
             started = true
@@ -138,6 +161,7 @@ internal object PlanPort {
                         )
                     }
             check(local())
+            verified = true
             // 请求体已收完，之后不能用握手超时误杀等待首字的长推理。
             socket.soTimeout = 0
             runBlocking {
@@ -148,12 +172,7 @@ internal object PlanPort {
                 }
             }
         } catch (failure: Exception) {
-            if (!started)
-                status(
-                    if (failure is PlanApiFailure && failure.status in setOf(400, 401, 403, 429))
-                        failure.status
-                    else 403
-                )
+            if (!started) status(hostedFailure(failure, verified))
         }
     }
 }

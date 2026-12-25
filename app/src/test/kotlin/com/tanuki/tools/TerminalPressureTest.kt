@@ -29,6 +29,64 @@ class TerminalPressureTest {
         }
     }
 
+    @Test fun aBackgroundDisplayResumesOnlyOnceWithoutSendingInputAgain() = runBlocking {
+        val pipe = Pipe()
+        val tab = LocalTerminal(this, pipe, 80, 24)
+        try {
+            val first = tab.attach()
+            first.receive()
+            tab.write(first, "输入只发送一次")
+            withTimeout(1500) { while (pipe.output.toString("UTF-8").count { it == '\n' } < 2) delay(5) }
+            val display = TerminalDisplay(50)
+            pipe.send("z".repeat(32768))
+            assertTrue(display.send(first.receive()) {})
+            assertFalse(display.send(first.receive()) {})
+            assertTrue(tab.pauseDisplay(first))
+            first.cancel()
+            assertThrows(IllegalStateException::class.java) { tab.write(first, "旧连接") }
+            repeat(5) { pipe.send("$it".repeat(16384)) }
+            pipe.send("后台末尾🌱")
+            val next = tab.resumeDisplay(first)
+            val screen = StringBuilder(next.receive()["screen"] as String)
+            withTimeout(2000) {
+                while (!screen.endsWith("后台末尾🌱")) screen.append(next.receive()["data"])
+            }
+            assertTrue(screen.endsWith("4".repeat(16384) + "后台末尾🌱"))
+            assertThrows(IllegalStateException::class.java) { tab.resumeDisplay(first) }
+            assertThrows(IllegalStateException::class.java) { tab.write(first, "过期") }
+            assertEquals(2, pipe.output.toString("UTF-8").count { it == '\n' })
+            assertEquals("running", tab.info()["state"])
+        } finally { tab.close() }
+    }
+
+    @Test fun resumeCannotDisplaceAnotherReaderEvenIfTheReplacementHasLeft() = runBlocking {
+        val pipe = Pipe()
+        val tab = LocalTerminal(this, pipe, 80, 24)
+        try {
+            val first = tab.attach()
+            assertThrows(IllegalStateException::class.java) { tab.resumeDisplay(first) }
+            assertTrue(tab.pauseDisplay(first))
+            first.cancel()
+            val other = tab.attach()
+            assertFalse(tab.pauseDisplay(first))
+            assertThrows(IllegalStateException::class.java) { tab.resumeDisplay(first) }
+            tab.write(other, "仍可输入")
+            assertTrue(tab.pauseDisplay(other))
+            other.cancel()
+            assertThrows(IllegalStateException::class.java) { tab.resumeDisplay(first) }
+            pipe.send("只读的末尾")
+            pipe.end()
+            withTimeout(2000) { while (tab.info()["state"] != "exited") delay(5) }
+            val readonly = tab.resumeDisplay(other)
+            val snapshot = readonly.receive()
+            assertEquals(false, snapshot["writable"])
+            assertEquals("只读的末尾", snapshot["screen"])
+            assertTrue(readonly.receiveCatching().isClosed)
+            assertThrows(IllegalStateException::class.java) { tab.write(readonly, "已退出") }
+            Unit
+        } finally { tab.close() }
+    }
+
     @Test fun aFullDisplayKeepsInputAliveAndCancelDoesNotCloseTheShell() = runBlocking {
         val pipe = Pipe()
         val tab = LocalTerminal(this,pipe,80,24)

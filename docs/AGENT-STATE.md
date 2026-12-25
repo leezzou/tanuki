@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.45 账号、助手与工作区](handoffs/20261225-2016-agent-workspace.md)。起点为合并 0.1.44 的 5afe41a3246197fac48e1db04b4a10ad43c4c1af。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 50，targetSdk 28。
+当前交接为 [0.1.46 从手机连接电脑与模型回传](handoffs/20261225-2200-computer-models.md)。起点为合并 0.1.45 的 2661a58c05f001c288daf04b4c45686d023253e5。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 51，targetSdk 28。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-25 | [从手机连接电脑与模型回传](handoffs/20261225-2200-computer-models.md) | 普通 SSH、电脑端多窗口终端和桌面扫码。Claude 反馈区分模型错误和网页操作。继续验证真实授权、非 DSH 桌面会话与真机。 |
 | 2026-12-25 | [账号、助手与工作区](handoffs/20261225-2016-agent-workspace.md) | 首次授权选助手，本机文件工作区、八款 CLI、分批终端和中断恢复。旧渠道保留可见范围，建议逐项核对。 |
 | 2026-12-25 | [本机扩展和项目](handoffs/20261225-1922-local-extensions.md) | 七款本机 CLI 接浏览器。MCP、技能和项目可按助手分配。 |
 | 2026-12-25 | [助手工具](handoffs/20261225-1831-agent-tools.md) | 本机三款助手接入浏览器，独立的共享文件与手机协助权限。 |
 | 2026-12-25 | [特权运行环境](handoffs/20261225-1740-root-runtime.md) | 内置容器和兼容 chroot，真机 Root 未验收。 |
-| 2026-12-25 | [运行环境与本机终端](handoffs/20261225-1640-runtime-backend.md) | 统一进程与操作接口，非 Root 三种运行方式实测选择，终端不依赖 DSH。剩余 Root、协议与扩展见[架构](RUNTIME-ARCHITECTURE.md) |
 
 ## 全局未验证与暂停项
 

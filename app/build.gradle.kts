@@ -15,8 +15,8 @@ android {
         minSdk = 26
         // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 50
-        versionName = requestedVersion ?: "0.1.45"
+        versionCode = configuredCode ?: 51
+        versionName = requestedVersion ?: "0.1.46"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -125,6 +125,7 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     // 直连 SSH 隧道：纯 Java、Revised BSD，避免为最小切片引入大型终端/中继框架。
     implementation("com.github.mwiede:jsch:2.28.8")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     // 扫描电脑端配对二维码；结果只在内存中交给现有严格解析器，不上传图片。
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")

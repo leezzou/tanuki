@@ -203,7 +203,8 @@ class RemoteHostMachine {
                 error = "",
                 managedConnectionId = null,
                 agentConnectionId = null,
-                cookieScope = DshCookieIsolation.LOCAL_SCOPE
+                cookieScope = DshCookieIsolation.LOCAL_SCOPE,
+                agentScope = DshCookieIsolation.LOCAL_SCOPE
             )
         }
     }
@@ -222,7 +223,8 @@ class RemoteHostMachine {
                 error = "",
                 managedConnectionId = null,
                 agentConnectionId = null,
-                cookieScope = DshCookieIsolation.LOCAL_SCOPE
+                cookieScope = DshCookieIsolation.LOCAL_SCOPE,
+                agentScope = DshCookieIsolation.LOCAL_SCOPE
             )
         }
     }
@@ -240,7 +242,8 @@ class RemoteHostMachine {
             error = "",
             managedConnectionId = null,
             agentConnectionId = null,
-            cookieScope = DshCookieIsolation.LOCAL_SCOPE
+            cookieScope = DshCookieIsolation.LOCAL_SCOPE,
+            agentScope = DshCookieIsolation.LOCAL_SCOPE
         )
     }
 
@@ -264,7 +267,8 @@ class RemoteHostMachine {
             error = "",
             managedConnectionId = managedConnectionId,
             agentConnectionId = agentConnectionId,
-            cookieScope = cookieScope
+            cookieScope = cookieScope,
+            agentScope = cookieScope
         )
     }
 
@@ -293,7 +297,8 @@ class RemoteHostMachine {
             error = message,
             managedConnectionId = null,
             agentConnectionId = null,
-            cookieScope = DshCookieIsolation.LOCAL_SCOPE
+            cookieScope = DshCookieIsolation.LOCAL_SCOPE,
+            agentScope = DshCookieIsolation.LOCAL_SCOPE
         )
     }
 
@@ -309,7 +314,8 @@ class RemoteHostMachine {
             error = "",
             managedConnectionId = null,
             agentConnectionId = null,
-            cookieScope = DshCookieIsolation.LOCAL_SCOPE
+            cookieScope = DshCookieIsolation.LOCAL_SCOPE,
+            agentScope = DshCookieIsolation.LOCAL_SCOPE
         )
     }
 }
