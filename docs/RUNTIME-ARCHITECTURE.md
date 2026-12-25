@@ -1,5 +1,13 @@
 # 运行环境、程序与模型
 
+## 0.1.43 本机工具与助手分离
+
+`RuntimeManager.deviceTools` 持有按程序保存的策略，`AgentPool` 给本机会话提供受控接口，`CliSession` 和 `cli/local-tools.cjs` 只建立本轮使用的临时连接。浏览器由 Android 宿主管理，DSH 的配置文件和进程不参与外部 CLI 的浏览器启动与调用。`assets/tools/douya-mcp.mjs` 由 DSH 和 CLI 共用工具定义。
+
+Claude Code 使用逐轮 MCP 配置和工具清单，Codex 使用命令行 MCP 配置和命名空间，OpenCode 使用本轮工具配置。接入手册见[工作台工具](WORKBENCH-TOOLS.md)。其余 CLI、用户自己的 MCP 服务和技能仍要独立接入。本机项目的可写能力和手机共享文件的只读授权也必须分别处理。
+
+核对资料包括 [Claude Code MCP](https://code.claude.com/docs/en/mcp#tool-search)、[Codex MCP](https://developers.openai.com/codex/mcp/) 和 [Codex 的工具类型](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/models.rs)。
+
 ## 0.1.42 内置特权后端
 
 在相同的运行接口上加入 [DroidSpacesBackend 与 ChrootBackend](../app/src/main/kotlin/com/tanuki/runtime/PrivilegedBackend.kt)。用户主动授权后才启用特权探测。综合操作系统能力和实际命令结果优先选择完整容器，缺少能力时降到兼容 chroot 或免 Root。读写挂载增加进程外租约，终端和普通对话进程在普通用户下工作。工具安装、更新与授权适配继续由兼容装载器承担。免 Root 后端改为三轮轮换测量，单独切换时不会用一次冷启动替换整轮测量结果。

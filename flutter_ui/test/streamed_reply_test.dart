@@ -21,6 +21,46 @@ void main() {
     return chat;
   }
 
+  testWidgets('外部助手的连续调用在同一张卡片里更新，跨文字分开并保留分支序号', (t) async {
+    final chat = await mount(t);
+    Map<String, dynamic> tool(int i) => {
+      'seq': i,
+      'call': 'call-$i',
+      'steps': [
+        {'name': '操作$i', 'status': 'SUCCESS'},
+      ],
+    };
+    chat.apply({
+      'cli': true,
+      'history': [first, tool(2), tool(3)],
+    });
+    await t.pumpAndSettle();
+    await t.tap(find.text('2 个步骤'));
+    await t.pumpAndSettle();
+    expect(find.text('操作2 · 完成'), findsOneWidget);
+    chat.apply({
+      'history': [
+        first,
+        tool(2),
+        tool(3),
+        tool(4),
+        tool(5),
+        {'seq': 6, 'text': '下一项'},
+        tool(7),
+      ],
+    });
+    await t.pumpAndSettle();
+    expect(find.text('4 个步骤'), findsOneWidget);
+    expect(find.text('1 个步骤'), findsOneWidget);
+    expect(find.text('操作5 · 完成'), findsOneWidget);
+    expect(
+      chat.history.map((row) => row['seq']),
+      orderedEquals([1, 2, 3, 4, 5, 6, 7]),
+    );
+    expect((chat.history[1]['steps'] as List).length, 1);
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('代码区可关闭自动换行横向阅读，切换不会改写原文和草稿', (t) async {
     final chat = await mount(t);
     final line = 'echo ' + ('sample text ' * 20).trim();

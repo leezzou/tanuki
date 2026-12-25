@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+
 // Markdown 和终端依赖 SDK 版 Material 的主题与本地化类型。
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:gpt_markdown/gpt_markdown.dart' as md;
 import 'package:val_highlight/languages/all.dart' show allLanguagesRegistry;
 import 'package:val_highlight_flutter/val_highlight_flutter.dart' as syntax;
+
 import 'chat.dart';
 import 'style.dart';
 import 'go_motion.dart';
@@ -23,6 +25,7 @@ part 'composer.dart';
 part 'questions.dart';
 part 'call.dart';
 part 'agents.dart';
+part 'agent_tools.dart';
 part 'agent_lifecycle.dart';
 part 'parallel.dart';
 part 'hub.dart';
@@ -314,6 +317,8 @@ class _WorkbenchState extends State<Workbench> {
     } else if (method == 'closeCurrent') {
       final active = _currentAgent(chat);
       if (active != null) closeExternal(context, chat, active);
+    } else if (method == 'agentTools') {
+      showAgentTools(context, chat);
     } else if (method == 'agentUpdate') {
       if (chat.has('cli') && !chat.has('relayOnly')) {
         chooseAgent(context, chat, updateProgram: chat.text('program'));
@@ -398,6 +403,8 @@ class _WorkbenchState extends State<Workbench> {
                 chat.text('program').isNotEmpty &&
                 chat.text('program') != 'CUSTOM')
               ('agentUpdate', Icons.system_update_alt_rounded, '更新 Agent'),
+            if (chat.has('cli') && chat.has('agentToolsAvailable'))
+              ('agentTools', Icons.admin_panel_settings_outlined, '工具权限'),
             if (_currentAgent(chat) != null)
               ('closeCurrent', Icons.power_settings_new_rounded, '关闭 Agent'),
             if (!chat.has('cli') &&

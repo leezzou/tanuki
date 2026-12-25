@@ -195,3 +195,51 @@ test('DeepSeek 登录只从宿主账号端口取得 Messages 流，Codex 使用 
   assert.throws(()=>gateway.destination(route,'messages',model,true));
   await assert.rejects(gateway.planStream({...route,address:'invalid'},request));
 });
+
+test('Codex 命名空间工具保留在其他协议和下一轮上下文，恢复原名后才交回执行方',async t=>{
+  const body=sample('responses',false);
+  const nested={type:'function',name:'browser_view',parameters:{type:'object',properties:{action:{type:'string'}}}};
+  body.tools.push({type:'namespace',name:'mcp__douya',tools:[nested]});
+  const {invoke,seen}=await setup(t,'openai',(_,res)=>chunked(res,[
+    {choices:[{delta:{tool_calls:[{index:0,id:'A',function:{name:'mcp__douya__browser_view',arguments:'{"action":"tabs"}'}}]},
+      finish_reason:'tool_calls'}]},
+  ]));
+  const response=await invoke('responses',false,{body});
+  assert.equal(response.status,200);
+  assert.deepEqual(seen[0].payload.tools.map(f=>f.function.name),['weather','mcp__douya__browser_view']);
+  const [call]=JSON.parse(response.text).output;
+  assert.deepEqual([call.type,call.namespace,call.name,call.call_id],['function_call','mcp__douya','browser_view','A']);
+  body.input.push(call,{type:'function_call_output',call_id:'A',output:'synthetic page'});
+  const canonical=gateway.requestOf('responses',body,model);
+  for(const api of ['chat','messages','gemini']){
+    const request=gateway.outgoing(api,canonical);
+    const text=JSON.stringify(request);
+    assert.ok(text.includes('synthetic page'));
+    assert.ok(text.split('mcp__douya__browser_view').length>=3);
+  }
+  body.stream=true;
+  const stream=(await invoke('responses',true,{body})).text;
+  assert.match(stream,/response\.completed/);
+  assert.ok(stream.split('"namespace":"mcp__douya"').length>=4);
+});
+
+test('同名、超长工具与失效历史不能串到另一个命名空间',()=>{
+  const body=sample('responses');
+  const fn={type:'function',name:'open'};
+  const group=name=>({type:'namespace',name,tools:[fn]});
+  body.tools.push({...fn,name:'local__open'},group('local'),group('local_2'),group('very-long-'.repeat(20)));
+  const mapped=gateway.requestOf('responses',body,model).tools.map(t=>t.name);
+  assert.equal(new Set(mapped).size,5);
+  assert.ok(mapped.every(v=>/^[A-Za-z0-9_-]{1,64}$/.test(v)));
+  assert.equal(mapped[1],'local__open');
+  assert.equal(mapped[3],'local_2__open');
+  body.input.push({type:'function_call',call_id:'C',namespace:'removed',name:'open',arguments:'{}'});
+  const after=gateway.requestOf('responses',body,model);
+  assert.equal(after.messages.at(-1).content.at(-1).name,'removed__open');
+  assert.equal(after.tools.length,5);
+  body.tools.push(group('local'));
+  assert.throws(()=>gateway.requestOf('responses',body,model));
+  body.tools.pop();
+  body.tools.push({type:'namespace',name:'x',tools:[{type:'mcp',name:'untrusted'}]});
+  assert.throws(()=>gateway.requestOf('responses',body,model));
+});

@@ -323,7 +323,7 @@ class MainActivity : ComponentActivity() {
                 runCatching { BrowserIntegration.publish(this@MainActivity, manager.paths, controller.connection) }
                     .onFailure { withContext(Dispatchers.Main) { browserUnavailable = "Agent 连接准备失败，普通浏览仍可用；请检查同名 Skill 或重新打开应用。" } }
             }
-        }.onFailure { browserUnavailable = "浏览器需要支持独立资料的新版 WebView。" }
+        }.onFailure { browserUnavailable = "内置浏览器未能启动。请更新 Android System WebView 和 Chrome，再重新打开豆芽。" }
         setContent {
             TanukiTheme {
                 val s by manager.state.collectAsState()

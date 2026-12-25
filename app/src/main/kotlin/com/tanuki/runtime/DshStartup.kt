@@ -72,7 +72,11 @@ object DshStartup {
             val path = script.toPath()
             check(Files.notExists(path, LinkOption.NOFOLLOW_LINKS) ||
                 Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) { "DSH 启动组件被重定向" }
-            val folder = if (name=="model-gateway.cjs") "cli" else "dsh-startup"
+            val folder = when (name) {
+                "model-gateway.cjs" -> "cli"
+                "douya-mcp.mjs" -> "tools"
+                else -> "dsh-startup"
+            }
             val bytes = context.assets.open("$folder/$name").use { it.readBytes() }
             check(bytes.isNotEmpty()) { "DSH 启动组件为空" }
             if (!script.isFile || script.length() != bytes.size.toLong() || !script.readBytes().contentEquals(bytes)) {

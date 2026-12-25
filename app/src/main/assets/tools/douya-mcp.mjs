@@ -39,7 +39,12 @@ const output=(value)=>({content:[{type:'text',text:JSON.stringify(value)}]});
 const fail=(error='unavailable')=>({...output({error}),isError:true});
 const errorOf=value=>/^[a-z_]{1,64}$/.test(String(value))?String(value):'unavailable';
 
-async function status(io){
+async function status(io,visible){
+  if (visible) {
+    const {result:b}=await io.browser('status',{});
+    return output({browser: b ? {authorized:b.authorized===true && visible.includes('browser_action'),
+      view:'ordinary_pages',closed:b.closed===true}:'unavailable'});
+  }
   const [b,f]=await Promise.allSettled([io.browser('status',{}),io.files('status',{})]);
   const browser=b.value?.result;
   const files=f.value?.result;
@@ -49,10 +54,11 @@ async function status(io){
     phoneControl:'手机协助需在豆芽单独授权并逐次确认。完全权限不代替手机授权。',
   });
 }
-export async function invoke(name,args,io=local){
+export async function invoke(name,args,io=local,visible){
+  if(visible&&!visible.includes(name))return fail('tool_disabled');
   if(!valid(tools.find(t=>t.name===name)?.inputSchema,args))return fail('invalid_request');
   try{
-    if(name==='status')return await status(io);
+    if(name==='status')return await status(io,visible);
     const {action,...params}=args;
     if(name==='android_screen'||name==='android_click'){
       if(name==='android_click'&&!/^[a-f0-9]{16}$/.test(params.id))return fail('invalid_request');
@@ -74,6 +80,8 @@ export async function invoke(name,args,io=local){
       return output(result.result);
     }
     const result=await io.browser(action,params);
+    if(!result.ok && result.error?.code==='webview_update_required')
+      return {...output({error:'webview_update_required',message:'请更新 Android System WebView 和 Chrome，再重新打开豆芽。'}),isError:true};
     if(!result.ok)return fail(errorOf(result.error?.code??result.error));
     if(action==='screenshot'){
       const {base64,...meta}=result.result;
@@ -85,7 +93,7 @@ export async function invoke(name,args,io=local){
     return fail(name.startsWith('android_')?'phone_approval_required':'unavailable');
   }
 }
-export async function respond(frame,io=local){
+export async function respond(frame,io=local,visible){
   if(!object(frame)||frame.jsonrpc!=='2.0'||typeof frame.method!=='string')return null;
   const {method,id,params}=frame;
   if(typeof id!=='string'&&!Number.isSafeInteger(id))return null;
@@ -97,8 +105,8 @@ export async function respond(frame,io=local){
       return {...reply,result:{protocolVersion,serverInfo:{name:'douya-phone',version:'1.0.0'},capabilities:{tools:{}}}};
     }
     case 'ping':return {...reply,result:{}};
-    case 'tools/list':return {...reply,result:{tools}};
-    case 'tools/call':return {...reply,result:await invoke(params?.name,params?.arguments??{},io)};
+    case 'tools/list':return {...reply,result:{tools:visible?tools.filter(t=>visible.includes(t.name)):tools}};
+    case 'tools/call':return {...reply,result:await invoke(params?.name,params?.arguments??{},io,visible)};
     default:return {...reply,error:{code:-32601,message:'未知方法'}};
   }
 }

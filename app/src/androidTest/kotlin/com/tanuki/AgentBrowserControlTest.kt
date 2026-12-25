@@ -334,7 +334,7 @@ class AgentBrowserControlTest {
         LocalPage().use { page ->
             page.htmlOverride = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><p>$longText</p>" +
                 (0 until 150).joinToString("") { "<button>Button $it</button>" } +
-                "<input type=password value='PUBLIC_PASSWORD_SENTINEL'><textarea>PUBLIC_DRAFT_SENTINEL</textarea>"
+                "<input type=password value='PUBLIC_PASSWORD_SENTINEL'><input autocomplete=one-time-code placeholder='SYNTHETIC_OTP'><textarea>PUBLIC_DRAFT_SENTINEL</textarea>"
             val intent = android.content.Intent(instrumentation.targetContext, MainActivity::class.java)
             androidx.test.core.app.ActivityScenario.launch<MainActivity>(intent).use { scenario ->
                 scenario.onActivity { it.setContentView(controller.webView) }
@@ -359,6 +359,8 @@ class AgentBrowserControlTest {
                 val second=rpc("snapshot",params=JSONObject().put("elementOffset",first.getInt("nextElementOffset"))).getJSONObject("result")
                 val controls=second.getJSONArray("elements")
                 assertTrue((0 until controls.length()).any { controls.getJSONObject(it).optString("label")=="Button 149" })
+                assertFalse(controls.toString().contains("SYNTHETIC_OTP"))
+                assertFalse((0 until controls.length()).any { controls.getJSONObject(it).optString("type")=="password" })
                 assertTrue(second.isNull("nextElementOffset"))
                 assertFalse(second.getBoolean("scanTruncated"))
             }

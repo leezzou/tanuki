@@ -330,6 +330,8 @@ internal class WorkspaceHub(
         val mode = runtime.backends.current
         return mapOf(
             "channelRevision" to channelRevision,
+            "agentToolsAvailable" to (!agents.remote && s.remote.usingPhone &&
+                agents.current?.program?.let { it in com.tanuki.agents.DeviceToolPolicy.supported } == true),
             "preferences" to revision, "simple" to prefs.getBoolean("simple", true),
             "reduceMotion" to prefs.getBoolean("reduceMotion", false), "needsGuide" to guide,
             "runtimeStopped" to runtime.backends.stopped,
@@ -355,6 +357,16 @@ internal class WorkspaceHub(
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
                        permissionAvailable: () -> Boolean): Any? {
+        if (call.method == "hubExtDevices" || call.method == "hubExtAccess") return withContext(agentStorageIo) {
+            check(!agents.remote && runtime.state.value.remote.usingPhone)
+            val registry = runtime.deviceTools
+            if (call.method == "hubExtAccess") {
+                val program = AgentProgram.valueOf(requireNotNull(call.argument<String>("program")))
+                registry.change(program, requireNotNull(call.argument<String>("kind")),
+                    requireNotNull(call.argument<String>("mode")), requireNotNull(call.argument<Number>("revision")).toLong())
+            }
+            registry.list()
+        }
         if (call.method == "hubRuntime") {
             check(!agents.remote && runtime.state.value.remote.usingPhone)
             val action = requireNotNull(call.argument<String>("action"))

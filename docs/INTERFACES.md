@@ -1,5 +1,11 @@
 # 豆芽接口契约
 
+## 0.1.43 本机助手工具
+
+- 仅本机可调用 `hubExtDevices`。返回 `browserAvailable` 以及 `items` 数组，包含 `program, title, revision, browser, files, phone`。`hubExtAccess(program, kind, mode, revision)` 使用乐观锁并返回最新快照。浏览器模式为 control、view、off，共享文件为 view、off，手机为 confirm、off。拒绝未支持程序、旧版本和跨主机更改。
+- `DeviceTools.names()` 只列出此助手可见的工具，`invoke(name, method, params, active)` 要求主机、调用、权限和参数仍有效。status、browser_view、browser_action、shared_files、android_screen 和 android_click 通过共享 MCP 服务调用。CLI 使用当轮连接。DSH 保留其受控连接。新模式不允许访问 DSH 控制接口。
+- Responses 的工具命名空间通过运行时建立的映射适配其他协议，回传时按原名和作用域恢复。历史工具调用和结果保持各自的标识。连续单工具事件仅在外部助手的 Flutter 渲染层合并，保留原始历史与中断状态。
+
 ## 0.1.42 特权后端
 
 - hubRuntime 增加 root 操作，enabled 为 true 时必须由本机用户确认。设置状态返回 canAskRoot、rootEnabled、rootStatus、rootNamespaces、rootContainer、rootNetwork。普通检测和采样不能发起或恢复授权。只返回已通过内核检查的特权选项，停止使用后立即移除。

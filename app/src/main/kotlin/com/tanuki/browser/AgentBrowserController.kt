@@ -127,12 +127,15 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
             main.postDelayed(this, 1000)
         }
     }
-    private data class ActionPermit(val nonce: String, val ticket: BrowserPermissionGate.Ticket, val document: String, val expires: Long)
+    private data class ActionPermit(
+        val nonce: String, val ticket: BrowserPermissionGate.Ticket, val document: String,
+        val expires: Long, val active: () -> Boolean
+    )
     private inner class ActionBridge {
         @JavascriptInterface fun consume(nonce: String): Boolean {
             val next = permit.get() ?: return false
             if (nonce != next.nonce || !permit.compareAndSet(next, null)) return false
-            return !stopped.get() && gate.valid(next.ticket) && documentId == next.document &&
+            return !stopped.get() && next.active() && gate.valid(next.ticket) && documentId == next.document &&
                 android.os.SystemClock.elapsedRealtime() < next.expires
         }
     }
@@ -756,7 +759,20 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
         } catch (_: Exception) { /* Closed/revoked connections carry no diagnostic secrets. */ }
     }
 
-    private fun dispatch(request: JSONObject): Reply {
+    /** 只能由本机受信任的桥接调用，调用者不能设置客户端身份、申请控制权或取得连接凭据。 */
+    internal fun localRequest(method: String, params: JSONObject, alive: () -> Boolean): JSONObject {
+        check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper())
+        if (!alive() || method == "request_control") return error("permission_required")
+        return try {
+            val result = dispatch(JSONObject().put("clientId", connection.clientId).put("method", method)
+                .put("params", params), alive)
+            if (alive() && gate.current(result.epoch) && (result.ticket == null || gate.valid(result.ticket)))
+                result.body else error("permission_revoked")
+        } catch (e: RpcFailure) { error(e.code) }
+        catch (_: Exception) { error("request_failed") }
+    }
+
+    private fun dispatch(request: JSONObject, alive: () -> Boolean = { true }): Reply {
         val client = request.opt("clientId") as? String ?: throw RpcFailure("invalid_client")
         if (!client.matches(Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"))) throw RpcFailure("invalid_client")
         val normalized = UUID.fromString(client).toString()
@@ -772,7 +788,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
         if (documentRequest && !operationBusy.compareAndSet(false, true)) throw RpcFailure("operation_busy")
         val result = CompletableFuture<JSONObject>()
         val active = AtomicBoolean(true)
-        fun valid() = active.get() && gate.current(epoch) && (ticket == null || gate.valid(ticket))
+        fun valid() = active.get() && alive() && gate.current(epoch) && (ticket == null || gate.valid(ticket))
         val task = Runnable {
             if (!valid()) { result.complete(error("permission_revoked")); return@Runnable }
             try {
@@ -807,7 +823,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
                         })
                     }
                     if (reading) readPage(method, params, completion)
-                    else execute(method, params, ticket!!, completion)
+                    else execute(method, params, ticket!!, ::valid, completion)
                 }
             } catch (e: RpcFailure) { result.complete(error(e.code)) }
               catch (_: Exception) { result.complete(error("operation_failed")) }
@@ -853,7 +869,11 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
         }
     }
 
-    private fun execute(method: String, params: JSONObject, ticket: BrowserPermissionGate.Ticket, done: (Any) -> Unit) {
+    private fun execute(
+        method: String, params: JSONObject, ticket: BrowserPermissionGate.Ticket, active: () -> Boolean,
+        done: (Any) -> Unit
+    ) {
+        if (!active()) throw RpcFailure("permission_revoked")
         fun text(name: String, limit: Int): String {
             val value = params.opt(name) as? String ?: throw RpcFailure("invalid_params")
             if (value.toByteArray(Charsets.UTF_8).size > limit) throw RpcFailure("invalid_params")
@@ -904,7 +924,7 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
                 val value = if (method == "type") text("text", 16384) else ""
                 val action = if (method == "click") "e.click();" else """
                     if (!(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) || e.readOnly ||
-                        (e instanceof HTMLInputElement && !['text','search','email','url','tel','password','number'].includes(e.type))) return {error:'not_editable'};
+                        (e instanceof HTMLInputElement && !['text','search','email','url','tel','number'].includes(e.type))) return {error:'not_editable'};
                     const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                     Object.getOwnPropertyDescriptor(proto,'value').set.call(e,${JSONObject.quote(value)});
                     e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true}));
@@ -912,19 +932,20 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
                 evaluate("""(function(){const s=window[${JSONObject.quote(nodeKey)}];
                     const e=s && s.nodes[${JSONObject.quote(id)}];
                     if(!e || !e.isConnected || e.ownerDocument!==document) return {error:'stale_element'};
-                    if(e.disabled || e.type==='file') return {error:'element_unavailable'};
+                    if(e.disabled || e.type==='file' || e.type==='password' ||
+                       /(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S+)(?:\s|$)/i.test(e.autocomplete||'')) return {error:'element_unavailable'};
                     e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
                     const r=e.getBoundingClientRect();
                     if(r.width<=0 || r.height<=0 || r.bottom<=0 || r.right<=0 || r.top>=innerHeight || r.left>=innerWidth) return {error:'element_unavailable'};
-                    $action return {accepted:true};})()""", ticket, done)
+                    $action return {accepted:true};})()""", ticket, active, done)
             }
         }
         refresh()
     }
-    private fun evaluate(script: String, ticket: BrowserPermissionGate.Ticket, done: (Any) -> Unit) {
+    private fun evaluate(script: String, ticket: BrowserPermissionGate.Ticket, active: () -> Boolean, done: (Any) -> Unit) {
         val document = documentId
         val nonce = UUID.randomUUID().toString()
-        permit.set(ActionPermit(nonce, ticket, document, android.os.SystemClock.elapsedRealtime() + 4500))
+        permit.set(ActionPermit(nonce, ticket, document, android.os.SystemClock.elapsedRealtime() + 4500, active))
         val guarded = "(function(){if(!window[${JSONObject.quote(gateName)}].consume(${JSONObject.quote(nonce)}))return {error:'permission_revoked'};return $script;})()"
         webView.evaluateJavascript(guarded) { raw ->
             if (document != documentId) { done(JSONObject().put("error", "stale_document")); return@evaluateJavascript }
@@ -943,7 +964,8 @@ class AgentBrowserController(private val context: Context, val library: BrowserL
             if(n.nodeType===3){const p=n.parentElement;if(!p||p.closest('script,style,noscript,input,textarea,select,[contenteditable]')||!readable(p))continue;
                 const raw=(n.textContent||'')+' ',start=position,end=start+raw.length;position=end;
                 if(end>from&&text.length<20000){const local=Math.max(0,from-start);text+=raw.slice(local,local+20000-text.length);}continue;}
-            if(!readable(n)||!n.matches('a[href],button,input,textarea,select,[role="button"],[role="link"]')||n.type==='file'||n.type==='hidden')continue;
+            if(!readable(n)||!n.matches('a[href],button,input,textarea,select,[role="button"],[role="link"]')||n.type==='file'||n.type==='hidden'||
+                n.type==='password'||/(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S+)(?:\s|$)/i.test(n.autocomplete||''))continue;
             if(elementCount++<elementFrom||elements.length>=100)continue;
             const r=n.getBoundingClientRect(),id=${JSONObject.quote(UUID.randomUUID().toString())}+'-'+elements.length;nodes[id]=n;
             elements.push({elementId:id,tag:n.tagName.toLowerCase(),type:n.type||'',label:(n.getAttribute('aria-label')||n.getAttribute('placeholder')||(n.matches('input,textarea,select')?'':n.innerText)||'').slice(0,200),disabled:!!n.disabled,
