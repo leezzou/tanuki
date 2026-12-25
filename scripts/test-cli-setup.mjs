@@ -816,3 +816,49 @@ test('受管程序采用经注册表签名校验的新版，二次查询有变�
   assert.equal(request(['UPDATE','QWEN','0.9.8','0.31.1']).at(-1),'INSTALLED');
   assert.equal(fs.readlinkSync(current),'0.31.1');
 });
+
+test('受管 CLI 首次取用渠道被拒绝后放弃旧恢复标识，只带已确认的历史', {timeout:20000}, async t=>{
+  const service=createServer((req,res)=>{
+    req.resume();
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  service.listen(0,'127.0.0.1');
+  t.after(()=>service.close());
+  await once(service,'listening');
+  const {send,read}=harness(t,'QWEN','qwen',[
+    "const input=require('node:fs').readFileSync(0,'utf8');",
+    "const args=process.argv.slice(2);",
+    "if(input.includes('empty')) { if(!args.includes('--resume')) process.exit(2); process.exit(0); }",
+    "if(input.includes('blocked')&&!args.includes('--resume'))process.exit(2);",
+    "if(input.includes('retry')&&(args.includes('--resume')||input.includes('blocked')||!input.includes('known')||!input.includes('answer')))process.exit(3);",
+    "const body=JSON.stringify({model:'fixture',stream:true,messages:[{role:'user',content:'test'}]});",
+    "const headers={'content-type':'application/json',authorization:'Bearer '+process.env.OPENAI_API_KEY};",
+    "fetch(process.env.OPENAI_BASE_URL+'/chat/completions',{headers,body,method:'POST'}).then(async res=>{",
+    " if(!res.ok)process.exit(4);await res.text();",
+    " console.log(JSON.stringify({type:'system',session_id:'session-accepted'}));",
+    " console.log(JSON.stringify({type:'assistant',message:{content:[{type:'text',text:'answer'}]}}));",
+    "});"
+  ].join('\n'));
+  send({type:'init',managed:true,profileRevision:'revision-v1',model:'fixture',sessionId:'saved',
+    history:[{role:'user',text:'known'},{role:'assistant',text:'answer'}]});
+  assert.equal((await read()).type,'ready');
+  for(const text of ['blocked','retry','empty','retry']){
+    send({type:'prompt',text});
+    if(text==='empty'){
+      assert.equal((await read()).type,'error');
+      continue;
+    }
+    const frame=await read();
+    assert.equal(frame.type,'channel');
+    send({type:'access',request:frame.request,route:text==='blocked'?null:{
+      provider:'openai',baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',noAuth:true
+    }});
+    if(text==='blocked') assert.deepEqual(await read(),{type:'error',reason:'channel'});
+    else {
+      assert.deepEqual(await read(),{type:'text',text:'answer'});
+      assert.equal((await read()).type,'session');
+      assert.equal((await read()).type,'done');
+    }
+  }
+});

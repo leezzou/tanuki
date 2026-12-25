@@ -1,5 +1,32 @@
 # 测试现状
 
+## 豆芽 0.1.39 暂停渠道与草稿恢复（2026-12-25）
+
+基线 main 80f9dfaf8707d1e3cea140b3ecd3407baef0d7fe，见[本次交接](handoffs/20261225-1210-agent-channel-drafts.md)。合成输入，不使用用户会话或个人授权。
+
+### 复现与对照
+
+- 0.1.38 的[六个公开附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.38)均已下载比对，源码压缩包内 1,185 个公开文件与 2b810242bc0747f9f7b618ec1ebb02e6bd723994 一致。Android 14 测试模拟器通过应用内检查更新、下载、签名核验，再经 ADB 从同签名 0.1.37 覆盖安装。保留合成渠道的 Flash 和 Pro，再检查无重复更新。100 项设备测试及合入后 CI 通过。
+- 在 0.1.38 的调试包中，打开 Qwen Code，停用其渠道后点发送。未通过检查的提问同时成为标题、气泡和草稿。关闭、恢复渠道再从归档打开，三个位置仍显示同一输入。保留这条归档用于升级验证。
+- 使用两个官方 Qwen Code 0.31.1 进程、隔离的临时主目录及本机模拟流式上游，分别运行旧版和候选桥。两边都能在一轮输出中关闭一个 Agent，另一个完成回答。第 2 个问题已回答，第 4 个问题在第一次渠道授权时被拒。在同一连接恢复后手动发第 5 个问题。旧版上游收到第 4、5 个问题。候选版只带第 2 个问题和新问题，未重放第 4 个问题。未统计厂商辅助请求的真实计费。
+- Flutter 与 Node 专项测试均先复现失败。另测 CLI 返回空结果且退出码为零时的恢复，旧桥仍会继续指定旧会话，修复后改用已确认的文字。第一次 JVM 归档恢复测试发现读取辅助方法未同步加载状态，统一生产与测试的恢复过程后，5 个专项类共 26 项通过。最终全量另含自带登录的管道失败保护。
+
+### 设备操作
+
+- 在 Pixel_7_API_34_arm64，emulator-5582，Android 14 上用 adb install -r 从 0.1.38 调试包升级。未清理数据。从桌面打开时 DSH 自动启动，原归档显示「草稿」与原文摘要，恢复后标题是 Qwen Code，文字只在输入框，无重复气泡。
+- 点输入框的钥匙，暂停 Qwen 所用的合成渠道。返回后显示「渠道已暂停」，右侧按钮打开「切换模型」，仅列另一条测试渠道的 Flash 和 Pro。点「管理渠道」恢复，输入保留，未自动发送。接着从可见范围只隐藏 Qwen Code，9 个可见助手变为 8 个，当前对话显示「渠道未开放」。恢复原有 9 个助手后，在「按 Agent」核对 Qwen 仍使用原渠道的 Pro。
+- 将旧输入改为新问题后手动发送。实际 Qwen Code 0.31.1 使用获准的本机测试模型，只显示一个新问题和一条 OK39 回复。点「⋯ → 更新 Agent」显示已是最新。点标题检查全部时可见 Claude Code 2.1.357 → 2.1.358。启动 Claude Code 后从该对话打开更新，确认页显示将影响 1 个已打开的对话，取消，没有在本次模拟器上安装 Claude 新版本。
+- 同时打开两个 Agent 后，「关闭全部」确认页列出两个名称，取消后用电源键只关闭 Claude Code。侧栏「运行中」剩下 Qwen，点 × 并确认，从归档重开仍是新问题和一条回复。关闭 Qwen 及本机 DSH，核对占用进程退出，移除临时端口转发。
+
+### 最终候选
+
+- bash scripts/verify-flutter.sh 通过，61 个文件格式无变化，静态分析无问题，253 项通过。Node 9 组、Python 15 组均通过，计数测试分别为 117 与 235 项。另验证 737 个 DSH 锁定项及 3 个反例。
+- assembleModernDebug 与 assembleModernDebugAndroidTest 成功，JVM 1,775 项通过，0 失败、0 错误、0 跳过。lint 0 错误、115 警告、2 提示。调试包 com.tanuki.modern.rewrite.workspacecheck / 44 的 SHA-256 为 e5f4de3a1931e5fd8f93eb333af0466fa865d4480b3867e10fb5274c01d00bd1。
+- Android 14，Pixel_7_API_34_arm64，emulator-5582，用户 0，合成测试数据。AndroidJUnitRunner 的 ModelChannelDeviceTest#localPlanRoundTrip 和 localQuestionRoundTrip 在 tawcroot、Direct 和 PRoot 下分别通过。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi 和 Goose 分别运行 OfficialCliTest#localGatewayTurn，使用模拟方案授权和上游通过，共 13 项。另测 Agent 生命周期、应用升级提示与加密归档往返共 3 项通过。
+- assembleModernRelease 成功。检查签名、包名、启动 Activity、原生运行文件、脚本及许可。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.39 / 44，minSdk 26、targetSdk 28，ARM64。APK 28,702,075 字节，SHA-256 为 7166ce1115717bfacb9ffbbe6a7fe4342909515bf952ba75062267e9a96502f7，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。
+
+本文记录到上传前。上传后的公开包下载升级、草稿恢复、补充设备测试和 CI 结果见[0.1.39 预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.39)。尚未验证真机、真实个人授权和方案额度、公网与弱网、实际通话与 Antigravity 厂商会话。
+
 ## 豆芽 0.1.38 启动时恢复 Agent 与关闭后找回对话（2026-12-25）
 
 基线 main ea96f3aded7cf5d849261f84092e548a85b561a9，见[本次交接](handoffs/20261225-1120-resume-agents.md)。测试数据均为合成内容。
@@ -91,7 +118,7 @@
 
 ## 豆芽 0.1.34 提问卡片与启动验收（2026-12-25）
 
-基线为 main 489cc56e810fd5be5b5687cf6a4e3a65a16df73f，详见[交接](handoffs/20261225-0540-answer-transition.md)。
+基线为 main 489cc56e810fd5be5b5687cf6a4e3a65a16df73f，详见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-25-提问卡片与启动验收)。
 
 ### 0.1.33 公开包复测
 

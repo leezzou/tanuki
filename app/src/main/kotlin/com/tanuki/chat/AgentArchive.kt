@@ -16,15 +16,9 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
             val id = obj.getString("id")
             require(file == prefix + id && obj.getString("scope") == prefix)
             AgentThread(AgentProgram.valueOf(obj.getString("program")), id).apply {
-                loading = false
-                draft = obj.optString("draft")
                 lastUsed = obj.optLong("lastUsed")
-                continuation = obj.optString("sessionId")
-                route = obj.optString("route")
                 activeModel = obj.optString("model")
-                obj.getJSONArray("history").objects().forEach(::restoreMessage)
-                title = obj.getString("title")
-                running = false
+                restoreHistory(this, obj)
             }
         }.getOrNull()
     }
@@ -37,14 +31,14 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
         val history = thread.history.toList()
         val draft = thread.draft
         val lastUsed = thread.lastUsed
-        val session = thread.continuation
+        val session = thread.archiveSession
         val route = thread.route
         val model = thread.activeModel
         return {
             val rows = transcript(history, 262144, archive = true)
             val value = JSONObject().put("scope", prefix).put("id", id).put("title", name)
                 .put("program", program).put("draft", draft).put("sessionId", session).put("lastUsed", lastUsed)
-                .put("route", route).put("model", model).put("history", rows)
+                .put("route", route).put("model", model).put("history", rows).put("deliveryVersion", 1)
             vault.put(prefix + id, value.toString())
             files.names(prefix).drop(40).forEach(vault::remove)
         }
@@ -52,6 +46,25 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
     fun delete(id: String) = vault.remove(prefix + id)
 
     companion object {
+        fun restoreHistory(thread: AgentThread, obj: JSONObject) {
+            thread.loading = false
+            thread.route = obj.optString("route")
+            thread.draft = obj.optString("draft")
+            val title = obj.getString("title")
+            val rows = obj.getJSONArray("history").objects()
+            val draft = thread.draft.trim()
+            // 老版本在渠道检查前就追加提问。只折叠末尾与草稿完全相同、没有回复的重复项。
+            val restored = if (!obj.has("deliveryVersion") && thread.route.startsWith("managed|") && draft.isNotEmpty()) {
+                rows.dropLastWhile { it.optBoolean("user") && it.optString("text") == draft }
+            } else rows
+            // 折叠重复项后只续接已确认的文字，旧的厂商会话里可能还带着最后一问。
+            thread.continuation = if (restored.size == rows.size) obj.optString("sessionId") else ""
+            restored.forEach(thread::restoreMessage)
+            thread.title = if (restored.isEmpty() && rows.isNotEmpty() && title == draft.lineSequence().first().take(60))
+                thread.program.title else title
+            thread.running = false
+        }
+
         fun transcript(history: List<Frame>, budget: Int, archive: Boolean = false): JSONArray {
             var remaining = budget
             val result = ArrayList<JSONObject>()

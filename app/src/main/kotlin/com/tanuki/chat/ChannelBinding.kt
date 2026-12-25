@@ -14,9 +14,22 @@ internal data class ChannelBinding(
     fun config(): JSONObject = JSONObject().put("model",model).put("managed",true)
         .put("profileRevision","$revision|$model")
 
+    // 状态只用于引导选模。真正向上游请求时仍按相同规则重新读账号。
+    fun issue(row: JSONObject?): String = when {
+        row == null || row.optString("revision") != revision -> "渠道已变更"
+        !ChannelAccess.enabled(row) -> "渠道已暂停"
+        !ChannelAccess.available(row) -> "渠道不可用"
+        agent.name !in ChannelAccess.visible(row) -> "渠道未开放"
+        !ChannelAccess.allowed(row, agent.name, model) -> "模型不可用"
+        else -> ""
+    }
+
+    fun issue(store: AccountProfiles): String = try { issue(store.get(id)) }
+        catch (_: Exception) { "渠道不可用" }
+
     fun requireAvailable(store: AccountProfiles): JSONObject {
         val row = store.get(id)
-        check(row.getString("revision") == revision && ChannelAccess.allowed(row,agent.name,model))
+        check(issue(row).isEmpty())
         return row
     }
 

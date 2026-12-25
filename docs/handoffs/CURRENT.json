@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-1120-resume-agents.md",
-  "recordSha256": "d1c19a93f30ebdd54e5a48ba0e2cdadd4c5447de51128ff782efca9ac4b23eb8",
-  "sourceFingerprint": "07c08ac23d4a3a4ca6946c79dab5ccddbaf567ce025fc179c6158cfde41048a0",
-  "evidenceFingerprint": "9ee7920dcc23471cdaa8497fbf4afd6db8bab733615ef36ddf9018deb4aa1258",
-  "fileCount": 1184
+  "record": "docs/handoffs/20261225-1210-agent-channel-drafts.md",
+  "recordSha256": "173b68fbe807021bedc8e5ac80f4a0e38caa6693fa2229c4c62d26af7f75b67f",
+  "sourceFingerprint": "603025cc0182218cd55603eaee02104e6d5e5d7ed1718ac2a9d8eca4f0cfb2db",
+  "evidenceFingerprint": "d68a0d50deb091ce8dd5a9b8fc15d31d6a24eea846397ac32cf98fc45faa4e41",
+  "fileCount": 1185
 }

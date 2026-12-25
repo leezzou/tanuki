@@ -70,6 +70,19 @@ class OfficialCliTest {
             assertTrue(AgentArchive(store, vault, "different-$id").load().isEmpty())
             val file = store.names("threads_").single { it.endsWith(source.id) }
             assertFalse(store.getString(file)!!.contains("档案合成文本"))
+            // 暂停期间关闭再恢复，不把临时气泡、未确认的提问或厂商恢复标识写进会话。
+            source.channel = com.tanuki.chat.ChannelBinding("fixture","r1","qwen",AgentProgram.QWEN,false)
+            source.stageSend(source.draft)
+            source.dispatchPrompt()
+            archive.snapshot(source).invoke()
+            val waiting = archive.load().single()
+            assertEquals("", waiting.continuation)
+            assertEquals("临时草稿", waiting.draft)
+            assertEquals(restored.history, waiting.history)
+            source.update(mapOf("type" to "error", "reason" to "channel"))
+            source.endConnection()
+            archive.snapshot(source).invoke()
+            assertEquals(restored.history, archive.load().single().history)
         } finally { archive.delete(source.id) }
         assertTrue(archive.load().isEmpty())
     }

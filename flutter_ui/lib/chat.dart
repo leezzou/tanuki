@@ -88,13 +88,13 @@ class ChatModel extends ChangeNotifier {
                       checkingModel ||
                       _state['draftReady'] == false))));
   bool get needsModel =>
-      has('modelBlocked') &&
       id.isNotEmpty &&
-      has('online') &&
-      !has('cli') &&
       !has('remote') &&
       !has('relayOnly') &&
-      !waitingToSend;
+      !waitingToSend &&
+      (has('cli')
+          ? has('live') && has('agentChannelBlocked')
+          : has('online') && has('modelBlocked'));
   final _longDrafts = <String, String>{};
   // 只保存本页最后一条尚未写入历史的普通提问。队列、插话、附件与命令由宿主管理。
   ({String prompt, int after})? _unconfirmed;

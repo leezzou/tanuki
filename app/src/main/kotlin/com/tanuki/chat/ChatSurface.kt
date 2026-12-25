@@ -249,11 +249,14 @@ internal fun ChatSurface(
                     } else if (call.method.startsWith("hub")) {
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
-                        result.success(checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand) {
+                        val response = checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand) {
                             val active = controller.state.value
                             connected && agents.current == null && active.selectedId == selected &&
                                 !active.running && !active.sending && !active.stopping && !active.loading
-                        })
+                        }
+                        if (call.method in setOf("hubAccess", "hubSave", "hubDelete", "hubAccountState",
+                                "hubAccountCancel", "hubProfiles")) agents.refreshChannels()
+                        result.success(response)
                     } else {
                         if (call.method == "call") reader.stop()
                         actions.dispatch(call)

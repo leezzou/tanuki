@@ -172,6 +172,47 @@ void main() {
     expect(find.byTooltip('发送'), findsOneWidget);
   });
 
+  testWidgets('已打开的 Agent 暂停渠道后可以直接管理，恢复后只在手动发送时提交', (tester) async {
+    await mount(tester, cli: true, emptyCatalog: true);
+    rows.removeWhere((row) => row['id'] != 'off');
+    chat.apply({
+      'live': true,
+      'currentChannelId': 'off',
+      'currentModel': '',
+      'modelStatus': '渠道已暂停',
+      'agentChannelBlocked': true,
+      'draft': '继续编辑',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('渠道已暂停'), findsOneWidget);
+    expect(find.byTooltip('选择可用模型'), findsOneWidget);
+    expect(await chat.tryAction('send', {'text': chat.input.text}), isFalse);
+    expect(writes, isEmpty);
+    await tester.tap(find.byTooltip('选择可用模型'));
+    await tester.pumpAndSettle();
+    await tap(tester, '管理渠道');
+    expect(find.text('已停用的测试渠道'), findsOneWidget);
+    await tester.tap(find.byType(Switch).first);
+    await tester.pumpAndSettle();
+    expect(writes.single.$1, 'hubAccess');
+    chat.apply({
+      'currentModel': 'x/pause',
+      'modelStatus': '',
+      'agentChannelBlocked': false,
+    });
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    if (find.byTooltip('发送').evaluate().isEmpty) {
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+    expect(chat.input.text, '继续编辑');
+    expect(writes.where((item) => item.$1 == 'send'), isEmpty);
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(writes.last.$1, 'send');
+  });
+
   testWidgets('当前渠道暂停时转到模型选择，恢复后仍由用户发送草稿', (tester) async {
     await mount(tester, emptyCatalog: true);
     rows.removeWhere((row) => row['id'] != 'off');
