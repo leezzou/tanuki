@@ -10,6 +10,12 @@
 
 在升级后的 5584 通过引导只安装基础环境。用交互终端核验 Ubuntu 24.04.5、Node.js 24.24.0、npm 11.21.3、Python 3.12.3、pip 24.0、Git 2.43.0、gcc、make、curl。没有安装 DSH。通过选择页只安装官方 Codex，以原合成渠道对话，未登录 ChatGPT。隔离回环确认只收到一次 Chat Completions 请求并且屏幕出现预定答案。关闭助手后单独放开 Codex 的第二个模型，Claude Code 保留原范围。这个测试没有消耗用户的真实模型账号额度。
 
+在 5584 的开发签名包上再从 0.1.46 升级到 0.1.47。手动检查后的 1.04 秒采样仍在检查，3.15 秒采样已显示新版本与红点。从 GitHub 下载、授权后由系统覆盖安装，安装文件 SHA-256 与公开包相同，版本码 52。随后将安装权限恢复至测试前状态。一次 am start -W 的 COLD TotalTime 为 1158 毫秒，仅计 Activity 启动。Ubuntu、单独安装的官方 Codex、双模型合成渠道和历史对话保留。合成服务按顺序收到 3 次请求，使用模型 B、A、B。一次在生成时打开选择器、回复结束后再确认，误报会话状态变化，重选成功。此竞态留待下一版处理。
+
+### Linux 测试启动参数
+
+v0.1.47 的 GitHub Android 作业通过，主机作业在 Goose 用例以 spawn E2BIG 失败。原测试把约 134 KB 的桥源码作为单个参数。使用页大小 4096 字节的隔离 Ubuntu ARM64、普通用户及 Node.js 24.24.0 重现。仅将 scripts/test-douya-mcp.mjs 改为与 APK 一致的 gzip 和 Base64 传参并校验上限。Linux 和 macOS 分别运行 node --test 下的 douya-mcp、mcp-session、model-gateway、plan、douya-account 共 130 项及 cli-setup 63 项，均通过。此次跟进不改产品和已发布附件，标签原作业结果保留。
+
 ### 0.1.47 基础设备与主机
 
 - 首个候选在 5584 上的 ComponentReinstallTest 共 3 项，671.983 秒。在独立临时系统目录中安装工具、故意移除受管 npm 入口，修复后仍为 Node 24.24.0，npm 与项目内容验证通过。另验收取消、下载失败与回滚。加入额外配置保护后在第七个候选上再次通过这 3 项，共 587.084 秒。使用经原哈希核对的 Ubuntu 和 Node 缓存，工具安装实际执行。DownloadRecoveryTest 的 2 项中，一项保留 65536 字节后续传并核验 150123 字节。断网和切源使用合成服务。

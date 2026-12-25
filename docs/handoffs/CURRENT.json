@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261226-0045-desktop-agents.md",
-  "recordSha256": "5fe4dab55836eac168d61cc84a92b74ef7a38b2169503ae86cf8f73e9e24a594",
-  "sourceFingerprint": "5284879d7c63400c80799d2584d71174210f1050baae39bea123987537ea2bda",
-  "evidenceFingerprint": "220cbed5cc81f77f6856451400dd3936703388b358a7e2976ea17d7351744152",
+  "recordSha256": "97d0487ac6b8fda5865711c9e37ee2401fcc8a045c085157c770608a9733c6b1",
+  "sourceFingerprint": "4912ad5f4853526e73cd819aeb28754a86cf97a5061c1fd1483e6c1ce1d92967",
+  "evidenceFingerprint": "f0c784863045f6c760b82799cfbccf143bde24da5ef93fac31c06d653e8a50a7",
   "fileCount": 1384
 }
