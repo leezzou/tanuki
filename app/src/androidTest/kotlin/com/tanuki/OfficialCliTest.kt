@@ -142,13 +142,14 @@ class OfficialCliTest {
             })
         }
         val provider = when (agent) {
-            AgentProgram.GEMINI -> "google"
+            AgentProgram.GEMINI, AgentProgram.ANTIGRAVITY -> "google"
             AgentProgram.CLAUDE -> "anthropic"
             AgentProgram.QWEN, AgentProgram.CODEX, AgentProgram.PI, AgentProgram.OPENCODE, AgentProgram.GOOSE -> "openai"
             else -> error("此用例不允许登录或执行自定义程序")
         }
         val suffix = if (provider == "google") "/v1beta" else "/v1"
         val sharing = args.getString("sharedGateway")
+        if (agent == AgentProgram.ANTIGRAVITY) require(sharing in setOf("magpie", "translate"))
         var authorize: (suspend () -> JSONObject)? = null
         var granted = false
         val plan = if (sharing == "plan") PlanFixture(context.applicationContext as TanukiApp) else null
@@ -172,12 +173,18 @@ class OfficialCliTest {
                 val programs = listOf("CODEX", "CLAUDE", "GEMINI", "QWEN", "OPENCODE", "PI", "GOOSE")
                 val model = "deepseek/deepseek-flash"
                 val source = if(sharing=="magpie") "magpie" else "openai"
-                profiles.save(mapOf("name" to "合成共享网关", "provider" to source, "model" to model,
+                val profileId = profiles.save(mapOf("name" to "合成共享网关", "provider" to source, "model" to model,
                     "models" to listOf(model,"fixture-other"),
                     "baseUrl" to "http://127.0.0.1:3425/v1", "noAuth" to true, "agents" to programs))
                 assertFalse(encrypted.values.single().contains(model))
                 val restored = AccountProfiles(vault)
                 assertEquals(programs.toSet(), (restored.list().single()["agents"] as List<*>).toSet())
+                if (agent == AgentProgram.ANTIGRAVITY) {
+                    // 验证原七个程序的授权不会延伸到新增助手，随后显式授权同一渠道。
+                    assertFalse(ChannelAccess.allowed(restored.get(profileId), agent.name))
+                    restored.changeAccess(profileId,mapOf("visible" to programs + agent.name, "antigravity" to true))
+                    restored.assign(agent,profileId,model)
+                }
                 val binding=requireNotNull(restored.binding(agent))
                 assertEquals(model,binding.model)
                 assertTrue(model in ModelChannel.models(binding.requireAvailable(restored)))

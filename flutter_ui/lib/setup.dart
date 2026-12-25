@@ -191,6 +191,10 @@ class _DouyaSetupState extends State<DouyaSetup> {
     try {
       final args = <String, dynamic>{'program': selected};
       if (selected != 'DSH' && scope.isNotEmpty) {
+        if (selected == 'ANTIGRAVITY') {
+          await chat.action('agentInventory');
+          if (!current()) return;
+        }
         final response = await chat.query('hubLaunchOptions', {'scope': scope});
         if (!current()) return;
         final available = _agentOptions(Wire.from(response as Map), selected);
@@ -209,6 +213,8 @@ class _DouyaSetupState extends State<DouyaSetup> {
             'model': pick.$2,
             'scope': scope,
           });
+        } else if (selected == 'ANTIGRAVITY') {
+          args.addAll({'scope': scope, 'useDefault': true});
         }
       }
       if (!current()) return;
@@ -491,6 +497,19 @@ class _SetupContents extends StatelessWidget {
                 .where((e) => e['name'] == chat.text('engine'))
                 .firstOrNull?['label']
             as String?;
+    final modeHint = chat.has('engineUnavailable')
+        ? '请重新检测运行方式'
+        : engine == null
+        ? null
+        : chat.has('engineFallback')
+        ? '暂用 $engine'
+        : chat.has('engineManual')
+        ? '已选 $engine'
+        : chat.has('engineRecommended')
+        ? chat.has('engineVerified')
+              ? '推荐 $engine'
+              : '初步推荐 $engine'
+        : '当前 $engine';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -545,19 +564,19 @@ class _SetupContents extends StatelessWidget {
             '使用本机',
             chat.has('remote')
                 ? '请先断开远程连接'
-                : ready
-                ? '本机已就绪'
                 : abi.isNotEmpty && !chat.has('arm64')
                 ? '需要 ARM64 设备'
+                : ready && chat.has('engineUnavailable')
+                ? '重新检测运行方式'
+                : ready
+                ? ['本机已就绪', ?modeHint].join(' · ')
                 : device.isNotEmpty
-                ? [
-                    if (engine != null)
-                      (chat.has('engineManual') ? '已选 $engine' : '推荐 $engine'),
-                    device,
-                  ].join(' · ')
+                ? [?modeHint, device].join(' · ')
                 : '在手机上运行，建议预留 4 GB',
             chat.has('remote') || (abi.isNotEmpty && !chat.has('arm64'))
                 ? null
+                : ready && chat.has('engineUnavailable')
+                ? () => _pushHub(context, _RuntimePage(chat))
                 : () => chat.action('hubNext'),
           ),
           const SizedBox(height: 12),
@@ -585,7 +604,7 @@ class _SetupContents extends StatelessWidget {
             _SetupTile(
               Icons.layers_outlined,
               '启动方式',
-              engine,
+              modeHint,
               () => _pushHub(context, _RuntimePage(chat)),
             ),
             if (chat.text('failure').isNotEmpty) ...[

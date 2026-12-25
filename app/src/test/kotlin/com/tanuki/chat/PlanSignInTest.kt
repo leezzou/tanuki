@@ -87,21 +87,7 @@ class PlanSignInTest {
 
     @Test
     fun validatedIdentityRequiresMatchingSignatureClaimsAndNonce() {
-        val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
-        val pub = keys.public as RSAPublicKey
-        fun number(n: BigInteger) =
-            encode(
-                n.toByteArray().let { if (it[0].toInt() == 0) it.copyOfRange(1, it.size) else it }
-            )
-        val entry =
-            JSONObject()
-                .put("kid", "test")
-                .put("use", "sig")
-                .put("alg", "RS256")
-                .put("kty", "RSA")
-                .put("n", number(pub.modulus))
-                .put("e", number(pub.publicExponent))
-        val jwks = JSONObject().put("keys", JSONArray().put(entry))
+        val issuer = SyntheticPlanIssuer()
         val claims =
             JSONObject()
                 .put("iss", "https://auth.openai.com")
@@ -110,20 +96,8 @@ class PlanSignInTest {
                 .put("nonce", attempt.nonce)
                 .put("exp", 1300L)
                 .put("iat", 980L)
-        fun signed(source: JSONObject): String {
-            val head = encode("""{"kid":"test","alg":"RS256"}""".toByteArray())
-            val data = head + "." + encode(source.toString().toByteArray())
-            val signature =
-                Signature.getInstance("SHA256withRSA")
-                    .apply {
-                        initSign(keys.private)
-                        update(data.toByteArray())
-                    }
-                    .sign()
-            return data + "." + encode(signature)
-        }
-        fun verify(jwt: String) = PlanIdentity.verify(jwt, jwks, client, attempt.nonce, 1000L)
-        val token = signed(claims)
+        fun verify(jwt: String) = PlanIdentity.verify(jwt, issuer.jwks, client, attempt.nonce, 1000L)
+        val token = issuer.signed(claims)
         assertEquals("sample", verify(token))
         for ((key, value) in
             listOf(
@@ -132,16 +106,53 @@ class PlanSignInTest {
                 "nonce" to "other",
                 "exp" to 999L,
                 "sub" to "",
+                "sub" to 42,
+                "sub" to JSONObject.NULL,
                 "iat" to 5000L,
                 "azp" to "another",
             )) {
             assertTrue(
-                runCatching { verify(signed(JSONObject(claims.toString()).put(key, value))) }
+                runCatching { verify(issuer.signed(JSONObject(claims.toString()).put(key, value))) }
                     .isFailure
             )
         }
         val old = token.substringAfterLast('.')
         val damaged = (if (old[0] == 'A') "B" else "A") + old.drop(1)
         assertTrue(runCatching { verify(token.substringBeforeLast('.') + "." + damaged) }.isFailure)
+    }
+}
+
+/** 只在内存中生成模拟签发方，不请求真实的令牌或公钥服务。 */
+internal class SyntheticPlanIssuer {
+    private val encoder = Base64.getUrlEncoder().withoutPadding()
+    private fun encode(bytes: ByteArray) = encoder.encodeToString(bytes)
+
+    private val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    private val pub = keys.public as RSAPublicKey
+    private fun number(n: BigInteger) =
+        encode(
+            n.toByteArray().let { if (it[0].toInt() == 0) it.copyOfRange(1, it.size) else it }
+        )
+    private val entry =
+        JSONObject()
+            .put("kid", "test")
+            .put("use", "sig")
+            .put("alg", "RS256")
+            .put("kty", "RSA")
+            .put("n", number(pub.modulus))
+            .put("e", number(pub.publicExponent))
+    val jwks = JSONObject().put("keys", JSONArray().put(entry))
+
+    fun signed(source: JSONObject): String {
+        val head = encode("""{"kid":"test","alg":"RS256"}""".toByteArray())
+        val data = head + "." + encode(source.toString().toByteArray())
+        val signature =
+            Signature.getInstance("SHA256withRSA")
+                .apply {
+                    initSign(keys.private)
+                    update(data.toByteArray())
+                }
+                .sign()
+        return data + "." + encode(signature)
     }
 }

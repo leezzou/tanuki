@@ -123,12 +123,17 @@ private class ProjectLease(val request: ProjectRequest) : Closeable {
 
 /** 用户考虑审批期间不持有环境锁。提交时重新检查授权、容量和目录身份。 */
 internal class ProjectBroker(
-    private val workspaces: File,
+    private val workspaces: () -> File,
     private val mutation: Mutex,
     private val local: () -> Boolean,
     private val reserve: suspend (Int) -> Boolean,
     private val changed: () -> Unit,
 ) {
+    constructor(
+        workspaces: File, mutation: Mutex, local: () -> Boolean,
+        reserve: suspend (Int) -> Boolean, changed: () -> Unit,
+    ) : this({ workspaces }, mutation, local, reserve, changed)
+
     suspend fun invoke(
         name: String,
         method: String,
@@ -146,7 +151,7 @@ internal class ProjectBroker(
             ProjectLease(request).use { lease ->
                 val prompt = mutation.withLock {
                     if (!valid()) return@withContext refused("tool_disabled")
-                    lease.open(workspaces)
+                    lease.open(workspaces())
                 } ?: return@withContext refused("project_unavailable")
                 if (!valid()) return@withContext refused("tool_disabled")
                 if (!approve(prompt)) return@withContext refused("permission_denied")

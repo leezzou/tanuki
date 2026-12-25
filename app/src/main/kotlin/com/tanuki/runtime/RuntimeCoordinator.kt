@@ -11,16 +11,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 映射只能选择已有、非链接的本机项目。外部文档继续经 Android 授权的文件接口传输。 */
-internal fun checkedProject(workspaces: File, project: String): File {
-    require(project.toByteArray().size in 1..150 && project !in setOf(".", "..") &&
-        project.none { it in "/\\:" || it.isISOControl() }) { "项目名称无效" }
-    val source = File(workspaces, project)
-    check(!Files.isSymbolicLink(workspaces.toPath()) && !Files.isSymbolicLink(source.toPath()) &&
-        source.isDirectory && source.canonicalFile.parentFile == workspaces.canonicalFile) { "项目不存在或已被重定向" }
-    return source
-}
-
 /** 进程、终端与管理操作的唯一入口。后端只收到宿主构造的参数，不接收 Android shell 命令。 */
 internal class RuntimeCoordinator(val manager: RuntimeManager) {
     private val context get() = manager.context
@@ -44,6 +34,15 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
     fun decision(options: List<BackendProbe> = options()) =
         decideBackend(options, EngineLaunchPreferences.preferredId(context), rootAccess.allowed)
+
+    fun picker(): RuntimePicker {
+        val arm64 = "arm64-v8a" in android.os.Build.SUPPORTED_64_BIT_ABIS
+        val probes = options().map { probe ->
+            if (arm64) probe else probe.copy(available = false, elapsedMillis = null, reason = "需要 ARM64")
+        }
+        return runtimePicker(probes, EngineLaunchPreferences.preferredId(context),
+            EngineLaunchPreferences.manual(context), rootAccess.allowed)
+    }
 
     // 无可用方式时仍保留安装和修复入口，普通任务在 launch 中拒绝。
     val current: RuntimeBackend get() = decision().active?.let(::find) ?: compatible
@@ -253,10 +252,8 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
                 return@exclusive
             }
         } else rootAccess.disable()
+        // 禁用、拒绝授权时只切换本次实际方式。手动偏好与授权分开，重新授权前只可用免 Root。
         results = results.filterNot { it.privileged }
-        if (registry[EngineLaunchPreferences.preferredId(context)]?.getCapabilities()?.privileged == true) transition {
-            EngineLaunchPreferences.store(context, decision().active ?: compatible.id, automatic = true)
-        }
     }
 
     /** 安装事务已持有环境锁，首次准备后再依据相同命令的实际表现自动选择一次。 */
@@ -264,22 +261,31 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
 
     suspend fun inspect() = exclusive { remember(benchmark()) }
 
+    suspend fun inspectAtBoot(allowed: () -> Boolean): BootResult = exclusive {
+        if (!manager.components.baseReady()) return@exclusive BootResult(BootStatus.NOT_READY)
+        val id = bootBackend(picker().options, EngineLaunchPreferences.preferredId(context))
+            ?: return@exclusive BootResult(BootStatus.UNAVAILABLE)
+        val backend = find(id)
+        check(!backend.getCapabilities().privileged)
+        if (stopped || !allowed()) return@exclusive BootResult(BootStatus.INTERRUPTED)
+        val status = if (backend.healthCheck()) BootStatus.PASSED else BootStatus.FAILED
+        BootResult(status, id)
+    }
+
     suspend fun setMount(backend: RuntimeBackend, mapping: RuntimeMount) = exclusive {
         requireCurrent(backend)
-        mapping.project?.let { checkedProject(paths.workspaces, it) }
+        mapping.project?.let(backend.workspace::project)
         transition { prefs.edit().putString("project", mapping.project).apply() }
     }
 
-    fun projects(): List<String> = paths.workspaces.list().orEmpty().asSequence().filter {
-        !it.startsWith('.') && runCatching { checkedProject(paths.workspaces, it) }.isSuccess
-    }.sorted().toList()
+    fun projects(): List<String> = current.workspace.projects()
 
-    fun bindings(command: GuestCommand): List<String> {
+    fun bindings(command: GuestCommand, workspace: RuntimeWorkspace): List<String> {
         if (command.kind in setOf(CommandKind.CLIENT, CommandKind.MAINTENANCE, CommandKind.PROBE) ||
-            command.projects != paths.workspaces || command.home != paths.home) return emptyList()
+            command.projects != workspace.projectsRoot() || command.home != paths.home) return emptyList()
         val name = project ?: return emptyList()
         // 已被删掉的项目不能阻止启动，也不能自动映射到其他目录。
-        val source = runCatching { checkedProject(paths.workspaces, name) }.getOrNull() ?: return emptyList()
+        val source = runCatching { workspace.project(name) }.getOrNull() ?: return emptyList()
         val mount = File(paths.root, "mnt")
         check(!Files.isSymbolicLink(mount.toPath())) { "映射目录被重定向" }
         Files.createDirectories(mount.toPath())

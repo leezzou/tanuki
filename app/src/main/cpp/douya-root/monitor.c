@@ -167,14 +167,12 @@ int supervise(int control, struct paths *p, struct request *req, int fds[FD_COUN
     if (pipe2(lifetime,O_CLOEXEC|O_NONBLOCK)<0) return 18;
     struct subgroup group;
     make_group(p->uid,&group);
-    pid_t leader=fork();
-    if (leader<0) {
-        close(lifetime[0]);
-        close(lifetime[1]);
-        (void)release_group(&group);
-        return 14;
-    }
-    if (!leader) {
+    // 已创建的子组必须能打开并迁入。此时不能按“不支持分组”降级或启动客体。
+    int failure=0;
+    pid_t leader=-1;
+    if (group.parent>=0 && group.dir<0) failure=15;
+    else if ((leader=fork())<0) failure=14;
+    if (leader==0) {
         close(lifetime[1]);
         close(lease);
         close(signals);
@@ -191,12 +189,14 @@ int supervise(int control, struct paths *p, struct request *req, int fds[FD_COUN
     close(lifetime[0]);
     for (int i=0; i<FD_COUNT; i++) close(fds[i]);
     close(p->base_fd);
-    int rc=monitor(control,signals,leader);
+    int rc=leader>0 ? monitor(control,signals,leader) : 125;
     close(lifetime[1]);
-    reap_children(&group);
-    if (release_group(&group)<0) return 16;
+    // 启动失败与正常退出都先移除本次子组。存在子进程时必须回收至 ECHILD 才能释放租约。
+    if (leader>0) reap_children(&group);
+    if (release_group(&group)<0) failure=16;
     close(signals);
     close(lease);
+    if (failure) return failure;
     send_event(control,FINISHED,rc);
     return 0;
 }

@@ -46,6 +46,8 @@ class _SessionTerminal extends _TerminalScreen {
   final view = GlobalKey<TerminalViewState>();
   final _incoming = StringBuffer();
   int? _frame;
+  VoidCallback? _afterParse;
+  _HistoryScroll? history;
   bool responding = false;
   String? modifier;
   VoidCallback? modifierChanged;
@@ -53,10 +55,12 @@ class _SessionTerminal extends _TerminalScreen {
   bool _pasting = false;
 
   // 同一帧内的连续数据只触发一次解析和重绘。缓冲设上限，状态变化和输入前必须先处理已有数据。
-  void enqueue(String data) {
+  void enqueue(String data, {VoidCallback? afterParse}) {
     if (data.isEmpty) return;
     if (_incoming.length + data.length > 32 * 1024) drain();
     _incoming.write(data);
+    // 本机尾包到达后宿主会等待，只有这批文本实际解析完成才能放行下一批。
+    if (afterParse != null) _afterParse = afterParse;
     _frame ??= WidgetsBinding.instance.scheduleFrameCallback((_) {
       _frame = null;
       drain();
@@ -67,11 +71,42 @@ class _SessionTerminal extends _TerminalScreen {
     if (_incoming.isEmpty) return;
     final data = _incoming.toString();
     _incoming.clear();
+    final done = _afterParse;
+    _afterParse = null;
     responding = true;
     try {
-      write(data);
+      _writeFrame(data);
     } finally {
       responding = false;
+    }
+    done?.call();
+  }
+
+  // 历史满时 xterm 会淘汰最早的行。回看日志要固定当前行，而非固定它原来的索引。
+  void _writeFrame(String data) {
+    final scroll = history;
+    if (scroll == null || !scroll.hasClients || buffer.isAltBuffer)
+      return write(data);
+    final position = scroll.position;
+    if (!position.hasContentDimensions ||
+        position.extentAfter <= 1 ||
+        position.pixels <= 0 ||
+        position.isScrollingNotifier.value)
+      return write(data);
+    final height = view.currentState?.renderTerminal.lineHeight;
+    if (height == null || height <= 0) return write(data);
+    final lines = buffer.lines;
+    final index = position.pixels ~/ height;
+    if (index >= lines.length) return write(data);
+    final anchor = lines[index];
+    write(data);
+    if (!identical(buffer.lines, lines) || lines.length < lines.maxLength)
+      return;
+    if (!anchor.attached) {
+      // 正在阅读的那行也已被淘汰，停在最早尚存的内容。
+      position.jumpTo(0);
+    } else if (anchor.index < index) {
+      position.jumpTo(position.pixels - (index - anchor.index) * height);
     }
   }
 
@@ -81,6 +116,8 @@ class _SessionTerminal extends _TerminalScreen {
       WidgetsBinding.instance.cancelFrameCallbackWithId(_frame!);
     _frame = null;
     _incoming.clear();
+    _afterParse = null;
+    history = null;
     modifierChanged = null;
     checkPaste = null;
     modifier = null;

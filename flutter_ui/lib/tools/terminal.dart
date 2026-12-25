@@ -261,7 +261,25 @@ class _TerminalPaneState extends State<_TerminalPane> {
         value['attachment'] != ticket)
       return;
     if (value['type'] == 'output') {
-      emulator?.enqueue(value['data'] as String);
+      final sequence = widget.local ? value['displaySequence'] : null;
+      final current = ticket;
+      emulator?.enqueue(
+        value['data'] as String,
+        afterParse: sequence is int && current != null
+            ? () {
+                if (!mounted || ticket != current) return;
+                // 解析回执不重复发送；界面离开或通道失效时，宿主会释放本条显示连接。
+                unawaited(
+                  api
+                      .call<void>('displayConsumed', {
+                        'attachment': current,
+                        'displaySequence': sequence,
+                      })
+                      .catchError((_) {}),
+                );
+              }
+            : null,
+      );
       return;
     }
     if (value['type'] == 'snapshot' || value['type'] == 'state') {
@@ -306,6 +324,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
               rows,
               value['screen'] as String,
             );
+            if (widget.local) newTerminal.history = scroll;
             newTerminal.modifierChanged = () {
               if (mounted && emulator == newTerminal) setState(() {});
             };

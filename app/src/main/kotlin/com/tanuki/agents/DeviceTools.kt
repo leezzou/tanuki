@@ -22,7 +22,9 @@ internal interface DeviceTools {
 
 internal object DeviceToolPolicy {
     val supported = setOf(AgentProgram.CLAUDE, AgentProgram.CODEX, AgentProgram.OPENCODE,
-        AgentProgram.GEMINI, AgentProgram.QWEN, AgentProgram.PI, AgentProgram.GOOSE)
+        AgentProgram.GEMINI, AgentProgram.QWEN, AgentProgram.PI, AgentProgram.GOOSE, AgentProgram.ANTIGRAVITY)
+    fun initial(program: AgentProgram, kind: String) = if (program == AgentProgram.ANTIGRAVITY) "off"
+        else modes.getValue(kind).first()
     val modes = mapOf(
         "browser" to listOf("control", "view", "off"),
         "files" to listOf("off", "view"),
@@ -74,7 +76,8 @@ internal class DeviceToolRegistry(
     private fun revision(program: AgentProgram) = prefs.getLong("revision.${program.name}", 0)
     private fun policy(program: AgentProgram, kind: String): String {
         val modes = DeviceToolPolicy.modes.getValue(kind)
-        return prefs.getString("$kind.${program.name}", modes.first())?.takeIf { it in modes } ?: "off"
+        return prefs.getString("$kind.${program.name}", DeviceToolPolicy.initial(program, kind))
+            ?.takeIf { it in modes } ?: "off"
     }
 
     fun list(): Map<String, Any> = synchronized(prefs) {

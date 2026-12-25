@@ -222,6 +222,43 @@ def git_paths():
     return [ROOT / name.decode() for name in names], set(filter(None, ignored.stdout.split(b"\0"))), staged
 
 
+def scan_index(entries, markers):
+    """一次获取索引对象的类型和长度，复用一个管道逐份检查正文，不拼装整库内容。"""
+    if not entries:
+        return []
+    if any(not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", oid) for _, oid in entries):
+        raise ValueError("Invalid index object")
+    requests = b"".join(oid.encode("ascii") + b"\n" for _, oid in entries)
+    headers = git_run("cat-file", "--batch-check", input=requests).splitlines()
+    if len(headers) != len(entries):
+        raise ValueError("Incomplete object metadata")
+    results = []
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as reader:
+        for (relative, oid), header in zip(entries, headers):
+            fields = header.split()
+            if len(fields) != 3 or fields[:2] != [oid.encode("ascii"), b"blob"] or not fields[2].isdigit():
+                raise ValueError("Invalid index blob")
+            size = int(fields[2])
+            if size > MAX_ARCHIVE_BYTES:
+                results.append(("[index] " + relative, 0, "file-limit"))
+                continue
+            reader.stdin.write(fields[0] + b"\n")
+            reader.stdin.flush()
+            if reader.stdout.readline(160) != header + b"\n":
+                raise ValueError("Object metadata changed")
+            content = reader.stdout.read(size)
+            if len(content) != size or reader.stdout.read(1) != b"\n":
+                raise ValueError("Incomplete index blob")
+            findings = scan_blob(relative, content, markers)
+            results.extend(("[index] " + name, line, rule) for name, line, rule in findings)
+            del content
+        reader.stdin.close()
+        if reader.stdout.read(1) or reader.wait() != 0:
+            raise ValueError("Index reader failed")
+    return results
+
+
 def allowed_candidate(package, name):
     relative = Path(name)
     return (name in package.FILES or any(relative.is_relative_to(tree) for tree in package.TREES)
@@ -258,16 +295,15 @@ def main() -> int:
                 public.append(path)
                 with path.open("rb") as stream:
                     results += scan_blob(relative, limited_read(stream), markers)
+        pending = []
         for relative, mode, oid, stage in staged:
             if relative.encode() in ignored or not allowed_candidate(package, relative):
                 results.append(("[index] " + relative, 0, "private-or-generated-candidate"))
             elif mode not in {"100644", "100755"} or stage != "0":
                 results.append(("[index] " + relative, 0, "index-mode-or-conflict"))
-            elif int(git_run("cat-file", "-s", oid)) > MAX_ARCHIVE_BYTES:
-                results.append(("[index] " + relative, 0, "file-limit"))
             else:
-                findings = scan_blob(relative, git_run("cat-file", "blob", oid), markers)
-                results += [("[index] " + name, line, rule) for name, line, rule in findings]
+                pending.append((relative, oid))
+        results += scan_index(pending, markers)
         results += link_findings(ROOT, public)
         if args.archive:
             with args.archive.open("rb") as stream:

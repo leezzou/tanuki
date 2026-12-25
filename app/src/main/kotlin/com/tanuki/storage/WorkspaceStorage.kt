@@ -2,6 +2,12 @@ package com.tanuki.storage
 
 import android.util.AtomicFile
 import com.tanuki.runtime.Paths
+import com.tanuki.runtime.RuntimeWorkspace
+import com.tanuki.runtime.WorkspaceActivity
+import com.tanuki.runtime.WorkspaceTicket
+import com.tanuki.runtime.WorkspaceUse
+import com.tanuki.runtime.appWorkspace
+import com.tanuki.runtime.pinRoot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -20,6 +26,11 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.nio.file.Files
 import java.nio.file.LinkOption
+
+/** 用户配置的项目上限不等于设备磁盘已满，也不是助手崩溃。 */
+internal class WorkspaceBudgetExceeded : IllegalStateException(
+    "项目空间已超出容量预算，请在设置中调高预算或改为跟随可用空间"
+)
 
 /** A policy for a shared directory, not a filesystem quota or a disk reservation. */
 object WorkspaceCapacity {
@@ -73,7 +84,19 @@ data class WorkspaceStorageState(
     }
 }
 
-class WorkspaceStorage(private val paths: Paths) {
+class WorkspaceStorage internal constructor(
+    private val paths: Paths, internal val workspace: () -> RuntimeWorkspace,
+) {
+    /** 独立存储工具与测试没有正在运行的宿主。应用始终注入当前后端。 */
+    constructor(paths: Paths) : this(paths, standalone(paths))
+
+    private companion object {
+        fun standalone(paths: Paths): () -> RuntimeWorkspace {
+            val files = paths.appWorkspace { WorkspaceActivity() }
+            return { files }
+        }
+    }
+
     private val measurement = Mutex()
     private val settings = AtomicFile(File(paths.state, "workspace-capacity.json"))
     private val importJournal = AtomicFile(File(paths.state, "workspace-import.json"))
@@ -103,11 +126,7 @@ class WorkspaceStorage(private val paths: Paths) {
         }
     }
 
-    private fun requireWorkspaceDirectory() {
-        val root = paths.workspaces.toPath()
-        check(Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(root)) { "项目目录不存在或已被重定向" }
-        check(paths.workspaces.canonicalFile.parentFile == paths.base.canonicalFile) { "项目目录超出应用存储范围" }
-    }
+    private fun requireWorkspaceDirectory(): File = workspace().projectsRoot()
 
     suspend fun recoverInterruptedImport(): Boolean = measurement.withLock {
         check(!importInProgress) { "项目导入正在进行" }
@@ -116,14 +135,14 @@ class WorkspaceStorage(private val paths: Paths) {
 
     private fun recoverImportLocked(): Boolean {
         if (!importJournal.baseFile.exists() && !File(importJournal.baseFile.path + ".bak").exists()) return false
-        requireWorkspaceDirectory()
+        val projects = requireWorkspaceDirectory()
         val record = try { importJournal.openRead().bufferedReader().use { JSONObject(it.readText()) } }
         catch (error: Exception) { throw IllegalStateException("未完成导入记录无法读取；现有项目已保留", error) }
         val name = record.optString("stage")
         val token = runCatching { java.util.UUID.fromString(name.removePrefix(".import-")) }.getOrNull()
         check(record.optInt("schema") == 1 && token != null && name == ".import-$token") { "未完成导入记录无效；现有项目已保留" }
         // Only a journaled UUID stage belongs to this transaction. Never sweep by prefix.
-        com.tanuki.runtime.RuntimeManager.deleteTree(File(paths.workspaces, name))
+        com.tanuki.runtime.RuntimeManager.deleteTree(File(projects, name))
         importJournal.delete()
         return true
     }
@@ -133,8 +152,8 @@ class WorkspaceStorage(private val paths: Paths) {
     private suspend fun measureLocked(stopAfterBytes: Long? = null): WorkspaceStorageState {
         mutableState.update { it.copy(measuring = true, error = null) }
         try {
-            requireWorkspaceDirectory()
-            val sample = DirectoryUsage.measure(paths.workspaces, stopAfterBytes = stopAfterBytes, linkedFilesRoot = paths.base)
+            val projects = requireWorkspaceDirectory()
+            val sample = DirectoryUsage.measure(projects, stopAfterBytes = stopAfterBytes, linkedFilesRoot = paths.base)
             val problem = when {
                 sample.incompleteReason != null -> sample.incompleteReason
                 sample.unreadableEntries > 0 -> "部分项目文件无法统计，当前用量不完整"
@@ -184,7 +203,7 @@ class WorkspaceStorage(private val paths: Paths) {
         }
         check(!current.lowDisk) { "设备剩余空间不足 64 MiB，请先清理下载缓存或设备存储" }
         if (current.limitBytes != null) {
-            check(!current.overBudget) { "项目空间已超出容量预算，请在设置中调高预算或改为跟随可用空间" }
+            if (current.overBudget) throw WorkspaceBudgetExceeded()
             check(current.complete) { "${current.error ?: "项目空间统计不完整"}；可先改为“跟随可用空间”再启动" }
         }
     }
@@ -241,7 +260,10 @@ class WorkspaceStorage(private val paths: Paths) {
     ): File = withContext(Dispatchers.IO) {
         require(expectedSizes == null || expectedSizes.size == names.size) { "导入名称与大小数量不一致" }
         val token = java.util.UUID.randomUUID().toString()
-        val stage = File(paths.workspaces, ".import-$token")
+        val request = WorkspaceTicket(workspace, WorkspaceUse.IMPORT)
+        request.checkAccess()
+        val projects = request.workspace.pinRoot()
+        val stage = File(projects.root, ".import-$token")
         val desiredName = ImportNaming.projectName(names, projectName)
         val allowance = beginImport(names.size)
         var recorded = false
@@ -251,6 +273,8 @@ class WorkspaceStorage(private val paths: Paths) {
         var received = 0L
         try {
             onProgress(0)
+            request.checkAccess()
+            projects.checkCurrent()
             check(!Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) { "导入临时目录已存在" }
             val record = JSONObject().put("schema", 1).put("stage", stage.name)
             val output = importJournal.startWrite()
@@ -275,14 +299,20 @@ class WorkspaceStorage(private val paths: Paths) {
             }
             requireCanCommitImport()
             currentCoroutineContext().ensureActive()
-            val destination = ImportNaming.publishProject(stage.toPath(), paths.workspaces.toPath(), desiredName).toFile()
+            request.checkAccess()
+            val destination = ImportNaming.publishProject(stage.toPath(), projects.checkCurrent().toPath(), desiredName).toFile()
             committed = true
             destination
         } catch (error: Throwable) { originalFailure = error; throw error }
         finally {
             withContext(NonCancellable) {
                 var cleanupFailed = false
-                try { if (stageOwned) com.tanuki.runtime.RuntimeManager.deleteTree(stage) }
+                try {
+                    if (stageOwned && !committed) {
+                        projects.checkCurrent()
+                        com.tanuki.runtime.RuntimeManager.deleteTree(stage)
+                    }
+                }
                 catch (cleanup: Throwable) {
                     cleanupFailed = true
                     val failure = originalFailure

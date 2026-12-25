@@ -31,6 +31,7 @@ void main() {
     bool privateProc = false,
     bool fallback = false,
     bool unavailable = false,
+    bool bootEnabled = false,
   }) async {
     t.view.physicalSize = const Size(360, 780);
     t.view.devicePixelRatio = 1;
@@ -40,6 +41,7 @@ void main() {
     var root = 'UNASKED';
     var stopped = false;
     var background = false;
+    var boot = bootEnabled;
     String? mapped;
     refuse = false;
     chat = ChatModel(
@@ -59,6 +61,7 @@ void main() {
         }
         if (action == 'stop') stopped = true;
         if (action == 'start') stopped = false;
+        if (action == 'boot') boot = args['enabled'] as bool;
         if (action == 'background') background = args['enabled'] as bool;
         if (action == 'projects')
           return {
@@ -106,7 +109,8 @@ void main() {
           'cgroups': 'v2',
           'selinux': 'Enforcing',
           'kernel': '6.1',
-          'boot': false,
+          'boot': boot,
+          if (boot) 'bootResult': 'tawcroot 检查通过',
           'background': background,
           'mapped': mapped,
           'mappedExists': mapped != null,
@@ -153,6 +157,24 @@ void main() {
     expect(find.text('高级与诊断'), findsOneWidget);
     expect(find.text('后台运行'), findsNothing);
   }
+
+  testWidgets('开机检查显示结果，关闭后不再显示旧结果或启动 Agent', (t) async {
+    await show(t, bootEnabled: true);
+    await tap(t, '高级与诊断');
+    expect(find.text('上次检查 · tawcroot 检查通过'), findsOneWidget);
+    await tap(t, '开机检查环境');
+    expect(find.text('上次检查 · tawcroot 检查通过'), findsNothing);
+    expect(find.text('仅检查免 Root 基础环境，不启动 Agent'), findsOneWidget);
+    expect(
+      calls.where((e) => e['action'] == 'boot').single['enabled'],
+      isFalse,
+    );
+    expect(
+      calls.where((e) => ['start', 'root'].contains(e['action'])),
+      isEmpty,
+    );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('当前方式与手动选择、初步推荐单独展示', (t) async {
     await show(t, fallback: true);

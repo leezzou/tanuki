@@ -235,6 +235,116 @@ const _navigation = [
   ('settings', Icons.settings_outlined, '设置'),
 ];
 
+typedef _ToolAction = (String, IconData, String);
+
+class _ToolGroup extends StatelessWidget {
+  const _ToolGroup({required this.actions, this.title, this.quick = false});
+  final List<_ToolAction> actions;
+  final String? title;
+  final bool quick;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (title != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 16, 0, 7),
+            child: Text(
+              title!,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: colors.onSurfaceVariant,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        Material(
+          color: quick
+              ? colors.primaryContainer.withValues(alpha: .33)
+              : theme.scaffoldBackgroundColor,
+          borderRadius: BorderRadius.circular(18),
+          clipBehavior: Clip.antiAlias,
+          child: LayoutBuilder(
+            builder: (_, bounds) {
+              final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              final minimum = quick ? 74.0 : 139.0;
+              final count =
+                  (bounds.maxWidth / (minimum * scale.clamp(1.0, 2.5)))
+                      .floor()
+                      .clamp(1, quick ? actions.length : 2);
+              final rows = (actions.length / count).ceil();
+              final columns = (actions.length / rows).ceil();
+              return Wrap(
+                children: [
+                  for (final (id, icon, label) in actions)
+                    SizedBox(
+                      width: bounds.maxWidth / columns,
+                      child: InkWell(
+                        onTap: () => Navigator.pop(context, id),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 50),
+                          child: quick
+                              ? Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 11,
+                                    horizontal: 3,
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        icon,
+                                        size: 22,
+                                        color: colors.primary,
+                                      ),
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        label,
+                                        textAlign: TextAlign.center,
+                                        style: theme.textTheme.labelMedium
+                                            ?.copyWith(color: colors.primary),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              : Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 9,
+                                    horizontal: 13,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        icon,
+                                        size: 20,
+                                        color: colors.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          label,
+                                          style: theme.textTheme.bodyMedium,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _Shortcut extends StatelessWidget {
   const _Shortcut(
     this.icon,
@@ -389,46 +499,56 @@ class _WorkbenchState extends State<Workbench> {
     final available = source.isNotEmpty;
     final nativeDsh = chat.has('online') && !chat.has('cli');
     final relay = chat.has('relayOnly');
-    final quick = relay
-        ? [
-            if (available) ('details', Icons.timeline_rounded, '会话详情'),
-            ('model', Icons.tune_rounded, '切换模型'),
-            if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
-            ('refresh', Icons.refresh_rounded, '刷新对话'),
-            ('hosts', Icons.link_off_rounded, '断开连接'),
-          ]
-        : [
-            if (available) ('details', Icons.timeline_rounded, '会话详情'),
-            ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
-            if (chat.has('cli') &&
-                chat.text('program').isNotEmpty &&
-                chat.text('program') != 'CUSTOM')
-              ('agentUpdate', Icons.system_update_alt_rounded, '更新 Agent'),
-            if (chat.has('cli') && chat.has('agentToolsAvailable'))
-              ('agentTools', Icons.admin_panel_settings_outlined, '工具权限'),
-            if (_currentAgent(chat) != null)
-              ('closeCurrent', Icons.power_settings_new_rounded, '关闭 Agent'),
-            if (!chat.has('cli') &&
-                !chat.has('remote') &&
-                !chat.has('sshOnly') &&
-                _dshInstalled(chat)) ...[
-              ('dshUpdate', Icons.system_update_alt_rounded, '更新 DSH'),
-              if (nativeDsh)
-                ('hubStop', Icons.power_settings_new_rounded, '关闭 DSH'),
-            ],
-            ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
-            ('hosts', Icons.dns_outlined, '远程主机'),
-            ('peers', Icons.groups_outlined, '并行协作'),
-            if ((available && nativeDsh) || _useLocalTerminal(chat))
-              ('terminal', Icons.terminal_rounded, '终端'),
-            if (available && nativeDsh)
-              ('team', Icons.hub_outlined, 'Agent 团队'),
-            if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
-            _files,
-            _browser,
-            ('phone', Icons.phone_android_rounded, '手机协助'),
-            ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
-          ];
+    final cli = chat.has('cli');
+    final shortcuts = <_ToolAction>[
+      if (relay) ...[
+        ('model', Icons.tune_rounded, '切换模型'),
+        if (available) ('details', Icons.timeline_rounded, '会话详情'),
+      ] else ...[
+        _files,
+        _browser,
+        if ((available && nativeDsh) || _useLocalTerminal(chat))
+          ('terminal', Icons.terminal_rounded, '终端'),
+      ],
+      if (available) ('voice', Icons.graphic_eq_rounded, '语音通话'),
+    ];
+    final showDsh =
+        !cli &&
+        !chat.has('remote') &&
+        !chat.has('sshOnly') &&
+        _dshInstalled(chat);
+    final conversation = <_ToolAction>[
+      if (relay) ...[
+        ('refresh', Icons.refresh_rounded, '刷新对话'),
+        ('hosts', Icons.link_off_rounded, '断开连接'),
+      ] else ...[
+        ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
+        if (cli && chat.has('agentToolsAvailable'))
+          ('agentTools', Icons.admin_panel_settings_outlined, '工具权限'),
+        if (nativeDsh) ('manage', Icons.tune_rounded, '模型与会话'),
+        ('agents', Icons.swap_horiz_rounded, '选择 Agent'),
+        if (available) ('details', Icons.timeline_rounded, '会话详情'),
+        if (cli &&
+            chat.text('program').isNotEmpty &&
+            chat.text('program') != 'CUSTOM')
+          ('agentUpdate', Icons.system_update_alt_rounded, '更新 Agent'),
+        if (_currentAgent(chat) != null)
+          ('closeCurrent', Icons.power_settings_new_rounded, '关闭 Agent'),
+        if (showDsh) ('dshUpdate', Icons.system_update_alt_rounded, '更新 DSH'),
+        if (showDsh && nativeDsh)
+          ('hubStop', Icons.power_settings_new_rounded, '关闭 DSH'),
+      ],
+    ];
+    final workspace = <_ToolAction>[
+      if (!relay) ...[
+        ('extensions', Icons.extension_outlined, 'MCP 与技能'),
+        ('peers', Icons.groups_outlined, '并行协作'),
+        ('phone', Icons.phone_android_rounded, '手机协助'),
+        ('browser', Icons.picture_in_picture_alt_rounded, '浏览器小窗'),
+        ('hosts', Icons.dns_outlined, '远程主机'),
+        if (available && nativeDsh) ('team', Icons.hub_outlined, 'Agent 团队'),
+      ],
+    ];
     final result = await showModalBottomSheet<String>(
       context: context,
       sheetAnimationStyle: panelMotion(context),
@@ -472,34 +592,17 @@ class _WorkbenchState extends State<Workbench> {
                       () => Navigator.pop(ctx, 'appUpdate'),
                     ),
                   ),
-                const SizedBox(height: 16),
-                LayoutBuilder(
-                  builder: (context, bounds) {
-                    final count = bounds.maxWidth >= 280 ? 3 : 2;
-                    return Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final (id, icon, label) in quick)
-                          SizedBox(
-                            width: (bounds.maxWidth - 8 * (count - 1)) / count,
-                            child: _Shortcut(
-                              icon,
-                              label,
-                              () => Navigator.pop(ctx, id),
-                            ),
-                          ),
-                      ],
-                    );
-                  },
+                const SizedBox(height: 10),
+                _ToolGroup(actions: shortcuts, quick: true),
+                _ToolGroup(
+                  title: relay ? '远程连接' : '当前对话',
+                  actions: conversation,
                 ),
-                const SizedBox(height: 12),
+                if (workspace.isNotEmpty)
+                  _ToolGroup(title: '工作台', actions: workspace),
+                const SizedBox(height: 8),
                 for (final (id, icon, label) in [
-                  if (!relay) ...[
-                    if (nativeDsh) ('manage', Icons.tune_rounded, '模型与会话'),
-                    ('extensions', Icons.extension_outlined, 'MCP 与技能'),
-                    ('settings', Icons.settings_outlined, '设置'),
-                  ],
+                  if (!relay) ('settings', Icons.settings_outlined, '设置'),
                   ('licenses', Icons.description_outlined, '开源许可'),
                 ])
                   ListTile(

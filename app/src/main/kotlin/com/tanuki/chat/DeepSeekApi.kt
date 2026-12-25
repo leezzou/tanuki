@@ -8,18 +8,27 @@ import java.net.URL
 import java.util.Locale
 import java.util.TimeZone
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 
 internal interface DeepSeekApi {
     fun initialize(data: JSONObject): JSONObject
     fun exchange(data: JSONObject): JSONObject
     fun cancel(data: JSONObject)
+    fun profileId(token: String): String? = null
     fun list(token: String): JSONObject
     fun logout(token: String)
-    fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream)
+    suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream)
 }
 
-/** 授权、列模型和推理只连接各自的固定端点。禁止自动重定向、转发自定义头或下载用户资料。 */
+// 只接受官方当前用户接口与授权响应内的稳定 ID，不使用名称、联系方式或设备标识猜测身份。
+internal fun deepSeekSubject(user: JSONObject?): String? = (user?.opt("id") as? String)?.takeIf {
+    it.length in 1..1024 && it.none { char -> char.isWhitespace() || char.isISOControl() || char.isSurrogate() }
+}
+
+/** 只连接各自的固定端点，不重定向。仅在主动登录且授权响应缺少 ID 时查询一次当前用户。 */
 internal object OfficialDeepSeekApi : DeepSeekApi {
     private const val PLATFORM = "https://platform.deepseek.com/auth-api/v0"
     private const val INFERENCE = "https://api.deepseek.com"
@@ -27,6 +36,7 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
         INIT("$PLATFORM/dsh/auth_init"),
         EXCHANGE("$PLATFORM/dsh/auth_exchange"),
         CANCEL("$PLATFORM/dsh/auth_cancel"),
+        PROFILE("$PLATFORM/users/current", true),
         LOGOUT("$PLATFORM/users/logout", true),
         MODELS("$INFERENCE/models", true),
         MESSAGES("$INFERENCE/anthropic/v1/messages", true)
@@ -35,22 +45,25 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
     fun locale() = if (Locale.getDefault().language == "zh") "zh_CN" else "en_US"
 
     private fun <T> request(
-        endpoint: Endpoint, token: String? = null, data: ByteArray? = null, consume: (InputStream) -> T
+        endpoint: Endpoint, token: String? = null, data: ByteArray? = null,
+        owner: CoroutineScope? = null, consume: (InputStream) -> T
     ): T {
         require(endpoint.needsGrant == (token != null))
         val stream = endpoint == Endpoint.MESSAGES
         val connection = URL(endpoint.address).openConnection() as HttpsURLConnection
+        val transport = owner?.streamTransport(connection::disconnect)
         try {
+            owner?.ensureActive()
             connection.instanceFollowRedirects = false
             connection.useCaches = false
             connection.allowUserInteraction = false
-            connection.connectTimeout = if (endpoint == Endpoint.CANCEL) 3000 else 10_000
+            connection.connectTimeout = if (endpoint == Endpoint.CANCEL || endpoint == Endpoint.PROFILE) 3000 else 10_000
             connection.readTimeout = when (endpoint) {
                 Endpoint.MESSAGES -> 180_000
-                Endpoint.CANCEL -> 3000
+                Endpoint.CANCEL, Endpoint.PROFILE -> 3000
                 else -> 20_000
             }
-            connection.requestMethod = if (endpoint == Endpoint.MODELS) "GET" else "POST"
+            connection.requestMethod = if (endpoint == Endpoint.MODELS || endpoint == Endpoint.PROFILE) "GET" else "POST"
             connection.setRequestProperty("User-Agent","Douya/${BuildConfig.VERSION_NAME}")
             connection.setRequestProperty("Accept",if (stream) "text/event-stream" else "application/json")
             connection.setRequestProperty("x-client-platform","web")
@@ -70,14 +83,18 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type","application/json")
                 connection.setFixedLengthStreamingMode(data.size)
-                connection.outputStream.use { it.write(data) }
+                owner?.ensureActive()
+                connection.outputStream.use { owner?.ensureActive(); it.write(data) }
             }
             val code = connection.responseCode
             if (code != 200) throw PlanApiFailure(code)
             if (stream && !connection.contentType.orEmpty().substringBefore(';').trim()
                     .equals("text/event-stream",true)) throw PlanApiFailure(502)
+            owner?.ensureActive()
             return connection.inputStream.use(consume)
-        } finally { connection.disconnect() }
+        } finally {
+            if (transport != null) transport.close() else connection.disconnect()
+        }
     }
 
     private fun read(input: InputStream): JSONObject {
@@ -95,27 +112,29 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
     }
 
     private fun platform(endpoint: Endpoint, data: JSONObject? = null, token: String? = null): JSONObject {
-        val reply = request(endpoint,token,data?.toString()?.toByteArray(),::read)
+        val reply = request(endpoint,token,data?.toString()?.toByteArray(),consume = ::read)
         if (reply.optInt("code") == 40003) throw PlanApiFailure(401)
         check(reply.getInt("code") == 0)
         val result = reply.getJSONObject("data")
         check(result.getInt("biz_code") == 0)
-        return if (endpoint == Endpoint.INIT || endpoint == Endpoint.EXCHANGE) result.getJSONObject("biz_data")
+        return if (endpoint == Endpoint.INIT || endpoint == Endpoint.EXCHANGE || endpoint == Endpoint.PROFILE) result.getJSONObject("biz_data")
             else JSONObject()
     }
 
     override fun initialize(data: JSONObject) = platform(Endpoint.INIT,data)
     override fun exchange(data: JSONObject) = platform(Endpoint.EXCHANGE,data)
     override fun cancel(data: JSONObject) { platform(Endpoint.CANCEL,data) }
+    override fun profileId(token: String) = deepSeekSubject(platform(Endpoint.PROFILE, token = token))
     override fun list(token: String) = request(Endpoint.MODELS,token,consume = ::read)
     override fun logout(token: String) { platform(Endpoint.LOGOUT,token = token) }
-    override fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
-        request(Endpoint.MESSAGES,token,data) { input ->
+    override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) = coroutineScope {
+        request(Endpoint.MESSAGES,token,data,owner = this) { input ->
             started()
             val bytes = ByteArray(8192)
             while (true) {
                 val n = input.read(bytes)
                 if (n < 0) break
+                ensureActive()
                 output.write(bytes,0,n)
                 output.flush()
             }

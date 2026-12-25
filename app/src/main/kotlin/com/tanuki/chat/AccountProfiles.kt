@@ -55,6 +55,7 @@ internal data class AgentModelChoice(val id: String, val revision: String, val m
 internal class CliSelection private constructor(val pick: AgentModelChoice?) {
     companion object {
         fun launched(choice: AgentModelChoice) = CliSelection(choice)
+        fun personal() = CliSelection(null)
 
         fun checked(scope: String?, current: String, id: String, revision: String?, model: String?, useDefault: Boolean): CliSelection {
             require(current.isNotBlank() && scope == current)
@@ -79,11 +80,18 @@ internal class AccountProfiles(private val vault: SecretVault) {
             "magpie" to listOf("CODEX", "CLAUDE", "GEMINI", "QWEN")
         ).mapValues { it.value + listOf("PI", "GOOSE", "OPENCODE", "CUSTOM") }
 
-        val shared = (compatible.keys + ChannelAccess.accounts + PLAN_PROVIDER + DEEPSEEK_PROVIDER).associateWith { ChannelAccess.clients }
+        val shared = (compatible.keys + ChannelAccess.accounts + PLAN_PROVIDER + DEEPSEEK_PROVIDER).associateWith {
+            if (it in ChannelAccess.accounts) ChannelAccess.clients - ChannelAccess.agy else ChannelAccess.clients
+        }
+        private val withoutAgy = shared.mapValues { (_, ids) -> ids - ChannelAccess.agy }
+        fun forHost(verifiedAgy: Boolean) = if (verifiedAgy) shared else withoutAgy
         private fun validModel(model: String) = ChannelAccess.valid(model)
     }
     private fun records() = JSONArray(vault.get("profiles") ?: "[]").objects()
-    private fun write(rows: List<JSONObject>) = vault.put("profiles", JSONArray(rows).toString())
+    private fun write(rows: List<JSONObject>) {
+        vault.put("profiles", JSONArray(rows).toString())
+        ActiveModelRequests.changed(rows)
+    }
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map(ChannelAccess::projection)
@@ -133,13 +141,14 @@ internal class AccountProfiles(private val vault: SecretVault) {
         hosted(id,PLAN_PROVIDER,"ChatGPT",models,issue,renewed,signedIn)
     }
 
-    fun deepSeek(id:String, models:Map<String,String>?, issue:String="", signedIn:Boolean=true) {
+    fun deepSeek(id:String, models:Map<String,String>?, issue:String="", signedIn:Boolean=true,
+                 subjectDigest:String?=null, renewed:Boolean=false) {
         require(validDeepSeekId(id))
-        hosted(id,DEEPSEEK_PROVIDER,"DeepSeek",models,issue,false,signedIn)
+        hosted(id,DEEPSEEK_PROVIDER,"DeepSeek",models,issue,renewed,signedIn,subjectDigest)
     }
 
     private fun hosted(id:String,provider:String,title:String,models:Map<String,String>?,
-                       issue:String,renewed:Boolean,signedIn:Boolean) {
+                       issue:String,renewed:Boolean,signedIn:Boolean,subjectDigest:String?=null) {
         val rows=records()
         val previous=rows.singleOrNull { it.getString("id")==id }
         val original = previous?.toString()
@@ -151,6 +160,12 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val current=previous ?: JSONObject().put("id",id).put("account",true).put("name",name)
             .put("provider",provider).put("agents",JSONArray()).put("choices",JSONObject())
             .put("models",JSONArray()).put("model","")
+        // 新登录的共享账号首次写入即不对任何助手开放。刷新、退出和同主体重连保留原范围。
+        if (previous == null) current.put("visible", JSONArray())
+        if (current.isDeepSeek() && subjectDigest != null) {
+            require(previous == null || current.optString("subjectDigest") == subjectDigest)
+            current.put("subjectDigest", subjectDigest)
+        }
         if (models!=null) {
             require(models.size<=1000 && models.keys.all(ChannelAccess::valid))
             current.put("models",JSONArray(models.keys.toList()))
@@ -200,7 +215,10 @@ internal class AccountProfiles(private val vault: SecretVault) {
 
     private fun markScope(before: JSONObject, row: JSONObject) {
         if (!row.optBoolean("linked") || row.optBoolean("account")) return
-        if (ChannelAccess.dshScopeChanged(before, row) || before.has("scopeRevision")) {
+        // 同地址、同模型换凭据也要等 DSH 确认，防止设置冲突后继续使用旧账号。
+        val rotated = before.optString("apiKey") != row.optString("apiKey") ||
+            before.optBoolean("noAuth") != row.optBoolean("noAuth")
+        if (rotated || ChannelAccess.dshScopeChanged(before, row) || before.has("scopeRevision")) {
             row.put("scopeRevision", UUID.randomUUID().toString())
         }
     }
@@ -221,6 +239,40 @@ internal class AccountProfiles(private val vault: SecretVault) {
     }
 
     fun preview(values: Frame): JSONObject = update(values, false)
+    /** 新建只授予表单中确认的范围。默认选择与可见范围分别保存，编辑不能顺带改权限。 */
+    fun saveFromEditor(values: Frame, useDsh: Boolean): String {
+        val id = (values["id"] as? String).orEmpty().trim()
+        val defaults = (values["agents"] as? List<*>)?.map { requireNotNull(it as? String) }.orEmpty()
+        require("antigravity" !in values && "enabled" !in values)
+        if (id.isNotEmpty()) {
+            val previous = get(id)
+            require(!previous.optBoolean("account") && "visible" !in values && "modelAccess" !in values)
+            require(values["revision"] == previous.getString("revision"))
+            val visible = ChannelAccess.visible(previous)
+            val alreadyAssigned = previous.getJSONArray("agents").strings()
+            require(defaults.all { it in visible || it in alreadyAssigned })
+            require(!useDsh || ChannelAccess.DSH in visible)
+            if (previous.optBoolean("linked") && !useDsh) {
+                require((values["apiKey"] as? String).isNullOrBlank() && values["clearKey"] != true &&
+                    (values["noAuth"] == true) == previous.optBoolean("noAuth"))
+            }
+            return save(values)
+        }
+        val scope = if ("visible" in values) {
+            requireNotNull(values["visible"] as? List<*>).map { requireNotNull(it as? String) }.distinct()
+        } else defaults + listOfNotNull(ChannelAccess.DSH.takeIf { useDsh })
+        require(ChannelAccess.agy !in scope && (ChannelAccess.DSH in scope) == useDsh)
+        require(defaults.all { it in scope })
+        if ("modelAccess" in values) {
+            val limits = requireNotNull(values["modelAccess"] as? Map<*, *>)
+            require(limits.all { (agent, models) ->
+                agent is String && agent in scope && agent != ChannelAccess.DSH &&
+                    models is List<*> && models.isNotEmpty()
+            })
+        }
+        return save(values + ("visible" to scope))
+    }
+
     fun save(values: Frame): String = update(values, true).getString("id")
     private fun update(values: Frame, persist: Boolean): JSONObject {
         fun value(name: String) = (values[name] as? String).orEmpty().trim()
@@ -234,6 +286,9 @@ internal class AccountProfiles(private val vault: SecretVault) {
         val allowed = if (managed) shared.getValue(provider) else compatible.getValue(provider)
         val agents = (values["agents"] as List<*>).map { it as String }.distinct()
         require(agents.all { it in allowed })
+        // 编辑密钥不能顺带把新程序设成默认消费方。开放渠道和绑定模型分别走独立确认。
+        require("antigravity" !in values)
+        require(ChannelAccess.agy !in agents || old?.optJSONArray("agents")?.strings()?.contains(ChannelAccess.agy) == true)
         val name = value("name")
         val model = value("model")
         require(!persist || name.length in 1..48 && name.none { it.isISOControl() })
@@ -360,6 +415,13 @@ internal class AccountProfiles(private val vault: SecretVault) {
         return rows.singleOrNull()
     }
 
+    // 仅为新对话固定用户当前指定的渠道，旧对话和分支继续使用原有选择。
+    fun freshSelection(program: AgentProgram): CliSelection {
+        val active = binding(program) ?: return CliSelection.personal()
+        active.requireAvailable(this)
+        return CliSelection.launched(AgentModelChoice(active.id, active.revision, active.model))
+    }
+
     fun binding(program: AgentProgram, expected: CliSelection? = null): ChannelBinding? {
         val row = assigned(program)
         // 保存和异步连接之间可能发生改绑、撤销或换凭据。失配时停止，不能退回其他计费渠道。
@@ -380,6 +442,7 @@ internal class AccountProfiles(private val vault: SecretVault) {
 
     fun connection(program: AgentProgram): Pair<String, JSONObject> {
         val profile = assigned(program)
+        check(program != AgentProgram.ANTIGRAVITY || profile == null)
         var revision = profile?.getString("revision") ?: "default"
         val result = JSONObject()
         if (profile != null) {

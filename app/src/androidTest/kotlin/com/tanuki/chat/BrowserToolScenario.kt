@@ -43,6 +43,12 @@ internal class BrowserToolScenario(
         val secondary = checkNotNull(registry.forAgent(other) { true })
         check(registry.forAgent(AgentProgram.CUSTOM) { true } == null)
         check(checkNotNull(registry.forAgent(program) { false }).names().isEmpty())
+        if (program == AgentProgram.ANTIGRAVITY) {
+            // 旧的通用允许策略不能影响新增助手，先确认默认不提供浏览器，再由测试端显式分配。
+            check(delegate.names().isEmpty())
+            registry.change(program,"browser","control",0)
+            check(runCatching { registry.change(program,"browser","off",0) }.isFailure)
+        }
         check("browser_action" in delegate.names())
         registry.change(other,"browser","view",0)
         check("browser_action" !in secondary.names() && "browser_view" in secondary.names())

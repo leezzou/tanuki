@@ -93,8 +93,10 @@ class _AgentBindings extends StatelessWidget {
     this.reload,
     this.add,
     this.chooseDsh,
+    this.openChannels,
   );
   final Future<void> Function() chooseDsh;
+  final VoidCallback openChannels;
   final ChatModel chat;
   final Wire data;
   final Future<void> Function() reload;
@@ -169,11 +171,27 @@ class _AgentBindings extends StatelessWidget {
                   onTap: () =>
                       Navigator.pop(ctx, (current['id'] as String, 'default')),
                 ),
-              ListTile(
-                leading: const Icon(Icons.add_rounded),
-                title: const Text('添加渠道'),
-                onTap: () => Navigator.pop(ctx, ('add', null)),
-              ),
+              if (id == 'ANTIGRAVITY') ...[
+                ListTile(
+                  leading: const Icon(Icons.visibility_outlined),
+                  title: const Text('设置渠道可见范围'),
+                  subtitle: const Text('打开一个渠道，单独授权 Antigravity'),
+                  onTap: () => Navigator.pop(ctx, ('access', null)),
+                ),
+                if (data['managedAntigravity'] != true)
+                  ListTile(
+                    leading: const Icon(Icons.refresh_rounded),
+                    title: const Text('检测安装版本'),
+                    subtitle: const Text('模型渠道需要豆芽安装的 1.6.4 或更高版本'),
+                    onTap: () => Navigator.pop(ctx, ('inspect', null)),
+                  ),
+              ],
+              if (id != 'ANTIGRAVITY' || data['managedAntigravity'] == true)
+                ListTile(
+                  leading: const Icon(Icons.add_rounded),
+                  title: const Text('添加渠道'),
+                  onTap: () => Navigator.pop(ctx, ('add', null)),
+                ),
             ],
             if (!clear && id != 'CUSTOM' && !chat.has('remote'))
               ListTile(
@@ -193,6 +211,20 @@ class _AgentBindings extends StatelessWidget {
       ),
     );
     if (pick == null || !currentHost()) return;
+    if (pick.$1 == 'access') {
+      openChannels();
+      return;
+    }
+    if (pick.$1 == 'inspect') {
+      if (!_agentReady(chat)) {
+        await chooseAgent(context, chat);
+      } else if (await chat.tryAction('agentInventory', const {}) &&
+          currentHost()) {
+        await reload();
+        if (currentHost()) chat.message('检测完成，请重新选择 Antigravity');
+      }
+      return;
+    }
     if (pick.$1 == 'login') {
       await _officialLogin(context, chat, id);
       return;
@@ -372,15 +404,7 @@ class _AgentBindings extends StatelessWidget {
             : _modelLabel(chat.text('currentModel')),
       ),
     for (final (id, name, _, _) in _agentPrograms)
-      if (id != 'ANTIGRAVITY')
-        _row(context, id, name)
-      else if (!chat.has('remote'))
-        _HubRow(
-          _agentGlyph(id),
-          name,
-          () => _officialLogin(context, chat, id),
-          detail: '官方账号登录',
-        ),
+      if (id != 'ANTIGRAVITY' || !chat.has('remote')) _row(context, id, name),
     _HubRow(
       Icons.manage_accounts_outlined,
       '安装与登录',

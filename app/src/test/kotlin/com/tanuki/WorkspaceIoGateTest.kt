@@ -73,6 +73,28 @@ class WorkspaceIoGateTest {
         }
     }
 
+    @Test fun `读取占用文件锁时也要复核写入准入`() = runBlocking {
+        supervisorScope {
+            val mutation = Mutex()
+            var occupied = false
+            var committed = false
+            val gate = WorkspaceIoGate(mutation) { check(!occupied) }
+            val release = CompletableDeferred<Unit>()
+            val read = launch(start = CoroutineStart.UNDISPATCHED) {
+                gate.withAccess(false) { release.await() }
+            }
+            val write = async(start = CoroutineStart.UNDISPATCHED) {
+                gate.withAccess(true) { committed = true }
+            }
+            occupied = true
+            release.complete(Unit)
+            read.join()
+            assertTrue(runCatching { write.await() }.exceptionOrNull() is IllegalStateException)
+            assertFalse(committed)
+            assertFalse(mutation.isLocked)
+        }
+    }
+
     @Test fun `等待写入锁期间新开始的安装仍会阻止落盘`() = runBlocking {
         supervisorScope {
             val mutation = Mutex(locked = true)

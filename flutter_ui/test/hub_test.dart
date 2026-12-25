@@ -104,6 +104,37 @@ void main() {
     expect(chat.input.text, '已保存草稿');
   });
 
+  testWidgets('设备检测会区分临时回退、用户选择和推荐运行方式', (tester) async {
+    chat.apply({
+      'id': '',
+      'online': false,
+      'installed': false,
+      'needsGuide': true,
+      'guideStep': 'DEVICE',
+      'deviceAbi': 'arm64-v8a',
+      'arm64': true,
+      'engine': 'TAWCROOT',
+      'engineFallback': true,
+      'engines': [
+        {'name': 'TAWCROOT', 'label': 'tawcroot'},
+      ],
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    expect(find.textContaining('暂用 tawcroot'), findsOneWidget);
+    expect(find.textContaining('已选 tawcroot'), findsNothing);
+    chat.apply({'engineFallback': false, 'engineManual': true});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已选 tawcroot'), findsOneWidget);
+    chat.apply({'engineManual': false, 'engineRecommended': true});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('初步推荐 tawcroot'), findsOneWidget);
+    chat.apply({'engineUnavailable': true, 'baseReady': true});
+    await tester.pumpAndSettle();
+    expect(find.text('重新检测运行方式'), findsOneWidget);
+    expect(find.textContaining('本机已就绪'), findsNothing);
+    expect(calls, isEmpty);
+  });
+
   testWidgets('只完成基础环境时可跳过 Agent 和登录，不会隐式安装或启动 DSH', (tester) async {
     chat.apply({
       'id': '',
@@ -297,11 +328,13 @@ void main() {
     await tap(tester, 'local/test');
     await tap(tester, '确定（1）');
     await tap(tester, 'Qwen Code');
-    await tap(tester, '保存并使用');
+    await tap(tester, '设为新对话默认渠道');
+    await tap(tester, '保存并分配给 Qwen Code');
     final profile =
         calls.singleWhere((entry) => entry.$1 == 'hubSave').$2['profile']
             as Map;
     expect(profile['model'], 'local/test');
+    expect(profile['visible'], ['QWEN']);
     expect(profile['agents'], ['QWEN']);
     expect(profile['noAuth'], true);
     expect(profile['apiKey'], '');

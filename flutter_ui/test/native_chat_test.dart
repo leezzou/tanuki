@@ -587,6 +587,36 @@ void main() {
     );
   });
 
+  testWidgets('外部助手对话菜单把常用工具、当前对话和工作台分开，授权入口在首屏', (tester) async {
+    await open(tester, {
+      'cli': true,
+      'program': 'CLAUDE',
+      'agent': 'Claude Code',
+      'agentToolsAvailable': true,
+    });
+    await tester.tap(find.byTooltip('更多功能'));
+    await tester.pumpAndSettle();
+    final sheet = find.byType(BottomSheet);
+    Finder action(String label) =>
+        find.descendant(of: sheet, matching: find.text(label));
+    for (final label in ['浏览器', '文件', '语音通话', '账号与模型', '工具权限', '更新 Agent']) {
+      expect(action(label).hitTestable(), findsOneWidget, reason: label);
+    }
+    double top(String label) => tester.getTopLeft(action(label)).dy;
+    expect(top('浏览器'), lessThan(top('当前对话')));
+    expect(top('当前对话'), lessThan(top('工具权限')));
+    expect(top('工具权限'), lessThan(top('工作台')));
+    expect(top('工作台'), lessThan(top('MCP 与技能')));
+    tester.view.physicalSize = const Size(280, 480);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.ensureVisible(action('浏览器小窗'));
+    await tester.pumpAndSettle();
+    await tester.tap(action('浏览器小窗'));
+    await tester.pumpAndSettle();
+    expect(calls, ['browser']);
+  });
+
   testWidgets('聊天工具保留浏览器、协作与原生设置入口', (tester) async {
     await open(tester);
     await tester.tap(find.byTooltip('更多功能'));

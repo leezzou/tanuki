@@ -1,0 +1,195 @@
+package com.tanuki.tools
+
+import com.tanuki.runtime.AgentPipe
+import java.io.ByteArrayOutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+/** 合成管道不启动 shell。保留真实逐行 JSON、合包器、会话队列和末尾状态。 */
+class TerminalPressureTest {
+    private class Pipe(override val output: ByteArrayOutputStream = ByteArrayOutputStream()) : AgentPipe {
+        val source = PipedOutputStream()
+        override val input = PipedInputStream(source, 65536)
+        override fun close() { source.close(); input.close() }
+
+        fun send(text: String) {
+            source.write((JSONObject().put("data", text).toString() + "\n").toByteArray())
+            source.flush()
+        }
+
+        fun end() {
+            source.write("{\"ok\":true}\n".toByteArray())
+            source.flush()
+        }
+    }
+
+    @Test fun aFullDisplayKeepsInputAliveAndCancelDoesNotCloseTheShell() = runBlocking {
+        val pipe = Pipe()
+        val tab = LocalTerminal(this,pipe,80,24)
+        try {
+            val first = tab.attach()
+            first.receive()
+            // 队列容纳 32 包，另外 64 KiB 在测试管道内。确认生产者已经慢下来。
+            val ready = CompletableDeferred<Unit>()
+            val producer = launch(Dispatchers.IO) {
+                repeat(64) {
+                    pipe.send("a".repeat(16384))
+                    if (it == 34) ready.complete(Unit)
+                }
+                pipe.send("完成🌱")
+            }
+            withTimeout(5000) { ready.await() }
+            delay(50)
+            assertTrue(producer.isActive)
+            val text = "🌱".repeat(1024)
+            tab.write(first,text)
+            tab.resize(first,96,33)
+            withTimeout(1500) { while (pipe.output.toString("UTF-8").count { it == '\n' } < 3) delay(5) }
+            first.cancel()
+            val next = tab.attach()
+            val buffer = StringBuilder(next.receive()["screen"] as String)
+            withTimeout(5000) {
+                while (!buffer.endsWith("完成🌱")) buffer.append(next.receive()["data"])
+                producer.join()
+            }
+            assertEquals("running",tab.info()["state"])
+            assertThrows(IllegalStateException::class.java) { tab.write(first,"stale") }
+            tab.write(next,"second")
+            withTimeout(1500) { while (pipe.output.toString("UTF-8").count { it == '\n' } < 4) delay(5) }
+            val rows = pipe.output.toString("UTF-8").lineSequence().filter(String::isNotBlank).map(::JSONObject).toList()
+            assertEquals(listOf("open","write","resize","write"),rows.map { it.getString("type") })
+            assertTrue(text == rows[1].getString("data"))
+            assertEquals("second",rows.last().getString("data"))
+        } finally {
+            tab.close()
+        }
+    }
+
+    @Test fun writeQueueRejectsOverflowWithoutReplayingOrTruncatingAcceptedInput() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blocked = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                entered.countDown()
+                check(release.await(5,TimeUnit.SECONDS))
+                super.write(b,off,len)
+            }
+        }
+        val pipe = Pipe(blocked)
+        val tab = LocalTerminal(this,pipe,80,24)
+        try {
+            val feed = tab.attach()
+            feed.receive()
+            assertTrue(entered.await(2,TimeUnit.SECONDS))
+            val events = List(128) { i -> "输入🌱$i" }
+            events.forEach { tab.write(feed,it) }
+            assertThrows(IllegalStateException::class.java) { tab.write(feed,"overflow") }
+            assertThrows(IllegalStateException::class.java) { tab.resize(feed,100,50) }
+            assertEquals(80,tab.info()["cols"])
+            release.countDown()
+            withTimeout(3000) { while (blocked.toString("UTF-8").count { it == '\n' } < 129) delay(5) }
+            val sent = blocked.toString("UTF-8").lines().drop(1).filter(String::isNotBlank)
+            assertEquals(events,sent.map { JSONObject(it).getString("data") })
+        } finally {
+            release.countDown()
+            tab.close()
+        }
+    }
+
+    @Test fun unexpectedEofFlushesTheLastIncompleteBatchAndRejectsFurtherInput() = runBlocking {
+        val pipe = Pipe()
+        val tab = LocalTerminal(this,pipe,80,24)
+        try {
+            val feed = tab.attach()
+            feed.receive()
+            pipe.send("末尾🌱")
+            pipe.source.close()
+            withTimeout(2000) {
+                assertEquals("末尾🌱",feed.receive()["data"])
+                val last = feed.receive()
+                assertEquals("state",last["type"])
+                assertEquals(false,last["writable"])
+                assertTrue(feed.receiveCatching().isClosed)
+            }
+            assertEquals("exited",tab.info()["state"])
+            assertNull(tab.info()["exitCode"])
+            assertThrows(IllegalStateException::class.java) { tab.write(feed,"late") }
+            Unit
+        } finally {
+            tab.close()
+        }
+    }
+
+    @Test fun slowDisplayKeepsOneMiBOrderedIncludingExit() = runBlocking {
+        val pipe = Pipe()
+        val tab = LocalTerminal(this, pipe, 80,24)
+        try {
+            val feed = tab.attach()
+            assertEquals("snapshot",feed.receive()["type"])
+            val parts = List(64) { i -> i.toString().padEnd(16384, 'x') }
+            val full = CompletableDeferred<Unit>()
+            val started = System.nanoTime()
+            val producer = launch(Dispatchers.IO) {
+                parts.forEachIndexed { i, text ->
+                    pipe.send(text)
+                    if (i == 34) full.complete(Unit)
+                }
+                pipe.end()
+            }
+            withTimeout(5000) { full.await() }
+            // 首次绘制稍慢。若生产者只用 trySend，队列满后就丢失显示连接。
+            delay(80)
+            val received = StringBuilder()
+            var state: Map<String, Any?>? = null
+            withTimeout(8000) {
+                for (frame in feed) when (frame["type"]) {
+                    "output" -> {
+                        assertNull(state)
+                        received.append(frame["data"])
+                        delay(2)
+                    }
+                    "state" -> state = frame
+                    else -> fail("非预期帧")
+                }
+                producer.join()
+            }
+            val elapsed = (System.nanoTime() - started)/1000000L
+            println("DOUYA_TERMINAL slowReadMs=$elapsed chars=${received.length} state=${state != null}")
+            assertEquals(1048576,received.length)
+            assertTrue(received.toString() == parts.joinToString(""))
+            assertEquals(false, state?.get("writable"))
+            assertEquals("exited", (state?.get("info") as Map<*, *>)["state"])
+        } finally {
+            tab.close()
+        }
+    }
+
+    @Test fun exitOnFullQueueDoesNotLeaveDisplayWritable() = runBlocking {
+        val pipe = Pipe()
+        val tab = LocalTerminal(this, pipe, 80,24)
+        try {
+            val feed = tab.attach()
+            feed.receive()
+            val producer = launch(Dispatchers.IO) {
+                repeat(32) { pipe.send("a".repeat(16384)) }
+                pipe.end()
+            }
+            withTimeout(5000) { while(tab.info()["state"]=="running") delay(10) }
+            val events = mutableListOf<String>()
+            withTimeout(5000) {
+                for(frame in feed) events += frame["type"].toString()
+                producer.join()
+            }
+            assertEquals(32,events.count { it=="output" })
+            assertEquals("state",events.last())
+        } finally {
+            tab.close()
+        }
+    }
+}

@@ -17,8 +17,10 @@ internal class WorkspaceIoGate(private val mutation: Mutex, private val requireI
         if (!writing) return files.withLock { block() }
         requireIdle()
         return mutation.withLock {
-            requireIdle()
-            files.withLock { block() }
+            files.withLock {
+                requireIdle()
+                block()
+            }
         }
     }
 }

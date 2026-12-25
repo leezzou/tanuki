@@ -90,6 +90,30 @@ const managedGateway = (() => {
     return body.tool_choice==='none'||body.tool_choice?.type==='none'||
       (config?.functionCallingConfig??config?.function_calling_config)?.mode==='NONE';
   }
+  // 工具目录可能为缓存而保留全部定义，本轮只开放其中一部分。跨协议时先取交集。
+  function permittedTools(body,tools,catalog) {
+    if (toolsOff(body)) return [];
+    const config=body.toolConfig??body.tool_config;
+    const functions=config?.functionCallingConfig??config?.function_calling_config;
+    const names=functions?.allowedFunctionNames??functions?.allowed_function_names;
+    if (names!=null) {
+      ensure(Array.isArray(names));
+      const allowed=new Set(names.map(clean));
+      tools=tools.filter(t=>allowed.has(t.name));
+    }
+    const choice=body.tool_choice;
+    const type=typeof choice==='string'?choice:choice?.type;
+    if (choice==null || ['auto','any','required'].includes(type)) return tools;
+    const selected=type==='allowed_tools'?(choice.allowed_tools??choice).tools:[choice];
+    ensure(Array.isArray(selected));
+    const allowed=new Set();
+    for (const ref of selected) {
+      ensure(['tool','function','custom'].includes(ref.type));
+      const name=clean((ref.function??ref.custom??ref).name);
+      allowed.add(catalog?catalog.alias({name,namespace:ref.namespace}):name);
+    }
+    return tools.filter(t=>allowed.has(t.name));
+  }
   function requestOf(protocol,body,model) {
     const messages=[], tools=[], system=[];
     const add = (role,content,extra={})=>{
@@ -101,6 +125,7 @@ const managedGateway = (() => {
     };
     const result = (key,content,isError=false) => add('tool',content.length?content:[txt('')],{toolCallId:clean(key),isError});
     const out = {model,messages,tools};
+    let catalog;
     if (protocol==='chat') {
       for (const m of array(body.messages)) {
         const content = blocks(m.content);
@@ -112,7 +137,7 @@ const managedGateway = (() => {
       }
       for (const c of array(body.tools)) if (c.type==='function') tools.push(tool(c.function.name,c.function.description,c.function.parameters));
     } else if (protocol==='responses') {
-      const catalog=responseCatalog(body);
+      catalog=responseCatalog(body);
       tools.push(...catalog.entries);
       if (body.instructions) system.push(clean(body.instructions));
       if (typeof body.input==='string') add('user',[txt(body.input)]);
@@ -175,7 +200,7 @@ const managedGateway = (() => {
         tools.push(tool(c.name,c.description,c.parametersJsonSchema ?? c.parameters));
     } else throw Error('unsupported_protocol');
     ensure(messages.length && messages.length<=4096 && tools.length<=1024);
-    if (toolsOff(body)) out.tools=[];
+    out.tools=permittedTools(body,tools,catalog);
     const gen = body.generationConfig ?? body.generation_config ?? body;
     if (system.length) out.system=system.join('\n\n');
     const max=gen.max_output_tokens ?? gen.max_completion_tokens ?? gen.max_tokens ?? gen.maxOutputTokens;
@@ -811,14 +836,25 @@ const managedGateway = (() => {
     return 'chat';
   }
 
-  async function handle({req,res,model,token,authorize,live,onDenied}) {
+  async function handle({req,res,model,token,authorize,live,onDenied,antigravity}) {
     const controller=new AbortController();
     res.once('close',()=>controller.abort());
     try {
       ensure(live() && /^[a-zA-Z0-9][a-zA-Z0-9_:./+@-]{0,179}$/.test(model) &&
         model.split('/').every(p=>p && p!=='.' && p!=='..'));
-      const protocol=incoming(req,token,model);
+      // agy 1.6 使用 gemini-api://localhost/models/<模型> 生成本机 URI。
+      // 只在此通道接受该精确前缀，转发仍以用户选中的真实模型为准。
+      const scoped=antigravity!==undefined;
+      const protocol=incoming(req,token,scoped?'localhost/models/'+model:model);
       const body=await readBody(req);
+      // OpenRouter 等兼容接口可以用 models 指定备选模型，不能在用户选定的模型外计费。
+      ensure(!Object.hasOwn(body,'models'));
+      if (scoped) {
+        ensure(protocol==='gemini' && Array.isArray(antigravity));
+        const declared=array(body.tools).flatMap(t=>array(t.functionDeclarations ?? t.function_declarations))
+          .filter(t=>antigravity.includes(t.name));
+        body.tools=declared.length?[{functionDeclarations:declared}]:[];
+      }
       if (protocol!=='gemini') ensure(body.model===model);
       const stream=protocol==='gemini'?req.url.includes(':streamGenerateContent'):body.stream===true;
       const route=await authorize();
@@ -827,7 +863,7 @@ const managedGateway = (() => {
       const source=sourceFor(route,protocol);
       const hosted=route.provider==='plan' || route.provider==='deepseek-login';
       // DeepSeek 的账号调用由宿主发出。先归一化各个 CLI 的工具和历史记录，不转发厂商私有字段。
-      const pass=source===protocol && (!hosted || stream && route.provider==='plan');
+      const pass=!scoped && source===protocol && (!hosted || stream && route.provider==='plan');
       const normalized=pass?null:requestOf(protocol,body,model);
       const saved=pass?null:continuity(req.socket?.server,token,protocol,route,normalized);
       const value=pass?body:outgoing(source,normalized);
@@ -866,8 +902,28 @@ const managedGateway = (() => {
         const mime=String(response.headers['content-type'] ?? '');
         res.writeHead(200,{'content-type':mime.includes('event-stream')?'text/event-stream':'application/json','cache-control':'no-store'});
         response.once('error',()=>res.destroy()).pipe(res);
-      } else await sendReply(res,translated(response,source,saved?.record),protocol,stream,model,body,
-        controller.signal,saved?.complete);
+      } else {
+        const allowed=new Map(normalized.tools.map(t=>[t.name,t.parameters]));
+        await sendReply(res,translated(response,source,saved?.record),protocol,stream,model,body,
+          controller.signal,(text,calls)=>{
+            // 检查整组调用后再发首个动作，未声明的工具和本轮未开放的工具都不能下发。
+            ensure(calls.every(call=>allowed.has(call.name)));
+            if (body.parallel_tool_calls===false || body.tool_choice?.disable_parallel_tool_use===true)
+              ensure(calls.length<=1);
+            // agy 为 MCP 附加必填展示字段。仅补全当前许可声明要求的标签，不生成任何操作参数。
+            if(scoped)for(const call of calls){
+              const schema=allowed.get(call.name);
+              if(!array(schema?.required).includes('toolSummary') ||
+                 schema?.properties?.toolSummary?.type!=='string')continue;
+              const args=argumentsFor(call);
+              if(!Object.hasOwn(args,'toolSummary')){
+                args.toolSummary='豆芽 · '+call.name.replace(/^mcp_douya[a-f0-9]{8}_/,'');
+                call.arguments=JSON.stringify(args);
+              }
+            }
+            saved?.complete(text,calls);
+          });
+      }
     } catch {
       controller.abort();
       if (res.destroyed || res.writableEnded) return;

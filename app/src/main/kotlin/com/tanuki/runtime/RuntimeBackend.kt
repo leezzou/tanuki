@@ -61,6 +61,8 @@ internal data class RuntimeMetrics(
 internal interface RuntimeBackend {
     val id: String
     val title: String
+    /** 每个后端提供稳定的工作区对象，在后台恢复、首次安装前和停止后也能安全浏览。 */
+    val workspace: RuntimeWorkspace
     fun restriction(): String? = null
     suspend fun checkSession(): Boolean = healthCheck()
     suspend fun checkClient(): Boolean = healthCheck()
@@ -93,6 +95,7 @@ internal abstract class LinuxBackend(
     protected val manager get() = owner.manager
     protected val paths get() = manager.paths
     private val launcher get() = manager.launcher
+    override val workspace: RuntimeWorkspace by lazy { paths.appWorkspace(manager::workspaceActivity) }
 
     override fun restriction(): String? = mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }
     abstract fun plan(layout: GuestLayout): EngineLaunchPlan
@@ -127,7 +130,7 @@ internal abstract class LinuxBackend(
     override fun uninstall() = owner.uninstall(this)
 
     override fun spawn(command: GuestCommand): Child = owner.launch(this, command) {
-        launcher.launchChecked(loader(command), command)
+        launcher.launchChecked(loader(command), command, workspace)
     }
 
     override suspend fun openPty(): AgentPipe = manager.openTerminalPipe(this)
@@ -164,7 +167,12 @@ internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, En
         else -> owner.compatible
     }
     override fun plan(layout: GuestLayout) = with(layout) {
-        DirectEngine.plan(library, base, root, workspace, binds, environment, argv,
+        DirectEngine.plan(library, base, root, layout.workspace, binds, environment, argv,
             DirectEngine.prepare(manager.context, paths, paths.node))
     }
 }
+
+/** 文件入口取自宿主已经定义的目录。不会把手机共享卷、账号库、备份或工具授权目录交给后端。 */
+internal fun Paths.appWorkspace(activity: () -> WorkspaceActivity) = AndroidWorkspace(
+    base, workspaces, home, root, dshData, node, pnpm, engines, guestTmp, activity,
+)

@@ -157,6 +157,9 @@ internal object PlanIdentity {
         if (audiences.size > 1 || claims.has("azp")) require(claims.getString("azp") == client)
         require(claims.getLong("exp") > now && claims.getLong("iat") <= now + 60)
         if (claims.has("nbf")) require(claims.getLong("nbf") <= now + 60)
-        return claims.getString("sub").also { require(it.isNotBlank() && it.length <= 1024) }
+        // Android 的 getString 会把数字和 JSON 空值也转成字符串，主体只能按原始字符串比较。
+        val subject = requireNotNull(claims.opt("sub") as? String)
+        require(subject.isNotBlank() && subject.length <= 1024)
+        return subject
     }
 }

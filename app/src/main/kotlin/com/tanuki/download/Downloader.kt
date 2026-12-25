@@ -75,6 +75,7 @@ class Downloader private constructor(
         download(url, target, DigestCheck("SHA-512", "SHA-512", sha512Integrity(integrity)), expectedBytes.declaredSize(), maxBytes)
 
     private suspend fun download(url: String, target: File, check: DigestCheck, expected: Long?, maxBytes: Long = Long.MAX_VALUE): File {
+        currentCoroutineContext().ensureActive()
         require(maxBytes > 0)
         if (expected != null && expected > maxBytes) throw DownloadLimitException()
         val parent = target.absoluteFile.parentFile ?: throw IllegalStateException("下载目标路径无效")
@@ -99,8 +100,12 @@ class Downloader private constructor(
             // ETags belong to one URL. A matching validator on another mirror proves nothing.
             val sameSource = source.isFile && source.length() == 64L && source.readText() == sourceIdentity
             val resume = if (sameSource && part.length() <= maxBytes) resumePoint(part, validator) else ResumePoint(0L, null)
-            if (resume.offset == 0L) { part.delete(); validator.delete() }
-            source.writeText(sourceIdentity)
+            if (resume.offset == 0L) {
+                // 清除旧标识失败时不把旧字节归给其他镜像。
+                Files.deleteIfExists(validator.toPath())
+                Files.deleteIfExists(part.toPath())
+            }
+            if (!sameSource) source.writeText(sourceIdentity)
             val outcome = try {
                 attemptOnce(url, part, validator, resume, expected, maxBytes)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -115,6 +120,7 @@ class Downloader private constructor(
                 }
                 throw http
             } catch (error: IOException) {
+                currentCoroutineContext().ensureActive()
                 // Keep the partial file plus ETag so the next attempt can resume.
                 if (attempt >= DownloadRetryPolicy.MAX_ATTEMPTS) {
                     throw IOException("下载中断（已重试 ${DownloadRetryPolicy.MAX_ATTEMPTS - 1} 次）：" +
@@ -132,6 +138,7 @@ class Downloader private constructor(
             if (part.length() != written) { part.delete(); validator.delete(); throw IllegalStateException("下载内容长度不一致") }
             if (expected != null && written != expected) { part.delete(); validator.delete(); throw IllegalStateException("下载内容长度与声明不一致") }
             if (!check.verify(part)) { part.delete(); validator.delete(); throw IllegalStateException("${check.label} 校验失败") }
+            currentCoroutineContext().ensureActive()
             // 哈希通过后才把临时文件原子提交为目标；失败不会留下半个“已下载”文件。
             try { Files.move(part.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
             catch (_: AtomicMoveNotSupportedException) { Files.move(part.toPath(), target.toPath(), REPLACE_EXISTING) }
@@ -144,6 +151,7 @@ class Downloader private constructor(
     private suspend fun attemptOnce(url: String, part: File, validator: File, resume: ResumePoint, expected: Long?, maxBytes: Long): Outcome {
         val conn = open(url, resume.offset, resume.validator)
         try {
+            currentCoroutineContext().ensureActive()
             val code = conn.responseCode
             if (code == HTTP_RANGE_NOT_SATISFIABLE) { part.delete(); validator.delete(); return Outcome.Restart }
             val etag = strongEtag(conn.getHeaderField("ETag"))
@@ -162,8 +170,8 @@ class Downloader private constructor(
                         // A partial response we cannot attribute exactly is discarded, never trusted.
                         part.delete(); validator.delete(); return Outcome.Restart
                     }
-                    // Some mirrors ignore If-Range, so compare the returned validator explicitly.
-                    if (etag != null && etag != resume.validator) { part.delete(); validator.delete(); return Outcome.Restart }
+                    // 部分镜像忽略 If-Range。只有同一个强 ETag 才允许追加，否则重新请求完整文件。
+                    if (etag != resume.validator) { part.delete(); validator.delete(); return Outcome.Restart }
                     resumed = true; start = range.start; total = range.total
                 }
                 else -> throw DownloadHttpException(code, conn.url.host)
@@ -174,19 +182,25 @@ class Downloader private constructor(
             }
             if (total < 0 && expected != null) total = expected
             if (resumed && total >= 0 && start >= total) { part.delete(); validator.delete(); return Outcome.Restart }
-            if (etag != null) validator.writeText(etag) else validator.delete()
-            progress(start, total)
             RandomAccessFile(part, "rw").use { out ->
                 if (resumed) {
                     if (out.length() != start) throw IllegalStateException("续传文件长度不一致")
-                } else out.setLength(0)
+                } else {
+                    // 服务器返回 200 时先清空旧版本字节，再记录新标识和通知进度。
+                    // 即使回调取消或进程退出，也不会用新 ETag 续传旧前缀。
+                    out.setLength(0)
+                    if (etag != null) validator.writeText(etag) else Files.deleteIfExists(validator.toPath())
+                }
                 out.seek(start)
+                progress(start, total)
+                currentCoroutineContext().ensureActive()
                 var done = start
                 conn.inputStream.use { input ->
                     val buffer = ByteArray(BUFFER_SIZE)
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
+                        currentCoroutineContext().ensureActive()
                         if (read < 0) break
                         if (read == 0) continue
                         if (read.toLong() > maxBytes - done) throw DownloadLimitException()
@@ -248,7 +262,12 @@ class Downloader private constructor(
     }
 
     private class DigestCheck(val label: String, private val algorithm: String, private val expected: ByteArray) {
-        fun verify(file: File): Boolean = MessageDigest.isEqual(digest(file, algorithm), expected)
+        suspend fun verify(file: File): Boolean {
+            val context = currentCoroutineContext()
+            val actual = digest(file, algorithm) { context.ensureActive() }
+            context.ensureActive()
+            return MessageDigest.isEqual(actual, expected)
+        }
     }
 
     private sealed class Outcome {
@@ -271,11 +290,16 @@ class Downloader private constructor(
 
 private fun Long.declaredSize(): Long? = takeIf { it > 0 }
 
-private fun digest(file: File, algorithm: String): ByteArray {
+private fun digest(file: File, algorithm: String, checkActive: () -> Unit = {}): ByteArray {
     val digest = MessageDigest.getInstance(algorithm)
     file.inputStream().use { input ->
         val buffer = ByteArray(BUFFER_SIZE)
-        while (true) { val read = input.read(buffer); if (read < 0) break; digest.update(buffer, 0, read) }
+        while (true) {
+            checkActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+        }
     }
     return digest.digest()
 }
@@ -310,9 +334,12 @@ internal fun parseContentRange(raw: String?): ContentRange? {
 
 private fun strongEtag(raw: String?): String? {
     val value = raw?.trim() ?: return null
-    if (value.isEmpty() || value.length > 512) return null
-    if (value.startsWith("W/", ignoreCase = true)) return null
-    if (value.any { it < ' ' || it == '\u007f' }) return null
+    // 只接受完整、带双引号的单个强实体标识，弱标识及畸形缓存均从零开始。
+    if (value.length !in 2..512 || value.first() != '"' || value.last() != '"') return null
+    for (i in 1 until value.lastIndex) {
+        val c = value[i].code
+        if (c != 0x21 && c !in 0x23..0x7e && c !in 0x80..0xff) return null
+    }
     return value
 }
 

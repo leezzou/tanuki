@@ -90,7 +90,9 @@ internal class WorkspaceHub(
             }
         }
         return withContext(agentStorageIo) {
-            mapOf("profiles" to profiles.list(), "compatible" to AccountProfiles.shared, "defaults" to ModelChannel.defaults,
+            val agy = agents.managedAntigravityReady
+            mapOf("profiles" to profiles.list(), "compatible" to AccountProfiles.forHost(agy),
+                "managedAntigravity" to agy, "defaults" to ModelChannel.defaults,
                 "accessClients" to ChannelAccess.all,
                 "deepSeekState" to if (!agents.remote && runtime.state.value.remote.usingPhone)
                     (runtime.context.applicationContext as com.tanuki.TanukiApp).deepSeekAccounts.frame()
@@ -327,21 +329,28 @@ internal class WorkspaceHub(
         )
 
     fun frame(s: Snapshot, guide: Boolean, space: Long, preparation: String): Frame {
-        val mode = runtime.backends.current
+        val picker = runtime.backends.picker()
+        val actual = picker.decision.active
         return mapOf(
             "channelRevision" to channelRevision,
             "localExtensions" to (!agents.remote && s.remote.usingPhone),
             "localDshExtensions" to (!agents.remote && s.remote.usingPhone && s.service == ServiceState.RUNNING),
             "agentToolsAvailable" to (!agents.remote && s.remote.usingPhone &&
-                agents.current?.program?.let { it in com.tanuki.agents.DeviceToolPolicy.supported } == true),
+                agents.current?.let { it.program in com.tanuki.agents.DeviceToolPolicy.supported &&
+                    (it.program != AgentProgram.ANTIGRAVITY || it.channel != null && agents.managedAntigravityReady)
+                } == true),
             "preferences" to revision, "simple" to prefs.getBoolean("simple", true),
             "reduceMotion" to prefs.getBoolean("reduceMotion", false), "needsGuide" to guide,
             "runtimeStopped" to runtime.backends.stopped,
             "runtimeControls" to true,
-            "engineManual" to EngineLaunchPreferences.manual(runtime.context),
-            "space" to space, "prepare" to preparation, "engine" to mode.id,
-            "engines" to runtime.backends.backends.map { mapOf("name" to it.id, "label" to it.title,
-                "restriction" to it.restriction()) },
+            "engineManual" to picker.manualActive, "engineFallback" to picker.fallback,
+            "engineUnavailable" to (actual == null),
+            "engineRecommended" to (actual != null && actual == picker.decision.recommended),
+            "engineVerified" to picker.decision.activeVerified,
+            "space" to space, "prepare" to preparation, "engine" to actual.orEmpty(),
+            "engines" to picker.options.map { option -> mapOf("name" to option.id,
+                "label" to runtime.backends.find(option.id).title,
+                "restriction" to option.reason.takeUnless { option.available }) },
             "ubuntu" to s.ubuntu, "node" to s.node, "dsh" to s.dsh, "candidate" to s.candidate,
             "dshUpdate" to s.update.name,
             "updateAvailable" to (s.update == UpdateState.AVAILABLE && s.candidate.isNotBlank()),
@@ -397,6 +406,7 @@ internal class WorkspaceHub(
                 val thread = agents.current
                 val program = thread?.program?.name ?: ChannelAccess.DSH
                 require(program == call.argument<String>("program"))
+                require(program != ChannelAccess.agy || agents.managedAntigravityReady)
                 val rows = plans.broker.picker(program, call.argument<String>("profileId")) {
                     runtime.state.value.remote.usingPhone
                 }
@@ -499,6 +509,7 @@ internal class WorkspaceHub(
                 val choice = selection()
                 withContext(agentStorageIo) {
                     check(runtime.state.value.remote.usingPhone)
+                    check(program != AgentProgram.ANTIGRAVITY || choice.pick == null || agents.managedAntigravityReady)
                     profiles.applySelection(program, choice)
                 }
                 null
@@ -509,6 +520,7 @@ internal class WorkspaceHub(
                 val choice = selection()
                 withContext(agentStorageIo) {
                     check(runtime.state.value.remote.usingPhone)
+                    check(thread.program != AgentProgram.ANTIGRAVITY || choice.pick == null || agents.managedAntigravityReady)
                     profiles.applySelection(thread.program, choice)
                 }
                 require(agents.current === thread && !thread.running && !thread.loading && runtime.state.value.remote.usingPhone)
@@ -520,14 +532,24 @@ internal class WorkspaceHub(
                 require(!agents.remote && runtime.state.value.remote.usingPhone && arg("scope") == agents.scopeId)
                 val options = withContext(agentStorageIo) { profiles.launchOptions() }
                 check(runtime.state.value.remote.usingPhone)
-                mapOf("profiles" to options, "compatible" to AccountProfiles.shared)
+                val agy = agents.managedAntigravityReady
+                mapOf("profiles" to options, "compatible" to AccountProfiles.forHost(agy), "managedAntigravity" to agy)
             }
             "hubProfiles" -> profileView()
             "hubAccess" -> mutations.withLock {
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id=arg("profileId")
                 val patch=requireNotNull(call.argument<Map<String, Any?>>("access"))
-                val saved = withContext(agentStorageIo) { profiles.changeAccess(id, patch) }
+                val grant = patch["antigravity"] == true
+                val revision = if (grant) {
+                    require(arg("scope") == agents.scopeId)
+                    arg("revision")
+                } else null
+                val saved = withContext(agentStorageIo) {
+                    check(runtime.state.value.remote.usingPhone)
+                    if (grant) check(profiles.get(id).getString("revision") == revision)
+                    profiles.changeAccess(id, patch)
+                }
                 val preview = if (saved.has("scopeRevision")) {
                     syncScopes(id)
                     withContext(agentStorageIo) { profiles.get(id) }
@@ -550,8 +572,10 @@ internal class WorkspaceHub(
             }
             "hubSave" -> mutations.withLock {
                 val data = requireNotNull(call.argument<Map<String, Any?>>("profile"))
-                val id = withContext(agentStorageIo) { profiles.save(data) }
-                if (call.argument<Boolean>("useDsh") == true) {
+                val useDsh = call.argument<Boolean>("useDsh") == true
+                require(!useDsh || (!agents.remote && runtime.state.value.remote.usingPhone))
+                val id = withContext(agentStorageIo) { profiles.saveFromEditor(data, useDsh) }
+                if (useDsh) {
                     try { applyChannel(id, selected, false) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) {
@@ -571,6 +595,7 @@ internal class WorkspaceHub(
                 if (program != ChannelAccess.DSH) {
                     require(arg("scope") == agents.scopeId && arg("revision") == profile.getString("revision"))
                 }
+                require(program != ChannelAccess.agy || agents.managedAntigravityReady)
                 require(ChannelAccess.allowed(profile, program))
                 if (profile.has("models") || profile.optJSONObject("modelAccess")?.has(program) == true)
                     ChannelAccess.filter(profile, program)

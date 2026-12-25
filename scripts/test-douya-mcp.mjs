@@ -174,7 +174,7 @@ test('独立回路认证、消息列表、分片回包与撤销，无需启动 D
 import os from 'node:os';
 import path from 'node:path';
 
-for(const program of ['GEMINI','QWEN','GOOSE','PI']){
+for(const program of ['GEMINI','QWEN','GOOSE','PI','ANTIGRAVITY']){
   test(program+' 仅装入本次已授权工具，凭据不进入命令与临时配置', t=>{
     const host=deviceHost();
     const origin='http://127.0.0.1:50001';
@@ -191,6 +191,11 @@ for(const program of ['GEMINI','QWEN','GOOSE','PI']){
     const device=host.create(program,['browser_view']);
     assert.ok(device);
     const turn={origin,device};
+    if(program==='ANTIGRAVITY'){
+      env.HOME=turn.temp=fs.mkdtempSync(path.join(home,'agy-turn-'));
+      env.GOOGLE_GEMINI_BASE_URL=origin;
+      turn.agy={tools:[],allow:[]};
+    }
     host.configure(turn,program,args,env);
     assert.equal(env.DOUYA_TOOL_LINK,'50001/'+device.secret);
     const files=fs.readdirSync(home,{recursive:true}).map(name=>path.join(home,name)).filter(file=>fs.statSync(file).isFile());
@@ -199,6 +204,16 @@ for(const program of ['GEMINI','QWEN','GOOSE','PI']){
     assert.ok(!serialized.includes(env.DOUYA_TOOL_LINK));
     assert.doesNotMatch(serialized,/danger-full-access|bypassPermissions|--yolo|--skip-trust|--admin-policy|--approval-mode|--approve\b/);
     for(const file of files)assert.equal(fs.statSync(file).mode&0o077,0);
+    if(program==='ANTIGRAVITY'){
+      const config=JSON.parse(fs.readFileSync(path.join(turn.temp,'.gemini/config/mcp_config.json'),'utf8'));
+      const [name]=Object.keys(config.mcpServers);
+      assert.match(name,/^douya[a-f0-9]{8}$/);
+      assert.deepEqual(config.mcpServers[name].enabledTools,['browser_view']);
+      assert.deepEqual(config.mcpServers[name].tools,{browser_view:{eager:true}});
+      assert.deepEqual(turn.agy.allow,['mcp('+name+'/browser_view)']);
+      assert.deepEqual(turn.agy.tools,['mcp_'+name+'_browser_view']);
+      assert.equal(config.mcpServers[name].env,undefined);
+    }
     if(program==='QWEN'){
       const config=JSON.parse(args[args.indexOf('--mcp-config')+1]);
       const keys=Object.keys(config.mcpServers);
@@ -256,8 +271,8 @@ for(const program of ['GEMINI','QWEN','GOOSE','PI']){
     host.close(device);
   });
 }
-test('没有可隔离的渠道时不接管 Gemini 与 Goose 个人目录，不向命令传递工具令牌',()=>{
-  for(const program of ['GEMINI','GOOSE']){
+test('没有可隔离的渠道时不接管 Gemini、Goose 和 Antigravity 个人目录，不向命令传递工具令牌',()=>{
+  for(const program of ['GEMINI','GOOSE','ANTIGRAVITY']){
     const host=deviceHost(), args=[], env={};
     const turn={origin:'http://127.0.0.1:50001',device:host.create(program,['browser_view'])};
     host.configure(turn,program,args,env);

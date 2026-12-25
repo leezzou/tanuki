@@ -1,10 +1,14 @@
 # 豆芽构建产物
 
+## 豆芽 0.1.45
+
+Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 50，可覆盖安装同签名的 0.1.44。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.45) 中的 [豆芽 0.1.45 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.45/Tanuki-0.1.45-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。
+
+本机完整产物目录为 artifacts/releases/0.1.45/。包括 APK、app-update.json、源码 ZIP、原生对应源码和两份校验清单。构建和签名说明见[发布流程](RELEASE.md)，实测边界见[测试记录](TEST-REPORT.md)。
+
 ## 豆芽 0.1.44
 
-Android ARM64，最低 Android 8.0，targetSdk 28。开发签名预发布版使用 com.tanuki.modern.workspacecheck，versionCode 49，可覆盖安装同签名的 0.1.43。下载 [GitHub 预发布版](https://github.com/leezzou/tanuki/releases/tag/v0.1.44) 中的 [豆芽 0.1.44 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.44/Tanuki-0.1.44-workspacecheck-arm64-release.apk)。文件名沿用更新器识别的前缀。
-
-本机完整产物目录为 artifacts/releases/0.1.44/。包括 APK、app-update.json、源码 ZIP、原生对应源码和两份校验清单。构建和签名说明见[发布流程](RELEASE.md)，实测边界见[测试记录](TEST-REPORT.md)。
+首次提供单独分配的本机 MCP、技能和项目文件。已保存的助手和模型范围可覆盖升级保留。如曾用通用表单添加渠道，请到「账号与模型 → 可见范围」核对旧渠道是否给了预期助手。
 
 ## 豆芽 0.1.43
 

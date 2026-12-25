@@ -943,3 +943,100 @@ test('\u53d7\u7ba1 Codex \u540c\u4e00\u4f1a\u8bdd\u8de8\u4e24\u8f6e\u968f\u7aef\
   }
   assert.equal(calls,2);
 });
+
+function agyFixture(home,version,badLink=false){
+  const base=join(home,'.local/share/douya-cli/ANTIGRAVITY');
+  const modules=join(base,version,'node_modules');
+  fs.mkdirSync(join(modules,'.bin'),{recursive:true});
+  fs.copyFileSync(join(home,'../bin/agy'),join(modules,'antigravity'));
+  fs.symlinkSync(badLink?'../unexpected':'../antigravity',join(modules,'.bin/agy'));
+  if(badLink)fs.copyFileSync(join(home,'../bin/agy'),join(modules,'unexpected'));
+  fs.rmSync(join(base,'current'),{force:true});
+  fs.symlinkSync(version,join(base,'current'));
+}
+
+test('受管 Antigravity 不采用 PATH、旧版、冒名入口或会话中降级的版本',async t=>{
+  const frame={type:'init',managed:true,profileRevision:'fixture',model:'fixture'};
+  const script="console.log(JSON.stringify({event:'result',result:{response:'unsigned'}}))";
+  for(const version of [null,'1.6.3','1.6.4','01.6.9']){
+    const {send,read,home}=harness(t,'ANTIGRAVITY','agy',script);
+    if(version)agyFixture(home,version,version==='1.6.4');
+    send(frame);
+    assert.deepEqual(await read(),{type:'error',reason:'agyVersion'});
+  }
+  const {send,read,home,turn}=harness(t,'ANTIGRAVITY','agy',script);
+  agyFixture(home,'1.6.10');
+  send(frame);
+  assert.equal((await read()).type,'ready');
+  assert.deepEqual((await turn('no route')).map(row=>row.type),['error']);
+  agyFixture(home,'1.6.9');
+  assert.deepEqual(await turn('blocked'),[{type:'error',reason:'agyVersion'}]);
+});
+
+test('受管 Antigravity 使用逐轮凭据、显式模型和空工作区，拒绝后不带入下一轮',{timeout:20000},async t=>{
+  const upstream=[];
+  const service=createServer(async(req,res)=>{
+    const parts=[];
+    for await(const b of req)parts.push(b);
+    const input=JSON.parse(Buffer.concat(parts));
+    assert.equal(req.url,'/v1/chat/completions');
+    assert.equal(req.headers.authorization,'Bearer synthetic-secret');
+    assert.equal(input.model,'vendor/pro');
+    assert.equal(input.tools,undefined);
+    upstream.push(input.messages[0].content);
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: {"choices":[{"delta":{"content":"fixture_ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  service.listen(0,'127.0.0.1');
+  t.after(()=>service.close());
+  await once(service,'listening');
+  const {send,read,home}=harness(t,'ANTIGRAVITY','agy',[
+    "const fs=require('node:fs'),path=require('node:path'),env=process.env,args=process.argv.slice(2);",
+    "const arg=key=>args[args.indexOf(key)+1],settings=JSON.parse(arg('--settings'));",
+    "const root=env.GOOGLE_GEMINI_BASE_URL,key=env.GEMINI_API_KEY;",
+    "if(!key||!root||new URL(root).hostname!=='127.0.0.1'||args.includes('--conversation'))process.exit(2);",
+    "if(settings.modelProvider!=='gemini'||!settings.permissions.deny.includes('command(*)')||settings.permissions.allow.length)process.exit(3);",
+    "if(args.some(a=>a.includes(key))||!args.includes('--no-server')||!args.includes('--disable-slash-commands'))process.exit(4);",
+    "if(process.cwd()!==path.join(env.HOME,'workspaces')||fs.readdirSync('.').length||env.DOUYA_TOOL_LINK)process.exit(5);",
+    "if(arg('--model')!=='gemini-api://localhost/models/vendor/pro'||fs.existsSync(path.join(env.HOME,'.gemini')))process.exit(6);",
+    "const text=JSON.parse(fs.readFileSync(0,'utf8')).message.content;",
+    "if(!text.includes('confirmed_context')||text.endsWith('third')&&text.includes('blocked'))process.exit(7);",
+    "const body=JSON.stringify({contents:[{role:'user',parts:[{text}]}],tools:[{functionDeclarations:[{name:'run_command'}]}]});",
+    "const headers={'x-goog-api-key':key};",
+    "fetch(root+'/v1beta/models/localhost/models/vendor/pro:streamGenerateContent?alt=sse',{method:'POST',headers,body}).then(async r=>{",
+    " if(!r.ok||!(await r.text()).includes('fixture_ok'))process.exit(8);",
+    " console.log(JSON.stringify({event:'init',conversation_id:'never-restore'}));",
+    " console.log(JSON.stringify({event:'result',result:{response:'fixture_ok'}}));",
+    "});"
+  ].join('\n'));
+  agyFixture(home,'1.6.4');
+  send({type:'init',managed:true,profileRevision:'revision-v1',model:'vendor/pro',sessionId:'past-session',
+    history:[{role:'user',text:'confirmed_context'}]});
+  assert.equal((await read()).type,'ready');
+  for(const text of ['first','blocked','third']){
+    send({type:'prompt',text});
+    const next=await read();
+    assert.equal(next.type,'channel');
+    const route=text==='blocked'?null:{provider:'openai',baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'};
+    send({type:'access',request:next.request,route});
+    if(route){
+      assert.equal((await read()).text,'fixture_ok');
+      assert.equal((await read()).type,'done');
+    } else assert.deepEqual(await read(),{type:'error',reason:'channel'});
+    assert.equal(fs.readdirSync(home,{recursive:true}).filter(p=>p.includes('agy-turn-')).length,0);
+  }
+  assert.equal(upstream.length,2);
+  assert.ok(JSON.stringify(upstream.at(-1)).includes('fixture_ok'));
+});
+
+test('Antigravity 拒绝直接注入任意接口和不安全的模型路径',async t=>{
+  for(const frame of [
+    {apiKey:'synthetic-secret',baseUrl:'https://test.invalid',provider:'google'},
+    {managed:true,profileRevision:'fixture',model:'vendor/../other'},
+    {managed:true,profileRevision:'fixture',model:'model?key=other'},
+  ]){
+    const {send,read}=harness(t,'ANTIGRAVITY','agy','process.exit(1)');
+    send({type:'init',...frame});
+    assert.equal((await read()).type,'error');
+  }
+});

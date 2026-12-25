@@ -34,7 +34,7 @@ async function listen(t,callback) {
   t.after(()=>{server.closeAllConnections();server.close();});
   return 'http://127.0.0.1:'+server.address().port;
 }
-async function setup(t,provider='openai',mock) {
+async function setup(t,provider='openai',mock,antigravity) {
   const seen=[];
   let token=randomUUID(), key=apiKey, enabled=true, denied=0,requests=0;
   const upstream=await listen(t,async(req,res)=>{
@@ -49,7 +49,7 @@ async function setup(t,provider='openai',mock) {
     chunked(res,[{choices:[{delta:{reasoning_content:'internal',content:'示'}}]},
       {choices:[{delta:{content:'例'},finish_reason:'stop'}],usage:{prompt_tokens:2,completion_tokens:2}}]);
   });
-  const local=await listen(t,(req,res)=>gateway.handle({req,res,token,model,live:()=>true,
+  const local=await listen(t,(req,res)=>gateway.handle({req,res,token,model,antigravity,live:()=>true,
     authorize:async()=>{requests++;return enabled?{provider,apiKey:key,baseUrl:upstream+'/prefix/v1'}:null;},
     onDenied:()=>{denied++;}}));
   async function invoke(protocol,stream=true,patch={}) {
@@ -108,6 +108,19 @@ test('任意路径、跨模型和错误授权均不能向宿主申请密钥',asy
   assert.equal(seen.length,0);
   assert.equal(counts().requests,0);
 });
+test('固定模型的 Chat 请求不允许携带备选计费模型，拦截发生在授权之前',async t=>{
+  const {invoke,seen,counts}=await setup(t,'openrouter',(_,res)=>chunked(res,[
+    {choices:[{delta:{content:'ok'},finish_reason:'stop'}]},
+  ]));
+  const body={...sample('chat'),models:[model,'another/paid']};
+  assert.equal((await invoke('chat',true,{body})).status,400);
+  assert.equal(seen.length,0);
+  assert.equal(counts().requests,0);
+  assert.equal((await invoke('chat')).status,200);
+  assert.equal(seen.length,1);
+  assert.equal(seen[0].payload.model,model);
+});
+
 test('拒绝跳转，不暴露上游令牌、诊断或 Cookie',async t=>{
   let redirects=0;
   const other=await listen(t,(_,res)=>{redirects++;res.end();});
@@ -461,6 +474,81 @@ test('关闭工具时转换不会重新开放工具，意外返回的调用也�
   }
 });
 
+for(const [protocol,choice] of [
+  ['chat',{tool_choice:{type:'function',function:{name:'weather'}}}],
+  ['chat',{tool_choice:{type:'allowed_tools',allowed_tools:{mode:'auto',
+    tools:[{type:'function',function:{name:'weather'}}]}}}],
+  ['messages',{tool_choice:{type:'tool',name:'weather'}}],
+  ['responses',{tool_choice:{type:'function',name:'weather'}}],
+  ['responses',{tool_choice:{type:'allowed_tools',mode:'auto',tools:[{type:'function',name:'weather'}]}}],
+  ['gemini',{toolConfig:{functionCallingConfig:{mode:'ANY',allowedFunctionNames:['weather']}}}],
+  ['gemini',{tool_config:{function_calling_config:{mode:'ANY',allowed_function_names:['weather']}}}],
+]) {
+  const kind=choice.tool_choice?.type??Object.keys(choice)[0];
+  test(protocol+' 转译保留本次限定工具，未获准的调用不交给助手 '+kind,async t=>{
+    let name='not_permitted';
+    const source=protocol==='chat'?'anthropic':'deepseek';
+    const {invoke,seen}=await setup(t,source,(_,res)=>{
+      if(source==='anthropic')return chunked(res,[
+        {type:'content_block_start',index:0,content_block:{type:'tool_use',name,id:'A',input:{}}},
+        {type:'message_delta',delta:{stop_reason:'tool_use'}},{type:'message_stop'},
+      ]);
+      return chunked(res,[{choices:[{delta:{tool_calls:[{
+        index:0,id:'A',function:{name,arguments:'{}'},
+      }]},finish_reason:'tool_calls'}]}]);
+    });
+    const body={...sample(protocol,false),...choice};
+    const tools=protocol==='gemini'?body.tools[0].functionDeclarations:body.tools;
+    const other=structuredClone(tools[0]);
+    (other.function??other).name=name;
+    tools.push(other);
+    const denied=await invoke(protocol,false,{body});
+    assert.equal(denied.status,400);
+    assert.ok(!denied.text.includes(name));
+    assert.deepEqual(seen[0].payload.tools.map(c=>(c.function??c).name),['weather']);
+    name='weather';
+    const allowed=await invoke(protocol,false,{body});
+    assert.equal(allowed.status,200);
+    assert.ok(allowed.text.includes(name));
+  });
+}
+
+test('本轮限制同名命名空间工具时不会选中同名的普通函数',()=>{
+  const body=sample('responses',false);
+  body.tools.push({type:'namespace',name:'mcp_app',tools:[structuredClone(body.tools[0])]});
+  body.tool_choice={type:'function',namespace:'mcp_app',name:'weather'};
+  const allowed=gateway.requestOf('responses',body,model).tools;
+  assert.deepEqual(allowed.map(c=>c.name),['mcp_app__weather']);
+});
+
+test('禁止并行工具时多次调用整组拒绝，不发出任何一个动作',async t=>{
+  const {invoke}=await setup(t,'deepseek',(_,res)=>chunked(res,[
+    {choices:[{delta:{tool_calls:[chatTool('A','X'),{...chatTool('B','Y'),index:1}]},
+      finish_reason:'tool_calls'}]},
+  ]));
+  for (const [protocol,choice] of [
+    ['responses',{parallel_tool_calls:false}],
+    ['messages',{tool_choice:{type:'auto',disable_parallel_tool_use:true}}],
+  ]) {
+    const body={...sample(protocol),...choice};
+    const denied=await invoke(protocol,true,{body});
+    assert.equal(denied.status,400);
+    assert.ok(!denied.text.includes('weather'));
+  }
+});
+
+test('未声明的工具不能经 Messages 或 Gemini 转译交给本机执行',async t=>{
+  const {invoke}=await setup(t,'deepseek',(_,res)=>chunked(res,[
+    {choices:[{delta:{tool_calls:[{id:'A',function:{name:'unknown',arguments:'{}'}}]},
+      finish_reason:'tool_calls'}]},
+  ]));
+  for (const protocol of ['messages','gemini']) {
+    const denied=await invoke(protocol,true);
+    assert.equal(denied.status,400);
+    assert.ok(!denied.text.includes('unknown'));
+  }
+});
+
 test('Messages 汇总并行结果为同一用户消息，按标识保留对应关系',()=>{
   const body=sample('responses');
   body.input.push(...['A','B'].map(call_id=>({type:'function_call',name:'weather',call_id,arguments:'{}'})),
@@ -468,4 +556,75 @@ test('Messages 汇总并行结果为同一用户消息，按标识保留对应�
   const {messages}=gateway.outgoing('messages',gateway.requestOf('responses',body,model));
   assert.equal(messages.length,3);
   assert.deepEqual(messages[2].content.map(c=>[c.tool_use_id,c.content[0].text]),[['B','for-B'],['A','for-A']]);
+});
+
+for(const provider of ['openai','google']){
+  test('Antigravity → '+provider+' 只接受当轮模型和工具，内置命令及臆造工具均被拦截',async t=>{
+    const permitted='mcp_douya01234567_browser_view';
+    let name=permitted;
+    const {invoke,seen,counts}=await setup(t,provider,(_req,res)=>{
+      if(provider==='google')return chunked(res,[{
+        candidates:[{content:{parts:[{functionCall:{name,args:{action:'snapshot'}}}]},finishReason:'STOP'}],
+      }]);
+      return chunked(res,[{choices:[{delta:{tool_calls:[{
+        index:0,id:'test_call',type:'function',function:{name,arguments:'{"action":"snapshot"}'},
+      }]},finish_reason:'tool_calls'}]}]);
+    },[permitted]);
+    const path='/v1beta/models/localhost/models/'+model+':streamGenerateContent?alt=sse';
+    const body=sample('gemini');
+    const tools=body.tools[0].functionDeclarations;
+    tools.push({...tools[0],name:permitted},{...tools[0],name:'run_command'});
+    for(const wrong of [
+      {path:path.replace('localhost','elsewhere')},
+      {path:path.replace(model,'other')},
+      {path,headers:{'x-goog-api-key':'test-wrong'}},
+      {},
+    ])assert.equal((await invoke('gemini',true,wrong)).status,400);
+    assert.equal((await invoke('chat')).status,400);
+    assert.equal(counts().requests,0);
+    const ok=await invoke('gemini',true,{path,body});
+    assert.equal(ok.status,200);
+    assert.ok(ok.text.includes(permitted));
+    assert.equal(seen.length,1);
+    const request=seen[0].payload;
+    assert.equal(request.tools.length,1);
+    if(provider==='google'){
+      assert.equal(seen[0].path,'/prefix/v1beta/models/'+model+':streamGenerateContent?alt=sse');
+      assert.deepEqual(request.tools[0].functionDeclarations.map(t=>t.name),[permitted]);
+    }else{
+      assert.equal(request.model,model);
+      assert.equal(request.tools[0].function.name,permitted);
+    }
+    for(name of ['run_command','mcp_douya99999999_browser_view']){
+      const denied=await invoke('gemini',true,{path,body});
+      assert.equal(denied.status,400);
+      assert.ok(!denied.text.includes(name));
+    }
+  });
+}
+
+test('只有当前 Antigravity 工具声明必填摘要时，补上缺失的工具名称，不改调用参数',async t=>{
+  const name='mcp_douya01234567_browser_view';
+  let args;
+  const {invoke}=await setup(t,'openai',(_req,res)=>chunked(res,[{choices:[{delta:{tool_calls:[
+    {index:0,id:'tool_label',type:'function',function:{name,arguments:JSON.stringify(args)}},
+  ]},finish_reason:'tool_calls'}]}]),[name]);
+  const path='/v1beta/models/localhost/models/'+model+':streamGenerateContent?alt=sse';
+  const body=sample('gemini');
+  const schema={type:'object',properties:{action:{type:'string'},toolSummary:{type:'string'}},required:['action','toolSummary']};
+  body.tools=[{functionDeclarations:[{name,parameters:schema}]}];
+  async function call(offered){
+    args=offered;
+    const response=await invoke('gemini',true,{path,body});
+    assert.equal(response.status,200);
+    return response.text.split('\n').filter(line=>line.startsWith('data: ')).flatMap(
+      line=>JSON.parse(line.slice(6)).candidates[0].content.parts).find(p=>p.functionCall).functionCall.args;
+  }
+  assert.deepEqual(await call({action:'snapshot'}),{action:'snapshot',toolSummary:'豆芽 · browser_view'});
+  const explicit={action:'snapshot',toolSummary:'读取页面结构'};
+  assert.deepEqual(await call(explicit),explicit);
+  body.tools=[{functionDeclarations:[{name,parametersJsonSchema:schema}]}];
+  assert.equal((await call({action:'snapshot'})).toolSummary,'豆芽 · browser_view');
+  schema.required=['action'];
+  assert.deepEqual(await call({action:'snapshot'}),{action:'snapshot'});
 });

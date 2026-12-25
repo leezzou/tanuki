@@ -162,15 +162,36 @@ class WorkspaceStorageTest {
         }
     }
 
+    @Test fun startupWithoutDshDoesNotReportAnUnrelatedFailure(): Unit = runBlocking {
+        fixture {
+            val manager = runtime()
+            assertTrue(manager.awaitInitialized())
+            assertFalse(manager.components.state.value.dshInstalled)
+            val before = manager.state.value
+            manager.start()
+            manager.start(early = true)
+            assertEquals(before.service, manager.state.value.service)
+            assertEquals(before.error, manager.state.value.error)
+            assertFalse(manager.hasLiveChild)
+            assertFalse(manager.hasActiveOperation)
+        }
+    }
+
     @Test fun overBudgetStartupNeverLaunchesTheRuntime(): Unit = runBlocking {
         fixture {
             val manager = runtime()
+            assertTrue(manager.awaitInitialized())
+            // 仅在合成清单标记已选择 DSH。未安装时直接忽略启动，另有用例验证。
+            manager.components.state.update { it.copy(dshInstalled = true) }
             manager.workspaceStorage.configure(WorkspaceCapacity.MIN_LIMIT)
             allocate(File(paths.workspaces, "grew.bin"), WorkspaceCapacity.MIN_LIMIT + 1024 * 1024)
             manager.state.update { it.copy(environment = EnvironmentState.READY) }
             manager.start()
             withTimeout(10000) { while (manager.state.value.service != ServiceState.FAILED || manager.hasActiveOperation) delay(25) }
             assertTrue(manager.state.value.error.contains("容量预算"))
+            assertEquals(FailureActionKind.OPEN_STORAGE, manager.state.value.failure?.primaryAction?.kind)
+            assertEquals(0, manager.state.value.recovery.restartAttempts)
+            assertEquals(manager.state.value.error,paths.read("last-error"))
             assertFalse(manager.hasLiveChild)
             assertFalse(manager.log.recent.value.any { it.contains("launch [") })
         }

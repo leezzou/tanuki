@@ -1,5 +1,12 @@
 # 豆芽接口契约
 
+## 0.1.45 增量约定
+
+- RuntimeBackend.workspace 返回 RuntimeWorkspace。WorkspaceUse 为 PREVIEW、EDIT、IMPORT、EXPORT、TOOL_READ、TOOL_CREATE。跨协程操作保留票据并在提交时再次核对。Android 外部存储通过系统授权处理。
+- 新建渠道传 visible 和 modelAccess，已有渠道编辑带 revision，可见范围另行更新。未选为默认不影响已授予的可见范围。Antigravity 需要显式 antigravity 标志以及 visible 中的程序名，旧记录缺字段不授权。
+- 本机账号通道的在途请求绑定渠道、授权版本、助手和模型。撤回任一项后主动中断。关联 DSH 的密钥或免鉴权状态变化生成新的 scopeRevision，只有当前版本被服务确认后才清除等待标记。该标记不传给 Flutter。
+- 本机终端按连接与输出序列确认，Flutter 完成对应批次解析才回复。旧连接的确认、输入、尺寸更新不能作用于新连接。显示端超时断连后终端仍可重连。DSH 和 SSH 终端保留原有协议。
+
 ## 0.1.44 本机扩展接口
 
 - Flutter 通过 hubExtLocalList 和本机增删、分配接口访问 LocalCatalog。版本或主机变化时，旧选择不可覆盖新配置。Agent 的可用模型也要在提交时重新核对主机、账号修订和可见范围。失效时停止，不改投其他计费渠道。

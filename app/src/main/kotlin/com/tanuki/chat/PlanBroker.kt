@@ -294,13 +294,15 @@ internal class PlanBroker(
             val session =
                 lock(choice.id).withLock {
                     withContext(agentStorageIo) { requireSelection(choice) }
-                    val active = active(choice.id)
-                    withContext(agentStorageIo) { requireSelection(choice) }
-                    active
+                    active(choice.id)
                 }
             val relay = PlanUsageStream(output) { usage(choice.id, it) }
             try {
-                api.stream(session.access, checked, started, relay)
+                ActiveModelRequests.run(choice) {
+                    // 续期后先登记在途请求，再核对最新范围，避免撤权落在检查与登记之间。
+                    withContext(agentStorageIo) { requireSelection(choice) }
+                    api.stream(session.access, checked, started, relay)
+                }
             } catch (error: PlanApiFailure) {
                 if (error.limited) usage(choice.id, true)
                 throw error

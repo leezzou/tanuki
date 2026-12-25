@@ -2,7 +2,12 @@ package com.tanuki.chat
 
 import com.tanuki.runtime.SecretVault
 import java.io.OutputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.UUID
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -41,6 +46,20 @@ internal fun deepSeekModels(response: JSONObject): Map<String,String> {
     return models
 }
 
+internal class DeepSeekAccountMismatch : Exception()
+internal class DeepSeekSubjectMissing : Exception()
+
+/** 重连只能针对用户明确选择的、可验证身份的同一条已退出记录。 */
+internal class DeepSeekRenewal(val id: String, private val revision: String) {
+    init { require(validDeepSeekId(id) && revision.isNotBlank()) }
+
+    fun expected(profiles: AccountProfiles): String {
+        val row = profiles.get(id)
+        check(row.isDeepSeek() && !row.optBoolean("signedIn") && row.getString("revision") == revision)
+        return row.optString("subjectDigest").takeIf { it.isNotEmpty() } ?: throw DeepSeekSubjectMissing()
+    }
+}
+
 /** 每条账号有独立的密文。删除、暂停、换模型或限制消费方后，既有会话也须重新通过同一检查。 */
 internal class DeepSeekBroker(
     private val vault: SecretVault,
@@ -59,15 +78,76 @@ internal class DeepSeekBroker(
         vault.get("deepseek_device") ?: UUID.randomUUID().toString().also { vault.put("deepseek_device",it) }
     }
 
-    suspend fun connect(token: String): String {
+    // 独立的本机随机密钥只用于身份比对。摘要仅留在加密渠道记录中，不传给 Flutter、桥或助手。
+    private fun digest(subject: String, create: Boolean): String {
+        val key = vault.get("deepseek_subject_key") ?: run {
+            if (!create) throw DeepSeekSubjectMissing()
+            val bytes = ByteArray(32).also(SecureRandom()::nextBytes)
+            Base64.getEncoder().encodeToString(bytes).also { vault.put("deepseek_subject_key", it) }
+        }
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(Base64.getDecoder().decode(key), "HmacSHA256"))
+        return Base64.getEncoder().encodeToString(mac.doFinal(subject.toByteArray()))
+    }
+
+    suspend fun connect(
+        token: String,
+        inlineId: String? = null,
+        renewal: DeepSeekRenewal? = null,
+        current: () -> Boolean = { true },
+    ): String {
         require(validDeepSeekToken(token))
-        val id = "deepseek-" + UUID.randomUUID().toString().replace("-","")
-        withContext(NonCancellable + agentStorageIo) {
-            vault.put("auth_$id",token)
-            try { profiles.deepSeek(id,null,"正在获取模型") }
-            catch (error: Exception) { vault.remove("auth_$id");throw error }
+        val id = try {
+            accept(token, inlineId, renewal, current)
+        } catch (error: Exception) {
+            // 本次兑换已经完成，取消授权页无法撤回令牌。旧记录或并发连接持有同值令牌时保留。
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching {
+                    writes.withLock {
+                        val used = withContext(agentStorageIo) {
+                            profiles.list().any { row ->
+                                val key = row["id"] as String
+                                validDeepSeekId(key) && vault.get("auth_$key") == token
+                            }
+                        }
+                        if (!used) api.logout(token)
+                    }
+                }
+            }
+            throw error
         }
         refresh(id)
+        return id
+    }
+
+    private suspend fun accept(
+        token: String, inlineId: String?, renewal: DeepSeekRenewal?, current: () -> Boolean,
+    ): String {
+        check(current())
+        val subject = inlineId ?: try {
+            withContext(Dispatchers.IO) { api.profileId(token) }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (e is PlanApiFailure && e.status == 401) throw e
+            null
+        }
+        val id = renewal?.id ?: "deepseek-" + UUID.randomUUID().toString().replace("-","")
+        writes.withLock {
+            withContext(NonCancellable + agentStorageIo) {
+                check(current())
+                val expected = renewal?.expected(profiles)
+                val tag = subject?.let { digest(it, create = renewal == null) }
+                if (expected != null) {
+                    if (tag == null) throw DeepSeekSubjectMissing()
+                    if (!MessageDigest.isEqual(expected.toByteArray(), tag.toByteArray())) throw DeepSeekAccountMismatch()
+                } else check(profiles.find(id) == null)
+                check(current())
+                vault.put("auth_$id",token)
+                try {
+                    profiles.deepSeek(id,null,"正在获取模型", subjectDigest = tag, renewed = renewal != null)
+                } catch (error: Exception) { vault.remove("auth_$id");throw error }
+            }
+        }
         return id
     }
 
@@ -120,19 +200,20 @@ internal class DeepSeekBroker(
         catch (_: Exception) { false }
     }
 
-    suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) {
-        val checked = deepSeekRequest(choice.model,data)
-        val token = withContext(agentStorageIo) {
-            val row = profiles.get(choice.id)
-            check(row.isDeepSeek() && row.optBoolean("signedIn") && row.getString("revision") == choice.revision)
-            check(ChannelAccess.allowed(row,choice.agent,choice.model))
-            credential(choice.id)
+    suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) =
+        ActiveModelRequests.run(choice) {
+            val checked = deepSeekRequest(choice.model,data)
+            val token = withContext(agentStorageIo) {
+                val row = profiles.get(choice.id)
+                check(row.isDeepSeek() && row.optBoolean("signedIn") && row.getString("revision") == choice.revision)
+                check(ChannelAccess.allowed(row,choice.agent,choice.model))
+                credential(choice.id)
+            }
+            try {
+                api.stream(token,checked,started,output)
+            } catch (e: PlanApiFailure) {
+                if (e.status == 401) invalidate(choice.id,token)
+                throw e
+            }
         }
-        try {
-            withContext(Dispatchers.IO) { api.stream(token,checked,started,output) }
-        } catch (e: PlanApiFailure) {
-            if (e.status == 401) invalidate(choice.id,token)
-            throw e
-        }
-    }
 }

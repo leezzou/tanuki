@@ -29,7 +29,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         return mapOf("project" to grant.name,"projectRevision" to grant.revision)
     }
 
-    private fun choices() = runtime.backends.projects().filter(ProjectRules::visible).take(512)
+    private fun choices() = runtime.backends.current.workspace.projects().filter(ProjectRules::visible).take(512)
 
     suspend fun manage(method: String, args: Map<*, *>): Any = withContext(Dispatchers.IO) {
         check(local())
