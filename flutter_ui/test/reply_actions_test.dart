@@ -128,6 +128,20 @@ void main() {
     expect(find.text('重新回答'), findsNothing);
   });
 
+  testWidgets('恢复后的未完成回复显示已中断，不把工具之前的分段当成中断', (t) async {
+    await mount(t);
+    chat.apply({
+      'history': [
+        {'seq': 1, 'user': true, 'text': '示例'},
+        {'seq': 2, 'text': '工具之前', 'partial': true},
+        {'seq': 3, 'text': '这段没有说完', 'partial': true, 'interrupted': true},
+      ],
+    });
+    await t.pumpAndSettle();
+    expect(find.textContaining('已中断'), findsOneWidget);
+    expect(find.text('这段没有说完'), findsOneWidget);
+  });
+
   testWidgets('重答按序号确认，保留草稿且不把回答发回 Android', (tester) async {
     await mount(tester);
     await tester.tap(find.byTooltip('回答操作'));

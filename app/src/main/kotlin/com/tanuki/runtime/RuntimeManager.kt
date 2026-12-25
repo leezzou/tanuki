@@ -15,6 +15,8 @@ import com.tanuki.storage.WorkspaceCapacity
 import com.tanuki.update.OfficialDsh
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -33,6 +35,19 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.FileVisitResult
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+
+/** 冷启动恢复聊天时只等当前手机上的这一次启动。停止、换主机、换轮次和取消都不能在稍后创建进程。 */
+internal suspend fun awaitAgentLaunch(state: StateFlow<Snapshot>, limitMillis: Long = 120_000L): Boolean {
+    val current = state.value
+    if (!current.remote.usingPhone || current.service == ServiceState.STOPPING) return false
+    // 独立 CLI 可以在 DSH 关闭时使用。后续准入仍须持锁检查安装与维护状态。
+    if (current.service != ServiceState.STARTING) return true
+    val attempt = current.startup?.attemptId
+    val result = withTimeoutOrNull(limitMillis) {
+        state.first { !it.remote.usingPhone || it.startup?.attemptId != attempt || it.service != ServiceState.STARTING }
+    } ?: return false
+    return result.remote.usingPhone && result.startup?.attemptId == attempt && result.service == ServiceState.RUNNING
+}
 
 /** 缺少已校验的基础镜像时才预留整套解包空间。已装环境仍须保留工作区的磁盘余量。 */
 internal fun requireUbuntuSpace(free: Long, verified: Boolean) {
@@ -285,6 +300,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     private suspend fun localAgentPipe(program: List<String>, setup: AgentSetupRequest?): AgentPipe {
         val args = AgentProcess.checked(program)
         check(awaitInitialized()) { "运行环境恢复未完成" }
+        // 等待不占环境锁和进程租约，安装器及登录请求仍按原有互斥规则处理。
+        if (setup?.chatBridge == true && !awaitAgentLaunch(state)) {
+            throw AgentBusy("本机启动已停止或未完成，请重试")
+        }
         fun checkReady() {
             val current = state.value
             if (stopping || current.operationActive || externalBusyActive()) throw AgentBusy()

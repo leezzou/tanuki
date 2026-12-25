@@ -53,11 +53,20 @@ class OfficialCliTest {
             continuation = "synthetic-thread"
         }
         try {
+            source.begin("下一条合成提问")
+            source.update(mapOf("type" to "chunk", "text" to "已显示的部分"))
+            source.draft = "临时草稿"
+            source.endConnection()
             archive.snapshot(source).invoke()
             val restored = archive.load().single()
             assertTrue(restored.archived)
             assertEquals(source.continuation, restored.continuation)
             assertEquals(source.latest, restored.latest)
+            assertEquals("临时草稿", restored.draft)
+            assertTrue(restored.lastUsed > 0)
+            assertEquals(source.lastUsed, restored.lastUsed)
+            assertEquals(true, restored.history.last()["interrupted"])
+            assertNull(restored.draftHint)
             assertTrue(AgentArchive(store, vault, "different-$id").load().isEmpty())
             val file = store.names("threads_").single { it.endsWith(source.id) }
             assertFalse(store.getString(file)!!.contains("档案合成文本"))

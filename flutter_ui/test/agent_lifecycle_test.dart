@@ -69,7 +69,11 @@ void main() {
     tester.platformDispatcher.textScaleFactorTestValue = scale;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await tester.pumpWidget(DouyaApp(chat: chat));
-    await tester.pumpAndSettle();
+    if (extras['loading'] == true) {
+      await tester.pump(const Duration(milliseconds: 420));
+    } else {
+      await tester.pumpAndSettle();
+    }
   }
 
   Future<void> tap(WidgetTester t, Finder f) async {
@@ -95,6 +99,96 @@ void main() {
         }.contains(c.$1),
       )
       .toList();
+
+  testWidgets('运行中包括等待输入的 Agent，直接关闭这一行不会误删归档', (t) async {
+    await mount(
+      t,
+      extras: {
+        'running': false,
+        'sessions': [
+          {..._two, 'title': '空闲的 Codex'},
+          {
+            ..._one,
+            'title': '已关闭的助手',
+            'live': false,
+            'running': false,
+            'archived': true,
+          },
+        ],
+      },
+    );
+    chat.openDrawer();
+    await t.pumpAndSettle();
+    await tap(t, find.text('运行中'));
+    expect(find.text('空闲的 Codex'), findsOneWidget);
+    expect(find.textContaining('已打开'), findsOneWidget);
+    expect(find.text('已关闭的助手'), findsNothing);
+    await tap(t, find.byTooltip('关闭此 Agent'));
+    await tap(t, find.text('确认关闭'));
+    expect(lifecycle().single.$1, 'archiveAgent');
+    expect(lifecycle().single.$2['target'], 'b');
+    expect(lifecycle().single.$2['connection'], 'B:2');
+  });
+
+  testWidgets('同名草稿显示摘要和归档入口，搜索后恢复正确的会话', (t) async {
+    final saved = {
+      ..._two,
+      'live': false,
+      'archived': true,
+      'title': 'Codex',
+      'hasDraft': true,
+    };
+    await mount(
+      t,
+      width: 320,
+      extras: {
+        'running': false,
+        'sessions': [
+          {...saved, 'id': 'first', 'draftHint': '核对订单'},
+          {...saved, 'id': 'second', 'draftHint': '整理计划'},
+        ],
+      },
+    );
+    chat.openDrawer();
+    await t.pumpAndSettle();
+    await tap(t, find.text('已归档'));
+    expect(find.textContaining('核对订单'), findsOneWidget);
+    expect(find.textContaining('整理计划'), findsOneWidget);
+    final input = find.descendant(
+      of: find.byType(Drawer),
+      matching: find.byType(TextField),
+    );
+    await t.enterText(input, '计划');
+    await t.pumpAndSettle();
+    expect(find.textContaining('核对订单'), findsNothing);
+    await tap(t, find.textContaining('整理计划'));
+    final pick = calls.singleWhere((c) => c.$1 == 'resumeAgent');
+    expect(pick.$2['target'], 'second');
+    expect(pick.$2.containsKey('draftHint'), isFalse);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('启动等待也可被取消，确认后只关闭所选的连接', (t) async {
+    await mount(
+      t,
+      extras: {
+        'running': false,
+        'loading': true,
+        'live': false,
+        'sessions': [
+          {..._one, 'loading': true, 'live': false, 'running': false},
+        ],
+      },
+    );
+    await t.tap(find.byTooltip('关闭 Agent'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 420));
+    await t.tap(find.text('确认关闭'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 420));
+    expect(lifecycle().single.$1, 'archiveAgent');
+    expect(lifecycle().single.$2['connection'], 'A:1');
+  });
 
   testWidgets('当前 Agent 可关闭，二次确认中断回复，绝不顺带删除历史或关闭同名成员', (t) async {
     await mount(t);

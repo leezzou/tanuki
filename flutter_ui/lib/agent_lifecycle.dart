@@ -165,6 +165,8 @@ Future<void> _confirmAgentClose(
                     if (group) _programLabel(row),
                     if (!group || row['title'] != _programLabel(row))
                       row['title'],
+                    if (deleting && row['draftHint'] != null)
+                      '草稿 · ${row['draftHint']}',
                     if (group && row['running'] == true) '回复中',
                   ].join(' · '),
                   maxLines: 2,

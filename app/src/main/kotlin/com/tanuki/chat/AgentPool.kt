@@ -19,6 +19,10 @@ internal fun RuntimeManager.rotateLogin(program: AgentProgram) {
 internal fun cliRoute(binding: String, config: JSONObject, login: String?) =
     if (config.optString("baseUrl").isNotEmpty()) binding else "$binding|${login.orEmpty()}"
 
+/** 只改变列表顺序。活动会话放在归档前面，同一组内最近连接或关闭的排在前面。 */
+internal fun orderedThreads(threads: Collection<AgentThread>): List<AgentThread> =
+    threads.sortedWith(compareBy<AgentThread> { it.archived }.thenByDescending { it.lastUsed })
+
 /** 每个 CLI 独享进程、对话和通知。只在主线程修改界面投影。 */
 internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + UUID.randomUUID()) {
     var connection = ""
@@ -34,6 +38,13 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var running = false
     var error = ""
     var draft = ""
+    var lastUsed = 0L
+    // 仅在无消息、未命名的归档中显示草稿第一行，用于在侧栏区分同名助手。
+    val draftHint: String? get() {
+        if (!archived || history.isNotEmpty() || title != program.title) return null
+        val line = draft.trimStart().lineSequence().first().trimEnd().ifEmpty { return null }
+        return line.substring(0, line.offsetByCodePoints(0, minOf(36, line.codePointCount(0, line.length))))
+    }
     var attempt = 0
     var trustMarker = ""
         private set
@@ -67,6 +78,9 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         }
         if (history.size > old) {
             if (row.optBoolean("partial")) history[history.lastIndex] = history.last() + ("partial" to true)
+            if (row.optBoolean("interrupted") && row.optBoolean("partial") && !row.optBoolean("user")) {
+                history[history.lastIndex] = history.last() + ("interrupted" to true)
+            }
             val time = row.optLong("time")
             history[history.lastIndex] = if (time > 0) history.last() + ("time" to time) else history.last() - "time"
         }
@@ -93,13 +107,15 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         startTurn()
         return text
     }
-    private fun commit(partial: Boolean = false) {
+    private fun commit(partial: Boolean = false, interrupted: Boolean = false) {
         if (stream.isEmpty()) return
         latest = stream.toString()
         append(buildMap {
             put("text", latest)
             put("time", System.currentTimeMillis())
             if (partial) put("partial", true)
+            // 工具前的文字也是分段，只有真正中断的输出需要显示提示。
+            if (interrupted) put("interrupted", true)
         })
         stream.clear()
     }
@@ -138,7 +154,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                         }
                     }
                 }
-                commit(partial = interrupted)
+                commit(partial = interrupted, interrupted = interrupted)
                 trustMarker = if (running && event["type"] == "error" && event["reason"] == "workspaceTrust" &&
                     program == AgentProgram.GEMINI && history.lastOrNull()?.get("user") == true) marker else ""
                 running = false
@@ -168,6 +184,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
 
     // 手动关闭保留已经可见的回复。先撤销本轮标识，避免迟到的按钮作用于续聊后的进程。
     fun endConnection() {
+        lastUsed = System.currentTimeMillis()
         if (running || stream.isNotEmpty()) update(mapOf("type" to "done", "reason" to "cancelled"))
         connection = UUID.randomUUID().toString()
         trustMarker = ""
@@ -401,6 +418,7 @@ internal class AgentPool(
         check(all[thread.id] === thread && !thread.live && thread.job?.isActive != true && setup.active != program)
         check(all.values.count { it !== thread && (it.live || it.loading) } < 5)
         thread.loading = true
+        thread.lastUsed = System.currentTimeMillis()
         thread.error = ""
         thread.connection = UUID.randomUUID().toString()
         if (selectNew) select(thread.id) else changed()

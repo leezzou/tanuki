@@ -46,10 +46,57 @@ class AgentSetupTest {
         assertFalse(agent.running || agent.loading || agent.live)
         assertEquals("下一条",agent.draft)
         assertEquals(true,agent.history.last()["partial"])
+        assertEquals(true,agent.history.last()["interrupted"])
         assertEquals("已收到的部分",agent.history.last()["text"])
         assertNotEquals(marker,agent.marker)
         agent.endConnection()
         assertEquals(2,agent.history.size)
+    }
+
+    @Test fun interruptionsDoNotMarkOrdinaryToolProgress() {
+        val thread = AgentThread(AgentProgram.QWEN)
+        thread.begin("检查")
+        thread.update(mapOf("type" to "chunk", "text" to "先查资料"))
+        thread.update(mapOf("type" to "tool", "callId" to "one"))
+        assertEquals(true, thread.history[1]["partial"])
+        assertNull(thread.history[1]["interrupted"])
+        thread.update(mapOf("type" to "chunk", "text" to "查到了部分"))
+        thread.update(mapOf("type" to "done", "reason" to "cancelled"))
+        assertEquals(true, thread.history.last()["interrupted"])
+        thread.begin("下一个")
+        thread.update(mapOf("type" to "chunk", "text" to "完整回答"))
+        thread.update(mapOf("type" to "done"))
+        assertNull(thread.history.last()["interrupted"])
+    }
+
+    @Test fun recentArchivesPrecedeOlderOnesButNeverHideOpenThreads() {
+        val old = AgentThread(AgentProgram.CODEX).apply { loading = false; lastUsed = 10L }
+        val recent = AgentThread(AgentProgram.CODEX).apply { loading = false; lastUsed = 20L }
+        val open = AgentThread(AgentProgram.CODEX).apply { update(mapOf("type" to "ready")); lastUsed = 1L }
+        val pending = AgentThread(AgentProgram.CLAUDE).apply { lastUsed = 5L }
+        val source = listOf(old, open, pending, recent)
+        assertEquals(listOf(pending, open, recent, old), orderedThreads(source))
+        assertEquals(listOf(old, open, pending, recent), source)
+        pending.draft = "计划"
+        pending.endConnection()
+        assertEquals(listOf(open, pending, recent, old), orderedThreads(source))
+    }
+
+    @Test fun onlyUnnamedArchivedDraftUsesAShortFirstLine() {
+        val a = AgentThread(AgentProgram.CODEX).apply { draft = "  还没发送  \n第二行" }
+        assertNull(a.draftHint)
+        a.endConnection()
+        assertEquals("还没发送", a.draftHint)
+        a.draft = "\uD83C\uDF3F".repeat(100)
+        val hint = requireNotNull(a.draftHint)
+        assertEquals(36, hint.codePointCount(0, hint.length))
+        assertTrue(hint.endsWith("\uD83C\uDF3F"))
+        a.title = "手工命名"
+        assertNull(a.draftHint)
+        a.title = a.program.title
+        a.begin("已有提问")
+        a.endConnection()
+        assertNull(a.draftHint)
     }
 
     @Test fun closingStopsPendingToolsAndRetainsCompletedSteps() {

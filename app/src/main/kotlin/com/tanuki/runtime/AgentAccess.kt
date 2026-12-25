@@ -2,7 +2,7 @@ package com.tanuki.runtime
 
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class AgentBusy : IllegalStateException("请等待当前操作完成或关闭对应的 Agent 会话")
+internal class AgentBusy(message: String = "请等待当前操作完成或关闭对应的 Agent 会话") : IllegalStateException(message)
 
 /** 同一个应用进程的所有窗口共用。首次安装和登录独占对应程序，已校验的分版本更新可与对话共存。 */
 internal class AgentAccess {
