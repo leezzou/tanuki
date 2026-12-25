@@ -327,14 +327,17 @@ internal class WorkspaceHub(
         )
 
     fun frame(s: Snapshot, guide: Boolean, space: Long, preparation: String): Frame {
-        val mode = EngineLaunchPreferences.read(runtime.context)
+        val mode = runtime.backends.current
         return mapOf(
             "channelRevision" to channelRevision,
             "preferences" to revision, "simple" to prefs.getBoolean("simple", true),
             "reduceMotion" to prefs.getBoolean("reduceMotion", false), "needsGuide" to guide,
-            "space" to space, "prepare" to preparation, "engine" to mode.name,
-            "engines" to EngineLaunchMode.entries.map { mapOf("name" to it.name, "label" to it.title,
-                "restriction" to EngineLaunchPreferences.restriction(runtime.context, it)) },
+            "runtimeStopped" to runtime.backends.stopped,
+            "runtimeControls" to true,
+            "engineManual" to EngineLaunchPreferences.manual(runtime.context),
+            "space" to space, "prepare" to preparation, "engine" to mode.id,
+            "engines" to runtime.backends.backends.map { mapOf("name" to it.id, "label" to it.title,
+                "restriction" to it.restriction()) },
             "ubuntu" to s.ubuntu, "node" to s.node, "dsh" to s.dsh, "candidate" to s.candidate,
             "dshUpdate" to s.update.name,
             "updateAvailable" to (s.update == UpdateState.AVAILABLE && s.candidate.isNotBlank()),
@@ -352,6 +355,13 @@ internal class WorkspaceHub(
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
                        permissionAvailable: () -> Boolean): Any? {
+        if (call.method == "hubRuntime") {
+            check(!agents.remote && runtime.state.value.remote.usingPhone)
+            val action = requireNotNull(call.argument<String>("action"))
+            val result = runtime.control.handle(action, call.argument("value"), call.argument("enabled"))
+            if (action !in setOf("read", "sample", "projects", "usage")) revision++
+            return result
+        }
         if (call.method.startsWith("hubDeepSeek")) {
             check(!agents.remote && runtime.state.value.remote.usingPhone)
             return (runtime.context.applicationContext as com.tanuki.TanukiApp).deepSeekAccounts.perform(activity,call)
@@ -406,9 +416,8 @@ internal class WorkspaceHub(
                 null
             }
             "hubEngine" -> {
-                val mode = EngineLaunchMode.valueOf(arg("value"))
-                check(EngineLaunchPreferences.restriction(runtime.context, mode) == null)
-                EngineLaunchPreferences.select(runtime.context, mode)
+                check(!agents.remote && runtime.state.value.remote.usingPhone)
+                runtime.backends.select(arg("value"))
                 revision++
                 null
             }

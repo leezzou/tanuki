@@ -146,6 +146,7 @@ Future<void> _prepareTool(
   var target = session();
   var starting = false;
   bool canStart() =>
+      tool != 'terminal' &&
       !chat.has('busy') &&
       !chat.has('online') &&
       chat.has('installed') &&
@@ -153,9 +154,16 @@ Future<void> _prepareTool(
       !chat.has('sshOnly') &&
       const {'START', ''}.contains(chat.text('prepare'));
   bool ready() =>
+      (tool == 'terminal' &&
+          _useLocalTerminal(chat) &&
+          (chat.has('baseReady') ||
+              chat.has('agentReady') ||
+              chat.has('online')) &&
+          !chat.has('runtimeStopped')) ||
       !chat.has('serviceStopping') &&
-      chat.id.isNotEmpty &&
-      (voice || chat.has('online') && !chat.has('sshOnly') && !chat.has('cli'));
+          chat.id.isNotEmpty &&
+          (voice ||
+              chat.has('online') && !chat.has('sshOnly') && !chat.has('cli'));
   final action = await showModalBottomSheet<String>(
     context: context,
     showDragHandle: true,
@@ -283,7 +291,13 @@ Future<void> _prepareTool(
     return;
   switch (action) {
     case 'open':
-      if (ready()) _openTool(context, chat, tool);
+      if (ready()) {
+        if (tool == 'terminal' && _useLocalTerminal(chat)) {
+          _localTerminal(context, chat);
+        } else {
+          _openTool(context, chat, tool);
+        }
+      }
     case 'remote':
       await chat.action('hosts');
     case 'local':
@@ -307,6 +321,32 @@ Future<void> _prepareTool(
         _openTool(context, chat, tool);
       }
   }
+}
+
+bool _useLocalTerminal(ChatModel chat) =>
+    !chat.has('remote') &&
+    !chat.has('sshOnly') &&
+    !chat.has('relayOnly') &&
+    (chat.has('cli') || chat.id.isEmpty || !chat.has('online'));
+
+void _localTerminal(BuildContext context, ChatModel chat) {
+  if (chat.has('remote') || chat.has('sshOnly') || chat.has('relayOnly'))
+    return;
+  if (chat.has('runtimeStopped')) {
+    _pushHub(context, _RuntimePage(chat));
+    return;
+  }
+  if (!chat.has('baseReady') &&
+      !chat.has('online') &&
+      !chat.has('agentReady') &&
+      chat.text('prepare') != 'CHOOSE_AGENT') {
+    _prepareTool(context, chat, 'terminal');
+    return;
+  }
+  _pushHub(
+    context,
+    TerminalPage(sessionId: 'device', local: true, onSession: (_) {}),
+  );
 }
 
 void _openTool(BuildContext context, ChatModel chat, String tool) {

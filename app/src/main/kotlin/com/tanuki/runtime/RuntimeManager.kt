@@ -62,7 +62,10 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     val paths = Paths(context)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val log = EventLog(paths, scope)
-    val launcher = Launcher(context, paths, log)
+    internal val backends = RuntimeCoordinator(this)
+    val launcher = Launcher(this)
+    internal val control by lazy { RuntimeControl(this) }
+    internal val terminals = com.tanuki.tools.LocalTerminals(scope) { backends.current.openPty() }
     val state = MutableStateFlow(if (backgroundRecovery) Snapshot(environment = EnvironmentState.CHECKING,
         operation = "runtime-recovery", stage = "恢复运行环境状态") else Snapshot())
     private val remoteMachine = RemoteHostMachine()
@@ -299,11 +302,21 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
 
+    internal suspend fun openTerminalPipe(backend: RuntimeBackend): AgentPipe =
+        localPipe(false) {
+            check(backends.current.id == backend.id) { "运行方式已切换" }
+            launcher.terminal(backend)
+        }
+
     private suspend fun localAgentPipe(program: List<String>, setup: AgentSetupRequest?): AgentPipe {
         val args = AgentProcess.checked(program)
+        return localPipe(setup?.chatBridge == true) { launcher.spawnSelectedAgent(args, setup) }
+    }
+
+    private suspend fun localPipe(bridge: Boolean, spawn: suspend () -> LocalAgentChild): AgentPipe {
         check(awaitInitialized()) { "运行环境恢复未完成" }
         // 等待不占环境锁和进程租约，安装器及登录请求仍按原有互斥规则处理。
-        if (setup?.chatBridge == true && !awaitAgentLaunch(state)) {
+        if (bridge && !awaitAgentLaunch(state)) {
             throw AgentBusy("本机启动已停止或未完成，请重试")
         }
         fun checkReady() {
@@ -322,7 +335,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             checkReady()
             // 仅外部 Agent 不需要安装 DSH。在环境锁内核对基础组件的磁盘标记。
             check(components.baseReady()) { "请先准备 Ubuntu 和 Node.js" }
-        }, spawn = { launcher.spawnSelectedAgent(args, setup) })
+        }, spawn = spawn).also { control.watchClients() }
     }
 
     /** 变更环境的调用方在 mutation 内检查，禁止锁外检查后再异步替换组件。 */
@@ -417,7 +430,17 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             }
         }
     }
-    fun initialize(baseOnly: Boolean = false) = launchExclusive("initialize") {
+    fun initialize(baseOnly: Boolean = false) {
+        if (baseOnly) backends.current.install() else backends.current.initialize()
+    }
+
+    internal fun installBase(baseOnly: Boolean, repair: Boolean) = launchExclusive("initialize") {
+        backends.beforeInstall()
+        if (repair) {
+            phase("恢复未完成的组件事务", EnvironmentState.CHECKING)
+            components.recover()
+            components.refresh()
+        }
         ensureBase()
         configureMinimalUbuntu()
         val probe = launcher.run(paths.root, listOf("/bin/bash", "-c", "cat /etc/os-release; uname -m; printf 'LINUX_APP_OK\\n'"))
@@ -434,6 +457,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         check(result.exitCode == 0) { "基础环境检查失败：${result.stderr.takeLast(1200)}" }
         components.refresh()
         check(components.baseReady() && requiredTools.value.passed)
+        phase("检查可用的运行方式", EnvironmentState.VERIFYING)
+        backends.evaluateInstalled()
         state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY,
             stage = "基础环境已就绪", error = "", failure = null) }
     }
@@ -921,11 +946,13 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     fun registerBusySignal(signal: () -> Boolean) {
         externalBusy = signal
     }
+    internal fun busyForSwitch() = stopping || state.value.operationActive || externalBusyActive() ||
+        state.value.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING)
     private fun externalBusyActive(): Boolean = runCatching { externalBusy() }.getOrDefault(false)
     private fun earlyConditions(enabled: Boolean): EarlyRuntimeStart.Conditions {
         val snapshot = state.value
         return EarlyRuntimeStart.conditionsFrom(
-            enabled = enabled && components.state.value.dshInstalled,
+            enabled = enabled && !backends.stopped && components.state.value.dshInstalled,
             snapshot = snapshot,
             runtimeOperationActive = job?.isActive == true || serverJob?.isActive == true,
             independentOperationActive = externalBusyActive(),
@@ -1094,35 +1121,32 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         if (!safe) phoneFiles.start()
                         attempt.trace.phase(StartupStage.PROCESS)
                         val selected = if (safe || automatic || state.value.update == UpdateState.RESTORED_PENDING_CHECK)
-                            EngineLaunchMode.PROOT else EngineLaunchPreferences.read(context)
+                            backends.compatible else backends.current
                         val attemptId = attempt.trace.snapshot().attemptId
                         fun isCurrent() = runtimeGeneration == attemptId && !stopping
                         var fallback = ""
-                        suspend fun launchAndAwait(mode: EngineLaunchMode): Pair<Child, Deferred<CommandResult>> {
+                        suspend fun launchAndAwait(mode: RuntimeBackend): Pair<Child, Deferred<CommandResult>> {
                             currentCoroutineContext().ensureActive()
                             if (!isCurrent()) throw CancellationException("启动请求已失效")
-                            if (mode != EngineLaunchMode.PROOT) {
-                                fallback = EngineLaunchPreferences.restriction(context, mode).orEmpty()
+                            if (mode !== backends.compatible) {
+                                fallback = mode.restriction().orEmpty()
                                 check(fallback.isEmpty())
                                 fallback = "${mode.title} 兼容性检查未通过"
                                 EngineLaunchPreferences.report("正在检查 ${mode.title} 的兼容性")
-                                check(launcher.probeEngine(mode))
+                                check(mode.checkSession())
                                 currentCoroutineContext().ensureActive()
                                 if (!isCurrent()) throw CancellationException("启动请求已失效")
                                 fallback = "${mode.title} 未能启动助手"
                                 EngineLaunchPreferences.report("正在使用 ${mode.title} 启动助手")
                             }
-                            val c = launcher.start(
-                                paths.root,
-                                listOf("/opt/node/bin/node") + dshArguments,
+                            val c = mode.spawn(GuestCommand(
+                                paths.root, listOf("/opt/node/bin/node") + dshArguments,
                                 home = if (safe) paths.safeHome else paths.home,
-                                dshHome = if (safe) safeDshData else paths.dshData,
-                                workspace = paths.workspaces,
-                                phoneFiles = !safe,
-                                startupTools = startupTools,
-                                startupConfig = startupConfig,
-                                launchMode = mode
-                            )
+                                guestData = if (safe) safeDshData else paths.dshData,
+                                projects = paths.workspaces, engines = paths.engines,
+                                phoneFiles = !safe, startupTools = startupTools, startupConfig = startupConfig,
+                                kind = CommandKind.SESSION
+                            ))
                             launchedChild = c
                             synchronized(this@RuntimeManager) {
                                 if (runtimeGeneration != attempt.trace.snapshot().attemptId || stopping) {
@@ -1159,7 +1183,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             currentCoroutineContext().ensureActive()
                             // 必须在首次端点发布前，且用户没有停止。清理和旧输出完成后再检查一次，
                             // 绝不对已经可见的会话或已失效的启动代次重放启动。
-                            fun canRetry() = permitEngineRetry(selected,
+                            fun canRetry() = permitEngineRetry(selected !== backends.compatible,
                                 attempt.trace.snapshot().stage >= StartupStage.ENDPOINT, isCurrent(),
                                 error is CancellationException && error !is TimeoutCancellationException)
                             if (error is EngineProbeCleanupFailure || !canRetry()) throw error
@@ -1177,7 +1201,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             val message = "$fallback，改用 PRoot"
                             EngineLaunchPreferences.report(message)
                             event(message)
-                            launchAndAwait(EngineLaunchMode.PROOT)
+                            launchAndAwait(backends.compatible)
                         }
                         val preparedReady = synchronized(this@RuntimeManager) {
                             if (child !== c || runtimeGeneration != attempt.trace.snapshot().attemptId || stopping) {
@@ -1190,8 +1214,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             state.update { it.copy(service = ServiceState.RUNNING, webHealthy = true, recovery = readyRecovery, error = "", failure = null) }
                             paths.atomic("service", "running"); paths.atomic("last-error", "")
                             attempt.trace.finish(StartupOutcome.READY)
-                            EngineLaunchPreferences.report(if (c.launchMode == selected)
-                                "上次启动使用 ${c.launchMode.title}" else "$fallback，上次启动改用 PRoot")
+                            EngineLaunchPreferences.report(if (c.backendId == selected.id)
+                                "上次启动使用 ${selected.title}" else "$fallback，上次启动改用 PRoot")
                             event(if (readyRecovery.mode == RecoveryMode.SAFE) "DSH 已用安全模式启动：独立最小配置，未加载用户插件与配置" else "DSH 本机服务已就绪")
                             scheduleStability(c)
                             readyRecovery

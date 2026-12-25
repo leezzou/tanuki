@@ -550,7 +550,11 @@ class _SetupContents extends StatelessWidget {
                 : abi.isNotEmpty && !chat.has('arm64')
                 ? '需要 ARM64 设备'
                 : device.isNotEmpty
-                ? [if (engine != null) engine, device].join(' · ')
+                ? [
+                    if (engine != null)
+                      (chat.has('engineManual') ? '已选 $engine' : '推荐 $engine'),
+                    device,
+                  ].join(' · ')
                 : '在手机上运行，建议预留 4 GB',
             chat.has('remote') || (abi.isNotEmpty && !chat.has('arm64'))
                 ? null

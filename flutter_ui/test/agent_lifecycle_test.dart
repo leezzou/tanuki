@@ -322,7 +322,7 @@ void main() {
     );
     await tap(t, find.byTooltip('更多功能'));
     await tap(t, find.text('更新 DSH'));
-    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('运行环境'), findsOneWidget);
     expect(find.text('关闭全部'), findsOneWidget);
     expect(lifecycle().single.$1, 'hubCheck');
     await tap(t, find.text('停止本机服务'));

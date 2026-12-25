@@ -33,11 +33,18 @@ class ApplicationUpdateManager(private val app: TanukiApp) {
     val hasActiveOperation: Boolean get() = job?.isActive == true || state.value.busy
     private val directory get() = AppUpdateFiles.directory(app.cacheDir)
 
+    private val cleanup = scope.launch(Dispatchers.IO) {
+        try { AppUpdateFiles.pruneInstalled(app.cacheDir,File(app.applicationInfo.sourceDir)) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { /* 不可确认时保留安装包，更新检查仍然可用。 */ }
+    }
+
     fun check() = app.apkUpdateChecks.startCheck(force = true)
 
     // 发现版本只由仓库负责。进程重建时先完整复验现有文件，不重新下载或自动打开安装器。
     init {
         scope.launch {
+            cleanup.join()
             // 下载期间发现新版本，待写入结束后再切换。不能遗漏忙碌期间的最后一次变化。
             combine(
                 app.apkUpdateChecks.state.map { it.candidate }.distinctUntilChanged(),
@@ -145,7 +152,7 @@ class ApplicationUpdateManager(private val app: TanukiApp) {
             return
         }
         job = scope.launch {
-            try { withContext(Dispatchers.IO) { withTimeout(1_800_000L) { work() } } }
+            try { cleanup.join(); withContext(Dispatchers.IO) { withTimeout(1_800_000L) { work() } } }
             catch (_: TimeoutCancellationException) { mutable.value = initial.copy(phase = AppUpdatePhase.FAILED, message = "网络或校验超时，可重试；现有应用与环境未改动") }
             catch (cancelled: CancellationException) {
                 mutable.value = if (initial.phase == AppUpdatePhase.VERIFYING && readyFile != null) {

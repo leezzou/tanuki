@@ -1,6 +1,5 @@
 package com.tanuki.runtime
 
-import android.content.Context
 import android.os.Process as AndroidProcess
 import kotlinx.coroutines.*
 import java.io.File
@@ -64,11 +63,17 @@ class EventLog(private val paths: Paths, scope: CoroutineScope) {
 }
 data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
 class Child(val process: java.lang.Process, private val log: EventLog, val label: String, val launchMode: EngineLaunchMode = EngineLaunchMode.PROOT) {
+    internal var backendId = launchMode.name
     @Volatile var stopping: Boolean = false
         private set
     private val pid = AtomicInteger(0)
     @Volatile private var startTime: String? = null
     internal val identified: Boolean get() = pid.get() > 1 && startTime != null
+    internal fun identity(): Pair<Int, Long>? {
+        val id = pid.get()
+        val born = startTime ?: return null
+        return if (process.isAlive && birth(id) == born) id to born.toLong() else null
+    }
     private fun birth(id: Int): String? = runCatching {
         File("/proc/$id/stat").readText().substringAfterLast(") ").split(' ')[19]
     }.getOrNull()
@@ -133,7 +138,11 @@ class Child(val process: java.lang.Process, private val log: EventLog, val label
         log.append("$label stopped; exit=${process.exitValue()}")
     }
 }
-class Launcher(private val context: Context, private val paths: Paths, private val log: EventLog) {
+class Launcher(private val manager: RuntimeManager) {
+    private val paths get() = manager.paths
+    private val log get() = manager.log
+    private val context get() = manager.context
+    private val backends get() = manager.backends
     private companion object {
         // Linux PDEATHSIG follows the creating thread. Coroutine workers may retire
         // while a guest is still running, so all native children share a lasting owner.
@@ -156,32 +165,42 @@ class Launcher(private val context: Context, private val paths: Paths, private v
     /** 只在尚未打开对话桥以前检查兼容性。收到任何用户输入后都不能自动重启 CLI。 */
     internal suspend fun spawnSelectedAgent(
         args: List<String>, setup: AgentSetupRequest?,
-        preferred: EngineLaunchMode = EngineLaunchPreferences.read(context),
+        preferred: EngineLaunchMode? = null,
         report: (EngineLaunchMode) -> Unit = {}
     ): LocalAgentChild {
-        if (setup?.chatBridge != true || preferred == EngineLaunchMode.PROOT) return spawnAgent(args, setup)
-        val mode = verifiedAgentMode(preferred, EngineLaunchPreferences.restriction(context, preferred)) {
-            probeEngine(preferred, cli = true)
-        }
+        val selected = preferred?.let { backends.find(it.name) } ?: backends.current
+        if (setup?.chatBridge != true) return spawnAgent(args, setup, selected)
+        val backend = verifiedBackend(selected, backends.compatible, selected.restriction()) { selected.healthCheck() }
         currentCoroutineContext().ensureActive()
-        if (mode == EngineLaunchMode.PROOT) log.append("${preferred.title} 未通过 CLI 兼容性检查，本次对话使用 PRoot")
-        report(mode)
-        return spawnAgent(args, setup, mode)
+        if (backend !== selected) log.append("${selected.title} 未通过 CLI 检查，本次使用 ${backend.title}")
+        if (backend is LinuxBackend) report(backend.mode)
+        return spawnAgent(args, setup, backend)
     }
 
     /** 仅由 RuntimeManager 持有本机租约后调用。CLI 原始管道不进入 DSH 日志收集器。 */
     internal fun spawnAgent(
-        program: List<String>, setup: AgentSetupRequest? = null, mode: EngineLaunchMode = EngineLaunchMode.PROOT
+        program: List<String>, setup: AgentSetupRequest? = null, backend: RuntimeBackend = backends.current
     ): LocalAgentChild {
-        check(mode == EngineLaunchMode.PROOT || setup?.chatBridge == true)
         val args = AgentProcess.checked(program)
         val data = File(paths.runtime, "cli-data")
         check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "Agent 数据目录被重定向" }
         val target = AgentProgram.entries.single { it.argv == args }
         require(setup == null || setup.program == target)
-        val child = startProcess(paths.root, setup?.localArgs() ?: args, paths.home, data,
-            paths.workspaces, paths.engines, null, false, null, null, mode, true,
-            if (setup == null) target else null)
+        val bridge = setup?.chatBridge == true
+        val command = GuestCommand(paths.root, setup?.localArgs() ?: args, paths.home, data,
+            paths.workspaces, paths.engines, kind = if (bridge) CommandKind.BRIDGE else CommandKind.CLIENT,
+            managed = if (setup == null) target else null)
+        return pipe(backend.spawn(command))
+    }
+
+    internal fun terminal(backend: RuntimeBackend): LocalAgentChild {
+        val data = File(paths.runtime, "cli-data")
+        check(!java.nio.file.Files.isSymbolicLink(data.toPath())) { "终端数据目录被重定向" }
+        return pipe(backend.spawn(GuestCommand(paths.root, AgentSetupRequest.terminalArgs(context), paths.home,
+            data, paths.workspaces, paths.engines, kind = CommandKind.TERMINAL)))
+    }
+
+    private fun pipe(child: Child): LocalAgentChild {
         return LocalAgentChild(child.process, child::stop) {
             val registered = CountDownLatch(1)
             Thread({
@@ -204,14 +223,17 @@ class Launcher(private val context: Context, private val paths: Paths, private v
     fun start(root: File, args: List<String>, home: File = paths.home, dshHome: File = paths.dshData,
               workspace: File = paths.workspaces, engineHome: File = paths.engines, nodeHome: File? = null,
               phoneFiles: Boolean = false, startupTools: File? = null, startupConfig: DshStartupConfig? = null,
-              launchMode: EngineLaunchMode = EngineLaunchMode.PROOT): Child =
-        startProcess(root, args, home, dshHome, workspace, engineHome, nodeHome, phoneFiles, startupTools,
-            startupConfig, launchMode, false)
+              launchMode: EngineLaunchMode? = null): Child {
+        val backend = launchMode?.let { backends.find(it.name) } ?: backends.current
+        return backend.spawn(GuestCommand(root, args, home, dshHome, workspace, engineHome, nodeHome,
+            phoneFiles, startupTools, startupConfig, if (launchMode == null) CommandKind.MAINTENANCE else CommandKind.SESSION))
+    }
 
-    private fun startProcess(root: File, args: List<String>, home: File, dshHome: File,
-                             workspace: File, engineHome: File, nodeHome: File?, phoneFiles: Boolean,
-                             startupTools: File?, startupConfig: DshStartupConfig?, launchMode: EngineLaunchMode,
-                             agent: Boolean, managed: AgentProgram? = null): Child {
+    internal fun launchChecked(loader: LinuxBackend, command: GuestCommand): Child {
+        val (root, args, home, dshHome, workspace, engineHome, nodeHome, phoneFiles,
+            startupTools, startupConfig, kind, managed) = command
+        val launchMode = loader.mode
+        val agent = kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT, CommandKind.PROBE, CommandKind.TERMINAL)
         val lib = context.applicationInfo.nativeLibraryDir
         val node = nodeHome ?: paths.node
         val pnpm = paths.pnpm
@@ -264,7 +286,7 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                 File(startupTools?.parentFile, DshStartup.OVERLAY).isFile)
             listOf(args.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + withTools.drop(1)
         } else args
-        val binds = browserBinding + phoneBinding + startupBinding + listOf(
+        val binds = browserBinding + phoneBinding + startupBinding + backends.bindings(command) + listOf(
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "${paths.guestTmp.absolutePath}:/tmp",
             // link2symlink writes host-absolute targets; the same guest path must resolve to this store.
             "-b", "${paths.linkStore.absolutePath}:${paths.linkStore.absolutePath}",
@@ -281,17 +303,17 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
         if (launchMode != EngineLaunchMode.PROOT) {
             val regular = !agent && dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty()
-            val bridge = agent && dshHome == File(paths.runtime, "cli-data") && !phoneFiles &&
+            val isolated = agent && dshHome == File(paths.runtime, "cli-data") && !phoneFiles &&
                 !java.nio.file.Files.isSymbolicLink(dshHome.toPath()) && browserBinding.isEmpty() &&
-                phoneBinding.isEmpty() && startupBinding.isEmpty() && args.getOrNull(1) == "-e"
+                phoneBinding.isEmpty() && startupBinding.isEmpty()
+            val nodeEntry = args.firstOrNull() == "/opt/node/bin/node" &&
+                (regular || (isolated && args.getOrNull(1) == "-e"))
+            val ptyEntry = isolated && kind == CommandKind.TERMINAL && args == AgentSetupRequest.terminalArgs(context)
             check(root == paths.root && workspace == paths.workspaces && home == paths.home &&
-                (regular || bridge) && engineHome == paths.engines && nodeHome == null &&
-                args.firstOrNull() == "/opt/node/bin/node") { "仅正常模式的本机助手可使用加速方式" }
-            check(EngineLaunchPreferences.restriction(context, launchMode) == null) { "当前系统不支持所选启动方式" }
-            if (launchMode == EngineLaunchMode.TAWCROOT) TawcDevices.prepare(paths.base)
+                (nodeEntry || ptyEntry) && engineHome == paths.engines && nodeHome == null) { "启动参数不符合运行方式" }
+            check(loader.restriction() == null) { "当前系统不支持所选启动方式" }
         }
-        val dns = if (launchMode == EngineLaunchMode.DIRECT) DirectEngine.prepare(context, paths, node) else emptyList()
-        val plan = EngineLaunchPlan.create(launchMode, lib, paths.base, root, workspace, binds, environment, effectiveArgs, dns)
+        val plan = loader.plan(GuestLayout(lib, paths.base, root, workspace, binds, environment, effectiveArgs))
         val pb = ProcessBuilder(plan.command).directory(plan.directory)
         pb.environment().apply {
             clear()
@@ -311,7 +333,17 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         return Child(spawn(pb), log, executable, launchMode)
     }
     /** 只运行固定自检。探测不启动 DSH，不读取用户配置或连接描述，也不访问模型。 */
-    internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false): Boolean {
+    internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false, workload: Boolean = false): Boolean {
+        val ioCheck = if (!workload) "" else """
+            for (let i = 0; i < 48; i++) {
+                const name=dir + '/probe-' + i
+                fs.writeFileSync(name, bytes, {flag:'wx'})
+                if(!fs.readFileSync(name).equals(bytes)) process.exitCode = 7
+            }
+            const retry = require('node:child_process').spawnSync('/bin/sh',
+                ['-c','test -d /workspaces && uname -m'], {timeout: 2500})
+            if(retry.status!==0 || retry.stdout.toString().trim()!=='aarch64') process.exitCode = 8
+        """.trimIndent()
         val checkTools = if (cli) "if (process.env.TANUKI_PHONE_FILES) process.exit(5)"
             else "fs.accessSync('/opt/tanuki-phone/tanuki-phone.mjs', fs.constants.R_OK)"
         val checkSession = if (cli) "" else """
@@ -348,6 +380,7 @@ class Launcher(private val context: Context, private val paths: Paths, private v
                 const fd = fs.openSync('/dev/urandom', 'r')
                 const bytes = Buffer.alloc(8)
                 try { if (fs.readSync(fd, bytes) !== 8) process.exitCode = 4 } finally { fs.closeSync(fd) }
+                $ioCheck
                 fs.writeFileSync(sample, bytes.toString('hex'))
                 const sh = require('node:child_process').spawnSync('/bin/sh',
                     ['-c', 'test -d /workspaces && test -c /dev/null && cat "$1"', 'probe', sample], {timeout: 5000})
@@ -361,8 +394,8 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         val probe = if (cli) {
             val data = File(paths.runtime, "cli-data")
             check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
-            startProcess(paths.root, args, paths.home, data, paths.workspaces, paths.engines, null,
-                false, null, null, mode, true)
+            backends.find(mode.name).spawn(GuestCommand(paths.root, args, paths.home, data, paths.workspaces,
+                paths.engines, kind = CommandKind.PROBE))
         } else start(paths.root, args, phoneFiles = true, launchMode = mode,
             startupTools = DshStartup.prepare(context, paths) ?: return false,
             startupConfig = DshStartupConfig(enabled = false))
@@ -395,10 +428,17 @@ class Launcher(private val context: Context, private val paths: Paths, private v
             try {
                 stream.use { input ->
                     val buffer=ByteArray(8192)
+                    var waitMs = 4L
                     while(true) {
                         currentCoroutineContext().ensureActive()
                         val ready=input.available()
-                        if(ready==0){if(!child.process.isAlive)break;delay(100);continue}
+                        if (ready == 0) {
+                            if (!child.process.isAlive) break
+                            delay(waitMs)
+                            waitMs = minOf(waitMs * 2, 80L)
+                            continue
+                        }
+                        waitMs = 4L
                         // Read only bytes already present. A descendant retaining a pipe
                         // cannot block cancellation or the Java process reaper indefinitely.
                         val count=input.read(buffer,0,minOf(buffer.size,ready));if(count<0)break
@@ -422,13 +462,20 @@ class Launcher(private val context: Context, private val paths: Paths, private v
         val out = reader(child.process.inputStream, "stdout")
         val err = reader(child.process.errorStream, "stderr")
         try {
-            while (child.process.isAlive) delay(50)
+            var pause = 5L
+            while (child.process.isAlive) {
+                delay(pause)
+                pause = minOf(40L,pause * 2)
+            }
             val code = child.process.exitValue()
             CommandResult(code, out.await(), err.await()).also { log.append("exit=$code") }
-        } finally { if (child.process.isAlive) child.stop() }
+        } finally {
+            if (child.process.isAlive) child.stop()
+            backends.retire(child)
+        }
     }
     suspend fun run(root: File, args: List<String>, timeoutMs: Long = 120000, home: File = paths.home, dshHome: File = paths.dshData, workspace: File = paths.workspaces, engineHome: File = paths.engines, nodeHome: File? = null, phoneFiles: Boolean = false, startupTools: File? = null, startupConfig: DshStartupConfig? = null, onLine: (String) -> Unit = {}): CommandResult {
-        val child = start(root, args, home, dshHome, workspace, engineHome, nodeHome, phoneFiles, startupTools, startupConfig)
-        return try { withCommandDeadline(timeoutMs) { collect(child,onLine) } } finally { if (child.process.isAlive) child.stop() }
+        return backends.current.execute(GuestCommand(root, args, home, dshHome, workspace, engineHome,
+            nodeHome, phoneFiles, startupTools, startupConfig), timeoutMs, onLine)
     }
 }

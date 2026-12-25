@@ -468,6 +468,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         }
     }
     fun uninstall(component: RuntimeComponent) = manager.launchExclusive("component-uninstall-${component.name.lowercase()}", FailureRetry("${component.name}_UNINSTALL")) {
+        manager.backends.requireIdle()
+        check(manager.fileTransfers.state.value.isEmpty()) { "请等待文件操作完成" }
         recover();checkToolPaths()
         val targets=if(component==RuntimeComponent.UBUNTU)listOf(paths.root,paths.stage) else listOf(paths.node,paths.pnpm,paths.nodeCache)
         targets.forEach(::owned)

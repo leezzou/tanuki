@@ -1,0 +1,126 @@
+package com.tanuki.runtime
+
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import org.junit.Assert.*
+import org.junit.Test
+
+class RuntimePolicyTest {
+    private fun probe(key: String, ms: Long?, verified: Boolean = true) =
+        BackendProbe(key, verified, ms, if (verified) "" else "检查未通过")
+
+    @Test fun recommendationRequiresWorkingProbesAndHonoursConsent() {
+        val probes = listOf(probe("DROIDSPACES", 3), probe("CHROOT", 4),
+            probe("TAWCROOT", 25), probe("DIRECT", 25), probe("PROOT", 180))
+        assertEquals("DROIDSPACES", recommendBackend(probes, true))
+        assertEquals("CHROOT", recommendBackend(probes.drop(1), true))
+        assertEquals("TAWCROOT", recommendBackend(probes, false))
+        assertEquals("DIRECT", recommendBackend(probes.drop(3), false))
+        assertEquals("PROOT", recommendBackend(listOf(probe("TAWCROOT", 1, false), probes.last()), false))
+        assertNull(recommendBackend(listOf(probe("CHROOT", 1), probe("PROOT", null, false)), false))
+        assertNull(recommendBackend(emptyList(), false))
+    }
+
+    @Test fun verifiedGuestWinsOverAnUntestedOrClearlySlowerAlternative() {
+        assertEquals("PROOT", recommendBackend(listOf(probe("TAWCROOT", null),probe("PROOT", 95)), false))
+        assertEquals("DIRECT", recommendBackend(listOf(probe("TAWCROOT", 1200),probe("DIRECT", 42),
+            probe("PROOT", 500)), false))
+        assertEquals("PLUGIN", recommendBackend(listOf(probe("PLUGIN", 100)), false))
+    }
+
+    @Test fun smallTimingNoiseDoesNotReplaceThePreferredLoader() {
+        assertEquals("TAWCROOT",recommendBackend(listOf(probe("TAWCROOT",234),probe("PROOT",218)),false))
+        assertEquals("DIRECT",recommendBackend(listOf(probe("TAWCROOT",800),probe("DIRECT",102),probe("PROOT",97)),false))
+        assertEquals("PROOT",recommendBackend(listOf(probe("TAWCROOT",250),probe("DIRECT",225),probe("PROOT",120)),false))
+    }
+
+    @Test fun leasesExcludeOtherWritersEvenDuringCreationOrFailedTransitions() {
+        val gate = FilesystemLeases()
+        val a = gate.acquire("/rootfs", "direct")
+        val b = gate.acquire("/rootfs", "direct")
+        gate.acquire("/other", "tawcroot").close()
+        assertThrows(IllegalStateException::class.java) { gate.acquire("/rootfs","chroot") }
+        a.close()
+        a.close()
+        assertEquals(1,gate.count("/rootfs"))
+        assertThrows(IllegalStateException::class.java) { gate.transition("/rootfs") {} }
+        b.close()
+        assertThrows(IllegalArgumentException::class.java) {
+            gate.transition("/rootfs") {
+                assertThrows(IllegalStateException::class.java) { gate.acquire("/rootfs","direct") }
+                throw IllegalArgumentException("安装中断")
+            }
+        }
+        gate.acquire("/rootfs", "chroot").close()
+    }
+
+    @Test fun concurrentClaimsHaveOnlyOneBackendOwner() {
+        val gate = FilesystemLeases()
+        val ready = CountDownLatch(12)
+        val complete = CountDownLatch(1)
+        val open = AtomicInteger()
+        val tasks = (0..11).map { n ->
+            thread {
+                val lease = runCatching { gate.acquire("/rootfs","engine$n") }.getOrNull()
+                if (lease != null) open.incrementAndGet()
+                ready.countDown()
+                complete.await()
+                lease?.close()
+            }
+        }
+        ready.await()
+        complete.countDown()
+        tasks.forEach { it.join() }
+        assertEquals(1,open.get())
+        assertEquals(0,gate.count("/rootfs"))
+    }
+
+    @Test fun storageMetricsNeverTraverseOutsideTheGuestOrCountSymlinkLoops() {
+        val root = Files.createTempDirectory("usage").toFile()
+        try {
+            val guest = File(root, "guest").apply { mkdir() }
+            File(root, "secret").writeText("ignored")
+            File(guest, "project").writeText("abc")
+            Files.createSymbolicLink(File(guest,"external").toPath(),root.toPath())
+            Files.createSymbolicLink(File(guest,"loop").toPath(),guest.toPath())
+            assertEquals(3L, diskUsage(guest))
+            val placeholder = File(guest, "data/user/0/mock/files/link-store").apply { mkdirs() }
+            File(placeholder,"nested").writeText("duplicate")
+            File(guest, "link-store").apply { mkdir() }.resolve("payload").writeText("ok")
+            assertEquals(5L, diskUsage(guest, placeholder))
+            assertEquals(14L, diskUsage(guest))
+        } finally {
+            File(root,"guest/external").delete()
+            File(root,"guest/loop").delete()
+            root.deleteRecursively()
+        }
+    }
+    @Test fun projectMappingsNeverAcceptAnotherRootOrALink() {
+        val root = Files.createTempDirectory("project-mapping").toFile()
+        val projects = File(root,"projects").apply { mkdir() }
+        val ok = File(projects,"项目一").apply { mkdir() }
+        val link = File(projects,"redirect")
+        Files.createSymbolicLink(link.toPath(),root.toPath())
+        try {
+            assertEquals(ok,checkedProject(projects,"项目一"))
+            for (name in listOf("", "..","/","foo/bar", "name:ro", "a\nb", "."))
+                assertThrows(IllegalArgumentException::class.java) { checkedProject(projects,name) }
+            assertThrows(IllegalStateException::class.java) { checkedProject(projects,"redirect") }
+        } finally { link.delete(); root.deleteRecursively() }
+    }
+
+    @Test fun statsKeepTerminalDescendantsAndRejectStaleOwners() {
+        val row = parseGuestStat(7, "7 (task) name) R 2 1 7 0 0 0 0 0 0 0 20 3 0 0 0 0 0 0 55 0 81")
+        assertEquals(GuestStat(7, 2, 55, 23, 81), row)
+        val children = listOf(GuestStat(9,8,58,1,13), GuestStat(8,7,56,1,3), row!!, GuestStat(10,4,56,1,0))
+        assertEquals(3,descendantStats(mapOf(7 to 55L), children).size)
+        assertTrue(descendantStats(mapOf(7 to 1L), children).isEmpty())
+        val cpu = GuestCpu()
+        assertNull(cpu.percentage(children,1000,100))
+        assertEquals(50.0,cpu.percentage(listOf(row.copy(ticks=73)),2000,100)!!,0.00001)
+        assertNull(cpu.percentage(listOf(row.copy(born=61)),3000,100))
+    }
+}

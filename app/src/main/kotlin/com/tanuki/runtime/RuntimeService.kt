@@ -26,13 +26,16 @@ class RuntimeService : Service() {
         startForeground(1, notification("准备运行环境"))
         scope.launch {
             var notifiedAt = 0L
-            combine(manager.state, manager.fileTransfers.state, appUpdates.state) { snapshot, transfers, apk -> Triple(snapshot, transfers, apk) }.collectLatest { (s, transfers, apk) ->
+            combine(manager.state, manager.fileTransfers.state, appUpdates.state, manager.localAgentCounts,
+                manager.control.backgroundState) { snapshot, transfers, apk, _, _ -> Triple(snapshot, transfers, apk) }
+                .collectLatest { (s, transfers, apk) ->
                 val now = android.os.SystemClock.elapsedRealtime()
                 if ((!s.operationActive && !apk.busy) || now - notifiedAt >= 500) {
                     getSystemService(NotificationManager::class.java).notify(1, notification(when {
                         s.operationActive -> s.stage
                         apk.busy -> apk.message
                         transfers.isNotEmpty() -> transfers.first().label
+                        watchingClients() && s.service != ServiceState.RUNNING -> "本机终端和工具 · ${manager.localAgentCount} 个进程"
                         else -> buildString {
                             append("环境 ${s.environment.label} · 服务 ${s.service.label}")
                             when (s.recovery.mode) {
@@ -89,6 +92,8 @@ class RuntimeService : Service() {
         lastStartId=startId
         when (intent?.action) {
             "INIT" -> manager.initialize()
+            "RUNTIME_REPAIR" -> manager.backends.current.repair()
+            "CLIENTS" -> Unit
             "DSH_INSTALL" -> manager.installDsh()
             "BASE" -> manager.initialize(true)
             "START", "START_EARLY" -> {
@@ -103,7 +108,7 @@ class RuntimeService : Service() {
             "SLIM" -> manager.slimUbuntu()
             "UBUNTU_INSTALL" -> installComponent(RuntimeComponent.UBUNTU, false, intent)
             "UBUNTU_REINSTALL" -> installComponent(RuntimeComponent.UBUNTU, true, intent)
-            "UBUNTU_UNINSTALL" -> manager.components.uninstall(RuntimeComponent.UBUNTU)
+            "UBUNTU_UNINSTALL" -> manager.backends.current.uninstall()
             "NODE_INSTALL" -> installComponent(RuntimeComponent.NODE, false, intent)
             "NODE_REINSTALL" -> installComponent(RuntimeComponent.NODE, true, intent)
             "NODE_UNINSTALL" -> manager.components.uninstall(RuntimeComponent.NODE)
@@ -133,7 +138,8 @@ class RuntimeService : Service() {
         try { manager.components.install(component, force, intent.getStringExtra("version")) }
         catch (error: Exception) { manager.fail(error, "component-${component.name.lowercase()}") }
     }
-    private fun idle(s:Snapshot)=!s.operationActive && !appUpdates.state.value.busy && manager.fileTransfers.state.value.isEmpty() && !manager.hasPendingAutoRestart && s.service in setOf(ServiceState.STOPPED,ServiceState.FAILED,ServiceState.INTERRUPTED)
+    private fun watchingClients() = manager.control.background && manager.localAgentCount > 0
+    private fun idle(s:Snapshot)=!watchingClients() && !s.operationActive && !appUpdates.state.value.busy && manager.fileTransfers.state.value.isEmpty() && !manager.hasPendingAutoRestart && s.service in setOf(ServiceState.STOPPED,ServiceState.FAILED,ServiceState.INTERRUPTED)
     private fun keepAwake() {
         if (wakeRenewal?.isActive == true) return
         val lease = wake ?: getSystemService(PowerManager::class.java)

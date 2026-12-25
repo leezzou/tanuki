@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-1511-app-update.md",
-  "recordSha256": "e8c579e780ba819beb648ccc3d6a7aa3572b1d46c10e07ed28be3e19ecf9b022",
-  "sourceFingerprint": "ca5740cb47efe3a06337c5980dd3ff07a6985e2baf042ecee38991dd9ef40b26",
-  "evidenceFingerprint": "8850822094047a034d6edc5344b086422e027eea79aa3ceae93f18b50d53d64d",
-  "fileCount": 1198
+  "record": "docs/handoffs/20261225-1640-runtime-backend.md",
+  "recordSha256": "315f4825e116ddf81233129adc6df1eecbc80a4cf17172bcfcd31085a506826f",
+  "sourceFingerprint": "a1a051f4af0315a1969c06ed442fb13402c8be04fbf82bb88e67e7b028b66ca3",
+  "evidenceFingerprint": "5e4925af36624ededcd5b75ebc6639da124e4713105471814174a0a7f7f74a1c",
+  "fileCount": 1209
 }

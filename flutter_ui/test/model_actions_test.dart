@@ -963,7 +963,7 @@ void main() {
     expect(find.text('CLI 专用登录'), findsOneWidget);
     await tap(tester, 'CLI 专用登录');
     await tap(tester, '其他 CLI 登录');
-    expect(find.text('本机引擎'), findsOneWidget);
+    expect(find.text('运行环境'), findsOneWidget);
     expect(calls, isNot(contains('start')));
     expect(writes, isEmpty);
   });

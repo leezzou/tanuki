@@ -25,18 +25,27 @@ internal data class LaunchEnvironment(val api: Int, val target: Int) {
 
 /** 只在本次请求仍有效、没有发布端点且用户没有停止时允许回退一次。 */
 internal fun permitEngineRetry(mode: EngineLaunchMode, published: Boolean, current: Boolean, cancelled: Boolean) =
-    mode != EngineLaunchMode.PROOT && !published && current && !cancelled
+    permitEngineRetry(mode != EngineLaunchMode.PROOT, published,current,cancelled)
+
+internal fun permitEngineRetry(hasAlternative: Boolean, published: Boolean, current: Boolean, cancelled: Boolean) =
+    hasAlternative && !published && current && !cancelled
 
 /** 自检失败可退回兼容模式，取消和无法确认进程退出的情况必须直接交给上层。 */
 internal suspend fun verifiedAgentMode(
     preferred: EngineLaunchMode, restriction: String?, probe: suspend () -> Boolean
 ): EngineLaunchMode {
-    if (preferred == EngineLaunchMode.PROOT || restriction != null) return EngineLaunchMode.PROOT
+    return verifiedBackend(preferred, EngineLaunchMode.PROOT,restriction,probe)
+}
+
+internal suspend fun <T> verifiedBackend(
+    preferred: T, compatible: T, restriction: String?, probe: suspend () -> Boolean
+): T {
+    if (preferred == compatible || restriction != null) return compatible
     return try {
-        if (probe()) preferred else EngineLaunchMode.PROOT
+        if (probe()) preferred else compatible
     } catch (e: CancellationException) { throw e }
     catch (e: EngineProbeCleanupFailure) { throw e }
-    catch (_: Exception) { EngineLaunchMode.PROOT }
+    catch (_: Exception) { compatible }
 }
 
 /** 三种加载方式共用同一组由宿主生成的参数，不传入 shell，不重写用户文件。 */
@@ -71,18 +80,26 @@ internal data class EngineLaunchPlan(
             }
         }
 
+        fun proot(layout: GuestLayout) = with(layout) {
+            EngineLaunchPlan(
+                listOf("$library/libsupervisor.so", "$library/libproot.so", "--link2symlink", "-0", "-r", root.absolutePath) +
+                    binds + listOf("-w", "/workspaces", "/usr/bin/env", "-i") + environment + argv, base)
+        }
+
+        fun tawcroot(layout: GuestLayout) = with(layout) {
+            // supervisor 已建立会话，工作目录通过绑定反向映射。
+            EngineLaunchPlan(
+                listOf("$library/libsupervisor.so", "$library/libtawcroot.so", "-r", root.absolutePath) +
+                    tawcMounts(base, binds) + listOf("--", "/usr/bin/env", "-i") + environment + argv, workspace)
+        }
+
+        /** 保留纯参数构造入口，供离线校验三种已有格式。实际启动由各后端负责。 */
         fun create(mode: EngineLaunchMode, lib: String, base: File, root: File, workspace: File,
                    binds: List<String>, env: List<String>, args: List<String>, dns: List<String> = emptyList()): EngineLaunchPlan {
-            val session = "$lib/libsupervisor.so"
-            val guest = listOf("/usr/bin/env", "-i") + env + args
+            val layout = GuestLayout(lib, base, root, workspace, binds, env, args)
             return when (mode) {
-                EngineLaunchMode.PROOT -> EngineLaunchPlan(
-                    listOf(session, "$lib/libproot.so", "--link2symlink", "-0", "-r", root.absolutePath) +
-                        binds + listOf("-w", "/workspaces") + guest, base)
-                // supervisor 已调用 setsid，tawcroot 不再重复创建会话。工作目录通过绑定反向映射。
-                EngineLaunchMode.TAWCROOT -> EngineLaunchPlan(
-                    listOf(session, "$lib/libtawcroot.so", "-r", root.absolutePath) +
-                        tawcMounts(base, binds) + "--" + guest, workspace)
+                EngineLaunchMode.PROOT -> proot(layout)
+                EngineLaunchMode.TAWCROOT -> tawcroot(layout)
                 EngineLaunchMode.DIRECT -> DirectEngine.plan(lib, base, root, workspace, binds, env, args, dns)
             }
         }

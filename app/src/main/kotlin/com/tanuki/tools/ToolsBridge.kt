@@ -4,6 +4,7 @@ import android.app.Activity
 import com.tanuki.TanukiApp
 import com.tanuki.runtime.RecoveryMode
 import com.tanuki.runtime.ServiceState
+import com.tanuki.runtime.usingPhone
 import com.tanuki.web.DshApiException
 import com.tanuki.web.DshComposerProtocol
 import com.tanuki.web.DshEndpoint
@@ -20,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.withContext
 
 /** Flutter 只持有显示数据与页面代号。主机变更时，旧页面不能操作新主机上的同名会话。 */
@@ -32,6 +34,9 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
     private var sink: EventChannel.EventSink? = null
     private var link: TerminalConnection? = null
     private var reader: Job? = null
+    private val localPages = mutableSetOf<String>()
+    private var local: LocalTerminal? = null
+    private var feed: TerminalFeed? = null
     private var owner: String? = null
     private var attachment: String? = null
 
@@ -67,11 +72,14 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         val page = str("page")
         if (call.method == "dispose") {
             pages.remove(page)
+            localPages.remove(page)
             if (owner == page) detach()
             return null
         }
         val session = str("session")
         require(page.length in 1..96 && DshComposerProtocol.validSessionId(session))
+        if (call.argument<Boolean>("local") == true) return localCommand(call, page)
+        if (page in localPages) throw Unavailable()
         val endpoint = currentEndpoint() ?: throw Unavailable()
         val binding = session to endpoint
         if (call.method == "terminals" || call.method == "team") pages.putIfAbsent(page, binding)
@@ -109,6 +117,76 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         return if (value is Unit) null else value
     }
 
+    private suspend fun localCommand(call: MethodCall, page: String): Any? {
+        fun str(key: String) = requireNotNull(call.argument<String>(key))
+        fun size(key: String) = requireNotNull(call.argument<Int>(key))
+        fun localHost() = runtime.state.value.remote.usingPhone && page !in pages
+        if (!localHost()) throw Unavailable()
+        if (call.method == "terminals") localPages.add(page)
+        if (page !in localPages) throw Unavailable()
+        val tabs = runtime.terminals
+        val result: Any? = when (call.method) {
+            "terminals" -> tabs.list()
+            "create" -> {
+                val tab = try { tabs.create(size("cols"), size("rows")) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) {
+                    if (tabs.list().size >= 6) throw LocalFailure("最多打开 6 个本机终端，请先关闭不用的标签。")
+                    if (runtime.backends.stopped) throw LocalFailure("请在运行环境中先启动本机环境。")
+                    throw LocalFailure("无法启动终端，请在运行环境中检查 Ubuntu 和 Python。")
+                }
+                if (!localHost() || page !in localPages) {
+                    tabs.close(tab.id)
+                    throw Unavailable()
+                }
+                tab.info()
+            }
+            "rename" -> tabs.find(str("id")).rename(str("title").trim())
+            "close" -> {
+                val id = str("id")
+                if (local?.id == id) detach()
+                tabs.close(id)
+            }
+            "attach" -> {
+                check(sink != null)
+                val ticket = str("attachment")
+                val tab = tabs.find(str("id"))
+                detach()
+                val stream = tab.attach()
+                local = tab
+                feed = stream
+                owner = page
+                attachment = ticket
+                reader = scope.launch {
+                    try {
+                        for (frame in stream) {
+                            if (feed !== stream || !localHost() || page !in localPages) break
+                            sink?.success(frame + ("attachment" to ticket))
+                            yield()
+                        }
+                    } finally {
+                        stream.cancel()
+                        if (feed === stream) {
+                            feed = null
+                            if (tab.info()["state"] == "running")
+                                sink?.success(mapOf("type" to "disconnected", "attachment" to ticket))
+                        }
+                    }
+                }
+                Unit
+            }
+            "write", "resize" -> {
+                check(owner == page && str("attachment") == attachment)
+                val active = checkNotNull(local)
+                val stream = checkNotNull(feed)
+                if (call.method == "write") active.write(stream, str("data"))
+                else active.resize(stream, size("cols"), size("rows"))
+            }
+            else -> throw IllegalArgumentException()
+        }
+        return if (result is Unit) null else result
+    }
+
     private fun attach(page: String, session: String, id: String, ticket: String, endpoint: DshEndpoint) {
         check(sink != null)
         detach()
@@ -142,6 +220,9 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
         attachment = null
         owner = null
         link = null
+        local = null
+        feed?.cancel()
+        feed = null
         reader?.cancel()
         reader = null
     }
@@ -149,6 +230,7 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
     fun close() {
         detach()
         pages.clear()
+        localPages.clear()
         scope.cancel()
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
@@ -156,8 +238,10 @@ class ToolsBridge(activity: Activity, messenger: BinaryMessenger, private val tr
     }
 
     private class Unavailable : Exception()
+    private class LocalFailure(val reason: String) : Exception()
 
     private fun message(error: Exception) = when (error) {
+        is LocalFailure -> error.reason
         is Unavailable -> "当前服务不可用或主机已切换。请确认助手正常运行，重新打开此页。"
         is DshApiException -> when (error.code) {
             "terminal/unavailable" -> "此终端已关闭，请刷新列表。"

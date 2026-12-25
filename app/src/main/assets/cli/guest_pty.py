@@ -83,6 +83,8 @@ def launch(fd, slave, program, home, work, argv):
         env = dict(HOME=home, PATH=os.environ["PATH"], LANG="C.UTF-8", TERM="xterm-256color", TMPDIR="/tmp")
         if program == "SHELL":
             env["SHELL"] = "/bin/bash"
+            env["PS1"] = r"\[\033[32m\]豆芽\[\033[0m\] \w $ "
+            env["HISTFILE"] = "/dev/null"
         os.execve(argv[0], argv, env)
     finally:
         os._exit(126)
@@ -149,7 +151,8 @@ def session():
                 if not output:
                     status = os.waitpid(pid, 0)[1]
                     pid = None
-                    send(ok=status == 0)
+                    code = os.waitstatus_to_exitcode(status)
+                    send(ok=code == 0, exit=code if code >= 0 else 128 - code)
                     return
     finally:
         os.close(fd)

@@ -58,7 +58,9 @@ class TerminalPage extends StatefulWidget {
     super.key,
     required this.sessionId,
     required this.onSession,
+    this.local = false,
   });
+  final bool local;
   final String sessionId;
   final ValueChanged<String> onSession;
   @override
@@ -69,20 +71,26 @@ class _TerminalPageState extends State<TerminalPage> {
   // 即使父路由复用了这个页面，会话变更时也必须销毁旧连接及其全部异步回调。
   @override
   Widget build(BuildContext context) => _TerminalPane(
-    key: ValueKey(widget.sessionId),
+    key: ValueKey((widget.sessionId, widget.local)),
     sessionId: widget.sessionId,
+    local: widget.local,
   );
 }
 
 class _TerminalPane extends StatefulWidget {
-  const _TerminalPane({super.key, required this.sessionId});
+  const _TerminalPane({
+    super.key,
+    required this.sessionId,
+    required this.local,
+  });
+  final bool local;
   final String sessionId;
   @override
   State<_TerminalPane> createState() => _TerminalPaneState();
 }
 
 class _TerminalPaneState extends State<_TerminalPane> {
-  late final api = _Tools(widget.sessionId);
+  late final api = _Tools(widget.sessionId, local: widget.local);
   late final StreamSubscription<dynamic> subscription;
   final focus = FocusNode();
   final controller = TerminalController();
@@ -555,7 +563,7 @@ class _TerminalPaneState extends State<_TerminalPane> {
                 ],
               ),
             )
-          : const Text('会话终端'),
+          : Text(widget.local ? '本机终端' : '会话终端'),
       actions: [
         if (selected == null)
           IconButton(
@@ -799,14 +807,18 @@ class _TerminalPaneState extends State<_TerminalPane> {
                                     : connecting
                                     ? '正在连接终端…'
                                     : items.isEmpty
-                                    ? '当前会话没有打开的终端'
+                                    ? (widget.local
+                                          ? '打开一个本机终端'
+                                          : '当前会话没有打开的终端')
                                     : '选择上方终端以连接',
                                 textAlign: TextAlign.center,
                                 style: Theme.of(context).textTheme.titleMedium,
                               ),
                               const SizedBox(height: 8),
-                              const Text(
-                                '终端输出不会加入对话。',
+                              Text(
+                                widget.local
+                                    ? 'Ubuntu  ·  /workspaces'
+                                    : '终端输出不会加入对话。',
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 20),

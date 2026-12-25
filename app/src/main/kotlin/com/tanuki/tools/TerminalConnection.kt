@@ -21,7 +21,7 @@ import java.net.URL
 import java.util.UUID
 
 /** 序号逐帧核对后才合并纯输出。单个定时器从首段计时，大量连续输出也不会推迟首屏。 */
-private class TerminalOutput(
+internal class TerminalOutput(
     private val scope: CoroutineScope,
     private val publish: suspend (Map<String, Any?>) -> Unit,
 ) {

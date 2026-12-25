@@ -27,6 +27,7 @@ part 'agent_lifecycle.dart';
 part 'parallel.dart';
 part 'hub.dart';
 part 'hub_chrome.dart';
+part 'runtime.dart';
 part 'appearance.dart';
 part 'account.dart';
 part 'channels.dart';
@@ -353,6 +354,8 @@ class _WorkbenchState extends State<Workbench> {
         context,
         MaterialPageRoute<void>(builder: (_) => PeerPage(chat: chat)),
       );
+    } else if (method == 'terminal' && _useLocalTerminal(chat)) {
+      _localTerminal(context, chat);
     } else if (method == 'terminal' || method == 'team' || method == 'voice') {
       if (chat.id.isEmpty) {
         chat.message('请先新建或选择对话');
@@ -408,7 +411,7 @@ class _WorkbenchState extends State<Workbench> {
             ('accounts', Icons.manage_accounts_outlined, '账号与模型'),
             ('hosts', Icons.dns_outlined, '远程主机'),
             ('peers', Icons.groups_outlined, '并行协作'),
-            if (available && nativeDsh)
+            if ((available && nativeDsh) || _useLocalTerminal(chat))
               ('terminal', Icons.terminal_rounded, '终端'),
             if (available && nativeDsh)
               ('team', Icons.hub_outlined, 'Agent 团队'),
@@ -439,7 +442,11 @@ class _WorkbenchState extends State<Workbench> {
                     Expanded(
                       child: Text('对话工具', style: theme.textTheme.titleLarge),
                     ),
-                    if (!relay && (!chat.has('sshOnly') || chat.has('cli')))
+                    if (!relay &&
+                        (!chat.has('sshOnly') || chat.has('cli')) &&
+                        (chat.has('cli') ||
+                            chat.has('remote') ||
+                            _dshInstalled(chat)))
                       TextButton.icon(
                         onPressed: () => Navigator.pop(ctx, 'refresh'),
                         icon: const Icon(Icons.refresh_rounded, size: 18),
@@ -571,7 +578,16 @@ class _WorkbenchState extends State<Workbench> {
             _open(method);
           },
         );
-        final agent = _chooseAgentFirst(chat) ? '豆芽' : chat.text('agent');
+        final agent =
+            _chooseAgentFirst(chat) ||
+                (chat.text('agent') == 'DSH' &&
+                    !chat.has('cli') &&
+                    !chat.has('remote') &&
+                    !chat.has('sshOnly') &&
+                    !chat.has('relayOnly') &&
+                    !_dshInstalled(chat))
+            ? '豆芽'
+            : chat.text('agent');
         final name = chat.text('title');
         final host = _hostLabel(chat);
         final detail = [
