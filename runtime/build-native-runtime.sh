@@ -75,5 +75,12 @@ cp "$SRC/termux-proot/src/proot" app/src/main/jniLibs/arm64-v8a/libproot.so
 cp "$SRC/termux-proot/src/loader/loader" app/src/main/jniLibs/arm64-v8a/libproot-loader.so
 "$CC" "$PROJECT_PREFIX_MAP" "$SDK_PREFIX_MAP" -O2 -fPIE -pie -Wl,-z,max-page-size=16384 app/src/main/cpp/supervisor.c -o app/src/main/jniLibs/arm64-v8a/libsupervisor.so
 python3 runtime/build-tawcroot.py "$NDK/bin" app/src/main/jniLibs/arm64-v8a/libtawcroot.so
+# 独立静态可执行文件，特权阶段不链接应用目录中的动态库。
+MANAGER=app/src/main/jniLibs/arm64-v8a/libdouya-runtime.so
+"$CC" "$PROJECT_PREFIX_MAP" "$SDK_PREFIX_MAP" -O2 -std=gnu11 -Wall -Wextra -Werror \
+  -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-pie -static -ffunction-sections -fdata-sections \
+  -Wl,-z,max-page-size=16384,-z,relro,-z,now,-z,noexecstack,--gc-sections,--build-id=sha1 \
+  -o "$MANAGER" app/src/main/cpp/douya-root/*.c
+"$NDK/bin/llvm-strip" "$MANAGER"
 "$NDK/bin/llvm-readelf" -l app/src/main/jniLibs/arm64-v8a/libproot.so
 shasum -a 256 app/src/main/jniLibs/arm64-v8a/*.so > "$OUT/SHA256SUMS"

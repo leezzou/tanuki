@@ -63,18 +63,19 @@ internal interface RuntimeBackend {
     fun uninstall()
 }
 
-/** 免 Root 环境按需创建进程，无常驻守护进程。停止会关闭准入，不创建空闲进程来模拟运行。 */
+/** 环境按需创建进程，无常驻特权守护进程。停止会关闭准入，不创建空闲进程来模拟运行。 */
 internal abstract class LinuxBackend(
     protected val owner: RuntimeCoordinator,
-    val mode: EngineLaunchMode
+    final override val id: String,
+    final override val title: String,
+    val mode: EngineLaunchMode? = null
 ) : RuntimeBackend {
-    final override val id get() = mode.name
-    final override val title get() = mode.title
+    constructor(owner: RuntimeCoordinator, mode: EngineLaunchMode) : this(owner, mode.name, mode.title, mode)
     protected val manager get() = owner.manager
     protected val paths get() = manager.paths
     private val launcher get() = manager.launcher
 
-    override fun restriction(): String? = EngineLaunchPreferences.restriction(manager.context, mode)
+    override fun restriction(): String? = mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }
     abstract fun plan(layout: GuestLayout): EngineLaunchPlan
     /** 同一后端可以提供不同的装载器。工具链维护和普通请求共用同一逻辑租约。 */
     open fun loader(command: GuestCommand): LinuxBackend = this
@@ -84,7 +85,7 @@ internal abstract class LinuxBackend(
         if (!manager.components.baseReady()) return BackendProbe(id, true, null, "安装基础环境后实测")
         val before = android.os.SystemClock.elapsedRealtime()
         val ok = try {
-            manager.launcher.probeEngine(mode, cli = true, workload = true)
+            manager.launcher.probeBackend(this, cli = true, workload = true)
         } catch (e: CancellationException) { throw e }
         catch (e: EngineProbeCleanupFailure) { throw e }
         catch (_: Exception) { false }
@@ -98,8 +99,8 @@ internal abstract class LinuxBackend(
     override suspend fun stop() = owner.pause(this)
     override suspend fun restart() = owner.activate(this, restart = true)
     override fun attach(): Closeable = owner.attach(this)
-    override suspend fun healthCheck() = launcher.probeEngine(mode, cli = true)
-    override suspend fun checkSession() = launcher.probeEngine(mode)
+    override suspend fun healthCheck() = launcher.probeBackend(this, cli = true)
+    override suspend fun checkSession() = launcher.probeBackend(this)
     override suspend fun mount(mapping: RuntimeMount) = owner.setMount(this, mapping)
     override suspend fun getMetrics(refreshStorage: Boolean) = owner.measure(refreshStorage)
     override fun repair() = owner.prepare(this, minimal = false, repair = true)

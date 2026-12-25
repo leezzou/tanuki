@@ -53,6 +53,14 @@ Bundled native components:
   the APK. The Termux build infrastructure uses Apache-2.0. These libraries
   are loaded only in Direct mode, separately from the Ubuntu installation.
 
+* Droidspaces v6 - High-performance Container Runtime
+  https://github.com/KDJCPM/Droidspaces-OSS/tree/2ac9f5af650ae20149d9d46606526d5b003ca626/src
+  Copyright (C) 2026 ravindu644 <droidcasts@protonmail.com>
+  SPDX-License-Identifier: GPL-3.0-or-later
+  2026-12-25 豆芽维护者修改。将命名空间检测、私有挂载、根切换、进程监督、
+  cgroup 与系统调用过滤适配到应用内的单任务管理器。只执行降权后的客体命令，
+  不引入管理应用、Root 模块、SELinux 改动、系统服务或后台管理套接字。
+  Source: app/src/main/cpp/douya-root/ (GPL-3.0-or-later, see LICENSE).
 * tawcroot https://github.com/wmww/tawc/tree/dbbb0028b95c229b61c32f65f5d3138e68b210e1/tawcroot
   MIT (tawcroot/src and tawcroot/include only, no deps/ code).
   Local changes deny simulated guest seccomp success, avoid incompatible

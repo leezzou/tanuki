@@ -62,6 +62,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     try {
       final result = await query('sample');
       if (mounted && epoch == version && result['error'] == null) {
+        if ((result.containsKey('rootStatus') &&
+                result['rootStatus'] != state['rootStatus']) ||
+            (result.containsKey('active') &&
+                result['active'] != state['active'])) {
+          await run('read');
+          return;
+        }
         setState(() {
           state.addAll(result);
           if (blocked && result['occupied'] == false) {
@@ -110,6 +117,34 @@ class _RuntimePanelState extends State<_RuntimePanel> {
     return value == null ? '—' : _transferSize(value);
   }
 
+  Future<void> changeRoot() async {
+    if (busy) return;
+    final enable = state['rootEnabled'] != true;
+    if (enable) {
+      final agreed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('检测 Root 环境？'),
+          content: const Text(
+            '豆芽会请求 Root 管理挂载和进程。助手仍以普通用户运行。自动模式会优先选择通过检查的容器。\n\n本次授权仅在应用进程内使用，可随时停用。只运行你信任的程序。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('继续检测'),
+            ),
+          ],
+        ),
+      );
+      if (agreed != true || !mounted || busy) return;
+    }
+    await run('root', {'enabled': enable});
+  }
+
   Future<void> changeEngine() async {
     if (busy) return;
     final engines = records(state['engines']);
@@ -148,7 +183,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                           switch (engine['id']) {
                             'TAWCROOT' => '直接装载 Linux 程序',
                             'DIRECT' => '直接运行 Node.js，终端使用 PRoot',
-                            'PROOT' => '兼容运行',
+                            'PROOT' => '兼容运行，不隔离恶意程序',
+                            'DROIDSPACES' => '内置容器，独立进程和挂载空间',
+                            'CHROOT' => '独立挂载，共享进程空间，仅运行可信程序',
                             _ => engine['detail'] ?? '',
                           },
                           if (engine['ms'] != null) '自检 ${engine['ms']} ms',
@@ -159,6 +196,13 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                           color: Theme.of(ctx).colorScheme.primary,
                         )
                       : const SizedBox.shrink(),
+                ),
+              if (state['canAskRoot'] == true && state['rootEnabled'] != true)
+                _HubRow(
+                  Icons.admin_panel_settings_outlined,
+                  '检测 Root 环境',
+                  () => Navigator.pop(ctx, 'root'),
+                  detail: 'DroidSpaces · chroot',
                 ),
               _HubRow(
                 Icons.speed_rounded,
@@ -174,7 +218,9 @@ class _RuntimePanelState extends State<_RuntimePanel> {
       ),
     );
     if (!mounted || busy || choice == null || choice == state['active']) return;
-    if (choice == 'inspect') {
+    if (choice == 'root') {
+      await changeRoot();
+    } else if (choice == 'inspect') {
       await run('inspect');
     } else {
       await run('select', {'value': choice});
@@ -366,6 +412,23 @@ class _RuntimePanelState extends State<_RuntimePanel> {
                   ? '$name → /mnt/project'
                   : '$name · 已失效',
             ),
+          if (state['canAskRoot'] == true || state['rootEnabled'] == true)
+            _HubRow(
+              Icons.admin_panel_settings_outlined,
+              action == 'root'
+                  ? '正在检测 Root 环境…'
+                  : state['rootEnabled'] == true
+                  ? '停用 Root 环境'
+                  : '检测 Root 环境',
+              busy ? null : changeRoot,
+              detail: state['rootEnabled'] == true
+                  ? (state['rootContainer'] == true
+                        ? '本次已授权 · DroidSpaces 和 chroot'
+                        : '内核支持 chroot，缺少完整容器能力')
+                  : state['rootStatus'] == 'UNASKED'
+                  ? '可选 · DroidSpaces 或 chroot'
+                  : state['root'] as String?,
+            ),
           _HubRow(
             Icons.tune_rounded,
             '高级与诊断',
@@ -440,9 +503,11 @@ class _RuntimePanelState extends State<_RuntimePanel> {
             ),
             _HubRow(
               Icons.account_tree_outlined,
-              '可见命名空间',
+              state['rootNamespaces'] == null ? '可见命名空间' : '已验证的命名空间',
               null,
-              detail: (state['ns'] as List).join(' · '),
+              detail: ((state['rootNamespaces'] ?? state['ns']) as List).join(
+                ' · ',
+              ),
             ),
             if (state['overlay'] != null)
               _HubRow(

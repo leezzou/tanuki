@@ -28,19 +28,37 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     private val root get() = paths.root.absolutePath
     private val prefs get() = context.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
     val compatible = PRootBackend(this)
-    private val registry = listOf<RuntimeBackend>(TawcrootBackend(this), DirectBackend(this), compatible)
-        .associateBy { it.id }
-    val backends: List<RuntimeBackend> get() = registry.values.toList()
+    val rootAccess = RootSession()
+    private val registry = listOf<RuntimeBackend>(
+        DroidSpacesBackend(this), ChrootBackend(this), TawcrootBackend(this), DirectBackend(this), compatible
+    ).associateBy { it.id }
+    private fun visible(backend: RuntimeBackend) = !backend.getCapabilities().privileged || backend.restriction() == null
+    val backends: List<RuntimeBackend> get() = registry.values.filter(::visible)
     fun find(id: String): RuntimeBackend = requireNotNull(registry[id]) { "未知运行方式" }
-    val current: RuntimeBackend get() = registry[EngineLaunchPreferences.preferredId(context)]
-        ?: backends.firstOrNull { !it.getCapabilities().privileged && it.restriction() == null } ?: compatible
+    private fun fallback(): RuntimeBackend {
+        val id = recommendBackend(results, rootAllowed = false)
+        return registry[id]?.takeIf { !it.getCapabilities().privileged && it.restriction() == null }
+            ?: registry.values.firstOrNull { !it.getCapabilities().privileged && it.restriction() == null } ?: compatible
+    }
+    val current: RuntimeBackend get() {
+        val selected = registry[EngineLaunchPreferences.preferredId(context)]
+        if (selected != null && visible(selected) &&
+            (!selected.getCapabilities().privileged || results.none { it.id == selected.id && !it.available })) return selected
+        return fallback()
+    }
     val stopped get() = prefs.getBoolean("stopped", false)
     val project get() = prefs.getString("project", null)
     private val live = ConcurrentHashMap<Child, Closeable>()
     private val metrics = GuestMetrics(manager)
     @Volatile var results: List<BackendProbe> = emptyList()
         private set
-    val recommended get() = if (results.size < backends.size) null else recommendBackend(results, rootAllowed = false)
+    val recommended get() = if (results.size < backends.size) null else recommendBackend(results, rootAccess.allowed)
+    fun rootLost() {
+        if (!rootAccess.allowed) return
+        rootAccess.lost()
+        results = results.filterNot { it.privileged }
+        manager.event("Root 授权失效，后续任务使用免 Root 环境")
+    }
     private fun fingerprint(): String {
         val base = manager.components.state.value
         return listOf(com.tanuki.BuildConfig.VERSION_CODE, android.os.Build.VERSION.SDK_INT,
@@ -68,7 +86,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
 
     private companion object {
-        val leases = FilesystemLeases()
+        val leases = FilesystemLeases(RuntimeLock::acquire)
     }
 
     /** 租约先于任何目录准备和进程创建。取消、自然退出及启动失败只归还一次。 */
@@ -77,6 +95,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val lease = leases.acquire(root, backend.id)
         try {
             check(!Files.isSymbolicLink(paths.root.toPath())) { "系统目录被重定向" }
+            check(visible(backend)) { "本次运行方式需要重新授权" }
             if (command.kind != CommandKind.PROBE) requireEnabled()
             val child = create()
             child.backendId = backend.id
@@ -100,7 +119,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
     fun requireIdle() {
         reap()
-        check(leases.count(root) == 0) { "运行环境正在使用，请先关闭进程并等待文件操作完成" }
+        leases.transition(root) { }
     }
     fun attach(backend: RuntimeBackend): Closeable {
         val lease = leases.acquire(root, backend.id)
@@ -171,20 +190,66 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         val probe = target.probe()
         check(probe.available) { probe.reason }
         transition { EngineLaunchPreferences.store(context,id,automatic = false) }
-        remember(backends.mapNotNull { b -> if (b.id == id) probe else results.firstOrNull { it.id == b.id } })
+        // 单次切换的自检不覆盖整轮基准，避免一次冷启动改变推荐顺序。
+        remember(backends.mapNotNull { b ->
+            val previous = results.firstOrNull { it.id == b.id }
+            if (b.id == id && previous?.elapsedMillis == null) probe else previous
+        })
     }
 
-    /** 安装事务已持有环境锁，首次准备后再依据相同命令的实际表现自动选择一次。 */
-    suspend fun evaluateInstalled() {
-        val measured = backends.map { it.probe() }
-        remember(measured)
-        val id = recommendBackend(measured, rootAllowed = false) ?: error("没有可用的运行方式，请执行环境诊断")
-        if (!EngineLaunchPreferences.manual(context)) transition {
-            EngineLaunchPreferences.store(context,id,automatic = true)
+    /** 免 Root 后端轮换顺序测三轮。特权后端仅在用户主动允许后做一次真实运行检查。 */
+    private suspend fun benchmark(): List<BackendProbe> {
+        val candidates = backends
+        val samples = candidates.associate { it.id to mutableListOf<BackendProbe>() }
+        val ready = manager.components.baseReady()
+        for (round in 0 until if (ready) 3 else 1) {
+            for (index in candidates.indices) {
+                val backend = candidates[(index + round) % candidates.size]
+                val slot = samples.getValue(backend.id)
+                if ((round > 0 && backend.getCapabilities().privileged) || slot.lastOrNull()?.available == false) continue
+                if (!visible(backend)) continue
+                slot += backend.probe()
+            }
+        }
+        return backends.mapNotNull { backend ->
+            samples[backend.id]?.takeIf { it.isNotEmpty() }?.let(::medianProbe)
         }
     }
 
-    suspend fun inspect() = exclusive { remember(backends.map { it.probe() }) }
+    private fun applyRecommendation(measured: List<BackendProbe>) {
+        remember(measured)
+        val id = recommendBackend(measured, rootAccess.allowed) ?: error("没有可用的运行方式，请执行环境诊断")
+        val preferred = EngineLaunchPreferences.preferredId(context)
+        if (!EngineLaunchPreferences.manual(context) || measured.none { it.id == preferred && it.available }) transition {
+            EngineLaunchPreferences.store(context, id, automatic = true)
+        }
+    }
+
+    /** 仅由用户在本机运行环境页主动触发。拒绝、停止使用或撤销后均不在后台重试。 */
+    suspend fun authorizeRoot(enable: Boolean) = exclusive {
+        if (enable) {
+            val permission = RootPermission.request(context)
+            rootAccess.complete(permission)
+            if (rootAccess.allowed) {
+                try { applyRecommendation(benchmark()) }
+                catch (e: Throwable) {
+                    rootAccess.disable()
+                    results = results.filterNot { it.privileged }
+                    throw e
+                }
+                return@exclusive
+            }
+        } else rootAccess.disable()
+        results = results.filterNot { it.privileged }
+        if (registry[EngineLaunchPreferences.preferredId(context)]?.getCapabilities()?.privileged == true) transition {
+            EngineLaunchPreferences.store(context, fallback().id, automatic = true)
+        }
+    }
+
+    /** 安装事务已持有环境锁，首次准备后再依据相同命令的实际表现自动选择一次。 */
+    suspend fun evaluateInstalled() = applyRecommendation(benchmark())
+
+    suspend fun inspect() = exclusive { remember(benchmark()) }
 
     suspend fun setMount(backend: RuntimeBackend, mapping: RuntimeMount) = exclusive {
         requireCurrent(backend)

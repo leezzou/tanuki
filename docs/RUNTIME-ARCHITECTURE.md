@@ -1,5 +1,11 @@
 # 运行环境、程序与模型
 
+## 0.1.42 内置特权后端
+
+在相同的运行接口上加入 [DroidSpacesBackend 与 ChrootBackend](../app/src/main/kotlin/com/tanuki/runtime/PrivilegedBackend.kt)。用户主动授权后才启用特权探测。综合操作系统能力和实际命令结果优先选择完整容器，缺少能力时降到兼容 chroot 或免 Root。读写挂载增加进程外租约，终端和普通对话进程在普通用户下工作。工具安装、更新与授权适配继续由兼容装载器承担。免 Root 后端改为三轮轮换测量，单独切换时不会用一次冷启动替换整轮测量结果。
+
+[运行原理与复测方法](ROOT-RUNTIME.md)列出了特权范围、功能取舍和验证边界。Claude Code 和其他外部 CLI 的浏览器、共享文件、手机工具与独立扩展接入尚需打通。现有应用浏览器可以单独打开，外部 CLI 不应使用 DSH 的连接文件。
+
 ## 0.1.41 本机后端
 
 [RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 是 Linux 相关操作的契约。RuntimeCoordinator 注册后端，RuntimeControl 暴露固定设置操作。安装流程继续使用原有可取消事务。宿主把进程参数整理为 GuestCommand，具体后端按用途构造执行计划。Agent 不接收底层挂载参数。文件管理复用宿主的受控文件接口，直接访问持久目录，文件传输占用会阻止切换。现有 DSH 插件和主机会话仍有自己的接口。扩展管理与统一文件适配尚需继续。
@@ -14,7 +20,7 @@
 
 终端独立于具体 Agent。Linux 侧使用 Python PTY，Android 侧限制会话数、缓存大小、输入所有权与输出合并，Flutter 保留终端的键盘、尺寸同步、文本选择和标签交互。无 Agent 时可从工作台直接创建 Bash 标签。DSH 会话及远程主机标签保持原来的归属。
 
-本阶段只注册三种免 Root 后端。开机检查默认关闭，用户开启后也只在已安装基础环境上执行运行检查。系统杀进程、设备重启、电池限制和实际 Root 机型待单列验收。
+开机检查默认关闭，开启后只检查已安装的基础环境。系统回收进程、重启、耗电和 Root 机型仍需独立验收。
 
 ## 起点与目标
 

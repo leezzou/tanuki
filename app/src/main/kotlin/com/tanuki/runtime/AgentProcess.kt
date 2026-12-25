@@ -10,17 +10,28 @@ internal object AgentProcess {
     }
 
     /** 只有原生 supervisor 发出的第一行可以参与身份校验。即使遇到无限长的行也只用固定缓冲区。 */
-    fun drain(stream: InputStream, observe: (String) -> Unit) {
+    fun drain(stream: InputStream, observe: (String) -> Unit) = drain(stream, false, observe)
+
+    fun drain(stream: InputStream, root: Boolean, observe: (String) -> Unit) {
         stream.buffered().use { input ->
             val buffer = ByteArray(8192)
             var length = 0
+            var first = true
             while (length < 256) {
                 val value = input.read()
                 if (value < 0) return
                 if (value == '\n'.code) {
                     val line = String(buffer, 0, length, Charsets.US_ASCII)
-                    if (line.startsWith("TANUKI_IDENTITY ")) observe(line)
-                    break
+                    if (!first) {
+                        if (line.startsWith("DOUYA_ROOT_V1 ")) observe(line)
+                        break
+                    }
+                    if (!line.startsWith("TANUKI_IDENTITY ")) break
+                    observe(line)
+                    if (!root) break
+                    first = false
+                    length = 0
+                    continue
                 }
                 buffer[length++] = value.toByte()
             }

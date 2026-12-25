@@ -172,7 +172,7 @@ class _HubPageState extends State<_HubPage> {
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
     '运行环境' =>
-      '本机引擎 自动启动 DSH 开机自启 ubuntu node.js proot tawcroot direct 安装 启动 备份 更新 终端 CPU 内存 映射 存储 诊断',
+      '本机引擎 自动启动 DSH 开机自启 ubuntu node.js proot tawcroot direct root droidspaces chroot 容器 授权 安装 启动 备份 更新 终端 CPU 内存 映射 存储 诊断',
     '远程主机' => 'ssh DSH Remote 扫码 连接电脑 中继 服务器',
     '交互式终端' => 'terminal shell 命令行',
     '外观与字号' =>

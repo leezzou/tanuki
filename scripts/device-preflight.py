@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 BUSY_PROCESS = re.compile(
-    r"^(apt|apt-get|dpkg|dpkg-deb|node|proot|supervisor|libproot\.so|libsupervisor\.so|libtawcroot\.so)$",
+    r"^(apt|apt-get|dpkg|dpkg-deb|node|proot|supervisor|libproot\.so|libsupervisor\.so|libtawcroot\.so|libdouya-runtime\.so)$",
     re.IGNORECASE,
 )
 REQUIRED_LIBS = (
@@ -143,6 +143,8 @@ def runtime_layout(archive: zipfile.ZipFile, version: str | None, code: int | No
             assets += (KERNEL, "assets/flutter_assets/isolate_snapshot_data")
         else:
             libraries += (AOT_LIB,)
+    if code is not None and code >= 47:
+        libraries += ("lib/arm64-v8a/libdouya-runtime.so",)
     if code is not None and code >= 28:
         assets += ("assets/direct.cjs",)
         if code >= 30:

@@ -71,7 +71,7 @@ internal class GuestMetrics(private val manager: RuntimeManager) {
     suspend fun sample(live: List<Child>, refreshStorage: Boolean) = withContext(Dispatchers.IO) {
         val paths = manager.paths
         val context = manager.context
-        val owners = live.mapNotNull { it.identity() }.toMap()
+        val owners = live.mapNotNull { it.metricIdentity() }.toMap()
         val processes = if (owners.isEmpty()) emptyList() else descendantStats(owners,
             File("/proc").list().orEmpty().mapNotNull { n ->
                 val id = n.toIntOrNull() ?: return@mapNotNull null

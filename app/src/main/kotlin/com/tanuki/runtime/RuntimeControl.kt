@@ -38,6 +38,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
     val background get() = backgroundState.value
     val backgroundState = kotlinx.coroutines.flow.MutableStateFlow(prefs.getBoolean("background", false))
     private val device by lazy { DeviceFeatures.inspect(context, "未申请") }
+    private val rootEntry by lazy { device.arm64 && RootPermission.canAsk(context) }
 
     fun watchClients() {
         if (!background || runtime.localAgentCount < 1) return
@@ -58,6 +59,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             when (action) {
                 "read", "sample", "usage" -> Unit
                 "inspect" -> owner.inspect()
+                "root" -> owner.authorizeRoot(requireNotNull(enabled))
                 "select" -> owner.select(requireNotNull(value))
                 "stop" -> current.stop()
                 "start" -> current.start()
@@ -85,6 +87,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 runtime.hasLiveChild -> "请先关闭本机 Agent 和终端，再停止正在运行的服务。"
                 runtime.fileTransfers.state.value.isNotEmpty() -> "请等待文件传输结束。"
                 runtime.busyForSwitch() || runtime.mutation.isLocked -> "运行环境正在使用，请稍后重试。"
+                action == "root" -> "Root 环境未通过检查，仍可使用免 Root 模式。"
                 action == "mount" -> "项目已变化，请重新选择。"
                 action == "select" -> "此运行方式未通过检查，已保留当前选择。"
                 !runtime.components.baseReady() -> "请先安装基础环境。"
@@ -98,7 +101,17 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
             "memory" to metrics.memoryBytes, "occupied" to (runtime.hasLiveChild || runtime.busyForSwitch() ||
                 runtime.fileTransfers.state.value.isNotEmpty()), "terminals" to runtime.terminals.list().count { it["state"] == "running" })
-        if (action == "sample") return@withContext stats
+        val rootStatus = owner.rootAccess.status
+        if (action == "sample") return@withContext stats + mapOf("rootStatus" to rootStatus.name, "active" to selected.id)
+        val root = owner.rootAccess.kernel
+        val authorization = when (rootStatus) {
+            RootSession.Status.UNASKED -> if (rootEntry) "未申请" else "未检测到可用授权入口"
+            RootSession.Status.AVAILABLE -> "本次已授权"
+            RootSession.Status.INCOMPATIBLE -> "内核不兼容，已使用免 Root"
+            RootSession.Status.DENIED -> "未获授权，已使用免 Root"
+            RootSession.Status.DISABLED -> "已停用"
+            RootSession.Status.REVOKED -> "授权失效，已使用免 Root"
+        }
         val options = owner.backends.map { backend ->
             val probe = owner.results.firstOrNull { it.id == backend.id }
             val issue = backend.restriction()
@@ -123,7 +136,10 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             "boot" to boot, "background" to background, "clients" to runtime.localAgentCount,
             "android" to device.android, "abi" to device.abi, "kernel" to device.kernel,
             "selinux" to device.selinux, "ns" to device.namespaces.filterValues { it }.keys.toList(),
-            "cgroups" to device.cgroups, "overlay" to device.overlay, "root" to device.rootState,
+            "cgroups" to (if (root?.cgroupV2 == true) "v2" else device.cgroups), "overlay" to device.overlay,
+            "root" to authorization, "rootStatus" to rootStatus.name, "canAskRoot" to rootEntry,
+            "rootEnabled" to owner.rootAccess.allowed, "rootNamespaces" to root?.namespaces,
+            "rootContainer" to root?.container, "rootNetwork" to root?.network,
         )
     }
 }

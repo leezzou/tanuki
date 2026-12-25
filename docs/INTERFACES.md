@@ -1,5 +1,11 @@
 # 豆芽接口契约
 
+## 0.1.42 特权后端
+
+- hubRuntime 增加 root 操作，enabled 为 true 时必须由本机用户确认。设置状态返回 canAskRoot、rootEnabled、rootStatus、rootNamespaces、rootContainer、rootNetwork。普通检测和采样不能发起或恢复授权。只返回已通过内核检查的特权选项，停止使用后立即移除。
+- 运行标识 DROIDSPACES、CHROOT 不对应免 Root 的 EngineLaunchMode。新增 LinuxBackend 实现只需要提供后端标识、能力、兼容性及计划，然后在 RuntimeCoordinator 注册。对应枚举值与注册顺序见 [RootPolicy](../app/src/main/kotlin/com/tanuki/runtime/RootPolicy.kt)。
+- 内部协议 DOUYA_ROOT_V1 仅在一次进程的私有通道上使用。native client 接受 capability 位图、启动、错误和退出帧。启动中的 PID 由内核 SCM_CREDENTIALS 提供，仅作统计。特权程序不解释用户脚本。客体仍以普通身份执行。
+
 ## 0.1.41 本机运行环境
 
 - RuntimeBackend 约定 probe、install、initialize、start、stop、restart、execute、spawn、openPty、attach、healthCheck、mount、getCapabilities、getMetrics、repair、uninstall。安装进度与结果通过 RuntimeManager.state 传递。attach 返回须关闭的占用凭证，禁止换主机或切换后端时把旧进程当成新进程。GuestCommand 仅由 Kotlin 宿主创建。

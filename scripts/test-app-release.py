@@ -321,6 +321,10 @@ class AppReleaseTests(unittest.TestCase):
         cli = {k: v for k, v in direct.items() if "acp/" not in k}
         cli.update({"assets/cli/" + name: b"cli" for name in ("setup.cjs", "bridge.cjs", "codex-login.cjs", "guest_pty.py")})
         check(base | extra | cli, "0.1.25", 30, "28")
+        manager={"lib/arm64-v8a/libdouya-runtime.so":elf}
+        check(base | extra | cli | manager, "0.1.42", 47, "28")
+        with self.assertRaises(ValueError):
+            check(base | extra | cli, "0.1.42", 47, "28")
         with self.assertRaises(ValueError):
             check(base | extra | cli | direct, "0.1.25", 30, "28")
         for absent in cli:
