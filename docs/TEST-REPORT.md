@@ -1,5 +1,30 @@
 # 测试现状
 
+## 豆芽 0.1.38 启动时恢复 Agent 与关闭后找回对话（2026-12-25）
+
+基线 main ea96f3aded7cf5d849261f84092e548a85b561a9，见[本次交接](handoffs/20261225-1120-resume-agents.md)。测试数据均为合成内容。
+
+### 复现与对照
+
+- 0.1.37 的 GitHub 公共 APK 已在相同签名的 0.1.36 上验证。应用内联网检测、下载、签名检查均通过，保留系统安装来源设置，使用 ADB 覆盖，保存的 Flash、Pro 仍可选。已在 GitHub 更新[发布后验证](https://github.com/leezzou/tanuki/releases/tag/v0.1.37)。上版发布页下载的六个附件全部复核，归档中 1,184 个公开文件与该版本提交一致。
+- 0.1.37 调试环境实测，Qwen Code 答到第 263 行时关闭，归档恢复了已显示的文字，但回复下方只显示耗时。同时关闭两个 Agent 后，运行环境空闲时可以恢复 Codex 草稿。在启动 DSH 期间点相同归档时却要手动重试。重试成功后 Codex 进程存在，「运行中」列表仍为空。两个仅有草稿的 Codex 在侧栏中标题和说明完全相同。
+- Flutter 回归先观察到空闲 Agent、草稿摘要和中断提示的断言失败。当前两个专项文件共 20 项通过。JVM 三个专项类共 19 项通过，覆盖启动代次切换、切换主机、取消、超时、归档顺序和工具分段。
+
+### 设备操作
+
+- Android 14 ARM64 模拟器上覆盖 0.1.37 调试包。启动后立即点侧栏的 Codex 草稿，先显示「连接中」，随后自动连接，输入框保留原文。「运行中」能看到空闲的 Codex，点「×」确认后对应进程退出，两个 DSH 进程保持。最近关闭的草稿排在归档前面，按首行搜索可打开正确的一条。
+- Qwen Code 经临时转发的本机测试模型输出第 401 至 650 行。在流式回答期间按电源键确认关闭，重开后已收到的文本保留到第 506 行，文末标明「已中断」。从「⋯ → 更新 Agent」看到 Qwen Code 0.31.1 已是最新，点标题检查各助手时能看到 Claude Code 2.1.357 可更新到 2.1.358。
+- 关闭本机 DSH 并确认进程全部退出后重启应用。启动期间重开同一 Qwen 归档，已保存的文字与中断标记仍在。显示「连接中」时按电源键确认关闭，稍后 DSH 就绪，「运行中」列表为空，仅余两个 DSH 进程。通过菜单停止 DSH，核对进程退出并移除测试端口转发。
+
+### 最终候选
+
+- bash scripts/verify-flutter.sh 通过，61 个文件格式无变化，静态分析无问题，252 项通过。Node 9 组、Python 15 组均通过，计数测试分别为 116 与 235 项。另验证 737 个 DSH 锁定项及 3 个反例。
+- assembleModernDebug 与 assembleModernDebugAndroidTest 成功，JVM 1,764 项通过，0 失败、0 错误、0 跳过。lint 0 错误、115 警告、2 提示。调试包 com.tanuki.modern.rewrite.workspacecheck / 43 的 SHA-256 为 054b33eb321979ec8d226c1b11e07d9a8d819842af1f0f762ce1b15abd2bdc0e。
+- Android 14，Pixel_7_API_34_arm64，emulator-5582，用户 0，合成测试数据。AndroidJUnitRunner 的 ModelChannelDeviceTest#localPlanRoundTrip 和 localQuestionRoundTrip 在 tawcroot、Direct 和 PRoot 下分别通过。Codex、Claude Code、Gemini CLI、Qwen Code、OpenCode、Pi 和 Goose 分别运行 OfficialCliTest#localGatewayTurn，使用模拟方案授权和上游通过，共 13 项。另有 AgentLifecycleDeviceTest、ApplicationUpdatePresentationTest 共 2 项通过。两条管道同时打开时安装被拦截，进程依次退出后安装恢复，320dp 大字号下检查按钮可触及。另验证 OfficialCliTest#privateArchiveRoundTrip，确认私有归档可恢复草稿、最近使用时间和中断标记。
+- assembleModernRelease 成功。检查签名、包名、启动 Activity、原生运行文件、脚本及许可。开发签名预发布版 com.tanuki.modern.workspacecheck，0.1.38 / 43，minSdk 26、targetSdk 28，ARM64。APK 28,697,267 字节，SHA-256 为 e2e83d1bbedd700a80d637b87ef129fa5d9ba25b726c881cd52a028691ada07e，签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。
+
+本文记录到上传前。上传后的公开包下载升级、草稿恢复、补充设备测试和 CI 结果见[0.1.38 预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.38)。尚未验证真机、真实个人授权和方案额度、公网与弱网、实际通话与 Antigravity 厂商会话。
+
 ## 豆芽 0.1.37 在对话中更新和关闭 Agent（2026-12-25）
 
 从 main 46a8da16997665b121ddafb64f15e71754fcf3a6 开始，见[本次交接](handoffs/20261225-1016-agent-lifecycle.md)。使用合成测试数据，未登录真实用户账号。
@@ -89,7 +114,7 @@
 
 ## 豆芽 0.1.33 渠道恢复与对话动效（2026-12-24 至 25）
 
-基线 234d270c1fc7f32f5bcba5f88fd78cb912640d00。见[交接](handoffs/20261224-2000-channel-resume.md)。
+基线 234d270c1fc7f32f5bcba5f88fd78cb912640d00。见[历史记录](DEVELOPMENT-HISTORY.md#2026-12-24-渠道恢复与启动验证)。
 
 ### 复现与修正
 

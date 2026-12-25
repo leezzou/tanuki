@@ -39,6 +39,7 @@ class _ReplyFacts {
   }
 
   String get caption => [
+    if (row['interrupted'] == true) '已中断',
     if (time.isNotEmpty) time,
     if (steps.isNotEmpty) '${steps.length} 次工具',
   ].join(' · ');
@@ -118,6 +119,7 @@ class _ReplyMenu extends StatelessWidget {
               ),
             if (facts.caption.isNotEmpty || usage.isNotEmpty) ...[
               const Divider(height: 24),
+              if (facts.row['interrupted'] == true) detail('状态', '已中断'),
               if (facts.time.isNotEmpty) detail('从提问到此回复', facts.time),
               for (final (key, label) in [
                 ('inputTokens', '输入 Token'),

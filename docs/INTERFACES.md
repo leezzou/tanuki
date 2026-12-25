@@ -1,5 +1,11 @@
 # 豆芽接口契约
 
+## 0.1.38 启动与归档
+
+- 只有本机聊天桥在本机服务处于 STARTING 时等待本轮启动。等待可取消，最长 120 秒。切换主机、启动代次变化或未成功运行不得据此启动进程。等候不持有环境锁或进程租约。启动前原有维护、恢复、空间及组件检查不变。
+- sessions 对外部会话增加 hasDraft 和可空的 draftHint。仅无消息、标题仍为默认名的归档显示首行摘要，不超过 36 个 Unicode 码点。按是否归档、最近打开或关闭顺序显示，不改操作用的标识。运行中筛选包含 live、loading 或 running 的外部会话。
+- CLI 文字消息的 interrupted 表示中断时已有未完成的正文，工具前的普通 partial 片段不带该标记。中断标记和 lastUsed 保存在原加密归档中，模型历史不含这两个新增字段。
+
 ## 0.1.37 运行中的 Agent
 
 - agentInventory 只检查主机文件，agentUpdates 主动查询已安装受管 CLI 的官方发布。对话菜单带当前 program 时只查询该程序的上游，列表入口才批量联网。安装器 INVENTORY、UPDATES 均返回 START、每个枚举一次、DONE。受管程序可附三段数字的 version、targetVersion 和来源 LOCAL、ONLINE、OFFLINE。只有 ONLINE 表示已成功联网。自定义或外部命令无更新目标。

@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261225-1016-agent-lifecycle.md",
-  "recordSha256": "4c706e0fef57eb1708fd17e13a8284c825268b4b69d61240716ac0405b02fec9",
-  "sourceFingerprint": "4628d514fbeac766242ad57f390a6596b5afdb460da0966bba1946c808d43337",
-  "evidenceFingerprint": "755cad5d4f39665eb9db944dc0c7fb5efb59c263a8b6193d3912f5f8fa39e758",
-  "fileCount": 1183
+  "record": "docs/handoffs/20261225-1120-resume-agents.md",
+  "recordSha256": "d1c19a93f30ebdd54e5a48ba0e2cdadd4c5447de51128ff782efca9ac4b23eb8",
+  "sourceFingerprint": "07c08ac23d4a3a4ca6946c79dab5ccddbaf567ce025fc179c6158cfde41048a0",
+  "evidenceFingerprint": "9ee7920dcc23471cdaa8497fbf4afd6db8bab733615ef36ddf9018deb4aa1258",
+  "fileCount": 1184
 }

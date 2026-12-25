@@ -151,8 +151,9 @@ internal fun ChatSurface(
     }
     val sessions = remember(s.sessions, version, awaiting, questions.pending) {
         val questionsBySession = questions.pending.groupBy { it.request.session }
-        agents.threads.map {
-            mapOf("id" to it.id, "title" to it.title, "cwd" to it.program.title, "program" to it.program.name,
+        orderedThreads(agents.threads).map {
+            mapOf("id" to it.id, "title" to it.title, "hasDraft" to it.draft.isNotBlank(),
+                "draftHint" to it.draftHint, "cwd" to it.program.title, "program" to it.program.name,
                 "connection" to it.marker, "model" to it.activeModel, "error" to it.error,
                 "external" to true, "live" to it.live, "preview" to it.preview,
                 "running" to it.running, "pending" to false, "archived" to it.archived, "loading" to it.loading)

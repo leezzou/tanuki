@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接：[0.1.37 在对话中更新和关闭 Agent](handoffs/20261225-1016-agent-lifecycle.md)。基线为合并 0.1.36 的 46a8da16997665b121ddafb64f15e71754fcf3a6。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 42，targetSdk 28。
+当前交接：[0.1.38 找回和关闭已打开的 Agent](handoffs/20261225-1120-resume-agents.md)。基线为合并 0.1.37 的 ea96f3aded7cf5d849261f84092e548a85b561a9。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 43，targetSdk 28。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-25 | [找回和关闭 Agent](handoffs/20261225-1120-resume-agents.md) | DSH 启动时恢复归档，空闲的已开会话、草稿首行和中断标记 |
 | 2026-12-25 | [更新和关闭 Agent](handoffs/20261225-1016-agent-lifecycle.md) | 已打开的 CLI 按轮次升级、关闭与继续，应用更新和本机引擎可管理占用进程 |
 | 2026-12-25 | [发送首帧与启动状态](handoffs/20261225-0652-first-frame.md) | 气泡首帧可读，冷启动和切换会话时等待模型与草稿就绪 |
 | 2026-12-25 | [渠道恢复入口与发送前选模](handoffs/20261225-0617-channel-entry.md) | 暂停、不可见或未选时保留草稿，原位进选模和账号页，核对自动启动与三种引擎 |
 | 2026-12-25 | [提问卡片与启动验收](handoffs/20261225-0540-answer-transition.md) | 提交首帧、连续切题、减少动效、全新安装并自动应用预选模型 |
-| 2026-12-24 | [渠道恢复与对话动效](handoffs/20261224-2000-channel-resume.md) | 记住预选模型、离线暂停、自动重连、当前渠道、答题和首段回复的过渡 |
 
 ## 全局未验证与暂停项
 

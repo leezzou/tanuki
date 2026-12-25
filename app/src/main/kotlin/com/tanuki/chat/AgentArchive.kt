@@ -18,6 +18,7 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
             AgentThread(AgentProgram.valueOf(obj.getString("program")), id).apply {
                 loading = false
                 draft = obj.optString("draft")
+                lastUsed = obj.optLong("lastUsed")
                 continuation = obj.optString("sessionId")
                 route = obj.optString("route")
                 activeModel = obj.optString("model")
@@ -35,13 +36,14 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
         val program = thread.program.name
         val history = thread.history.toList()
         val draft = thread.draft
+        val lastUsed = thread.lastUsed
         val session = thread.continuation
         val route = thread.route
         val model = thread.activeModel
         return {
-            val rows = transcript(history, 262144)
+            val rows = transcript(history, 262144, archive = true)
             val value = JSONObject().put("scope", prefix).put("id", id).put("title", name)
-                .put("program", program).put("draft", draft).put("sessionId", session)
+                .put("program", program).put("draft", draft).put("sessionId", session).put("lastUsed", lastUsed)
                 .put("route", route).put("model", model).put("history", rows)
             vault.put(prefix + id, value.toString())
             files.names(prefix).drop(40).forEach(vault::remove)
@@ -50,7 +52,7 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
     fun delete(id: String) = vault.remove(prefix + id)
 
     companion object {
-        fun transcript(history: List<Frame>, budget: Int): JSONArray {
+        fun transcript(history: List<Frame>, budget: Int, archive: Boolean = false): JSONArray {
             var remaining = budget
             val result = ArrayList<JSONObject>()
             for (item in history.asReversed()) {
@@ -62,6 +64,7 @@ internal class AgentArchive(private val files: AgentFiles, private val vault: Se
                     .also { json ->
                         (item["time"] as? Long)?.let { json.put("time", it) }
                         if (item["partial"] == true) json.put("partial", true)
+                        if (archive && item["interrupted"] == true) json.put("interrupted", true)
                     }
             }
             return JSONArray(result.asReversed())

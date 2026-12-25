@@ -849,7 +849,8 @@ enum _SessionFilter {
   final String label;
   bool accepts(Wire row) => switch (this) {
     _SessionFilter.all => true,
-    _SessionFilter.active => row['running'] == true || row['loading'] == true,
+    _SessionFilter.active =>
+      row['running'] == true || row['loading'] == true || _isOpenAgent(row),
     _SessionFilter.attention => row['pending'] == true,
     _SessionFilter.archived => row['archived'] == true,
   };
@@ -928,9 +929,9 @@ class _SessionsState extends State<_Sessions> {
           (s) =>
               _status.accepts(s) &&
               (filter.isEmpty ||
-                  [s['title'], s['cwd'], s['model']].whereType<String>().any(
-                    (value) => value.toLowerCase().contains(filter),
-                  )),
+                  [s['title'], s['cwd'], s['model'], s['draftHint']]
+                      .whereType<String>()
+                      .any((value) => value.toLowerCase().contains(filter))),
         )
         .toList();
     final showFilters =
@@ -1131,6 +1132,7 @@ class _SessionsState extends State<_Sessions> {
                         final item = list[i];
                         final archived = item['archived'] == true;
                         final external = archived || item['external'] == true;
+                        final hint = item['draftHint'] as String?;
                         final detail = [
                           if (item['loading'] == true)
                             '正在启动'
@@ -1141,7 +1143,10 @@ class _SessionsState extends State<_Sessions> {
                           else if (item['pending'] == true)
                             '待授权'
                           else if (item['running'] == true)
-                            '运行中',
+                            '运行中'
+                          else if (_isOpenAgent(item))
+                            '已打开',
+                          if (item['hasDraft'] == true && hint == null) '草稿',
                           if (item['cwd'] != null) item['cwd'],
                           if (item['model'] is String &&
                               (item['model'] as String).isNotEmpty)
@@ -1154,7 +1159,7 @@ class _SessionsState extends State<_Sessions> {
                           selected: item['id'] == chat.id,
                           selectedTileColor: colors.secondaryContainer,
                           title: Text(
-                            item['title'],
+                            hint == null ? item['title'] : '草稿 · $hint',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
