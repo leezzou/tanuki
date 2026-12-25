@@ -58,7 +58,14 @@ class AgentSetupRequest private constructor(
         internal fun launch(context: Context, program: AgentProgram): AgentSetupRequest {
             val source = context.assets.open("cli/bridge.cjs").bufferedReader().use { it.readText() }
             val gateway = context.assets.open("cli/model-gateway.cjs").bufferedReader().use { it.readText() }
-            return AgentSetupRequest(program, "", source, gateway = gateway + "\n")
+            val local = if (program in com.tanuki.agents.DeviceToolPolicy.supported) {
+                val schema = context.assets.open("tools/douya-mcp.mjs").use { it.readBytes() }
+                val broker = context.assets.open("cli/local-tools.cjs").bufferedReader().use { it.readText() }
+                "const douyaToolSource='" + java.util.Base64.getEncoder().encodeToString(schema) + "';\n" + broker
+            } else ""
+            val script = gateway + "\n" + local + "\n"
+            check((script + source).toByteArray().size < 125_000) { "本机桥超过单参数长度限制" }
+            return AgentSetupRequest(program, "", source, gateway = script)
         }
 
         internal fun login(context: Context, program: AgentProgram): AgentSetupRequest {

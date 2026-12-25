@@ -558,7 +558,9 @@ internal class AgentPool(
                             source.authorize(accounts)
                         }
                     }
-                    CliSession(program, pipe, connectionId != null, authorize) { event ->
+                    val tools = if (remote) null else runtime.deviceTools
+                        .forAgent(program) { sameHost() && owner.isActive }
+                    CliSession(program, pipe, connectionId != null, authorize, tools) { event ->
                         withContext(Dispatchers.Main) {
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }

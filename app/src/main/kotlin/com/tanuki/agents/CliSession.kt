@@ -18,11 +18,14 @@ internal class CliSession(
     private val program: AgentProgram, private val pipe: AgentPipe,
     private val remote: Boolean,
     private val authorize: (suspend () -> JSONObject)? = null,
+    private val tools: DeviceTools? = null,
     private val emit: suspend (Map<String, Any?>) -> Unit
 ) : Closeable {
     internal class Failure(message: String) : IllegalStateException(message)
     private val closed = AtomicBoolean()
     private val waiting = AtomicBoolean()
+    private val stopping = AtomicBoolean()
+    @Volatile private var permitted: Set<String> = emptySet()
     private val commands = Mutex()
     @Volatile private var ready = false
 
@@ -37,7 +40,10 @@ internal class CliSession(
         require(text.isNotBlank() && text.length <= 64000)
         check(ready && waiting.compareAndSet(false, true))
         try {
+            stopping.set(false)
+            permitted = if (remote) emptySet() else tools?.names().orEmpty()
             val frame = JSONObject().put("type", "prompt").put("text", text)
+            if (permitted.isNotEmpty()) frame.put("deviceTools", org.json.JSONArray(permitted))
             if (trustWorkspace) frame.put("trustWorkspace", true)
             withContext(Dispatchers.IO) { write(frame) }
         } catch (e: Exception) {
@@ -47,7 +53,10 @@ internal class CliSession(
     }
 
     suspend fun cancel() = commands.withLock {
-        if (waiting.get()) withContext(Dispatchers.IO) { write(JSONObject().put("type", "cancel")) }
+        if (waiting.get()) {
+            stopping.set(true)
+            withContext(Dispatchers.IO) { write(JSONObject().put("type", "cancel")) }
+        }
     }
 
     override fun close() {
@@ -56,7 +65,7 @@ internal class CliSession(
 
     suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
         require((authorize != null) == config.optBoolean("managed"))
-        require(!remote || authorize == null)
+        require(!remote || (authorize == null && tools == null))
         require(!remote || config.keys().asSequence().all { it == "history" || it == "sessionId" })
         val closer = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { close() }
@@ -80,6 +89,7 @@ internal class CliSession(
                 }
                 check(waiting.get())
                 when (kind) {
+                    "device" -> device(frame, authorize == null || authorized)
                     "channel" -> {
                         check(!remote && authorize != null)
                         val request = frame.getString("request")
@@ -103,6 +113,7 @@ internal class CliSession(
                         "name" to frame.optString("name").take(80), "status" to frame.optString("status").take(24)))
                     "error", "done" -> {
                         authorized = false
+                        permitted = emptySet()
                         waiting.set(false)
                         val reason = frame.optString("reason")
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
@@ -134,6 +145,33 @@ internal class CliSession(
             closer.cancel()
         }
     }
+    /** 回包只交还原请求，不进入聊天、历史、诊断或模型渠道。截图分段转交，允许取消打断。 */
+    private suspend fun device(frame: JSONObject, authorized: Boolean) {
+        check(!remote && tools != null)
+        val request = frame.getString("request")
+        require(request.matches(Regex("[a-f0-9-]{36}")))
+        val name = frame.getString("tool")
+        val method = frame.getString("method")
+        val params = frame.getJSONObject("params")
+        val job = currentCoroutineContext().job
+        fun alive() = job.isActive && !closed.get() && waiting.get() && !stopping.get() &&
+            name in permitted && name in tools.names()
+        fun response() = JSONObject().put("type", "deviceResult").put("request", request)
+        fun reject() = write(response().put("denied", true))
+        if (!authorized || params.toString().toByteArray().size > 65536 || !alive()) return reject()
+        val result = tools.invoke(name, method, params, ::alive)
+        val bytes = result.toString().toByteArray()
+        if (bytes.size > 12 * 1024 * 1024) return reject()
+        var start = 0
+        while (start < bytes.size) {
+            if (!alive()) return reject()
+            val end = minOf(bytes.size, start + 49152)
+            val data = java.util.Base64.getEncoder().encodeToString(bytes.copyOfRange(start, end))
+            write(response().put("chunk", data).put("last", end == bytes.size))
+            start = end
+        }
+    }
+
     private fun InputStream.readLineBounded(limit: Int): String {
         val out = ByteArrayOutputStream()
         while (true) {

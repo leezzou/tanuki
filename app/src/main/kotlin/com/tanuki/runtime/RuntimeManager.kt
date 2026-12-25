@@ -98,6 +98,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     @Volatile private var cookieIsolationFailed = false
     val fileTransfers = FileTransfers { android.os.SystemClock.elapsedRealtime() }
     val phoneFiles = com.tanuki.storage.PhoneFileService(context, paths, fileTransfers)
+    internal val deviceTools by lazy { com.tanuki.agents.DeviceToolRegistry(this) }
     val mutation = Mutex()
     private val localAgents = LocalAgentLeases(mutation, scope) {
         event("本机 Agent 正在退出，进程停止前暂缓修改环境")

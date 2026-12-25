@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 class CliSessionTest {
     private class Harness(
         remote: Boolean, program: AgentProgram = AgentProgram.CODEX,
+        tools: DeviceTools? = null,
         authorize: (suspend () -> JSONObject)? = null
     ) : AgentPipe {
         val client = Channel<JSONObject>(Channel.UNLIMITED)
@@ -31,7 +32,7 @@ class CliSessionTest {
                 reset()
             }
         }
-        val cli = CliSession(program, this, remote, authorize) { events.trySend(it) }
+        val cli = CliSession(program, this, remote, authorize, tools) { events.trySend(it) }
         fun send(frame: String) {
             writer.write((frame + "\n").toByteArray())
             writer.flush()
@@ -167,5 +168,126 @@ class CliSessionTest {
             assertTrue(failure is CliSession.Failure)
             assertFalse(failure!!.message!!.contains("secret"))
         }
+    }
+
+    @Test fun methodsAreScopedAndReadDoesNotImplyControl() {
+        val policy = DeviceToolPolicy
+        assertEquals(emptySet<String>(), policy.offered("off", "off", "off"))
+        assertEquals(setOf("status", "browser_view"), policy.offered("view", "off", "off"))
+        assertEquals(setOf("shared_files", "android_screen", "android_click"), policy.offered("off", "view", "confirm"))
+        for (method in listOf("tabs", "snapshot", "screenshot")) assertTrue(policy.accepts("browser_view",method))
+        for (method in listOf("click", "type", "select_tab", "navigate", "zoom", "find")) {
+            assertTrue(policy.accepts("browser_action",method))
+            assertFalse(policy.accepts("browser_view",method))
+        }
+        for (name in policy.offered("control","view","confirm")) {
+            for (method in listOf("request_control", "delete", "write_begin", "write_commit", "android_shell", "eval"))
+                assertFalse(policy.accepts(name,method))
+        }
+        assertFalse(policy.accepts("android_screen","tap"))
+        assertFalse(policy.accepts("shared_files","screenshot"))
+        assertTrue(policy.accepts("shared_files","read"))
+        assertFalse(policy.accepts("status","tabs"))
+        assertFalse(policy.accepts("browser_action","status"))
+        assertEquals(emptySet<String>(),policy.offered("control ","write","true"))
+    }
+
+    private class LocalTools : DeviceTools {
+        @Volatile var enabled = true
+        var calls = 0
+        var receive: suspend (active: () -> Boolean) -> JSONObject = {
+            JSONObject().put("text","片".repeat(70000))
+        }
+        override fun names() = if (enabled) setOf("browser_view") else emptySet()
+        override suspend fun invoke(name: String, method: String, params: JSONObject, active: () -> Boolean): JSONObject {
+            calls++
+            return receive(active)
+        }
+    }
+
+    private val toolRequest = """{"type":"device","tool":"browser_view","method":"snapshot","request":"11111111-1111-1111-1111-111111111111","params":{}}"""
+
+    @Test fun scopedToolReturnsOnlyToOriginAndCannotRegrantUntilNextTurn() = runBlocking {
+        withTimeout(5000) {
+            val tools = LocalTools()
+            val h = Harness(false, tools = tools)
+            val reader = launch(Dispatchers.IO) { runCatching { h.cli.run() } }
+            try {
+                assertFalse(h.client.receive().has("deviceTools"))
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                h.cli.prompt("查看网页")
+                assertEquals("browser_view", h.client.receive().getJSONArray("deviceTools").getString(0))
+                h.send(toolRequest.replace("browser_view","browser_action"))
+                assertTrue(h.client.receive().getBoolean("denied"))
+                h.send(toolRequest.replace("\"params\":{}", "\"params\":{\"x\":\"" + "a".repeat(65536) + "\"}"))
+                assertTrue(h.client.receive().getBoolean("denied"))
+                assertEquals(0, tools.calls)
+                h.send(toolRequest)
+                val content = ByteArrayOutputStream()
+                var pieces = 0
+                do {
+                    val part = h.client.receive()
+                    assertEquals("deviceResult",part.getString("type"))
+                    assertEquals("11111111-1111-1111-1111-111111111111",part.getString("request"))
+                    assertTrue(part.getString("chunk").length<=65536)
+                    content.write(java.util.Base64.getDecoder().decode(part.getString("chunk")))
+                    pieces++
+                } while (!part.getBoolean("last"))
+                assertEquals(5,pieces)
+                assertEquals("片".repeat(70000),JSONObject(content.toString("UTF-8")).getString("text"))
+                assertTrue(h.events.tryReceive().isFailure)
+                tools.enabled = false
+                h.send(toolRequest)
+                assertTrue(h.client.receive().getBoolean("denied"))
+                h.send("""{"type":"done"}""")
+                assertEquals("done",h.events.receive()["type"])
+                h.cli.prompt("再试")
+                assertFalse(h.client.receive().has("deviceTools"))
+                tools.enabled = true
+                h.send(toolRequest)
+                assertTrue(h.client.receive().getBoolean("denied"))
+                assertEquals(1,tools.calls)
+            } finally { h.cli.close(); reader.cancelAndJoin() }
+        }
+    }
+
+    @Test fun cancellationPreventsReturningAnOutstandingPage() = runBlocking {
+        withTimeout(5000) {
+            val started = CompletableDeferred<Unit>()
+            val tools = LocalTools().apply {
+                receive = { active ->
+                    started.complete(Unit)
+                    while (active()) delay(5)
+                    JSONObject().put("text","只在已授权时可见")
+                }
+            }
+            val h = Harness(false, tools = tools)
+            val reader = launch(Dispatchers.IO) { runCatching { h.cli.run() } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                h.cli.prompt("测试")
+                h.client.receive()
+                h.send(toolRequest)
+                started.await()
+                h.cli.cancel()
+                val replies = listOf(h.client.receive(),h.client.receive())
+                assertTrue(replies.any { it.optString("type") == "cancel" })
+                assertTrue(replies.any { it.optBoolean("denied") })
+                assertFalse(replies.any { it.has("chunk") })
+                assertTrue(h.events.tryReceive().isFailure)
+            } finally { h.cli.close(); reader.cancelAndJoin() }
+        }
+    }
+
+    @Test fun remoteCannotAttachLocalTools() = runBlocking {
+        val h = Harness(true, tools = LocalTools())
+        try {
+            val error = runCatching { h.cli.run() }.exceptionOrNull()
+            assertTrue(error is IllegalArgumentException)
+            assertTrue(h.client.tryReceive().isFailure)
+        } finally { h.cli.close() }
     }
 }

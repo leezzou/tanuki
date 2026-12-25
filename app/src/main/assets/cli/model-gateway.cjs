@@ -39,6 +39,48 @@ const managedGateway = (() => {
     });
   }
   const plain = parts=>parts.map(b=>{ensure(b.type==='text');return b.text;}).join('\n');
+  // Codex 的 Responses 协议把 MCP 工具按命名空间分组。其他协议只接受扁平名称。
+  // 只在当前请求内建立双向映射，同名、超长、非法字符和历史引用不靠分割字符串猜测。
+  function responseCatalog(body) {
+    const names=new Map(), aliases=new Map(), entries=[];
+    const key=(ns,name)=>JSON.stringify([ns,name]);
+    function add(ns, name, definition) {
+      clean(name);
+      ensure(name.length>0 && name.length<=1024 && ns.length<=1024);
+      const pair=key(ns,name);
+      if(aliases.has(pair)) {
+        ensure(!definition);
+        return;
+      }
+      let alias=ns?ns+'__'+name:name;
+      if(names.has(alias)||!/^[A-Za-z0-9_-]{1,64}$/.test(alias)){
+        const suffix=require('node:crypto').createHash('sha256').update(pair).digest('hex').slice(0,24);
+        alias='dy_'+suffix+'_'+name.replace(/[^A-Za-z0-9_-]/g,'_').slice(-36);
+      }
+      ensure(!names.has(alias));
+      aliases.set(pair,alias);
+      if(definition) {
+        ensure(entries.length<1024);
+        const schema=definition.type==='custom'?{type:'object',properties:{input:{type:'string'}},required:['input']}:definition.parameters;
+        entries.push(tool(alias,definition.description,schema));
+      }
+      names.set(alias,{name,namespace:ns||undefined,custom:definition?.type==='custom',listed:!!definition});
+    }
+    const all=array(body.tools);
+    for(const t of all) if(t.type==='function'||t.type==='custom')add('',t.name,t);
+    for(const group of all)if(group.type==='namespace') {
+      const ns=clean(group.name);
+      ensure(ns && Array.isArray(group.tools));
+      for(const t of group.tools) {
+        ensure(t.type==='function'||t.type==='custom');
+        add(ns,t.name,t);
+      }
+    }
+    for (const item of array(body.input)) if(item.type==='function_call'||item.type==='custom_tool_call')
+      add(item.namespace==null?'':clean(item.namespace),item.name);
+    return {entries,names,alias:item=>aliases.get(key(item.namespace??'',item.name))};
+  }
+
   function requestOf(protocol,body,model) {
     const messages=[], tools=[], system=[];
     const add = (role,content,extra={})=>{
@@ -61,22 +103,20 @@ const managedGateway = (() => {
       }
       for (const c of array(body.tools)) if (c.type==='function') tools.push(tool(c.function.name,c.function.description,c.function.parameters));
     } else if (protocol==='responses') {
+      const catalog=responseCatalog(body);
+      tools.push(...catalog.entries);
       if (body.instructions) system.push(clean(body.instructions));
       if (typeof body.input==='string') add('user',[txt(body.input)]);
       for (const m of array(body.input)) {
         if (m.type==='reasoning') continue;
         if (m.type==='function_call' || m.type==='custom_tool_call') {
-          const b=call(m.call_id,m.name,m.type==='function_call'?m.arguments:{input:m.input});
+          const b=call(m.call_id,catalog.alias(m),m.type==='function_call'?m.arguments:{input:m.input});
           if (messages.at(-1)?.role==='assistant') messages.at(-1).content.push(b);
           else add('assistant',[b]);
         } else if (m.type==='function_call_output' || m.type==='custom_tool_call_output') {
           result(m.call_id,Array.isArray(m.output)?blocks(m.output):[txt(serialize(m.output))]);
         } else if (m.role) add(m.role,blocks(m.content));
         else throw Error('unsupported_input');
-      }
-      for (const c of array(body.tools)) {
-        if (c.type==='function') tools.push(tool(c.name,c.description,c.parameters));
-        if (c.type==='custom') tools.push(tool(c.name,c.description,{type:'object',properties:{input:{type:'string'}},required:['input']}));
       }
     } else if (protocol==='messages') {
       if (body.system) system.push(plain(blocks(body.system)));
@@ -519,11 +559,13 @@ const managedGateway = (() => {
           items.push(item);
           await emit({output_index:index++,item},'response.output_item.done');
         }
-        const custom=new Set(array(body.tools).filter(c=>c.type==='custom').map(c=>c.name));
+        const catalog=responseCatalog(body);
         for (const c of calls) {
-          const isCustom=custom.has(c.name);
+          const entry=catalog.names.get(c.name);
+          ensure(entry?.listed);
+          const isCustom=entry.custom;
           const type=isCustom?'custom_tool_call':'function_call', field=isCustom?'input':'arguments';
-          const item={id:id(isCustom?'ctc':'fc'),type,name:c.name,call_id:c.id,status:'in_progress',[field]:''};
+          const item={id:id(isCustom?'ctc':'fc'),type,name:entry.name,namespace:entry.namespace,call_id:c.id,status:'in_progress',[field]:''};
           const ref={output_index:index,item_id:item.id};
           await emit({output_index:index,item},'response.output_item.added');
           const value=isCustom?clean(argumentsFor(c).input):c.arguments || '{}';

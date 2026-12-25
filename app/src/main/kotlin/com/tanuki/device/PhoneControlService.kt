@@ -17,7 +17,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.tanuki.TanukiApp
 import com.tanuki.runtime.RecoveryMode
-import com.tanuki.runtime.ServiceState
+import com.tanuki.runtime.usingPhone
+import com.tanuki.runtime.operationActive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -53,7 +55,9 @@ class PhoneControlService : AccessibilityService() {
         val start = SystemClock.elapsedRealtime()
         lateinit var socket: PhoneControlSocket
         @Volatile var entered = false
+        val requests = Mutex()
         @Volatile var last: Screen? = null
+        @Volatile var reader: String? = null
     }
     private data class Item(val path: String, val label: String, val type: String, val bounds: Rect,
                             val viewId: String?, val enabled: Boolean, val clickable: Boolean)
@@ -90,8 +94,7 @@ class PhoneControlService : AccessibilityService() {
         if (grant !== g || !unlocked() || SystemClock.elapsedRealtime() - g.start !in 0 until PhoneControlPolicy.GRANT_MS) return false
         if (g.shell) return true
         val state = runtime.state.value
-        return state.service == ServiceState.RUNNING && !state.remote.connected &&
-            state.recovery.mode == RecoveryMode.NORMAL && g.run != null && runtime.phoneFiles.currentRunId() == g.run
+        return state.remote.usingPhone && state.recovery.mode == RecoveryMode.NORMAL && !state.operationActive
     }
 
     internal fun isActive() = grant != null
@@ -101,15 +104,22 @@ class PhoneControlService : AccessibilityService() {
         require(PhoneControlPolicy.targetAllowed(pkg, label, packageName))
         stopControl()
         val g = Grant(pkg, label, runtime.phoneFiles.currentRunId(), shell)
-        g.socket = PhoneControlSocket(shell) { ref -> perform(g, ref) }
+        g.socket = PhoneControlSocket(shell) { ref ->
+            handle(g, ref, if (shell) "设备 shell" else "本机命令行") {
+                shell || (g.run != null && runtime.phoneFiles.currentRunId() == g.run)
+            }
+        }
         grant = g
         try {
             check(valid(g))
             showBar(g, null)
             withContext(Dispatchers.IO) {
-                if (!shell) PhoneControlAssets.publish(this@PhoneControlService, runtime.paths, g.socket.address)
+                // 手机协助本身不启动任何 Agent。旧命令行入口仅附加到已经存在的本机运行实例。
+                val legacy = !shell && g.run != null && runCatching {
+                    PhoneControlAssets.publish(this@PhoneControlService, runtime.paths, g.socket.address)
+                }.isSuccess
                 check(valid(g))
-                g.socket.start()
+                if (shell || legacy) g.socket.start()
             }
             check(valid(g))
             monitor = scope.launch {
@@ -194,8 +204,27 @@ class PhoneControlService : AccessibilityService() {
         }
     }
 
-    private suspend fun perform(g: Grant, ref: String?): JSONObject {
-        check(valid(g))
+    /** 原生工具不能复用 shell 授权。确认框显示请求方，点击引用只能由同一请求方消费。 */
+    internal suspend fun requestFromAgent(
+        agent: com.tanuki.runtime.AgentProgram, reference: String?, active: () -> Boolean
+    ): JSONObject {
+        val current = checkNotNull(grant)
+        check(!current.shell && (reference == null || reference.matches(Regex("[a-f0-9]{16}"))))
+        return handle(current, reference, agent.title, active)
+    }
+
+    private suspend fun handle(g: Grant, ref: String?, source: String, active: () -> Boolean): JSONObject {
+        check(g.requests.tryLock())
+        try {
+            check(valid(g) && active() && (ref == null || source == g.reader))
+            return perform(g, ref, source, active)
+        } finally {
+            g.requests.unlock()
+        }
+    }
+
+    private suspend fun perform(g: Grant, ref: String?, source: String, active: () -> Boolean): JSONObject {
+        check(valid(g) && active())
         val last = g.last
         g.last = null
         val index = if (ref != null) requireNotNull(last?.refs?.get(ref)) else null
@@ -204,9 +233,9 @@ class PhoneControlService : AccessibilityService() {
             check(last != null && last.matches(before) && before.timestamp - last.timestamp in 0..PhoneControlPolicy.SCREEN_MS)
         }
         val question = if (index == null) "允许读取当前可见文字？" else "允许点击「${before.items[index].label}」？"
-        check(confirm(g, question))
+        check(active() && confirm(g, "$source · $question") && active())
         val now = capture(g)
-        check(valid(g) && before.matches(now.screen))
+        check(valid(g) && active() && before.matches(now.screen))
         if (index == null) {
             val array = JSONArray()
             val refs = mutableMapOf<String, Int>()
@@ -221,19 +250,21 @@ class PhoneControlService : AccessibilityService() {
                     array.put(row)
                 }
             }
+            g.reader = source
             g.last = now.screen.copy(refs = refs)
-            withContext(Dispatchers.Main.immediate) { check(valid(g) && bar?.isShown == true) }
+            withContext(Dispatchers.Main.immediate) { check(valid(g) && active() && bar?.isShown == true) }
             return JSONObject().put("nodes", array)
         }
         val target = now.nodes[index]
         check(before.items[index].clickable)
         return withContext(Dispatchers.Main.immediate) {
-            check(valid(g) && bar?.isShown == true && target.refresh())
+            check(valid(g) && active() && bar?.isShown == true && target.refresh())
             check(rootInActiveWindow?.windowId == before.window && target.packageName == g.pkg &&
                 target.isVisibleToUser && target.isEnabled && target.isClickable && !target.isPassword && !target.isEditable)
             val item = before.items[index]
             check(label(target) == item.label && target.viewIdResourceName == item.viewId &&
                 Rect().apply { target.getBoundsInScreen(this) } == item.bounds)
+            check(active() && valid(g))
             JSONObject().put("accepted", target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         }
     }

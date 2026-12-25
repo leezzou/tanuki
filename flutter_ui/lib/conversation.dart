@@ -14,6 +14,38 @@ class _ConversationState extends State<Conversation> {
   bool _away = false;
   int _attempt = 0;
   int _revision = -1;
+  List<Wire>? _toolSource;
+  List<Wire> _grouped = const [];
+
+  // 外部 CLI 为每次调用独立更新一行。相邻步骤只合并显示，原始序号仍用于恢复、分支和重试。
+  List<Wire> _displayHistory() {
+    final source = chat.history;
+    if (!chat.has('cli') || source.length < 2) return source;
+    if (identical(_toolSource, source)) return _grouped;
+    final result = <Wire>[];
+    List<Wire>? group;
+    for (final row in source) {
+      final steps = row['steps'];
+      if (steps is! List ||
+          steps.length != 1 ||
+          row['text'] != null ||
+          row['user'] == true ||
+          row.containsKey('receipts')) {
+        group = null;
+        result.add(row);
+        continue;
+      }
+      if (group == null || group.length >= 60) {
+        group = records(steps).toList(growable: true);
+        result.add({...row, 'steps': group});
+      } else {
+        group.addAll(records(steps));
+      }
+    }
+    _toolSource = source;
+    return _grouped = result;
+  }
+
   final _indices = <Key, int>{};
   final _rendered = <int, Widget>{};
 
@@ -308,9 +340,8 @@ class _ConversationState extends State<Conversation> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final preview = chat.preview;
-    final rows = preview == null
-        ? chat.history
-        : <Wire>[...chat.history, preview];
+    final history = _displayHistory();
+    final rows = preview == null ? history : <Wire>[...history, preview];
     final inline = _inlineRequest(chat);
     final anchor = rows.isEmpty ? null : _key(rows.last);
     final anchorSeq = rows.lastOrNull?['seq'] as int? ?? -1;

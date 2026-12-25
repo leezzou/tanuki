@@ -137,11 +137,13 @@ class PhoneControlActivity : Activity() {
                             2 -> "rish -c '$base screen'"
                             else -> "node /opt/tanuki-phone/phone-control.mjs screen"
                         }
-                        details.text = "请先打开目标应用，再发起读取。\n\n$command\n\n点击时把 screen 换成 click 和本次返回的节点 id。授权结束后命令失效。" +
+                        details.text = if (mode == 0) {
+                            "先在「设置 → Agent 工具权限」启用手机协助，再打开目标应用。每次请求都会显示助手名称，请逐次确认。"
+                        } else "请先打开目标应用，再发起读取。\n\n$command\n\n点击时把 screen 换成 click 和本次返回的节点 id。授权结束后命令失效。" +
                             if (mode != 0) "\n只接收设备 shell 身份。需自行启用 ADB 或配置 Shizuku 的 rish，应用不会自动提权。" else ""
                     } catch (_: Exception) {
                         update()
-                        status.text = if (mode == 0) "未授权。请确认本机助手在正常模式运行，再重试。" else "当前系统无法启动协助。"
+                        status.text = if (mode == 0) "未授权。请切回这台手机，并确认未在安装或修复环境。" else "当前系统无法启动协助。"
                     }
                 }
             }.show()

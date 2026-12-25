@@ -66,7 +66,7 @@ class IndependentAccountDeviceTest {
     @Test fun externalCliUsingIndependentAccount(): Unit = runBlocking(Dispatchers.IO) {
         isolated()
         val program = AgentProgram.valueOf(requireNotNull(args.getString("program")))
-        require(program == AgentProgram.CODEX || program == AgentProgram.CLAUDE)
+        require(program in setOf(AgentProgram.CODEX, AgentProgram.CLAUDE, AgentProgram.OPENCODE))
         val tools = args.getString("toolTurn") == "yes"
         val vault = object : SecretVault {
             private val rows = mutableMapOf<String,String>()
@@ -74,6 +74,8 @@ class IndependentAccountDeviceTest {
             override fun put(name: String, value: String) { rows[name] = value }
             override fun remove(name: String) { rows.remove(name) }
         }
+        val browser = args.getString("browserTurn") == "yes"
+        require(!tools || !browser)
         val api = Inference(tools)
         val service = PlanBroker(vault, OpenAiPlanApi, deepSeekApi = api)
         val profiles = AccountProfiles(vault)
@@ -83,6 +85,8 @@ class IndependentAccountDeviceTest {
                 putString("timing","$name=${android.os.SystemClock.elapsedRealtime()-start}ms")
             })
         }
+        val scenario = if (browser) BrowserToolScenario(runtime, program, ::stage) else null
+        api.scenario = scenario
         try {
             val id = service.deepSeek.connect("fixture-deepseek")
             val row = profiles.launchOptions().single()
@@ -104,11 +108,12 @@ class IndependentAccountDeviceTest {
                     cli = CliSession(program, pipe, false, {
                         stage("authorization")
                         link.authorize(profiles)
-                    }) { event ->
+                    }, scenario?.tools) { event ->
                         when (event["type"]) {
                             "ready" -> {
                                 stage("ready")
-                                cli.prompt(if (tools) "Plan a one-line test and reply DOUYA_OK. Do not edit any files."
+                                cli.prompt(if (browser) "Test the local page using Douya browser tools and then reply DOUYA_OK."
+                                    else if (tools) "Plan a one-line test and reply DOUYA_OK. Do not edit any files."
                                     else "Reply DOUYA_OK only.")
                             }
                             "session", "authorized", "tool" -> stage(event["type"].toString())
@@ -128,7 +133,7 @@ class IndependentAccountDeviceTest {
                         val completed = done.receive()
                         assertTrue("CLI 失败，上游请求次数 ${api.calls.get()}", completed)
                         assertTrue("没有收到合成回复", "DOUYA_OK" in output)
-                        assertEquals(if (tools) 2 else 1, api.calls.get())
+                        assertEquals(if (browser) 6 else if (tools) 2 else 1, api.calls.get())
                         stage("completed")
                         if (program == AgentProgram.CODEX && tools) {
                             output = ""
@@ -149,10 +154,12 @@ class IndependentAccountDeviceTest {
         } finally {
             PlanPort.attach(runtime,app.planAccounts.broker)
             ChannelHost.refreshPlans()
+            scenario?.close()
         }
     }
 
     private class Inference(private val tools: Boolean) : DeepSeekApi {
+        @Volatile var scenario: BrowserToolScenario? = null
         val calls = AtomicInteger()
         private var listModels = false
         val model = "deepseek-test-code"
@@ -171,7 +178,8 @@ class IndependentAccountDeviceTest {
             val input = JSONObject(text)
             check(token == "fixture-deepseek" && token !in text)
             check(input.getString("model") == model && input.getBoolean("stream"))
-            val invoke = tools && turn == 1
+            val web = scenario?.next(turn, input)
+            val invoke = web != null || (tools && turn == 1)
             if (tools && turn == 2) {
                 val blocks = input.getJSONArray("messages").objects().flatMap {
                     it.optJSONArray("content")?.objects().orEmpty()
@@ -184,7 +192,7 @@ class IndependentAccountDeviceTest {
                 output.write("event: $type\ndata: $record\n\n".toByteArray())
                 output.flush()
             }
-            val tool = if (invoke) {
+            val tool = web?.first ?: if (invoke) {
                 val methods = input.getJSONArray("tools").objects().map { it.getString("name") }
                 listOf("list_agent_models","update_plan","TodoWrite").first { it in methods }
             } else ""
@@ -193,8 +201,8 @@ class IndependentAccountDeviceTest {
             event("message_start","""{"message":{"type":"message","role":"assistant","id":"msg_$turn",
                 "model":"$model","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}""")
             if (invoke) {
-                event("content_block_start","""{"index":0,"content_block":{"type":"tool_use","id":"call_plan_1","name":"$tool","input":{}}}""")
-                val args = when (tool) {
+                event("content_block_start","""{"index":0,"content_block":{"type":"tool_use","id":"call_plan_$turn","name":"$tool","input":{}}}""")
+                val args = web?.second ?: when (tool) {
                     "list_agent_models" -> "{}"
                     "update_plan" -> """{"plan":[{"step":"Check the output","status":"completed"}]}"""
                     else -> """{"todos":[{"content":"Check the output","activeForm":"Checking","status":"completed"}]}"""

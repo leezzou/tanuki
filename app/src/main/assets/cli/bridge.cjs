@@ -490,10 +490,11 @@ function stop(turn) {
 }
 
 function secrets(turn) {
-  return [config.apiKey,turn.token,turn.secret].filter(Boolean);
+  return [config.apiKey,turn.token,turn.secret,turn.device?.secret].filter(Boolean);
 }
 
 function cleanup(turn) {
+  if (turn.device) douyaToolHost.close(turn.device);
   if(turn.access) for(const done of turn.access.values()) done(null);
   if (turn.server) {
     turn.server.close();
@@ -598,7 +599,7 @@ function authorize(turn) {
   });
 }
 
-function prompt(text,approve) {
+function prompt(text,approve,tools) {
   const pending = trustRequest;
   trustRequest = undefined;
   const workspace = program === 'GEMINI' ? workspaceIdentity()?.id : undefined;
@@ -610,10 +611,16 @@ function prompt(text,approve) {
   check(typeof text === 'string' && text.trim() && text.length <= 65536 && !text.includes('\0'));
   const request = invocation(text);
   const turn = active = {text,workspace,id:request.id,buffer:'',answer:'',pending:''};
-  if (!config.managed && (!config.baseUrl || (program !== 'PI' && program !== 'OPENCODE'))) return launch(turn,request);
+  if (tools?.length && typeof douyaToolHost !== 'undefined') {
+    turn.device = douyaToolHost.create(program,tools,send,()=>active===turn && !turn.stopping && !turn.cancelled);
+  }
+  const proxy = config.managed || (config.baseUrl && (program === 'PI' || program === 'OPENCODE'));
+  if (!proxy && !turn.device) return launch(turn,request);
   turn.token = randomUUID();
   turn.access = new Map();
   const server = turn.server = http.createServer({maxHeaderSize:32768},(req,res)=>{
+    if (req.url==='/tools' && turn.device) return void douyaToolHost.handle(turn.device,req,res);
+    if (!proxy) { res.writeHead(404); return res.end(); }
     if (config.managed) {
       managedGateway.handle({req,res,token:turn.token,model:config.model,authorize:()=>authorize(turn),
         live:()=>active===turn && !turn.stopping,onDenied:()=>{turn.denied=true;}});
@@ -643,7 +650,9 @@ function launch(turn,{args,input}) {
       args.splice(1,0,'-c','model_provider="douya"','-c',
         'model_providers.douya={name="Douya",wire_api="responses",env_key="DOUYA_GATEWAY_KEY",base_url='+endpoint+'}');
     }
-    child = spawn(binary,args,{env:environment(config,turn),stdio:['pipe','pipe','ignore'],detached:true});
+    const env=environment(config,turn);
+    if (turn.device) douyaToolHost.configure(turn,program,args,env);
+    child = spawn(binary,args,{env,stdio:['pipe','pipe','ignore'],detached:true});
   } catch { return finish(turn,1); }
   turn.child = child;
   child.once('error',() => { turn.failed = true; });
@@ -671,6 +680,10 @@ function handle(line) {
       check(frame.type === 'init');
       return init(frame);
     }
+    if (frame.type==='deviceResult' && typeof douyaToolHost !== 'undefined') {
+      douyaToolHost.deliver(active?.device,frame);
+      return;
+    }
     if (config.managed && frame.type==='access') {
       active?.access?.get(frame.request)?.(frame.route);
       return;
@@ -683,7 +696,7 @@ function handle(line) {
       return;
     }
     check(frame.type === 'prompt' && !active);
-    prompt(frame.text,frame.trustWorkspace);
+    prompt(frame.text,frame.trustWorkspace,frame.deviceTools);
   } catch {
     if (config) error('无法执行此请求，请检查消息与会话状态');
     else {

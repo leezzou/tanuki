@@ -1,5 +1,24 @@
 # 测试现状
 
+## 2026-12-25 · 豆芽 0.1.43 · 本机助手工具与浏览器
+
+- 以 93faa15fc03c53dfa4ebd145037568ed5f696a23 为基线。候选 Debug APK 为 com.tanuki.modern.rewrite.workspacecheck，SHA-256 为 75f78444d9ca53235a87a5c59e2a5386cc7e89556e165b3384cdae876ea8cb7a。以下设备测试均使用 Android 14 ARM64 模拟器 Pixel_7_API_34_arm64，不代表零售真机或正式签名验收。
+- Flutter 格式和分析通过，测试 271 项。JVM 1811 项，失败、错误和跳过均为 0。Lint 0 错误、122 警告、2 提示。Node 自动测试 124 项、Python 回归 235 项、客体 PTY 4 项，DSH 依赖检查 737 条和 3 个拒绝用例。Debug、AndroidTest、开发签名 Release 编译及 APK 内容校验通过。
+- emulator-5584 使用独立测试数据，不含 DSH。Claude Code 2.1.358、Codex 0.180.0、OpenCode 1.19.6 均通过 `IndependentAccountDeviceTest` 浏览器场景。每个程序用合成 DeepSeek API 实现完成六轮模型请求，真实启动官方 CLI、新标签与快照、点击 DOM 按钮、撤销操作权后拒绝导航、继续查看普通页面、关闭连接。用时依次 7.18、12.774、8.736 秒（含清理）。没有借用模型供应商登录。该设备的 WebView 113 不支持独立资料，验证拒绝后只在受控模拟器切换到已有的 Chromium WebView 159 复测。
+- 应用内另以本机测试渠道读取两个模型并分配给三款助手。Claude 从聊天打开真实测试网页并点击按钮，浏览器标题、按钮回调、页面标记与模型回传一致。覆盖候选 APK 后能找回渠道、模型、之前的文字和草稿。再次发消息，新一轮四次调用合为一张可展开的卡片，关闭重开尚不保留这些步骤。Codex「仅查看」与 Claude「可操作」独立，选项高度一致。合成服务仅在本机使用，结束后已撤掉端口。
+- 无 DSH 的工具、Codex 对话和工具往返、Claude 对话 4 项及运行环境权限降级、进程互斥、终端和命令基准 4 项通过。emulator-5582 保留原测试环境，更新与生命周期 2 项，三种运行模式各 2 项 DSH 测试及 7 款官方 CLI 方案协议共 13 项，核心设备回归 21 项。7 款 CLI 分别通过 2 组本地测试网关对话，共 14 项。该组使用用户许可的本地模型端点，不代表供应商实际账户验证。
+- 再测最小 chroot 夹具（内核位 8179）。普通 UID 能进入 /workspaces，Claude 能报告版本，但执行对话时在发送模型请求前报告工作目录不存在。/proc/self/fd、cwd 和 exe 均不可用。未将宿主 /proc 作为修复。未验收真实 Root、完整 Android 容器、手机协助实机操作、其他助手的本机工具、长时间后台与真实耗电。
+
+下表为同一 5584 环境的观测值。命令负载含 Shell、小文件、Git 和本地 npm，分别取三次中位数，单位毫秒。PTY 的 1 MiB 为读取时间，首开和输出各一次，交互为该次往返样本。Direct 的交互终端回退到 PRoot。测试与另一台模拟器和构建共用宿主机，仅用于本次比较。
+
+| 方式 | 总耗时 | Shell | 文件 | Git | npm | PTY 首开 | 往返中位 / P95 | 1 MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tawcroot | 647 | 4.2 | 9.5 | 29.4 | 492.6 | 47 | 2.229 / 3.382 | 447 |
+| Direct | 5785 | 73.7 | 43.1 | 657.3 | 4763.9 | 412 | 3.898 / 7.748 | 412 |
+| PRoot | 4738 | 17.9 | 200.1 | 419.2 | 3260.4 | 492 | 2.864 / 13.581 | 196 |
+
+开发签名预发布 com.tanuki.modern.workspacecheck，0.1.43 / 48，minSdk 26、targetSdk 28，ARM64。29010297 字节，SHA-256 为 1bab6a3715f53b124020931b8fa649b2c56449589dea3c9f587f80d2fbed453d。签名证书 SHA-256 为 371dc301e7bb4d5cb2840510855f191eeb2f1ce4d058618361419409654cd84f。发布后回下载与覆盖结果见 [GitHub 预发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.43)。
+
 ## 2026-12-25 · 豆芽 0.1.42 · 受控 Root 与运行环境
 
 - 代码起点 main 11be0e46ef342e6885c962d4f5d7cbcbfdea7157。Flutter 3.50.4 静态检查无问题、267 项通过。Gradle assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest、lintModernDebug、assembleModernRelease 通过。JVM 1,807 项，无跳过。lint 0 错误、124 警告、2 提示。Node 120 项、Python 235 项、独立 PTY 4 项、官方依赖锁 737 项与三组拒绝回归通过。
@@ -120,7 +139,7 @@ Root 真机首次安装、Root 管理器弹窗与撤权、独立 cgroup 分配�
 
 ## 豆芽 0.1.38 启动时恢复 Agent 与关闭后找回对话（2026-12-25）
 
-基线 main ea96f3aded7cf5d849261f84092e548a85b561a9，见[本次交接](handoffs/20261225-1120-resume-agents.md)。测试数据均为合成内容。
+基线 main ea96f3aded7cf5d849261f84092e548a85b561a9，见[开发历史](DEVELOPMENT-HISTORY.md)。测试数据均为合成内容。
 
 ### 复现与对照
 

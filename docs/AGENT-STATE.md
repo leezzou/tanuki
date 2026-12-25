@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.42 特权运行环境](handoffs/20261225-1740-root-runtime.md)。起点为合并 0.1.41 的 11be0e46ef342e6885c962d4f5d7cbcbfdea7157。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 47，targetSdk 28。
+当前交接为 [0.1.43 助手工具](handoffs/20261225-1831-agent-tools.md)。起点为合并 0.1.42 的 93faa15fc03c53dfa4ebd145037568ed5f696a23。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，versionCode 48，targetSdk 28。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
-| 2026-12-25 | [特权运行环境](handoffs/20261225-1740-root-runtime.md) | 内置容器和兼容 chroot，真机 Root 未验收。后续解耦浏览器、工具、MCP 和技能。 |
+| 2026-12-25 | [助手工具](handoffs/20261225-1831-agent-tools.md) | 本机三款助手接入浏览器，独立的共享文件与手机协助权限。继续接入其他助手、MCP、项目与技能。 |
+| 2026-12-25 | [特权运行环境](handoffs/20261225-1740-root-runtime.md) | 内置容器和兼容 chroot，真机 Root 未验收。 |
 | 2026-12-25 | [运行环境与本机终端](handoffs/20261225-1640-runtime-backend.md) | 统一进程与操作接口，非 Root 三种运行方式实测选择，终端不依赖 DSH。剩余 Root、协议与扩展见[架构](RUNTIME-ARCHITECTURE.md) |
 | 2026-12-25 | [独立账号与基础环境](handoffs/20261225-1511-app-update.md) | 安装 DSH 自选，DeepSeek 可单独授权给 Codex，前台及后台共用更新提示。下一步见[架构差异](RUNTIME-ARCHITECTURE.md) |
 | 2026-12-25 | [暂停渠道与草稿恢复](handoffs/20261225-1210-agent-channel-drafts.md) | 已开会话刷新渠道状态，暂存未确认输入，避免 CLI 续聊时夹带被拒问题 |
-| 2026-12-25 | [找回和关闭 Agent](handoffs/20261225-1120-resume-agents.md) | DSH 启动时恢复归档，空闲的已开会话、草稿首行和中断标记 |
 
 ## 全局未验证与暂停项
 

@@ -169,6 +169,7 @@ class _HubPageState extends State<_HubPage> {
           '${_channelNames.values.join(' ')} ${_agentPrograms.map((p) => p.$2).join(' ')}',
     'Agent 管理' =>
       '安装 切换 install update close 更新 关闭 停止 已打开 检查更新 ${_agentPrograms.map((p) => p.$2).join(' ')}',
+    'Agent 工具权限' => '浏览器 浏览网页 手机协助 共享文件 读屏 控制 访问授权',
     'MCP 与技能' => 'skills 插件 扩展 连接器',
     '手机控制' => '无障碍 shizuku adb 手机操控 权限',
     '运行环境' =>
@@ -378,6 +379,13 @@ class _HubPageState extends State<_HubPage> {
                 ? '安装、切换和更新'
                 : '已打开 ${_openAgents(chat).length} 个 · 更新与关闭',
           ),
+          if (!remote && !chat.has('relayOnly'))
+            _HubRow(
+              Icons.admin_panel_settings_outlined,
+              'Agent 工具权限',
+              () => showAgentTools(context, chat),
+              detail: '浏览器、共享文件和手机协助',
+            ),
           _HubRow(
             Icons.extension_outlined,
             'MCP 与技能',
