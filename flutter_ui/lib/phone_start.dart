@@ -9,8 +9,8 @@ typedef _PhoneStartTarget = ({
   int revision,
 });
 
-// 不探测或补装程序。只有宿主已返回完整清单且恰好有一个受管助手时才考虑快捷入口。
-_PhoneStartTarget? _phoneStartTarget(ChatModel chat) {
+// 空闲首页允许读取本机清单，启动和选模仍由用户确认。
+bool _phoneStartIdle(ChatModel chat) {
   if (!_chooseAgentFirst(chat) ||
       !chat.has('localExtensions') ||
       !chat.has('baseReady') ||
@@ -51,7 +51,43 @@ _PhoneStartTarget? _phoneStartTarget(ChatModel chat) {
             s['pending'] == true ||
             s['loading'] == true,
       ))
-    return null;
+    return false;
+  return true;
+}
+
+final _inventoryVisits = Expando<(String, String)>();
+
+void _inspectPhoneAfterFrame(BuildContext context, ChatModel chat) {
+  final scope = chat.text('agentScope');
+  final engine = chat.text('engine');
+  final visit = (scope, engine);
+  bool available() =>
+      _inventoryVisits[chat] != visit &&
+      engine.isNotEmpty &&
+      chat.text('agentScope') == scope &&
+      chat.text('engine') == engine &&
+      chat.has('phoneInventory') &&
+      chat.rows('agentSetup').isEmpty &&
+      _phoneStartIdle(chat);
+  if (!available()) return;
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    if (!context.mounted ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        !available()) {
+      return;
+    }
+    _inventoryVisits[chat] = visit;
+    try {
+      await chat.query('agentInventory', {'scope': scope, 'engine': engine});
+    } catch (_) {
+      // 无结果时保留「选择 Agent」。不能因探测失败切换运行方式或反复重试。
+    }
+  });
+}
+
+// 只有宿主已返回完整清单且恰好有一个受管助手时才考虑快捷入口。
+_PhoneStartTarget? _phoneStartTarget(ChatModel chat) {
+  if (!_phoneStartIdle(chat)) return null;
   final inventory = chat.rows('agentSetup');
   if (inventory.length != _agentPrograms.length ||
       !_agentPrograms.every(
@@ -124,6 +160,7 @@ Future<_PhoneChoice?> _phoneChoice(
       program,
     ).where((p) => p['id'] == assigned.single).singleOrNull;
     if (channel == null ||
+        _needsChoice(channel, program) ||
         channel['shared'] != true ||
         channel['enabled'] != true ||
         channel['available'] != true ||

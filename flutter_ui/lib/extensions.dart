@@ -74,6 +74,14 @@ class _ExtensionsState extends State<_Extensions> {
         if (args['op'] == 'probe') {
           final probe = Wire.from(result as Map);
           if (local) {
+            if (probe['issue'] == 'selection') {
+              data = {
+                ...data,
+                'ready': false,
+                'httpReady': false,
+                'probeIssue': 'selection',
+              };
+            }
             probes[args['name'] as String] = probe['ok'] == true
                 ? '连接正常 · ${probe['count']} 个工具 · ${probe['ms']} 毫秒'
                 : probe['issue'] == 'maintenance'
@@ -467,6 +475,8 @@ class _ExtensionsState extends State<_Extensions> {
             child: Text(
               _canProbe(item)
                   ? '检测连接'
+                  : data['probeIssue'] == 'selection'
+                  ? '确认运行方式后可检测'
                   : data['httpReady'] == true
                   ? '修复 npm 后可检测'
                   : '运行环境就绪后可检测',

@@ -744,6 +744,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     }
     internal val maintenance = object : BackendMaintenance {
         override val controls = ComponentControls.UBUNTU_NODE
+        override val supportsBaseInstallation = true
         override val supportsFixedHealth = true
         override val completeTools: suspend () -> Unit = {
             check(manager.mutation.isLocked && manager.state.value.operation == "component-tools")

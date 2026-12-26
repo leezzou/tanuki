@@ -310,6 +310,8 @@ class RuntimeManager(
         state.update { it.copy(error = publication.error, failure = publication.failure, failureRevision = it.failureRevision + 1) }
     }
     internal fun phase(label: String, env: EnvironmentState) { state.update { it.copy(stage = label, environment = env, bytes = 0, total = -1, download = null, phasePercent = null) }; event(label) }
+    internal val batches = OperationBatches()
+    internal fun cancelOperation(expected: Long) = batches.cancel(expected, state.value)
     fun cancel() { job?.cancel() }
 
     private val agentAccess = AgentAccess()
@@ -550,10 +552,11 @@ class RuntimeManager(
                         val component = label.startsWith("component-")
                         val message = when {
                             component -> "组件操作未开始。$reason"
+                            label == "initialize" -> "环境准备未开始。$reason"
                             label == "health" -> "健康检查未开始。$reason"
                             else -> "后台自检未开始。$reason"
                         }
-                        state.update { if (component) it.copy(stage = message, error = message) else it.copy(stage = message) }
+                        state.update { if (component || label == "initialize") it.copy(stage = message, error = message) else it.copy(stage = message) }
                         event(message)
                     } finally { mutation.unlock(base) }
                     return@launch
@@ -568,7 +571,8 @@ class RuntimeManager(
                     },
                     replay = { launchPrepared(label, retry, prepare, block) },
                 ))
-                state.update { it.copy(operation=label,operationRetry=retry,stage=operationLabel(label),bytes=0,total=-1,download=null,phasePercent=null,error="",failure=null) }
+                val batch = batches.register(coroutineContext.job)
+                state.update { it.copy(operation=label,operationRetry=retry,operationBatch=batch,stage=operationLabel(label),bytes=0,total=-1,download=null,phasePercent=null,error="",failure=null) }
                 var hadNode = false
                 try {
                     if (label == "initialize") hadNode = components.canRunNode()
@@ -602,7 +606,7 @@ class RuntimeManager(
                             state.update { it.afterMaintenance(hadNode, hasNode, inventory, unfinished) }
                         }
                     } finally {
-                        state.update { it.copy(operation=null,operationRetry=null,download=null,bytes=0,total=-1,phasePercent=null) }
+                        state.update { it.copy(operation=null,operationRetry=null,operationBatch=0L,download=null,bytes=0,total=-1,phasePercent=null) }
                         mutation.unlock(base)
                     }
                 }
@@ -613,7 +617,13 @@ class RuntimeManager(
         if (baseOnly) backends.current.install() else backends.current.initialize()
     }
 
-    internal fun installBase(baseOnly: Boolean, repair: Boolean) = launchExclusive("initialize") {
+    internal fun installBase(backend: RuntimeBackend, baseOnly: Boolean, repair: Boolean) = launchPrepared(
+        "initialize", null, prepare = {
+            if (backends.current !== backend) throw LaunchSelectionRequired()
+            if (!backend.maintenance.supportsBaseInstallation)
+                throw MaintenanceUnavailable("当前运行方式不支持安装或修复基础环境")
+        }
+    ) {
         check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先在运行状态与恢复中完成数据恢复" }
         backends.beforeInstall()
         if (!baseOnly) components.verification.beginMaintenance()
@@ -629,7 +639,7 @@ class RuntimeManager(
         if (baseOnly) {
             components.refresh()
             state.update { it.copy(stage = "Ubuntu 启动检查通过") }
-            return@launchExclusive
+            return@launchPrepared
         }
         ensureUbuntuTools()
         components.ensureNode(preparedTools = requiredTools.value, repair = repair)
@@ -737,15 +747,23 @@ class RuntimeManager(
                 val picker = backends.picker()
                 val backend = picker.decision.active?.let(backends::find) ?: return@inspectExisting null
                 if (picker.fallback || !backend.maintenance.baseReady()) return@inspectExisting null
+                fun publishTools() {
+                    publishRequiredTools(emptyList())
+                    check(components.toolsMatch())
+                }
                 if (rootReview != null) {
                     return@inspectExisting rootReview.admit(backends.accessOf(backend), backends.stopped, backend::attach,
-                        publish = {
-                            publishRequiredTools(emptyList())
-                            check(components.toolsMatch())
-                        },
-                        inspect = backend::checkInstalledBase)
+                        publish = ::publishTools, inspect = backend::checkInstalledBase)
                 }
                 if (backends.stopped || backend.getCapabilities().privileged) return@inspectExisting null
+                if (!backend.maintenance.supportsBaseInstallation) {
+                    // 只读环境不执行安装脚本。通过既有的同后端离线工具检查后，才签收完整回执。
+                    if (!backend.maintenance.supportsFixedHealth) return@inspectExisting null
+                    return@inspectExisting BaseReview(backend.attach(), commit = { receipt ->
+                        publishTools()
+                        receipt()
+                    }, inspect = backend::checkInstalledBase)
+                }
                 BaseReview(backend.attach()) {
                     RuntimeRequirements(this@RuntimeManager).inspect().isEmpty() &&
                         components.npmWorks() && backend.healthCheck() && components.toolsMatch()

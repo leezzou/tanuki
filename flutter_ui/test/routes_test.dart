@@ -78,6 +78,19 @@ void main() {
     expect(edited, isNull);
   });
 
+  testWidgets('分配图对已下架的默认值提示重选，不把新默认误标为已授权', (tester) async {
+    await mount(tester, [
+      {
+        ...shared,
+        'needsChoice': ['CODEX'],
+      },
+    ]);
+    expect(find.text('重新选择模型'), findsWidgets);
+    expect(find.text('base'), findsNothing);
+    await tap(tester, 'Qwen Code');
+    expect(find.text('custom-model'), findsWidgets);
+  });
+
   testWidgets('共享渠道按 Agent 使用指定模型，DSH 只列可用，点击修改带回原渠道', (tester) async {
     await mount(tester, [shared, other]);
     expect(find.text('DSH'), findsOneWidget);

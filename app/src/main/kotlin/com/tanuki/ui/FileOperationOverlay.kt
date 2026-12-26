@@ -6,8 +6,14 @@ import androidx.compose.ui.Modifier
 import com.tanuki.runtime.Snapshot
 import com.tanuki.runtime.operationActive
 
-/** 文件页负责定位唯一的进度浮层；运行时和文件任务共用抽屉，避开查看器操作栏。 */
-internal val LocalFileOperationOverlay = compositionLocalOf<(@Composable (Modifier) -> Unit)?> { null }
+/** 文件页始终保留运行时抽屉的宿主。入口归属随任务切换，离场不缓存旧任务或回调。 */
+internal class FileOperationOverlay(snapshot: Snapshot, val render: @Composable (Modifier) -> Unit) {
+    val ownsTransfers = fileProgressHost(snapshot, false) == FileProgressHost.RUNTIME
+    // 历史失败仍可与文件传输共用抽屉，但失败本身只在顶部显示，不给空入口预留高度。
+    val active = snapshot.operationActive
+}
+
+internal val LocalFileOperationOverlay = compositionLocalOf<FileOperationOverlay?> { null }
 
 internal enum class FileProgressHost { NONE, FILE_TRANSFER, RUNTIME }
 

@@ -60,6 +60,7 @@ class _RouteChannel {
   }
 
   String model(String agent) {
+    if (_needsChoice(data, agent)) return '重新选择模型';
     final choice = (data['choices'] as Map?)?[agent] as String?;
     if (choice != null && choice.trim().isNotEmpty) return choice;
     return data['model'] as String? ?? '';

@@ -882,7 +882,8 @@ private fun HostPickerSheet(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit
 ) {
-    TanukiModalSheet(value = hosts.takeIf { visible }, onDismissRequest = onDismiss) { shown ->
+    TanukiModalSheet(value = if (visible) hosts to busy else null, onDismissRequest = onDismiss) { model, canAct ->
+        val (shown, busy) = model
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp).navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -899,7 +900,7 @@ private fun HostPickerSheet(
                     color = if (host.active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxWidth().clickable(
                         enabled = !busy && host.available && !host.active
-                    ) { onSelect(host.id) }
+                    ) { if (canAct() && !busy && host.available && !host.active) onSelect(host.id) }
                 ) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(selected = host.active, onClick = null, enabled = host.available && !busy)

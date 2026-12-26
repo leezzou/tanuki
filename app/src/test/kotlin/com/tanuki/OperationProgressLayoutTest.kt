@@ -50,8 +50,10 @@ class OperationProgressLayoutTest {
         assertTrue(page.contains("val bottomInset = 0.dp"))
         assertEquals("全局进度入口只定义一次", 1, Regex("OperationProgressEntry\\s*\\(").findAll(page).count())
         assertTrue("文件页不得同时渲染外壳进度入口", page.contains("if (tab != 2) progressEntry("))
-        assertTrue("仅运行时任务通过文件页宿主显示", page.contains(
-            "LocalFileOperationOverlay provides if (hasRuntimeProgress) progressEntry else null"))
+        assertTrue("文件页常驻进度宿主，不能在任务结束时直接卸载", page.contains(
+            "LocalFileOperationOverlay provides FileOperationOverlay(s, progressEntry)"))
+        assertFalse(page.contains("if (hasRuntimeProgress) progressEntry else null"))
+        assertTrue("运行时空闲时不重复显示传输进度", progressEntrySubscribesOnlyWhenNeeded())
         assertFalse(page.contains("showFileTransfers = tab != 2"))
 
         val files = ui("WorkspaceFilesPage.kt")
@@ -76,36 +78,45 @@ class OperationProgressLayoutTest {
         }
     }
 
+    private fun progressEntrySubscribesOnlyWhenNeeded(): Boolean = ui("OperationProgress.kt").contains(
+        "showFileTransfers && LocalFileOperationOverlay.current?.ownsTransfers != false"
+    )
+
     @Test fun `运行时浮层优先且传输退出缓存不能形成第二个入口`() {
         val overlay = ui("WorkspaceFilesPage.kt").substringAfter("internal fun FileTransferOverlay(")
             .substringBefore("private fun PermissionChip(")
         assertTrue("运行时与传输共用操作栏避让计算", overlay.contains(
             "val progressBottom = FileViewerLayout.transferPillBottomPadding(bottomInset, viewerActionBarVisible, viewerActionBarHeight)"))
         assertTrue("运行时入口使用同一避让高度", overlay.contains(
-            "runtimeOverlay(Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp).padding(bottom = progressBottom))"))
+            "runtimeOverlay?.render?.invoke(Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp).padding(bottom = progressBottom))"))
+        assertTrue("进度宿主与入口可见性分开判断", overlay.contains(
+            "val runtimeOwnsTransfers = runtimeOverlay?.ownsTransfers == true"))
+        assertFalse("退出时仍需调用运行时宿主", overlay.contains("if (runtimeOverlay != null)"))
         assertTrue("只有没有运行时浮层时才能显示传输入口", overlay.contains(
-            "val pillVisible = runtimeOverlay == null && summary != null"))
+            "val pillVisible = !runtimeOwnsTransfers && summary != null"))
         assertTrue("退出动画保留最后一次传输摘要", overlay.contains("lastSummary = summary"))
         assertTrue("退出动画保留最后一次任务标识", overlay.contains("lastIdentity = FileTransferPresentation.motionIdentity(items)"))
         assertTrue("运行时浮层出现时，退出缓存也必须立即停止渲染", overlay.contains(
-            "(summary ?: lastSummary)?.takeIf { runtimeOverlay == null }?.let"))
+            "(summary ?: lastSummary)?.takeIf { !runtimeOwnsTransfers }?.let"))
         assertEquals("活动摘要与退出缓存共用一个传输入口", 1, Regex("TransferPill\\s*\\(").findAll(overlay).count())
         assertTrue("退出中的传输入口不可交互", overlay.contains("enabled = pillVisible"))
         assertTrue("退出中的入口不能打开抽屉", overlay.contains("onOpen = { if (pillVisible) sheet = true }"))
-        assertTrue("退出中的入口不能取消任务", overlay.contains("onCancel = { if (pillVisible) items.forEach"))
+        assertTrue("任务变化时撤销按压，回调只取消点选的那批任务",
+            overlay.contains("key(cancelIds)") && overlay.contains("pillVisible && transfers.value.map") &&
+                overlay.contains("== cancelIds") && overlay.contains("cancelIds.forEach(onCancelTransfer)"))
         assertTrue("运行时浮层出现后应关闭传输抽屉", Regex(
-            "LaunchedEffect\\(runtimeOverlay != null\\)\\s*\\{\\s*if \\(runtimeOverlay != null\\) sheet = false"
+            "LaunchedEffect\\(runtimeOwnsTransfers\\)\\s*\\{\\s*if \\(runtimeOwnsTransfers\\) sheet = false"
         ).containsMatchIn(overlay))
         assertEquals("传输抽屉只能有一个常驻宿主", 1, Regex("TransferSheet\\s*\\(").findAll(overlay).count())
         assertTrue("传输抽屉通过 visible 与运行时浮层互斥", Regex(
-            "TransferSheet\\s*\\(\\s*visible\\s*=\\s*sheet && runtimeOverlay == null\\s*,"
+            "TransferSheet\\s*\\(\\s*visible\\s*=\\s*sheet && !runtimeOwnsTransfers\\s*,"
         ).containsMatchIn(overlay))
         // 宿主调用必须位于函数体直属层级；外包 if/let 会提前卸载并截断退出动画。
         val beforeSheet = overlay.substringBefore("TransferSheet(")
         assertEquals("禁止在外层条件块中提前卸载传输抽屉", 1,
             beforeSheet.count { it == '{' } - beforeSheet.count { it == '}' })
         assertFalse("不得恢复旧的外层挂载条件", Regex(
-            "if\\s*\\(sheet\\s*&&\\s*runtimeOverlay == null\\)"
+            "if\\s*\\(sheet\\s*&&\\s*!runtimeOwnsTransfers\\)"
         ).containsMatchIn(overlay))
     }
 

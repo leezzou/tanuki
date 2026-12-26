@@ -3,7 +3,10 @@ package com.tanuki.agents
 import com.tanuki.chat.AgentFiles
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.AndroidKeystoreVault
+import com.tanuki.runtime.BackendMaintenance
+import com.tanuki.runtime.LaunchSelectionRequired
 import com.tanuki.runtime.RuntimeManager
+import com.tanuki.runtime.launchTarget
 import com.tanuki.runtime.RuntimeWriterConflict
 import com.tanuki.runtime.usingPhone
 import kotlinx.coroutines.CancellationException
@@ -12,6 +15,18 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** 列表与手动检测按同一选择判断。只有 HTTP 检测允许在缺 npm 时使用内置 Node。 */
+internal fun localProbeAccess(selected: () -> BackendMaintenance): LocalProbeAccess {
+    val maintenance = try { selected() } catch (_: LaunchSelectionRequired) {
+        return LocalProbeAccess.SELECTION
+    }
+    return when {
+        maintenance.baseReady() -> LocalProbeAccess.READY
+        maintenance.clientInstalled && maintenance.canRunNode() -> LocalProbeAccess.HTTP_ONLY
+        else -> LocalProbeAccess.BLOCKED
+    }
+}
 
 /** 本机工具独立于聊天服务。主机选择由调用方与此处共同校验，不接受远端连接转发。 */
 internal class LocalExtensions(private val runtime: RuntimeManager, store: com.tanuki.runtime.SecretVault? = null) {
@@ -22,14 +37,12 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
     private val probes = Semaphore(1)
     private fun local() = runtime.state.value.remote.usingPhone
 
-    // HTTP 由内置 Node 直接取工具列表。本地命令可能间接依赖 npm，仍沿用完整检查。
     private fun probeAccess(): LocalProbeAccess {
         if (!runtime.permitsExtensionProbe()) return LocalProbeAccess.BLOCKED
-        val maintenance = runtime.backends.current.maintenance
-        return when {
-            maintenance.baseReady() -> LocalProbeAccess.READY
-            maintenance.clientInstalled && maintenance.canRunNode() -> LocalProbeAccess.HTTP_ONLY
-            else -> LocalProbeAccess.BLOCKED
+        val owner = runtime.backends
+        return localProbeAccess {
+            val selected = owner.picker().launchTarget(owner.workspaceGeneration.value)
+            owner.find(selected.id).maintenance
         }
     }
 
@@ -73,7 +86,10 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
             "probe" -> {
                 require(!skill)
                 val entry = requireNotNull(library.find(false,args["name"] as String))
-                require(probeAccess().permits(entry))
+                val access = probeAccess()
+                if (access == LocalProbeAccess.SELECTION)
+                    return@withContext mapOf("ok" to false, "issue" to "selection")
+                require(access.permits(entry))
                 check(probes.tryAcquire())
                 val start = System.nanoTime()
                 try {
@@ -85,7 +101,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
                     } finally { link.finish() }
                     mapOf("ok" to true,"count" to count,"ms" to ((System.nanoTime()-start)/1_000_000))
                 } catch (e: CancellationException) { throw e }
-                catch (selection: com.tanuki.runtime.LaunchSelectionRequired) {
+                catch (selection: LaunchSelectionRequired) {
                     mapOf("ok" to false, "issue" to if (selection.project) "project" else "selection")
                 }
                 catch (conflict: RuntimeWriterConflict) {

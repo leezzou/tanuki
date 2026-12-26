@@ -1,5 +1,9 @@
 package com.tanuki.agents
 
+import com.tanuki.runtime.BackendMaintenance
+import com.tanuki.runtime.BackendProbe
+import com.tanuki.runtime.launchTarget
+import com.tanuki.runtime.runtimePicker
 import com.tanuki.runtime.AgentPipe
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.SecretVault
@@ -49,6 +53,35 @@ class LocalExtensionsTest {
         assertTrue(stored.visible(AgentProgram.CUSTOM,true).isEmpty())
     }
 
+    @Test fun probeRequiresAnAvailableSelectionEvenWhenARepairLoaderCanRunNode() {
+        val options = listOf(
+            BackendProbe("APP",true,12,privileged = false),
+            BackendProbe("BROKEN",false,null,privileged = false),
+            BackendProbe("PRIVILEGED",true,1,privileged = true),
+        )
+        var reads = 0
+        val prepared = object : BackendMaintenance {
+            override fun baseReady(): Boolean { reads++; return true }
+        }
+        fun access(id: String?, manual: Boolean = true, granted: Boolean = false) =
+            localProbeAccess {
+                runtimePicker(options,id,manual,granted).launchTarget(7)
+                prepared
+            }
+        assertEquals(LocalProbeAccess.SELECTION, access("PRIVILEGED"))
+        assertEquals(LocalProbeAccess.SELECTION, access("BROKEN"))
+        assertEquals(LocalProbeAccess.SELECTION, access("MISSING"))
+        assertEquals(LocalProbeAccess.SELECTION, localProbeAccess {
+            runtimePicker(emptyList(),null,false,false).launchTarget(7)
+            prepared
+        })
+        assertEquals(0,reads)
+        assertEquals(LocalProbeAccess.READY, access("PRIVILEGED", granted = true))
+        assertEquals(LocalProbeAccess.READY, access("APP"))
+        assertEquals(LocalProbeAccess.READY, access("BROKEN", manual = false))
+        assertEquals(3,reads)
+    }
+
     @Test fun httpOnlyProbeUsesStoredTransportAndCannotEnableTools() {
         val catalog = LocalCatalog(Vault())
         val cmd = service + mapOf("command" to "npx", "agents" to emptyList<String>())
@@ -61,12 +94,13 @@ class LocalExtensionsTest {
         val web = requireNotNull(library.find(false,"web"))
         val note = LocalEntry.create(true,skill)
         for (access in LocalProbeAccess.entries) {
-            assertEquals(access != LocalProbeAccess.BLOCKED, access.permits(web))
+            assertEquals(access in setOf(LocalProbeAccess.HTTP_ONLY, LocalProbeAccess.READY), access.permits(web))
             assertEquals(access == LocalProbeAccess.READY, access.permits(command))
             assertFalse(access.permits(note))
             val frame = library.view(access)
             assertEquals(access.permits(command), frame["ready"])
             assertEquals(access.permits(web), frame["httpReady"])
+            assertEquals(access == LocalProbeAccess.SELECTION, frame["probeIssue"] == "selection")
             for (field in listOf("fixture-argument", "npx", url)) assertFalse(frame.toString().contains(field))
             assertTrue(library.visible(AgentProgram.CODEX,false).isEmpty())
         }

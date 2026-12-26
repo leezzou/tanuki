@@ -445,13 +445,18 @@ class SharedChannelDeviceTest {
         val forbidden = "F" + UUID.randomUUID()
         val expired = "X" + UUID.randomUUID()
         val attempts = AtomicInteger()
+        val hideFirst = AtomicBoolean()
         val fixture = object : DeepSeekApi {
             override fun initialize(data: JSONObject): JSONObject = error("不应联网")
             override fun exchange(data: JSONObject): JSONObject = error("不应联网")
             override fun cancel(data: JSONObject) = Unit
             override fun logout(token: String) = Unit
-            override fun list(token: String): JSONObject =
-                JSONObject("""{"data":[{"id":"${a.model}"},{"id":"${b.model}"}]}""")
+            override fun list(token: String): JSONObject {
+                val data = JSONArray()
+                if (!hideFirst.get()) data.put(JSONObject().put("id", a.model))
+                data.put(JSONObject().put("id", b.model))
+                return JSONObject().put("data", data)
+            }
             override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: java.io.OutputStream) {
                 val n = attempts.incrementAndGet()
                 val request = JSONObject(String(data.body, Charsets.UTF_8))
@@ -480,6 +485,23 @@ class SharedChannelDeviceTest {
                 check(profiles.bindChoice(route.agent, AgentModelChoice(id, route.revision, route.model)) == route)
             }
         }
+        // 通过正式的目录刷新入口移除首项。另一个助手必须继续使用原选择，不能触发推理请求。
+        hideFirst.set(true)
+        check(service.deepSeek.refresh(id).isEmpty())
+        withContext(agentStorageIo) {
+            check(runCatching { profiles.freshSelection(claude) }.exceptionOrNull() is IllegalStateException)
+            check(profiles.binding(codex) == routes[1])
+            val view = profiles.launchOptions().single { it["id"] == id }
+            check(view["needsChoice"] == listOf(claude.name))
+            check(a.model !in view["models"].toString())
+            check(attempts.get() == 0 && calls.get() == 0)
+        }
+        hideFirst.set(false)
+        check(service.deepSeek.refresh(id).isEmpty())
+        withContext(agentStorageIo) {
+            check(profiles.binding(claude) == routes[0] && profiles.binding(codex) == routes[1])
+        }
+        stage("login-catalog-restored")
         val first = connect(routes[0])
         val second = connect(routes[1])
         stage("login-403")

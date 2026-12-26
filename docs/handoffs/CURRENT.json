@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-1233-runtime-components.md",
-  "recordSha256": "efd04206f173e14dc015371b199b314a49cd1bcf0f426576b4d1db2ab3f48f9c",
-  "sourceFingerprint": "a9543651811109573b706fa7115e705aa3befc3237c8cf88a04505b594233eb5",
-  "evidenceFingerprint": "c4f32392f285378ce41104da38e86084a66bac057dc7d86846988dda9fdb8263",
-  "fileCount": 1494
+  "record": "docs/handoffs/20261226-1305-model-choice.md",
+  "recordSha256": "8f15a6dee1735070f62a033c406ad3aa03de941137ff9bd93b7289d2440346fc",
+  "sourceFingerprint": "50f742119077ceb185404a2627bb96543b976f14da36174cc950811d16006928",
+  "evidenceFingerprint": "0bbf32134f58c9454a8aeacd5f0968b366b9ebd55b162f1a8074806db1cc048a",
+  "fileCount": 1503
 }

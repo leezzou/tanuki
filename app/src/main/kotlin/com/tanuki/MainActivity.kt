@@ -586,6 +586,8 @@ class MainActivity : ComponentActivity() {
                         isAppearanceLightNavigationBars = !dark
                     }
                 }
+                // 在本帧捕获，不在回调里重新读取代理状态，以免触发后来启动的操作。
+                val displayedBatch = s.cancelBatch
                 TanukiUi(
                     model = TanukiUiModel(s, versions, emptyList(), storageUsage, deviceInfo,
                         backgroundResult, BuildConfig.VERSION_NAME, freeBytes,liveLogs=manager.log.recent,
@@ -622,7 +624,7 @@ class MainActivity : ComponentActivity() {
                             else if (ComponentChange.parse(command) != null) confirmation = command
                             else when (command) {
                                 "START", "HEALTH", "BACKGROUND", "TOOLS" -> action(command)
-                                "CANCEL" -> { manager.cancel(); updates.cancel() }
+                                "CANCEL" -> manager.cancelOperation(displayedBatch)
                                 "INIT", "BASE", "DSH_INSTALL", "STOP", "RESTART", "SLIM", "EXPORT", "BACKUP", "RESTORE", "RESUME_UPDATE", "CACHE",
                                 "RECOVERY_TRIAL", "RECOVERY_SAFE" -> confirmation = command
                                 else -> command.removePrefix("RETRY_OPERATION/").takeIf { command.startsWith("RETRY_OPERATION/") }
@@ -735,7 +737,7 @@ class MainActivity : ComponentActivity() {
                         onboardingBack = onboarding::back,
                         onboardingSkip = onboarding::skip,
                         onboardingPrepare = prepareLocal,
-                        onboardingCancelPrepare = { manager.cancel(); updates.cancel() },
+                        onboardingCancelPrepare = { manager.cancelOperation(displayedBatch) },
                         onboardingRefreshDevice = onboarding::refreshDevice,
                         onboardingComplete = { finish ->
                             val current = manager.state.value
@@ -796,7 +798,6 @@ class MainActivity : ComponentActivity() {
                                     "hubInstallDsh" -> if (agentReady && !s.operationActive && s.remote.usingPhone) {
                                         confirmation = "DSH_INSTALL"
                                     }
-                                    "hubCancel" -> { manager.cancel(); updates.cancel() }
                                     "hubCheck" -> updates.onForeground()
                                     "hubStop" -> confirmation = "STOP"
                                 }

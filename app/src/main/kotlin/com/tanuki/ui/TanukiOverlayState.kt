@@ -5,15 +5,22 @@ internal data class TanukiOverlayState<T : Any>(
     val shown: T? = null,
     val open: Boolean = false,
     val generation: Long = 0,
+    // 业务内容的版本与窗口动画代次分离。A → B → A 时，第一次 A 的按钮仍然失效。
+    val revision: Long = 0,
 ) {
     fun update(value: T?): TanukiOverlayState<T> {
         val nextOpen = value != null
         return copy(
             shown = value ?: shown,
             open = nextOpen,
+            revision = if (nextOpen && shown != value) revision + 1 else revision,
             generation = if (open != nextOpen) generation + 1 else generation,
         )
     }
+
+    /** 业务动作须对应仍在显示的同一代内容，关窗、替换目标或快速重开后丢弃旧回调。 */
+    fun accepts(rendered: TanukiOverlayState<T>): Boolean =
+        open && rendered.open && generation == rendered.generation && revision == rendered.revision && shown == rendered.shown
 
     /** 旧退出不能清除快速重开或重开后再次关闭的新代次。 */
     fun hidden(expectedGeneration: Long = generation): TanukiOverlayState<T> =

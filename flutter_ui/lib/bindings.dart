@@ -168,14 +168,22 @@ class _AgentBindings extends StatelessWidget {
                 ListTile(
                   leading: const Icon(Icons.dns_outlined),
                   title: Text(row['name'] as String),
-                  subtitle: Text(_channelLabel(row, row['model'] as String)),
+                  subtitle: Text(
+                    _needsChoice(row, id)
+                        ? '原模型不可用'
+                        : _channelLabel(row, row['model'] as String),
+                  ),
                   trailing: TextButton(
                     onPressed: () =>
                         Navigator.pop(ctx, (row['id'] as String, 'more')),
                     child: const Text('选模型'),
                   ),
-                  selected: current?['id'] == row['id'],
-                  onTap: () => Navigator.pop(ctx, (row['id'] as String, null)),
+                  selected:
+                      current?['id'] == row['id'] && !_needsChoice(row, id),
+                  onTap: () => Navigator.pop(ctx, (
+                    row['id'] as String,
+                    _needsChoice(row, id) ? 'more' : null,
+                  )),
                 ),
               if ((current?['choices'] as Map?)?[id] is String &&
                   _scopeModels(current!, id).contains(current['model']))
@@ -336,6 +344,7 @@ class _AgentBindings extends StatelessWidget {
     final review = (previous?['reviewDsh'] as List?)?.contains(id) == true;
     final profile = review ? null : previous;
     final assigned = _assigned(id);
+    final reselect = profile != null && _needsChoice(profile, id);
     final model = profile == null ? null : _choiceFor(profile, id);
     final isRemote = chat.has('remote');
     return Padding(
@@ -364,7 +373,7 @@ class _AgentBindings extends StatelessWidget {
                   Row(
                     children: [
                       if (assigned) ...[
-                        _StatusDot(profile != null),
+                        _StatusDot(profile != null && !reselect),
                         const SizedBox(width: 6),
                       ],
                       Flexible(
@@ -407,10 +416,12 @@ class _AgentBindings extends StatelessWidget {
                 children: [
                   Flexible(
                     child: Text(
-                      _channelLabel(profile, model ?? '选择渠道'),
+                      reselect
+                          ? '重新选择模型'
+                          : _channelLabel(profile, model ?? '选择渠道'),
                       maxLines: 2,
                       textAlign: TextAlign.center,
-                      semanticsLabel: model,
+                      semanticsLabel: reselect ? '重新选择模型' : model,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),

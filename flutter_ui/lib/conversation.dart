@@ -735,6 +735,7 @@ class _ConversationState extends State<Conversation> {
           !computer &&
           !canRestart &&
           ModalRoute.isCurrentOf(context) == true) {
+        _inspectPhoneAfterFrame(context, chat);
         final target = _phoneStartTarget(chat);
         if (target != null) {
           return _PhoneStart(

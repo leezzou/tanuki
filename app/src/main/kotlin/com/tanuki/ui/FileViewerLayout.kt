@@ -69,6 +69,10 @@ internal object FileViewerLayout {
     fun transferPillBottomPadding(bottomInset: Dp, actionBarVisible: Boolean,
         measuredActionBarHeight: Dp = ActionBarHeight): Dp =
         bottomInset + FloatingGap + if (actionBarVisible) measuredActionBarHeight.coerceAtLeast(ActionBarHeight) else 0.dp
+
+    /** 传输结束后仍要为阅读器实测操作栏留出空间；列表和全屏阅读保留原来的底部边距。 */
+    fun snackbarBottomPadding(bottomInset: Dp, progressBottom: Dp, hasProgress: Boolean): Dp =
+        if (hasProgress) progressBottom + TransferPillHeight + FloatingGap else maxOf(progressBottom, bottomInset + 16.dp)
 }
 
 /** 横屏高度预算的纯数据结果，供界面与 JVM 回归共用。 */

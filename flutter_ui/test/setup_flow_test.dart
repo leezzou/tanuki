@@ -9,6 +9,7 @@ import 'package:tanuki_ui/main.dart';
 void main() {
   late ChatModel chat;
   final calls = <String>[];
+  final cancelled = <Object?>[];
   final launches = <Wire>[];
   final accessChanges = <Wire>[];
   Wire? settings;
@@ -45,6 +46,7 @@ void main() {
     addTearDown(tester.view.reset);
     calls.clear();
     launches.clear();
+    cancelled.clear();
     settings = null;
     accessChanges.clear();
     runtime.clear();
@@ -52,6 +54,7 @@ void main() {
     chat = ChatModel(
       dispatch: (method, args) async {
         calls.add(method);
+        if (method == 'hubCancel') cancelled.add(args['batch']);
         if (method == 'agent') launches.add(Wire.from(args));
         if (method == 'hubLaunchOptions') {
           if (loading != null) return loading!.future;
@@ -533,11 +536,19 @@ void main() {
       'busy': true,
       'preparingComponents': true,
       'stage': '安装合成组件',
+      'cancelBatch': 7,
       'prepare': 'BUSY',
     });
     expect(find.text('安装合成组件'), findsOneWidget);
+    final held = await tester.startGesture(tester.getCenter(find.text('取消准备')));
+    chat.apply({'cancelBatch': 8});
+    await tester.pump();
+    await held.up();
+    await tester.pump();
+    expect(cancelled, isEmpty);
     await tester.tap(find.text('取消准备'));
     expect(calls.last, 'hubCancel');
+    expect(cancelled, [8]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -546,6 +557,7 @@ void main() {
       'guideStep': 'ENVIRONMENT',
       'busy': true,
       'stage': '准备工具',
+      'cancelBatch': 9,
       'elapsed': 25,
       'received': 4096,
       'total': 8192,

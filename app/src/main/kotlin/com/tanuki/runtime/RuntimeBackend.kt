@@ -114,20 +114,27 @@ internal abstract class LinuxBackend(
     protected val owner: RuntimeCoordinator,
     final override val id: String,
     final override val title: String,
+    private val routing: LinuxRoutes,
     val mode: EngineLaunchMode? = null
 ) : RuntimeBackend {
-    constructor(owner: RuntimeCoordinator, mode: EngineLaunchMode) : this(owner, mode.name, mode.title, mode)
+    constructor(owner: RuntimeCoordinator, mode: EngineLaunchMode, routing: LinuxRoutes) :
+        this(owner, mode.name, mode.title, routing, mode)
     protected val manager get() = owner.manager
     protected val paths get() = manager.paths
     private val launcher get() = manager.launcher
-    override val maintenance get() = manager.components.maintenance
+    protected open val componentSupport get() = manager.components.maintenance
+    final override val maintenance by lazy { routing.maintenance(componentSupport) }
     override val workspace: RuntimeWorkspace by lazy { paths.appWorkspace(manager::workspaceActivity) }
 
     override fun restriction(): String? = owner.tracking.restriction ?:
         mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }
     abstract fun plan(launch: GuestLaunch): EngineLaunchPlan
     /** 同一后端可以提供不同的装载器。跨越特权边界时，维护命令与会话不能共用写入租约。 */
-    open fun loader(command: GuestCommand): LinuxBackend = this
+    fun loader(command: GuestCommand): LinuxBackend {
+        // 终端探针沿实际终端路由运行，授权和最小映射仍按原探针命令校验。
+        val kind = if (TerminalProbe.matches(command)) CommandKind.TERMINAL else command.kind
+        return routing.loader(kind, this, owner.compatible)
+    }
 
     override suspend fun probe(): BackendProbe {
         val privileged = getCapabilities().privileged
@@ -159,10 +166,8 @@ internal abstract class LinuxBackend(
         ComponentChange(RuntimeComponent.UBUNTU, ComponentOperation.UNINSTALL, backendId = id)
     )
 
-    override fun spawn(command: GuestCommand): Child {
-        // 用终端自己的装载路径检测，仍保留探测命令的最小映射，不能把 Direct 的 Node 成绩当成终端结果。
-        val selected = loader(if (TerminalProbe.matches(command)) command.copy(kind = CommandKind.TERMINAL) else command)
-        if (command.kind == CommandKind.DIAGNOSTIC) check(selected === this) { "当前运行方式不支持此项检查" }
+    final override fun spawn(command: GuestCommand): Child {
+        val selected = loader(command)
         return owner.launch(this, selected, command) {
             launcher.launchChecked(selected, command, workspace)
         }
@@ -170,7 +175,7 @@ internal abstract class LinuxBackend(
 
     override suspend fun openPty(): AgentPipe = manager.openTerminalPipe(this)
 
-    override suspend fun execute(command: GuestCommand, timeoutMs: Long, onLine: (String) -> Unit): CommandResult {
+    final override suspend fun execute(command: GuestCommand, timeoutMs: Long, onLine: (String) -> Unit): CommandResult {
         val child = spawn(command)
         return try { withCommandDeadline(timeoutMs) { launcher.collect(child, onLine) } }
         catch (timeout: CommandTimeoutException) {
@@ -181,19 +186,33 @@ internal abstract class LinuxBackend(
     }
 }
 
-internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.PROOT) {
+internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.PROOT, routes) {
+    companion object {
+        val routes = LinuxRoutes { kind ->
+            when (kind) {
+                CommandKind.CLIENT, CommandKind.MAINTENANCE -> GuestRoute.COMPATIBLE
+                CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE, CommandKind.DIAGNOSTIC,
+                CommandKind.INVENTORY, CommandKind.ONLINE_INVENTORY, CommandKind.TERMINAL -> GuestRoute.SELF
+            }
+        }
+    }
     override val description get() = "兼容运行，不隔离恶意程序"
     override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, title)
     override fun plan(launch: GuestLaunch) = EngineLaunchPlan.proot(launch.userSpaceMounts())
 }
 
-internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT) {
+internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT, routes) {
     override val description get() = "直接装载 Linux 程序"
     override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, owner.compatible.title)
-    override fun loader(command: GuestCommand) = when (command.kind) {
+    companion object {
         // 离线清单只检查本地命令和版本。网络查询、程序安装及登录保持原有兼容装载器。
-        CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.ONLINE_INVENTORY -> owner.compatible
-        else -> this
+        val routes = LinuxRoutes { kind ->
+            when (kind) {
+                CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.ONLINE_INVENTORY -> GuestRoute.COMPATIBLE
+                CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE, CommandKind.DIAGNOSTIC,
+                CommandKind.INVENTORY, CommandKind.TERMINAL -> GuestRoute.SELF
+            }
+        }
     }
     override fun plan(launch: GuestLaunch): EngineLaunchPlan {
         TawcDevices.prepare(paths.base)
@@ -201,13 +220,18 @@ internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, 
     }
 }
 
-internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.DIRECT) {
+internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.DIRECT, routes) {
     override val description get() = "直接运行 Node.js，终端使用 ${owner.compatible.title}"
     override fun getCapabilities() =
         RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, true, owner.compatible.title, owner.compatible.title)
-    override fun loader(command: GuestCommand) = when (command.kind) {
-        CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE, CommandKind.DIAGNOSTIC -> this
-        else -> owner.compatible
+    companion object {
+        val routes = LinuxRoutes { kind ->
+            when (kind) {
+                CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE, CommandKind.DIAGNOSTIC -> GuestRoute.SELF
+                CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.INVENTORY,
+                CommandKind.ONLINE_INVENTORY, CommandKind.TERMINAL -> GuestRoute.COMPATIBLE
+            }
+        }
     }
     override fun plan(launch: GuestLaunch) = with(launch.userSpaceMounts()) {
         DirectEngine.plan(library, base, root, this.workspace, binds, environment, argv,

@@ -256,8 +256,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         val count=rows.count { it.optString("provider")==provider }
         require(previous!=null || count<32)
         require(previous==null || previous.isHosted() && previous.getString("provider")==provider)
-        val name=generateSequence(1) { it+1 }.map { if (it==1) title else "$title $it" }
-            .first { candidate -> rows.none { it.optString("name")==candidate } }
+        val name = uniqueName(title, rows)
         val current=previous ?: JSONObject().put("id",id).put("account",true).put("name",name)
             .put("provider",provider).put("agents",JSONArray()).put("choices",JSONObject())
             .put("models",JSONArray()).put("model","")
@@ -269,6 +268,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         }
         if (models!=null) {
             require(models.size<=1000 && models.keys.all(ChannelAccess::valid))
+            ChannelAccess.keepAssignedModels(current, models.keys)
             current.put("models",JSONArray(models.keys.toList()))
             current.put("modelNames",JSONObject(models))
             if (current.optString("model") !in models) current.put("model",models.keys.firstOrNull().orEmpty())
@@ -296,6 +296,19 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         waiting.drop(id)
     }
 
+    // 使用保存时的清单分配编号。名称不含凭据片段，删除其他渠道不改变已有名称和绑定。
+    private fun uniqueName(title: String, rows: List<JSONObject>): String {
+        val used = rows.mapTo(mutableSetOf()) { it.optString("name") }
+        if (title !in used) return title
+        for (n in 2..(used.size + 2)) {
+            val suffix = " $n"
+            val prefix = title.take(48 - suffix.length).dropLastWhile { it.isHighSurrogate() }.trimEnd()
+            val name = prefix + suffix
+            if (name !in used) return name
+        }
+        error("无法分配渠道名称")
+    }
+
     fun renamePlan(id:String,name:String) {
         val rows=records()
         val row=rows.single { it.getString("id")==id && it.isHosted() }
@@ -316,6 +329,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         if (revision != null) check(ChannelAccess.editRevision(row) == revision) { "渠道已变更，请重新核对可见范围" }
         val before = JSONObject(row.toString())
         ChannelAccess.apply(row, values)
+        ChannelAccess.retainRestrictedChoice(before, row)
         markScope(before, row)
         edited(row)
         write(rows)
@@ -428,6 +442,13 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         val next = if (id.isNotEmpty() && (!usedByDsh || sameEndpoint)) id else UUID.randomUUID().toString().replace("-", "")
         val record = JSONObject().put("id", next).put("name", name).put("model", model)
             .put("provider", provider).put("baseUrl", url).put("noAuth", noAuth).put("linked", old?.optBoolean("linked") == true).put("apiKey", key.ifEmpty { null }).put("agents", JSONArray(agents))
+        if (persist) {
+            val displayName = uniqueName(name, all.filterNot { it === old })
+            if (displayName != name) {
+                require(key.isEmpty() || name != key && (key.length < 8 || key !in name))
+                record.put("name", displayName)
+            }
+        }
         if (persist && managed) {
             ChannelAccess.setModels(record, values["models"] ?: ChannelAccess.catalog(requireNotNull(old)))
         }
@@ -448,6 +469,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
             if (old.optString("model") != model) choices.remove("DSH")
             for (agent in old.getJSONArray("agents").strings() - agents.toSet()) choices.remove(agent)
             record.put("choices", choices)
+            ChannelAccess.retainRestrictedChoice(old, record)
         }
         val others = all.filterNot { it === old }
         for (row in others) {

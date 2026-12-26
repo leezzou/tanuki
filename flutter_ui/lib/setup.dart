@@ -625,11 +625,16 @@ class _DouyaSetupState extends State<DouyaSetup> {
   }
 
   Widget _command(int step) {
-    if (step == 1 && chat.has('busy'))
+    if (step == 1 && chat.has('busy')) {
+      final batch = chat.number('cancelBatch');
       return OutlinedButton(
-        onPressed: () => chat.action('hubCancel'),
-        child: const Text('取消准备'),
+        key: ValueKey(batch),
+        onPressed: batch > 0
+            ? () => chat.action('hubCancel', {'batch': batch})
+            : null,
+        child: Text(batch > 0 ? '取消准备' : '处理中'),
       );
+    }
     final online = chat.has('online');
     final blocked =
         chat.has('busy') ||

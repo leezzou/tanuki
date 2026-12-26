@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import com.tanuki.runtime.FileTransferProgress
 import com.tanuki.runtime.Snapshot
 import com.tanuki.runtime.operationActive
+import com.tanuki.runtime.cancelBatch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
@@ -60,8 +61,8 @@ internal fun OperationProgressEntry(
     showRuntime: Boolean = true,
 ) {
     // 只有入口自己订阅传输流；进度帧不会重组整页内容。
-    val transferItems by transfers.collectAsState()
-    val visibleTransfers = if (showFileTransfers) transferItems else emptyList()
+    val showTransfers = showFileTransfers && LocalFileOperationOverlay.current?.ownsTransfers != false
+    val visibleTransfers = if (showTransfers) transfers.collectAsState().value else emptyList()
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     val ticking = snapshot.operationActive || visibleTransfers.isNotEmpty()
     LaunchedEffect(ticking) {
@@ -124,12 +125,13 @@ internal fun OperationProgressEntry(
     LaunchedEffect(hasContent) { if (!hasContent) expanded = false }
     OperationProgressDrawer(
         visible = expanded && hasContent,
+        operation = snapshot.operation to snapshot.cancelBatch,
         runtime = runtime,
         transfers = visibleTransfers,
         now = now,
         onDismiss = { expanded = false },
         onCancel = onCancel,
-        onCancelTransfer = onCancelTransfer,
+        onCancelTransfer = { id -> if (transfers.value.any { it.id == id }) onCancelTransfer(id) },
         onRetry = onRetry,
     )
 }
@@ -200,6 +202,7 @@ internal fun OperationProgressBar(
 @Composable
 private fun OperationProgressDrawer(
     visible: Boolean,
+    operation: Pair<String?, Long>,
     runtime: OperationProgressText?,
     transfers: List<FileTransferProgress>,
     now: Long,
@@ -209,8 +212,8 @@ private fun OperationProgressDrawer(
     onRetry: (String) -> Unit,
 ) {
     TanukiModalSheet(
-        value = if (visible) runtime to transfers else null, onDismissRequest = onDismiss,
-    ) { shown ->
+        value = if (visible) Triple(runtime, transfers, operation) else null, onDismissRequest = onDismiss,
+    ) { shown, canAct ->
         val runtime = shown.first
         val transfers = shown.second
         Column(
@@ -224,7 +227,7 @@ private fun OperationProgressDrawer(
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.titleLarge,
                 )
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = { if (canAct()) onDismiss() }) {
                     Icon(Icons.Default.Close, "关闭进度详情")
                 }
             }
@@ -276,14 +279,18 @@ private fun OperationProgressDrawer(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (state.canCancel) OutlinedButton(
-                    onClick = onCancel,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                ) { Text("取消当前操作") }
+                if (state.canCancel) key(shown.third) {
+                    OutlinedButton(
+                        onClick = { if (canAct() && state.canCancel) onCancel() },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) { Text("取消当前操作") }
+                }
                 if (state.canRetry && state.retryCommand != null) Button(
                     onClick = {
-                        onRetry(state.retryCommand)
-                        onDismiss()
+                        if (canAct() && state.canRetry) {
+                            onRetry(state.retryCommand)
+                            onDismiss()
+                        }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) { Text(if (state.retryCommand == "OPEN_COMPONENTS") "返回组件入口重试" else "重试") }
@@ -294,8 +301,8 @@ private fun OperationProgressDrawer(
                 transfers.forEach { item ->
                     key(item.id) {
                         TransferRow(item = item, now = now, onCancel = {
-                            onCancelTransfer(item.id)
-                        })
+                            if (canAct()) onCancelTransfer(item.id)
+                        }, enabled = visible)
                     }
                 }
                 Text(

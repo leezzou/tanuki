@@ -39,6 +39,17 @@ class FileViewerLayoutTest {
         assertEquals(FileProgressHost.NONE, fileProgressHost(Snapshot(), false))
     }
 
+    @Test fun fileFeedbackKeepsTheMeasuredReaderActionsAndProgressAccessible() {
+        for (inset in listOf(0.dp, 32.dp)) for (height in listOf(48.dp, 96.dp)) {
+            val bottom = FileViewerLayout.transferPillBottomPadding(inset, true, height)
+            assertEquals(bottom, FileViewerLayout.snackbarBottomPadding(inset, bottom, false))
+            assertEquals(bottom + FileViewerLayout.TransferPillHeight + FileViewerLayout.FloatingGap,
+                FileViewerLayout.snackbarBottomPadding(inset, bottom, true))
+            val listBottom = FileViewerLayout.transferPillBottomPadding(inset, false, height)
+            assertEquals(inset + 16.dp, FileViewerLayout.snackbarBottomPadding(inset, listBottom, false))
+        }
+    }
+
     @Test fun measuredViewerBarKeepsFullGapForBothProgressKinds() {
         for (navigation in listOf(0.dp, 24.dp, 104.dp)) for (height in listOf(48.dp, 73.dp, 96.dp)) {
             assertEquals(navigation + height + FileViewerLayout.FloatingGap,

@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
@@ -47,17 +49,31 @@ import kotlinx.coroutines.delay
  * 系统窗口只有 Material 一个动画所有者；宿主常驻，关闭时先 hide 再释放展示快照。
  * 调用方必须传当前模型（关闭时为 null），不能在外层用 if 移除本宿主。
  */
-@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 internal fun <T : Any> TanukiModalSheet(
     value: T?,
     onDismissRequest: () -> Unit,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.(T) -> Unit,
 ) {
+    TanukiModalSheet(value, onDismissRequest) { shown, _ -> content(shown) }
+}
+
+/** 操作回调调用时再检查当前展示代次，避免用离场快照的可见性决定是否执行。 */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+internal fun <T : Any> TanukiModalSheet(
+    value: T?,
+    onDismissRequest: () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.(T, () -> Boolean) -> Unit,
+) {
     var presentation by remember { mutableStateOf(TanukiOverlayState<T>()) }
     presentation = presentation.update(value)
-    val shown = presentation.shown ?: return
-    val generation = presentation.generation
+    val rendered = presentation
+    val shown = rendered.shown ?: return
+    val generation = rendered.generation
+    val mounted = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
+    DisposableEffect(mounted) { onDispose { mounted.set(false) } }
+    val canAct = remember(rendered) { { mounted.get() && presentation.accepts(rendered) } }
     val reduced = TanukiDesign.motion.reducedMotion
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var closing by remember { mutableStateOf(false) }
@@ -80,7 +96,7 @@ internal fun <T : Any> TanukiModalSheet(
     if (reduced && !presentation.open) return
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = {
-            if (presentation.open && presentation.generation == generation) onDismissRequest()
+            if (mounted.get() && presentation.open && presentation.generation == generation) onDismissRequest()
         },
         // 覆盖整个 Surface，包含 Material 自带的 clickable 拖拽柄及其无障碍操作。
         modifier = Modifier.tanukiOverlayInput(presentation.open),
@@ -91,8 +107,13 @@ internal fun <T : Any> TanukiModalSheet(
             shouldDismissOnClickOutside = presentation.open,
         ),
     ) {
+        // 只释放弹窗自身的键盘焦点。不要清空下层页面或快速重开的新窗口的焦点。
+        val windowFocus = LocalFocusManager.current
+        if (!rendered.open) LaunchedEffect(generation) {
+            if (!presentation.open && presentation.generation == generation) windowFocus.clearFocus(force = true)
+        }
         Column {
-            content(shown)
+            content(shown, canAct)
         }
     }
 }
