@@ -65,7 +65,7 @@ try {
         if ($dir) { New-Item -ItemType Directory -Path (Join-Path $created $dir) | Out-Null }
     }
     $files = @('adapters.cjs', 'sessions.cjs', 'session-store.cjs', 'identity.cjs', 'protocol.cjs',
-        'access.cjs', 'service.cjs', 'ci\platform.cjs', 'test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
+        'access.cjs', 'service.cjs', 'host.cjs', 'ci\platform.cjs', 'test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
         'test\sessions.test.cjs', 'test\service.test.cjs')
     if (Test-Path -LiteralPath (Join-Path $source 'files.cjs')) { $files += 'files.cjs' }
     foreach ($file in $files) {
@@ -109,7 +109,8 @@ try {
     $names = @('Node or SQLite', 'standard user', 'private directory', 'npm installation',
         'package layout', 'CLI discovery', 'adapter tests', 'real Codex coverage',
         'session tests', 'host service tests', 'cleanup', 'native turns', 'native permissions',
-        'native interrupt', 'native discovery', 'engine resume', 'npm timeout')
+        'native interrupt', 'native discovery', 'engine resume', 'npm timeout',
+        'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout')
     $code = $child.ExitCode
     if ($code -eq 0) {
         $status = 0

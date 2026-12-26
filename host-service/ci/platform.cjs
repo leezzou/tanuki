@@ -16,6 +16,7 @@ const phases = [
   'real Codex coverage', 'session tests', 'host service tests', 'cleanup',
   'native turns', 'native permissions', 'native interrupt', 'native discovery', 'engine resume',
   'npm timeout',
+  'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout',
 ];
 const required = [
   '官方 Codex app-server', '官方 Codex 生成原生本轮审批', '官方 Codex 中止',
@@ -108,6 +109,18 @@ function tests(env, file) {
     const failed = tap.match(/^not ok \d+ - (.+)$/m)?.[1];
     const index = required.findIndex(prefix => failed?.startsWith(prefix));
     if (index >= 0) phase = 11 + index;
+  }
+  if (file === 'service' && (result.error || result.status !== 0)) {
+    // 仅报告固定错误类别、用例编号与本仓库中的行号，避免泄露临时路径和请求内容。
+    const failures = [...tap.matchAll(/^not ok (\d+) - /gm)].map(m => Number(m[1])).filter(n => n >= 1 && n <= 3);
+    const source = [...tap.matchAll(/[\\/](identity|service(?:\.test)?|host|access|sessions|protocol)\.cjs:(\d+):\d+/g)]
+      .slice(0, 10).map(m => m[1] + ':' + Number(m[2]));
+    if (failures.length) phase = 16 + failures[0];
+    if (/ERR_(?:SSL|TLS|OSSL)|CERT_|certificate|openssl/i.test(tap)) phase = 20;
+    if (/EACCES|EPERM|ENOENT/.test(tap)) phase = 21;
+    if (/code: .forbidden.|code: .invalid_request./.test(tap)) phase = 22;
+    if (/timed out|timeout/i.test(tap) || result.error?.code === 'ETIMEDOUT') phase = 23;
+    console.error('Service checks ' + failures.join(',') + ' at ' + source.join(','));
   }
   verify(!result.error && result.status === 0 && passed.length > 0);
   for (const field of ['skipped', 'fail', 'cancelled', 'todo']) {
