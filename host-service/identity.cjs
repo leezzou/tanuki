@@ -1,0 +1,112 @@
+'use strict';
+// SPDX-License-Identifier: GPL-3.0-or-later
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const tls = require('node:tls');
+const {execFileSync} = require('node:child_process');
+const {X509Certificate} = require('node:crypto');
+const {check, hash, randomUUID, isUuid} = require('./protocol.cjs');
+const windows = process.platform === 'win32';
+const ps = (command, root='') => execFileSync(path.join(process.env.SystemRoot || 'C:\\Windows',
+  'System32','WindowsPowerShell','v1.0','powershell.exe'),
+  ['-NoProfile','-NonInteractive','-Command',"$ErrorActionPreference='Stop';" + command],
+  {encoding:'utf8', windowsHide:true, timeout:30000, stdio:['ignore','pipe','pipe'],
+    env:{...process.env, DOUYA_ACL_PATH:root}}).trim();
+
+function standardUser() {
+  if (windows) {
+    const admin = ps('$u=[Security.Principal.WindowsIdentity]::GetCurrent();' +
+      '([Security.Principal.WindowsPrincipal]::new($u)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)');
+    check(admin === 'False', 'forbidden');
+  } else {
+    check(process.getuid() > 0 && process.geteuid() === process.getuid(), 'forbidden');
+  }
+}
+function storageRoot() {
+  const home = windows ? process.env.LOCALAPPDATA : os.homedir();
+  check(home && path.isAbsolute(home), 'unavailable');
+  return path.join(home, windows ? 'DouyaHost' : '.douya-host');
+}
+function owned(file, dir = false) {
+  const st = fs.lstatSync(file);
+  check(dir ? st.isDirectory() : st.isFile() && st.size < 65536, 'forbidden');
+  if (!windows) check(st.uid === process.getuid() && !(st.mode & 0o077), 'forbidden');
+}
+function privateDir(root) {
+  check(path.isAbsolute(root));
+  if (!fs.existsSync(root)) fs.mkdirSync(root, {mode:0o700});
+  owned(root, true);
+  // 仅收窄专属数据子目录的权限。绝不改用户项目 ACL。
+  if (windows) {
+    ps('$p=$env:DOUYA_ACL_PATH;$s=[Security.Principal.WindowsIdentity]::GetCurrent().User;' +
+       '$a=Get-Acl -LiteralPath $p;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s.Value){throw "owner"};' +
+       '$a.SetAccessRuleProtection($true,$false);' +
+       'foreach($r in $a.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])){$a.RemoveAccessRuleSpecific($r)};' +
+       '$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s,"FullControl","ContainerInherit,ObjectInherit","None","Allow"));' +
+       'Set-Acl -LiteralPath $p -AclObject $a',root);
+  }
+  return fs.realpathSync(root);
+}
+
+function makeIdentity(root, target) {
+  const dir = fs.mkdtempSync(path.join(root,'.new-'));
+  try {
+    const write = (n,b) => fs.writeFileSync(path.join(dir,n),b,{mode:0o600,flag:'wx'});
+    write('id',randomUUID());
+    if (windows) {
+      // 使用系统 .NET 生成临时密钥，不导入系统证书库，也无需另装 OpenSSL。
+      const parts = ps('$k=[Security.Cryptography.RSA]::Create();$k.KeySize=2048;' +
+        '$r=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=Douya Host",$k,'+
+        '[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1);' +
+        '$c=$r.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5),[DateTimeOffset]::UtcNow.AddYears(2));' +
+        '[Convert]::ToBase64String($c.RawData);[Convert]::ToBase64String($c.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx,""));' +
+        '$c.Dispose();$k.Dispose()').split(/\r?\n/);
+      check(parts.length === 2,'unavailable');
+      write('certificate',Buffer.from(parts[0],'base64'));
+      write('identity.pfx',Buffer.from(parts[1],'base64'));
+    } else {
+      const openssl = ['/usr/bin/openssl','/usr/local/bin/openssl','/opt/homebrew/bin/openssl'].find(f => fs.existsSync(f));
+      check(openssl, 'unsupported');
+      execFileSync(openssl, ['req','-new','-x509','-newkey','rsa:2048','-nodes','-sha256','-days','730',
+        '-subj','/CN=Douya Host','-keyout','identity.key','-out','certificate'],
+        {cwd:dir, env:{PATH:'/usr/bin:/bin'}, timeout:30000, stdio:'ignore'});
+      for (const f of ['identity.key','certificate']) fs.chmodSync(path.join(dir,f),0o600);
+    }
+    fs.renameSync(dir,target);
+  } finally {
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+}
+function identity(root) {
+  const dir = path.join(root,'identity');
+  if (!fs.existsSync(dir)) makeIdentity(root,dir);
+  owned(dir,true);
+  const read = f => {
+    const p = path.join(dir,f);
+    owned(p);
+    return fs.readFileSync(p);
+  };
+  const hostId = read('id').toString();
+  const cert = read('certificate');
+  const x = new X509Certificate(cert);
+  check(isUuid(hostId) && Date.parse(x.validFrom) <= Date.now() && Date.parse(x.validTo) > Date.now(), 'stale');
+  const options = windows ? {pfx:read('identity.pfx'), passphrase:''} : {cert,key:read('identity.key')};
+  options.minVersion = 'TLSv1.2';
+  tls.createSecureContext(options);
+  return {hostId, fingerprint:hash(x.raw), options};
+}
+
+function relativeInside(dir,file) {
+  const rel = path.relative(dir,file);
+  return rel !== '..' && !rel.startsWith('..'+path.sep) && !path.isAbsolute(rel);
+}
+function workspace(root, dir) {
+  const cwd = fs.realpathSync(dir);
+  const st = fs.statSync(cwd,{bigint:true});
+  const home = fs.realpathSync(os.homedir());
+  check(st.isDirectory() && !relativeInside(root,cwd) && !relativeInside(cwd,root) &&
+    !relativeInside(cwd,home) && !cwd.split(path.sep).some(n => /^\.(ssh|gnupg|aws|kube|codex|claude|gemini|config|douya-host)$/i.test(n)), 'forbidden');
+  return {cwd, workspaceId:hash(JSON.stringify([cwd,String(st.dev),String(st.ino)]))};
+}
+module.exports = {standardUser, storageRoot, privateDir, identity, workspace, relativeInside};

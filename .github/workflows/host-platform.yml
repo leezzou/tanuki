@@ -1,0 +1,58 @@
+name: Host platform
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'host-service/**'
+      - '.github/workflows/host-platform.yml'
+  pull_request:
+    paths:
+      - 'host-service/**'
+      - '.github/workflows/host-platform.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-platform-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native-cli:
+    name: Codex loopback (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: 仅使用 GitHub 托管环境
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: exit 1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: host-service
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 在普通用户的临时目录运行真实 Codex 和本机回环
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          env -i PATH=/usr/bin:/bin TMPDIR="$RUNNER_TEMP" LANG=en_US.UTF-8 \
+            "$(command -v node)" host-service/ci/platform.cjs
+      - name: 在临时标准用户下运行真实 Codex 和本机回环
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DOUYA_RUNNER: ${{ runner.environment }}
+          DOUYA_IMAGE: ${{ matrix.os }}
+        run: ./host-service/ci/windows.ps1

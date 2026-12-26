@@ -1,7 +1,7 @@
 package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
-import com.tanuki.host.Host
+import com.tanuki.host.PipeHost
 import com.tanuki.host.HostKey
 import java.lang.ref.WeakReference
 import com.tanuki.agents.DeviceTools
@@ -449,7 +449,7 @@ internal class AgentPool(
     private val runtime: RuntimeManager, private val connectionId: Int?, val relayOnly: Boolean = false,
     store: AgentSessionStore = AgentSessionStore(AgentFiles(runtime.context)),
     customFactory: (RuntimeManager, () -> Long, () -> Boolean) -> CustomCli = ::localCustomCli,
-    private val host: Host? = null,
+    private val host: PipeHost? = null,
     private val device: (AgentProgram, () -> Boolean) -> DeviceTools? = { program, active ->
         runtime.deviceTools.forAgent(program, active)
     },

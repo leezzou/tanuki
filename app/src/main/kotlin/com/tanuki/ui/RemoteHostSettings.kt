@@ -1,6 +1,7 @@
 package com.tanuki.ui
 
 import android.content.ClipboardManager
+import com.tanuki.chat.showSelectedSsh
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -232,6 +233,13 @@ private fun RemoteHostSettingsContent(
     val currentModel by rememberUpdatedState(model)
     val currentHosts by rememberUpdatedState(discovery.hosts)
     val onReady by rememberUpdatedState(onConnected)
+    val runtime = (LocalContext.current.applicationContext as com.tanuki.TanukiApp).runtime
+    val controller = runtime.remoteHost
+    fun enterSsh(page: com.tanuki.runtime.RemoteHostStatus) {
+        if (!controller.showSelectedSsh(page, { runtime.hosts.desktops?.leave() }, onReady)) {
+            scanNotice = "连接已变化，请重新选择电脑"
+        }
+    }
     // 连接测试不创建活动连接。仅在本页期间产生新的活动编号时，自动进入这台电脑。
     var observedConnection by remember { mutableStateOf(model.remote.agentConnectionId) }
     LaunchedEffect(model.remote.agentConnectionId, model.remoteAttemptSucceeded) {
@@ -240,14 +248,13 @@ private fun RemoteHostSettingsContent(
             observedConnection = newId
             if (quick == null) {
                 wizard = null
-                onReady()
+                enterSsh(model.remote)
             }
         }
     }
     val connectionsEnabled = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     val saved = model.remoteHost
     // 屏幕快照只能用于显示，重试和编辑还要向控制器出示生成当前按钮的同一份状态。
-    val controller = (LocalContext.current.applicationContext as com.tanuki.TanukiApp).runtime.remoteHost
     val active by controller.ui.collectAsState()
     LaunchedEffect(controller) {
         controller.consumeReview()?.let { profile ->
@@ -269,8 +276,10 @@ private fun RemoteHostSettingsContent(
     }
     fun returnTo(profile: RemoteHostProfile?, id: Int) {
         actions.launch {
-            if (expected != null && controller.returnTo(expected, profile, id)) onReady()
-            else scanNotice = "连接已变化，请重新选择电脑"
+            if (expected != null && controller.returnTo(expected, profile, id)) {
+                val page = controller.ui.value.status
+                if (page.agentConnectionId == id) enterSsh(page) else scanNotice = "连接已变化，请重新选择电脑"
+            } else scanNotice = "连接已变化，请重新选择电脑"
         }
     }
     val last = remember(expected) { expected?.recovery(RemoteRecoverySource.SAVED) }
@@ -328,7 +337,7 @@ private fun RemoteHostSettingsContent(
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         ComputerStatusCard(
             model = model,
-            onOpen = onConnected,
+            onOpen = { enterSsh(model.remote) },
             onCancel = { model.remoteCancellableId?.let { c.cancelRemoteAttempt(it) } },
             onDisconnect = c.disconnectRemoteHost,
             onStopManaged = c.stopManagedRemote,
@@ -405,6 +414,7 @@ private fun RemoteHostSettingsContent(
             onSshRelay = { openPairingWizard(it) },
             hasSshHistory = saved != null || model.remoteProfiles.isNotEmpty() || model.remote.sshConnected,
             onAddress = { address -> if (canOpenWizard()) quick = QuickComputer(address) },
+            onOpenDesktop = onConnected,
             onVerified = c.computerVerified
         )
         LanDiscoveryCard(
@@ -445,7 +455,7 @@ private fun RemoteHostSettingsContent(
         }, onConnected = {
             if (quick === entry) {
                 quick = null
-                onConnected()
+                enterSsh(model.remote)
             }
         }, onScan = { openEntry(ComputerEntry.SCAN) }, onPaste = { openEntry(ComputerEntry.PASTE) },
             correction = entry.correction)

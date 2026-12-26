@@ -1,5 +1,9 @@
 # 签名、打包与 GitHub Release
 
+## 电脑端附件
+
+从 0.1.58 起，本项目手工发布时使用 --include-ssh-helper 和 --include-host，额外核对 douya-host.zip、SHA 清单与源码的一致性。电脑端依赖用户设备的 Node.js 和官方 CLI。确认不包含本机配置、安装缓存、账号或其他生成文件。带有电脑服务改动时检查 Host platform 的每个系统结果。
+
 ## 从 Tanuki 0.1.21 升级到豆芽
 
 Tanuki 0.1.21 的开发验证渠道使用 `com.tanuki.modern.workspacecheck` 和 versionCode 26。豆芽延续该包名、证书、更新仓库、清单格式与六个附件的命名。应用名称和新发布的标题改为「豆芽」。发布前需核对实际公开版本、已保留身份及同包安装下限，选择更高的 versionCode。

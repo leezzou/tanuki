@@ -680,7 +680,8 @@ void main() {
     expect(find.text('未收到有效的助手清单'), findsOneWidget);
     expect(find.textContaining('POSIX'), findsOneWidget);
     expect(find.textContaining('WSL'), findsOneWidget);
-    expect(find.textContaining('DSH Go'), findsOneWidget);
+    expect(find.textContaining('豆芽电脑端'), findsOneWidget);
+    expect(find.textContaining('DSH Go'), findsNothing);
     expect(find.text('SSH 找不到 Node.js'), findsNothing);
     expect(find.text('Codex'), findsNothing);
     expect(find.text('检查更新'), findsNothing);

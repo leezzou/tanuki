@@ -25,9 +25,30 @@ class ComponentReinstallTest {
             isolated.forEach { baseContext.deleteSharedPreferences("${directory.name}-$it") }
         }
     }
-    private suspend fun awaitIdle(m:RuntimeManager) {
-        withTimeout(720000) { while(m.hasActiveOperation)delay(100) }
+    private suspend fun awaitIdle(m: RuntimeManager, layer: String = "") {
+        // 完整卸载、解压和复核会处理大量小文件。仅为真实镜像回归留出慢速模拟器的等待时间。
+        val started = android.os.SystemClock.elapsedRealtime()
+        val deadline = if (layer.isEmpty()) 720_000L else 1_800_000L
+        fun report(state: String) {
+            if (layer.isEmpty()) return
+            val elapsed = android.os.SystemClock.elapsedRealtime() - started
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+                putString("componentStep", "$layer $state elapsedMs=$elapsed")
+            })
+        }
+        report("start")
+        withTimeout(deadline) {
+            var nextReport = started + 60_000L
+            while (m.hasActiveOperation) {
+                delay(100)
+                if (android.os.SystemClock.elapsedRealtime() >= nextReport) {
+                    report("waiting")
+                    nextReport += 60_000L
+                }
+            }
+        }
         assertEquals("component failed: ${m.state.value.error}","",m.state.value.error)
+        report("done")
     }
     private fun marker(file:File,text:String) { file.parentFile!!.mkdirs();file.writeText(text) }
     private suspend fun cleanup(m:RuntimeManager,directory:File) {
@@ -536,10 +557,12 @@ class ComponentReinstallTest {
                 assertFalse(owner.stopped)
             }
             owner.current.stop()
-            m.components.uninstall(RuntimeComponent.NODE);awaitIdle(m)
+            m.components.uninstall(RuntimeComponent.NODE)
+            awaitIdle(m,"uninstall-node")
             assertFalse(m.components.state.value.nodeInstalled)
             assertTrue(m.components.state.value.ubuntuInstalled);assertData()
-            m.components.install(RuntimeComponent.NODE);awaitIdle(m)
+            m.components.install(RuntimeComponent.NODE)
+            awaitIdle(m,"install-node")
             verifyStoppedAndResume()
             assertTrue(m.components.state.value.nodeInstalled);nodeVersion();assertData()
             assertFalse(m.components.state.value.dshInstalled)
@@ -624,13 +647,15 @@ class ComponentReinstallTest {
             }
             m.mutation.withLock { m.ensurePnpm() }
             owner.current.stop()
-            m.components.uninstall(RuntimeComponent.UBUNTU);awaitIdle(m)
+            m.components.uninstall(RuntimeComponent.UBUNTU)
+            awaitIdle(m,"uninstall-ubuntu")
             assertFalse(m.components.state.value.ubuntuInstalled)
             assertTrue(m.components.state.value.nodeInstalled)
             assertTrue(File(m.paths.pnpm,"${RuntimeManager.PNPM}/.verified").isFile)
             assertEquals(nodeHash,Downloader.hash(File(m.paths.node,"bin/node")));assertData()
-            // Reinstall Ubuntu again; required-tool checks must preserve the independent Node and user data.
-            m.components.install(RuntimeComponent.UBUNTU);awaitIdle(m)
+            // 重装 Ubuntu 后复核独立的 Node、必要工具与用户数据。
+            m.components.install(RuntimeComponent.UBUNTU)
+            awaitIdle(m,"install-ubuntu")
             verifyStoppedAndResume()
             assertTrue(m.components.state.value.ubuntuInstalled);nodeVersion();assertData()
             val pnpm=m.launcher.run(m.paths.root,listOf("/opt/node/bin/node","/opt/pnpm/${RuntimeManager.PNPM}/package/bin/pnpm.cjs","--version"))
@@ -669,7 +694,7 @@ class ComponentReinstallTest {
         check(!m.components.state.value.dshInstalled)
         m.backends.current.stop()
         m.components.install(RuntimeComponent.UBUNTU, force = true)
-        awaitIdle(m)
+        awaitIdle(m,"repair-ubuntu")
         val state = m.components.state.value
         assertTrue(state.ubuntuInstalled && !state.incompleteUbuntu && state.nodeInstalled)
         assertFalse(state.dshInstalled)

@@ -97,7 +97,7 @@ internal fun ComputerEntryCard(
     }
     @Composable
     fun PreparationRow() {
-        ActionRow("电脑怎么准备？", if (guideFirst) "同一 Wi-Fi 或跨网连接" else null,
+        ActionRow("电脑怎么准备？", if (guideFirst) "下载豆芽电脑端，或使用 SSH" else null,
             enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { open(ComputerEntry.GUIDE) })
     }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
@@ -109,7 +109,7 @@ internal fun ComputerEntryCard(
             ActionRow("输入电脑地址", "电脑开启 SSH 后，填写地址和用户名", enabled = idle(),
                 glyph = TanukiGlyph.Terminal, onClick = { if (idle()) onAddress() })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("扫码连接电脑", "局域网 SSH、DSH Go 电脑版或远程配对码", enabled = idle(),
+            ActionRow("扫码连接电脑", "豆芽电脑端、局域网 SSH 或远程配对码", enabled = idle(),
                 glyph = TanukiGlyph.Scan, onClick = { open(ComputerEntry.SCAN) })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("粘贴连接信息", "配对链接或 SSH 命令", enabled = idle(),
@@ -148,7 +148,7 @@ internal fun ComputerEntryCard(
 @Composable
 internal fun ComputerPairing(
     enabled: Boolean, scanner: ComputerScanSession, onSshRelay: (String) -> Unit, onAddress: (String) -> Unit,
-    hasSshHistory: Boolean = false, onVerified: () -> Unit
+    hasSshHistory: Boolean = false, onOpenDesktop: () -> Unit = {}, onVerified: () -> Unit
 ) {
     val visit = rememberComputerVisit(onVerified)
     val context = LocalContext.current
@@ -162,9 +162,12 @@ internal fun ComputerPairing(
     var pending by remember { mutableStateOf<PairedComputer?>(null) }
     var deleting by remember { mutableStateOf(false) }
     var link by remember(scanner) { mutableStateOf<DesktopLink?>(null) }
+    val desktops = (context.applicationContext as com.tanuki.TanukiApp).runtime.hosts.desktops
+    var invitation by remember(scanner) { mutableStateOf<com.tanuki.host.net.HostInvitation?>(null) }
+    val opening by rememberUpdatedState(onOpenDesktop)
     val currentScanner by rememberUpdatedState(scanner)
     val accept by rememberUpdatedState(enabled)
-    val available = enabled && flow == null && link == null && pending == null && !deleting
+    val available = enabled && flow == null && link == null && pending == null && invitation == null && !deleting
     val idle = available && scanner.request == null
 
     fun connect(id: String) {
@@ -207,11 +210,23 @@ internal fun ComputerPairing(
             }
         }
     }
+    if (desktops != null) {
+        PairedDesktopList(desktops, idle) { if (currentScanner === scanner && accept) opening() }
+        invitation?.let { invite ->
+            DesktopInvitation(desktops, invite, { invitation = null }) {
+                if (invitation === invite && currentScanner === scanner && accept) {
+                    invitation = null
+                    opening()
+                }
+            }
+        }
+    }
     ComputerEntryCard(
         enabled = available, scanner = scanner, onAddress = { onAddress("") }, onStart = { failure = null },
         guideFirst = !hasSshHistory && entries.isEmpty()
     ) { target ->
         when (target) {
+            is ComputerCode.Host -> if (desktops == null) failure = "电脑连接暂不可用" else invitation = target.invitation
             is ComputerCode.Desktop -> link = target.link
             is ComputerCode.Remote -> flow = PairFlow(target.code)
             is ComputerCode.Ssh -> onSshRelay(target.link)

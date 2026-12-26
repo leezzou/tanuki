@@ -1,6 +1,7 @@
 package com.tanuki
 
 import com.tanuki.runtime.*
+import com.tanuki.chat.showSelectedSsh
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.Base64
@@ -167,6 +168,35 @@ class LiveRemoteHostsTest {
         assertEquals(2, links.size)
         assertFalse(pipe.closed)
         pipe.close()
+    }
+
+    @Test fun onlySelectingTheLiveSshPageCanReplaceADesktopConversation() = runBlocking {
+        var desktop = true
+        var opened = 0
+        fun show(visible: RemoteHostStatus) = controller.showSelectedSsh(visible,
+            leaveDesktop = { desktop = false },
+            open = { assertFalse(desktop); opened++ })
+        val phone = selected
+        assertFalse(show(phone))
+        val a = connect(original)
+        assertTrue(show(a))
+        assertFalse(desktop)
+        desktop = true
+        val b = connect(other)
+        assertFalse(show(a))
+        assertTrue(desktop)
+        assertTrue(controller.selectConnected(b.id, a.id))
+        assertFalse(show(b))
+        assertTrue(desktop)
+        assertTrue(show(selected))
+        assertEquals(2, opened)
+        assertFalse(desktop)
+        desktop = true
+        assertTrue(controller.disconnectConnected(a.id))
+        assertFalse(show(a))
+        assertFalse(show(selected))
+        assertEquals(2, opened)
+        assertTrue(desktop)
     }
 
     @Test fun selectingTwoComputersAndPhoneDoesNotRedialOrMoveAgentChannels() = runBlocking {

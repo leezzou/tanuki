@@ -9,7 +9,7 @@ internal class HostKey private constructor(
     val connectionId: Int?,
 ) {
     val id: String by lazy {
-        if (connectionId == null) "phone" else MessageDigest.getInstance("SHA-256")
+        if (archive == "phone") "phone" else MessageDigest.getInstance("SHA-256")
             .digest(archive.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
     override fun equals(other: Any?) =
@@ -19,6 +19,11 @@ internal class HostKey private constructor(
 
     companion object {
         val Phone = HostKey("phone", null)
+
+        fun desktop(host: String, device: String): HostKey {
+            require(host.isNotBlank() && device.isNotBlank())
+            return HostKey("desktop:$host:$device", null)
+        }
 
         fun ssh(connection: Int, scope: String, fingerprint: String): HostKey {
             require(connection > 0 && scope.isNotBlank() && fingerprint.isNotBlank())

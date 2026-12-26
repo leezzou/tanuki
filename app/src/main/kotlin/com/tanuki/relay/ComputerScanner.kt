@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
 internal sealed interface ComputerCode {
     class Remote(val code: PairCode) : ComputerCode
     class Desktop(val link: DesktopLink) : ComputerCode
+    class Host(val invitation: com.tanuki.host.net.HostInvitation) : ComputerCode
     class Ssh(val link: String) : ComputerCode
     class DirectSsh(val link: String) : ComputerCode
 }
@@ -64,6 +65,13 @@ internal fun readPastedComputerCode(value: String): ComputerCode {
 internal fun readComputerCode(value: String): ComputerCode {
     pairRequire(value.length in 1..8192, "请使用电脑生成的配对码")
     val raw = value.trim()
+    if (raw.startsWith("douya-host://")) {
+        return try {
+            ComputerCode.Host(com.tanuki.host.net.HostInvitation.parse(raw))
+        } catch (_: Exception) {
+            throw PairProblem("豆芽配对信息不完整，请在电脑端按 p 重新生成")
+        }
+    }
     if (raw.startsWith("ssh://")) {
         // 先核对数值内网地址，再复用手输解析。扫码只预填登录表单，不接受凭据和信任指令。
         val lan = raw == value.trim(' ', '\r', '\n') && desktopAddress(raw.substringAfter('@', "")) != null
@@ -85,7 +93,7 @@ internal fun readComputerCode(value: String): ComputerCode {
 }
 
 @Composable
-private fun SecureComputerSheet(
+internal fun SecureComputerSheet(
     title: String, close: () -> Unit, closeLabel: String = "取消", content: @Composable ColumnScope.() -> Unit
 ) {
     Dialog(onDismissRequest = close, properties = DialogProperties(
@@ -211,7 +219,7 @@ internal fun ComputerScanner(
         }
     }) {
         if (!manual && !reading) {
-            Text("DSH Go 电脑版请打开「设备 → 连接手机」。", style = MaterialTheme.typography.bodyMedium)
+            Text("只扫自己电脑上的码。没有二维码时，在豆芽电脑端按 p 生成。", style = MaterialTheme.typography.bodyMedium)
             TanukiResponsiveActionRow {
                 TextButton(onClick = {
                     if (active() && !manual && !reading) step = ScanStep.HELP

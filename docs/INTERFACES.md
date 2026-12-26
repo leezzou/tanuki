@@ -1,5 +1,9 @@
 # 豆芽接口契约
 
+## 0.1.58 电脑通信
+
+手机与电脑建立固定证书的 HTTPS 连接，使用 [v1 信封](../host-service/protocol.cjs)。[桌面会话](../host-service/SESSIONS.md)按设备与工作区保存任务身份、事件序号和确认回执。未知操作拒绝。切换页面沿用原有 HostManager，电脑会话的任务、文件、草稿和授权独立于本机和 SSH。
+
 ## 0.1.57 主机选择
 
 [HostManager](../app/src/main/kotlin/com/tanuki/chat/HostManager.kt)为页面输出设备清单、前台状态与设备上的助手和会话。切换或断开时 Flutter 回传宿主生成的选择标识。选择操作只在原页面与连接仍有效时提交。断开还要复核任务。变更后使用宿主的下一帧更新焦点。标识不携带登录凭据，不跨 Activity 或重新连接复用。

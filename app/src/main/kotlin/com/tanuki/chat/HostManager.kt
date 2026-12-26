@@ -1,8 +1,10 @@
 package com.tanuki.chat
 
 import com.tanuki.host.AndroidHost
-import com.tanuki.host.Host
+import com.tanuki.host.PipeHost
 import com.tanuki.host.HostDirectory
+import com.tanuki.host.net.DesktopNetwork
+import com.tanuki.host.net.desktopNetwork
 import com.tanuki.host.HostKey
 import com.tanuki.host.HostPage
 import com.tanuki.host.SshHost
@@ -29,6 +31,17 @@ internal class HostView(
         private set
 
     fun current() = manager.current(page, original)
+    val desktop get() = if (current()) manager.desktops?.current else null
+
+    fun desktopAction(args: Map<*, *>) {
+        check(current())
+        val network = checkNotNull(manager.desktops)
+        if (args["op"] == "back") {
+            val active = checkNotNull(network.current)
+            check(active.key.id == args["id"] && active.ticket == args["ticket"])
+            network.leave()
+        } else network.action(args)
+    }
 
     fun rows(): List<Frame> {
         if (!current()) return emptyList()
@@ -53,22 +66,35 @@ internal class HostView(
     }
 }
 
+/** 仅在用户打开已核对的 SSH 连接时释放电脑服务的前台焦点。掉线、失败和后台重连都不能抢走对话。 */
+internal fun com.tanuki.runtime.RemoteHostController.showSelectedSsh(
+    page: RemoteHostStatus, leaveDesktop: () -> Unit, open: () -> Unit,
+): Boolean {
+    if (ui.value.status !== page || !page.sshConnected || !keeps(page)) return false
+    leaveDesktop()
+    open()
+    return true
+}
+
 /** 应用持有进程和会话。Activity 只在前台借用对应的池，不挂住视图、登录窗口或麦克风。 */
 internal class HostManager(
     private val runtime: RuntimeManager,
     private val remote: com.tanuki.runtime.RemoteHostController = runtime.remoteHost,
     private val access: com.tanuki.runtime.AgentAccess = runtime.agentAccess,
-    private val openPool: (Host) -> AgentPool = { AgentPool(runtime, it.key.connectionId, host = it) },
+    createDesktops: ((CoroutineScope, () -> Unit) -> DesktopNetwork)? =
+        { scope, changed -> desktopNetwork(runtime.context, scope, changed) },
+    private val openPool: (PipeHost) -> AgentPool = { AgentPool(runtime, it.key.connectionId, host = it) },
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob(runtime.scope.coroutineContext.job) + Dispatchers.Main.immediate)
     val revision = MutableStateFlow(0L)
     private var active: HostView? = null
     private var choosing = false
+    val desktops = createDesktops?.invoke(scope, ::changed)
     private val phone = AndroidHost(runtime)
-    private var online = emptyMap<HostKey, Host>()
+    private var online = emptyMap<HostKey, PipeHost>()
     private val directory = HostDirectory { key -> Seat(online.getValue(key)) }
 
-    private inner class Seat(val host: Host) : Closeable {
+    private inner class Seat(val host: PipeHost) : Closeable {
         val pool = openPool(host)
         val anchor = UUID.randomUUID().toString()
         val drafts = com.tanuki.ui.MemoryDshDraftStore()
@@ -86,6 +112,8 @@ internal class HostManager(
         val key: HostKey?,
         val profile: RemoteHostProfile? = null,
         val activity: List<String> = emptyList(),
+        val desktop: String? = null,
+        val focus: String? = null,
     ) {
         override fun toString() = "HostTarget(online=${key != null})"
     }
@@ -105,7 +133,7 @@ internal class HostManager(
     }
 
     private fun sync() {
-        val live = linkedMapOf<HostKey, Host>(HostKey.Phone to phone)
+        val live = linkedMapOf<HostKey, PipeHost>(HostKey.Phone to phone)
         for (status in remote.activeHosts.value + runtime.state.value.remote) {
             val key = status.hostKeyOrNull() ?: continue
             if (key != HostKey.Phone && remote.keeps(status)) live[key] = SshHost(runtime.context, remote, access, status)
@@ -187,22 +215,29 @@ internal class HostManager(
         val ui = remote.ui.value
         val busy = choosing || ui.busy || ui.pendingFingerprint != null
         val paired = ui.profiles.toMutableList()
+        val desk = desktops?.current
+        val focus = desk?.ticket
         val result = mutableListOf<Pair<Target, Frame>>()
         for (key in directory.keys) {
             val (pool, host) = directory.require(key).let { it.pool to it.host }
             val label = if (host !is SshHost) null else paired.firstOrNull { host.matches(it) }
             if (label != null) paired.remove(label)
-            val target = Target(key, activity = activity(pool))
+            val target = Target(key, activity = activity(pool), focus = focus)
             result.add(target to mapOf(
                 "id" to key.id, "anchor" to directory.require(key).anchor, "name" to (label?.let { "${it.name} · ${host.name}" } ?: host.name), "kind" to host.kind,
-                "current" to (key == page.key), "online" to host.connected(), "busy" to busy,
+                "current" to (desk == null && key == page.key), "online" to host.connected(), "busy" to busy,
                 "running" to pool.threads.count { it.running || it.loading } + if (pool.setup.active != null) 1 else 0,
                 "attention" to pool.threads.count { it.needsAttention() },
-                "agents" to if (key == page.key) emptyList() else sessions(pool),
+                "agents" to if (desk == null && key == page.key) emptyList() else sessions(pool),
             ))
         }
+        for (computer in desktops?.all.orEmpty()) {
+            val owners = computer.sessions.filter { it.active }.map { it.id + ":" + it.task }
+            val target = Target(computer.key, activity = owners + computer.phase, desktop = computer.anchor, focus = focus)
+            result.add(target to (computer.header() + ("busy" to (busy || desktops?.links?.value?.editing == true))))
+        }
         for (profile in paired) {
-            result.add(Target(null, profile) to mapOf(
+            result.add(Target(null, profile, focus = focus) to mapOf(
                 "id" to "saved:${profile.id}", "name" to profile.name,
                 "kind" to if (profile.config.sshOnly) "ssh" else "dsh",
                 "current" to false, "online" to false, "busy" to busy,
@@ -220,11 +255,29 @@ internal class HostManager(
         require(session == null || session.isNotBlank() && !create)
         check(devices(view.page).any { it.first == target })
         val key = target.key
+        if (target.desktop != null) {
+            val network = checkNotNull(desktops)
+            val host = network.byAnchor(target.desktop)
+            check(!network.links.value.editing && host.key == key)
+            if (disconnect) {
+                require(session == null && !create && host.connected())
+                network.pause(host.anchor)
+            } else {
+                if (!host.connected()) {
+                    require(!create && session == null)
+                    network.resume(host.anchor)
+                }
+                if (network.current == null) view.agents.leavePage()
+                network.show(host.anchor, session, create)
+            }
+            return false
+        }
         if (key == null) {
             require(!disconnect && !create && session == null)
             val profile = checkNotNull(target.profile)
             check(profile in remote.ui.value.profiles)
             remote.reviewProfile(profile)
+            desktops?.leave()
             return true
         }
         require(!disconnect || key != HostKey.Phone && session == null && !create)
@@ -243,6 +296,7 @@ internal class HostManager(
                         check(remote.selectConnected(view.page.key.connectionId, key.connectionId))
                     }
                     check(runtime.state.value.remote.hostKeyOrNull() == key)
+                    desktops?.leave()
                     val shown = active
                     if (shown != null && shown.page.key == key) applyIntent(shown)
                 }
@@ -260,6 +314,7 @@ internal class HostManager(
     override fun close() {
         active = null
         pending = null
+        desktops?.close()
         scope.cancel()
         directory.close()
     }
