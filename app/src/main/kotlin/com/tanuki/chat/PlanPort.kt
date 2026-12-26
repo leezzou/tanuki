@@ -135,10 +135,10 @@ internal object PlanPort {
         }
     }
 
-    fun grant(binding: ChannelBinding, address: String): JSONObject {
+    fun grant(binding: ChannelBinding, address: String, task: (() -> Boolean)? = null): JSONObject {
         val ticket =
             passes.issue(
-                PlanSelection(binding.id, binding.revision, binding.model, binding.agent.name)
+                PlanSelection(binding.id, binding.revision, binding.model, binding.agent.name), task
             )
         val deepSeek = validDeepSeekId(binding.id)
         return JSONObject().put("provider", if (deepSeek) DEEPSEEK_PROVIDER else "plan")
@@ -163,7 +163,7 @@ internal object PlanPort {
             val owner = checkNotNull(host)
             val service = owner.broker
             fun local() = host === owner && owner.state.value.remote.usingPhone
-            check(local())
+            var grant: PlanPasses.Entry? = null
             val fields = header.split(' ')
             val size = fields.last().toInt()
             require(size in 1..8 * 1024 * 1024)
@@ -172,12 +172,12 @@ internal object PlanPort {
                 when {
                     fields.size == 4 && (fields[1] == "cli" || fields[1] == "cli2") -> {
                         negotiated = fields[1] == "cli2"
-                        checkNotNull(passes.consume(fields[2]))
+                        checkNotNull(passes.redeem(fields[2])).also { grant = it }.choice
                     }
                     (fields.size == 6 && fields[1] == "dsh") ||
                         (fields.size == 7 && fields[1] == "dsh2") -> {
                         require(
-                            remote != null &&
+                            local() && remote != null &&
                                 remote.host == fields[2] &&
                                 remote.pid > 0 &&
                                 remote.pid == socket.peerCredentials.pid &&
@@ -197,6 +197,9 @@ internal object PlanPort {
                     }
                     else -> error("无效的请求")
                 }
+            // 单次凭据只归属本机已启动的 CLI 回合。DSH 继续核对前台、连接标识和对端进程。
+            fun allowed() = host === owner && (grant?.valid(local()) ?: local())
+            check(allowed())
             val payload = ByteArray(size)
             val deadline = SystemClock.elapsedRealtime() + 15000
             var offset = 0
@@ -219,7 +222,7 @@ internal object PlanPort {
                             ChannelAccess.DSH,
                         )
                     }
-            check(local())
+            check(allowed())
             verified = true
             // 请求体已收完，之后不能用握手超时误杀等待首字的长推理。
             socket.soTimeout = 0

@@ -12,6 +12,10 @@
 
 相机和图片识别都支持深色或浅色背景。图片识别失败时，保留完整方码和四周空白再试。配对图只在本机解析，请勿转发。
 
+## 已连接一台电脑，想再加一台
+
+从左侧栏打开「连接或管理电脑」。输入另一台电脑的地址，核对指纹后登录。两台电脑可以同时保持连接。直接点另一台设备继续聊天。主动断开当前的 SSH 可能会中断这台电脑的任务。详见[设备与会话](HOSTS.md)。
+
 ## 手机和电脑不在同一网络
 
 点「连接电脑 → 电脑怎么准备？ → 不在同一网络」。如果检查 SSH 时网络不可达或等待超时，也可以点「跨网络怎么连？」。超时可能有多种原因，仍可切回 Mac、Windows 或 Linux 的同网准备步骤。
@@ -57,7 +61,7 @@
 
 **电脑上有 DSH Go** 就用「设备 → 连接手机」。手机点「扫码连接电脑」，只扫描自己电脑上刚显示的二维码，核对名称和局域网地址后选择助手。如果想直接运行 Shell 命令，请走下面的 SSH 方式。
 
-**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.56)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.56/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
+**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.57)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.57/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
 
 ```sh
 node douya-ssh.mjs

@@ -76,7 +76,8 @@ class SshTeamDeviceTest {
         coroutineScope {
             val connection = checkNotNull(host.agentConnectionId)
             val scope = UUID.randomUUID().toString()
-            fun current() = controller.ui.value.status.let {
+            fun current() = controller.keeps(host)
+            fun displayed() = controller.ui.value.status.let {
                 it.phase == RemotePhase.SSH_ONLY && it.agentConnectionId == connection &&
                     it.fingerprint == host.fingerprint && it.agentScope == host.agentScope
             }
@@ -91,7 +92,7 @@ class SshTeamDeviceTest {
             var disconnecting = false
             var lostPages = 0
             val pages = SshTerminalPages(this,
-                owner = { token -> connection.takeIf { token == scope && current() } },
+                owner = { token -> connection.takeIf { token == scope && displayed() } },
                 open = controller::openSshPty,
                 onEnd = { _, lost -> if (lost) lostPages++ })
             val rounds = ParallelRounds(::current, peer = { id ->
@@ -152,6 +153,13 @@ class SshTeamDeviceTest {
                 check(rounds.frames.isEmpty() && members.all { it.attempt == 0 })
                 start(true)
                 check(rounds.active && members.all { it.running })
+                // 电脑上的两个助手仍在等待输入。临时切回手机不能关闭任务，旧主机也不能领取页面终端。
+                check(controller.selectConnected(connection, null))
+                check(!displayed() && current() && controller.activeHosts.value.single() == host)
+                check(rounds.active && members.all { it.live && it.running })
+                check(runCatching { controller.openSshPty(connection, 80, 24) { true }.close() }.isFailure)
+                check(controller.selectConnected(null, connection))
+                check(displayed() && current() && members.all { it.live && it.running })
                 val page = pages.bind("fixture-page", scope, register = true)
                 check(runCatching { pages.bind("fixture-page", "stale", false) }.isFailure)
                 val tab = page.tabs.create(80, 24)

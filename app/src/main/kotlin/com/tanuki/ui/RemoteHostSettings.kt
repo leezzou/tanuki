@@ -249,10 +249,29 @@ private fun RemoteHostSettingsContent(
     // 屏幕快照只能用于显示，重试和编辑还要向控制器出示生成当前按钮的同一份状态。
     val controller = (LocalContext.current.applicationContext as com.tanuki.TanukiApp).runtime.remoteHost
     val active by controller.ui.collectAsState()
+    LaunchedEffect(controller) {
+        controller.consumeReview()?.let { profile ->
+            if (currentModel.remoteProfiles.contains(profile)) pendingConnect = profile
+        }
+    }
     val expected = active.takeIf {
         it.status == model.remote && it.attemptReceipt == model.remoteAttemptReceipt &&
             it.failure === model.remoteFailure && it.saved == saved && it.profiles == model.remoteProfiles &&
             it.sourceProfileId == model.remoteSourceProfileId && connectionsEnabled
+    }
+    val live by controller.activeHosts.collectAsState()
+    val actions = rememberCoroutineScope()
+    val lastOnline = remember(expected, live) { expected?.let { controller.attached(it, null) } }
+    val profileLinks = remember(expected, live) {
+        expected?.profiles.orEmpty().mapNotNull { profile ->
+            expected?.let { controller.attached(it, profile) }?.let { profile.id to it }
+        }.toMap()
+    }
+    fun returnTo(profile: RemoteHostProfile?, id: Int) {
+        actions.launch {
+            if (expected != null && controller.returnTo(expected, profile, id)) onReady()
+            else scanNotice = "连接已变化，请重新选择电脑"
+        }
     }
     val last = remember(expected) { expected?.recovery(RemoteRecoverySource.SAVED) }
     val editable = remember(expected) { expected?.recovery(RemoteRecoverySource.SAVED, forEdit = true) }
@@ -315,7 +334,8 @@ private fun RemoteHostSettingsContent(
             onStopManaged = c.stopManagedRemote,
             onEdit = editable?.let { { recover(RemoteRecoverySource.SAVED, edit = true) } },
             onForget = { confirmForget = c.forgetRemoteHost },
-            onConnectSaved = last?.takeUnless {
+            savedOnline = lastOnline != null,
+            onConnectSaved = if (lastOnline != null) { { returnTo(null, lastOnline) } } else last?.takeUnless {
                 failed != null && !failed.testOnly && it.config == failed.config && it.profileId == failed.profileId
             }?.let { { recover(RemoteRecoverySource.SAVED) } }
         )
@@ -361,7 +381,11 @@ private fun RemoteHostSettingsContent(
         if (model.remoteProfiles.isNotEmpty()) {
             SavedProfilesCard(
                 model = model,
-                onConnect = { pendingConnect = it },
+                profileLinks = profileLinks,
+                onConnect = { profile ->
+                    val id = profileLinks[profile.id]
+                    if (id != null) returnTo(profile, id) else pendingConnect = profile
+                },
                 onCorrect = { profile ->
                     val change = expected?.let { controller.profileCorrection(it, profile) }
                     if (change == null) scanNotice = "连接已变化，请重新选择电脑"
@@ -445,7 +469,8 @@ private fun RemoteHostSettingsContent(
                 Text(buildString {
                     appendLine(target.endpoint)
                     appendLine(target.config.serviceLabel())
-                    if (target.switching) appendLine("切换成功将断开目前的电脑，运行中的任务可能中断。")
+                    if (target.switching) appendLine(if (controller.replacesCurrent(target.config))
+                        "重新登录后将关闭原连接，原任务和终端可能中断。" else "其他电脑上的任务会继续运行。")
                     when {
                         target.config.installLatest -> append("需要时将在电脑的用户目录准备最新版 DSH 并启动。")
                         target.config.managed -> append("将启动或复用托管 DSH，断开后服务会继续运行。")
@@ -468,7 +493,8 @@ private fun RemoteHostSettingsContent(
             title = { Text("切换到远程连接？") },
             text = {
                 Text(
-                    (if (model.remote.sshConnected) "切换成功会断开当前电脑，运行中的任务可能中断。\n" else "") +
+                    (if (controller.replacesCurrent(profile.config)) "这会替换当前登录，原任务和终端可能中断。\n"
+                    else if (model.remote.sshConnected) "其他电脑上的任务会继续运行。\n" else "") +
                     when {
                         profile.config.sshOnly -> "连接「${profile.name}」后，可以打开电脑终端或选择助手。"
                         profile.config.installLatest -> "连接“${profile.name}”并复用托管 DSH。若未运行，将在电脑的用户目录准备最新版并启动。"
@@ -642,7 +668,8 @@ internal fun ComputerStatusCard(
     onStopManaged: (Int) -> Unit,
     onEdit: (() -> Unit)?,
     onForget: () -> Unit,
-    onConnectSaved: (() -> Unit)?
+    onConnectSaved: (() -> Unit)?,
+    savedOnline: Boolean = false,
 ) {
     val status = model.remote
     val available = !model.remoteBusy && model.remotePendingFingerprint == null
@@ -731,7 +758,11 @@ internal fun ComputerStatusCard(
             }
             if (saved != null && available && !status.sshConnected && onConnectSaved != null) {
                 Button(onClick = onConnectSaved,modifier = Modifier.fillMaxWidth()) {
-                    Text(if (saved.installLatest) "连接并准备最新版" else "连接上次的电脑")
+                    Text(when {
+                        savedOnline -> "切回这台电脑"
+                        saved.installLatest -> "连接并准备最新版"
+                        else -> "连接上次的电脑"
+                    })
                 }
             }
             // 用地址直连的电脑没有命名记录，主要操作不应藏在详情内。复用原来的身份与换机审批。
@@ -763,7 +794,8 @@ internal fun SavedProfilesCard(
     onConnect: (RemoteHostProfile) -> Unit,
     onCorrect: (RemoteHostProfile) -> Unit,
     onEdit: (RemoteHostProfile) -> Unit,
-    onDelete: (RemoteHostProfile) -> Unit
+    onDelete: (RemoteHostProfile) -> Unit,
+    profileLinks: Map<String, Int> = emptyMap(),
 ) {
     val enabled = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     Surface(
@@ -800,7 +832,13 @@ internal fun SavedProfilesCard(
                         )
                         TanukiResponsiveActionRow(horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                            TextButton(onClick = { onConnect(profile) }, enabled = enabled) { Text("连接") }
+                            TextButton(onClick = { onConnect(profile) }, enabled = enabled) {
+                                Text(when (profileLinks[profile.id]) {
+                                    null -> "连接"
+                                    model.remote.agentConnectionId -> "进入对话"
+                                    else -> "切回这台电脑"
+                                })
+                            }
                             if (profile.config.canCorrectSshLogin()) {
                                 TextButton(onClick = { onCorrect(profile) }, enabled = enabled) { Text("修改登录") }
                                 var more by remember(profile, enabled) { mutableStateOf(false) }

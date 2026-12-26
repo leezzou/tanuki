@@ -552,7 +552,7 @@ private fun ComputerForm(
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             onDismissRequest = { confirmSwitch = null },
             title = { Text("切换电脑？") },
-            text = { Text("新连接成功后会断开「${model.remote.host}」，运行中的任务和电脑终端可能中断。") },
+            text = { Text("其他电脑的任务会继续运行。重新连接同一登录时，旧连接的任务和终端可能中断。") },
             confirmButton = { TextButton(onClick = {
                 confirmSwitch = null
                 if (model.remote.agentConnectionId == connection) submit(connection)

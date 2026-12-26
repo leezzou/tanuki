@@ -14,6 +14,28 @@ class AgentAccessTest {
         override fun close() = Unit
     }
 
+    @Test fun aliasesOfTheSameVerifiedSshLoginShareOnlyTheMaintenanceGate() = runBlocking {
+        val access = AgentAccess { id ->
+            SshMaintenanceOwner(if (id == 4) "key-b" else "key-a", if (id == 3) "other" else "fixture")
+        }
+        suspend fun install(id: Int) = access.open(id, AgentProgram.CODEX, true) { Pipe() }
+        suspend fun start(id: Int) = access.open(id, AgentProgram.CODEX, null) { Pipe() }
+        install(1).use {
+            assertTrue(runCatching { install(2) }.exceptionOrNull() is AgentBusy)
+            assertTrue(runCatching { start(2) }.exceptionOrNull() is AgentBusy)
+            install(3).close()
+            install(4).close()
+        }
+        start(1).use {
+            start(2).use {
+                access.update(1, AgentProgram.CLAUDE) { Pipe() }.use {
+                    assertTrue(runCatching { access.update(2, AgentProgram.CODEX) { Pipe() } }.exceptionOrNull() is AgentBusy)
+                }
+            }
+        }
+        install(2).close()
+    }
+
     @Test fun installationWaitsForAnAlreadyClosedInventoryPipe() = runBlocking {
         val access = AgentAccess()
         val previous = object : Pipe(), TrackedLocalPipe {

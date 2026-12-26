@@ -131,7 +131,7 @@ internal class CliSession(
         if (closed.compareAndSet(false, true)) pipe.close()
     }
 
-    suspend fun run(config: JSONObject = JSONObject()) = withContext(Dispatchers.IO) {
+    suspend fun run(config: JSONObject = JSONObject(), includeDirectory: Boolean = false) = withContext(Dispatchers.IO) {
         require((authorize != null) == config.optBoolean("managed"))
         if (config.has("customScript"))
             require(!remote && program == AgentProgram.CUSTOM && !config.has("apiKey") && tools == null)
@@ -158,6 +158,7 @@ internal class CliSession(
         val timer = launch { delay(45_000); if (!ready) close() }
         var navigated = false
         try {
+            if (includeDirectory) config.put("hostDetails", true)
             write(config.put("type", "init"))
             val stream = pipe.input.buffered()
             var authorized = false
@@ -181,7 +182,13 @@ internal class CliSession(
                     if (kind != "ready") throw Failure("无法启动 ${program.title}，请先检测或安装官方 CLI")
                     ready = true
                     timer.cancel()
-                    emit(mapOf("type" to "ready"))
+                    val directory = frame.optString("cwd").takeIf { path ->
+                        includeDirectory &&
+                        path.length in 1..1024 && (path.startsWith('/') || path.matches(Regex("""[a-zA-Z]:[\\/].*"""))) &&
+                            path.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
+                    }
+                    emit(if (directory == null) mapOf("type" to "ready")
+                        else mapOf("type" to "ready", "cwd" to directory))
                     continue
                 }
                 check(waiting.get())

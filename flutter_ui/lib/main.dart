@@ -19,6 +19,7 @@ import 'chat_details.dart';
 import 'tools/tools.dart';
 
 part 'desktop.dart';
+part 'host_drawer.dart';
 part 'conversation.dart';
 part 'phone_start.dart';
 part 'dialogue.dart';
@@ -441,6 +442,32 @@ class _WorkbenchState extends State<Workbench> {
 
   bool _newCliBusy = false;
 
+  // 新设备先由宿主选中。每次请求只打开一次选择器，不能代用户创建、发消息或启动 DSH。
+  void _composeOnSelectedHost(_DrawerHosts hosts) {
+    final owner = chat;
+    final request = owner.text('hostCompose');
+    if (request.isEmpty) return;
+    final handled = _consumedHostCompose[owner] ??= <String>{};
+    if (!handled.add(request) ||
+        owner.has('relayOnly') ||
+        hosts.current?.available != true ||
+        owner.flag('needsGuide'))
+      return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(chat, owner) ||
+          chat.text('hostCompose') != request ||
+          chat.flag('needsGuide') ||
+          chat.has('relayOnly') ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      final latest = _DrawerHosts(chat);
+      if (!hosts.samePage(latest) || latest.current?.available != true) return;
+      _scaffold.currentState?.closeDrawer();
+      _open('agents');
+    });
+  }
+
   Future<void> _newLocalConversation() async {
     if (_newCliBusy) return;
     _newCliBusy = true;
@@ -754,6 +781,8 @@ class _WorkbenchState extends State<Workbench> {
         if (!chat.hasFrame) {
           return const Scaffold(body: Center(child: _Sprout(size: 52)));
         }
+        final hosts = _DrawerHosts(chat);
+        _composeOnSelectedHost(hosts);
         if (chat.flag('needsGuide')) return DouyaSetup(chat: chat);
         final id = chat.id;
         final starting =
@@ -802,6 +831,8 @@ class _WorkbenchState extends State<Workbench> {
           ),
         );
         final drawer = _Sessions(
+          key: _DrawerKey((chat, hosts.current?.anchor, chat.has('relayOnly'))),
+          hosts: hosts,
           chat: chat,
           wide: wide,
           onOpen: (method) {
@@ -1187,10 +1218,13 @@ class _SessionSelector extends StatelessWidget {
 }
 
 class _Sessions extends StatefulWidget {
+  final _DrawerHosts hosts;
   final ChatModel chat;
   final bool wide;
   final ValueChanged<String> onOpen;
   const _Sessions({
+    super.key,
+    required this.hosts,
     required this.chat,
     required this.wide,
     required this.onOpen,
@@ -1211,17 +1245,23 @@ enum _SessionFilter {
     _SessionFilter.all => true,
     _SessionFilter.active =>
       row['running'] == true || row['loading'] == true || _isOpenAgent(row),
-    _SessionFilter.attention => row['pending'] == true,
+    _SessionFilter.attention =>
+      row['pending'] == true || row['attention'] == true,
     _SessionFilter.archived => row['archived'] == true,
   };
 }
 
-class _SessionsState extends State<_Sessions> {
+class _SessionsState extends State<_Sessions> with _DeviceBrowser {
   _SessionFilter _status = _SessionFilter.all;
   final _list = ScrollController();
 
   void _refine(VoidCallback change) {
-    setState(change);
+    setState(() {
+      change();
+      _refineDevices(
+        _search.text.trim().isNotEmpty || _status != _SessionFilter.all,
+      );
+    });
     if (_list.hasClients && _list.offset > 0) _list.jumpTo(0);
   }
 
@@ -1242,7 +1282,7 @@ class _SessionsState extends State<_Sessions> {
   }
 
   Future<void> rename(Wire item) async {
-    final origin = widget.chat.id;
+    final origin = widget.hosts;
     var text = item['title'] as String;
     final name = await showDialog<String>(
       context: context,
@@ -1271,7 +1311,8 @@ class _SessionsState extends State<_Sessions> {
     if (name != null &&
         name.trim().isNotEmpty &&
         mounted &&
-        widget.chat.id == origin) {
+        !_hostPending &&
+        origin.active(widget.chat, item)) {
       widget.chat.action('rename', {
         'target': item['id'],
         'title': name.trim(),
@@ -1284,35 +1325,68 @@ class _SessionsState extends State<_Sessions> {
     final chat = widget.chat;
     final colors = Theme.of(context).colorScheme;
     final filter = _search.text.trim().toLowerCase();
+    final hosts = widget.hosts;
+    final multiple = hosts.multiple;
+    final localQuery =
+        multiple &&
+            _drawerMatch(filter, [hosts.current?.name, hosts.current?.kind])
+        ? ''
+        : filter;
+    final localBusy = hosts.inTransition || _hostPending;
     final list = chat.sessions
         .where(
           (s) =>
               _status.accepts(s) &&
-              (filter.isEmpty ||
-                  [s['title'], s['cwd'], s['model'], s['draftHint']]
-                      .whereType<String>()
-                      .any((value) => value.toLowerCase().contains(filter))),
+              (localQuery.isEmpty ||
+                  _drawerMatch(localQuery, [
+                    s['title'],
+                    s['cwd'],
+                    s['model'],
+                    s['draftHint'],
+                    s['name'],
+                    s['agent'],
+                    s['program'],
+                    if (s['external'] != true) 'DSH',
+                  ])),
         )
         .toList();
+    final deviceRows = _deviceSlivers(
+      filter,
+      _status,
+      list.isNotEmpty,
+      () => pick('hosts'),
+    );
+    final filtering = filter.isNotEmpty || _status != _SessionFilter.all;
     final showFilters =
         _status != _SessionFilter.all ||
+        multiple ||
         chat.sessions.any(_SessionFilter.active.accepts) ||
         chat.sessions.any(_SessionFilter.archived.accepts) ||
         chat.sessions.any(_SessionFilter.attention.accepts);
     final short =
         MediaQuery.sizeOf(context).height < (showFilters ? 420 : 340) ||
         MediaQuery.textScalerOf(context).scale(14) > 20;
+    final connect =
+        !chat.has('relayOnly') &&
+        !_computerSession(chat) &&
+        (hosts.rows.isEmpty || hosts.current?.phone == true);
     final host = Column(
       children: [
         const Divider(),
         ListTile(
           leading: Icon(
-            chat.has('remote') || chat.has('sshOnly')
+            connect
+                ? Icons.add_link_rounded
+                : chat.has('remote') || chat.has('sshOnly')
                 ? Icons.dns_outlined
                 : Icons.phone_android_rounded,
           ),
           title: Text(
-            _hostLabel(chat),
+            connect
+                ? '连接电脑'
+                : hosts.rows.isNotEmpty
+                ? '管理设备'
+                : _hostLabel(chat),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -1329,21 +1403,38 @@ class _SessionsState extends State<_Sessions> {
         children: [
           Row(
             children: [
-              const _Sprout(size: 32),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '豆芽',
-                  style: Theme.of(context).textTheme.titleLarge,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              if (multiple) ...[
+                Expanded(
+                  child: _DeviceHeader(hosts, _devicesOpen, () {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    setState(() => _devicesOpen = !_devicesOpen);
+                    if (_list.hasClients) _list.jumpTo(0);
+                  }),
                 ),
-              ),
+                const SizedBox(width: 8),
+              ] else ...[
+                const _Sprout(size: 32),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '豆芽',
+                    style: Theme.of(context).textTheme.titleLarge,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
               IconButton.filled(
                 tooltip: '新对话',
-                onPressed: chat.has('creating')
+                style: multiple
+                    ? IconButton.styleFrom(minimumSize: const Size.square(48))
+                    : null,
+                onPressed: chat.has('creating') || localBusy
                     ? null
-                    : () => widget.onOpen('create'),
+                    : () {
+                        if (mounted && !_hostPending && hosts.active(chat))
+                          widget.onOpen('create');
+                      },
                 icon: const Icon(Icons.edit_square, size: 20),
               ),
             ],
@@ -1378,7 +1469,7 @@ class _SessionsState extends State<_Sessions> {
             controller: _search,
             onChanged: (_) => _refine(() {}),
             decoration: InputDecoration(
-              hintText: '搜索对话或目录',
+              hintText: multiple ? '搜索设备、助手或对话' : '搜索对话或目录',
               prefixIcon: const Icon(Icons.search_rounded),
               suffixIcon: _search.text.isEmpty
                   ? null
@@ -1414,7 +1505,7 @@ class _SessionsState extends State<_Sessions> {
                           selected: _status == status,
                           child: TextButton(
                             style: TextButton.styleFrom(
-                              minimumSize: const Size(56, 40),
+                              minimumSize: Size(56, multiple ? 48 : 40),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 10,
                               ),
@@ -1436,7 +1527,8 @@ class _SessionsState extends State<_Sessions> {
                               children: [
                                 Text(status.label),
                                 if (status == _SessionFilter.attention &&
-                                    chat.sessions.any(status.accepts))
+                                    (chat.sessions.any(status.accepts) ||
+                                        multiple && hosts.attention > 0))
                                   Padding(
                                     padding: const EdgeInsets.only(left: 4),
                                     child: Badge(backgroundColor: colors.error),
@@ -1468,9 +1560,10 @@ class _SessionsState extends State<_Sessions> {
               slivers: [
                 if (short) ...[
                   SliverToBoxAdapter(child: header),
-                  SliverToBoxAdapter(child: host),
+                  if (!multiple) SliverToBoxAdapter(child: host),
                 ],
-                if (list.isEmpty)
+                ...deviceRows,
+                if (list.isEmpty && !(filtering && deviceRows.isNotEmpty))
                   SliverToBoxAdapter(
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 24),
@@ -1510,6 +1603,9 @@ class _SessionsState extends State<_Sessions> {
                           else if (_isOpenAgent(item))
                             '已打开',
                           if (item['hasDraft'] == true && hint == null) '草稿',
+                          if (item['name'] is String &&
+                              item['name'] != item['cwd'])
+                            item['name'],
                           if (item['cwd'] != null) item['cwd'],
                           if (item['model'] is String &&
                               (item['model'] as String).isNotEmpty)
@@ -1519,6 +1615,13 @@ class _SessionsState extends State<_Sessions> {
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
                           ),
+                          key: _DrawerKey((
+                            hosts.origin,
+                            item['id'],
+                            item['connection'],
+                            archived,
+                          )),
+                          enabled: !localBusy,
                           selected: item['id'] == chat.id,
                           selectedTileColor: colors.secondaryContainer,
                           title: Text(
@@ -1542,17 +1645,39 @@ class _SessionsState extends State<_Sessions> {
                                         : Icons.close,
                                     size: 20,
                                   ),
-                                  onPressed: () =>
-                                      closeExternal(context, chat, item),
+                                  onPressed: localBusy
+                                      ? null
+                                      : () {
+                                          if (mounted &&
+                                              context.mounted &&
+                                              !_hostPending &&
+                                              hosts.active(chat, item)) {
+                                            closeExternal(context, chat, item);
+                                          }
+                                        },
                                 )
                               : item['running'] == true
                               ? Icon(Icons.graphic_eq, color: colors.primary)
                               : null,
-                          onTap: () => pick(
-                            archived ? 'resumeAgent' : 'select',
-                            {'target': item['id']},
-                          ),
-                          onLongPress: archived ? null : () => rename(item),
+                          onTap: localBusy
+                              ? null
+                              : () {
+                                  if (!mounted ||
+                                      _hostPending ||
+                                      !hosts.active(chat, item))
+                                    return;
+                                  pick(archived ? 'resumeAgent' : 'select', {
+                                    'target': item['id'],
+                                  });
+                                },
+                          onLongPress: archived || localBusy
+                              ? null
+                              : () {
+                                  if (mounted &&
+                                      !_hostPending &&
+                                      hosts.active(chat, item))
+                                    rename(item);
+                                },
                         );
                       },
                     ),
@@ -1560,7 +1685,7 @@ class _SessionsState extends State<_Sessions> {
               ],
             ),
           ),
-          if (!short) host,
+          if (!short && !multiple) host,
         ],
       ),
     );

@@ -117,7 +117,9 @@ class HostKeyRecoveryTest {
                 assertTrue(tunnels.single().isAlive())
                 assertTrue(controller.confirmHostKeyNow() is RemoteAttemptResult.Success)
                 assertEquals(current, storage.knownFingerprint(b.host, b.sshPort))
-                assertFalse(tunnels.first().isAlive())
+                assertTrue(tunnels.first().isAlive())
+                assertTrue(controller.keeps(prior.status))
+                assertEquals(2, controller.activeHosts.value.size)
             }
         }
     }
