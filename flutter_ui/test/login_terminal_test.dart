@@ -35,13 +35,65 @@ void main() {
     String method, {
     String data = '',
     bool ok = true,
+    String? issue,
   }) => messenger.handlePlatformMessage(
     channel.name,
     const StandardMethodCodec().encodeMethodCall(
-      MethodCall(method, {'ticket': ticket, 'data': data, 'ok': ok}),
+      MethodCall(method, {
+        'ticket': ticket,
+        'data': data,
+        'ok': ok,
+        'issue': issue,
+      }),
     ),
     (_) {},
   );
+
+  testWidgets('CLI 登录因本机占用中止会给出操作提示，拒绝过期结果', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: LoginTerminal(program: 'CLAUDE', label: 'Claude Code'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final ticket = calls.first.arguments['ticket'] as String;
+    await emit('expired', 'exit', ok: false, issue: 'maintenanceBusy');
+    await tester.pump();
+    expect(find.textContaining('请先关闭本机终端'), findsNothing);
+    await emit(ticket, 'exit', ok: false, issue: 'maintenanceBusy');
+    await emit(ticket, 'exit');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsOneWidget);
+    expect(find.text('登录未完成'), findsNothing);
+    expect(find.byType(TerminalView), findsNothing);
+    expect(find.byTooltip('复制登录链接'), findsNothing);
+    expect(calls.any((c) => c.method == 'write'), isFalse);
+    expect(copied, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'close'), hasLength(1));
+  });
+
+  testWidgets('排队按键先收到维护冲突仍给出相同提示，只关闭一次', (tester) async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'write')
+        throw PlatformException(code: 'maintenanceBusy');
+      return null;
+    });
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: LoginTerminal(program: 'CLAUDE', label: 'Claude Code'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enter'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'close'), hasLength(1));
+  });
 
   testWidgets('本机 CLI 专用终端显式启动，拒绝过期回包和退出后的输入，关闭时释放一次', (tester) async {
     await tester.pumpWidget(

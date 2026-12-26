@@ -16,12 +16,15 @@ internal data class BackendProbe(
     val available: Boolean,
     val elapsedMillis: Long?,
     val reason: String = "",
-    val privileged: Boolean
+    val privileged: Boolean,
+    val priority: Int = 0
 )
 
 internal fun medianProbe(samples: List<BackendProbe>): BackendProbe {
     val sample = samples.first()
-    require(samples.all { it.id == sample.id && it.privileged == sample.privileged })
+    require(samples.all {
+        it.id == sample.id && it.privileged == sample.privileged && it.priority == sample.priority
+    })
     samples.firstOrNull { !it.available }?.let { return it }
     val times = samples.mapNotNull { it.elapsedMillis }.sorted()
     return sample.copy(elapsedMillis = times.getOrNull(times.size / 2))
@@ -31,15 +34,18 @@ internal fun recommendBackend(results: List<BackendProbe>, rootAllowed: Boolean)
     val available = results.filter { it.available && (rootAllowed || !it.privileged) }
     val verified = available.filter { it.elapsedMillis != null }
     val candidates = verified.ifEmpty { available }
-    // 已获授权时优先有完整命名空间的容器，其次为兼容后端。免 Root 同级使用实测延迟。
-    for (id in listOf(RootLaunch.CONTAINER, RootLaunch.COMPAT)) {
-        if (candidates.any { it.id == id && it.privileged }) return id
-    }
-    candidates.firstOrNull { it.privileged }?.let { return it.id }
-    val fastest = candidates.mapNotNull { it.elapsedMillis }.minOrNull() ?: return candidates.firstOrNull()?.id
+    // 只比较已经授权的候选。不同能力层级按注册优先级，同级仍由实测延迟与注册顺序决定。
+    val privileged = candidates.filter { it.privileged }
+    val priority = privileged.maxOfOrNull { it.priority }
+    val tier = if (priority == null) candidates else privileged.filter { it.priority == priority }
+    val fastest = tier.mapNotNull { it.elapsedMillis }.minOrNull() ?: return tier.firstOrNull()?.id
     // 计时包含进程调度和管道读取。相差不超过一成时按注册顺序优先使用原生装载器。
-    return candidates.firstOrNull { it.elapsedMillis != null && it.elapsedMillis <= fastest + fastest / 10 }?.id
+    return tier.firstOrNull { it.elapsedMillis != null && it.elapsedMillis <= fastest + fastest / 10 }?.id
 }
+
+/** 维护请求需能区分租约冲突与安装或鉴权失败，不能按错误文字猜测。 */
+internal class RuntimeWriterConflict(val active: RuntimeWriter, val requested: RuntimeWriter) :
+    IllegalStateException("当前文件系统已有其他运行方式占用，请先停止")
 
 /**
  * 从执行计划创建前占用到进程实际退出。Direct 内部的兼容进程仍归属同一运行方式。
@@ -80,7 +86,7 @@ internal class FilesystemLeases(
     fun acquire(root: String, owner: RuntimeWriter, work: Boolean = false): Lease {
         check(root !in changing) { "正在切换运行方式，请稍后重试" }
         val slot = live.getOrPut(root) { Holder(owner, 0, lock(root, owner)) }
-        check(slot.owner == owner) { "当前文件系统已有其他运行方式占用，请先停止" }
+        if (slot.owner != owner) throw RuntimeWriterConflict(slot.owner, owner)
         if (work) slot.work = true
         slot.count++
         return Lease(slot.guard) {

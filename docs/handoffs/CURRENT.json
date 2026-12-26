@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-1019-runtime-access.md",
-  "recordSha256": "13a59d872b75cede8ba5d0e18eb823acf5145398c08c1317a4268c8fe4c7898b",
-  "sourceFingerprint": "3f469780c5b307c2b3a827807a98af1419983d39693dd1b14e7bfa9c5e3ffb4b",
-  "evidenceFingerprint": "2d5c93e3b5b28db814dac8063a4fc46f9b83354d437944eda32958de257fdd51",
-  "fileCount": 1472
+  "record": "docs/handoffs/20261226-1110-connection-registry.md",
+  "recordSha256": "7351d8ef8fe9e9df03a174564c7acbe237e2a663583560bb949d0d02672bc99c",
+  "sourceFingerprint": "0297fb9843ca625d54dbc8f8111b75675ac727ce154ae4e0c579eee08667e26b",
+  "evidenceFingerprint": "ef4e3c4955a30c8503ff3958e448d6a32c42851268454d9e4e8dd14778b5b921",
+  "fileCount": 1473
 }

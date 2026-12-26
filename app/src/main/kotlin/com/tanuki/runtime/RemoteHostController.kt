@@ -43,7 +43,9 @@ data class RemoteHostUiState(
     /** 终态仍保留本次编号，向导不必保留已被删除的登录凭据来匹配错误。 */
     val attemptReceipt: Long? = null,
     /** 测试失败后仍只允许重新测试，不能隐式改为连接或安装。 */
-    val attemptTestOnly: Boolean = false
+    val attemptTestOnly: Boolean = false,
+    /** 只在修改已保存的直连电脑期间核对来源，不把候选凭据写入旧记录。 */
+    val correctingProfile: RemoteHostProfile? = null
 )
 
 internal enum class RemoteRecoverySource { SAVED, FAILED }
@@ -76,10 +78,35 @@ internal fun RemoteHostUiState.recovery(source: RemoteRecoverySource): RemoteRec
     if (config.validationError() != null) return null
     // 过期的命名连接不能降级成无来源的手工配置，也不套用同名连接的新凭据。
     val profile = id?.let { key ->
-        profiles.singleOrNull { it.id == key && it.config == config.selectedAuth() } ?: return null
+        val previous = correctingProfile.takeIf { failed && !attemptTestOnly }
+        profiles.singleOrNull {
+            it.id == key && if (previous == null) it.config == config.selectedAuth()
+                else it == previous && config.sshOnly && config.relay == null
+        } ?: return null
     }
     val testing = failed && attemptTestOnly
     return RemoteRecoveryTarget(config, id, profile?.name.orEmpty(), testing, status.sshConnected && !testing)
+}
+
+/** 表单只预填目标地址、短用户名和认证方式。凭据和身份确认均需走本次连接。 */
+internal class ComputerCorrection(
+    val address: String,
+    val user: String,
+    val auth: RemoteAuthType,
+    val profileName: String?,
+    val connect: (RemoteHostConfig, Int?) -> Boolean
+)
+
+internal fun RemoteRecoveryTarget.correction(
+    submit: (RemoteHostConfig, Int?) -> Boolean
+): ComputerCorrection? {
+    if (testOnly || !config.canCorrectSshLogin()) return null
+    val host = config.normalizedHost() ?: return null
+    val endpoint = if (':' in host) "[$host]" else host
+    val address = if (config.sshPort == 22) endpoint else "$endpoint:${config.sshPort}"
+    val parsed = ComputerTarget.parse(address) ?: return null
+    if (!ComputerTarget.acceptsDraft(address) || parsed.host != host || parsed.port != config.sshPort) return null
+    return ComputerCorrection(parsed.address, config.user, config.auth, name.takeIf { profileId != null }, submit)
 }
 
 sealed interface RemoteAttemptResult {
@@ -156,6 +183,50 @@ class RemoteHostController(
             else expected.recovery(source)
         }
 
+    /** 只允许原连接或当前对话框自己的最近一次尝试继续。迟到的按钮不能覆盖同名电脑。 */
+    internal fun computerCorrection(expected: RemoteHostUiState, source: RemoteRecoverySource): ComputerCorrection? {
+        val original = recoveryTarget(expected, source) ?: return null
+        return correctionFor(expected, original)
+    }
+
+    /** 「我的连接」可能选择当前未连接的电脑。表单和后续提交必须一直绑定同一个条目。 */
+    internal fun profileCorrection(expected: RemoteHostUiState, selected: RemoteHostProfile): ComputerCorrection? =
+        synchronized(attemptLock) {
+            if (expected !== mutableUi.value || !scope.isActive || editingProfiles || activeAttempt != null ||
+                expected.profiles.singleOrNull { it.id == selected.id } != selected) return@synchronized null
+            correctionFor(expected, RemoteRecoveryTarget(selected.config, selected.id, selected.name,
+                testOnly = false, switching = expected.status.sshConnected))
+        }
+
+    private fun correctionFor(expected: RemoteHostUiState, original: RemoteRecoveryTarget): ComputerCorrection? {
+        val profile = original.profileId?.let { id -> expected.profiles.singleOrNull { it.id == id } ?: return null }
+        val connection = expected.status.agentConnectionId
+        var last: Long? = null
+        return original.correction edit@{ config, confirmed ->
+            if (!config.sshOnly || config.relay != null || config.validationError() != null ||
+                config.selectedAuth() != config) return@edit false
+            val request = synchronized(attemptLock) {
+                val ui = mutableUi.value
+                if (!scope.isActive || ui.status.agentConnectionId != connection ||
+                    ui.status.sshConnected != expected.status.sshConnected ||
+                    ui.status.sshConnected && (connection == null || confirmed != connection) ||
+                    !ui.status.sshConnected && confirmed != null) return@edit false
+                if (last == null) {
+                    if (ui !== expected) return@edit false
+                } else if (ui.attemptReceipt != last || ui.attemptSucceeded ||
+                    ui.attemptTestOnly || ui.cancellableAttemptId != null || ui.pendingFingerprint != null) return@edit false
+                if (profile != null && ui.profiles.singleOrNull { it.id == profile.id } != profile) return@edit false
+                val next = reserve(config, keepTunnel = true, profileId = original.profileId,
+                    correcting = profile) ?: return@edit false
+                next.activateProfile = profile != null
+                last = next.id
+                next
+            }
+            scope.launch { execute(request) }
+            true
+        }
+    }
+
     internal fun reconnect(
         expected: RemoteHostUiState, source: RemoteRecoverySource, confirmed: Boolean = false
     ): Boolean {
@@ -164,7 +235,8 @@ class RemoteHostController(
             if (source == RemoteRecoverySource.SAVED && expected.status.sshConnected ||
                 source == RemoteRecoverySource.FAILED && expected.failure?.retryable != true ||
                 target.needsConfirmation && !confirmed) return false
-            reserve(target.config, !target.testOnly, target.profileId)?.also {
+            val previous = expected.correctingProfile.takeIf { source == RemoteRecoverySource.FAILED }
+            reserve(target.config, !target.testOnly, target.profileId, previous)?.also {
                 it.resumeSource = source
                 it.activateProfile = target.profileId != null && !target.testOnly
             } ?: return false
@@ -213,7 +285,7 @@ class RemoteHostController(
                 activeAttempt = null
                 mutableUi.update {
                     it.copy(busy = false, stage = null, error = message, message = "",
-                        cancellableAttemptId = null, attemptProfileId = null, attemptConfig = null)
+                        cancellableAttemptId = null, attemptProfileId = null, attemptConfig = null, correctingProfile = null)
                 }
             }
             return
@@ -284,7 +356,7 @@ class RemoteHostController(
         refreshProfiles()
         mutableUi.update {
             val state = if (it.attemptProfileId != id) it else it.copy(
-                attemptConfig = null,
+                attemptConfig = null, correctingProfile = null,
                 attemptProfileId = null,
                 failure = null,
                 stage = null,
@@ -343,7 +415,7 @@ class RemoteHostController(
             mutableUi.update {
                 it.copy(
                     busy = false, stage = null, completedStages = emptySet(), localPort = null,
-                    failure = null, error = "", attemptSucceeded = false, attemptConfig = null,
+                    failure = null, error = "", attemptSucceeded = false, attemptConfig = null, correctingProfile = null,
                     attemptTestOnly = false, attemptProfileId = null, cancellableAttemptId = null, pendingFingerprint = null, pendingHost = "",
                     message = if (it.status.sshConnected) "已取消，继续使用当前电脑" else "已取消连接"
                 )
@@ -537,17 +609,19 @@ class RemoteHostController(
         return true
     }
 
-    private fun reserve(config: RemoteHostConfig, keepTunnel: Boolean, profileId: String?): Attempt? =
+    private fun reserve(
+        config: RemoteHostConfig, keepTunnel: Boolean, profileId: String?, correcting: RemoteHostProfile? = null
+    ): Attempt? =
         synchronized(attemptLock) {
             if (editingProfiles || activeAttempt != null || mutableUi.value.busy) return null
-            val request = Attempt(++attemptSerial, config, keepTunnel, profileId, machine.status.agentConnectionId)
+            val request = Attempt(++attemptSerial, config, keepTunnel, profileId, machine.status.agentConnectionId, correcting)
             activeAttempt = request
             mutableUi.update {
                 it.copy(
                     busy = true, error = "", message = "正在校验远程主机配置…",
                     pendingFingerprint = null, pendingHost = "", stage = RemoteConnectionStage.TCP,
                     completedStages = emptySet(), failure = null, attemptSucceeded = false, localPort = null,
-                    attemptConfig = config, attemptProfileId = profileId,
+                    attemptConfig = config, attemptProfileId = profileId, correctingProfile = correcting,
                     cancellableAttemptId = request.id, attemptReceipt = request.id, attemptTestOnly = !keepTunnel
                 )
             }
@@ -581,7 +655,7 @@ class RemoteHostController(
             it.copy(busy = false, error = message, message = "", stage = null, attemptProfileId = null,
                 saved = if (staleSaved) null else it.saved,
                 sourceProfileId = if (staleSaved) null else it.sourceProfileId,
-                failure = RemoteConnectionErrors.validation(message), attemptConfig = null, cancellableAttemptId = null, pendingHost = "", pendingFingerprint = null)
+                failure = RemoteConnectionErrors.validation(message), attemptConfig = null, correctingProfile = null, cancellableAttemptId = null, pendingHost = "", pendingFingerprint = null)
         }
         RemoteAttemptResult.Failure(message)
     }
@@ -602,9 +676,14 @@ class RemoteHostController(
                 }
                 if (source != null) {
                     val stored = runCatching { profileStore?.load(source) }.getOrNull()
-                    if (stored == null || (request.keepTunnel || request.resumeSource != null) &&
-                        stored.config != config.selectedAuth()) {
-                        if (request.resumeSource != null) refreshProfiles()
+                    val valid = when {
+                        stored == null -> false
+                        request.correcting != null -> request.correcting == stored
+                        request.keepTunnel || request.resumeSource != null -> stored.config == config.selectedAuth()
+                        else -> true
+                    }
+                    if (!valid) {
+                        if (request.resumeSource != null || request.correcting != null) refreshProfiles()
                         return@withContext rejectStaleProfile(request)
                     }
                 }
@@ -755,7 +834,7 @@ class RemoteHostController(
                     if (!established.isAlive()) throw RemoteHostFailure("连接已断开，请重新连接")
                     rememberTrust(identity, fingerprint)
                     try {
-                        storage.saveAndAccept(config, request.profileId) {
+                        saveConnection(request) {
                             // 同步落盘可能远慢于握手。最后一次存活检查与接替旧连接之间不再做磁盘操作。
                             owned(request) {
                                 if (!established.isAlive() || machine.status.agentConnectionId != request.originalConnectionId) {
@@ -797,6 +876,16 @@ class RemoteHostController(
             }
         } finally {
             runCatching { candidate?.close() }
+        }
+    }
+
+    private fun saveConnection(request: Attempt, accept: () -> Unit) {
+        val previous = request.correcting
+        if (previous == null) {
+            storage.saveAndAccept(request.config, request.profileId, accept = accept)
+        } else {
+            check(previous.id == request.profileId)
+            checkNotNull(profileStore).replaceAndAccept(previous, request.config, storage, accept)
         }
     }
 
@@ -907,6 +996,7 @@ class RemoteHostController(
                 attemptSucceeded = attemptSucceeded,
                 localPort = localPort,
                 attemptConfig = if (clearAttempt) null else it.attemptConfig,
+                correctingProfile = if (clearAttempt || attemptSucceeded) null else it.correctingProfile,
                 attemptProfileId = if (clearAttempt) null else it.attemptProfileId,
                 attemptReceipt = if (clearAttempt) null else it.attemptReceipt,
                 attemptTestOnly = !clearAttempt && it.attemptTestOnly
@@ -954,7 +1044,13 @@ class RemoteHostController(
         val store = profileStore ?: return
         val profiles = runCatching { store.list() }.getOrElse { emptyList() }
         val active = runCatching { store.activeId() }.getOrNull()
-        mutableUi.update { it.copy(profiles = profiles, activeProfileId = active) }
+        mutableUi.update { state ->
+            // 上次连接的归属与实际登录一起提交。切换后立即退出时，独立的偏好标记可能仍留在上一台。
+            val source = state.sourceProfileId?.takeIf { id ->
+                profiles.any { it.id == id && it.config == state.saved?.selectedAuth() }
+            }
+            state.copy(profiles = profiles, activeProfileId = source ?: active)
+        }
     }
 
     /** 存储层异常可能包含路径等本机信息；这里只保留可操作的中文原因。 */
@@ -982,7 +1078,8 @@ class RemoteHostController(
         val config: RemoteHostConfig,
         val keepTunnel: Boolean,
         var profileId: String?,
-        val originalConnectionId: Int?
+        val originalConnectionId: Int?,
+        val correcting: RemoteHostProfile?
     ) {
         val dial = SshPendingDial()
         var fingerprint: String? = null

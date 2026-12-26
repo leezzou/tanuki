@@ -43,7 +43,8 @@ internal object ApkInstallAccess {
             revokeLocked(app)
             val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, MIME).apply {
                 clipData = ClipData.newRawUri("豆芽 APK", uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                // 覆盖安装会结束豆芽的旧任务。让安装器独立打开，避免点「打开」时只回到即将关闭的安装页。
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             // 不预授予普通APK关联应用；只允许实际匹配的、可导出的系统安装处理器。
             val handlers = app.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)

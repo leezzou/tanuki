@@ -44,6 +44,7 @@ void main() {
     bool su = false,
     bool allow = false,
     bool full = false,
+    bool extraBackend = false,
     bool privateProc = false,
     bool? ptyCheck,
     bool fallback = false,
@@ -227,10 +228,37 @@ void main() {
               {
                 'id': 'DROIDSPACES',
                 'label': 'DroidSpaces',
+                'privileged': true,
                 'available': true,
+                'description': '容器命名空间已核验',
                 'ms': 86,
               },
-            {'id': 'CHROOT', 'label': 'chroot', 'available': true, 'ms': 61},
+            {
+              'id': 'CHROOT',
+              'label': 'chroot',
+              'privileged': true,
+              'available': true,
+              'ms': 61,
+            },
+            if (extraBackend) ...[
+              // 刻意和面板的授权操作重名，验证点选后端不会执行其他动作。
+              {
+                'id': 'root',
+                'label': '实测容器',
+                'privileged': true,
+                'available': true,
+                'description': '由运行时提供的说明',
+                'ms': 19,
+              },
+              {
+                'id': 'BROKEN',
+                'label': '不可用容器',
+                'privileged': true,
+                'available': false,
+                'detail': '运行检查失败',
+                'description': '该说明应被失败原因替代',
+              },
+            ],
           ],
           ...engines,
         ];
@@ -244,7 +272,11 @@ void main() {
           'engines': options,
           'active': unavailable ? null : engine,
           'requested': requested,
-          'recommended': unavailable ? null : 'DIRECT',
+          'recommended': unavailable
+              ? null
+              : extraBackend && root == 'AVAILABLE'
+              ? 'root'
+              : 'DIRECT',
           'recommendationVerified': !fallback,
           'online': true,
           'verified': !unavailable,
@@ -267,6 +299,9 @@ void main() {
           'rootEnabled': root == 'AVAILABLE',
           'rootContainer': root == 'AVAILABLE' && full,
           'rootPrivateProc': root == 'AVAILABLE' && (full || privateProc),
+          if (root == 'AVAILABLE' &&
+              ['DROIDSPACES', 'CHROOT', 'root'].contains(engine))
+            'activePrivateProc': full || privateProc,
           'cgroups': 'v2',
           'selinux': 'Enforcing',
           'kernel': '6.1',
@@ -815,6 +850,32 @@ void main() {
       await t.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('新后端的说明、可用状态和推荐来自本次探测', (t) async {
+    await show(t, su: true, allow: true, full: true, extraBackend: true);
+    expect(find.textContaining('实测容器'), findsNothing);
+    await tap(t, '检测 Root 环境');
+    await tap(t, '继续检测');
+    expect(find.text('本次已授权 · DroidSpaces · chroot · 实测容器'), findsOneWidget);
+    expect(find.textContaining('推荐 实测容器'), findsOneWidget);
+    expect(find.textContaining('不可用容器'), findsNothing);
+    await tap(t, 'tawcroot · 已就绪');
+    expect(find.text('容器命名空间已核验 · 自检 86 ms'), findsOneWidget);
+    expect(find.text('由运行时提供的说明 · 自检 19 ms'), findsOneWidget);
+    expect(find.text('运行检查失败'), findsOneWidget);
+    expect(find.textContaining('该说明应被失败原因替代'), findsNothing);
+    await tap(t, '实测容器 · 推荐');
+    expect(calls.where((e) => e['action'] == 'root'), hasLength(1));
+    expect(calls.where((e) => e['action'] == 'select').single['value'], 'root');
+    expect(find.text('实测容器 · 已就绪'), findsOneWidget);
+    await tap(t, '高级与诊断');
+    expect(find.text('已验证独立 PID 和私有 /proc'), findsOneWidget);
+    await tap(t, '停用 Root 环境');
+    expect(find.text('进程目录'), findsNothing);
+    expect(find.textContaining('实测容器'), findsNothing);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final isolated in [false, true]) {
     testWidgets('chroot 独立进程目录单独检测 · 私有目录 $isolated', (t) async {

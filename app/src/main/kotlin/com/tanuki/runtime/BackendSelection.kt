@@ -29,7 +29,11 @@ internal fun validateRegistrations(entries: Collection<BackendRegistration>) {
 }
 
 /** 权限由注册能力决定。新后端不能因为名称陌生或漏写标记而出现在免 Root 列表。 */
-internal data class BackendRegistration(val id: String, val supervisor: RuntimeSupervisor) {
+internal data class BackendRegistration(
+    val id: String,
+    val supervisor: RuntimeSupervisor,
+    val priority: Int = 0,
+) {
     val privileged get() = supervisor.privileged
     // 同一免 Root 运行方式可以使用兼容装载器。特权环境的登录、维护另持普通锁，
     // 与已挂载的特权工作区双向互斥，不能在撤权后加入另一个运行方式的活动进程。
@@ -43,7 +47,7 @@ internal data class BackendRegistration(val id: String, val supervisor: RuntimeS
 
     fun checked(sample: BackendProbe): BackendProbe {
         require(sample.id == id) { "检测结果与注册的运行方式不一致" }
-        return sample.copy(privileged = privileged)
+        return sample.copy(privileged = privileged, priority = priority)
     }
 }
 
@@ -75,6 +79,10 @@ internal fun installationBackend(
     return if (manual || (previous != null && !previous.available && !previous.privileged)) choice.active
         else choice.recommended
 }
+
+/** 旧结果只提供计时和失败原因，不为新后端分配权限或推荐优先级。 */
+internal fun BackendRegistration.option(restriction: String?, previous: BackendProbe?) =
+    checked(activeProbe(id, privileged, restriction, previous))
 
 /** 当前系统限制优先于旧成绩。特权标记取自注册后端，不能由偏好或缓存决定。 */
 internal fun activeProbe(

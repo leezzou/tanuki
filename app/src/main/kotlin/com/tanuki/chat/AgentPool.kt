@@ -645,6 +645,8 @@ internal class AgentPool(
                     if (!rotated) runtime.rotateLogin(AgentProgram.CODEX)
                 }
                 codexLogin = "success"
+            } catch (_: AgentMaintenanceBusy) {
+                codexLogin = AgentMaintenanceBusy.CODE
             } catch (_: TimeoutCancellationException) {
                 codexLogin = "failed"
             } catch (e: CancellationException) {
@@ -669,6 +671,7 @@ internal class AgentPool(
     // 新一轮、下一次模型授权和工具调用都不能沿用上次检测。遇到暂时忙时只补查一次。
     private suspend fun recheckAgyIfNeeded() {
         if (!remote && setup.awaitingAgyVerification) withContext(Dispatchers.Main.immediate) {
+            setup.awaitAgyAdmission()
             if (sameHost() && setup.awaitingAgyVerification) refreshPrograms()
         }
     }

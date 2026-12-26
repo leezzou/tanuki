@@ -84,8 +84,8 @@ class BundledCliScriptsTest {
             val layout = GuestLayout("/data/app/example/lib/arm64", base, File(base,"runtime/ubuntu"),
                 File(base,"workspaces"), binds, env, args)
             val plans = listOf(EngineLaunchPlan.proot(layout), EngineLaunchPlan.tawcroot(layout),
-                DirectEngine.plan(layout.library, base, layout.root, layout.workspace, binds, env, args, emptyList()),
-                RootLaunch.plan(layout, pkg, false, false), RootLaunch.plan(layout, pkg, true, false))
+                DirectEngine.plan(layout.library, base, layout.root, layout.workspace, binds, env, args, emptyList())) +
+                NativeRootMode.entries.map { RootLaunch.plan(layout, pkg, it.registration, RootKernel(16383)) }
             for (plan in plans) {
                 assertEquals(args.drop(1), plan.command.takeLast(args.size - 1))
                 assertTrue(plan.command.all { it.toByteArray().size < 125_000 })

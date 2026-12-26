@@ -20,9 +20,20 @@ interface KeyValueStore {
     fun clear()
 }
 
+/** 一次落盘两个可见指针，不能退回两个依次执行的单键写入。 */
+interface SelectionStore : KeyValueStore {
+    fun putSelections(key: String, value: String, other: String, selected: String)
+}
+
 // commit() 的返回值必须检查，不能只用 apply；因此保留同步写入并豁免 UseKtx 风格告警。
 @SuppressLint("UseKtx")
-class SharedPreferencesKeyValueStore(private val preferences: SharedPreferences) : KeyValueStore {
+class SharedPreferencesKeyValueStore(private val preferences: SharedPreferences) : SelectionStore {
+    override fun putSelections(key: String, value: String, other: String, selected: String) {
+        check(preferences.edit().putString(key, value).putString(other, selected).commit()) {
+            "电脑连接未能同时保存"
+        }
+    }
+
     override fun getString(key: String): String? = preferences.getString(key, null)
 
     override fun putString(key: String, value: String) {
@@ -144,14 +155,15 @@ class AndroidKeystoreVault(private val backing: KeyValueStore, private val alias
  * 远程主机配置持久化：主机/端口/用户名等非敏感字段放私有 SharedPreferences，
  * 密码、私钥、口令和 token 只经 [SecretVault] 加密保存；主机公钥指纹单独保存。
  */
-class RemoteHostStorage(
+class RemoteHostStorage @JvmOverloads constructor(
     private val config: KeyValueStore,
     private val knownHosts: KeyValueStore,
-    private val vault: SecretVault
+    private val vault: SecretVault,
+    private val profiles: RemoteHostProfileStore? = null
 ) {
     // 旧版本没有槽标记，只有原始主机字段存在时才使用无前缀记录。
     // 不根据解密结果或其他槽是否可读猜测当前主机，避免把凭据发给错误目标。
-    private fun activePrefix(): String? = when (config.getString(KEY_SLOT)) {
+    private fun activePrefix(): String? = when (profiles?.connectionSlot() ?: config.getString(KEY_SLOT)) {
         null -> config.getString(KEY_HOST)?.let { PRIMARY }
         EMPTY -> null
         "0" -> PRIMARY
@@ -159,15 +171,20 @@ class RemoteHostStorage(
         else -> error("远程主机设置版本无法识别，请重新配置")
     }
 
-    private fun select(prefix: String?) {
+    private fun select(prefix: String?, change: ProfileSelection? = null, restoring: Boolean = false) {
         val code = when (prefix) {
             PRIMARY -> "0"
             ALTERNATE -> "1"
             null -> EMPTY
             else -> error("远程主机设置版本无法识别，请重新配置")
         }
-        config.putString(KEY_SLOT, code)
-        check(config.getString(KEY_SLOT) == code) { "远程主机设置保存失败" }
+        if (profiles != null) {
+            profiles.selectConnection(code, change, restoring)
+        } else {
+            check(change == null)
+            config.putString(KEY_SLOT, code)
+            check(config.getString(KEY_SLOT) == code) { "远程主机设置保存失败" }
+        }
     }
 
     fun load(): RemoteHostConfig? = synchronized(recordLock) { activePrefix()?.let { read(it) } }
@@ -230,8 +247,11 @@ class RemoteHostStorage(
         saveAndAccept(value, sourceProfileId) {}
 
     /** 先完整暂存另一槽，发布后立刻复核连接。回调拒绝时不依赖密钥库重新加密原件。 */
-    internal fun saveAndAccept(value: RemoteHostConfig, sourceProfileId: String?, accept: () -> Unit) {
+    internal fun saveAndAccept(
+        value: RemoteHostConfig, sourceProfileId: String?, change: ProfileSelection? = null, accept: () -> Unit
+    ) {
         synchronized(recordLock) {
+            if (change != null) check(profiles === change.owner && sourceProfileId == change.id)
             val prior = activePrefix()
             val next = if (prior == PRIMARY) ALTERNATE else PRIMARY
             val source = sourceProfileId?.takeUnless { it.isBlank() }
@@ -248,12 +268,12 @@ class RemoteHostStorage(
                 throw failure
             }
             try {
-                select(next)
+                select(next, change)
                 accept()
                 trustVersion = Any()
             } catch (failure: Exception) {
                 // SharedPreferences 的 commit 失败时，内存值仍可能已变。标记恢复不确定时保留两套完整记录。
-                if (runCatching { select(prior) }.isSuccess) discard(next)
+                if (runCatching { select(prior, change, restoring = true) }.isSuccess) discard(next)
                 throw failure
             }
             // 此时控制器已经接替原连接，清理失败不能再触发连接回滚。
@@ -361,6 +381,8 @@ class RemoteHostStorage(
     /** 清理两槽的活动配置与加密凭据，保留其他连接的信任。 */
     fun clearConfig() {
         synchronized(recordLock) {
+            // 当前连接的指针与命名电脑共用索引，只能清理当前指针。
+            if (profiles != null) select(null)
             config.clear()
             trustVersion = Any()
             discardSecrets(PRIMARY)
@@ -455,10 +477,13 @@ class RemoteHostStorage(
     }
 }
 
-fun androidRemoteHostStorage(context: Context): RemoteHostStorage = RemoteHostStorage(
+fun androidRemoteHostStorage(
+    context: Context, profiles: RemoteHostProfileStore = androidRemoteHostProfileStore(context)
+): RemoteHostStorage = RemoteHostStorage(
     SharedPreferencesKeyValueStore(context.getSharedPreferences("remote-host", Context.MODE_PRIVATE)),
     SharedPreferencesKeyValueStore(context.getSharedPreferences("remote-host-known-hosts", Context.MODE_PRIVATE)),
     AndroidKeystoreVault(
         SharedPreferencesKeyValueStore(context.getSharedPreferences("remote-host-credentials", Context.MODE_PRIVATE))
-    )
+    ),
+    profiles
 )

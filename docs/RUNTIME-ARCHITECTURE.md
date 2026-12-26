@@ -1,5 +1,13 @@
 # 运行环境、程序与模型
 
+## 0.1.52 后端注册与写入互斥
+
+[后端注册](../app/src/main/kotlin/com/tanuki/runtime/BackendSelection.kt)提供唯一标识、监管方式和候选顺序。[RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt)分别提供命令、终端和维护能力。[协调器](../app/src/main/kotlin/com/tanuki/runtime/RuntimeCoordinator.kt)根据注册项决定探测与展示，并核对注册声明和实际监管方式。新增后端不能凭标识直接取得特权。
+
+一个后端可以委托兼容装载器执行部分工作。特权会话和普通身份的维护命令不能同时写入同一套文件。占用冲突要和命令不存在、账号过期、设备不支持分开处理。[程序访问](../app/src/main/kotlin/com/tanuki/runtime/AgentAccess.kt)在启动失败时释放临时占用。如仍有阻挡维护的本地会话，助手管理保留已有安装事实，提示用户先处理占用。普通环境的并发约束不变。
+
+现有五种方式共用 Ubuntu 文件布局、组件安装事务与本机目录权限。扩展到不同的镜像格式或工作区布局仍需提供对应的文件管理、安装和进程适配。
+
 ## 0.1.51 运行探测与会话分工
 
 - [RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 与 [Launcher](../app/src/main/kotlin/com/tanuki/runtime/Launcher.kt) 以本次选定的后端运行诊断。[后台自检](../app/src/main/kotlin/com/tanuki/runtime/GuestDiagnostics.kt) 按进程文件系统能力准备命令，核对退出状态、计时写入和报告落盘。开始检查后若进程中止，不能继续展示上次通过的结果。未获准开始的检查不覆盖原报告。

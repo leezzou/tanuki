@@ -10,7 +10,7 @@
 
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。本机可从项目导入 Python、Node.js 或 Shell 脚本。
 
-点「[连接电脑](docs/REMOTE-HOST.md)」，扫码、粘贴配对链接或 SSH 登录命令。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。通过 SSH 连上后，在空白对话点「电脑终端」或「选择 Agent」。连接 DSH Go 电脑版也能选用电脑上的 Codex、Claude Code 或 DSH。
+点「[连接电脑](docs/REMOTE-HOST.md)」，第一次连接可先选「电脑怎么准备？」查看自己电脑系统的操作。已有配对码或 SSH 命令可以直接扫码或粘贴。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。通过 SSH 连上后，在空白对话点「电脑终端」或「选择 Agent」。连接 DSH Go 电脑版也能选用电脑上的 Codex、Claude Code 或 DSH。
 
 下载 Android ARM64 开发签名预发布版，请前往 [Releases](https://github.com/leezzou/tanuki/releases)。
 

@@ -23,15 +23,27 @@ class RemoteRetryTest {
             batch.filter { it.isActive }.forEach { it.resume(Unit) }
         }
     }
-    private class Memory : KeyValueStore {
+    private class Memory : SelectionStore {
         private val values = mutableMapOf<String, String>()
+        var changed: () -> Unit = {}
+        var failSelection = false
+        override fun putSelections(key: String, value: String, other: String, selected: String) {
+            values.putAll(mapOf(key to value, other to selected))
+            changed()
+            if (failSelection) {
+                failSelection = false
+                error("模拟索引提交失败但内存已改变")
+            }
+        }
+        fun forgetValue(value: String) { values.entries.removeAll { it.value == value } }
+        fun snapshot() = Memory().also { it.values.putAll(values) }
         override fun getString(key: String) = values[key]
-        override fun putString(key: String, value: String) { values[key] = value }
-        override fun remove(key: String) { values.remove(key) }
+        override fun putString(key: String, value: String) { values[key] = value; changed() }
+        override fun remove(key: String) { values.remove(key); changed() }
         override fun clear() = values.clear()
     }
-    private class Vault : SecretVault {
-        private val memory = Memory()
+    private class Vault(val memory: Memory = Memory()) : SecretVault {
+        fun snapshot() = Vault(memory.snapshot())
         override fun get(name: String) = memory.getString(name)
         override fun put(name: String, value: String) = memory.putString(name, value)
         override fun remove(name: String) = memory.remove(name)
@@ -46,8 +58,12 @@ class RemoteRetryTest {
 
     private val clock = Clock()
     private val scope = CoroutineScope(SupervisorJob() + clock)
-    private val storage = RemoteHostStorage(Memory(), Memory(), Vault())
-    private val profiles = RemoteHostProfileStore(Memory(), Vault())
+    private val last = Memory()
+    private val names = Memory()
+    private val recentSecrets = Vault()
+    private val namedSecrets = Vault()
+    private val profiles = RemoteHostProfileStore(names, namedSecrets)
+    private val storage = RemoteHostStorage(last, Memory(), recentSecrets, profiles)
     private val a = RemoteHostConfig("a.example", user = "first", auth = RemoteAuthType.PASSWORD,
         password = "synthetic-one", sshOnly = true)
     private val b = a.copy(host = "b.example", user = "second", password = "synthetic-two")
@@ -93,6 +109,278 @@ class RemoteRetryTest {
         assertNull(ui.attemptReceipt)
         assertNull(ui.cancellableAttemptId)
         assertNull(ui.pendingFingerprint)
+    }
+
+    @Test fun directFailureCanBeCorrectedWithoutRestoringSecretsOrChangingHostTrust() {
+        reject = true
+        controller.connect(a)
+        assertNotNull(ui.pendingFingerprint)
+        controller.confirmHostKey()
+        val failed = ui
+        val edit = checkNotNull(controller.computerCorrection(failed, RemoteRecoverySource.FAILED))
+        assertEquals("a.example", edit.address)
+        assertEquals("first", edit.user)
+        assertEquals(RemoteAuthType.PASSWORD, edit.auth)
+        assertNull(edit.profileName)
+        assertFalse(edit.toString().contains(a.password))
+        assertFalse(edit.connect(a.copy(sshOnly = false), null))
+        assertFalse(edit.connect(managed, null))
+        assertFalse(edit.connect(a.copy(privateKey = "unused"), null))
+        assertSame(failed, ui)
+        reject = false
+        assertTrue(edit.connect(b, null))
+        assertNotNull(ui.pendingFingerprint)
+        assertEquals(1, opened.size)
+        assertFalse(edit.connect(b, null))
+        assertTrue(controller.cancelAttempt(checkNotNull(ui.cancellableAttemptId)))
+        assertTrue(edit.connect(b, null))
+        controller.confirmHostKey()
+        assertEquals(b, storage.load())
+        assertNull(storage.sourceProfileId())
+        assertTrue(ui.status.sshConnected)
+        assertTrue(ui.attemptSucceeded)
+        assertFalse(edit.connect(a, ui.status.agentConnectionId))
+        assertNull(controller.computerCorrection(failed, RemoteRecoverySource.FAILED))
+        assertEquals(listOf(a,b), opened)
+    }
+
+    @Test fun correctionPreservesSavedComputerUntilItsNewCredentialsSucceed() {
+        ready()
+        reject = true
+        controller.connectProfile(second)
+        controller.confirmHostKey()
+        val edit = checkNotNull(controller.computerCorrection(ui, RemoteRecoverySource.FAILED))
+        assertEquals(second.name, edit.profileName)
+        val oldId = checkNotNull(ui.status.agentConnectionId)
+        val replacement = b.copy(password = "changed-test-value")
+        assertFalse(edit.connect(replacement, null))
+        assertFalse(edit.connect(replacement, oldId+1))
+        assertTrue(edit.connect(replacement, oldId))
+        if (ui.pendingFingerprint != null) controller.confirmHostKey()
+        assertNotNull(ui.failure)
+        assertEquals(second, profiles.load(second.id))
+        assertEquals(first.config, storage.load())
+        assertTrue(active.live)
+        val edited = checkNotNull(controller.computerCorrection(ui, RemoteRecoverySource.FAILED))
+        reject = false
+        assertTrue(edited.connect(replacement, oldId))
+        if (ui.pendingFingerprint != null) controller.confirmHostKey()
+        assertFalse(active.live)
+        assertEquals(2, profiles.list().size)
+        assertEquals(first, profiles.load(first.id))
+        assertEquals(second.copy(config = replacement), profiles.load(second.id))
+        assertEquals(second.id, storage.sourceProfileId())
+        assertEquals(replacement, storage.load())
+        assertEquals(second.id, ui.sourceProfileId)
+        assertTrue(ui.attemptSucceeded)
+        assertFalse(edit.connect(b, ui.status.agentConnectionId))
+    }
+
+    @Test fun correctionCannotOverwriteAChangedNamedProfileOrClaimATest() {
+        ready()
+        lose()
+        val edit = checkNotNull(controller.computerCorrection(ui, RemoteRecoverySource.SAVED))
+        val replaced = profiles.save("编辑过的连接", b, first.id)
+        val before = opened.size
+        assertTrue(edit.connect(a.copy(password = "edited"), null))
+        assertEquals(before, opened.size)
+        assertEquals(replaced, profiles.load(first.id))
+        assertFalse(ui.attemptSucceeded)
+        assertFalse(edit.connect(a, null))
+        controller.test(b)
+        if (ui.pendingFingerprint != null) controller.confirmHostKey()
+        assertNull(controller.computerCorrection(ui, RemoteRecoverySource.FAILED))
+        reject = true
+        controller.test(b)
+        if (ui.pendingFingerprint != null) controller.confirmHostKey()
+        assertNotNull(ui.failure)
+        assertNull(controller.computerCorrection(ui, RemoteRecoverySource.FAILED))
+    }
+
+    @Test fun replacementRollsBackNamedProfileWhenFinalConnectionIsRejected() {
+        val next = b.copy(password = "corrected")
+        assertThrows(IllegalStateException::class.java) {
+            profiles.replaceAndAccept(second, next, storage) {
+                assertEquals(next, profiles.load(second.id)?.config)
+                error("模拟接替连接时已断开")
+            }
+        }
+        assertEquals(second, profiles.load(second.id))
+        assertEquals(first, profiles.load(first.id))
+        assertEquals(2, profiles.list().size)
+    }
+
+
+    @Test fun interruptionAtEveryWriteKeepsSavedLoginAndShortcutTogether() = verifyAllWrites(first)
+    @Test fun interruptionDuringSwitchAlwaysMarksTheSameComputerAsTheShortcut() = verifyAllWrites(second)
+
+    private fun verifyAllWrites(chosenProfile: RemoteHostProfile) {
+        ready()
+        storage.trustFingerprint(b.host, b.sshPort, "fixture")
+        val before = a
+        val after = chosenProfile.config.copy(password = "synthetic-replacement")
+        val correction = checkNotNull(controller.profileCorrection(ui, chosenProfile))
+        val copies = mutableListOf<Pair<RemoteHostStorage, RemoteHostProfileStore>>()
+        // 模拟每次落盘后立即退出，恢复时只用当时两份本地存储和合成凭据。
+        val snapshot = {
+            val records = RemoteHostProfileStore(names.snapshot(), namedSecrets.snapshot())
+            val activeStore = RemoteHostStorage(last.snapshot(), Memory(), recentSecrets.snapshot(), records)
+            copies.add(activeStore to records)
+            Unit
+        }
+        listOf(names, last, recentSecrets.memory, namedSecrets.memory).forEach { it.changed = snapshot }
+        assertTrue(correction.connect(after, checkNotNull(ui.status.agentConnectionId)))
+        assertEquals(after, ui.saved)
+        assertTrue(copies.size > 4)
+        val seen = mutableSetOf<RemoteHostConfig>()
+        for ((position, stores) in copies.withIndex()) {
+            val restored = RemoteHostController(stores.first, transport, scope, RemoteHostMachine(),
+                httpProbe = { error("仅 SSH 的测试不允许探测 DSH") }, profileStore = stores.second)
+            try {
+                val state = restored.ui.value
+                val chosen = checkNotNull(state.saved)
+                seen.add(chosen)
+                val selected = if (chosen == before) first.id else chosenProfile.id
+                assertEquals("第 ${position+1} 次写入后必须恢复同一条配置", chosen, stores.second.load(selected)?.config)
+                assertEquals(selected, state.recovery(RemoteRecoverySource.SAVED)?.profileId)
+                assertEquals(selected, state.activeProfileId)
+                val unselected = if (selected == second.id) first else second
+                assertEquals(unselected, stores.second.load(unselected.id))
+            } finally {
+                restored.close()
+            }
+        }
+        assertEquals(setOf(before, after), seen)
+    }
+
+    @Test fun directCorrectionOfOtherComputerDoesNotReplaceAnythingBeforeLogin() {
+        ready()
+        val initial = ui
+        assertNull(controller.profileCorrection(initial, second.copy(name = "另一条记录")))
+        assertNull(controller.profileCorrection(initial, second.copy(config = managed)))
+        val change = checkNotNull(controller.profileCorrection(initial, second))
+        assertEquals(second.name, change.profileName)
+        assertEquals(second.config.user, change.user)
+        assertEquals(second.config.host, change.address)
+        val current = checkNotNull(initial.status.agentConnectionId)
+        val next = b.copy(password = "synthetic-change")
+        assertFalse(change.connect(next, null))
+        assertFalse(change.connect(next, current + 1))
+        reject = true
+        assertTrue(change.connect(next, current))
+        assertNotNull(ui.pendingFingerprint)
+        controller.confirmHostKey()
+        assertNotNull(ui.failure)
+        assertTrue(active.live)
+        assertEquals(first.config, storage.load())
+        assertEquals(first.id, profiles.activeId())
+        assertEquals(second, profiles.load(second.id))
+        assertNull(controller.profileCorrection(initial, second))
+        reject = false
+        assertTrue(change.connect(next, current))
+        if (ui.pendingFingerprint != null) controller.confirmHostKey()
+        assertTrue(ui.attemptSucceeded)
+        assertEquals(second.copy(config = next), profiles.load(second.id))
+        assertEquals(second.id, profiles.activeId())
+        assertEquals(first, profiles.load(first.id))
+        assertEquals(next, storage.load())
+        assertFalse(active.live)
+        assertFalse(change.connect(b, ui.status.agentConnectionId))
+    }
+
+    @Test fun changingAnotherLoginUsesTheSavedSnapshotAndNeverRecreatesDeletedProfiles() {
+        ready()
+        val change = checkNotNull(controller.profileCorrection(ui, second))
+        val current = checkNotNull(ui.status.agentConnectionId)
+        val initialCalls = opened.size
+        profiles.delete(second.id)
+        assertTrue(change.connect(b.copy(password = "synthetic-change"), current))
+        assertEquals(initialCalls, opened.size)
+        assertNull(profiles.load(second.id))
+        assertTrue(active.live)
+        assertEquals(first.config, storage.load())
+    }
+
+    @Test fun atomicSelectionMigratesOldLastComputerAndPreservesNamedComputersAfterClear() {
+        val saved = Memory()
+        val vault = Vault()
+        val old = RemoteHostStorage(saved, Memory(), vault)
+        old.save(a, first.id)
+        old.save(b, second.id)
+        val activeStore = RemoteHostStorage(saved, Memory(), vault, profiles)
+        assertEquals(b, activeStore.load())
+        val changed = b.copy(password = "new-synthetic-value")
+        profiles.replaceAndAccept(second, changed, activeStore) {}
+        assertEquals(changed, activeStore.load())
+        activeStore.clearConfig()
+        assertNull(activeStore.load())
+        assertNull(activeStore.sourceProfileId())
+        assertEquals(first, profiles.load(first.id))
+        assertEquals(second.copy(config = changed), profiles.load(second.id))
+    }
+
+    @Test fun interruptedSelectionWriteRestoresBothRecordsWithoutKeepingTheWrongComputer() {
+        ready()
+        val next = b.copy(password = "synthetic-next")
+        names.failSelection = true
+        assertThrows(IllegalStateException::class.java) {
+            profiles.replaceAndAccept(second, next, storage) { fail("提交失败不能接替活动连接") }
+        }
+        assertEquals(second, profiles.load(second.id))
+        assertEquals(a, storage.load())
+        assertEquals(first.id, storage.sourceProfileId())
+        assertEquals(first, profiles.load(first.id))
+    }
+
+    @Test fun savedComputerCanReplaceAnUnreadableLoginOnlyAfterSuccessfulVerification() {
+        val missingKey = b.copy(auth = RemoteAuthType.PRIVATE_KEY, password = "", privateKey = "")
+        val keyTarget = RemoteRecoveryTarget(missingKey, second.id, "电脑 B", false, false)
+        assertNotNull(keyTarget.correction { _, _ -> false })
+        assertNull(keyTarget.copy(config = missingKey.copy(user = "bad user")).correction { _, _ -> false })
+        assertNull(keyTarget.copy(config = missingKey.copy(sshPort = 0)).correction { _, _ -> false })
+        // 只丢弃合成 B 的旧密码。重开后列表仍有 B，不能把空密码用于连接。
+        namedSecrets.memory.forgetValue(b.password)
+        val old = checkNotNull(profiles.load(second.id))
+        assertEquals("", old.config.password)
+        val other = RemoteHostController(storage, transport, scope, RemoteHostMachine(),
+            httpProbe = { error("仅 SSH 的测试不允许探测 DSH") }, profileStore = profiles)
+        try {
+            storage.trustFingerprint(a.host, a.sshPort, "fixture")
+            other.connectProfile(first)
+            val state = other.ui.value
+            val change = checkNotNull(other.profileCorrection(state, old))
+            val current = checkNotNull(state.status.agentConnectionId)
+            assertFalse(change.connect(old.config, current))
+            assertEquals(1, opened.size)
+            reject = true
+            val next = b.copy(password = "synthetic-fixed")
+            assertTrue(change.connect(next, current))
+            if (other.ui.value.pendingFingerprint != null) other.confirmHostKey()
+            assertNotNull(other.ui.value.failure)
+            assertTrue(active.live)
+            assertEquals(first.config, storage.load())
+            assertEquals(old, profiles.load(second.id))
+            reject = false
+            assertTrue(change.connect(next, current))
+            if (other.ui.value.pendingFingerprint != null) other.confirmHostKey()
+            assertEquals(next, storage.load())
+            assertEquals(next, profiles.load(second.id)?.config)
+            assertEquals(first, profiles.load(first.id))
+        } finally {
+            other.close()
+        }
+    }
+
+    @Test fun correctionChoosesOnlyOrdinarySshAndPreservesAddressFields() {
+        val direct = a.copy(host = "::1", sshPort = 2202)
+        val target = RemoteRecoveryTarget(direct, null, "", testOnly = false, switching = false)
+        val form = checkNotNull(target.correction { _, _ -> false })
+        assertEquals("[::1]:2202", form.address)
+        assertEquals("first", form.user)
+        for (other in listOf(target.copy(testOnly = true), target.copy(config = managed),
+                target.copy(config = a.copy(sshOnly = false)), target.copy(config = a.copy(host = "https://invalid.example")))) {
+            assertNull(other.correction { _, _ -> error("不得提交") })
+        }
     }
 
     @Test fun failedSwitchDoesNotTurnTunnelLossIntoRetryOnAnotherComputer() {

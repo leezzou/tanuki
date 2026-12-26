@@ -1,5 +1,9 @@
 part of 'tools.dart';
 
+// 仅由宿主在本机维护与现有挂载互斥时返回，不能从 CLI 的输出推断。
+const cliMaintenanceBusy = 'maintenanceBusy';
+const cliMaintenanceNotice = '请先关闭本机终端和助手会话。如果 DSH 正在运行，请停止服务后重试。';
+
 /// 单次本机登录。与会话终端、聊天和任务记录完全分离，不缓存或重放输出。
 class LoginTerminal extends StatefulWidget {
   const LoginTerminal({super.key, required this.program, required this.label});
@@ -20,6 +24,7 @@ class _LoginTerminalState extends State<LoginTerminal> {
   bool _closed = false;
   bool _opened = false;
   bool? _ok;
+  bool _maintenanceBlocked = false;
   bool get current => mounted && !_closed && _active == this;
   bool get running => current && _ok == null;
 
@@ -58,12 +63,21 @@ class _LoginTerminalState extends State<LoginTerminal> {
     if (!running) return;
     try {
       await channel.invokeMethod<void>(method, {'ticket': ticket, ...args});
-    } catch (_) {
+    } catch (error) {
       if (running) {
-        setState(() => _ok = false);
+        _finish(false, error is PlatformException ? error.code : null);
         _release();
       }
     }
+  }
+
+  void _finish(bool ok, Object? issue) {
+    focus.unfocus();
+    terminal.detach();
+    setState(() {
+      _ok = ok;
+      _maintenanceBlocked = !ok && issue == cliMaintenanceBusy;
+    });
   }
 
   Future<void> _receive(MethodCall call) async {
@@ -72,9 +86,7 @@ class _LoginTerminalState extends State<LoginTerminal> {
     if (call.method == 'output' && args['data'] is String) {
       terminal.write(args['data'] as String);
     } else if (call.method == 'exit') {
-      focus.unfocus();
-      terminal.detach();
-      setState(() => _ok = args['ok'] == true);
+      _finish(args['ok'] == true, args['issue']);
     }
   }
 
@@ -157,6 +169,8 @@ class _LoginTerminalState extends State<LoginTerminal> {
     final height = MediaQuery.sizeOf(context).height;
     final status = _ok == true
         ? '登录命令已完成'
+        : _maintenanceBlocked
+        ? '登录未开始'
         : _ok == false
         ? '登录未完成'
         : _closed
@@ -195,66 +209,79 @@ class _LoginTerminalState extends State<LoginTerminal> {
           ),
         ),
         actions: [
-          IconButton(
-            tooltip: '复制登录链接',
-            onPressed: () => _copy(link: true),
-            icon: const Icon(Icons.link_rounded),
-          ),
+          if (!_maintenanceBlocked)
+            IconButton(
+              tooltip: '复制登录链接',
+              onPressed: () => _copy(link: true),
+              icon: const Icon(Icons.link_rounded),
+            ),
           if (_ok != null)
             TextButton(
               onPressed: () => Navigator.pop(context),
               child: const Text('完成'),
             ),
         ],
-        body: Column(
-          children: [
-            Expanded(
-              child: RepaintBoundary(
-                child: TerminalView(
-                  terminal,
-                  controller: controller,
-                  focusNode: focus,
-                  readOnly: !writable,
-                  padding: const EdgeInsets.all(8),
-                  keyboardType: TextInputType.visiblePassword,
-                  textStyle: const TerminalStyle(fontSize: 13, height: 1.24),
+        body: _maintenanceBlocked
+            ? const Center(
+                child: SingleChildScrollView(
+                  padding: EdgeInsets.all(24),
+                  child: Text(cliMaintenanceNotice),
                 ),
-              ),
-            ),
-            SizedBox(
-              height: (height * .29).clamp(0.0, 50.0),
-              child: ListView(
-                scrollDirection: Axis.horizontal,
+              )
+            : Column(
                 children: [
-                  IconButton(
-                    tooltip: '复制选区',
-                    onPressed: _copy,
-                    icon: const Icon(Icons.copy_outlined, size: 20),
-                  ),
-                  IconButton(
-                    tooltip: '粘贴',
-                    onPressed: writable ? _paste : null,
-                    icon: const Icon(Icons.content_paste, size: 20),
-                  ),
-                  for (final key in const {
-                    'Enter': '\r',
-                    '↑': '\x1b[A',
-                    '↓': '\x1b[B',
-                    '←': '\x1b[D',
-                    '→': '\x1b[C',
-                    'Tab': '\t',
-                    'Esc': '\x1b',
-                    'Ctrl C': '\x03',
-                  }.entries)
-                    TextButton(
-                      onPressed: writable ? () => _write(key.value) : null,
-                      child: Text(key.key),
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: TerminalView(
+                        terminal,
+                        controller: controller,
+                        focusNode: focus,
+                        readOnly: !writable,
+                        padding: const EdgeInsets.all(8),
+                        keyboardType: TextInputType.visiblePassword,
+                        textStyle: const TerminalStyle(
+                          fontSize: 13,
+                          height: 1.24,
+                        ),
+                      ),
                     ),
+                  ),
+                  SizedBox(
+                    height: (height * .29).clamp(0.0, 50.0),
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        IconButton(
+                          tooltip: '复制选区',
+                          onPressed: _copy,
+                          icon: const Icon(Icons.copy_outlined, size: 20),
+                        ),
+                        IconButton(
+                          tooltip: '粘贴',
+                          onPressed: writable ? _paste : null,
+                          icon: const Icon(Icons.content_paste, size: 20),
+                        ),
+                        for (final key in const {
+                          'Enter': '\r',
+                          '↑': '\x1b[A',
+                          '↓': '\x1b[B',
+                          '←': '\x1b[D',
+                          '→': '\x1b[C',
+                          'Tab': '\t',
+                          'Esc': '\x1b',
+                          'Ctrl C': '\x03',
+                        }.entries)
+                          TextButton(
+                            onPressed: writable
+                                ? () => _write(key.value)
+                                : null,
+                            child: Text(key.key),
+                          ),
+                      ],
+                    ),
+                  ),
                 ],
               ),
-            ),
-          ],
-        ),
       ),
     );
   }

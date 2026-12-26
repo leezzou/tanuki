@@ -73,9 +73,9 @@ class InventoryRoutingTest {
             val argv = listOf("/opt/node/bin/node", "-e", scripts.install.value, "--") + args
             val layout = GuestLayout("/data/app/example/lib/arm64", base, File(base, "runtime/ubuntu"),
                 File(base, "workspaces"), binds, env, argv)
-            for (container in listOf(false, true)) {
-                val plan = RootLaunch.plan(layout, pkg, container, offline = false).command
-                assertEquals(listOf("0", ""), plan.subList(4, 6))
+            for (mode in NativeRootMode.entries) {
+                val plan = RootLaunch.plan(layout, pkg, mode.registration, RootKernel(16383)).command
+                assertEquals(listOf(if (mode == NativeRootMode.CHROOT) "32" else "0", ""), plan.subList(4, 6))
                 assertEquals(env + argv, plan.drop(7))
             }
         }

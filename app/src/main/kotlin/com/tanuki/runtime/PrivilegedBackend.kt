@@ -58,30 +58,25 @@ internal val CommandKind.inPrivilegedGuest: Boolean get() = when (this) {
 }
 
 internal abstract class PrivilegedBackend(
-    owner: RuntimeCoordinator, id: String, title: String, lockSlot: Int
-) : LinuxBackend(owner, id, title) {
-    private val supervisor = RuntimeSupervisor.privileged(lockSlot)
+    owner: RuntimeCoordinator, private val native: NativeRootMode
+) : LinuxBackend(owner, native.id, native.title) {
+    final override val registration = native.registration
+    final override val description get() = native.description(owner.rootAccess.kernel)
+
     final override fun restriction(): String? {
         val access = owner.rootAccess
-        val kernel = access.kernel
-        return when {
-            !access.allowed || kernel == null -> "需要本次授权"
-            id == RootLaunch.CONTAINER && !kernel.container -> "缺少容器所需的命名空间或根目录切换能力"
-            !kernel.chroot -> "内核未通过隔离挂载与降权检查"
-            else -> null
-        }
+        return native.restriction(access.kernel.takeIf { access.allowed })
     }
 
-    final override fun getCapabilities() = RuntimeCapabilities(
-        owner.terminalStatus(id), supervisor, false, title, owner.compatible.title,
-        privateProc = owner.rootAccess.kernel?.privateProc == true,
-        requiredNamespaces = when {
-            restriction() != null -> emptyList()
-            id == RootLaunch.CONTAINER -> listOf("mnt","pid","ipc","uts")
-            owner.rootAccess.kernel?.privateProc == true -> listOf("mnt","pid")
-            else -> listOf("mnt")
-        }
-    )
+    final override fun getCapabilities(): RuntimeCapabilities {
+        val access = owner.rootAccess
+        val kernel = access.kernel.takeIf { access.allowed }
+        return RuntimeCapabilities(
+            owner.terminalStatus(id), registration.supervisor, false, title, owner.compatible.title,
+            privateProc = kernel?.privateProc == true && native.restriction(kernel) == null,
+            requiredNamespaces = native.namespaces(kernel),
+        )
+    }
 
     final override fun loader(command: GuestCommand): LinuxBackend =
         if (command.kind.inPrivilegedGuest) this else owner.compatible
@@ -89,7 +84,8 @@ internal abstract class PrivilegedBackend(
     final override fun plan(layout: GuestLayout): EngineLaunchPlan {
         // 保留本次探测的能力快照。操作期间的授权撤销不能使私有进程目录悄然降级。
         val kernel = checkNotNull(owner.rootAccess.kernel) { "需要本次授权" }
-        check(restriction() == null)
+        val registered = owner.accessOf(this)
+        check(registered == native.registration && native.restriction(kernel) == null)
         // PRoot 的硬链接存储可能已创建该占位符。只允许使用客体根内的物理目录。
         val dir = File(layout.root, "data").toPath()
         check(!Files.isSymbolicLink(dir)) { "挂载入口被重定向" }
@@ -97,13 +93,12 @@ internal abstract class PrivilegedBackend(
         check(Files.isDirectory(dir, NOFOLLOW_LINKS))
         // 完整容器要求独立 PID。兼容模式只使用已通过实测的增强路径，启动失败不降低隔离重试。
         check(owner.rootAccess.allowed && owner.rootAccess.kernel === kernel) { "Root 授权已变化" }
-        return RootLaunch.plan(layout, manager.context.packageName, id == RootLaunch.CONTAINER,
-            offline = false, privatePid = kernel.privateProc)
+        return RootLaunch.plan(layout, manager.context.packageName, registered, kernel)
     }
 }
 
 internal class DroidSpacesBackend(owner: RuntimeCoordinator) :
-    PrivilegedBackend(owner, RootLaunch.CONTAINER, "DroidSpaces", lockSlot = 2)
+    PrivilegedBackend(owner, NativeRootMode.DROIDSPACES)
 
 internal class ChrootBackend(owner: RuntimeCoordinator) :
-    PrivilegedBackend(owner, RootLaunch.COMPAT, "chroot", lockSlot = 1)
+    PrivilegedBackend(owner, NativeRootMode.CHROOT)

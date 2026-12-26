@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
 import com.tanuki.runtime.AgentBusy
+import com.tanuki.runtime.AgentMaintenanceBusy
 import com.tanuki.runtime.AgentRuntimeBlocked
 import com.tanuki.runtime.AgentRuntimeIssue
 import com.tanuki.runtime.AgentUpgrade
@@ -35,12 +36,18 @@ internal class AgentSetup(
     var onlineCheck = false
         private set
 
+    // 一次维护受阻只影响该操作，不禁用整个选择器和账号管理。
+    var maintenanceBlocked: AgentProgram? = null
+        private set
     var runtimeIssue: AgentRuntimeIssue? = null
         private set
 
     private enum class Agy { INVALID, VERIFIED, RECHECK }
     @Volatile private var antigravity = Agy.INVALID
     private var agyRejections = 0L
+    // 已有对话的下一次授权或工具核验只等待本次准入结果，不等待下载或更新。
+    private var openingAgy: CompletableDeferred<Unit>? = null
+    suspend fun awaitAgyAdmission() { openingAgy?.await() }
     val awaitingAgyVerification get() = antigravity == Agy.RECHECK
     fun verifiedAgy(local: Boolean) = local && antigravity == Agy.VERIFIED
 
@@ -63,6 +70,7 @@ internal class AgentSetup(
     fun invalidateAntigravity() {
         agyRejections++
         val key = AgentProgram.ANTIGRAVITY
+        if (maintenanceBlocked == key) maintenanceBlocked = null
         record(key, mapOf("program" to key.name, "state" to "FAILED"))
         changed()
     }
@@ -72,6 +80,7 @@ internal class AgentSetup(
     /** 每次打开选择器只用一次只读检查。整批验证后再提交，不混合两个主机或两次检测的状态。 */
     suspend fun refresh(online: Boolean = false, inspect: suspend () -> AgentPipe) {
         if (active != null || checking || !scope.isActive) return
+        maintenanceBlocked = null
         checking = true
         onlineCheck = online
         val rejections = agyRejections
@@ -141,7 +150,11 @@ internal class AgentSetup(
         require(!install || program != AgentProgram.CUSTOM)
         val previous = states[program].orEmpty()
         val previousAgy = antigravity
+        val admission = if (install && program == AgentProgram.ANTIGRAVITY && previousAgy == Agy.VERIFIED)
+            CompletableDeferred<Unit>() else null
+        openingAgy = admission
         var denied: AgentRuntimeIssue? = null
+        maintenanceBlocked = null
         active = program
         val start = System.nanoTime()
         var status = "START"
@@ -155,7 +168,9 @@ internal class AgentSetup(
                 return
             }
             // 单项检测没有版本信息。等待完整清单时只保持原回合，不能开放新渠道。
-            val pending = !install && (active != null || !opened || status in setOf("BUSY", "TIMEOUT", "INSTALLED"))
+            // 获取维护租约期间尚未运行安装器，不得让临时进度撤销已有会话的版本核验。
+            val pending = (!opened && active != null) ||
+                (!install && (active != null || !opened || status in setOf("BUSY", "TIMEOUT", "INSTALLED")))
             record(program, buildMap {
                 put("program", program.name)
                 put("state", status)
@@ -180,12 +195,13 @@ internal class AgentSetup(
             changed()
         }
         update()
-        scope.launch {
+        val operation = scope.launch {
             val tick = launch { while (isActive) { delay(1000); update() } }
             try {
                 status = withTimeout(if (install) 760_000L else 40_000L) {
                     exchange(startPipe) { input ->
                         opened = true
+                        admission?.complete(Unit)
                         readSetup(input, { bytes, size ->
                             withContext(Dispatchers.Main.immediate) {
                                 received = bytes
@@ -210,6 +226,9 @@ internal class AgentSetup(
                 status = "NO_NPM"
             } catch (blocked: AgentRuntimeBlocked) {
                 denied = blocked.issue
+            } catch (_: AgentMaintenanceBusy) {
+                if (program != AgentProgram.ANTIGRAVITY || rejections == agyRejections)
+                    maintenanceBlocked = program
             } catch (_: AgentBusy) {
                 status = "BUSY"
             } catch (_: Exception) {
@@ -217,14 +236,15 @@ internal class AgentSetup(
             } finally {
                 tick.cancel()
                 active = null
+                openingAgy = null
                 if (scope.isActive) {
-                    if (denied == null) update() else {
-                        runtimeIssue = denied
+                    if (denied == null && maintenanceBlocked == null) update() else {
+                        if (denied != null) runtimeIssue = denied
                         // 单项操作已显示临时进度。回退时不得覆盖期间由对话桥报告的版本拒绝。
                         if (program != AgentProgram.ANTIGRAVITY || rejections == agyRejections) {
                             if (previous.isEmpty()) states.remove(program) else states[program] = previous
                             if (program == AgentProgram.ANTIGRAVITY && previousAgy != Agy.INVALID)
-                                antigravity = Agy.RECHECK
+                                antigravity = if (maintenanceBlocked != null) previousAgy else Agy.RECHECK
                         }
                         changed()
                     }
@@ -234,6 +254,8 @@ internal class AgentSetup(
             if (scope.isActive && program == AgentProgram.ANTIGRAVITY && status == "INSTALLED" &&
                 upgrade == null && rejections == agyRejections) recheckAgy()
         }
+        // 未拿到管道也要等回滚或拒绝状态发布后再唤醒核验，不从等待结果推断权限。
+        if (admission != null) operation.invokeOnCompletion { admission.complete(Unit) }
     }
 }
 

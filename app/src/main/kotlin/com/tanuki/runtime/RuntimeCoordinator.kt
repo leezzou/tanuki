@@ -30,8 +30,13 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         entries.associateBy { it.id }.also { check(it.size == entries.size) { "运行方式标识重复" } }
     }
     private val access by lazy {
-        registry.mapValues { (id, backend) -> BackendRegistration(id, backend.getCapabilities().supervisor) }
-            .also { validateRegistrations(it.values) }
+        registry.mapValues { (id, backend) ->
+            backend.registration.also {
+                check(it.id == id && it.supervisor == backend.getCapabilities().supervisor) {
+                    "运行方式的注册信息与监护协议不一致"
+                }
+            }
+        }.also { validateRegistrations(it.values) }
     }
     internal fun accessOf(backend: RuntimeBackend): BackendRegistration {
         check(registry[backend.id] === backend) { "未注册的运行方式" }
@@ -50,8 +55,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     fun options(): List<BackendProbe> {
         val measured = results
         return backends.map { backend ->
-            activeProbe(backend.id, accessOf(backend).privileged, backend.restriction(),
-                measured.firstOrNull { it.id == backend.id })
+            accessOf(backend).option(backend.restriction(), measured.firstOrNull { it.id == backend.id })
         }
     }
     fun decision(options: List<BackendProbe> = options()) =

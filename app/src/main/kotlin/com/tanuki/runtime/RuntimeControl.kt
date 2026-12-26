@@ -56,6 +56,13 @@ internal fun runtimeActionFailure(
         "stopped" to stopped, "rootStatus" to rootStatus.name)
 }
 
+/** 透传实际可用的能力说明与失败原因。监护协议、锁位和内部排序不进入界面。 */
+internal fun BackendProbe.runtimeOption(title: String, description: String): Map<String, Any?> = mapOf(
+    "id" to id, "label" to title, "ms" to elapsedMillis,
+    "available" to available, "privileged" to privileged,
+    "description" to description.takeIf { available }, "detail" to reason,
+)
+
 /** 仅传递显示所需的设备信息和已校验的项目名。错误不向页面返回 URL、宿主路径或命令。 */
 internal class RuntimeControl(private val runtime: RuntimeManager) {
     private val owner get() = runtime.backends
@@ -202,8 +209,8 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             RootSession.Status.REVOKED -> "授权失效"
         }
         val options = checks.map { probe ->
-            mapOf("id" to probe.id, "label" to owner.find(probe.id).title, "ms" to probe.elapsedMillis,
-                "available" to probe.available, "detail" to probe.reason)
+            val backend = owner.find(probe.id)
+            probe.runtimeOption(backend.title, backend.description)
         }
         val caps = selected.getCapabilities()
         val ready = runtime.components.baseReady()
@@ -225,6 +232,9 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             "rootEnabled" to owner.rootAccess.allowed, "rootNamespaces" to root?.namespaces,
             "rootContainer" to root?.container, "rootNetwork" to root?.network,
             "rootPrivateProc" to root?.privateProc,
+            "activePrivateProc" to caps.privateProc.takeIf {
+                decision.active != null && caps.privileged && owner.rootAccess.allowed
+            },
         )
     }
 }

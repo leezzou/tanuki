@@ -18,6 +18,7 @@ private enum class ComputerPlatform(val label: String) {
 }
 
 /** 只展示用户选中的系统。页面不保存选择和输入，也不执行电脑命令。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ComputerPreparation(
     onAddress: () -> Unit,
@@ -26,8 +27,8 @@ internal fun ComputerPreparation(
 ) {
     var platform by remember { mutableStateOf<ComputerPlatform?>(null) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("手机和电脑先连到同一 Wi-Fi。", style = MaterialTheme.typography.bodyMedium)
-        TanukiResponsiveActionRow {
+        Text("手机和电脑连同一 Wi-Fi，电脑也可接同一路由器的网线。", style = MaterialTheme.typography.bodyMedium)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ComputerPlatform.entries.forEach { option ->
                 if (option != ComputerPlatform.DESKTOP || onScan != null) {
                     FilterChip(
@@ -48,21 +49,35 @@ internal fun ComputerPreparation(
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (selected) {
                         ComputerPlatform.MAC -> {
-                            Text("在「系统设置 → 通用 → 共享」打开「远程登录」。")
-                            Text("允许你的账户登录，把显示的 ssh 命令粘贴到手机。")
+                            Text("1. 在「系统设置 → 通用 → 共享」打开「远程登录」，确认你的账户获准访问。")
+                            Text("2. 点旁边的信息按钮，把显示的 ssh 命令填入手机的「电脑地址」。")
+                            TanukiDetails("怎么分开填写？") {
+                                Text("例如 ssh mei@192.168.1.20，地址填 192.168.1.20，用户名填 mei。请用你电脑显示的值。")
+                            }
                         }
                         ComputerPlatform.WINDOWS -> {
-                            Text("在「可选功能」安装 OpenSSH 服务器。打开「服务」，启动 OpenSSH SSH Server。")
-                            Text("在命令提示符中查看地址和用户名。")
-                            SelectionContainer { Text("ipconfig\necho %USERNAME%", fontFamily = FontFamily.Monospace) }
-                            Text("填写当前网络的 IPv4 地址，登录请用账户密码。")
-                            Text("使用电脑助手时，请连接 WSL 内的 SSH 服务。",
+                            Text("1. 从开始菜单搜索「可选功能」，安装 OpenSSH 服务器，再到「服务」启动 OpenSSH SSH Server。")
+                            Text("2. 打开命令提示符（cmd），依次运行")
+                            ComputerCommand("ipconfig")
+                            ComputerCommand("echo %USERNAME%")
+                            Text("填写当前网络的 IPv4 地址和最后一行的用户名。")
+                            Text("直连 Windows 可用终端，运行助手需连接 WSL 里的 SSH 服务。",
                                 style = MaterialTheme.typography.bodySmall)
+                            TanukiDetails("Windows 登录提示") {
+                                Text("请用账户密码，不能用开机 PIN。")
+                                Text("用户名含中文或空格时，请换用只含英文字母、数字、点、下划线或短横线的登录账号。")
+                            }
                         }
                         ComputerPlatform.LINUX -> {
-                            Text("Ubuntu 需要安装 openssh-server。用 systemctl status ssh 查看服务是否运行。")
-                            Text("在终端查看局域网地址和用户名。")
-                            SelectionContainer { Text("hostname -I\nwhoami", fontFamily = FontFamily.Monospace) }
+                            Text("1. 如果 Ubuntu 尚未开启 SSH，在电脑终端依次运行")
+                            ComputerCommand("sudo apt install openssh-server")
+                            ComputerCommand("sudo systemctl start ssh")
+                            Text("2. 查看地址和用户名。有多个地址时，选当前 Wi-Fi 或网线的局域网地址。")
+                            ComputerCommand("hostname -I")
+                            ComputerCommand("whoami")
+                            TanukiDetails("怎么检查 SSH？") {
+                                Text("在 Ubuntu 运行 systemctl status ssh 查看服务状态。其他发行版请按系统说明开启 OpenSSH 服务。")
+                            }
                         }
                         ComputerPlatform.DESKTOP -> {
                             Text("在 DSH Go 电脑版打开「设备 → 连接手机」。")
@@ -76,12 +91,21 @@ internal fun ComputerPreparation(
                     Text("去扫码")
                 }
             } else {
+                Text("填好地址就能点「检查连接」，无需先输密码。", style = MaterialTheme.typography.bodySmall)
                 Button(onClick = onAddress, modifier = Modifier.fillMaxWidth()) {
                     Text("去填写地址")
                 }
                 if (onScan != null) ComputerQrHelp(fromScanner, onScan)
             }
         }
+    }
+}
+
+/** 分行选择，窄屏折行时也能区分不同的命令。 */
+@Composable
+private fun ComputerCommand(command: String) {
+    SelectionContainer {
+        Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
     }
 }
 

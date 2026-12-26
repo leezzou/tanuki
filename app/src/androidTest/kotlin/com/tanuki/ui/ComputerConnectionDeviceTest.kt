@@ -14,6 +14,7 @@ import androidx.core.app.ActivityOptionsCompat
 import java.io.File
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -80,6 +81,7 @@ class ComputerConnectionDeviceTest {
 
     private class Choices {
         var scanner by mutableStateOf(ComputerScanSession())
+        var guideFirst by mutableStateOf(true)
         var desktopReviews = 0
         var enabled by mutableStateOf(true)
         var address by mutableStateOf<String?>(null)
@@ -121,6 +123,7 @@ class ComputerConnectionDeviceTest {
                     Column(Modifier.width(260.dp).height(240.dp).verticalScroll(rememberScrollState())) {
                         ComputerEntryCard(
                             enabled = fixture.enabled && fixture.address == null,
+                            guideFirst = fixture.guideFirst,
                             scanner = fixture.scanner,
                             onAddress = { fixture.address = "" }
                         ) { code ->
@@ -154,10 +157,11 @@ class ComputerConnectionDeviceTest {
         var visible by mutableStateOf(true)
         var initialAddress by mutableStateOf("")
         var remote by mutableStateOf(RemoteHostStatus())
+        var response by mutableStateOf(RemoteHostUiState())
         val submitted = ConcurrentLinkedQueue<RemoteHostConfig>()
     }
 
-    private fun checkForm(probe: ComputerHandshake): CheckForm {
+    private fun checkForm(probe: ComputerHandshake, compact: Boolean = false): CheckForm {
         val form = CheckForm()
         val callbacks = TanukiUiCallbacks(
             command = { error("不执行本机命令") }, install = {}, checkUpdates = {}, importFiles = {},
@@ -170,9 +174,13 @@ class ComputerConnectionDeviceTest {
         )
         compose.setContent {
             TanukiDesignTheme {
-                if (form.visible) ComputerDialog(form.initialAddress, RemoteHostUiState(status = form.remote).render(), callbacks,
-                    onClose = { form.visible = false }, onConnected = { error("检查不能自动登录") },
-                    handshake = probe)
+                val density = LocalDensity.current
+                CompositionLocalProvider(LocalDensity provides if (compact) Density(density.density, 1.6f) else density) {
+                    if (form.visible) ComputerDialog(form.initialAddress, form.response.copy(status = form.remote).render(), callbacks,
+                        onClose = { form.visible = false }, onConnected = { error("检查不能自动登录") },
+                        modifier = if (compact) Modifier.requiredSize(288.dp, 360.dp) else Modifier,
+                        handshake = probe)
+                }
             }
         }
         return form
@@ -183,7 +191,161 @@ class ComputerConnectionDeviceTest {
             compose.onAllNodes(hasText("检查连接") and isEnabled()).fetchSemanticsNodes().isNotEmpty() &&
                 (result == null || compose.onAllNodes(hasText(result.message)).fetchSemanticsNodes().isNotEmpty())
         }
-        result?.let { compose.onNodeWithText(it.message).performScrollTo().assertIsDisplayed() }
+        result?.let {
+            val message = compose.onNodeWithText(it.message)
+            if (!it.failed) message.performScrollTo()
+            message.assertIsDisplayed()
+        }
+    }
+
+    @Test fun savedSshUsesLoginCorrectionAndKeepsAdvancedEditingBehindMore() {
+        val ssh = RemoteHostProfile("saved-b", "电脑 B", RemoteHostConfig("fixture.invalid", 2222, "second",
+            RemoteAuthType.PASSWORD, password = "previous-example", sshOnly = true))
+        val managed = RemoteHostProfile("saved-a", "电脑 A", ssh.config.copy(
+            host = "managed.invalid", sshOnly = false, managed = true))
+        val view = RemoteHostUiState().render().copy(remoteProfiles = listOf(managed, ssh),
+            remoteActiveProfileId = managed.id)
+        val changed = ConcurrentLinkedQueue<RemoteHostProfile>()
+        val edited = ConcurrentLinkedQueue<RemoteHostProfile>()
+        compose.setContent {
+            TanukiDesignTheme {
+                val density = LocalDensity.current
+                CompositionLocalProvider(LocalDensity provides Density(density.density, 1.4f)) {
+                    Column(Modifier.width(300.dp).verticalScroll(rememberScrollState())) {
+                        SavedProfilesCard(view, onConnect = { error("不能发起连接") },
+                            onCorrect = { changed.add(it) }, onEdit = { edited.add(it) },
+                            onDelete = { error("不能删除未确认的连接") })
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("修改登录").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(ssh, changed.single())
+        assertTrue(edited.isEmpty())
+        compose.onNodeWithText("高级编辑").assertDoesNotExist()
+        compose.onNodeWithText("更多").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("高级编辑").assertIsDisplayed().performClick()
+        compose.onNodeWithText("编辑").performScrollTo().performClick()
+        assertEquals(listOf(ssh, managed), edited.toList())
+    }
+
+    @Test fun directCorrectionStartsWithAddressAndUserButNeverAnOldPassword() {
+        val target = RemoteHostConfig("fixture.invalid", 2222, "first", RemoteAuthType.PASSWORD,
+            password = "initial-fixture", sshOnly = true)
+        val submitted = ConcurrentLinkedQueue<RemoteHostConfig>()
+        val fix = checkNotNull(RemoteRecoveryTarget(target, "memory", "电脑 A", false, false)
+            .correction { updated, confirmed -> check(confirmed == null); submitted.add(updated); false })
+        val hooks = TanukiUiCallbacks(
+            command = { error("不执行本机命令") }, install = {}, checkUpdates = {}, importFiles = {},
+            measureStorage = {}, showNotices = {}, updateWebView = {}, webViewSettings = {},
+            appSettings = {}, notifications = {}, connectRemoteHost = { _, _ -> error("不能绕过原连接") }
+        )
+        compose.setContent {
+            TanukiDesignTheme {
+                ComputerDialog(fix.address, RemoteHostUiState().render(), hooks,
+                    onClose = {}, onConnected = { error("连接已失效") }, correction = fix)
+            }
+        }
+        compose.onNodeWithText("电脑上的服务").assertDoesNotExist()
+        compose.onNode(hasText("fixture.invalid:2222") and hasSetTextAction()).assertExists()
+        compose.onNode(hasText("first") and hasSetTextAction()).assertExists()
+        compose.onNodeWithText("连接成功后更新「电脑 A」的登录信息。").assertExists()
+        val password = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+        choose("连接")
+        compose.onNodeWithText("请填写 SSH 密码", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue(submitted.isEmpty())
+        password.performTextReplacement("fixture-new")
+        compose.onNodeWithText("电脑用户名").performScrollTo().performTextReplacement("second")
+        choose("连接")
+        assertTrue(submitted.isEmpty())
+        password.performTextReplacement("fixture-last")
+        choose("连接")
+        val request = submitted.single()
+        assertTrue(request == target.copy(user = "second", password = "fixture-last"))
+        compose.onNodeWithText("连接已变化，请关闭此页后重新选择电脑", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test fun directKeyCorrectionKeepsMethodAndRequiresNewSelection() {
+        val encoded = "-----BEGIN " + "PRIVATE KEY-----\nfixture\n-----END " + "PRIVATE KEY-----"
+        val target = RemoteHostConfig("fixture.invalid", user = "tester", auth = RemoteAuthType.PRIVATE_KEY,
+            privateKey = encoded, passphrase = "private-fixture", sshOnly = true)
+        val fix = checkNotNull(RemoteRecoveryTarget(target, null, "", false, false)
+            .correction { _, _ -> error("未重选文件不得提交") })
+        val hooks = TanukiUiCallbacks(
+            command = { error("不执行本机命令") }, install = {}, checkUpdates = {}, importFiles = {},
+            measureStorage = {}, showNotices = {}, updateWebView = {}, webViewSettings = {},
+            appSettings = {}, notifications = {}, connectRemoteHost = { _, _ -> error("不能使用之前的密钥") }
+        )
+        compose.setContent {
+            TanukiDesignTheme {
+                ComputerDialog(fix.address, RemoteHostUiState().render(), hooks,
+                    onClose = {}, onConnected = { error("未登录") }, correction = fix)
+            }
+        }
+        compose.onNodeWithText("选择私钥文件").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("私钥口令（可选）").assertIsNotEnabled()
+        compose.onNodeWithText("连接").assertIsNotEnabled()
+        choose("密码")
+        choose("连接")
+        compose.onNodeWithText("请填写 SSH 密码", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test fun narrowFormRevealsEachProblemWithoutScrollingOrResubmitting() {
+        val form = checkForm(ComputerHandshake { _, _ -> error("不能自动探测") }, compact = true)
+        val address = compose.onNodeWithText("电脑地址")
+        val user = compose.onNodeWithText("电脑用户名")
+        val password = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+        fun visibleError(text: String) = compose.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed()
+
+        choose("地址和用户名在哪？")
+        choose("Linux")
+        choose("去填写地址")
+        address.assertIsDisplayed()
+        // 同一处未修正，再次滑到底部点连接，仍要回到出错的输入框。
+        repeat(2) {
+            choose("连接")
+            visibleError("请输入电脑 IP、主机名或 SSH 登录地址")
+            address.assertIsDisplayed()
+        }
+        address.performTextReplacement("fixture.invalid")
+        choose("连接")
+        visibleError("请输入电脑的登录用户名")
+        user.assertIsDisplayed().performTextReplacement("fixture")
+        choose("连接")
+        visibleError("请填写 SSH 密码")
+        assertTrue(form.submitted.isEmpty())
+        password.assertIsDisplayed().performTextReplacement("fixture-only")
+        choose("连接")
+        val request = form.submitted.single()
+        compose.runOnIdle {
+            form.response = RemoteHostUiState(busy = true, attemptConfig = request, attemptReceipt = 17)
+        }
+        // 等待认证期间用户在看地址。失败后不依赖测试代码主动滚到密码框。
+        compose.onNodeWithText("地址和用户名在哪？").performScrollTo()
+        password.assertIsNotDisplayed()
+        compose.runOnIdle {
+            form.response = form.response.copy(busy = false, failure = RemoteFailureInfo(
+                RemoteConnectionStage.AUTHENTICATION, RemoteFailureKind.AUTHENTICATION,
+                "SSH 用户认证失败", "请核对用户名和登录密码"
+            ))
+        }
+        visibleError("SSH 用户认证失败")
+        password.assertIsDisplayed().performTextReplacement("fixture-corrected")
+        compose.onNodeWithText("SSH 用户认证失败").assertDoesNotExist()
+        assertEquals(1, form.submitted.size)
+        choose("连接")
+        assertEquals(request.copy(password = "fixture-corrected"), form.submitted.last())
+        assertEquals(2, form.submitted.size)
+        compose.runOnIdle {
+            form.response = RemoteHostUiState(
+                attemptConfig = form.submitted.last(), attemptReceipt = 18,
+                failure = RemoteConnectionErrors.from(ConnectException("fixture"), RemoteConnectionStage.TCP)
+            )
+        }
+        visibleError("目标端口拒绝连接")
+        address.assertIsDisplayed().performTextReplacement("changed.invalid")
+        assertTrue(password.fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        assertEquals(2, form.submitted.size)
     }
 
     @Test fun checkBeforeLoginLeavesCurrentComputerAndConfirmationUntouched() {
@@ -227,7 +389,7 @@ class ComputerConnectionDeviceTest {
         val form = checkForm(ComputerHandshake { target, _ ->
             observed.add(target)
             throw ConnectException("hidden-fixture-data")
-        })
+        }, compact = true)
         compose.onNodeWithText("电脑地址").performTextReplacement("fixture.invalid")
         compose.onNodeWithText("电脑用户名").performScrollTo().performTextReplacement("fixture")
         compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
@@ -407,6 +569,19 @@ class ComputerConnectionDeviceTest {
         }
     }
 
+    @Test fun noHistoryShowsTheGuideFirstEvenOnANarrowScreen() {
+        val fixture = choices()
+        compose.onNodeWithText("电脑怎么准备？").assertIsDisplayed()
+        compose.onNodeWithText("粘贴连接信息").assertIsNotDisplayed()
+        compose.runOnIdle { fixture.guideFirst = false }
+        compose.onNodeWithText("输入电脑地址").assertIsDisplayed()
+        compose.onNodeWithText("电脑怎么准备？").assertIsNotDisplayed()
+        compose.runOnIdle {
+            assertNull(fixture.scanner.request)
+            assertEquals(0, fixture.launches)
+        }
+    }
+
     @Test fun preparingComputerCanShowQrInstructionsBeforeOpeningScanner() {
         val fixture = choices()
         choose("电脑怎么准备？")
@@ -441,14 +616,25 @@ class ComputerConnectionDeviceTest {
         choose("Mac")
         compose.onNodeWithText("远程登录", substring = true).assertExists()
         compose.onNodeWithText("ipconfig", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("ssh mei@", substring = true).assertDoesNotExist()
+        choose("怎么分开填写？")
+        compose.onNodeWithText("ssh mei@192.168.1.20", substring = true).performScrollTo().assertIsDisplayed()
         choose("Windows")
         compose.onNodeWithText("远程登录", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("ssh mei@", substring = true).assertDoesNotExist()
         compose.onNodeWithText("ipconfig", substring = true).assertExists()
+        compose.onNodeWithText("echo %USERNAME%", substring = true).assertExists()
         compose.onNodeWithText("WSL", substring = true).assertExists()
         compose.onNodeWithText("OpenSSH SSH Server", substring = true).assertExists()
+        choose("Windows 登录提示")
+        compose.onNodeWithText("开机 PIN", substring = true).performScrollTo().assertIsDisplayed()
         choose("Linux")
         compose.onNodeWithText("hostname -I", substring = true).assertExists()
-        compose.onNodeWithText("openssh-server", substring = true).assertExists()
+        compose.onNodeWithText("sudo apt install openssh-server", substring = true).assertExists()
+        compose.onNodeWithText("sudo systemctl start ssh", substring = true).assertExists()
+        compose.onNodeWithText("systemctl status ssh", substring = true).assertDoesNotExist()
+        choose("怎么检查 SSH？")
+        compose.onNodeWithText("systemctl status ssh", substring = true).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("ipconfig", substring = true).assertDoesNotExist()
         choose("去填写地址")
         compose.onNodeWithText("电脑地址").assertExists()
@@ -638,7 +824,7 @@ class ComputerConnectionDeviceTest {
             assertEquals(fixture("fixture-a"),attempts.single().privateKey)
             assertEquals("fixture-pass",attempts.single().passphrase)
             choose(true,"x".repeat(RemoteHostConfig.MAX_PRIVATE_KEY_BYTES + 1))
-            compose.onNodeWithText("未能读取私钥",substring = true).assertExists()
+            compose.onNodeWithText("未能读取私钥",substring = true).assertIsDisplayed()
             compose.onNodeWithText("连接").assertIsNotEnabled()
             compose.onNodeWithText("所选私钥文件").assertDoesNotExist()
             assertEquals(1,attempts.size)
@@ -830,7 +1016,9 @@ class ComputerConnectionDeviceTest {
             waitFor { !it.busy && it.failure?.kind == RemoteFailureKind.AUTHENTICATION }
             assertNull(storage.load())
             assertNull(storage.knownFingerprint("127.0.0.1", port))
-            compose.onNodeWithText("SSH 用户认证失败").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("SSH 用户认证失败", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+                .assertIsDisplayed()
             // 不改输入重试时，第二次请求值相等但身份不同，仍应能进入确认卡，不能卡在禁用按钮。
             click("重新连接")
             pending()

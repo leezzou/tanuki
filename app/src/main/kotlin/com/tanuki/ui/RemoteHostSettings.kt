@@ -34,6 +34,8 @@ import androidx.compose.material3.AssistChip
 import com.tanuki.ui.design.TanukiButton as Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ModalBottomSheet
@@ -82,6 +84,7 @@ import com.tanuki.runtime.RemoteConnectionMethod
 import com.tanuki.runtime.RemoteConnectionStage
 import com.tanuki.runtime.RemoteFailureInfo
 import com.tanuki.runtime.RemoteHostConfig
+import com.tanuki.runtime.ComputerCorrection
 import com.tanuki.runtime.RemoteRecoverySource
 import com.tanuki.runtime.recovery
 import com.tanuki.runtime.RemoteHostProfile
@@ -198,6 +201,8 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
     }
 }
 
+private class QuickComputer(val address: String, val correction: ComputerCorrection? = null)
+
 /** 远程页主体；有连接时先展示状态，常用连接方式始终可见。 */
 @Composable
 private fun RemoteHostSettingsContent(
@@ -216,7 +221,7 @@ private fun RemoteHostSettingsContent(
         mutableStateOf<RemoteHostProfile?>(null)
     }
     var pendingDelete by remember { mutableStateOf<RemoteHostProfile?>(null) }
-    var quickAddress by remember { mutableStateOf<String?>(null) }
+    var quick by remember { mutableStateOf<QuickComputer?>(null) }
     val scanner = remember(model.remote.agentConnectionId, model.remote.agentScope, model.remoteAttemptReceipt) {
         com.tanuki.relay.ComputerScanSession()
     }
@@ -231,7 +236,7 @@ private fun RemoteHostSettingsContent(
         val newId = model.remote.agentConnectionId
         if (newId != null && newId != observedConnection && model.remoteAttemptSucceeded && model.remote.sshConnected) {
             observedConnection = newId
-            if (quickAddress == null) {
+            if (quick == null) {
                 wizard = null
                 onReady()
             }
@@ -269,6 +274,11 @@ private fun RemoteHostSettingsContent(
         }
         scanNotice = ""
         when {
+            edit && !target.testOnly && target.config.sshOnly && target.config.relay == null -> {
+                val fix = controller.computerCorrection(expected, source)
+                if (fix == null) scanNotice = "连接已变化，请重新选择电脑"
+                else if (canOpenWizard()) quick = QuickComputer(fix.address, fix)
+            }
             edit -> openExisting(target.config, target.name, target.profileId)
             target.needsConfirmation && !confirmed -> confirmRetry = source
             !controller.reconnect(expected, source, confirmed) -> scanNotice = "连接已变化，请重新选择电脑"
@@ -332,10 +342,10 @@ private fun RemoteHostSettingsContent(
             )
         }
 
-        if (failed != null && wizard == null && quickAddress == null) {
+        if (failed != null && wizard == null && quick == null) {
             model.remoteFailure?.changedKey?.let { HostKeyRecoveryAction(it, c, connectionsEnabled) }
         }
-        if (model.remotePendingFingerprint != null && wizard == null && quickAddress == null) {
+        if (model.remotePendingFingerprint != null && wizard == null && quick == null) {
             HostKeyConfirmationCard(model.remotePendingFingerprint, model.remotePendingHost, model.remoteCancellableId, c)
         }
 
@@ -343,6 +353,14 @@ private fun RemoteHostSettingsContent(
             SavedProfilesCard(
                 model = model,
                 onConnect = { pendingConnect = it },
+                onCorrect = { profile ->
+                    val change = expected?.let { controller.profileCorrection(it, profile) }
+                    if (change == null) scanNotice = "连接已变化，请重新选择电脑"
+                    else if (canOpenWizard()) {
+                        scanNotice = ""
+                        quick = QuickComputer(change.address, change)
+                    }
+                },
                 onEdit = { profile -> openExisting(profile.config, profile.name, profile.id) },
                 onDelete = { pendingDelete = it }
             )
@@ -350,9 +368,10 @@ private fun RemoteHostSettingsContent(
 
         com.tanuki.relay.ComputerPairing(
             scanner = scanner,
-            enabled = connectionsEnabled && wizard == null && quickAddress == null,
+            enabled = connectionsEnabled && wizard == null && quick == null,
             onSshRelay = { openPairingWizard(it) },
-            onAddress = { address -> if (canOpenWizard()) quickAddress = address },
+            hasSshHistory = saved != null || model.remoteProfiles.isNotEmpty() || model.remote.sshConnected,
+            onAddress = { address -> if (canOpenWizard()) quick = QuickComputer(address) },
             onVerified = c.computerVerified
         )
         LanDiscoveryCard(
@@ -364,7 +383,7 @@ private fun RemoteHostSettingsContent(
                     val online = currentHosts.any { it.connectable && it.identity == row.identity && it.endpoint == row.endpoint }
                     if (online) {
                         scanNotice = ""
-                        quickAddress = row.endpoint
+                        quick = QuickComputer(row.endpoint)
                     } else scanNotice = "电脑地址已变化，请刷新后重选"
                 }
             },
@@ -380,18 +399,23 @@ private fun RemoteHostSettingsContent(
         }
     }
 
-    quickAddress?.let { address ->
-        fun openEntry(entry: ComputerEntry) {
-            if (currentScanner === scanner && scanner.request == null && quickAddress == address &&
+    quick?.let { entry ->
+        fun openEntry(next: ComputerEntry) {
+            if (currentScanner === scanner && scanner.request == null && quick === entry &&
                 wizard == null && canOpenWizard()) {
-                quickAddress = null
-                scanner.open(entry)
+                quick = null
+                scanner.open(next)
             }
         }
-        ComputerDialog(address, model, c, onClose = { quickAddress = null }, onConnected = {
-            quickAddress = null
-            onConnected()
-        }, onScan = { openEntry(ComputerEntry.SCAN) }, onPaste = { openEntry(ComputerEntry.PASTE) })
+        ComputerDialog(entry.address, model, c, onClose = {
+            if (quick === entry) quick = null
+        }, onConnected = {
+            if (quick === entry) {
+                quick = null
+                onConnected()
+            }
+        }, onScan = { openEntry(ComputerEntry.SCAN) }, onPaste = { openEntry(ComputerEntry.PASTE) },
+            correction = entry.correction)
     }
 
     wizard?.let { session ->
@@ -717,9 +741,10 @@ private fun StatusCard(
 }
 
 @Composable
-private fun SavedProfilesCard(
+internal fun SavedProfilesCard(
     model: TanukiUiModel,
     onConnect: (RemoteHostProfile) -> Unit,
+    onCorrect: (RemoteHostProfile) -> Unit,
     onEdit: (RemoteHostProfile) -> Unit,
     onDelete: (RemoteHostProfile) -> Unit
 ) {
@@ -756,10 +781,29 @@ private fun SavedProfilesCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TanukiResponsiveActionRow(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp)) {
                             TextButton(onClick = { onConnect(profile) }, enabled = enabled) { Text("连接") }
-                            TextButton(onClick = { onEdit(profile) }, enabled = enabled) { Text("编辑") }
-                            TextButton(onClick = { onDelete(profile) }, enabled = enabled) { Text("删除") }
+                            if (profile.config.canCorrectSshLogin()) {
+                                TextButton(onClick = { onCorrect(profile) }, enabled = enabled) { Text("修改登录") }
+                                var more by remember(profile, enabled) { mutableStateOf(false) }
+                                androidx.compose.foundation.layout.Box {
+                                    TextButton(onClick = { more = true }, enabled = enabled) { Text("更多") }
+                                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                                        DropdownMenuItem(text = { Text("高级编辑") }, onClick = {
+                                            more = false
+                                            onEdit(profile)
+                                        })
+                                        DropdownMenuItem(text = { Text("删除") }, onClick = {
+                                            more = false
+                                            onDelete(profile)
+                                        })
+                                    }
+                                }
+                            } else {
+                                TextButton(onClick = { onEdit(profile) }, enabled = enabled) { Text("编辑") }
+                                TextButton(onClick = { onDelete(profile) }, enabled = enabled) { Text("删除") }
+                            }
                         }
                     }
                 }
