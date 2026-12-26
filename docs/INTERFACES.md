@@ -1,5 +1,13 @@
 # 豆芽接口契约
 
+## 0.1.54 新对话、维护与启动
+
+[SSH 中继桥](../app/src/main/kotlin/com/tanuki/runtime/RelayTransport.kt)统一手机端监听与 SSH 拨号使用的回环地址。仅监听 127.0.0.1，不按设备默认回环地址切换到 ::1。配对端点可以使用域名、IPv4 或 IPv6。TLS 验证和 SSH 电脑身份确认仍然分别进行。
+
+- [phone_start.dart](../flutter_ui/lib/phone_start.dart) 核对主机、本机运行方式、会话、安装清单、账号清单和明确可见的默认模型。新对话沿用已绑定的渠道标识、连接版本、助手和模型。点按时重新获取并核对目标和编辑版本。两次读取之间离开页面、切换主机或运行方式、暂停账号或修改配置，都不能以旧选择创建会话。
+- [RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 的 maintenance 暴露 [BackendMaintenance](../app/src/main/kotlin/com/tanuki/runtime/BackendMaintenance.kt)。默认空实现不提供任何安装、修复、卸载、基础工具补全或 DSH 维护入口。ComponentControls 只提供显示能力。ComponentChange 包含组件、操作、清单版本和后端，重试仍使用原确认的操作。延迟服务转发时保留后端标识。
+- [RuntimeStartAdmission](../app/src/main/kotlin/com/tanuki/runtime/RuntimeStartAdmission.kt) 规定本机 DSH 的启动代次、停机保护与最终就绪回执。后台请求不可以代替用户恢复已停止的环境。检查结果以同一代、同一子进程与就绪状态为准。
+
 ## 0.1.53 对话结果与阅读位置
 
 - 本地 CLI 会话只在收到可信的浏览器工具结果后提供 `errorBrowser`。对受支持的拒绝与授权错误提供 `errorAccounts`。助手发来的同名字段、任意链接或错误正文无法直接创建入口。清空会话错误时同步清除两个入口。点按前复核正在显示的错误和入口，分别调用已有的 `openBrowser` 或 `accounts` 操作。

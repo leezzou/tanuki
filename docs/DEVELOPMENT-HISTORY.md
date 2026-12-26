@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-26 对话渠道与独立安装
+
+[0.1.49](https://github.com/leezzou/tanuki/releases/tag/v0.1.49) 的提交 e55552964c551eb06e945e4fcf877e6dcfde1dc4 经 [PR #140](https://github.com/leezzou/tanuki/pull/140) 合入 3bcf18eb862a1af1369cdebab6ba5a3329b5a4cd。开发签名包 com.tanuki.modern.workspacecheck，Android ARM64，版本码 54，minSdk 26，targetSdk 28，31,998,448 字节，SHA-256 为 fcf633a3f60f8b9766b9191a2c8cd223c8c56ff5ab25455321175cf8272254e7。
+
+该版独立验证渠道可见性、请求拒绝、助手安装和语音管线。账号用例首次遇到启动与恢复竞争，修复后在同一测试机三轮及合集通过。应用内覆盖安装、模型切换取消与原数据保留见[更新记录](APP-UPDATES.md)。[测试报告](TEST-REPORT.md)保留合成会话、终端、浏览器和模拟器边界。手机渠道仍仅限本机，连接电脑需另行授权。继续核对真实 Root、厂商安装器、实际 DeepSeek 账号 403、弱网公网、低版本设备、语音与耗电。授权与终端快照不作为公共测试资料。
+
 ## 2026-12-26 运行环境与电脑连接
 
 [0.1.48](https://github.com/leezzou/tanuki/releases/tag/v0.1.48) 的提交 d61f7ab96e021148b5cfa78e3368feeae617ccd5 通过 [PR #139](https://github.com/leezzou/tanuki/pull/139) 合入 6f1382b703c1900e036ca14c6a31fae3e976141c。开发签名 Android ARM64 包 com.tanuki.modern.workspacecheck，版本码 53，minSdk 26，targetSdk 28，31,965,068 字节，SHA-256 为 29f22cf96bb93279bd184febe8272760fc41d60e6204b7f7a8046faa6c615887。

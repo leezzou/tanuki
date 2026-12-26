@@ -25,6 +25,9 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
+// Android 的默认回环地址可能是 ::1。只让本机中继桥和 SSH 使用同一个 IPv4 地址，外部中继仍可走 IPv6。
+private const val BRIDGE_HOST = "127.0.0.1"
+
 /**
  * 中继 socket 连接器。生产实现 [RelayTlsSocket] 只允许 TLS；内部可见的替换点
  * 只用于 JVM 回归注入 loopback 假中继，不暴露给设置页，也不存在“关闭 TLS”的用户开关。
@@ -152,7 +155,7 @@ class RelayClientSession internal constructor(
     fun openBridge(): RelayBridge = synchronized(this) {
         check(!closed.get()) { "中继会话已关闭" }
         if (bridge != null) throw IllegalStateException("中继桥已建立")
-        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val server = ServerSocket(0, 1, InetAddress.getByName(BRIDGE_HOST))
         server.soTimeout = acceptTimeoutMs
         val created = RelayBridge(server, socket, streamId, input, output, writerLock, closed)
         bridge = created
@@ -336,7 +339,7 @@ internal class RelaySshTransport(
         // 中继模式下 TCP 阶段同时包含 TLS 连接与中继握手；失败会由控制器归类到中继错误。
         onStage(RemoteConnectionStage.TCP)
         withBridge(config) { bridge ->
-            direct.dialing("127.0.0.1", bridge.localPort).probeHostKey(config, onStage)
+            direct.dialing(BRIDGE_HOST, bridge.localPort).probeHostKey(config, onStage)
         }
     }
 
@@ -353,7 +356,7 @@ internal class RelaySshTransport(
         val session = join(pairing)
         val bridge = session.openBridge()
         try {
-            val tunnel = direct.dialing("127.0.0.1", bridge.localPort)
+            val tunnel = direct.dialing(BRIDGE_HOST, bridge.localPort)
                 .open(config, expectedFingerprint, onStage)
             RelaySshTunnel(tunnel, bridge, session)
         } catch (error: Throwable) {

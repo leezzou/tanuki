@@ -2,6 +2,12 @@
 """仅在指定隔离模拟器上验证 SSH 终端。依赖 paramiko 4 与 cryptography，不安装应用。"""
 
 import argparse
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+import ssl
+import sys
+import tempfile
 import base64
 import hashlib
 import io
@@ -193,7 +199,83 @@ def check_server(endpoints):
                            f"失败阶段 {endpoint.errors[:3]}")
 
 
-def run(serial):
+@contextmanager
+def terminal_route(port, through_relay):
+    """仅向测试模拟器转发一个回环端口。中继模式使用随用随弃的 TLS 证书。"""
+    if not through_relay:
+        yield port, []
+        return
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "remote-relay"))
+    try:
+        import protocol
+        import host_agent
+        import relay
+        from test_remote_relay import generate_cert
+    finally:
+        sys.path.pop(0)
+
+    with tempfile.TemporaryDirectory(prefix="douya-ssh-relay-") as work:
+        cert, key = generate_cert(Path(work))
+        pin = relay._certificate_pin(str(cert))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        rooms = relay.RoomManager(ttl_seconds=120, max_rooms=1)
+
+        class FixtureHandler(relay.RelayHandler):
+            manager = rooms
+
+        with relay.RelayServer(("127.0.0.1", 0), FixtureHandler, context, rooms) as server:
+            # 这组公开的合成样本只在回环夹具有效。保留真实证书钉扎、挑战应答与 SSH 主机确认。
+            room = protocol.b64u_encode(bytes(range(16)))
+            agent = host_agent.HostAgent(SimpleNamespace(
+                relay=f"127.0.0.1:{server.server_address[1]}", cert_pin=pin, ca_file=None,
+                ssh_host="127.0.0.1", ssh_port=port, room=room, host_id="b4" * 16,
+                token=protocol.b64u_encode(bytes(range(32)))))
+            stopping = threading.Event()
+            errors = []
+
+            def host():
+                try:
+                    agent._run_once()
+                except Exception as exc:
+                    if not stopping.is_set():
+                        errors.append(type(exc).__name__)
+
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            worker = threading.Thread(target=host, daemon=True)
+            serving.start()
+            worker.start()
+            try:
+                limit = time.monotonic() + 6
+                while worker.is_alive() and time.monotonic() < limit:
+                    try:
+                        rooms.get(room)
+                        break
+                    except protocol.RelayError:
+                        time.sleep(.03)
+                else:
+                    raise RuntimeError(f"回环中继未注册 {errors}")
+                yield server.server_address[1], ["-e", "sshFixtureRelayPin", pin]
+                if not worker.is_alive() or errors:
+                    raise RuntimeError(f"中继主机提前退出 {errors}")
+            finally:
+                stopping.set()
+                channel = agent._relay
+                if channel is not None:
+                    try:
+                        channel.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                server.shutdown()
+                worker.join(5)
+                serving.join(5)
+                if worker.is_alive() or serving.is_alive():
+                    raise RuntimeError("测试中继未能停止")
+
+
+def run(serial, through_relay=False):
     def adb(*args, timeout=12):
         return subprocess.run(["adb", "-s", serial, *args], capture_output=True, text=True,
                               check=True, timeout=timeout).stdout
@@ -208,24 +290,25 @@ def run(serial):
         listener.listen(3)
         listener.settimeout(.15)
         port = str(44000 + secrets.randbelow(5000))
-        adb("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{listener.getsockname()[1]}")
-        try:
-            worker = threading.Thread(target=serve, args=(listener, key, endpoints, stop), daemon=True)
-            worker.start()
+        with terminal_route(listener.getsockname()[1], through_relay) as (entry, extra):
+            adb("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{entry}")
             try:
-                report = adb("shell", "am", "instrument", "-w",
-                             "-e", "douyaFixture", "isolated",
-                             "-e", "sshFixtureTerminal", "true",
-                             "-e", "sshFixturePort", port,
-                             "-e", "sshFixtureFingerprint", fingerprint,
-                             "-e", "class", "com.tanuki.SshTerminalDeviceTest",
-                             "com.tanuki.modern.rewrite.workspacecheck.test/androidx.test.runner.AndroidJUnitRunner",
-                             timeout=150)
+                worker = threading.Thread(target=serve, args=(listener, key, endpoints, stop), daemon=True)
+                worker.start()
+                try:
+                    report = adb("shell", "am", "instrument", "-w",
+                                 "-e", "douyaFixture", "isolated",
+                                 "-e", "sshFixtureTerminal", "true", *extra,
+                                 "-e", "sshFixturePort", port,
+                                 "-e", "sshFixtureFingerprint", fingerprint,
+                                 "-e", "class", "com.tanuki.SshTerminalDeviceTest",
+                                 "com.tanuki.modern.rewrite.workspacecheck.test/androidx.test.runner.AndroidJUnitRunner",
+                                 timeout=150)
+                finally:
+                    stop.set()
+                    worker.join(7)
             finally:
-                stop.set()
-                worker.join(7)
-        finally:
-            adb("reverse", "--remove", f"tcp:{port}")
+                adb("reverse", "--remove", f"tcp:{port}")
     if worker.is_alive() or not re.search(r"(?m)^OK \(1 test\)\s*$", report):
         lines = re.findall(r"SshTerminalDeviceTest.kt:([0-9]+)", report)
         stages = re.findall(r"SSH_TEST_([A-Z0-9_]+)", report)
@@ -233,6 +316,8 @@ def run(serial):
         raise RuntimeError(f"Android SSH 终端未通过，连接次数 {len(endpoints)}，完成 {finished}，"
                            f"失败阶段 {stages[:3]}，测试代码行号 {lines[:6]}")
     check_server(endpoints)
+    if through_relay:
+        print("relay=TLS wizard=SSH_ONLY fingerprint=confirmed windows=3 closed=3")
     print("OK (1 test) 真实 Flutter SSH 终端，三窗口、输入路由、解析应答、网格复用与字号重排、退出码、关页释放、断开失效")
 
 
@@ -240,8 +325,9 @@ if __name__ == "__main__":
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--serial", required=True)
     options.add_argument("--confirm-test-data", action="store_true", required=True)
+    options.add_argument("--relay", action="store_true", help="通过本机 TLS 中继和默认配对向导验证三窗口终端")
     command = options.parse_args()
     if not re.fullmatch(r"emulator-[0-9]+", command.serial):
         options.error("仅允许指定测试模拟器")
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
-    run(command.serial)
+    run(command.serial, command.relay)

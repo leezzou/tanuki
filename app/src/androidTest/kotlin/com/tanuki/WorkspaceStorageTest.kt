@@ -228,6 +228,128 @@ class WorkspaceStorageTest {
         }
     }
 
+    @Test fun stoppedEnvironmentNeverConsumesDshRecoveryOrSchedulesRestart(): Unit = runBlocking {
+        for (mode in RecoveryMode.values()) fixture {
+            val policy = RuntimeFailurePolicy()
+            val old = RuntimeRecoveryState(mode = mode, startupFailureStreak = 1, restartAttempts = 2,
+                lastReadyAtMillis = 7L, probationStartedAtMillis = if (mode == RecoveryMode.PROBATION) 11L else 0L)
+            paths.atomic("failure-state", policy.encode(old))
+            val manager = runtime()
+            assertTrue(manager.awaitInitialized())
+            manager.components.state.update { it.copy(dshInstalled = true) }
+            manager.state.update { it.copy(service = ServiceState.STOPPED, environment = EnvironmentState.READY) }
+            val preferences = wrapped.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            assertTrue(preferences.edit().putBoolean("stopped", true).commit())
+            assertTrue(manager.backends.stopped)
+            val saved = manager.state.value
+            assertEquals(mode, saved.recovery.mode)
+            val persisted = paths.read("failure-state")
+            val intent = manager.startRequestGeneration()
+            val marker = paths.read("service")
+            val lastError = paths.read("last-error")
+            manager.start()
+            manager.start(automatic = true)
+            manager.start(early = true)
+            manager.tryNormalMode()
+            manager.returnToSafeMode()
+            assertEquals(intent, manager.startRequestGeneration())
+            assertEquals(saved.recovery, manager.state.value.recovery)
+            assertEquals(saved.service, manager.state.value.service)
+            assertEquals(saved.startup, manager.state.value.startup)
+            assertEquals(persisted, paths.read("failure-state"))
+            assertEquals(marker, paths.read("service"))
+            assertEquals(lastError, paths.read("last-error"))
+            assertFalse(manager.hasLiveChild || manager.hasActiveOperation || manager.hasPendingAutoRestart)
+            assertTrue(manager.backends.stopped)
+        }
+    }
+
+    @Test fun lostSelectionBeforeTrialLeavesRunningSafeServiceUntouched(): Unit = runBlocking {
+        fixture {
+            val prior = RuntimeRecoveryState(mode = RecoveryMode.SAFE, restartAttempts = 2, startupFailureStreak = 3)
+            paths.atomic("failure-state", RuntimeFailurePolicy().encode(prior))
+            val manager = runtime()
+            assertTrue(manager.awaitInitialized())
+            manager.components.state.update { it.copy(dshInstalled = true) }
+            // 使用合成的运行标记，不把测试挂到真实 DSH 进程。
+            manager.state.update { it.copy(service = ServiceState.RUNNING, environment = EnvironmentState.READY) }
+            EngineLaunchPreferences.store(wrapped, RootLaunch.COMPAT, automatic = false)
+            assertTrue(manager.backends.picker().fallback)
+            val before = manager.state.value
+            val persisted = paths.read("failure-state")
+            val generation = manager.startRequestGeneration()
+            assertEquals(RecoveryMode.SAFE, before.recovery.mode)
+            assertNotNull(manager.normalModeHint())
+            manager.tryNormalMode()
+            assertEquals(generation, manager.startRequestGeneration())
+            assertEquals(before.service, manager.state.value.service)
+            assertEquals(before.recovery, manager.state.value.recovery)
+            assertEquals(persisted, paths.read("failure-state"))
+            assertFalse(manager.hasActiveOperation || manager.hasPendingAutoRestart)
+        }
+    }
+
+    @Test fun losingSelectionWhileQueuedDoesNotPublishTrialOrClearCounters(): Unit = runBlocking {
+        fixture {
+            val prior = RuntimeRecoveryState(mode = RecoveryMode.SAFE, restartAttempts = 2, startupFailureStreak = 3)
+            paths.atomic("failure-state", RuntimeFailurePolicy().encode(prior))
+            val manager = runtime()
+            assertTrue(manager.awaitInitialized())
+            manager.components.state.update { it.copy(dshInstalled = true) }
+            manager.state.update { it.copy(service = ServiceState.STOPPED, environment = EnvironmentState.READY) }
+            EngineLaunchPreferences.store(wrapped, "PROOT", automatic = false)
+            assertNull(manager.normalModeHint())
+            val before = manager.state.value.recovery
+            assertEquals(prior, before)
+            val persisted = paths.read("failure-state")
+            manager.mutation.lock()
+            try {
+                manager.tryNormalMode()
+                assertEquals(ServiceState.STARTING, manager.state.value.service)
+                EngineLaunchPreferences.store(wrapped, RootLaunch.COMPAT, automatic = false)
+                assertTrue(manager.backends.picker().fallback)
+            } finally {
+                manager.mutation.unlock()
+            }
+            withTimeout(10_000) { while (manager.hasActiveOperation) delay(25) }
+            assertEquals(before, manager.state.value.recovery)
+            assertEquals(persisted, paths.read("failure-state"))
+            assertEquals(FailureActionKind.OPEN_SETTINGS, manager.state.value.failure?.primaryAction?.kind)
+            assertFalse(manager.hasLiveChild || manager.hasPendingAutoRestart)
+        }
+    }
+
+    @Test fun pauseWhileQueuedDoesNotPublishTrialModeOrRunTheGuest(): Unit = runBlocking {
+        fixture {
+            val manager = runtime()
+            assertTrue(manager.awaitInitialized())
+            manager.components.state.update { it.copy(dshInstalled = true) }
+            manager.state.update { it.copy(service = ServiceState.STOPPED, environment = EnvironmentState.READY) }
+            val saved = manager.state.value.recovery
+            val marker = paths.read("failure-state")
+            val lastError = paths.read("last-error")
+            assertFalse(manager.backends.stopped)
+            manager.mutation.lock()
+            try {
+                manager.tryNormalMode()
+                assertEquals(ServiceState.STARTING, manager.state.value.service)
+                assertEquals(saved, manager.state.value.recovery)
+                val preferences = wrapped.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+                assertTrue(preferences.edit().putBoolean("stopped", true).commit())
+            } finally {
+                manager.mutation.unlock()
+            }
+            withTimeout(10_000) { while (manager.hasActiveOperation) delay(25) }
+            assertEquals(ServiceState.STOPPED, manager.state.value.service)
+            assertEquals(StartupOutcome.CANCELLED, manager.state.value.startup?.outcome)
+            assertEquals(marker, paths.read("failure-state"))
+            assertEquals(lastError, paths.read("last-error"))
+            assertEquals(saved, manager.state.value.recovery)
+            assertFalse(manager.hasLiveChild || manager.hasPendingAutoRestart)
+            assertTrue(manager.backends.stopped)
+        }
+    }
+
     @Test fun overBudgetStartupNeverLaunchesTheRuntime(): Unit = runBlocking {
         fixture {
             val manager = runtime()

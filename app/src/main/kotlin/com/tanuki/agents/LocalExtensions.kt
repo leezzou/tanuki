@@ -23,11 +23,14 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
     private fun local() = runtime.state.value.remote.usingPhone
 
     // HTTP 由内置 Node 直接取工具列表。本地命令可能间接依赖 npm，仍沿用完整检查。
-    private fun probeAccess() = when {
-        !runtime.permitsExtensionProbe() -> LocalProbeAccess.BLOCKED
-        runtime.components.baseReady() -> LocalProbeAccess.READY
-        !runtime.components.state.value.incompleteNode && runtime.components.canRunNode() -> LocalProbeAccess.HTTP_ONLY
-        else -> LocalProbeAccess.BLOCKED
+    private fun probeAccess(): LocalProbeAccess {
+        if (!runtime.permitsExtensionProbe()) return LocalProbeAccess.BLOCKED
+        val maintenance = runtime.backends.current.maintenance
+        return when {
+            maintenance.baseReady() -> LocalProbeAccess.READY
+            maintenance.clientInstalled && maintenance.canRunNode() -> LocalProbeAccess.HTTP_ONLY
+            else -> LocalProbeAccess.BLOCKED
+        }
     }
 
     fun projectView(program: AgentProgram): Map<String, Any?> {

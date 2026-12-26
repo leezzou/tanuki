@@ -25,6 +25,95 @@ class RemoteWizardIdentityTest {
         assertNull(wizard.buildConfig())
     }
 
+    @Test fun onlyNewSshRelayDefaultsToSshWithoutSkippingLoginOrPairing() {
+        for (link in listOf(null, pairing.toUri())) {
+            val wizard = RemoteHostWizard.newSshRelay(link)
+            assertEquals(RemoteWizardStep.HOST_ACCOUNT, wizard.state.value.step)
+            assertTrue(wizard.state.value.draft.sshOnly)
+            assertFalse(wizard.next())
+            if (link == null) wizard.updateRelayLink(pairing.toUri())
+            wizard.updateDraft { it.copy(user = "owner", auth = RemoteAuthType.PASSWORD) }
+            assertTrue(wizard.next())
+            assertEquals(RemoteWizardStep.PAIRING_CONFIRM, wizard.state.value.step)
+            assertTrue(wizard.confirmPairing())
+            assertFalse(wizard.next())
+            wizard.updateDraft { it.copy(password = "synthetic") }
+            assertTrue(wizard.next())
+            val config = checkNotNull(wizard.buildConfig())
+            assertEquals(pairing, config.relay)
+            assertTrue(config.sshOnly && !config.managed && !config.installLatest && config.token.isEmpty())
+            assertNull(config.validationError())
+        }
+        val manual = RemoteHostWizard()
+        manual.selectMethod(RemoteConnectionMethod.PAIRING_LINK)
+        assertTrue(manual.next())
+        assertFalse(manual.state.value.draft.sshOnly)
+        val choice = RemoteHostWizard.newSshRelay()
+        choice.updateDraft { it.copy(sshOnly = false, managed = true) }
+        assertTrue(choice.back())
+        assertTrue(choice.next())
+        choice.updateRelayLink(pairing.toUri())
+        assertTrue(choice.state.value.draft.managed)
+        assertFalse(choice.state.value.draft.sshOnly)
+    }
+
+    @Test fun expiredRelayReplacesTargetWithoutReusingApprovalOrDowngradingService() {
+        val expired = RemoteConnectionErrors.from(RelayErrors.fromCode("expired"), RemoteConnectionStage.TCP)
+        for (profile in listOf(saved, withKey, saved.copy(sshOnly = true, token = ""),
+            saved.copy(managed = true, installLatest = true, token = ""))) {
+            val config = profile.copy(relay = pairing)
+            val wizard = RemoteHostWizard(config, "电脑", "saved-a")
+            assertEquals(config, wizard.buildConfig())
+            val visit = wizard.state.value.clipboardVisit
+            assertTrue(wizard.next())
+            assertTrue(wizard.confirmPairing())
+            assertTrue(wizard.next())
+            wizard.onHostKeyRequired("synthetic")
+            wizard.acknowledgeHostKey(true)
+            assertTrue(wizard.confirmFingerprint())
+            assertFalse(wizard.replaceRelayLink(expired))
+            wizard.onFailure(expired)
+            assertFalse(wizard.retry())
+            assertFalse(wizard.replaceRelayLink(expired.copy()))
+            assertTrue(wizard.replaceRelayLink(expired))
+            cleared(wizard)
+            val state = wizard.state.value
+            assertEquals(RemoteWizardStep.HOST_ACCOUNT, state.step)
+            assertEquals("saved-a", state.editingProfileId)
+            assertEquals("电脑", state.name)
+            assertEquals(profile.user, state.draft.user)
+            assertEquals(profile.auth, state.draft.auth)
+            assertEquals(profile.managed, state.draft.managed)
+            assertEquals(profile.sshOnly, state.draft.sshOnly)
+            assertNull(state.failure)
+            assertTrue(state.draft.relayUri.isEmpty() && state.draft.pairingCode.isEmpty())
+            assertFalse(state.pairingAcknowledged)
+            assertFalse(wizard.applyClipboardPairing(pairing.toUri(), visit))
+            assertFalse(wizard.next())
+            wizard.updateRelayLink(other)
+            assertFalse(wizard.replaceRelayLink(expired))
+            assertTrue(wizard.next())
+            assertTrue(wizard.confirmPairing())
+            assertFalse(wizard.next())
+        }
+    }
+
+    @Test fun onlyInvalidPairingPermitsReplacementFromFailedConnectionCard() {
+        val expired = RemoteConnectionErrors.from(RelayErrors.fromCode("expired"), null)
+        assertNull(RemoteHostWizard.editFailedRelay(saved, "", null, expired))
+        for (kind in RelayFailureKind.entries) {
+            val failure = RemoteConnectionErrors.from(RemoteRelayException(kind, "synthetic"), null)
+            val wizard = RemoteHostWizard.editFailedRelay(saved.copy(relay = pairing), "电脑", "saved-a", failure)
+            val replace = kind in listOf(RelayFailureKind.EXPIRED, RelayFailureKind.AUTH, RelayFailureKind.ROOM_NOT_FOUND)
+            assertEquals(kind.name, replace, wizard != null)
+            if (wizard != null) {
+                cleared(wizard)
+                assertEquals("saved-a", wizard.state.value.editingProfileId)
+                assertFalse(wizard.state.value.draft.sshOnly)
+            }
+        }
+    }
+
     @Test fun onlyTheExactSubmittedAttemptOwnsConfirmationOrCancellation() {
         val guard = RemoteWizardAttemptGuard()
         assertTrue(guard.submit(saved, false, null) { true })
@@ -34,6 +123,8 @@ class RemoteWizardIdentityTest {
         assertTrue(guard.submit(retry, false, null) { true })
         assertFalse(guard.accepts(saved))
         assertTrue(guard.accepts(retry))
+        guard.clear()
+        assertFalse(guard.accepts(retry))
     }
 
     @Test fun editingSavedAccountOrTargetClearsEveryCredentialAndOldApproval() {

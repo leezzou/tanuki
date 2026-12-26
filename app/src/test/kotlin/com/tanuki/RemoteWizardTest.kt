@@ -903,6 +903,58 @@ class RemoteWizardTest {
     }
 
     @Test
+    fun sshRelayWithoutDshCanAuthenticateButExplicitDshCannotSilentlyDowngrade() = runBlocking {
+        for (requireDsh in listOf(false, true)) {
+            val wizard = RemoteHostWizard.newSshRelay(pairingForWizard().toUri())
+            if (requireDsh) wizard.updateDraft { it.copy(sshOnly = false) }
+            wizard.updateDraft { it.copy(user = "fixture", auth = RemoteAuthType.PASSWORD) }
+            assertTrue(wizard.next())
+            assertTrue(wizard.confirmPairing())
+            wizard.updateDraft { it.copy(password = "synthetic") }
+            assertTrue(wizard.next())
+
+            // 同一台合成电脑允许 SSH 登录，但没有 DSH 服务。
+            val transport = StagedFakeTransport(stages = RemoteConnectionStage.forMode(sshOnly = true))
+            val controller = controller(Fixture(), transport, probeResult = false)
+            val first = controller.attempt(checkNotNull(wizard.buildConfig()), keepTunnel = false)
+            assertTrue(first is RemoteAttemptResult.HostKeyConfirmation)
+            assertEquals(0, transport.openCalls)
+            val result = controller.confirmHostKeyNow()
+            assertEquals(1, transport.openCalls)
+            if (requireDsh) {
+                assertTrue(result is RemoteAttemptResult.Failure)
+                assertEquals(RemoteFailureKind.DSH_PROBE, controller.ui.value.failure?.kind)
+            } else {
+                assertTrue(result is RemoteAttemptResult.Success)
+                assertNull(controller.ui.value.localPort)
+                assertFalse(RemoteConnectionStage.DSH_PROBE in controller.ui.value.completedStages)
+            }
+        }
+    }
+
+    @Test
+    fun expiredRelayBeforeHostKeyReturnsToLinkWithoutReconnecting() = runBlocking {
+        val wizard = RemoteHostWizard.newSshRelay(pairingForWizard().toUri())
+        wizard.updateDraft { it.copy(user = "fixture", auth = RemoteAuthType.PASSWORD) }
+        assertTrue(wizard.next())
+        assertTrue(wizard.confirmPairing())
+        wizard.updateDraft { it.copy(password = "synthetic") }
+        assertTrue(wizard.next())
+        val transport = StagedFakeTransport(beforeHandshake = { throw RelayErrors.fromCode("expired") })
+        val controller = controller(Fixture(), transport)
+        val result = controller.attempt(checkNotNull(wizard.buildConfig()), keepTunnel = false)
+        assertTrue(result is RemoteAttemptResult.Failure)
+        val failure = checkNotNull(controller.ui.value.failure)
+        wizard.onFailure(failure)
+        assertTrue(wizard.replaceRelayLink(failure))
+        assertEquals(RemoteWizardStep.HOST_ACCOUNT, wizard.state.value.step)
+        assertTrue(wizard.state.value.draft.password.isEmpty())
+        assertNull(wizard.buildConfig())
+        assertEquals(1, transport.probeCalls)
+        assertEquals(0, transport.openCalls)
+    }
+
+    @Test
     fun dshProbeFailureClosesTunnelAndMapsToDshStage() = runBlocking {
         val fixture = Fixture()
         fixture.storage.trustFingerprint("dev.example.test", 22, "SHA256:staged")

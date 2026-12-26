@@ -31,7 +31,10 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
     var showPermissions by rememberSaveable { mutableStateOf(false) }
     val ready=complete.take(3).all { it } && s.environment==EnvironmentState.READY
     if (!showSteps) {
-        val journey = rememberSetupJourney(s, comp, model.tools)
+        val stepInfo = rememberSetupJourney(s, comp, model.tools)
+        val journey = if (stepInfo.command in setOf("RESUME_UPDATE", "START") && c.environmentStopped())
+            stepInfo.copy(detail = DSH_ENVIRONMENT_STOPPED, action = null, command = null)
+        else stepInfo
         val report = model.onboarding?.device?.let { com.tanuki.onboarding.OnboardingEnvironment.evaluate(it) }
         Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -83,10 +86,11 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
     }
     BackHandler(enabled=showSteps) { showSteps=false }
     TextButton(onClick={showSteps=false}, modifier=Modifier.heightIn(min=48.dp)) { Text("返回准备页面") }
-    LaunchedEffect(step,s.setupIdle,comp.selectedUbuntuVersion,comp.selectedNodeVersion,comp.ubuntuAutomatic,comp.nodeAutomatic) {
+    val controls = model.componentControls
+    LaunchedEffect(step,s.setupIdle,controls,comp.incompleteNode,comp.selectedUbuntuVersion,comp.selectedNodeVersion,comp.ubuntuAutomatic,comp.nodeAutomatic) {
         if(s.setupIdle) {
-            if(step==0 && comp.ubuntuAutomatic && !comp.ubuntuInstalled && model.ubuntuSpeed.measuredAtMillis==0L && !model.ubuntuSpeed.running)c.testSources(RuntimeComponent.UBUNTU)
-            if(step==1 && comp.nodeAutomatic && !comp.nodeInstalled && model.nodeSpeed.measuredAtMillis==0L && !model.nodeSpeed.running)c.testSources(RuntimeComponent.NODE)
+            if(step==0 && controls.canSelect(RuntimeComponent.UBUNTU, comp) && comp.ubuntuAutomatic && !comp.ubuntuInstalled && model.ubuntuSpeed.measuredAtMillis==0L && !model.ubuntuSpeed.running)c.testSources(RuntimeComponent.UBUNTU)
+            if(step==1 && controls.canSelect(RuntimeComponent.NODE, comp) && comp.nodeAutomatic && !comp.nodeInstalled && model.nodeSpeed.measuredAtMillis==0L && !model.nodeSpeed.running)c.testSources(RuntimeComponent.NODE)
             if(step==3 && model.versions.isEmpty())c.checkUpdates()
         }
     }
@@ -96,7 +100,7 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
         SetupGuideStep("tools","基础工具","检查基础工具，只安装缺失的组件。",complete[2]),
         SetupGuideStep("dsh","DSH（可选）","其他助手可以单独安装。",complete[3]))
     val prerequisite=when {
-        step>0 && !comp.ubuntuInstalled -> 0
+        step>0 && controls.nodeRequiresUbuntu && !comp.ubuntuInstalled -> 0
         step>1 && !comp.nodeInstalled -> 1
         step==3 && !toolsPassed -> 2
         else -> null
@@ -134,8 +138,9 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
 private fun RecoveryGuidance(s:Snapshot,c:TanukiUiCallbacks) {
     if(s.update==UpdateState.RECOVERY_REQUIRED)SetupPanel {
         Text("上次更新需要确认",style=MaterialTheme.typography.titleMedium)
-        SetupCaption("请检查当前版本，或恢复对应的数据备份后继续。")
-        TextButton(onClick={c.command("RESUME_UPDATE")},enabled=s.setupIdle) { Text("检查当前版本") }
+        val stopped = c.environmentStopped()
+        SetupCaption(if (stopped) DSH_ENVIRONMENT_STOPPED else "请检查当前版本，或恢复对应的数据备份后继续。")
+        TextButton(onClick={c.command("RESUME_UPDATE")},enabled=s.setupIdle && !stopped) { Text("检查当前版本") }
     }
 }
 
@@ -159,6 +164,14 @@ internal fun RuntimeRecoveryCard(
     val failure = if (s.operationActive) null else activeRuntimeFailure ?: fallback
     var showVersions by rememberSaveable { mutableStateOf(false) }
 
+    val environmentStopped = c.environmentStopped()
+    val trialHint = if (!environmentStopped && recovery.mode == RecoveryMode.SAFE) c.normalModeHint() else null
+    fun enabled(kind: FailureActionKind) = !s.setupBusy && when (kind) {
+        FailureActionKind.TRY_NORMAL -> !environmentStopped && trialHint == null
+        FailureActionKind.RETRY, FailureActionKind.RESTART, FailureActionKind.SAFE_MODE -> !environmentStopped
+        else -> true
+    }
+
     fun runAction(kind: FailureActionKind) {
         when (kind) {
             FailureActionKind.RETRY, FailureActionKind.RESTART -> c.command("START")
@@ -180,6 +193,8 @@ internal fun RuntimeRecoveryCard(
             },
             style = MaterialTheme.typography.titleMedium
         )
+        if (environmentStopped) SetupCaption(DSH_ENVIRONMENT_STOPPED)
+        else if (trialHint != null) SetupCaption(trialHint)
         if (failure != null) {
             Text(failure.reason, style = MaterialTheme.typography.bodyMedium)
             if (recovery.lastFailureAtMillis > 0L) {
@@ -189,7 +204,7 @@ internal fun RuntimeRecoveryCard(
             TanukiPillButton(
                 text = failure.primaryAction.label,
                 onClick = { runAction(failure.primaryAction.kind) },
-                enabled = !s.setupBusy,
+                enabled = enabled(failure.primaryAction.kind),
                 tone = TanukiPillButtonTone.Filled,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -197,7 +212,7 @@ internal fun RuntimeRecoveryCard(
                 TanukiPillButton(
                     text = secondary.label,
                     onClick = { runAction(secondary.kind) },
-                    enabled = !s.setupBusy,
+                    enabled = enabled(secondary.kind),
                     tone = TanukiPillButtonTone.Outline,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -212,7 +227,7 @@ internal fun RuntimeRecoveryCard(
                     TanukiPillButton(
                         text = "试用正常模式",
                         onClick = { c.command("RECOVERY_TRIAL") },
-                        enabled = !s.setupBusy,
+                        enabled = enabled(FailureActionKind.TRY_NORMAL),
                         tone = TanukiPillButtonTone.Filled,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -225,7 +240,7 @@ internal fun RuntimeRecoveryCard(
                     TanukiPillButton(
                         text = "返回安全模式",
                         onClick = { c.command("RECOVERY_SAFE") },
-                        enabled = !s.setupBusy,
+                        enabled = !s.setupBusy && !environmentStopped,
                         tone = TanukiPillButtonTone.Outline,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -265,6 +280,7 @@ internal fun RuntimeRecoveryCard(
         inventoryKey = components.installedDshVersions,
         load = c.loadInstalledDsh,
         onSwitch = c.switchInstalledDsh,
+        switchHint = c.maintenanceHints().switchDsh,
         onUninstall = c.uninstallInstalledDsh,
         onDismiss = { showVersions = false })
 }
@@ -293,7 +309,7 @@ private fun DeviceConditionBanner(state: DeviceConditionState) {
 }
 
 @Composable
-private fun FoundationTools(model:TanukiUiModel,c:TanukiUiCallbacks) {
+internal fun FoundationTools(model:TanukiUiModel,c:TanukiUiCallbacks) {
     val s=model.snapshot
     val current=model.tools.checked && model.tools.ubuntuMarker.startsWith("${model.components.ubuntuVersion} ")
     val groups=listOf(
@@ -325,7 +341,10 @@ private fun FoundationTools(model:TanukiUiModel,c:TanukiUiCallbacks) {
             LinearProgressIndicator(progress={s.phasePercent/100f},modifier=Modifier.fillMaxWidth())
             SetupCaption("正在${operationStage(s.stage, s.environment, s.update).label}")
         }
-        Button(onClick={c.command("TOOLS")},enabled=s.setupIdle && model.components.ubuntuInstalled && model.components.nodeInstalled,
+        val toolsHint = c.maintenanceHints().tools
+        if (toolsHint != null) SetupCaption(toolsHint)
+        Button(onClick={c.command("TOOLS")},enabled=toolsHint == null && s.setupIdle &&
+            model.components.ubuntuInstalled && model.components.nodeInstalled,
             modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),shape=MaterialTheme.shapes.medium) {
             Text(if(s.setupBusy)"正在检查" else if(current && model.tools.passed)"重新检查" else "检查并补齐")
         }

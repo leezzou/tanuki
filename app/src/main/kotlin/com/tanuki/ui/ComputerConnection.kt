@@ -199,6 +199,7 @@ private fun ComputerForm(
     var invalidUser by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
+    var showNetworks by remember { mutableStateOf(false) }
     var submitted by remember { mutableStateOf<RemoteHostConfig?>(null, referentialEqualityPolicy()) }
     var cancelledId by remember { mutableStateOf<Long?>(null) }
     val parsed = remember(target) { ComputerTarget.parse(target) }
@@ -337,16 +338,18 @@ private fun ComputerForm(
                             }
                         )
                     } else if (showingGuide) {
-                        ComputerPreparation(
-                            onAddress = { help = false },
-                            onScan = onScan?.let { launch ->
-                                {
-                                    if (help && currentGuide) {
-                                        help = false
-                                        launch()
-                                    }
-                                }
+                        // 只有同一份仍可编辑的表单能切换入口。新页面不接收原地址、密码或私钥。
+                        fun leaveGuide(action: () -> Unit) {
+                            if (help && currentGuide && visit === currentVisit) {
+                                help = false
+                                action()
                             }
+                        }
+                        ComputerPreparation(
+                            onAddress = { leaveGuide {} },
+                            onScan = onScan?.let { launch -> { leaveGuide(launch) } },
+                            onPaste = onPaste?.let { launch -> { leaveGuide(launch) } },
+                            showNetworks = showNetworks
                         )
                     } else {
                         val outcome = checkState.result.takeIf { checkedHere }
@@ -364,9 +367,20 @@ private fun ComputerForm(
                         val userIssue = issue?.takeIf { it.field == ComputerField.USER }
                         val loginIssue = issue?.takeIf { it.field == ComputerField.LOGIN }
                         TanukiResponsiveActionRow {
-                            TextButton(onClick = { if (currentGuide) help = true }, enabled = canGuide) {
-                                Text(if (outcome?.failed == true || (failure != null && addressIssue != null))
-                                    "如何开启远程登录？" else "地址和用户名在哪？")
+                            val networkHelp = outcome == ComputerCheckResult.TIMEOUT ||
+                                outcome == ComputerCheckResult.NETWORK || (addressIssue != null &&
+                                (failure?.kind == RemoteFailureKind.NETWORK || failure?.kind == RemoteFailureKind.TIMEOUT))
+                            TextButton(onClick = {
+                                if (currentGuide && visit === currentVisit) {
+                                    showNetworks = networkHelp
+                                    help = true
+                                }
+                            }, enabled = canGuide) {
+                                Text(when {
+                                    networkHelp -> "跨网络怎么连？"
+                                    outcome?.failed == true || (failure != null && addressIssue != null) -> "如何开启远程登录？"
+                                    else -> "地址和用户名在哪？"
+                                })
                             }
                             TextButton(
                                 enabled = canCheck && parsed != null && (!checkState.busy || checking),

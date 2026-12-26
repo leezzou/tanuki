@@ -22,6 +22,10 @@ internal class RemoteWizardAttemptGuard {
     // 同一目标重试时字段值可能完全一致，只有本次传给控制器的对象能领取确认或取消动作。
     fun accepts(config: RemoteHostConfig?): Boolean = config != null && config === submittedConfig
 
+    fun clear() {
+        submittedConfig = null
+    }
+
     companion object {
         fun canOpen(remoteBusy: Boolean, pendingFingerprint: String?): Boolean = !remoteBusy && pendingFingerprint == null
     }
@@ -39,8 +43,8 @@ enum class RemoteConnectionMethod(
         "主机示例：dev.example.com 或 [2001:db8::10]"
     ),
     PAIRING_LINK(
-        "配对链接",
-        "双方都没有公网 IP 时，用主机端生成的一次性链接经 TLS 中继连接。",
+        "SSH 中继链接",
+        "没有公网 IP 时，使用电脑生成的 SSH 中继链接。电脑仍需开启 SSH。",
         "链接形如 tanuki-relay://v1?relay=…（由主机端生成）"
     ),
     LAN(
@@ -203,7 +207,7 @@ data class RemotePairingPreview(
     val sshHint: String get() = "$sshUser@127.0.0.1:$sshPort（经中继转发）"
 
     val dshHint: String get() = when {
-        sshOnly -> "仅 SSH · 远程 Agent"
+        sshOnly -> "仅 SSH · 终端与助手"
         installLatest -> "托管 DSH · 自动安装最新版"
         managed -> "托管 DSH · 自动端口"
         else -> "127.0.0.1:$remoteDshPort"
@@ -964,6 +968,28 @@ class RemoteHostWizard(
         }
     }
 
+    /** 失败卡片会新建编辑草稿，测试页则必须属于同一次失败。两处均只清空草稿，保存仍须重新测试。 */
+    internal fun replaceRelayLink(failure: RemoteFailureInfo): Boolean {
+        val current = _state.value
+        if (!failure.canReplaceRelayLink || current.busy || current.tested ||
+            current.method != RemoteConnectionMethod.PAIRING_LINK || current.draft.relayUri.isBlank()) return false
+        if (current.step != RemoteWizardStep.TEST || current.failure !== failure) return false
+        return clearRelayLink(current)
+    }
+
+    private fun clearRelayLink(current: RemoteWizardState): Boolean {
+        // 链接决定 SSH 的目标。复用编辑时的凭据清理，旧剪贴板、身份确认和安装授权均不得带到下一次。
+        val replacement = RemoteWizardState(
+            step = RemoteWizardStep.HOST_ACCOUNT,
+            method = current.method,
+            draft = current.relayEdited("", "").draft,
+            name = current.name,
+            editingProfileId = current.editingProfileId,
+            clipboardVisit = current.clipboardVisit + 1
+        )
+        return _state.compareAndSet(current, replacement)
+    }
+
     /** 重试当前测试；主机密钥变化等不可重试错误不提供该动作。 */
     fun retry(): Boolean {
         val current = _state.value
@@ -1049,8 +1075,25 @@ class RemoteHostWizard(
 
     private fun combo(vararg stages: RemoteConnectionStage): Set<RemoteConnectionStage> = stages.toSet()
 
-    private companion object {
-        fun initialState(
+    companion object {
+        /** 只有专用 SSH 中继入口默认仅 SSH。手动选择 DSH、编辑和重试均继续使用原服务。 */
+        internal fun newSshRelay(link: String? = null): RemoteHostWizard = RemoteHostWizard().apply {
+            selectMethod(RemoteConnectionMethod.PAIRING_LINK)
+            updateDraft { it.copy(sshOnly = true) }
+            check(next())
+            link?.let(::updateRelayLink)
+        }
+
+        /** 从失败卡片进入时只接收控制器重新核准的配置，不修改已保存的连接。 */
+        internal fun editFailedRelay(
+            config: RemoteHostConfig, name: String, profileId: String?, failure: RemoteFailureInfo
+        ): RemoteHostWizard? {
+            if (config.relay == null || !failure.canReplaceRelayLink) return null
+            val wizard = RemoteHostWizard(config, name, profileId)
+            return wizard.takeIf { it.clearRelayLink(it.state.value) }
+        }
+
+        private fun initialState(
             initialConfig: RemoteHostConfig?,
             initialName: String,
             initialProfileId: String?

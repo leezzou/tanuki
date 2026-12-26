@@ -448,7 +448,7 @@ class RuntimeManager(
             workspaceStorage.requireCanStart()
             checkReady()
             // 仅外部 Agent 不需要安装 DSH。在环境锁内核对基础组件的磁盘标记。
-            check(components.canRunNode()) { "请先准备 Ubuntu 和 Node.js" }
+            check(backends.current.maintenance.canRunNode()) { "请先准备本机运行环境" }
         }, spawn = spawn).also { control.watchClients() }
     }
 
@@ -493,6 +493,18 @@ class RuntimeManager(
         context.startForegroundService(android.content.Intent(context, RuntimeService::class.java).setAction("KEEPALIVE"))
         operationRetry.retry(id)
     }
+    /** 安装、重装和卸载共享原来的事务与进度；只在拿到环境锁并核实目标后交给后端。 */
+    internal fun changeComponent(change: ComponentChange) {
+        val request = change.bind(backends.current, components.state.value)
+        launchPrepared(request.label, request.retry, prepare = {
+            val backend = backends.current
+            request.refusal(backend, state.value, components.state.value)?.let { throw CheckNotStarted(it) }
+            if (stopping || hasDshService() || externalBusyActive() || fileTransfers.state.value.isNotEmpty())
+                throw CheckNotStarted("请先停止本机服务并等待文件操作和更新结束")
+            backend.maintenance
+        }) { it.execute(request) }
+    }
+
     internal fun launchExclusive(label: String, retry: FailureRetry? = null, block: suspend () -> Unit) {
         launchPrepared(label, retry, { Unit }) { block() }
     }
@@ -531,10 +543,17 @@ class RuntimeManager(
                         val reason = when (error) {
                             is LaunchSelectionRequired -> error.notice
                             is CheckNotStarted -> error.reason
+                            is DshInstallUnavailable -> error.reason
+                            is MaintenanceUnavailable -> error.reason
                             else -> "请检查本机运行环境后重试"
                         }
-                        val message = "后台自检未开始。$reason"
-                        state.update { it.copy(stage = message) }
+                        val component = label.startsWith("component-")
+                        val message = when {
+                            component -> "组件操作未开始。$reason"
+                            label == "health" -> "健康检查未开始。$reason"
+                            else -> "后台自检未开始。$reason"
+                        }
+                        state.update { if (component) it.copy(stage = message, error = message) else it.copy(stage = message) }
                         event(message)
                     } finally { mutation.unlock(base) }
                     return@launch
@@ -542,7 +561,11 @@ class RuntimeManager(
                 val before=state.value
                 val retryId = beginOperationRetry(operationRetryAction(
                     request = retry,
-                    installComponent = components::install,
+                    installComponent = { component, force, version ->
+                        changeComponent(ComponentChange(component,
+                            if (force) ComponentOperation.REINSTALL else ComponentOperation.INSTALL,
+                            version, retry?.backendId))
+                    },
                     replay = { launchPrepared(label, retry, prepare, block) },
                 ))
                 state.update { it.copy(operation=label,operationRetry=retry,stage=operationLabel(label),bytes=0,total=-1,download=null,phasePercent=null,error="",failure=null) }
@@ -628,31 +651,30 @@ class RuntimeManager(
     }
 
     /** 只有用户单独确认安装 DSH 才会访问它的发行清单或写入版本元数据。 */
-    fun installDsh() = launchExclusive("component-install-dsh") {
-        check(components.baseReady()) { "请先准备基础环境" }
+    fun installDsh() = launchPrepared("component-install-dsh", null, prepare = {
+        backends.dshInstallTarget().also { it.requireReady() }
+    }) { target ->
         check(canActivateDsh()) { "请先处理上次更新恢复或完成启动检查" }
         val existing = if (File(paths.state, "installed.json").exists()) paths.metadata() else null
         val selected = initializationDshVersion(existing, DshVersions.installedVersions(paths.engines), DSH)
-        if (!requiredTools.value.passed) ensureUbuntuTools()
+        target.installer.prepareTools()
         val latest = if (selected == null) {
             phase("获取官方 npm 最新版 DSH", EnvironmentState.CHECKING)
             OfficialDsh.latest()
         } else null
         val selectedDsh = selected ?: requireNotNull(latest).version
-        components.ensureDshNode(latest?.node ?: components.dshNodeRequirement(selectedDsh))
-        ensurePnpm()
+        target.prepare(latest?.node ?: components.dshNodeRequirement(selectedDsh), activate = true)
         phase("准备官方 DSH $selectedDsh，校验依赖锁", EnvironmentState.INSTALLING)
         if (latest != null) installEngine(selectedDsh, latest.integrity) else installEngine(selectedDsh)
         phase("运行检查", EnvironmentState.VERIFYING)
         val result = diagnostics(engineVersion = selectedDsh)
         check(result.exitCode == 0) { "健康检查失败: ${result.stderr}" }
-        val ubuntuVersion=components.installedUbuntuVersion() ?: error("Ubuntu 镜像版本信息缺失")
-        val nodeVersion=components.installedNodeVersion() ?: error("Node.js 版本信息缺失")
+        val installed = target.installer.installedBase()
         backends.changes.withDataFiles {
-            paths.atomic("installed.json", JSONObject().put("ready", true).put("ubuntu", ubuntuVersion).put("node", nodeVersion).put("dsh", selectedDsh).toString())
+            paths.atomic("installed.json", installed.metadata(selectedDsh).toString())
         }
         components.refresh()
-        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = ubuntuVersion, node = nodeVersion, dsh = selectedDsh, stage = "DSH 已安装", error = "", failure = null) }
+        state.update { it.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY, ubuntu = installed.image, node = installed.node, dsh = selectedDsh, stage = "DSH 已安装", error = "", failure = null) }
         start()
     }
     internal fun publishRequiredTools(missing: List<String>) {
@@ -662,14 +684,32 @@ class RuntimeManager(
             .put("checkedAt",checked.checkedAt).put("missing",org.json.JSONArray(missing)).toString())
         requiredTools.value = checked
     }
-    fun installRequiredTools() = launchExclusive("component-tools") {
-        check(components.baseReady()) { "请先完成 Ubuntu 和 Node.js 安装" }
+    internal fun maintenanceHints() = backends.maintenanceAccess().hints
+
+    private fun maintenanceTarget(task: MaintenanceTask): RuntimeBackend {
+        val generation = backends.workspaceGeneration.value
+        val selected = backends.maintenanceAccess().requireReady(task)
+        if (generation != backends.workspaceGeneration.value) throw LaunchSelectionRequired()
+        return selected
+    }
+
+    internal fun switchDsh(version: String?) = launchPrepared(
+        "component-switch-dsh", FailureRetry("DSH_SWITCH", version), prepare = {
+            val selected = maintenanceTarget(MaintenanceTask.SWITCH_DSH)
+            if (!canActivateDsh()) throw CheckNotStarted("请先处理上次更新恢复，再切换已安装版本")
+            selected
+        }
+    ) { selected -> components.switchDshLocked(version, selected) }
+
+    fun installRequiredTools() = launchPrepared("component-tools", null, prepare = {
+        val selected = maintenanceTarget(MaintenanceTask.TOOLS)
+        checkNotNull(selected.maintenance.completeTools)
+    }) { complete ->
         val before = state.value.environment
-        ensureUbuntuTools()
-        verifyPreparedBase(evaluateBackends = false)
+        complete()
         state.update { it.copy(stage="基础工具已检查，缺失项已补齐",environment=before,download=null,phasePercent=null) }
     }
-    private suspend fun verifyPreparedBase(evaluateBackends: Boolean) {
+    internal suspend fun verifyPreparedBase(evaluateBackends: Boolean) {
         phase("验证 Node.js、npm 与豆芽 Bridge", EnvironmentState.VERIFYING)
         components.verification.verify {
             check(components.toolsMatch()) { "基础工具检查尚未通过" }
@@ -693,11 +733,10 @@ class RuntimeManager(
                 val current = state.value
                 if (!current.remote.usingPhone || current.environment != EnvironmentState.READY ||
                     current.update == UpdateState.RECOVERY_REQUIRED || busyForSwitch() || hasLiveChild ||
-                    (force && fileTransfers.state.value.isNotEmpty()) ||
-                    !components.baseReady()) return@inspectExisting null
+                    (force && fileTransfers.state.value.isNotEmpty())) return@inspectExisting null
                 val picker = backends.picker()
                 val backend = picker.decision.active?.let(backends::find) ?: return@inspectExisting null
-                if (picker.fallback) return@inspectExisting null
+                if (picker.fallback || !backend.maintenance.baseReady()) return@inspectExisting null
                 if (rootReview != null) {
                     return@inspectExisting rootReview.admit(backends.accessOf(backend), backends.stopped, backend::attach,
                         publish = {
@@ -1011,7 +1050,7 @@ class RuntimeManager(
     fun backgroundProbe() = launchPrepared("background-probe", null, prepare = {
         backgroundStoppedHint()?.let { throw CheckNotStarted(it) }
         val selection = backends.picker().launchTarget(backends.workspaceGeneration.value)
-        if (!components.baseReady()) throw CheckNotStarted("请先完成环境初始化")
+        if (!backends.find(selection.id).maintenance.baseReady()) throw CheckNotStarted("请先完成环境初始化")
         selection.requireCurrent(backends.workspaceGeneration.value)
         selection
     }) { selection ->
@@ -1043,7 +1082,10 @@ class RuntimeManager(
     }
     fun healthCheck() {
         val running = synchronized(this) { child?.takeIf { it.process.isAlive }?.let { it to runtimeGeneration } }
-        launchExclusive(if (running == null) "health" else "service-http-check") {
+        launchPrepared(if (running == null) "health" else "service-http-check", null, prepare = {
+            // 已运行助手的 HTTP 检查只核对原进程，不要求安装工具或另选本机后端。
+            if (running == null) maintenanceTarget(MaintenanceTask.HEALTH) else null
+        }) { target ->
             executeRuntimeHealthCheck(running != null, checkRunning = live@ {
                 val (expected, generation) = checkNotNull(running)
                 val endpoint = synchronized(this@RuntimeManager) {
@@ -1060,11 +1102,10 @@ class RuntimeManager(
                         event(detail)
                     })
             }, checkStopped = {
-                val selected = backends.decision().active?.let(backends::find)
-                    ?: error("没有可用的运行方式，请重新检测或修复环境")
+                val selected = checkNotNull(target)
                 state.update { it.copy(health = HealthState.CHECKING, networkDiagnostic = NetworkDiagnostic(),
                     stage = "检查 ${selected.title} 本机环境") }
-                check(selected.healthCheck() && backends.decision().active == selected.id) {
+                check(selected.healthCheck() && maintenanceTarget(MaintenanceTask.HEALTH) === selected) {
                     "${selected.title} 本机检查未通过，请重新检测或修复环境"
                 }
                 state.update { it.copy(health = HealthState.HEALTHY, stage = "${selected.title} 本机检查通过") }
@@ -1309,55 +1350,106 @@ class RuntimeManager(
         }
     }
 
-    /** 用户显式从安全模式试用正常配置；失败会在试用窗口内自动回到安全模式。 */
-    suspend fun tryNormalMode() {
-        autoRestartJob?.cancel()
-        if (state.value.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING) || child != null || serverJob?.isActive == true) {
-            stop(userRequested = true)
+    /** 用户切换恢复模式的请求同样服从运行环境停机。等待环境锁时不预先覆盖失败记录。 */
+    suspend fun tryNormalMode() = changeDshMode(DshStartKind.TRIAL)
+
+    suspend fun returnToSafeMode() = changeDshMode(DshStartKind.SAFE)
+
+    /** 先检查手动选择，防止在权限失效时先停掉仍然可用的安全服务。 */
+    internal fun normalModeHint(): String? {
+        if (backends.stopped) return DSH_ENVIRONMENT_STOPPED
+        return try {
+            dshLaunch(safe = false, restore = state.value.update == UpdateState.RESTORED_PENDING_CHECK,
+                automatic = false, early = false) { backends.picker().launchTarget(backends.workspaceGeneration.value) }
+            null
+        } catch (_: LaunchSelectionRequired) {
+            "请在「设置 → 运行环境」确认运行方式后再试用正常模式。"
         }
-        publishRecovery(failurePolicy.toProbation(recoveryState.value, System.currentTimeMillis()))
-        event("开始试用正常模式；2 分钟内失败会自动回到安全模式")
-        start()
     }
 
-    /** 用户显式退出正常模式试用，回到安全模式。 */
-    suspend fun returnToSafeMode() {
+    private suspend fun changeDshMode(kind: DshStartKind) {
+        if (kind == DshStartKind.TRIAL) normalModeHint()?.let { event(it); return }
+        if (backends.stopped) {
+            event(DSH_ENVIRONMENT_STOPPED)
+            return
+        }
         autoRestartJob?.cancel()
-        if (state.value.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING) || child != null || serverJob?.isActive == true) {
+        if (state.value.service in setOf(ServiceState.STARTING, ServiceState.RUNNING, ServiceState.STOPPING) ||
+            child != null || serverJob?.isActive == true) {
             stop(userRequested = true)
         }
-        publishRecovery(failurePolicy.toSafeByUser(recoveryState.value, System.currentTimeMillis()))
-        event("已退出正常模式试用，回到安全模式")
-        start()
+        startDsh(kind)
     }
 
     fun start(early: Boolean = false, automatic: Boolean = false, expectedGeneration: Long? = null) {
+        val request = if (automatic || early) DshStartKind.AUTOMATIC else DshStartKind.MANUAL
+        startDsh(request, early, automatic, expectedGeneration)
+    }
+
+    /** 切换检查只能等待本次真正接纳的启动。拒绝时不进入检查态，也不消耗旧恢复记录。 */
+    internal fun startForUpdate(expectedGeneration: Long): Long? =
+        startDsh(DshStartKind.MANUAL, expectedGeneration = expectedGeneration, verifyUpdate = true)
+
+    /** 停止和退出回收均使用同一把锁。仅允许仍然存活的本次进程提交切换结果。 */
+    @Synchronized internal fun commitVerifiedUpdate(attempt: Long, commit: () -> Unit) {
+        val current = state.value
+        check(!stopping && runtimeGeneration == attempt && child?.process?.isAlive == true &&
+            current.verifiesDshSwitch(attempt) && failurePolicy.canVerifyRestoredData(current.recovery.mode)) {
+            "当前版本未通过正常启动检查，恢复入口已保留"
+        }
+        commit()
+    }
+
+    private fun startDsh(
+        request: DshStartKind, early: Boolean = false, automatic: Boolean = false, expectedGeneration: Long? = null,
+        verifyUpdate: Boolean = false,
+    ): Long? {
         val generation = expectedGeneration ?: startRequestGeneration()
         if (!initialization.isComplete) {
+            if (verifyUpdate) return null
             scope.launch {
-                if (awaitInitialized()) start(early, automatic, expectedGeneration = generation)
+                if (awaitInitialized()) startDsh(request, early, automatic, expectedGeneration = generation)
             }
-            return
+            return null
         }
-        if (!initialization.succeeded || !components.state.value.dshInstalled) return
+        if (!initialization.succeeded || !components.state.value.dshInstalled) return null
         withStartAdmission(this, generation, { runtimeGeneration }, { stopping }) {
-            // 服务端收到 START_EARLY 时重新校验，避免请求后环境变化或已被安装/手动启动占用。
+            if (backends.stopped) {
+                if (request != DshStartKind.AUTOMATIC) event(DSH_ENVIRONMENT_STOPPED)
+                return null
+            }
+            // 早启动请求到达时，重新检查授权、安装和服务状态。
             if (early && !EarlyRuntimeStart.shouldStart(earlyConditions(
-                    context.getSharedPreferences("runtime",0).getBoolean(EarlyRuntimeStart.PREFERENCE,true)))) return
-            if(stopping || state.value.service==ServiceState.STOPPING){event("服务正在停止，请稍后启动");return}
-            if (serverJob?.isActive == true || child != null) return
+                    context.getSharedPreferences("runtime",0).getBoolean(EarlyRuntimeStart.PREFERENCE,true)))) return null
+            if (stopping || state.value.service == ServiceState.STOPPING) { event("服务正在停止，请稍后启动"); return null }
+            if (serverJob?.isActive == true || child != null) return null
+            if (verifyUpdate && state.value.update !in setOf(UpdateState.SWITCHING, UpdateState.RECOVERY_REQUIRED)) return null
             if (!automatic) autoRestartJob?.cancel()
-            val nowMillis = System.currentTimeMillis()
-            val prepared = if (automatic || early) failurePolicy.prepareAutomaticStart(recoveryState.value, nowMillis)
-            else failurePolicy.prepareManualStart(recoveryState.value, nowMillis)
-            if (prepared != recoveryState.value) publishRecovery(prepared)
-            runtimeGeneration++
-            val attempt = RunAttempt(prepared.mode, startupTrace(runtimeGeneration))
+            val attemptId = ++runtimeGeneration
+            val trace = startupTrace(attemptId)
             val workspaceGeneration = backends.workspaceGeneration.value
-            state.update { it.copy(service=ServiceState.STARTING,error="",recovery=prepared,failedOperation=null,
-                startup=attempt.trace.snapshot(),stage=StartupStage.QUEUED.label,download=null,bytes=0,total=-1,phasePercent=null) }
+            state.update {
+                it.copy(service = ServiceState.STARTING, startup = trace.snapshot(), stage = StartupStage.QUEUED.label,
+                    update = if (verifyUpdate && it.update == UpdateState.RECOVERY_REQUIRED) UpdateState.TESTING else it.update)
+            }
             serverJob = scope.launch {
                 mutation.withLock {
+                    val (beforeStart, prepared) = synchronized(this@RuntimeManager) {
+                        if (stopping || runtimeGeneration != attemptId) {
+                            trace.finish(StartupOutcome.CANCELLED)
+                            return@withLock
+                        }
+                        val previous = recoveryState.value
+                        val prepared = request.prepare(failurePolicy, previous, backends.stopped, System.currentTimeMillis())
+                        if (prepared == null) {
+                            trace.finish(StartupOutcome.CANCELLED)
+                            state.update { it.copy(service = ServiceState.STOPPED, stage = DSH_ENVIRONMENT_STOPPED) }
+                            if (request != DshStartKind.AUTOMATIC) event(DSH_ENVIRONMENT_STOPPED)
+                            return@withLock
+                        }
+                        previous to prepared
+                    }
+                    val attempt = RunAttempt(prepared.mode, trace)
                     var completion: Deferred<CommandResult>? = null
                     var launchedChild: Child? = null
                     var launched = false
@@ -1366,13 +1458,24 @@ class RuntimeManager(
                     try {
                         attempt.trace.phase(StartupStage.CHECKING)
                         check(state.value.environment == EnvironmentState.READY) { "请先完成初始化" }
-                        check(!backends.stopped) { "运行环境已停止，请先启动" }
                         check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先恢复匹配快照或完成中断版本检查" }
                         val safe = attempt.mode == RecoveryMode.SAFE
                         selection = dshLaunch(safe, state.value.update == UpdateState.RESTORED_PENDING_CHECK,
                             automatic, early) { backends.picker().launchTarget(workspaceGeneration) }
                         selection?.requireCurrent(backends.workspaceGeneration.value)
                         workspaceStorage.requireCanStart()
+                        // 排队期间设备授权可能已变。复核选择和工作区后才提交本次试用或重启计数。
+                        synchronized(this@RuntimeManager) {
+                            if (stopping || runtimeGeneration != attemptId) throw CancellationException("启动请求已失效")
+                            if (prepared != beforeStart) publishRecovery(prepared)
+                            when (request) {
+                                DshStartKind.TRIAL -> event("开始试用正常模式，两分钟内失败会自动回到安全模式")
+                                DshStartKind.SAFE -> event("已退出正常模式试用，回到安全模式")
+                                else -> Unit
+                            }
+                            state.update { it.copy(error = "", recovery = prepared, failedOperation = null, download = null,
+                                bytes = 0, total = -1, phasePercent = null) }
+                        }
                         state.update { it.copy(service = ServiceState.STARTING, web = if (remoteMachine.remoteActive) it.web else WebState.DISCONNECTED, webHealthy = false, error = "") }; paths.atomic("service", "starting")
                         attempt.trace.phase(StartupStage.PNPM)
                         ensurePnpm()
@@ -1398,7 +1501,6 @@ class RuntimeManager(
                         if (!safe) phoneFiles.start()
                         attempt.trace.phase(StartupStage.PROCESS)
                         val selected = selection?.let { backends.find(it.id) } ?: backends.compatible
-                        val attemptId = attempt.trace.snapshot().attemptId
                         fun isCurrent() = runtimeGeneration == attemptId && !stopping
                         var sessionToolsChecked = false
                         var fallback = ""
@@ -1510,11 +1612,12 @@ class RuntimeManager(
                             }
                             val readyNow = System.currentTimeMillis()
                             val readyRecovery = failurePolicy.onReady(recoveryState.value, readyNow)
-                            publishRecovery(readyRecovery)
                             File(paths.engines, "$v/.web-verified").writeText("${Build.MODEL}; API ${Build.VERSION.SDK_INT}; target ${context.applicationInfo.targetSdkVersion}; debug ${BuildConfig.DEBUG}")
-                            state.update { it.copy(service = ServiceState.RUNNING, webHealthy = true, recovery = readyRecovery, error = "", failure = null) }
-                            paths.atomic("service", "running"); paths.atomic("last-error", "")
-                            attempt.trace.finish(StartupOutcome.READY)
+                            commitDshReady(paths, attempt.trace) {
+                                publishRecovery(readyRecovery)
+                                state.update { it.copy(service = ServiceState.RUNNING, webHealthy = true,
+                                    recovery = readyRecovery, error = "", failure = null) }
+                            }
                             EngineLaunchPreferences.report(if (c.backendId == selected.id)
                                 "上次启动使用 ${selected.title}" else "$fallback，上次启动改用 PRoot")
                             event(if (readyRecovery.mode == RecoveryMode.SAFE) "DSH 已用安全模式启动：独立最小配置，未加载用户插件与配置" else "DSH 本机服务已就绪")
@@ -1601,6 +1704,7 @@ class RuntimeManager(
                                 val blocked = t.localStartupBlock(launched, cleanup != null, System.currentTimeMillis())
                                 if (blocked != null) {
                                     // 选择被拒或维护尚未结束都不计为 DSH 崩溃。不自动换后端或重启。
+                                    if (!launched && recoveryState.value != beforeStart) publishRecovery(beforeStart)
                                     val message = blocked.reason
                                     EngineLaunchPreferences.report(message)
                                     runCatching { paths.atomic("service", "failed") }
@@ -1631,10 +1735,12 @@ class RuntimeManager(
                 }
             }.also { startupJob ->
                 startupJob.invokeOnCompletion { cause ->
-                    if (cause is CancellationException) attempt.trace.finish(StartupOutcome.CANCELLED)
+                    if (cause is CancellationException) trace.finish(StartupOutcome.CANCELLED)
                 }
             }
+            return attemptId
         }
+        return null
     }
     /** 原生连接仍须确认本机和远端处于正确的认证作用域。 */
     fun cookieReady(): Boolean = cookieIsolation.currentScope() == remoteMachine.status.cookieScope

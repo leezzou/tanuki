@@ -20,6 +20,7 @@ import 'tools/tools.dart';
 
 part 'desktop.dart';
 part 'conversation.dart';
+part 'phone_start.dart';
 part 'dialogue.dart';
 part 'reply.dart';
 part 'session_details.dart';

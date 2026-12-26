@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.53 对话、工具结果与安装恢复](handoffs/20261226-1215-chat-recovery.md)。起点为合并 0.1.52 的 b5d7cd51188ee6af0463569511a158ce0291bd09。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 58。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[运行基准](RUNTIME-BENCHMARK.md)。
+当前交接为 [0.1.54 开始对话与运行环境维护](handoffs/20261226-1233-runtime-components.md)。起点为合并 0.1.53 的 7d7fcbed02d7838e7dc24c815fd8e4f5eb9c55c2。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 59。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[运行基准](RUNTIME-BENCHMARK.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-26 | [开始对话与运行环境维护](handoffs/20261226-1233-runtime-components.md) | 确认唯一助手和已分配模型、运行方式装载、组件维护及更新恢复。继续核对 Root 真机、真实渠道和跨网连接。 |
 | 2026-12-26 | [对话、工具结果与安装恢复](handoffs/20261226-1215-chat-recovery.md) | 上翻时定位、查看已浏览网页、模型拒绝、断点续传和单独安装助手。继续核对安装完成页、跨网连接、真实授权及 Root 手机。 |
 | 2026-12-26 | [连接电脑与运行后端登记](handoffs/20261226-1110-connection-registry.md) | 登录纠错、切换前保留可用连接、后端登记与占用、独立系统安装页。继续验证覆盖后打开、真机特权、计费与跨网。 |
 | 2026-12-26 | [电脑终端、共享授权与运行自检](handoffs/20261226-1019-runtime-access.md) | 首个终端的确认、同账号多助手、浏览器按需启动、真实装载与 PTY 堵塞。继续验证真实 Root 授权、实际计费和跨网连接。 |
 | 2026-12-26 | [电脑连接与模型选择](handoffs/20261226-0606-computer-console.md) | 分享模型、电脑终端、环境复核、浏览器和终端性能。真机 Root、真实计费和跨公网仍需验证。 |
-| 2026-12-26 | [对话渠道与独立安装](handoffs/20261226-0434-channel-feedback.md) | 新对话确认、模型错误、无 DSH 快照和终端。需继续验证真实授权、真机 Root 与公网。 |
 
 ## 全局未验证与暂停项
 

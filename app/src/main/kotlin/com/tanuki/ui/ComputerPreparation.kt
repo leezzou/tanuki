@@ -14,7 +14,8 @@ import com.tanuki.BuildConfig
 import com.tanuki.update.AppUpdatePolicy
 
 private enum class ComputerPlatform(val label: String) {
-    MAC("Mac"), WINDOWS("Windows"), LINUX("Linux"), DESKTOP("DSH Go 电脑版")
+    MAC("Mac"), WINDOWS("Windows"), LINUX("Linux"), DESKTOP("DSH Go 电脑版"),
+    REMOTE("不在同一网络")
 }
 
 /** 只展示用户选中的系统。页面不保存选择和输入，也不执行电脑命令。 */
@@ -23,11 +24,19 @@ private enum class ComputerPlatform(val label: String) {
 internal fun ComputerPreparation(
     onAddress: () -> Unit,
     onScan: (() -> Unit)?,
-    fromScanner: Boolean = false
+    fromScanner: Boolean = false,
+    onPaste: (() -> Unit)? = null,
+    showNetworks: Boolean = false
 ) {
-    var platform by remember { mutableStateOf<ComputerPlatform?>(null) }
+    var platform by remember(showNetworks) {
+        mutableStateOf(if (showNetworks) ComputerPlatform.REMOTE else null)
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("手机和电脑连同一 Wi-Fi，电脑也可接同一路由器的网线。", style = MaterialTheme.typography.bodyMedium)
+        Text(
+            if (platform == ComputerPlatform.REMOTE) "跨网连接需要可达地址或配对码。"
+            else "手机和电脑连同一 Wi-Fi，电脑也可接同一路由器的网线。",
+            style = MaterialTheme.typography.bodyMedium
+        )
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ComputerPlatform.entries.forEach { option ->
                 if (option != ComputerPlatform.DESKTOP || onScan != null) {
@@ -41,6 +50,12 @@ internal fun ComputerPreparation(
         }
         val selected = platform ?: return@Column
         key(selected) {
+            // 选回同一个平台也不能让旧按钮丢弃当前草稿。
+            var active by remember { mutableStateOf(true) }
+            DisposableEffect(Unit) { onDispose { active = false } }
+            fun launch(action: () -> Unit) {
+                if (active && platform == selected) action()
+            }
             val desktop = selected == ComputerPlatform.DESKTOP
             Surface(
                 Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
@@ -79,6 +94,18 @@ internal fun ComputerPreparation(
                                 Text("在 Ubuntu 运行 systemctl status ssh 查看服务状态。其他发行版请按系统说明开启 OpenSSH 服务。")
                             }
                         }
+                        ComputerPlatform.REMOTE -> {
+                            Text("电脑终端和助手", style = MaterialTheme.typography.titleMedium)
+                            Text("电脑先开启 SSH。有专用网络就填手机能访问的地址。已设好 SSH 中继就用电脑生成的配对码。")
+                            OutlinedButton(onClick = { launch(onAddress) }, modifier = Modifier.fillMaxWidth()) {
+                                Text("填写专用网络地址")
+                            }
+                            if (onScan != null || onPaste != null) {
+                                HorizontalDivider()
+                                Text("DSH Remote 对话", style = MaterialTheme.typography.titleMedium)
+                                Text("电脑已配置 DSH Remote 时，用它生成的配对码连接。此方式仅支持对话。")
+                            }
+                        }
                         ComputerPlatform.DESKTOP -> {
                             Text("在 DSH Go 电脑版打开「设备 → 连接手机」。")
                             Text("只扫自己电脑上当前显示的二维码，核对电脑名称和局域网地址。")
@@ -86,16 +113,23 @@ internal fun ComputerPreparation(
                     }
                 }
             }
-            if (desktop) {
-                if (onScan != null) Button(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
+            if (selected == ComputerPlatform.REMOTE) {
+                if (onScan != null) Button(onClick = { launch(onScan) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("扫描配对码")
+                }
+                if (onPaste != null) OutlinedButton(onClick = { launch(onPaste) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("粘贴配对链接")
+                }
+            } else if (desktop) {
+                if (onScan != null) Button(onClick = { launch(onScan) }, modifier = Modifier.fillMaxWidth()) {
                     Text("去扫码")
                 }
             } else {
                 Text("填好地址就能点「检查连接」，无需先输密码。", style = MaterialTheme.typography.bodySmall)
-                Button(onClick = onAddress, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { launch(onAddress) }, modifier = Modifier.fillMaxWidth()) {
                     Text("去填写地址")
                 }
-                if (onScan != null) ComputerQrHelp(fromScanner, onScan)
+                if (onScan != null) ComputerQrHelp(fromScanner) { launch(onScan) }
             }
         }
     }

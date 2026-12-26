@@ -77,7 +77,7 @@ internal inline fun readCommandPipe(input: java.io.InputStream, buffer: ByteArra
 
 class Child internal constructor(
     val process: java.lang.Process, private val log: EventLog, val label: String,
-    val launchMode: EngineLaunchMode? = EngineLaunchMode.PROOT,
+    val launchMode: EngineLaunchMode? = null,
     internal val supervisor: RuntimeSupervisor = RuntimeSupervisor.APP
 ) {
     internal var backendId = launchMode?.name.orEmpty()
@@ -294,8 +294,8 @@ class Launcher(private val manager: RuntimeManager) {
         // 兼容装载器不改变项目归属。用于维护测试的独立工作区仍按原规则隔离。
         val shared = files.projectsRoot()
         check(shared == paths.workspaces) { "当前安卓装载器只允许应用内的项目目录" }
-        val launchMode = loader.mode
-        val supervisor = backends.accessOf(loader).supervisor
+        val registration = backends.accessOf(loader)
+        val supervisor = registration.supervisor
         val agent = kind.isInventory || kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT,
             CommandKind.PROBE, CommandKind.DIAGNOSTIC, CommandKind.TERMINAL)
         val lib = context.applicationInfo.nativeLibraryDir
@@ -342,14 +342,7 @@ class Launcher(private val manager: RuntimeManager) {
         val startupBinding = session?.bindings.orEmpty()
         val startupEnvironment = session?.environment.orEmpty()
         val effectiveArgs = session?.arguments ?: args
-        val binds = browserBinding + phoneBinding + startupBinding + backends.bindings(command, files) + listOf(
-            "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "${paths.guestTmp.absolutePath}:/tmp",
-            // link2symlink writes host-absolute targets; the same guest path must resolve to this store.
-            "-b", "${paths.linkStore.absolutePath}:${paths.linkStore.absolutePath}",
-            "-b", "${paths.sharedMemory.absolutePath}:/dev/shm", "-b", "${home.absolutePath}:/home/tanuki",
-            "-b", "${dshHome.absolutePath}:/dsh-data", "-b", "${workspace.absolutePath}:/workspaces",
-            "-b", "${paths.npmArchives.absolutePath}:/opt/download-cache",
-            "-b", "${engineHome.absolutePath}:/opt/engines", "-b", "${node.absolutePath}:/opt/node", "-b", "${pnpm.absolutePath}:/opt/pnpm", "-b", "${paths.nodeCache.absolutePath}:/opt/node-cache")
+        val resources = browserBinding + phoneBinding + startupBinding + backends.bindings(command, files)
         val prefix = managed?.bin("/home/tanuki")?.let { "$it:" }.orEmpty()
         val agentBin = if (agent) ":/home/tanuki/.local/bin" else ""
         val environment = listOf(
@@ -359,7 +352,8 @@ class Launcher(private val manager: RuntimeManager) {
             if (kind == CommandKind.PROBE || kind == CommandKind.DIAGNOSTIC || kind.isInventory) "NODE_DISABLE_COMPILE_CACHE=1"
             else "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
-        if (launchMode != EngineLaunchMode.PROOT) {
+        // 只有注册的普通兼容装载器可接收安装脚本和维护目录。其他后端默认只接受受管入口。
+        if (loader !== backends.compatible || supervisor.privileged) {
             val regular = !agent && dshHome == paths.dshData && phoneFiles && phoneBinding.isNotEmpty()
             val isolated = agent && dshHome == File(paths.runtime, "cli-data") && !phoneFiles &&
                 !java.nio.file.Files.isSymbolicLink(dshHome.toPath()) && browserBinding.isEmpty() &&
@@ -372,28 +366,14 @@ class Launcher(private val manager: RuntimeManager) {
                 (nodeEntry || ptyEntry) && engineHome == paths.engines && nodeHome == null) { "启动参数不符合运行方式" }
             check(loader.restriction() == null) { "当前系统不支持所选启动方式" }
         }
-        val plan = loader.plan(GuestLayout(lib, paths.base, root, workspace, binds, environment, effectiveArgs))
-        val pb = ProcessBuilder(plan.command).directory(plan.directory)
-        pb.environment().apply {
-            clear()
-            if (launchMode == EngineLaunchMode.DIRECT) putAll(plan.environment)
-            else put("PATH", "/system/bin")
-            if (launchMode == EngineLaunchMode.PROOT) {
-                put("PROOT_LOADER", "$lib/libproot-loader.so")
-                put("PROOT_TMP_DIR", paths.prootTmp.absolutePath)
-                put("PROOT_L2S_DIR", paths.linkStore.absolutePath)
-            }
-            // 仅交给 APK 自带监护者，启动客体前原生层会移除该变量。
-            if (!supervisor.privileged) {
-                put("DOUYA_GUEST_LEASE", RuntimeLock.path(paths.root.absolutePath).absolutePath)
-                put("DOUYA_GUEST_BOOT", backends.bootCount.toString())
-            }
-        }
+        val guest = GuestLayout(lib, paths.base, root, workspace, resources, environment, effectiveArgs)
+        val plan = loader.plan(command.launchWith(paths, guest))
+        val pb = plan.processBuilder(lib, registration, paths.root) { backends.bootCount }
         val grant = if (supervisor.privileged) {
             check(backends.rootAccess.allowed) { "Root 授权已失效" }
             checkNotNull(backends.rootAccess.kernel) { "需要本次授权" }
         } else null
-        fun child(label: String): Child = Child(spawn(pb), log, label, launchMode, supervisor).also {
+        fun child(label: String): Child = Child(spawn(pb), log, label, loader.mode, supervisor).also {
             if (grant != null) it.watchRoot { backends.rootLost(grant) }
         }
         if (agent) return child("CLI")
@@ -408,7 +388,7 @@ class Launcher(private val manager: RuntimeManager) {
         probeBackend(backends.find(mode.name), cli, workload)
 
     internal suspend fun readOnlyHealth(backend: RuntimeBackend, includeTools: Boolean = false): Boolean {
-        if (backend.restriction() != null || !manager.components.baseReady()) return false
+        if (backend.restriction() != null || !backend.maintenance.baseReady()) return false
         val data = File(paths.runtime, "cli-data")
         check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
         val program = guestHealthProgram(backend.getCapabilities().processFileProbe(),

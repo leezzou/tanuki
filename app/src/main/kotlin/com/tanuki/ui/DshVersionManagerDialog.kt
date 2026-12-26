@@ -47,7 +47,8 @@ internal fun DshVersionManagerDialog(
     load: suspend () -> InstalledDshInventory,
     onSwitch: (String) -> Unit,
     onUninstall: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    switchHint: String? = null
 ) {
     var inventory by remember { mutableStateOf<InstalledDshInventory?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -88,6 +89,7 @@ internal fun DshVersionManagerDialog(
                                     item = item,
                                     activeVersion = activeVersion,
                                     idle = idle,
+                                    canSwitch = switchHint == null,
                                     onSwitch = { pendingSwitch = it },
                                     onUninstall = { pendingUninstall = it }
                                 )
@@ -103,6 +105,7 @@ internal fun DshVersionManagerDialog(
                         }
                     }
                 }
+                if (switchHint != null) ManagerCaption(switchHint)
                 if (!idle) ManagerCaption("服务运行中或正在执行操作：切换与卸载已禁用，请先停止 DSH 并等待操作完成。")
             }
         },
@@ -116,9 +119,9 @@ internal fun DshVersionManagerDialog(
         AlertDialog(
             onDismissRequest = { pendingSwitch = null },
             title = { Text("切换到 DSH $version") },
-            text = { Text("切换前会保存当前版本的数据快照；不重新下载，也不删除任何已安装版本。旧版需先恢复匹配的数据快照。请确认 DSH 服务已停止。") },
+            text = { Text(switchHint ?: "切换前会保存当前版本的数据快照；不重新下载，也不删除任何已安装版本。旧版需先恢复匹配的数据快照。请确认 DSH 服务已停止。") },
             confirmButton = {
-                TextButton(onClick = { pendingSwitch = null; onSwitch(version) }) { Text("切换") }
+                TextButton(enabled = idle && switchHint == null, onClick = { pendingSwitch = null; onSwitch(version) }) { Text("切换") }
             },
             dismissButton = { TextButton(onClick = { pendingSwitch = null }) { Text("取消") } }
         )
@@ -149,6 +152,7 @@ private fun InstalledDshRow(
     item: InstalledDshVersion,
     activeVersion: String,
     idle: Boolean,
+    canSwitch: Boolean,
     onSwitch: (String) -> Unit,
     onUninstall: (InstalledDshVersion) -> Unit
 ) {
@@ -167,7 +171,7 @@ private fun InstalledDshRow(
             } else if (!currentKnown || !DshVersions.canUninstallFromManager(item.version, activeVersion)) {
                 ManagerCaption("当前使用的版本未知，已禁止切换与卸载。")
             } else {
-                OutlinedButton(onClick = { onSwitch(item.version) }, enabled = idle && !older && item.lockVerified,
+                OutlinedButton(onClick = { onSwitch(item.version) }, enabled = idle && canSwitch && !older && item.lockVerified,
                     modifier = Modifier.heightIn(min = 44.dp)) { Text("切换") }
                 TextButton(onClick = { onUninstall(item) }, enabled = idle,
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("卸载") }

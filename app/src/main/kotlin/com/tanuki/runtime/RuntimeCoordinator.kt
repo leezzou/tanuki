@@ -121,7 +121,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
 
     @Synchronized fun restoreMeasurements() {
-        if (results.isNotEmpty() || !manager.components.baseReady() || prefs.getString("deviceProfile",null) != fingerprint()) return
+        if (results.isNotEmpty() || !current.maintenance.baseReady() || prefs.getString("deviceProfile",null) != fingerprint()) return
         val saved = runCatching { org.json.JSONObject(prefs.getString("probeTimes", null) ?: return) }.getOrNull() ?: return
         val failed = runCatching { prefs.getStringSet("probeFailures", emptySet()) }.getOrNull().orEmpty()
         results = backends.mapNotNull { backend ->
@@ -220,7 +220,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             changes.requireReady()
             requireEnabled()
             check(visible(backend) && decision().active == backend.id) { "当前运行方式不可用或已发生变化" }
-            check(manager.components.baseReady()) { "请先安装基础环境" }
+            check(backend.maintenance.baseReady()) { "请先安装基础环境" }
             return lease
         } catch (e: Throwable) { lease.close(); throw e }
     }
@@ -264,11 +264,6 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         transition { discardComponentChecks() }
     }
 
-    fun uninstall(backend: RuntimeBackend) {
-        requireCurrent(backend)
-        manager.components.uninstall(RuntimeComponent.UBUNTU)
-    }
-
     // 运行在 IO 线程的独占事务内。返回成功前必须写盘，否则进程重建后会重新读出旧的启停状态。
     private fun saveStopped(value: Boolean) {
         val old = stopped
@@ -282,7 +277,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
 
     suspend fun activate(backend: RuntimeBackend, restart: Boolean = false) = exclusive {
         requireCurrent(backend)
-        check(manager.components.baseReady()) { "请先安装基础环境" }
+        check(backend.maintenance.baseReady()) { "请先安装基础环境" }
         if (restart) transition(invalidateWorkspace = true) { saveStopped(true) }
         val probe = checkedProbe(backend)
         check(probe.available && probe.elapsedMillis != null) { probe.reason.ifBlank { "环境自检未通过" } }
@@ -332,7 +327,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         transition(invalidateWorkspace = true) {
             val granted = permission != null && rootAccess.allowed && rootAccess.kernel === permission
             val usable = measured.filter { granted || !it.privileged }
-            val id = checkNotNull(automaticBackend(usable,manager.components.baseReady(),granted)) {
+            val id = checkNotNull(automaticBackend(usable,current.maintenance.baseReady(),granted)) {
                 "本次未检测到可用方式"
             }
             EngineLaunchPreferences.store(context,id,automatic = true)
@@ -344,7 +339,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     private suspend fun benchmark(includeRoot: Boolean = true): List<BackendProbe> {
         val candidates = backends.filter { includeRoot || !accessOf(it).privileged }
         val samples = candidates.associate { it.id to mutableListOf<BackendProbe>() }
-        val ready = manager.components.baseReady()
+        val ready = current.maintenance.baseReady()
         for (round in 0 until if (ready) 3 else 1) {
             for (index in candidates.indices) {
                 val backend = candidates[(index + round) % candidates.size]
@@ -409,7 +404,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         terminalChecks = null
         val measured = benchmark()
         remember(measured)
-        if (manager.components.baseReady()) {
+        if (current.maintenance.baseReady()) {
             val profile = fingerprint()
             val grant = rootAccess.kernel
             val verified = mutableMapOf<String,Boolean>()
@@ -428,11 +423,11 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
 
     suspend fun inspectAtBoot(allowed: () -> Boolean): BootResult = exclusive {
-        if (!manager.components.baseReady()) return@exclusive BootResult(BootStatus.NOT_READY)
         val id = bootBackend(picker().options, EngineLaunchPreferences.preferredId(context))
             ?: return@exclusive BootResult(BootStatus.UNAVAILABLE)
         val backend = find(id)
         check(!accessOf(backend).privileged)
+        if (!backend.maintenance.baseReady()) return@exclusive BootResult(BootStatus.NOT_READY)
         if (stopped || !allowed()) return@exclusive BootResult(BootStatus.INTERRUPTED)
         val status = if (backend.healthCheck()) BootStatus.PASSED else BootStatus.FAILED
         BootResult(status, id)

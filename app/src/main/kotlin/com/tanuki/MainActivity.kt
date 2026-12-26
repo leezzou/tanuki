@@ -305,8 +305,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun action(name: String, version: String? = null, requestNotifications: Boolean = true) {
-        if (requestNotifications && (name in setOf("INIT", "DSH_INSTALL", "START", "BASE", "HEALTH", "BACKGROUND", "SLIM", "RECOVERY_TRIAL", "RECOVERY_SAFE") || name.startsWith("UBUNTU_") || name.startsWith("NODE_") || name in setOf("DSH_UNINSTALL","DSH_SWITCH")) && android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+    private fun stoppedDshRequest(): Boolean {
+        if (!manager.backends.stopped) return false
+        android.widget.Toast.makeText(this, DSH_ENVIRONMENT_STOPPED, android.widget.Toast.LENGTH_LONG).show()
+        return true
+    }
+
+    fun action(name: String, version: String? = null, requestNotifications: Boolean = true, backendId: String? = null) {
+        if (name in setOf("START", "RECOVERY_TRIAL", "RECOVERY_SAFE") && stoppedDshRequest()) return
+        val component = ComponentChange.parse(name, version, backendId)?.let { change ->
+            val backend = manager.backends.current
+            val inventory = manager.components.state.value
+            val bound = change.bind(backend, inventory)
+            bound.refusal(backend, manager.state.value, inventory)?.let { reason ->
+                android.widget.Toast.makeText(this, reason, android.widget.Toast.LENGTH_LONG).show()
+                return
+            }
+            bound
+        }
+        if (requestNotifications && (name in setOf("INIT", "DSH_INSTALL", "START", "BASE", "HEALTH", "BACKGROUND", "SLIM", "RECOVERY_TRIAL", "RECOVERY_SAFE") || component != null || name in setOf("DSH_UNINSTALL","DSH_SWITCH")) && android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
         val request = when (name) {
@@ -314,7 +331,10 @@ class MainActivity : ComponentActivity() {
             "STOP" -> manager.stopServiceIntent()
             else -> Intent(this, RuntimeService::class.java).setAction(name)
         }
-        startForegroundService(request.apply { version?.let { putExtra("version",it) } })
+        startForegroundService(request.apply {
+            (component?.version ?: version)?.let { putExtra("version",it) }
+            component?.backendId?.let { putExtra(COMPONENT_BACKEND, it) }
+        })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -345,6 +365,10 @@ class MainActivity : ComponentActivity() {
                 val checkingLatest by updates.checkingLatest.collectAsState(initial = false)
                 val agentLeases by manager.localAgentCounts.collectAsState()
                 val components by manager.components.state.collectAsState()
+                val workspaceGeneration by manager.backends.workspaceGeneration.collectAsState()
+                // 这里只读取注册声明。切换、授权失效和运行占用变化都会刷新按钮，不执行探测。
+                val componentBackend = remember(workspaceGeneration, agentLeases, components, s.service) { manager.backends.current }
+                val controls = componentBackend.maintenance.controls
                 val workspaceStorage by manager.workspaceStorage.state.collectAsState()
                 val ubuntuSpeed by manager.components.sourceTests.getValue(RuntimeComponent.UBUNTU).state.collectAsState()
                 val nodeSpeed by manager.components.sourceTests.getValue(RuntimeComponent.NODE).state.collectAsState()
@@ -368,13 +392,19 @@ class MainActivity : ComponentActivity() {
                 val deviceCondition by deviceConditions.state.collectAsState()
                 val chatStatus by (application as TanukiApp).chatNotifications.status.collectAsState()
                 val nodeRequirement=remember(s.dsh,components.dshInstalled) { manager.components.dshNodeRequirement(s.dsh).orEmpty() }
-                val ubuntuSources=remember(components.selectedUbuntuVersion) { manager.components.sources(RuntimeComponent.UBUNTU) }
-                val nodeSources=remember(components.selectedNodeVersion) { manager.components.sources(RuntimeComponent.NODE) }
+                val ubuntuSources = remember(controls, components.ubuntuInstalled, components.incompleteNode, components.selectedUbuntuVersion) {
+                    if (controls.canSelect(RuntimeComponent.UBUNTU, components)) manager.components.sources(RuntimeComponent.UBUNTU, components.selectedUbuntuVersion)
+                    else emptyList()
+                }
+                val nodeSources = remember(controls, components.nodeInstalled, components.incompleteNode, components.selectedNodeVersion) {
+                    if (controls.canSelect(RuntimeComponent.NODE, components)) manager.components.sources(RuntimeComponent.NODE, components.selectedNodeVersion)
+                    else emptyList()
+                }
                 val onboarding = remember { OnboardingController(applicationContext) }
                 val onboardingPresentation = onboarding.presentation()
                 val connectionId = s.remote.agentConnectionId
                 val sshOnly = connectionId != null && !s.remote.connected
-                val agentReady = connectionId != null || (components.ubuntuInstalled && components.nodeInstalled)
+                val agentReady = connectionId != null || componentBackend.maintenance.clientInstalled
                 // 本机安装完成只改变可用性。保留同一主机的会话、首启引导与 Flutter 画面。
                 val agents = remember(connectionId, s.remote.cookieScope) {
                     AgentPool(manager, connectionId)
@@ -414,7 +444,10 @@ class MainActivity : ComponentActivity() {
                         manager.requiredTools.value, status)) {
                         LocalPreparationAction.BUSY -> return@prepare
                         LocalPreparationAction.CHOOSE_AGENT, LocalPreparationAction.OPEN_CHAT -> { pendingPage = PageDestination.CHAT; return@prepare }
-                        LocalPreparationAction.RECOVERY -> { confirmation = "RESUME_UPDATE"; return@prepare }
+                        LocalPreparationAction.RECOVERY -> {
+                            if (!stoppedDshRequest()) confirmation = "RESUME_UPDATE"
+                            return@prepare
+                        }
                         LocalPreparationAction.INITIALIZE -> "INIT"
                         LocalPreparationAction.TOOLS -> "TOOLS"
                         LocalPreparationAction.START -> "START"
@@ -557,7 +590,7 @@ class MainActivity : ComponentActivity() {
                     model = TanukiUiModel(s, versions, emptyList(), storageUsage, deviceInfo,
                         backgroundResult, BuildConfig.VERSION_NAME, freeBytes,liveLogs=manager.log.recent,
                         earlyStart=hub.launchDsh,
-                        components=components,ubuntuSources=ubuntuSources,nodeSources=nodeSources,
+                        components=components,componentControls=controls,ubuntuSources=ubuntuSources,nodeSources=nodeSources,
                         ubuntuSpeed=ubuntuSpeed,nodeSpeed=nodeSpeed,nodeRequirement=nodeRequirement,workspaceStorage=workspaceStorage,
                         tools=tools,npmSelection=npmSelection,npmSources=npmSources,npmSpeed=npmSpeed,transfers=manager.fileTransfers.state,
                         appUpdate=appUpdate,appInstallAllowed=agentLeases == 0 && appUpdates.installAllowed(),fileFullscreen=fileViewerFullscreen,
@@ -585,10 +618,11 @@ class MainActivity : ComponentActivity() {
                     callbacks = TanukiUiCallbacks(
                         command = { command ->
                             pendingFailureRetry = null
-                            when (command) {
+                            if (command == "RESUME_UPDATE" && stoppedDshRequest()) Unit
+                            else if (ComponentChange.parse(command) != null) confirmation = command
+                            else when (command) {
                                 "START", "HEALTH", "BACKGROUND", "TOOLS" -> action(command)
                                 "CANCEL" -> { manager.cancel(); updates.cancel() }
-                                "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL",
                                 "INIT", "BASE", "DSH_INSTALL", "STOP", "RESTART", "SLIM", "EXPORT", "BACKUP", "RESTORE", "RESUME_UPDATE", "CACHE",
                                 "RECOVERY_TRIAL", "RECOVERY_SAFE" -> confirmation = command
                                 else -> command.removePrefix("RETRY_OPERATION/").takeIf { command.startsWith("RETRY_OPERATION/") }
@@ -604,6 +638,8 @@ class MainActivity : ComponentActivity() {
                         install = { release -> selected = release; confirmation = "UPDATE" },
                         checkUpdates = updates::check,
                         backgroundProbeHint = manager::backgroundProbeHint,
+                        environmentStopped = { manager.backends.stopped },
+                        normalModeHint = manager::normalModeHint,
                         checkDshUpdate = { requestUpdateNotifications(); dshUpdateChecks.startCheck(force = true); updates.onForeground() },
                         importFiles = { importFiles.launch(arrayOf("*/*")) },
                         measureStorage = {
@@ -631,10 +667,14 @@ class MainActivity : ComponentActivity() {
                             if (android.os.Build.VERSION.SDK_INT >= 33 && applicationInfo.targetSdkVersion >= 33) notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                             else openAppSettings()
                         },
-                        selectSource = { component,id -> runCatching { manager.components.selectSource(component,id) }.onFailure(manager::fail) },
-                        selectVersion={ component,version->runCatching { manager.components.selectVersion(component,version) }.onFailure(manager::fail) },
-                        testSources=manager.components::testSources,
-                        prepareSources=manager.components::prepareSources,
+                        selectSource = { component, id ->
+                            if (controls.canSelect(component, components)) runCatching { manager.components.selectSource(component,id) }.onFailure(manager::fail)
+                        },
+                        selectVersion = { component, version ->
+                            if (controls.canSelect(component, components)) runCatching { manager.components.selectVersion(component,version) }.onFailure(manager::fail)
+                        },
+                        testSources = { if (controls.canSelect(it, components)) manager.components.testSources(it) },
+                        prepareSources = { if (controls.canSelect(it, components)) manager.components.prepareSources(it) },
                         cancelSourceTests={manager.components.sourceTests.getValue(it).cancel()},
                         selectNpmSource={id->runCatching { manager.npmSources.select(id) }.onFailure(manager::fail)},
                         prepareNpmSources=manager.npmSources::prepare,
@@ -648,6 +688,7 @@ class MainActivity : ComponentActivity() {
                         cacheDsh = { release -> selected=release;confirmation="DSH_STAGE" },
                         loadInstalledDsh = { manager.components.installedDshDetails() },
                         switchInstalledDsh = { version -> action("DSH_SWITCH", version) },
+                        maintenanceHints = manager::maintenanceHints,
                         uninstallInstalledDsh = { version -> action("DSH_UNINSTALL", version) },
                         setFullscreen = dshWindowMode::setFullscreen,
                         openBrowser = {
@@ -924,19 +965,26 @@ class MainActivity : ComponentActivity() {
                 confirmation?.let { command ->
                     // 对话框打开时就绑定这一次运行，等待确认期间的新会话不受旧请求影响。
                     val stopRequest = remember(command) { if (command == "STOP") manager.stopServiceIntent() else null }
+                    val retry = pendingFailureRetry?.takeIf { it.command == command }
+                    val change = remember(command, retry) {
+                        ComponentChange.parse(command, retry?.version, retry?.backendId)?.bind(componentBackend, components)
+                    }
+                    val refusal = change?.refusal(componentBackend, s, components)
                     AlertDialog(onDismissRequest = { confirmation = null; pendingFailureRetry = null }, title = { Text(confirmationTitle(command)) },
-                        text = { Text(confirmationMessage(command, selected, pendingFailureRetry?.takeIf { it.command == command }?.version)) },
+                        text = { Text(refusal ?: confirmationMessage(command, selected, change?.version ?: retry?.version)) },
                         confirmButton = {
-                            TextButton(onClick = {
-                                when (command) {
+                            TextButton(enabled = refusal == null, onClick = {
+                                if (change != null) action(command, change.version, backendId = change.backendId)
+                                else when (command) {
                                     "STOP" -> startForegroundService(requireNotNull(stopRequest))
-                                    "INIT", "BASE", "DSH_INSTALL", "SLIM", "UBUNTU_INSTALL", "UBUNTU_REINSTALL", "UBUNTU_UNINSTALL", "NODE_INSTALL", "NODE_REINSTALL", "NODE_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
+                                    "INIT", "BASE", "DSH_INSTALL", "SLIM" -> action(command, retry?.version)
                                     "DSH_UNINSTALL" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version ?: selected?.version)
                                     "DSH_SWITCH" -> action(command, pendingFailureRetry?.takeIf { it.command == command }?.version)
                                     "DSH_REINSTALL" -> selected?.let { updates.install(it,true) }
                                     "DSH_STAGE" -> selected?.let(updates::stage)
                                     "DSH_REPAIR_PROGRAM" -> selected?.let(updates::repairProgram)
                                     "RESTART" -> lifecycleScope.launch {
+                                        if (stoppedDshRequest()) return@launch
                                         try { manager.stop(); action("START") }
                                         catch (cancelled: CancellationException) { throw cancelled }
                                         catch (error: Throwable) { manager.fail(error) }
@@ -944,7 +992,7 @@ class MainActivity : ComponentActivity() {
                                     "RECOVERY_TRIAL", "RECOVERY_SAFE" -> action(command)
                                     "UPDATE" -> selected?.let(updates::install)
                                     "RESTORE" -> updates.restore()
-                                    "RESUME_UPDATE" -> updates.resumeInterrupted()
+                                    "RESUME_UPDATE" -> if (!stoppedDshRequest()) updates.resumeInterrupted()
                                     "EXPORT" -> exportProject.launch("${getString(R.string.app_name)}-projects.zip")
                                     "BACKUP" -> lifecycleScope.launch(Dispatchers.IO) {
                                         try {

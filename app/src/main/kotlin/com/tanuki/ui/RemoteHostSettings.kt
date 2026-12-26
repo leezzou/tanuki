@@ -264,7 +264,7 @@ private fun RemoteHostSettingsContent(
     }
 
     fun openExisting(config: RemoteHostConfig, name: String, id: String?) {
-        if (canOpenWizard()) wizard = WizardSession(config, name, id)
+        if (canOpenWizard()) wizard = WizardSession(RemoteHostWizard(config, name, id))
     }
 
     fun recover(source: RemoteRecoverySource, edit: Boolean = false, confirmed: Boolean = false) {
@@ -274,11 +274,20 @@ private fun RemoteHostSettingsContent(
             return
         }
         scanNotice = ""
+        val failedRelay = expected.failure?.takeIf {
+            edit && source == RemoteRecoverySource.FAILED && target.config.relay != null && it.canReplaceRelayLink
+        }
         when {
             edit && !target.testOnly && target.config.sshOnly && target.config.relay == null -> {
                 val fix = controller.computerCorrection(expected, source)
                 if (fix == null) scanNotice = "连接已变化，请重新选择电脑"
                 else if (canOpenWizard()) quick = QuickComputer(fix.address, fix)
+            }
+            failedRelay != null -> {
+                if (!canOpenWizard()) return
+                val machine = RemoteHostWizard.editFailedRelay(target.config, target.name, target.profileId, failedRelay)
+                if (machine != null) wizard = WizardSession(machine)
+                else scanNotice = "连接已变化，请重新选择电脑"
             }
             edit -> openExisting(target.config, target.name, target.profileId)
             target.needsConfirmation && !confirmed -> confirmRetry = source
@@ -292,11 +301,7 @@ private fun RemoteHostSettingsContent(
 
     fun openPairingWizard(link: String? = null) {
         if (!canOpenWizard()) return
-        wizard = WizardSession().also { session ->
-            session.machine.selectMethod(RemoteConnectionMethod.PAIRING_LINK)
-            session.machine.next()
-            link?.let(session.machine::updateRelayLink)
-        }
+        wizard = WizardSession(RemoteHostWizard.newSshRelay(link))
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -334,6 +339,7 @@ private fun RemoteHostSettingsContent(
                     { recover(RemoteRecoverySource.FAILED) }
                 } else null,
                 onEdit = failed?.let { { recover(RemoteRecoverySource.FAILED, edit = true) } },
+                editLabel = if (failed?.config?.relay != null && failure.canReplaceRelayLink) "更换配对链接" else "返回修改",
                 retryLabel = when {
                     failed?.testOnly == true -> "重新测试"
                     failed?.switching == true -> "重试切换"
@@ -856,12 +862,7 @@ internal fun HostKeyConfirmationCard(
 }
 
 /** 一次向导会话；remember 持有状态机，关闭后丢弃。 */
-private class WizardSession(
-    initialConfig: RemoteHostConfig? = null,
-    initialName: String = "",
-    profileId: String? = null
-) {
-    val machine = RemoteHostWizard(initialConfig, initialName, profileId)
+private class WizardSession(val machine: RemoteHostWizard = RemoteHostWizard()) {
     val attempt = RemoteWizardAttemptGuard()
     var receipt: Long? = null
 }
@@ -1065,7 +1066,7 @@ private fun RemoteWizardDialog(
                 Column(
                     Modifier
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(androidx.compose.runtime.key(state.step) { rememberScrollState() })
                         .padding(horizontal = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -1155,7 +1156,22 @@ private fun RemoteWizardDialog(
                             if (failure != null) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = ::goBack) { Text("返回修改") }
-                                    if (failure.retryable) {
+                                    if (failure.canReplaceRelayLink && state.method == RemoteConnectionMethod.PAIRING_LINK) {
+                                        Button(
+                                            onClick = {
+                                                if (canBeginTest() && session.receipt != null &&
+                                                    session.receipt == currentModel.remoteAttemptReceipt &&
+                                                    session.attempt.accepts(currentModel.remoteAttemptConfig) &&
+                                                    currentModel.remoteFailure === failure &&
+                                                    session.machine.replaceRelayLink(failure)) {
+                                                    session.receipt = null
+                                                    session.attempt.clear()
+                                                }
+                                            },
+                                            enabled = canStartAttempt && ownsAttempt && model.remoteFailure === failure,
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("更换配对链接") }
+                                    } else if (failure.retryable) {
                                         Button(
                                             onClick = { if (canBeginTest() && session.machine.retry()) testNow() },
                                             enabled = canStartAttempt,
@@ -1228,7 +1244,7 @@ private fun StepMethod(session: WizardSession, selected: RemoteConnectionMethod?
         modifier = Modifier.fillMaxWidth()
     ) {
         Text(
-            "下一步可选择连接远程 DSH 或仅用 SSH 运行外部 Agent。切换主机后，本地运行时会继续在后台运行。",
+            "下一步填写电脑的登录账号，再选择仅用 SSH 打开终端和助手，或连接电脑上的 DSH。",
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(14.dp)
         )
@@ -1391,7 +1407,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
         OutlinedTextField(
             value = state.draft.user,
             onValueChange = { value -> session.machine.updateDraft { it.copy(user = value) } },
-            label = { Text("用户名") },
+            label = { Text("电脑用户名") },
             placeholder = { Text("tanuki") },
             singleLine = true,
             isError = state.fieldErrors[RemoteWizardField.USER] != null,
@@ -1400,13 +1416,18 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
         )
     }
     Text(
-        "填写电脑的登录账号，可用 whoami 查看。",
+        "填写电脑的登录用户名，可在电脑终端运行 whoami 查看。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 
     Text("电脑上的服务", style = MaterialTheme.typography.titleSmall)
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    TanukiResponsiveActionRow(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        FilterChip(
+            selected = state.draft.sshOnly,
+            onClick = { session.machine.updateDraft { it.copy(managed = false, sshOnly = true) } },
+            label = { Text("仅 SSH") }
+        )
         FilterChip(
             selected = !state.draft.managed && !state.draft.sshOnly,
             onClick = { session.machine.updateDraft { it.copy(managed = false, sshOnly = false) } },
@@ -1417,15 +1438,10 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
             onClick = { session.machine.updateDraft { it.copy(managed = true, sshOnly = false) } },
             label = { Text("托管 DSH") }
         )
-        FilterChip(
-            selected = state.draft.sshOnly,
-            onClick = { session.machine.updateDraft { it.copy(managed = false, sshOnly = true) } },
-            label = { Text("仅 SSH") }
-        )
     }
     if (state.draft.sshOnly) {
         Text(
-            "通过 SSH 运行电脑上的 Agent CLI，测试只检查 SSH 认证。",
+            "电脑需开启 SSH。测试只验证登录。终端需支持 PTY，使用助手还需安装 Node.js 和对应的 CLI。",
             style = MaterialTheme.typography.bodySmall
         )
         return
@@ -1586,7 +1602,7 @@ private fun StepAuthentication(
     onSelectAuth: (RemoteAuthType) -> Unit
 ) {
     Text(
-        "选择 SSH 认证方式。密码和私钥只会传给 SSH，并加密保存在本机。",
+        "选择电脑的 SSH 登录方式。保存连接时，密码或私钥会加密保存在本机。",
         style = MaterialTheme.typography.bodyMedium
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1805,7 +1821,7 @@ private fun StepDone(
             Text(if (current) "测试通过" else "测试已过期，请重新测试", style = MaterialTheme.typography.titleMedium)
             Text(
                 if (!current) "草稿已保留。核对电脑与账号后重新测试。"
-                else if (state.draft.sshOnly) "SSH 认证成功。新建对话时将启动所选 Agent。"
+                else if (state.draft.sshOnly) "电脑登录成功。保存并连接后即可打开终端或选择助手。"
                 else if (state.draft.installLatest) "SSH、Node.js 和 npm 检查通过。尚未下载安装。"
                 else if (state.draft.managed) "托管 DSH 已就绪。关闭向导后仍会运行，连接后可手动停止。"
                 else "SSH 认证与远程 DSH 探测均成功。",
@@ -1829,7 +1845,7 @@ private fun StepDone(
         modifier = Modifier.fillMaxWidth()
     )
     Text(
-        if (state.draft.sshOnly) "保存并连接后，可打开电脑终端或选择助手。断开后回到手机工作台。"
+        if (state.draft.sshOnly) "测试只验证 SSH 登录。电脑终端和助手需在连接后手动打开。"
         else if (state.draft.installLatest) "仅保存不会安装。连接时复用运行中的 DSH，下次启动时检查最新版。断开后服务继续运行。"
         else "保存并连接后切换到远程 DSH，本地运行时继续在后台运行。可在“我的连接”里编辑或删除。",
         style = MaterialTheme.typography.bodySmall,
@@ -1847,6 +1863,7 @@ private fun FailurePanel(
     onRetry: (() -> Unit)?,
     onEdit: (() -> Unit)?,
     retryLabel: String = "重试",
+    editLabel: String = "返回修改",
     target: String? = null
 ) {
     Surface(
@@ -1866,7 +1883,7 @@ private fun FailurePanel(
                         Button(onClick = onRetry) { Text(retryLabel) }
                     }
                     if (onEdit != null) {
-                        TextButton(onClick = onEdit) { Text("返回修改") }
+                        TextButton(onClick = onEdit) { Text(editLabel) }
                     }
                 }
             }
