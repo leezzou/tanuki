@@ -465,8 +465,8 @@ class FreshCliDeviceTest {
                 .put(JSONObject().put("id", turn.model)))
         }
 
-        override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
-            val text = data.toString(Charsets.UTF_8)
+        override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) {
+            val text = data.body.toString(Charsets.UTF_8)
             check(token == grant && grant !in text)
             turn.verify(JSONObject(text))
             fun event(type: String, fields: String) {

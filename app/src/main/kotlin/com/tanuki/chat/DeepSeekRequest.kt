@@ -9,10 +9,13 @@ private val deferredToolFields = setOf("name","input_schema","description","defe
 /** 只用于交给官方接口前的本机格式检查，不带请求内容。 */
 internal class LocalDeepSeekFormat : IllegalArgumentException()
 
+/** 正文与本次校验得到的协议标记一起传给官方接口，不重复解析整段历史。 */
+internal class DeepSeekMessages(val body: ByteArray, val hasToolAddition: Boolean)
+
 /** 仅受管 Codex 支持回传同一账号签发的思考块。禁止远端工具和外部资源引用。 */
 internal fun deepSeekRequest(
     expected: String, bytes: ByteArray, allowThinking: Boolean, allowToolAddition: Boolean = false
-): ByteArray = try {
+): DeepSeekMessages = try {
     checkedRequest(expected,bytes,allowThinking,allowToolAddition)
 } catch (e: Exception) {
     when (e) {
@@ -25,7 +28,7 @@ internal fun deepSeekRequest(
 
 private fun checkedRequest(
     expected: String, bytes: ByteArray, allowThinking: Boolean, allowToolAddition: Boolean
-): ByteArray {
+): DeepSeekMessages {
     require(bytes.size in 1..8*1024*1024 && ChannelAccess.valid(expected))
     val text = bytes.toString(Charsets.UTF_8)
     ModelChannel.checkDepth(text)
@@ -159,5 +162,5 @@ private fun checkedRequest(
     for (field in listOf("temperature","stop_sequences","top_p")) {
         if (!input.isNull(field)) result.put(field,input.get(field))
     }
-    return result.toString().toByteArray()
+    return DeepSeekMessages(result.toString().toByteArray(),added)
 }

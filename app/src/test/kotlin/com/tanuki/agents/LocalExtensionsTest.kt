@@ -40,13 +40,37 @@ class LocalExtensionsTest {
         catalog.mutate(false,base + mapOf("name" to "web","revision" to 2,"http" to true,"url" to url))
         val stored = LocalCatalog(vault).read()
         assertEquals(3L, stored.revision)
-        val summary = stored.view(false).toString()
+        val summary = stored.view(LocalProbeAccess.BLOCKED).toString()
         for (field in listOf("fixture-argument","fixture-private",url))
             assertFalse(summary.contains(field))
         assertEquals(2,stored.visible(AgentProgram.CLAUDE,false).size)
         assertEquals("fixture-private",stored.visible(AgentProgram.CODEX,true).single().body)
         assertTrue(stored.visible(AgentProgram.GEMINI,false).isEmpty())
         assertTrue(stored.visible(AgentProgram.CUSTOM,true).isEmpty())
+    }
+
+    @Test fun httpOnlyProbeUsesStoredTransportAndCannotEnableTools() {
+        val catalog = LocalCatalog(Vault())
+        val cmd = service + mapOf("command" to "npx", "agents" to emptyList<String>())
+        catalog.mutate(false,cmd)
+        val url = "https://example.invalid/mcp"
+        catalog.mutate(false,base + mapOf("revision" to 1L, "name" to "web", "http" to true,
+            "url" to url, "agents" to emptyList<String>()))
+        val library = catalog.read()
+        val command = requireNotNull(library.find(false,"math"))
+        val web = requireNotNull(library.find(false,"web"))
+        val note = LocalEntry.create(true,skill)
+        for (access in LocalProbeAccess.entries) {
+            assertEquals(access != LocalProbeAccess.BLOCKED, access.permits(web))
+            assertEquals(access == LocalProbeAccess.READY, access.permits(command))
+            assertFalse(access.permits(note))
+            val frame = library.view(access)
+            assertEquals(access.permits(command), frame["ready"])
+            assertEquals(access.permits(web), frame["httpReady"])
+            for (field in listOf("fixture-argument", "npx", url)) assertFalse(frame.toString().contains(field))
+            assertTrue(library.visible(AgentProgram.CODEX,false).isEmpty())
+        }
+        assertEquals(2L, library.revision)
     }
 
     @Test fun staleWriteFailureAndRevocationAreFailClosed() {

@@ -14,8 +14,10 @@ void main() {
   Future<void> open(
     WidgetTester tester, {
     bool ready = true,
+    bool? httpReady,
     bool selectionRequired = false,
     bool projectRequired = false,
+    bool maintenance = false,
     bool empty = false,
     bool dsh = false,
     bool ssh = false,
@@ -60,6 +62,7 @@ void main() {
           return {
             'revision': revision,
             'ready': ready,
+            if (httpReady != null) 'httpReady': httpReady,
             'agents': [
               {'program': 'CLAUDE', 'title': 'Claude Code'},
               {'program': 'CODEX', 'title': 'Codex'},
@@ -92,6 +95,7 @@ void main() {
             case 'read':
               return {'body': instruction};
             case 'probe':
+              if (maintenance) return {'ok': false, 'issue': 'maintenance'};
               if (projectRequired) return {'ok': false, 'issue': 'project'};
               if (selectionRequired) return {'ok': false, 'issue': 'selection'};
               return {'ok': true, 'count': 4, 'ms': 21};
@@ -260,6 +264,45 @@ void main() {
     await tap(tester, find.byTooltip('停用 docs'));
     expect(servers.first['enabled'], false);
     expect(servers.first['agents'], ['PI']);
+  });
+
+  testWidgets('仅缺 npm 时 HTTP 经确认读取工具列表，不启用本机命令', (tester) async {
+    await open(tester, ready: false, httpReady: true, program: '', id: '');
+    expect(calls.single.$1, 'hubExtLocalList');
+    await menu(tester, 'docs');
+    await text(tester, '检测连接');
+    expect(find.text('将连接已保存的地址，读取工具列表。'), findsOneWidget);
+    await text(tester, '取消');
+    expect(calls, hasLength(1));
+    await menu(tester, 'docs');
+    await text(tester, '检测连接');
+    await text(tester, '确认检测');
+    expect(calls.last.$2['op'], 'probe');
+    expect(calls.last.$2['name'], 'docs');
+    expect(find.textContaining('4 个工具'), findsWidgets);
+    await menu(tester, 'shell-tools');
+    expect(find.text('检测连接'), findsNothing);
+    expect(find.text('修复 npm 后可检测'), findsOneWidget);
+    expect(calls.where((c) => c.$2['op'] == 'probe'), hasLength(1));
+  });
+
+  testWidgets('环境已停止时 HTTP 也不能检测，保留设置入口', (tester) async {
+    await open(tester, ready: false, httpReady: false);
+    await menu(tester, 'docs');
+    expect(find.text('检测连接'), findsNothing);
+    expect(find.text('运行环境就绪后可检测'), findsOneWidget);
+    expect(find.text('分配助手'), findsOneWidget);
+    expect(calls.single.$1, 'hubExtLocalList');
+  });
+
+  testWidgets('本机维护时提示等待，不误报 MCP 配置错误或自动重试', (tester) async {
+    await open(tester, maintenance: true);
+    await menu(tester, 'docs');
+    await text(tester, '检测连接');
+    await text(tester, '确认检测');
+    expect(find.textContaining('请等本机安装、更新或登录结束后重试。'), findsOneWidget);
+    expect(find.textContaining('检查服务配置'), findsNothing);
+    expect(calls.where((entry) => entry.$2['op'] == 'probe'), hasLength(1));
   });
 
   testWidgets('项目映射失效不能误报 MCP 服务错误或自动重试', (tester) async {

@@ -162,6 +162,158 @@ class DownloadLoopbackTest {
         }
     }
 
+    @Test(timeout = 15_000) fun shorterFallbackOutagePreservesTheBestCheckpointAcrossRestarts() = fixture(
+        Reply(bytes, tag, end = offset), Reply(old, tag, end = 127),
+        Reply(byteArrayOf(), tag, status = 503), Reply(byteArrayOf(), tag, status = 503),
+        Reply(bytes, tag, start = offset),
+    ) { file ->
+        interrupt(file)
+        val failure = runCatching { fetch(file, mirror) }.exceptionOrNull()
+        assertEquals(503, (failure as DownloadHttpException).status)
+        assertEquals(url, Downloader.interruptedSource(file, bytes.size.toLong(), listOf(mirror, url)))
+        assertArrayEquals(bytes.copyOf(offset), File(file.path + ".part").readBytes())
+        assertArrayEquals(bytes, fetch(file).readBytes())
+        // 备用源只使用自己拿到的 127 字节。两个镜像恰好给出相同 ETag，也不能拼接。
+        val retry = Request("bytes=127-", tag)
+        assertEquals(listOf(Request(), Request(), retry, retry, resumed()), seen)
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+    }
+
+    @Test(timeout = 15_000) fun longerFallbackCanSurviveAThirdSourceAndResumeIndependently() = fixture(
+        Reply(bytes, tag, end = offset), Reply(bytes, previous, end = 6000),
+        Reply(old, null, end = 7000), Reply(bytes, previous, start = 6000),
+    ) { file ->
+        interrupt(file)
+        val third = "https://mirrors.ustc.edu.cn/nodejs/douya-fixture.tar.gz"
+        for ((source, limit) in listOf(mirror to 6000L, third to 7000L)) {
+            val failure = runCatching {
+                fetch(file, source) { done, _ -> if (done == limit) throw CancellationException("断流") }
+            }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertFalse(file.exists())
+            assertEquals(mirror, Downloader.interruptedSource(file, bytes.size.toLong(), listOf(url, third, mirror)))
+            assertTrue(file.parentFile!!.listFiles()!!.count { it.name.endsWith(".part") } <= 2)
+        }
+        assertArrayEquals(bytes, fetch(file, mirror).readBytes())
+        assertEquals(listOf(Request(), Request(), Request(), Request("bytes=6000-", previous)), seen)
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+    }
+
+    @Test(timeout = 15_000) fun wrongDigestFromTheFallbackMustNotLoseProgressOrReplaceTheOldCache() = fixture(
+        Reply(bytes, tag, end = offset), Reply(old, previous), Reply(bytes, tag, start = offset),
+    ) { file ->
+        interrupt(file)
+        file.writeText("上次安装")
+        val failure = runCatching { fetch(file, mirror) }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException && failure.message.orEmpty().contains("SHA-256"))
+        assertEquals("上次安装", file.readText())
+        assertEquals(url, Downloader.interruptedSource(file, bytes.size.toLong(), listOf(mirror, url)))
+        assertArrayEquals(bytes, fetch(file).readBytes())
+        assertEquals(listOf(Request(), Request(), resumed()), seen)
+    }
+
+    @Test(timeout = 15_000) fun corruptFullFallbackDoesNotOutrankAResumablePrimaryAfterRestart() = fixture(
+        Reply(bytes, tag, end = offset), Reply(old, previous), Reply(bytes, tag, start = offset),
+    ) { file ->
+        interrupt(file)
+        val size = bytes.size.toLong()
+        val stop = runCatching {
+            fetch(file, mirror) { done, _ -> if (done == size) throw CancellationException("校验前退出") }
+        }.exceptionOrNull()
+        assertTrue(stop is CancellationException)
+        assertEquals(size, File(file.path + ".fallback.part").length())
+        assertFalse(Downloader.recoverArchive(file, sha, size))
+        val preferred = Downloader.interruptedSource(file, size, listOf(mirror, url))
+        assertEquals(url, preferred)
+        assertArrayEquals(bytes, fetch(file, requireNotNull(preferred)).readBytes())
+        assertEquals(listOf(Request(), Request(), resumed()), seen)
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+    }
+
+    @Test(timeout = 15_000) fun completedFallbackCommitsOfflineFromEitherSource() = fixture(
+        Reply(bytes, tag, end = offset), Reply(bytes, null),
+    ) { file ->
+        interrupt(file)
+        val failure = runCatching {
+            fetch(file, mirror) { done, _ -> if (done == bytes.size.toLong()) throw CancellationException("中断") }
+        }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertFalse(file.exists())
+        // 整包由离线校验接管，不参与断点排序。下面的离线读取仍须优先提交它。
+        assertEquals(url, Downloader.interruptedSource(file, bytes.size.toLong(), listOf(url, mirror)))
+        val offline = Downloader({ error("完整包应在本地校验") }) { _, _ -> }
+        assertArrayEquals(bytes, offline.fetch(url, file, sha, bytes.size.toLong()).readBytes())
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+    }
+
+    @Test(timeout = 15_000) fun redirectedFallbackFilesCannotInvalidateTheFirstCheckpoint() = fixture(
+        Reply(bytes, tag, end = offset), Reply(bytes, tag, start = offset),
+    ) { file ->
+        interrupt(file)
+        val other = File(file.parentFile, "other").apply { writeText("保留") }
+        for (suffix in listOf(".part", ".etag", ".source")) {
+            val link = Files.createSymbolicLink(File(file.path + ".fallback" + suffix).toPath(), other.toPath())
+            val offline = Downloader({ throw AssertionError("应先拒绝重定向") }) { _, _ -> }
+            val failure = runCatching { offline.fetch(mirror, file, sha, bytes.size.toLong()) }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+            assertTrue(Files.isSymbolicLink(link))
+            assertEquals("保留", other.readText())
+            Files.delete(link)
+        }
+        assertArrayEquals(bytes, fetch(file).readBytes())
+        assertEquals(listOf(Request(), resumed()), seen)
+    }
+
+    @Test(timeout = 15_000) fun processDeathAfterCommitLeavesOnlyTheVerifiedArchiveOnReuse() {
+        for (install in listOf(true, false)) fixture(Reply(bytes, tag, end = offset), Reply(bytes, previous)) { file ->
+            interrupt(file)
+            val failure = runCatching {
+                fetch(file, mirror) { done, _ -> if (done == bytes.size.toLong()) throw CancellationException() }
+            }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            // 复现目标改名成功、清理旧分片和来源标识前进程退出。
+            Files.move(File(file.path + ".fallback.part").toPath(), file.toPath())
+            assertEquals(offset.toLong(), File(file.path + ".part").length())
+            if (install) {
+                assertTrue(Downloader.recoverArchive(file, sha, bytes.size.toLong()))
+            } else {
+                val offline = Downloader({ error("缓存命中时不应联网") }) { _, _ -> }
+                assertEquals(file, offline.fetch(url, file, sha, bytes.size.toLong()))
+            }
+            assertArrayEquals(bytes, file.readBytes())
+            assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+        }
+    }
+
+    @Test(timeout = 15_000) fun anUnverifiedTargetKeepsBothCheckpointsUntilResumeSucceeds() = fixture(
+        Reply(bytes, tag, end = offset), Reply(bytes, previous, end = 1500), Reply(bytes, tag, start = offset),
+    ) { file ->
+        interrupt(file)
+        val stop = runCatching {
+            fetch(file, mirror) { done, _ -> if (done == 1500L) throw CancellationException() }
+        }.exceptionOrNull()
+        assertTrue(stop is CancellationException)
+        file.writeBytes(old)
+        assertFalse(Downloader.recoverArchive(file, sha, bytes.size.toLong()))
+        assertEquals(offset.toLong(), File(file.path + ".part").length())
+        assertEquals(1500L, File(file.path + ".fallback.part").length())
+        assertArrayEquals(old, file.readBytes())
+        assertArrayEquals(bytes, fetch(file).readBytes())
+        assertEquals(listOf(Request(), Request(), resumed()), seen)
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+    }
+
+    @Test(timeout = 15_000) fun aCompleteOrphanedFallbackNeedsNoSourceOrSpeedSample() = fixture { file ->
+        file.parentFile!!.mkdirs()
+        file.writeBytes(old)
+        File(file.path + ".part").writeBytes(old.copyOf(offset))
+        File(file.path + ".fallback.part").writeBytes(bytes)
+        assertTrue(Downloader.recoverArchive(file, sha, bytes.size.toLong()))
+        assertArrayEquals(bytes, file.readBytes())
+        assertEquals(listOf(file), file.parentFile!!.listFiles()!!.toList())
+        assertTrue(seen.isEmpty())
+    }
+
     @Test(timeout = 15_000) fun automaticSelectionOnlyPrefersReusableBytesFromAKnownSource() =
         fixture(Reply(bytes, tag, end = offset)) { file ->
             interrupt(file)
@@ -169,6 +321,7 @@ class DownloadLoopbackTest {
             assertEquals(url, preferred())
             assertNull(Downloader.interruptedSource(file, bytes.size.toLong(), listOf(mirror)))
             assertNull(Downloader.interruptedSource(file, offset - 1L, listOf(url)))
+            assertNull(Downloader.interruptedSource(file, offset.toLong(), listOf(url)))
             val verifier = File(file.path + ".etag")
             verifier.writeText("W/$tag")
             assertNull(preferred())

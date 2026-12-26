@@ -43,9 +43,9 @@ class DeepSeekAccountTest {
             return JSONObject("""{"data":[{"id":"$model"},{"id":"deepseek-second","name":"第二个模型"},{"id":"../bad"},{"id":"image","output_modalities":["image"]},{"id":"$model"}]}""")
         }
         override fun logout(token: String) { assertEquals(grant,token);revoked++ }
-        override suspend fun stream(token:String, data:ByteArray, started:()->Unit, output:OutputStream) {
+        override suspend fun stream(token:String, data:DeepSeekMessages, started:()->Unit, output:OutputStream) {
             assertEquals(grant,token)
-            val request = JSONObject(String(data))
+            val request = JSONObject(String(data.body))
             received = request
             assertEquals(model,request.getString("model"))
             assertFalse(request.has("headers"))
@@ -501,7 +501,7 @@ class DeepSeekAccountTest {
         }""")
         fun answer(input: JSONObject) = input.getJSONArray("messages").getJSONObject(2).getJSONArray("content").getJSONObject(0)
         fun ref(input: JSONObject) = answer(input).getJSONArray("content").getJSONObject(0)
-        fun send(input: JSONObject) = JSONObject(String(deepSeekRequest(model,input.toString().toByteArray(),false)))
+        fun send(input: JSONObject) = JSONObject(String(deepSeekRequest(model,input.toString().toByteArray(),false).body))
         fun denied(change: (JSONObject) -> Unit) {
             val input = request()
             change(input)
@@ -523,6 +523,48 @@ class DeepSeekAccountTest {
         denied { it.getJSONArray("messages").getJSONObject(1).put("content",JSONArray().put(ref(it))) }
     }
 
+    @Test fun 官方账号仅对通过校验的会话内工具追加声明兼容能力() {
+        val flash = "deepseek-flash"
+        val beta = "mid-conversation-tool-changes-2026-07-01"
+        val version = "anthropic-version" to "2023-06-01"
+        val fixed = "anthropic-beta" to "fixed-fixture"
+        val tools = listOf("mcp__douya__browser_action", "mcp__douya__browser_view")
+        val message = JSONObject("""{
+            "model":"$flash","headers":{"anthropic-beta":"forged","anthropic-version":"forged"},
+            "anthropic-beta":"$beta","messages":[{"role":"user","content":"tool_addition $beta"}]
+        }""")
+        fun headers(): List<Pair<String,String>> {
+            val checked = deepSeekRequest(flash,message.toString().toByteArray(),false,true)
+            val body = JSONObject(String(checked.body))
+            assertFalse(body.has("headers") || body.has("anthropic-beta"))
+            val sent = mutableListOf(fixed)
+            OfficialDeepSeekApi.messageHeaders(checked) { name,value -> sent.add(name to value) }
+            return sent
+        }
+        assertEquals(listOf(fixed,version),headers())
+        val declared = JSONArray("""[{"name":"ToolSearch","input_schema":{"type":"object"}}]""")
+        val updates = JSONArray()
+        for (name in tools) {
+            declared.put(JSONObject("""{"name":"$name","input_schema":{"type":"object"},"defer_loading":true}"""))
+            updates.put(JSONObject("""{"type":"tool_addition","tool":{"type":"tool_reference","name":"$name"}}"""))
+        }
+        message.put("tools",declared)
+        assertEquals(listOf(fixed,version),headers())
+        val messages = message.getJSONArray("messages")
+        messages.put(JSONObject().put("role","system").put("content",updates))
+        val expected = listOf(fixed,version,"anthropic-beta" to beta)
+        assertEquals(expected,headers())
+        messages.put(JSONObject("""{"role":"assistant","content":[
+            {"type":"tool_use","name":"${tools.first()}","id":"nav","input":{}}]}"""))
+        messages.put(JSONObject("""{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"nav","content":"已打开"}]}"""))
+        assertEquals(expected,headers())
+        updates.getJSONObject(1).getJSONObject("tool").put("name","unlisted")
+        assertThrows(LocalDeepSeekFormat::class.java) { headers() }
+        repeat(3) { messages.remove(1) }
+        assertEquals(listOf(fixed,version),headers())
+    }
+
     @Test fun 只有已授权的Claude可在Flash会话中按原序加载已声明的延迟工具() = runBlocking {
         val flash = "deepseek-flash"
         val name = "mcp__douya__browser_view"
@@ -540,9 +582,9 @@ class DeepSeekAccountTest {
         val received = mutableListOf<JSONObject>()
         val simulated = object : DeepSeekApi by service {
             override fun list(token: String) = JSONObject("""{"data":[{"id":"$flash"},{"id":"deepseek-v4-pro"}]}""")
-            override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
+            override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) {
                 assertEquals(grant, token)
-                received.add(JSONObject(String(data)))
+                received.add(JSONObject(String(data.body)))
                 started()
             }
         }

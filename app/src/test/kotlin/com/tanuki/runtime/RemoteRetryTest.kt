@@ -332,6 +332,57 @@ class RemoteRetryTest {
         assertEquals(first, profiles.load(first.id))
     }
 
+    @Test fun onlyLastDirectSshCanBeEditedWithMissingCredentials() {
+        val missing = a.copy(auth = RemoteAuthType.PRIVATE_KEY, password = "", privateKey = "")
+        val saved = RemoteRecoverySource.SAVED
+        val state = RemoteHostUiState(saved = missing)
+        assertNull(state.recovery(saved))
+        val target = checkNotNull(state.recovery(saved, forEdit = true))
+        assertNotNull(target.correction { _, _ -> false })
+        for (blocked in listOf(state.copy(busy = true), state.copy(pendingFingerprint = "fixture"),
+            state.copy(cancellableAttemptId = 12L), state.copy(sourceProfileId = first.id),
+            state.copy(saved = missing.copy(sshPort = 0)), state.copy(saved = missing.copy(sshOnly = false)),
+            state.copy(saved = missing.copy(user = "bad user")), state.copy(saved = managed.copy(password = "")))) {
+            assertNull(blocked.recovery(saved, forEdit = true))
+        }
+    }
+
+    @Test fun lastDirectLoginCanBeRepairedWithoutReusingUnverifiedCredentials() {
+        storage.save(a)
+        recentSecrets.memory.forgetValue(a.password)
+        storage.trustFingerprint(a.host, a.sshPort, "fixture")
+        val unreadable = checkNotNull(storage.load())
+        assertEquals("", unreadable.password)
+        val other = RemoteHostController(storage, transport, scope, RemoteHostMachine(),
+            httpProbe = { error("仅 SSH 不探测 DSH") }, profileStore = profiles)
+        try {
+            val state = other.ui.value
+            val saved = RemoteRecoverySource.SAVED
+            assertNull(other.recoveryTarget(state, saved))
+            assertFalse(other.reconnect(state, saved))
+            val form = checkNotNull(other.computerCorrection(state, saved))
+            assertNull(form.profileName)
+            assertEquals(a.user, form.user)
+            assertFalse(form.connect(unreadable, null))
+            assertTrue(opened.isEmpty())
+            reject = true
+            val replacement = a.copy(user = "replacement", password = "synthetic-replacement")
+            assertTrue(form.connect(replacement, null))
+            assertNotNull(other.ui.value.failure)
+            assertNull(other.computerCorrection(state, saved))
+            assertEquals(unreadable, storage.load())
+            assertFalse(other.reconnect(other.ui.value, saved))
+            reject = false
+            assertTrue(form.connect(replacement, null))
+            assertTrue(other.ui.value.status.sshConnected)
+            assertEquals(replacement, storage.load())
+            assertNull(storage.sourceProfileId())
+            assertEquals(first, profiles.load(first.id))
+            assertEquals(second, profiles.load(second.id))
+            assertFalse(form.connect(a, null))
+        } finally { other.close() }
+    }
+
     @Test fun savedComputerCanReplaceAnUnreadableLoginOnlyAfterSuccessfulVerification() {
         val missingKey = b.copy(auth = RemoteAuthType.PRIVATE_KEY, password = "", privateKey = "")
         val keyTarget = RemoteRecoveryTarget(missingKey, second.id, "电脑 B", false, false)

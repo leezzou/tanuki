@@ -8,6 +8,29 @@ internal class LaunchSelectionRequired(val project: Boolean = false) :
     val notice get() = checkNotNull(message)
 }
 
+internal const val LOCAL_MAINTENANCE_NOTICE = "请等本机安装、更新或登录结束后重试。"
+
+/** 只接受本机启动路径可辨认的拒绝。维护占用不会使所选运行方式失效。 */
+internal val Throwable.localLaunchNotice: String? get() = when {
+    this is LaunchSelectionRequired -> notice
+    this is RuntimeWriterConflict && launchBlockedByMaintenance -> LOCAL_MAINTENANCE_NOTICE
+    else -> null
+}
+
+/** 只有进程尚未启动且已清理时，维护冲突才是暂时的等待。重试仅发起启动，不停止当前工作。 */
+internal fun Throwable.localStartupBlock(launched: Boolean, cleanupFailed: Boolean, nowMillis: Long): AppFailure? {
+    if (cleanupFailed) return null
+    val message = localLaunchNotice ?: return null
+    if (this is LaunchSelectionRequired) {
+        return AppFailure(FailureDomain.RUNTIME, FailureCause.COMPATIBILITY,
+            if (project) "请重新确认项目映射" else "请重新确认运行方式", message, message,
+            FailureAction(FailureActionKind.OPEN_SETTINGS, "打开设置"), occurredAtMillis = nowMillis)
+    }
+    if (launched) return null
+    return AppFailure(FailureDomain.RUNTIME, FailureCause.BUSY, "本机环境正在使用", message, message,
+        FailureAction(FailureActionKind.RETRY, "重试"), occurredAtMillis = nowMillis)
+}
+
 /** 一次启动绑定选定的后端和工作区代次。仅自动选择的免 Root 方式允许在首次启动前换兼容装载器。 */
 internal data class SelectedLaunch(
     val id: String, val privileged: Boolean, val manual: Boolean, val generation: Long,

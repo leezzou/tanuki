@@ -76,6 +76,8 @@ class _ExtensionsState extends State<_Extensions> {
           if (local) {
             probes[args['name'] as String] = probe['ok'] == true
                 ? '连接正常 · ${probe['count']} 个工具 · ${probe['ms']} 毫秒'
+                : probe['issue'] == 'maintenance'
+                ? '请等本机安装、更新或登录结束后重试。'
                 : probe['issue'] == 'project'
                 ? '请在「运行环境」中重新选择或取消项目映射'
                 : probe['issue'] == 'selection'
@@ -309,11 +311,15 @@ class _ExtensionsState extends State<_Extensions> {
     });
   }
 
+  bool _canProbe(Wire item) =>
+      data['ready'] == true ||
+      (item['http'] == true && data['httpReady'] == true);
+
   Future<void> _confirmLocal(Wire item, bool skill, String op) async {
     final name = item['name'] as String;
     if (busy || stale) return;
     final probe = op == 'probe';
-    if (probe && (skill || data['ready'] != true)) return;
+    if (probe && (skill || !_canProbe(item))) return;
     final revision = data['revision'];
     final ok = await showDialog<bool>(
       context: context,
@@ -457,8 +463,14 @@ class _ExtensionsState extends State<_Extensions> {
         if (!skill)
           PopupMenuItem(
             value: 'probe',
-            enabled: data['ready'] == true,
-            child: Text(data['ready'] == true ? '检测连接' : '运行环境就绪后可检测'),
+            enabled: _canProbe(item),
+            child: Text(
+              _canProbe(item)
+                  ? '检测连接'
+                  : data['httpReady'] == true
+                  ? '修复 npm 后可检测'
+                  : '运行环境就绪后可检测',
+            ),
           ),
         const PopupMenuItem(value: 'remove', child: Text('删除')),
       ],
@@ -552,7 +564,9 @@ class _ExtensionsState extends State<_Extensions> {
             ]),
           if (!skill && data['ready'] != true)
             Text(
-              '可以先保存，运行环境就绪后再检测和调用。',
+              data['httpReady'] == true
+                  ? '网络服务可以检测。检测本地命令前，请在「运行环境」中点「检查并修复环境」。'
+                  : '可以先保存，运行环境就绪后再检测和调用。',
               style: Theme.of(context).textTheme.bodySmall,
               textAlign: TextAlign.center,
             ),

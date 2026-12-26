@@ -69,13 +69,17 @@ private fun RemoteHostConfig.selectedAuth() = when (auth) {
     RemoteAuthType.PRIVATE_KEY -> copy(password = "")
 }
 
-internal fun RemoteHostUiState.recovery(source: RemoteRecoverySource): RemoteRecoveryTarget? {
+internal fun RemoteHostUiState.recovery(
+    source: RemoteRecoverySource, forEdit: Boolean = false
+): RemoteRecoveryTarget? {
     if (busy || pendingFingerprint != null || cancellableAttemptId != null) return null
     val failed = source == RemoteRecoverySource.FAILED
     if (failed && (failure == null || attemptReceipt == null || attemptSucceeded)) return null
     val config = (if (failed) attemptConfig else saved) ?: return null
     val id = if (failed) attemptProfileId else sourceProfileId
-    if (config.validationError() != null) return null
+    // 仅允许重新填写未命名直连的登录信息。这份残缺记录不能用于重连、测试或领取命名连接。
+    val fixLogin = forEdit && !failed && id == null && config.canCorrectSshLogin()
+    if (!fixLogin && config.validationError() != null) return null
     // 过期的命名连接不能降级成无来源的手工配置，也不套用同名连接的新凭据。
     val profile = id?.let { key ->
         val previous = correctingProfile.takeIf { failed && !attemptTestOnly }
@@ -177,15 +181,17 @@ class RemoteHostController(
     }
 
     /** 旧页面和旧确认弹窗都不能领取新一次的失败。配置只从控制器读取。 */
-    internal fun recoveryTarget(expected: RemoteHostUiState, source: RemoteRecoverySource): RemoteRecoveryTarget? =
+    internal fun recoveryTarget(
+        expected: RemoteHostUiState, source: RemoteRecoverySource, forEdit: Boolean = false
+    ): RemoteRecoveryTarget? =
         synchronized(attemptLock) {
             if (expected !== mutableUi.value || !scope.isActive || editingProfiles || activeAttempt != null) null
-            else expected.recovery(source)
+            else expected.recovery(source, forEdit)
         }
 
     /** 只允许原连接或当前对话框自己的最近一次尝试继续。迟到的按钮不能覆盖同名电脑。 */
     internal fun computerCorrection(expected: RemoteHostUiState, source: RemoteRecoverySource): ComputerCorrection? {
-        val original = recoveryTarget(expected, source) ?: return null
+        val original = recoveryTarget(expected, source, forEdit = true) ?: return null
         return correctionFor(expected, original)
     }
 

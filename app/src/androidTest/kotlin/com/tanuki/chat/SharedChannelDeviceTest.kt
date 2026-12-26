@@ -452,9 +452,9 @@ class SharedChannelDeviceTest {
             override fun logout(token: String) = Unit
             override fun list(token: String): JSONObject =
                 JSONObject("""{"data":[{"id":"${a.model}"},{"id":"${b.model}"}]}""")
-            override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: java.io.OutputStream) {
+            override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: java.io.OutputStream) {
                 val n = attempts.incrementAndGet()
-                val request = JSONObject(String(data, Charsets.UTF_8))
+                val request = JSONObject(String(data.body, Charsets.UTF_8))
                 val messages = request.getJSONArray("messages").toString()
                 check(token == "fixture-deepseek" && token !in messages && a.question !in messages && rejected !in messages)
                 check(request.getBoolean("stream") && n in 1..2)
@@ -488,6 +488,7 @@ class SharedChannelDeviceTest {
             withTimeout(65_000) { pool.changes.first { !first.thread.running } }
             check(first.thread.live && first.thread.channelIssue.isEmpty() && attempts.get() == 1)
             check("DeepSeek" in first.thread.error && "403" in first.thread.error)
+            check(first.thread.frame()["errorAccounts"] == true && first.thread.frame()["errorBrowser"] != true)
             second.verify()
             first.thread.edit++
             first.thread.draft = rejected
@@ -505,6 +506,7 @@ class SharedChannelDeviceTest {
             }
             check("DeepSeek" in second.thread.error && "401" in second.thread.error)
             check(first.thread.error == refusal && first.thread.draft == rejected)
+            check(second.thread.frame()["errorAccounts"] == true && second.thread.frame()["errorBrowser"] != true)
             for (window in listOf(first, second)) {
                 val frame = window.thread.frame()
                 check(window.thread.live && window.thread.channel == window.route)

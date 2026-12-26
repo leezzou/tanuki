@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-1110-connection-registry.md",
-  "recordSha256": "7351d8ef8fe9e9df03a174564c7acbe237e2a663583560bb949d0d02672bc99c",
-  "sourceFingerprint": "0297fb9843ca625d54dbc8f8111b75675ac727ce154ae4e0c579eee08667e26b",
-  "evidenceFingerprint": "ef4e3c4955a30c8503ff3958e448d6a32c42851268454d9e4e8dd14778b5b921",
-  "fileCount": 1473
+  "record": "docs/handoffs/20261226-1215-chat-recovery.md",
+  "recordSha256": "9909848a4ac2892fdea2f32553fadaa20163c0542595920a2514f5ad8c6a8aa3",
+  "sourceFingerprint": "c0c52d5e28e4b1bf059dfbae82f0a60affadc6adccab8f1755280b27857c7e89",
+  "evidenceFingerprint": "737efbbf133c3003f86a5fe779b4557d21817e1c9cf3c7517cb4160e5dbe91cd",
+  "fileCount": 1483
 }

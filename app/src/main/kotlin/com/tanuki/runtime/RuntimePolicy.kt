@@ -45,7 +45,15 @@ internal fun recommendBackend(results: List<BackendProbe>, rootAllowed: Boolean)
 
 /** 维护请求需能区分租约冲突与安装或鉴权失败，不能按错误文字猜测。 */
 internal class RuntimeWriterConflict(val active: RuntimeWriter, val requested: RuntimeWriter) :
-    IllegalStateException("当前文件系统已有其他运行方式占用，请先停止")
+    IllegalStateException("当前文件系统已有其他运行方式占用，请先停止") {
+    // 只有同一逻辑后端明确借用普通装载器时，才能判定是安装、更新或登录与使用互斥。
+    private fun RuntimeWriter.maintains(guest: RuntimeWriter) =
+        id == guest.id && !supervisor.privileged && !compatibilityLoader.isNullOrBlank() &&
+            compatibilityLoader != id && guest.supervisor.privileged && guest.compatibilityLoader == null
+
+    val maintenanceBlockedByWork get() = requested.maintains(active)
+    val launchBlockedByMaintenance get() = active.maintains(requested)
+}
 
 /**
  * 从执行计划创建前占用到进程实际退出。Direct 内部的兼容进程仍归属同一运行方式。

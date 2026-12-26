@@ -8,6 +8,7 @@ import com.tanuki.runtime.RecoveryMode
 import com.tanuki.runtime.RemoteHostController
 import com.tanuki.runtime.RemotePhase
 import com.tanuki.runtime.ServiceState
+import com.tanuki.runtime.localLaunchNotice
 import com.tanuki.runtime.usingPhone
 import com.tanuki.web.DshApiException
 import com.tanuki.web.DshComposerProtocol
@@ -199,15 +200,13 @@ class ToolsBridge private constructor(
             "create" -> {
                 val tab = try { tabs.create(size("cols"), size("rows")) }
                 catch (e: CancellationException) { throw e }
-                catch (selection: com.tanuki.runtime.LaunchSelectionRequired) {
-                    throw LocalFailure(selection.notice)
-                }
-                catch (_: Exception) {
+                catch (error: Exception) {
                     if (ssh != null) {
                         if (!ssh.current()) throw SshTerminalUnavailable()
                         if (tabs.list().size >= 6) throw LocalFailure("最多打开 6 个 SSH 终端，请先关闭不用的标签。")
                         throw LocalFailure("无法打开 SSH 终端，请确认电脑允许交互式登录。")
                     }
+                    error.localLaunchNotice?.let { throw LocalFailure(it) }
                     if (tabs.list().size >= 6) throw LocalFailure("最多打开 6 个本机终端，请先关闭不用的标签。")
                     if (runtime.backends.stopped) throw LocalFailure("请在运行环境中先启动本机环境。")
                     throw LocalFailure("无法启动终端，请在运行环境中检查 Ubuntu 和 Python。")
