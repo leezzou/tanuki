@@ -65,9 +65,18 @@ function info(label,grant,hostId) {
     capabilities:['chat','resume','cancel','approval',...grant.permissions.filter(p => p !== 'chat')],
     inheritsExtensions:grant.trust, uptimeSeconds:Math.floor(process.uptime()), memoryBytes:process.memoryUsage().rss};
 }
+// 系统主机名可能含很长的域后缀。显示名缩短不影响设备 ID 和证书校验。
+function defaultLabel() {
+  try {
+    const host = os.hostname();
+    return name(host.length > 64 ? host.split('.')[0] : host);
+  } catch {
+    return '我的电脑';
+  }
+}
 async function startHost({
   root=storageRoot(), address='127.0.0.1', port=48428, dir, agents=['CODEX'], permissions=['chat'],
-  label=os.hostname(), allowExtensions=false, now=Date.now,
+  label=defaultLabel(), allowExtensions=false, now=Date.now,
   adapters=require('./adapters.cjs'), newSessions=require('./sessions.cjs').createSessions,
   newFiles, change=()=>{},
 }) {

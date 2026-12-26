@@ -55,16 +55,22 @@ function makeIdentity(root, target) {
     const write = (n,b) => fs.writeFileSync(path.join(dir,n),b,{mode:0o600,flag:'wx'});
     write('id',randomUUID());
     if (windows) {
-      // 使用系统 .NET 生成临时密钥，不导入系统证书库，也无需另装 OpenSSL。
-      const parts = ps('$k=[Security.Cryptography.RSA]::Create();$k.KeySize=2048;' +
+      // 由系统 CNG 在内存中生成本服务的密钥。只在专属目录落盘，不向标准输出或系统证书库写密钥。
+      // 直接生成 Node.js 能加载的 PEM，避开不同 Windows 版本的 PFX 默认算法差异。
+      ps('$k=[Security.Cryptography.RSACng]::new(2048);try{' +
         '$r=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=Douya Host",$k,'+
         '[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1);' +
         '$c=$r.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5),[DateTimeOffset]::UtcNow.AddYears(2));' +
-        '[Convert]::ToBase64String($c.RawData);[Convert]::ToBase64String($c.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx,""));' +
-        '$c.Dispose();$k.Dispose()').split(/\r?\n/);
-      check(parts.length === 2,'unavailable');
-      write('certificate',Buffer.from(parts[0],'base64'));
-      write('identity.pfx',Buffer.from(parts[1],'base64'));
+        'function Write-Pem($file,$label,[byte[]]$bytes){' +
+        '$p=[IO.Path]::Combine($env:DOUYA_ACL_PATH,$file);' +
+        '$s=[IO.File]::Open($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);' +
+        'try{$w=[IO.StreamWriter]::new($s,[Text.Encoding]::ASCII);' +
+        '$w.WriteLine("-----BEGIN $label-----");' +
+        '$w.WriteLine([Convert]::ToBase64String($bytes,[Base64FormattingOptions]::InsertLineBreaks));' +
+        '$w.WriteLine("-----END $label-----");$w.Flush()}finally{$s.Dispose()}};' +
+        'Write-Pem "certificate" "CERTIFICATE" $c.RawData;' +
+        'Write-Pem "identity.key" "PRIVATE KEY" ($k.Key.Export([Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob))' +
+        '}finally{if($c){$c.Dispose()};$k.Dispose()}',dir);
     } else {
       const openssl = ['/usr/bin/openssl','/usr/local/bin/openssl','/opt/homebrew/bin/openssl'].find(f => fs.existsSync(f));
       check(openssl, 'unsupported');
@@ -91,7 +97,8 @@ function identity(root) {
   const cert = read('certificate');
   const x = new X509Certificate(cert);
   check(isUuid(hostId) && Date.parse(x.validFrom) <= Date.now() && Date.parse(x.validTo) > Date.now(), 'stale');
-  const options = windows ? {pfx:read('identity.pfx'), passphrase:''} : {cert,key:read('identity.key')};
+  const legacy = windows && !fs.existsSync(path.join(dir,'identity.key'));
+  const options = legacy ? {pfx:read('identity.pfx'), passphrase:''} : {cert,key:read('identity.key')};
   options.minVersion = 'TLSv1.2';
   tls.createSecureContext(options);
   return {hostId, fingerprint:hash(x.raw), options};

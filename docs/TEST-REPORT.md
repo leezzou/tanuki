@@ -23,6 +23,8 @@
 
 ### 电脑端验收
 
+- [复核电脑服务](https://github.com/leezzou/tanuki/actions/runs/51971530684)定位到 macOS 的系统名称校验和 Windows TLS 环节。增加长域名配对、异常名称拒绝和重启后指纹一致回归。Mac 本机 Node.js 22.24.0 的服务测试从 3/4 恢复到 4/4。Windows 新建身份用系统 CNG 和 PEM，不使用系统证书库，原有 PFX 继续按原路径读取。首次 [Android 云端编译](https://github.com/leezzou/tanuki/actions/runs/51970297810) 报 Kotlin 编译器堆空间不足，已将 CI 上限从 1024 MiB 调整到 2304 MiB，保持设备侧内存参数和构建任务不变。
+
 - [首次托管检查](https://github.com/leezzou/tanuki/actions/runs/51970297798)中 Linux 通过，Windows 和 macOS 在服务测试阶段失败。已补齐 Windows 独立测试目录的启动文件，并添加受限诊断。Mac 本机 Node.js 22.24.0 以独立 HOME 和临时目录复测服务 3/3。托管检查结果以最终提交为准。
 
 - 复测记录。首次运行发布服务测试时把临时目录设在了工作树内，触发服务目录保护。改用工作区外的隔离目录后，发布服务 47 项、应用打包 34 项全部通过。文件导出异常测试的首次 JVM 运行未考虑协程栈恢复对同类型异常的复制，补充对直接原因和原异常实例的核对后全量重跑通过。电脑连接引导测试此前仍要求显示 WSL，已改为验证 Windows 原生助手指引并重新构建仪器，27 项连接测试与 5 项中继向导全部通过。另修正了测试驱动中 Android 仪器目标包标记的解析，核对完整执行器与包名后重新验证两台 HTTPS 电脑。以上调整只涉及测试和测试目录，未更改应用二进制。
@@ -32,7 +34,7 @@
 - [消息页](../flutter_ui/test/network_chat_test.dart)和[会话同步](../app/src/test/kotlin/com/tanuki/host/net/DesktopSyncTest.kt)覆盖查看旧页时拒绝发送和审批、长审批切换目标、已读水位及未发草稿。测试曾复现手机还在读旧页就能批准新操作，修正后需先回到最新。另测结束会话和归档使用独立标记。
 
 - [手机与服务端](../scripts/test-desktop-hosts.py) 在 5584 通过两台独立 HTTPS 电脑的配对、并行执行、审批、断线补读、设备记录重载与撤权检查。两个服务都在同一台 Mac 上，一个运行官方 Codex 和回环模型，另一个是合成助手。没有使用真实个人项目、登录或账单。
-- [电脑端](../host-service/test) 运行 Node 测试 93 项，含授权、会话恢复、工具、审批、目录隔离和文件传输。[手机通信](../app/src/test/kotlin/com/tanuki/host/net) 与 [Flutter 对话](../flutter_ui/test/network_chat_test.dart) 另测协议错误、跨设备选择与重复收件。打包用例分别为 47 和 34 项。
+- [电脑端](../host-service/test) 运行 Node 测试 94 项，含授权、会话恢复、工具、审批、目录隔离和文件传输。[手机通信](../app/src/test/kotlin/com/tanuki/host/net) 与 [Flutter 对话](../flutter_ui/test/network_chat_test.dart) 另测协议错误、跨设备选择与重复收件。打包用例分别为 47 和 34 项。
 - 在 macOS 的隔离目录运行官方 Codex 0.180.0、Claude Code 和 Pi，对接合成模型。本机预检中主机清单的 15 秒读取上限曾在并发负载下失败，现按清单调用单独设 35 秒，并复跑慢清单用例。ARM64 Linux 虚拟机准备阶段先后缺少证据目录和 Main.kt，补齐输入后重跑。
 - Windows 和 Linux 的官方 CLI 验收单独查看本提交 [Host platform 工作流](https://github.com/leezzou/tanuki/actions/workflows/host-platform.yml)，只以各系统上成功结束的任务为准。本报告生成时未据此计为通过。配对使用链接。断线在受控连接上模拟，未模拟物理主机断电或运营商切换。
 

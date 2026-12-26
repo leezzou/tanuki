@@ -7,11 +7,11 @@ if (major < 22 || major === 22 && minor < 13) {
   console.error('请先安装 Node.js 22.13 或更高版本。可从 https://nodejs.org 下载长期支持版。');
   process.exit(2);
 }
-const {networkInterfaces,hostname} = require('node:os');
+const {networkInterfaces} = require('node:os');
 const {resolve,isAbsolute} = require('node:path');
 const {createInterface} = require('node:readline/promises');
 const {stdin:input,stdout:output} = require('node:process');
-const {knownAgents,check,name} = require('./protocol.cjs');
+const {knownAgents,check} = require('./protocol.cjs');
 const {standardUser,storageRoot,privateDir,workspace} = require('./identity.cjs');
 const {startHost} = require('./service.cjs');
 const {discover} = require('./adapters.cjs');
@@ -116,7 +116,7 @@ async function configure(flags,ask) {
   const permissions = ['chat'];
   if (files === 'read' || files === 'write') permissions.push('files.read');
   if (files === 'write') permissions.push('files.write');
-  return {label:name(flags.name||hostname()),dir,agents:ids,address:address||'127.0.0.1',
+  return {label:flags.name,dir,agents:ids,address:address||'127.0.0.1',
     port:flags.port,permissions,allowExtensions};
 }
 

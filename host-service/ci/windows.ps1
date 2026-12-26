@@ -110,7 +110,8 @@ try {
         'package layout', 'CLI discovery', 'adapter tests', 'real Codex coverage',
         'session tests', 'host service tests', 'cleanup', 'native turns', 'native permissions',
         'native interrupt', 'native discovery', 'engine resume', 'npm timeout',
-        'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout')
+        'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout', 'service display name',
+        'Windows identity generation', 'TLS context', 'HTTPS peer verification')
     $code = $child.ExitCode
     if ($code -eq 0) {
         $status = 0
