@@ -85,6 +85,168 @@ class ComponentReinstallTest {
         } finally { cleanup(m, directory) }
     }
 
+    /** 仅合成清单和回执。拒绝后不能修改 apt 策略、旧快照、失败记录和上次健康结果。 */
+    @Test fun refusedMaintenanceDoesNotStartTransactions(): Unit = runBlocking(Dispatchers.IO) {
+        val host = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(host.cacheDir.toPath(), "maintenance-").toFile()
+        val fixture = FixtureContext(host, directory)
+        val m = RuntimeManager(fixture)
+        try {
+            check(m.awaitInitialized())
+            val paths = m.paths
+            val policy = File(paths.root, "etc/apt/apt.conf.d/90tanuki-minimal")
+            marker(policy, "原配置")
+            marker(File(paths.root, ".base-verified"), RuntimeManager.UBUNTU + " " + RuntimeManager.UBUNTU_SHA)
+            marker(File(paths.node, ".component-version"), RuntimeManager.NODE)
+            marker(File(paths.node, "bin/node"), "fixture")
+            val npm = File(paths.node, "lib/node_modules/npm/bin/npm-cli.js")
+            marker(npm, "fixture")
+            check(npm.setExecutable(true, true))
+            android.system.Os.symlink("../lib/node_modules/npm/bin/npm-cli.js", File(paths.node, "bin/npm").path)
+            m.components.refresh(false)
+            check(m.components.baseReady() && !m.backends.rootAccess.allowed)
+            // 两个可切换的合成程序清单都不声明 Node 范围。没有客体命令可代替显式准入。
+            for (version in listOf("1.0.0", "2.0.0")) {
+                val engine = File(paths.engines, version)
+                marker(File(engine, "node_modules/@deepseek-ai/dsh/lib/bin.js"), "fixture")
+                val lock = File(engine, "package-lock.json")
+                marker(lock, "{}")
+                marker(File(engine, ".installed"), Downloader.hash(lock))
+                check(DshVersions.isLockVerified(paths.engines, version))
+            }
+            paths.atomic("installed.json", JSONObject().put("ready", true).put("dsh", "1.0.0")
+                .put("ubuntu", RuntimeManager.UBUNTU).put("node", RuntimeManager.NODE).toString())
+            m.components.refresh(false)
+            // 按合成文件身份恢复旧回执，不调用任何客体探针。
+            val receipt = checkNotNull(baseFingerprint(paths.root, paths.node,
+                File(paths.root, ".base-verified").readText(), RuntimeManager.NODE,
+                AgentSetupRequest.bridgeProbe(fixture), RuntimeRequirements.PROFILE))
+            paths.atomic("base-verification", receipt)
+            m.publishRequiredTools(emptyList())
+            m.components.verification.restore(m.requiredTools.value.passed)
+            check(m.components.verification.status.value == BaseStatus.VERIFIED)
+            val beforeTools = m.requiredTools.value
+            val beforeStatus = m.components.verification.status.value
+            val beforeMetadata = paths.read("installed.json")
+            marker(File(paths.home, "marker"), "已有快照")
+            val previousSnapshot = com.tanuki.storage.DataSnapshots.create(paths)
+            val preserved = File(previousSnapshot, "userdata/home/marker")
+            val snapshots = paths.backups.list()!!.sorted()
+            val prefs = fixture.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            for (stopped in listOf(true, false)) {
+                check(prefs.edit().putBoolean("stopped", stopped).commit())
+                EngineLaunchPreferences.store(fixture, if (stopped) "PROOT" else RootLaunch.COMPAT, automatic = false)
+                check(stopped || m.backends.picker().fallback)
+                val selection = EngineLaunchPreferences.snapshot(fixture)
+                suspend fun checkDenied(action: () -> Unit) {
+                    m.state.value = m.state.value.copy(environment = EnvironmentState.READY,
+                        health = HealthState.HEALTHY, stage = "", error = "")
+                    val previous = m.state.value
+                    action()
+                    withTimeout(10_000) { while (m.hasActiveOperation) delay(10) }
+                    assertTrue(m.state.value.stage, m.state.value.stage.contains(if (stopped) "启动环境" else "运行方式"))
+                    assertNull(paths.read("transaction"))
+                    assertNull(paths.read("component-transaction"))
+                    assertNull(paths.read("update-transaction"))
+                    assertEquals(beforeMetadata, paths.read("installed.json"))
+                    assertEquals(snapshots, paths.backups.list()!!.sorted())
+                    assertEquals(previousSnapshot.name, paths.read("last-snapshot"))
+                    assertEquals("已有快照", preserved.readText())
+                    assertEquals(receipt, paths.read("base-verification"))
+                    assertEquals(beforeTools, m.requiredTools.value)
+                    assertEquals(beforeStatus, m.components.verification.status.value)
+                    assertEquals("原配置", policy.readText())
+                    assertEquals(previous.environment, m.state.value.environment)
+                    assertEquals(previous.health, m.state.value.health)
+                    assertEquals(previous.networkDiagnostic, m.state.value.networkDiagnostic)
+                    assertEquals(previous.failureRevision, m.state.value.failureRevision)
+                    assertEquals(previous.failedOperation, m.state.value.failedOperation)
+                    assertEquals(selection, EngineLaunchPreferences.snapshot(fixture))
+                    assertEquals(stopped, m.backends.stopped)
+                    assertFalse(m.hasLiveChild)
+                }
+                checkDenied(m::installRequiredTools)
+                checkDenied(m::healthCheck)
+                checkDenied { m.switchDsh("2.0.0") }
+            }
+            // 恢复明确有效的选择，原切换仍应成功，并保留上一份快照。
+            EngineLaunchPreferences.store(fixture, "PROOT", automatic = false)
+            check(!m.backends.stopped && m.backends.picker().manualActive)
+            m.switchDsh("2.0.0")
+            withTimeout(10_000) { while (m.hasActiveOperation) delay(10) }
+            assertEquals("", m.state.value.error)
+            assertEquals("2.0.0", paths.metadata().getString("dsh"))
+            assertNotEquals(previousSnapshot.name, paths.read("last-snapshot"))
+            assertEquals("已有快照", preserved.readText())
+            assertFalse(m.hasLiveChild)
+        } finally { cleanup(m, directory) }
+    }
+
+    /** 合成组件、独立路径。拒绝时不换版本、不写日志，停机后仅执行已确认的卸载。 */
+    @Test fun componentActionChecksCurrentBackendUnderLock(): Unit = runBlocking(Dispatchers.IO) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "component-host-").toFile()
+        val fixture = FixtureContext(context, directory)
+        val m = RuntimeManager(fixture)
+        try {
+            check(m.awaitInitialized())
+            val paths = m.paths
+            marker(File(paths.root, ".base-verified"), RuntimeManager.UBUNTU + " " + RuntimeManager.UBUNTU_SHA)
+            marker(File(paths.node, ".component-version"), RuntimeManager.NODE)
+            val node = File(paths.node, "bin/node")
+            marker(node, "fixture")
+            val sentinel = File(paths.workspaces, "keep.txt")
+            marker(sentinel, "project")
+            EngineLaunchPreferences.select(fixture, EngineLaunchMode.PROOT)
+            val prefs = fixture.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            check(prefs.edit().putBoolean("stopped", true).commit())
+            m.components.refresh()
+            val backend = m.backends.current
+            assertEquals("PROOT", backend.id)
+            assertTrue(backend.maintenance.canRunNode())
+            assertFalse(backend.maintenance.baseReady())
+            assertTrue(backend.maintenance.npmMissing)
+            assertFalse(m.components.state.value.dshInstalled)
+            val choice = EngineLaunchPreferences.snapshot(fixture)
+            val remove = requireNotNull(ComponentChange.parse("NODE_UNINSTALL")).bind(backend, m.components.state.value)
+            val original = m.state.value
+            suspend fun rejected(request: ComponentChange) {
+                m.changeComponent(request)
+                withTimeout(10_000) { while (m.hasActiveOperation) delay(20) }
+                assertTrue(m.state.value.stage.startsWith("组件操作未开始"))
+                assertEquals(original.failedOperation, m.state.value.failedOperation)
+                assertEquals("fixture", node.readText())
+                assertNull(paths.read("component-versions.json"))
+                assertNull(paths.read("transaction"))
+                assertFalse(m.components.journalPending())
+                assertTrue(m.backends.stopped)
+                assertFalse(m.backends.rootAccess.allowed)
+                assertFalse(m.hasLiveChild)
+                m.state.value = original
+            }
+            rejected(remove.copy(backendId = "OTHER"))
+            rejected(ComponentChange(RuntimeComponent.NODE, ComponentOperation.REINSTALL, "26.13.0", "OTHER"))
+            rejected(ComponentChange(RuntimeComponent.NODE, ComponentOperation.INSTALL, "invalid", backend.id))
+            m.state.value = original.copy(update = UpdateState.RECOVERY_REQUIRED)
+            rejected(remove)
+            m.registerBusySignal { true }
+            rejected(remove)
+            m.registerBusySignal { false }
+            m.changeComponent(remove)
+            awaitIdle(m)
+            assertFalse(node.exists())
+            assertFalse(backend.maintenance.canRunNode())
+            assertFalse(m.components.state.value.nodeInstalled)
+            assertTrue(m.components.state.value.ubuntuInstalled)
+            assertEquals("project", sentinel.readText())
+            assertEquals(choice, EngineLaunchPreferences.snapshot(fixture))
+            assertTrue(m.backends.stopped)
+            assertFalse(m.hasLiveChild)
+            assertFalse(m.components.journalPending())
+            assertNull(paths.read("transaction"))
+        } finally { cleanup(m, directory) }
+    }
+
     /** 从旧 DSH 记录冷启动。用临时组件标记核对列表和拒绝路径，不执行客体。 */
     @Test fun restoredDshSafetyKeepsHttpProbeIndependentOfNpm(): Unit = runBlocking(Dispatchers.IO) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

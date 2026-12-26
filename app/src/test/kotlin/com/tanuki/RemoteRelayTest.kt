@@ -221,7 +221,8 @@ class RemoteRelayTest {
     }
 
     @Test
-    fun relayClientJoinsAndBridgesBytesWithoutSwallowingEarlyData() {
+    fun relayClientBridgesToSshIpv4LoopbackWithoutSwallowingEarlyData() {
+        // 固定夹具使用的地址。JVM 首选 IPv6 时仍须从 SSH 实际拨号的 IPv4 地址接通中继桥。
         val banner = "SSH-2.0-synthetic\r\n".toByteArray()
         val relay = EchoRelayServer(vectors.getString("token"), banner = banner)
         servers += relay
@@ -397,7 +398,7 @@ class RemoteRelayTest {
 
     @Test
     fun bridgeCloseDoesNotWaitForBlockedTlsWrite() {
-        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val fake = BlockingWriteSocket()
         val pipeIn = PipedInputStream()
         val pipeOut = PipedOutputStream(pipeIn)
@@ -532,7 +533,7 @@ class RemoteRelayTest {
         private val streamId: Int = 7,
         private val banner: ByteArray? = null
     ) : AutoCloseable {
-        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val connector = RelaySocketConnector { _, _ -> Socket("127.0.0.1", server.localPort) }
         private val thread = Thread({ serve() }, "fake-relay").apply {
             isDaemon = true

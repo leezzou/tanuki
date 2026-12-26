@@ -1,5 +1,8 @@
 package com.tanuki.runtime
 
+import com.tanuki.storage.SnapshotFormat
+import java.io.File
+
 internal const val START_REQUEST_GENERATION = "runtime-start-generation"
 
 /** 安全模式和试用状态属于本机 DSH。安装、停用、损坏或残留的 DSH 版本不代表服务仍在使用环境。
@@ -43,3 +46,40 @@ internal fun Snapshot.afterMaintenance(
     return copy(environment = if (installed.npmMissing) EnvironmentState.REPAIR else EnvironmentState.READY,
         ubuntu = installed.ubuntuVersion, node = installed.nodeVersion)
 }
+
+internal const val DSH_ENVIRONMENT_STOPPED = "运行环境已停止，请先在「设置 → 运行环境」启动"
+
+/** 用户已停机时没有发生启动尝试。只有取得环境锁并再次确认后，才能提交恢复模式或重置计数。 */
+internal enum class DshStartKind {
+    MANUAL, AUTOMATIC, TRIAL, SAFE;
+
+    fun prepare(
+        policy: RuntimeFailurePolicy, previous: RuntimeRecoveryState, stopped: Boolean, nowMillis: Long
+    ): RuntimeRecoveryState? {
+        if (stopped) return null
+        return when (this) {
+            MANUAL -> policy.prepareManualStart(previous, nowMillis)
+            AUTOMATIC -> policy.prepareAutomaticStart(previous, nowMillis)
+            TRIAL -> policy.toProbation(previous, nowMillis)
+            SAFE -> policy.toSafeByUser(previous, nowMillis)
+        }
+    }
+}
+
+/** 先确认两个原子文件均已提交，再发布就绪。写入失败时不允许消费中断更新的切换记录。 */
+internal fun commitDshReady(paths: Paths, trace: StartupTrace, publish: () -> Unit) {
+    paths.atomic("last-error", "")
+    val cleared = File(paths.state, "last-error")
+    check(SnapshotFormat.regular(cleared) && cleared.length() == 0L &&
+        SnapshotFormat.absent(File(paths.state, "last-error.new")) &&
+        SnapshotFormat.absent(File(paths.state, "last-error.bak"))) { "未能提交服务启动记录" }
+    paths.atomic("service", "running")
+    check(SnapshotFormat.stateText(paths.state, "service") == "running") { "未能提交服务启动记录" }
+    trace.finish(StartupOutcome.READY)
+    publish()
+}
+
+/** 进程已响应 HTTP 不等于本次切换检查已完成。只接受本次启动的最终就绪回执。 */
+internal fun Snapshot.verifiesDshSwitch(attempt: Long): Boolean =
+    update in setOf(UpdateState.SWITCHING, UpdateState.TESTING) && service == ServiceState.RUNNING &&
+        webHealthy && startup?.attemptId == attempt && startup.outcome == StartupOutcome.READY

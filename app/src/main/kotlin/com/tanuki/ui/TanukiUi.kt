@@ -117,7 +117,8 @@ data class TanukiUiModel(
     val deviceCondition: DeviceConditionState = DeviceConditionState(),
     val earlyStart: Boolean = true,
     /** 首次启动引导；为空表示从未打开过，不显示提示条。 */
-    val onboarding: com.tanuki.onboarding.OnboardingPresentation? = null)
+    val onboarding: com.tanuki.onboarding.OnboardingPresentation? = null,
+    val componentControls: ComponentControls = ComponentControls.UBUNTU_NODE)
 
 data class TanukiUiCallbacks(
     val command: (String) -> Unit,
@@ -141,6 +142,7 @@ data class TanukiUiCallbacks(
     val cacheDsh: (Release) -> Unit = { },
     val loadInstalledDsh: suspend () -> InstalledDshInventory = { InstalledDshInventory() },
     val switchInstalledDsh: (String) -> Unit = { },
+    val maintenanceHints: () -> MaintenanceHints = { MaintenanceHints() },
     val uninstallInstalledDsh: (String) -> Unit = { },
     val setFullscreen: (Boolean) -> Unit = { },
     val selectVersion:(RuntimeComponent,String)->Unit={_,_->},
@@ -190,7 +192,9 @@ data class TanukiUiCallbacks(
     val onboardingDismissBanner: () -> Unit = {},
     val computerVerified: () -> Unit = {},
     val forgetChangedHostKey: suspend (HostKeyReview) -> Boolean = { false },
-    val backgroundProbeHint: () -> String? = { null }
+    val backgroundProbeHint: () -> String? = { null },
+    val environmentStopped: () -> Boolean = { false },
+    val normalModeHint: () -> String? = { null }
 )
 
 internal val Snapshot.tanukiBusy: Boolean get() = operationActive
@@ -548,6 +552,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         ?: model.versions.firstOrNull { it.version == RuntimeManager.DSH }
         ?: model.versions.firstOrNull { it.version == s.candidate } ?: model.versions.firstOrNull()
     val actionsEnabled = s.tanukiIdle && !s.update.protectsData
+    val controls = model.componentControls
     val activeFailure = s.displayFailure()
     val ubuntuFailure = activeFailure?.takeIf { it.componentId == "ubuntu" }
     val nodeFailure = activeFailure?.takeIf { it.componentId == "node" }
@@ -568,13 +573,16 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         color=if(guided)Color.Transparent else MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
     Column {
-    if(guideStep==null || guideStep==0)RuntimeComponentCard(
+    if (guided && ((guideStep == 0 && controls.ubuntu.isEmpty()) || (guideStep == 1 && controls.node.isEmpty()))) {
+        Text("当前运行方式不提供此组件的单独维护，请返回准备页面检查基础环境。")
+    }
+    if ((guideStep == null || guideStep == 0) && controls.ubuntu.isNotEmpty()) RuntimeComponentCard(
         model = RuntimeComponentCardModel(
             id = "ubuntu", title = "Ubuntu Base", version = if(comps.ubuntuInstalled)comps.ubuntuVersion else "未安装",
             installed = comps.ubuntuInstalled, sources = listOf(automatic)+model.ubuntuSources.map { ComponentSourceOption(it.id, it.title, it.detail) },
             selectedSource = if(comps.ubuntuAutomatic)"auto" else comps.ubuntuSource, actionsEnabled = actionsEnabled, canInstall = true,
             dependencyHint = "官方 ARM64 精简基础镜像，不含桌面；Node、DSH、项目和配置独立保留",
-            progress = ubuntuProgress,
+            progress = ubuntuProgress, operations = controls.ubuntu,
             versions=RuntimeCatalog.ubuntu.map { ComponentVersionOption(it.version,"Ubuntu Base ${it.version} LTS","ARM64 · ${it.size/(1024*1024)} MB · 精简基础镜像") },
             selectedVersion=comps.selectedUbuntuVersion,guided=guided,failure=ubuntuFailure),
         onSource = { id -> c.selectSource(RuntimeComponent.UBUNTU, id) },
@@ -591,14 +599,15 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             model.ubuntuSpeed,actionsEnabled,!s.tanukiBusy && !model.nodeSpeed.running,
             {c.testSources(RuntimeComponent.UBUNTU)},{c.cancelSourceTests(RuntimeComponent.UBUNTU)},{c.selectSource(RuntimeComponent.UBUNTU,it)},automatic=comps.ubuntuAutomatic,
             probeKey=comps.selectedUbuntuVersion,onPrepare={c.prepareSources(RuntimeComponent.UBUNTU)}) })
-    if(!guided)HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
-    if(guideStep==null || guideStep==1)RuntimeComponentCard(
+    if (!guided && controls.ubuntu.isNotEmpty() && controls.node.isNotEmpty())
+        HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
+    if ((guideStep == null || guideStep == 1) && controls.node.isNotEmpty()) RuntimeComponentCard(
         model = RuntimeComponentCardModel(
             id = "node", title = "Node.js", version = if(comps.nodeInstalled)comps.nodeVersion else "未安装",
             installed = comps.nodeInstalled, sources = listOf(automatic)+model.nodeSources.map { ComponentSourceOption(it.id, it.title, it.detail) },
-            selectedSource = if(comps.nodeAutomatic)"auto" else comps.nodeSource, actionsEnabled = actionsEnabled, canInstall = comps.ubuntuInstalled,
-            dependencyHint = if (!comps.ubuntuInstalled) "请先安装 Ubuntu 才能安装 Node；已安装 Node 可独立卸载" else "",
-            progress = nodeProgress,
+            selectedSource = if(comps.nodeAutomatic)"auto" else comps.nodeSource, actionsEnabled = actionsEnabled, canInstall = !controls.nodeRequiresUbuntu || comps.ubuntuInstalled,
+            dependencyHint = if (controls.nodeRequiresUbuntu && !comps.ubuntuInstalled) "请先安装 Ubuntu 才能安装 Node；已安装 Node 可独立卸载" else "",
+            progress = nodeProgress, operations = controls.node,
             versions=RuntimeCatalog.node.map { ComponentVersionOption(it.version,"v${it.version}${if(it.lts) " · LTS" else " · 非 LTS"}","ARM64 · ${it.size/(1024*1024)} MB") },
             selectedVersion=comps.selectedNodeVersion,guided=guided,failure=nodeFailure,
             incomplete = comps.incompleteNode,
@@ -619,7 +628,8 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             {c.testSources(RuntimeComponent.NODE)},{c.cancelSourceTests(RuntimeComponent.NODE)},{c.selectSource(RuntimeComponent.NODE,it)},automatic=comps.nodeAutomatic,
             probeKey=comps.selectedNodeVersion,onPrepare={c.prepareSources(RuntimeComponent.NODE)}) })
 
-    if(!guided)HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
+    if (!guided && (controls.ubuntu.isNotEmpty() || controls.node.isNotEmpty()))
+        HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outlineVariant)
     val dshSummary = buildString {
         append(when {
             comps.dshInstalled -> s.dsh
@@ -688,7 +698,9 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             if(s.candidate.isNotBlank())Fact("官方候选",s.candidate)
             Caption("选择官方发布后确认安装；切换数据版本前会执行检查并保留匹配快照。")
             if(s.update==UpdateState.RECOVERY_REQUIRED) {
-                ActionRow("检查并保留当前版本","不自动回滚项目",enabled=s.tanukiIdle) { c.command("RESUME_UPDATE") }
+                val stopped = c.environmentStopped()
+                ActionRow("检查并保留当前版本", if (stopped) DSH_ENVIRONMENT_STOPPED else "不自动回滚项目",
+                    enabled = s.tanukiIdle && !stopped) { c.command("RESUME_UPDATE") }
             }
             ActionRow("恢复匹配快照","恢复程序、配置和会话；项目不回滚",enabled=s.tanukiIdle) { c.command("RESTORE") }
         }
@@ -753,6 +765,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         inventoryKey = comps.installedDshVersions,
         load = c.loadInstalledDsh,
         onSwitch = c.switchInstalledDsh,
+        switchHint = c.maintenanceHints().switchDsh,
         onUninstall = c.uninstallInstalledDsh,
         onDismiss = { showInstalledDsh = false })
     if(!guided)TanukiCard {
@@ -776,8 +789,12 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             Fact("最近失败", FailureCatalog.fromRuntimeFailure(it, s.recovery, s.error, s.recovery.lastFailureAtMillis).reason)
         }
         Caption("模型上下文会发送至你选择的 API 服务商。工具执行在 DSH 中逐次确认；停止后的任务不会自动重放。")
-        ActionRow("重启 DSH", "可能中断当前任务", enabled = s.dsh.matches(DshVersions.VERSION) && s.environment == EnvironmentState.READY && !s.tanukiBusy && s.update != UpdateState.RECOVERY_REQUIRED) { c.command("RESTART") }
-        ActionRow("固定健康检查", enabled = s.tanukiIdle && s.environment == EnvironmentState.READY) { c.command("HEALTH") }
+        val stopped = c.environmentStopped()
+        ActionRow("重启 DSH", if (stopped) DSH_ENVIRONMENT_STOPPED else "可能中断当前任务",
+            enabled = !stopped && s.dsh.matches(DshVersions.VERSION) && s.environment == EnvironmentState.READY && !s.tanukiBusy && s.update != UpdateState.RECOVERY_REQUIRED) { c.command("RESTART") }
+        val healthHint = c.maintenanceHints().health
+        ActionRow("固定健康检查", healthHint, enabled = healthHint == null && s.tanukiIdle &&
+            s.environment == EnvironmentState.READY) { c.command("HEALTH") }
         val probeHint = c.backgroundProbeHint()
         ActionRow("一分钟后台自检", probeHint ?: "用当前运行方式计时并写入临时文件 60 次，不调用模型 API",
             enabled = probeHint == null && !s.tanukiBusy && s.environment == EnvironmentState.READY) { c.command("BACKGROUND") }

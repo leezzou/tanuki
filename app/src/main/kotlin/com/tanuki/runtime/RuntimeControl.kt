@@ -96,7 +96,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val allowed = { bootAllowed(generation) }
         performBootCheck(allowed, runtime::awaitInitialized, inspect = {
             when {
-                !runtime.components.baseReady() -> BootResult(BootStatus.NOT_READY)
+                !owner.current.maintenance.baseReady() -> BootResult(BootStatus.NOT_READY)
                 runtime.busyForSwitch() || runtime.hasLiveChild || runtime.mutation.isLocked ||
                     runtime.fileTransfers.state.value.isNotEmpty() -> BootResult(BootStatus.BUSY)
                 else -> owner.inspectAtBoot(allowed)
@@ -125,11 +125,6 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         runtime.hasLiveChild || runtime.busyForSwitch() || runtime.mutation.isLocked,
     )
 
-    private fun repairable(ready: Boolean) = canRepairBase(
-        runtime.components.state.value, ready, owner.changes.recoveryPending,
-        runtime.state.value.update == UpdateState.RECOVERY_REQUIRED,
-    )
-
     suspend fun handle(
         action: String, value: String?, enabled: Boolean?, activeRequest: () -> Boolean = { false },
     ): Map<String,Any?> = withContext(Dispatchers.IO) {
@@ -151,7 +146,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 "repair" -> {
                     if (runtime.state.value.update == UpdateState.RECOVERY_REQUIRED)
                         return@withContext mapOf("error" to "请先在运行状态与恢复中完成数据恢复。")
-                    check(repairable(runtime.components.baseReady()))
+                    check(current.maintenance.canRepair(current.maintenance.baseReady()))
                     check(!runtime.hasLiveChild && !runtime.busyForSwitch() && runtime.fileTransfers.state.value.isEmpty())
                     service("RUNTIME_REPAIR")
                 }
@@ -171,7 +166,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             val blocker = blocker(runtime.terminals.list().count { it["state"] == "running" })
             val mapping = if (action == "mount") owner.projectStatus(current) else emptyMap()
             return@withContext mapping + runtimeActionFailure(action, failure, blocker, owner.stopped,
-                owner.rootAccess.status, runtime.components::baseReady)
+                owner.rootAccess.status, current.maintenance::baseReady)
         }
         // 从停止或手动选择失效恢复时，页面仍在前台也应有一次离线复核机会。
         if (rootReview != null || action == "inspect") {
@@ -213,9 +208,9 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             probe.runtimeOption(backend.title, backend.description)
         }
         val caps = selected.getCapabilities()
-        val ready = runtime.components.baseReady()
+        val ready = selected.maintenance.baseReady()
         stats + mapping + mapOf(
-            "ready" to ready, "repairable" to repairable(ready), "npmMissing" to runtime.components.state.value.npmMissing, "active" to decision.active,
+            "ready" to ready, "repairable" to selected.maintenance.canRepair(ready), "npmMissing" to selected.maintenance.npmMissing, "active" to decision.active,
             "title" to (if (decision.active != null) selected.title else "无可用方式"),
             "engines" to options, "recommended" to decision.recommended,
             "verified" to decision.activeVerified,

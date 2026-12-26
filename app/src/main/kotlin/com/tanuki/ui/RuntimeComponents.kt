@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tanuki.runtime.AppFailure
+import com.tanuki.runtime.ComponentOperation
 import com.tanuki.runtime.EnvironmentState
 import com.tanuki.runtime.FailureActionKind
 import com.tanuki.runtime.UpdateState
@@ -82,7 +83,8 @@ data class RuntimeComponentCardModel(
     val guided: Boolean = false,
     /** 与当前组件匹配的统一错误；为空表示最近一次失败不属于这里。 */
     val failure: AppFailure? = null,
-    val incomplete: Boolean = false
+    val incomplete: Boolean = false,
+    val operations: Set<ComponentOperation> = ComponentOperation.entries.toSet()
 )
 
 @Composable
@@ -215,7 +217,8 @@ fun RuntimeComponentCard(
                     )
                 }
 
-                if (model.progress == null) {
+                val install = if (model.installed || model.incomplete) ComponentOperation.REINSTALL else ComponentOperation.INSTALL
+                if (model.progress == null && install in model.operations) {
                     val versionSelectorEnabled = model.actionsEnabled
                     if (model.versions.isNotEmpty()) {
                         VersionSelector(
@@ -258,7 +261,7 @@ fun RuntimeComponentCard(
                         if (model.guided && selectionMatchesInstalled) {
                             Text("已安装 $componentTitle ${model.version}",style=MaterialTheme.typography.bodyMedium,
                                 color=cs.onSurfaceVariant)
-                        } else Button(
+                        } else if (install in model.operations) Button(
                             onClick = onReinstall,
                             enabled = canAct,
                             shape = MaterialTheme.shapes.large,
@@ -266,7 +269,7 @@ fun RuntimeComponentCard(
                                 .fillMaxWidth()
                                 .heightIn(min = 56.dp)
                         ) { Text(reinstallLabel) }
-                        if (!model.guided) TextButton(
+                        if (!model.guided && ComponentOperation.UNINSTALL in model.operations) TextButton(
                             onClick = onUninstall,
                             enabled = model.actionsEnabled,
                             modifier = Modifier
@@ -276,7 +279,7 @@ fun RuntimeComponentCard(
                                 contentColor = MaterialTheme.colorScheme.error
                             )
                         ) { Text("卸载") }
-                    } else {
+                    } else if (install in model.operations) {
                         Button(
                             onClick = if (model.incomplete) onReinstall else onInstall,
                             enabled = canAct,

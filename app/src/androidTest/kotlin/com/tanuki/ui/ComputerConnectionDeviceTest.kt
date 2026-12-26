@@ -649,6 +649,105 @@ class ComputerConnectionDeviceTest {
         }
     }
 
+    @Test fun acrossNetworksFromFirstVisitCanPasteWithoutScanningOrTransmitting() {
+        val fixture = choices()
+        choose("电脑怎么准备？")
+        choose("不在同一网络")
+        compose.onNodeWithText("电脑终端和助手").assertExists()
+        compose.onNodeWithText("DSH Remote 对话").assertExists()
+        compose.onNodeWithText("去填写地址").assertDoesNotExist()
+        compose.onNodeWithText("从图片识别").assertDoesNotExist()
+        choose("粘贴配对链接")
+        val input = compose.onNodeWithText("SSH 地址或电脑配对链接")
+        input.performScrollTo().assertIsDisplayed()
+        assertTrue(input.fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        compose.onNodeWithText("从图片识别").assertExists()
+        compose.onNodeWithText("打开相机扫码").assertDoesNotExist()
+        compose.onNodeWithText("二维码在哪？").assertDoesNotExist()
+        compose.onNodeWithText("改用扫码").assertHasClickAction()
+        compose.runOnIdle {
+            assertEquals(0, fixture.launches)
+            assertNull(fixture.address)
+        }
+    }
+
+    @Test fun acrossNetworksChatUsesScannerOnlyAfterExplicitTap() {
+        val fixture = choices()
+        choose("电脑怎么准备？")
+        choose("不在同一网络")
+        compose.onNodeWithText("DSH Remote 对话").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("从图片识别").assertDoesNotExist()
+        choose("扫描配对码")
+        compose.onNodeWithText("从图片识别").assertExists()
+        choose("二维码在哪？")
+        choose("不在同一网络")
+        val oldPaste = checkNotNull(compose.onNodeWithText("粘贴配对链接")
+            .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        choose("返回扫码")
+        choose("二维码在哪？")
+        compose.runOnIdle { oldPaste.invoke() }
+        compose.onNodeWithText("SSH 地址或电脑配对链接").assertDoesNotExist()
+        choose("不在同一网络")
+        choose("粘贴配对链接")
+        compose.onNodeWithText("SSH 地址或电脑配对链接").assertExists()
+        compose.onNodeWithText("从图片识别").assertExists()
+        compose.onNodeWithText("打开相机扫码").assertDoesNotExist()
+        compose.onNodeWithText("二维码在哪？").assertDoesNotExist()
+        compose.onNodeWithText("改用扫码").assertHasClickAction()
+        compose.runOnIdle {
+            assertEquals(0, fixture.launches)
+            assertNull(fixture.address)
+        }
+    }
+
+    @Test fun timedOutProbeOpensBothNetworkOptionsAndNeverSubmitsDraft() {
+        val seen = AtomicInteger()
+        val form = checkForm(ComputerHandshake { _, _ ->
+            seen.incrementAndGet()
+            throw java.net.SocketTimeoutException("synthetic-timeout")
+        }, compact = true)
+        compose.onNodeWithText("电脑地址").performTextReplacement("fixture@192.0.2.10")
+        choose("检查连接")
+        waitForCheck(ComputerCheckResult.TIMEOUT)
+        choose("跨网络怎么连？")
+        compose.onNodeWithText("电脑终端和助手").assertExists()
+        // 不能断定超时一定是跨网，用户也能回到同一局域网的准备步骤。
+        choose("Linux")
+        compose.onNodeWithText("电脑终端和助手").assertDoesNotExist()
+        choose("去填写地址")
+        assertEquals("fixture@192.0.2.10", compose.onNodeWithText("电脑地址")
+            .fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+        assertEquals(1, seen.get())
+        assertTrue(form.submitted.isEmpty())
+    }
+
+    @Test fun switchingFromAddressHelpToLinkNeverCopiesLoginOrReturnsOldDraft() {
+        val fixture = choices()
+        choose("输入电脑地址")
+        val secret = SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction()
+        compose.onNodeWithText("电脑地址").performTextReplacement("fixture@example.invalid")
+        compose.onNode(secret).performScrollTo().performTextReplacement("fixture-login-only")
+        choose("地址和用户名在哪？")
+        choose("不在同一网络")
+        val oldPaste = checkNotNull(compose.onNodeWithText("粘贴配对链接")
+            .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        choose("Linux")
+        compose.runOnIdle { oldPaste.invoke() }
+        compose.onNodeWithText("SSH 地址或电脑配对链接").assertDoesNotExist()
+        choose("不在同一网络")
+        compose.runOnIdle { oldPaste.invoke() }
+        compose.onNodeWithText("SSH 地址或电脑配对链接").assertDoesNotExist()
+        choose("粘贴配对链接")
+        val input = compose.onNodeWithText("SSH 地址或电脑配对链接")
+        assertTrue(input.fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        choose("取消")
+        choose("输入电脑地址")
+        assertTrue(compose.onNode(secret).fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        assertTrue(compose.onNodeWithText("电脑地址")
+            .fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        compose.runOnIdle { assertEquals(0, fixture.launches) }
+    }
+
     @Test fun preparingComputerCanShowQrInstructionsBeforeOpeningScanner() {
         val fixture = choices()
         choose("电脑怎么准备？")

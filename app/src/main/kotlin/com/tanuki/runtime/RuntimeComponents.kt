@@ -201,12 +201,14 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     private val epochs=RuntimeComponent.entries.associateWith { AtomicLong() }
     private fun versionPreferences()=runCatching { JSONObject(paths.read("component-versions.json") ?: "{}") }.getOrDefault(JSONObject())
     fun selected(component:RuntimeComponent):RuntimeArtifact = RuntimeCatalog.find(component,versionPreferences().optString(component.name)) ?: RuntimeCatalog.entries(component).first()
-    private val versionSelection = RuntimeVersionSelection(::selected, { component, version ->
-        paths.atomic("component-versions.json", versionPreferences().put(component.name, version).toString())
-    }, manager::invalidateOperationRetry)
+    private val versionSelection = RuntimeVersionSelection(::selected, ::persistVersion, manager::invalidateOperationRetry)
     fun selectVersion(component:RuntimeComponent,version:String) {
         check(!manager.hasActiveOperation && !manager.hasLiveChild) { "请等待当前操作完成并停止 DSH" }
         versionSelection.select(component, version)
+    }
+    private fun persistVersion(component: RuntimeComponent, version: String) {
+        require(RuntimeCatalog.find(component, version) != null) { "未知组件版本" }
+        paths.atomic("component-versions.json", versionPreferences().put(component.name, version).toString())
         // 旧版本开始的测速不能替新选择决定下载来源。
         bumpEpoch(component)
         sourceTests.getValue(component).clear()
@@ -268,6 +270,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         return version.takeIf { it.matches(VERSION) }
     }
     fun sources(component: RuntimeComponent): List<RuntimeSource> = sources(component,selected(component))
+    internal fun sources(component: RuntimeComponent, version: String): List<RuntimeSource> =
+        sources(component, requireNotNull(RuntimeCatalog.find(component, version)))
     /** Eight public mirrors per component; every entry serves the same official archive and digest. */
     private fun sources(component: RuntimeComponent, artifact: RuntimeArtifact): List<RuntimeSource> {
         val ubuntu = "ubuntu-base/releases/${artifact.series}/release/${artifact.filename}"
@@ -738,38 +742,84 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             if(meta.optBoolean("ready"))paths.atomic("installed.json",meta.put("node",artifact.version).toString())
         } finally { withContext(NonCancellable) { remove(staging) } }
     }
-    fun install(component: RuntimeComponent, force: Boolean = false, version: String? = null) {
-        // 重试恢复失败时的目标版本；仍走既有清单与空闲校验，不把重装降级为普通安装。
-        if (version != null) selectVersion(component, version)
-        val retry = FailureRetry.component(component, force, selected(component).version)
-        manager.launchExclusive("component-${component.name.lowercase()}", retry) {
-            manager.backends.tracking.requireAvailable()
-            recover()
-            checkToolPaths()
-            try {
-                when(component) {
-                    RuntimeComponent.NODE -> {
-                        check(installedUbuntuVersion()!=null) { "请先安装已知版本的 Ubuntu，再安装 Node.js" }
-                        ensureNode(force)
-                    }
-                    RuntimeComponent.UBUNTU -> {
-                        if(force || !File(paths.root,".base-verified").isFile) {
-                            val artifact=selected(component)
-                            val protected = dshBeforeChange()
-                            manager.phase("下载 Ubuntu ${artifact.version}",EnvironmentState.DOWNLOADING)
-                            // 只在替换事务内通过 ensureBase 下载一次镜像。
-                            replace("ubuntu") { manager.ensureBase(); manager.ensureUbuntuTools(); protectDsh(protected) }
-                        } else manager.ensureUbuntuTools()
-                        val meta=paths.metadata()
-                        if(meta.optBoolean("ready"))paths.atomic("installed.json",meta.put("ubuntu",installedUbuntuVersion()).toString())
-                    }
-                }
-                refresh()
-                manager.state.update { it.copy(stage="${if(component==RuntimeComponent.UBUNTU)"Ubuntu" else "Node.js"} 安装完成",error="",failure=null,bytes=0,total=-1,download=null) }
-            } finally { refresh();manager.state.update { it.copy(download=null) } }
+    internal val maintenance = object : BackendMaintenance {
+        override val controls = ComponentControls.UBUNTU_NODE
+        override val supportsFixedHealth = true
+        override val completeTools: suspend () -> Unit = {
+            check(manager.mutation.isLocked && manager.state.value.operation == "component-tools")
+            manager.ensureUbuntuTools()
+            manager.verifyPreparedBase(evaluateBackends = false)
+        }
+        override val dshInstaller = object : DshInstaller {
+            override suspend fun prepareTools() {
+                if (!manager.requiredTools.value.passed) manager.ensureUbuntuTools()
+            }
+
+            override suspend fun prepare(range: String?, upgradeNode: Boolean) {
+                if (upgradeNode) ensureDshNode(range) else checkNodeRange(range)
+                manager.ensurePnpm()
+            }
+
+            override fun installedBase() = DshPackageBase(
+                installedUbuntuVersion() ?: error("Ubuntu 镜像版本信息缺失"),
+                installedNodeVersion() ?: error("Node.js 版本信息缺失"),
+            )
+        }
+
+        override val clientInstalled get() = state.value.let {
+            it.ubuntuInstalled && it.nodeInstalled && !it.incompleteNode && !changes.recoveryPending &&
+                RuntimeCatalog.find(RuntimeComponent.UBUNTU, it.ubuntuVersion) != null && it.nodeVersion.matches(VERSION)
+        }
+        override fun baseReady() = this@RuntimeComponents.baseReady()
+        override fun canRunNode() = this@RuntimeComponents.canRunNode()
+        override val npmMissing get() = state.value.npmMissing
+        override fun canRepair(ready: Boolean) = canRepairBase(state.value, ready, changes.recoveryPending,
+            manager.state.value.update == UpdateState.RECOVERY_REQUIRED)
+
+        override suspend fun execute(change: ComponentChange) {
+            check(manager.mutation.isLocked && manager.state.value.operation == change.label)
+            if (change.operation == ComponentOperation.UNINSTALL) uninstallLocked(change.component)
+            else installLocked(change.component, change.operation == ComponentOperation.REINSTALL, requireNotNull(change.version))
         }
     }
-    fun uninstall(component: RuntimeComponent) = manager.launchExclusive("component-uninstall-${component.name.lowercase()}", FailureRetry("${component.name}_UNINSTALL")) {
+
+    fun install(component: RuntimeComponent, force: Boolean = false, version: String? = null) =
+        manager.changeComponent(ComponentChange(component,
+            if (force) ComponentOperation.REINSTALL else ComponentOperation.INSTALL, version))
+
+    fun uninstall(component: RuntimeComponent) =
+        manager.changeComponent(ComponentChange(component, ComponentOperation.UNINSTALL))
+
+    private suspend fun installLocked(component: RuntimeComponent, force: Boolean, version: String) {
+        manager.backends.tracking.requireAvailable()
+        recover()
+        checkToolPaths()
+        // 重试恢复原选定版本。当前任务已取代旧重试，不能再让手动选择入口使本次重试失效。
+        if (selected(component).version != version) persistVersion(component, version)
+        try {
+            when(component) {
+                RuntimeComponent.NODE -> {
+                    check(installedUbuntuVersion()!=null) { "请先安装已知版本的 Ubuntu，再安装 Node.js" }
+                    ensureNode(force)
+                }
+                RuntimeComponent.UBUNTU -> {
+                    if(force || !File(paths.root,".base-verified").isFile) {
+                        val artifact=selected(component)
+                        val protected = dshBeforeChange()
+                        manager.phase("下载 Ubuntu ${artifact.version}",EnvironmentState.DOWNLOADING)
+                        // 只在替换事务内通过 ensureBase 下载一次镜像。
+                        replace("ubuntu") { manager.ensureBase(); manager.ensureUbuntuTools(); protectDsh(protected) }
+                    } else manager.ensureUbuntuTools()
+                    val meta=paths.metadata()
+                    if(meta.optBoolean("ready"))paths.atomic("installed.json",meta.put("ubuntu",installedUbuntuVersion()).toString())
+                }
+            }
+            refresh()
+            manager.state.update { it.copy(stage="${if(component==RuntimeComponent.UBUNTU)"Ubuntu" else "Node.js"} 安装完成",error="",failure=null,bytes=0,total=-1,download=null) }
+        } finally { refresh();manager.state.update { it.copy(download=null) } }
+    }
+
+    private suspend fun uninstallLocked(component: RuntimeComponent) {
         manager.backends.requireIdle()
         check(manager.fileTransfers.state.value.isEmpty()) { "请等待文件操作完成" }
         recover();checkToolPaths()
@@ -837,7 +887,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
      * 在已安装程序之间切换当前版本。只改写 installed.json 并保留切换前数据快照；
      * 不重新下载、不删除目标或旧版本程序；较旧目标仍由数据兼容规则拒绝。
      */
-    fun switchDsh(version: String?) = manager.launchExclusive("component-switch-dsh", FailureRetry("DSH_SWITCH", version)) {
+    internal suspend fun switchDshLocked(version: String?, selected: RuntimeBackend) {
+        check(manager.mutation.isLocked && manager.state.value.operation == "component-switch-dsh")
         recover()
         check(!manager.state.value.update.protectsData) { "请先处理上次更新恢复，再切换已安装版本" }
         check(manager.versionGate.tryEnter()) { DshVersionGate.BUSY_MESSAGE }
@@ -849,13 +900,15 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                 targetLockVerified=DshVersions.isLockVerified(paths.engines,target),
                 serviceStopped=manager.state.value.service in setOf(ServiceState.STOPPED,ServiceState.FAILED,ServiceState.INTERRUPTED),
                 busy=false,liveChild=manager.hasLiveChild,updateBusy=updateBusy())
-            check(installedUbuntuVersion()!=null && installedNodeVersion()!=null) {
-                "请先安装 Ubuntu 和 Node.js，再切换 DSH 版本"
-            }
+            // 恢复旧事务后重读当前后端的安装标记，不以页面上的清单代替。
+            check(selected.maintenance.canRunNode()) { "请先准备或修复基础环境，再切换 DSH 版本" }
             // 目标可能是在较新 Node 下安装的备用程序；当前 Node 降级后必须在这里拒绝，
             // 否则切换成功后 start 才失败，而旧版回切又会被数据兼容规则拦住。
             manager.phase("检查 DSH $target 与当前 Node.js 的兼容性",EnvironmentState.VERIFYING)
             checkDshNodeCompatibility(target)
+            // 兼容性检查完成后再次确认，不把已失效的手选方式换成临时后端写入快照。
+            if (manager.backends.maintenanceAccess().requireReady(MaintenanceTask.SWITCH_DSH) !== selected)
+                throw LaunchSelectionRequired()
             val snapshot = changes.withDataFiles {
                 DshSwitch.apply(meta,target,
                     snapshot={

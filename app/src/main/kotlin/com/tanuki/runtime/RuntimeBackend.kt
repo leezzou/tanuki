@@ -84,6 +84,7 @@ internal interface RuntimeBackend {
     val title: String
     val description: String
     val registration: BackendRegistration get() = BackendRegistration(id, getCapabilities().supervisor)
+    val maintenance: BackendMaintenance get() = BackendMaintenance.Unsupported
     /** 每个后端提供稳定的工作区对象，在后台恢复、首次安装前和停止后也能安全浏览。 */
     val workspace: RuntimeWorkspace
     fun restriction(): String? = null
@@ -119,18 +120,19 @@ internal abstract class LinuxBackend(
     protected val manager get() = owner.manager
     protected val paths get() = manager.paths
     private val launcher get() = manager.launcher
+    override val maintenance get() = manager.components.maintenance
     override val workspace: RuntimeWorkspace by lazy { paths.appWorkspace(manager::workspaceActivity) }
 
     override fun restriction(): String? = owner.tracking.restriction ?:
         mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }
-    abstract fun plan(layout: GuestLayout): EngineLaunchPlan
+    abstract fun plan(launch: GuestLaunch): EngineLaunchPlan
     /** 同一后端可以提供不同的装载器。跨越特权边界时，维护命令与会话不能共用写入租约。 */
     open fun loader(command: GuestCommand): LinuxBackend = this
 
     override suspend fun probe(): BackendProbe {
         val privileged = getCapabilities().privileged
         restriction()?.let { return BackendProbe(id, false, null, it, privileged) }
-        if (!manager.components.baseReady()) return BackendProbe(id, true, null, "安装基础环境后实测", privileged)
+        if (!maintenance.baseReady()) return BackendProbe(id, true, null, "安装基础环境后实测", privileged)
         val before = android.os.SystemClock.elapsedRealtime()
         val ok = try {
             manager.launcher.probeBackend(this, cli = true, workload = true)
@@ -153,7 +155,9 @@ internal abstract class LinuxBackend(
     override suspend fun mount(mapping: RuntimeMount) = owner.setMount(this, mapping)
     override suspend fun getMetrics(refreshStorage: Boolean) = owner.measure(refreshStorage)
     override fun repair() = owner.prepare(this, minimal = false, repair = true)
-    override fun uninstall() = owner.uninstall(this)
+    override fun uninstall() = manager.changeComponent(
+        ComponentChange(RuntimeComponent.UBUNTU, ComponentOperation.UNINSTALL, backendId = id)
+    )
 
     override fun spawn(command: GuestCommand): Child {
         // 用终端自己的装载路径检测，仍保留探测命令的最小映射，不能把 Direct 的 Node 成绩当成终端结果。
@@ -180,7 +184,7 @@ internal abstract class LinuxBackend(
 internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.PROOT) {
     override val description get() = "兼容运行，不隔离恶意程序"
     override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, title)
-    override fun plan(layout: GuestLayout) = EngineLaunchPlan.proot(layout)
+    override fun plan(launch: GuestLaunch) = EngineLaunchPlan.proot(launch.userSpaceMounts())
 }
 
 internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT) {
@@ -191,9 +195,9 @@ internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, 
         CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.ONLINE_INVENTORY -> owner.compatible
         else -> this
     }
-    override fun plan(layout: GuestLayout): EngineLaunchPlan {
+    override fun plan(launch: GuestLaunch): EngineLaunchPlan {
         TawcDevices.prepare(paths.base)
-        return EngineLaunchPlan.tawcroot(layout)
+        return EngineLaunchPlan.tawcroot(launch.userSpaceMounts())
     }
 }
 
@@ -205,8 +209,8 @@ internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, En
         CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE, CommandKind.DIAGNOSTIC -> this
         else -> owner.compatible
     }
-    override fun plan(layout: GuestLayout) = with(layout) {
-        DirectEngine.plan(library, base, root, layout.workspace, binds, environment, argv,
+    override fun plan(launch: GuestLaunch) = with(launch.userSpaceMounts()) {
+        DirectEngine.plan(library, base, root, this.workspace, binds, environment, argv,
             DirectEngine.prepare(manager.context, paths, paths.node))
     }
 }

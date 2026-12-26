@@ -117,18 +117,28 @@ internal fun ComputerScanner(
     if (step != ScanStep.SCAN) {
         val source = step
         val scanning = source == ScanStep.HELP
+        // 同一页可能多次进出帮助。已退出的页面不能再切换配对方式。
+        var showing by remember(source) { mutableStateOf(true) }
+        DisposableEffect(source) { onDispose { showing = false } }
+        fun changeMode(paste: Boolean) {
+            if (showing && step == source) {
+                manual = paste
+                step = ScanStep.SCAN
+            }
+        }
         SecureComputerSheet(
             if (scanning) "二维码在哪？" else "电脑怎么准备？",
             close = {
-                if (step == source) {
+                if (showing && step == source) {
                     if (scanning) step = ScanStep.SCAN else onCancel()
                 }
             },
             closeLabel = if (scanning) "返回扫码" else "取消"
         ) {
             ComputerPreparation(
-                onAddress = { if (step == source) onAddress() },
-                onScan = { if (step == source) step = ScanStep.SCAN },
+                onAddress = { if (showing && step == source) onAddress() },
+                onScan = { changeMode(paste = false) },
+                onPaste = { changeMode(paste = true) },
                 fromScanner = scanning
             )
         }

@@ -75,11 +75,12 @@ internal object DirectEngine {
         val guest = env.associate { it.substringBefore('=') to it.substringAfter('=') } +
             mapOf("SHELL" to "/bin/bash", "USER" to "tanuki", "LOGNAME" to "tanuki")
         // 在 Node 引导前传真实路径。预加载脚本负责把应用看到的 cwd、配置和工作区还原成客体名。
-        val proot = listOf("$lib/libproot.so", "--link2symlink", "-0", "-r", root.path) + binds
+        val proot = EngineLaunchPlan.prootCommand(lib, root, binds)
+        val prootEnv = JSONObject()
+        EngineLaunchPlan.prootEnvironment(lib, base).forEach { (key, value) -> prootEnv.put(key, value) }
         val config = JSONObject()
             .put("root", root.path).put("proot", JSONArray(proot))
-            .put("prootEnv", JSONObject().put("PROOT_LOADER", "$lib/libproot-loader.so")
-                .put("PROOT_TMP_DIR", File(base, "proot-tmp").path).put("PROOT_L2S_DIR", File(base, "link-store").path))
+            .put("prootEnv", prootEnv)
             .put("dns", JSONArray(dns)).put("guestEnv", JSONObject(guest))
             .put("mounts", JSONArray(ordered.map { JSONObject().put("host", mounts.getValue(it)).put("guest", it) }))
         val hostEnv = guest.mapValues { (key, value) -> if (key in physical) translated(value) else value } +

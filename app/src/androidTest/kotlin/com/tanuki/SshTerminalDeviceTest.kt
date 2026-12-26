@@ -356,6 +356,25 @@ class SshTerminalDeviceTest {
         }
     }
 
+    // 配对房间、用户和口令仅为本机回环样例。两端独立构造，不在命令行传输配对链接。
+    private fun relayTarget(port: Int, pin: String): RemoteHostConfig {
+        require(pin.matches(Regex("sha256-[a-zA-Z0-9_-]{43}")))
+        fun sample(count: Int) = android.util.Base64.encodeToString(
+            ByteArray(count) { it.toByte() },
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP
+        )
+        val pairing = RemoteRelayPairing("127.0.0.1", port, sample(16), sample(32), "b4".repeat(16), pin)
+        val wizard = RemoteHostWizard.newSshRelay(pairing.toUri())
+        wizard.updateDraft { it.copy(user = "fixture", auth = RemoteAuthType.PASSWORD) }
+        check(wizard.next() && wizard.state.value.step == RemoteWizardStep.PAIRING_CONFIRM)
+        check(wizard.confirmPairing())
+        wizard.updateDraft { it.copy(password = "isolated-test-only") }
+        check(wizard.next())
+        return checkNotNull(wizard.buildConfig()).also {
+            check(it.relay == pairing && it.sshOnly && !it.managed && !it.installLatest && it.token.isEmpty())
+        }
+    }
+
     @Test fun verifiedLoginThroughFlutterAndBack() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("douyaFixture") == "isolated" && args.getString("sshFixtureTerminal") == "true")
@@ -371,19 +390,24 @@ class SshTerminalDeviceTest {
         val storage = RemoteHostStorage(Memory(), Memory(), AesGcmSecretVault(key, Memory()))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val service = NoService()
-        val controller = RemoteHostController(storage, JschSshTransport(timeoutMs = 7000), scope,
+        val pin = args.getString("sshFixtureRelayPin")
+        val transport = if (pin == null) JschSshTransport(timeoutMs = 7000) else androidRemoteSshTransport(context)
+        val controller = RemoteHostController(storage, transport, scope,
             RemoteHostMachine(), httpProbe = { error("SSH_TEST_HTTP") })
         try {
-            val cfg = RemoteHostConfig("127.0.0.1", port, "fixture", auth=RemoteAuthType.PASSWORD,
-                password="isolated-test-only", sshOnly=true)
+            val cfg = if (pin != null) relayTarget(port, pin) else
+                RemoteHostConfig("127.0.0.1", port, "fixture", auth=RemoteAuthType.PASSWORD,
+                    password="isolated-test-only", sshOnly=true)
+            val identity = checkNotNull(cfg.hostIdentity())
             runBlocking {
                 val request = controller.attempt(cfg,true)
                 check(request is RemoteAttemptResult.HostKeyConfirmation && request.fingerprint == expected)
-                check(storage.load() == null && storage.knownFingerprint("127.0.0.1",port) == null)
+                check(storage.load() == null && storage.knownFingerprint(identity) == null)
                 check(controller.confirmHostKeyNow() is RemoteAttemptResult.Success)
             }
             val host = controller.ui.value.status
             check(host.phase == RemotePhase.SSH_ONLY && host.fingerprint == expected && host.localPort == null)
+            check(storage.knownFingerprint(identity) == expected)
             exercise(controller,service)
             check(!controller.ui.value.status.sshConnected && !service.contacted.get())
         } finally {

@@ -81,7 +81,8 @@ internal abstract class PrivilegedBackend(
     final override fun loader(command: GuestCommand): LinuxBackend =
         if (command.kind.inPrivilegedGuest) this else owner.compatible
 
-    final override fun plan(layout: GuestLayout): EngineLaunchPlan {
+    final override fun plan(launch: GuestLaunch): EngineLaunchPlan {
+        val layout = launch.privateMounts()
         // 保留本次探测的能力快照。操作期间的授权撤销不能使私有进程目录悄然降级。
         val kernel = checkNotNull(owner.rootAccess.kernel) { "需要本次授权" }
         val registered = owner.accessOf(this)

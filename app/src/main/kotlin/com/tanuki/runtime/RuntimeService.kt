@@ -105,6 +105,11 @@ class RuntimeService : Service() {
             idleExit = false
         }
         starts.value = startId
+        val change = ComponentChange.parse(intent?.action, intent?.getStringExtra("version"), intent?.getStringExtra(COMPONENT_BACKEND))
+        if (change != null) {
+            manager.changeComponent(change)
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             "INIT" -> manager.initialize()
             "RUNTIME_REPAIR" -> manager.backends.current.repair()
@@ -121,14 +126,8 @@ class RuntimeService : Service() {
             "TOOLS" -> manager.installRequiredTools()
             "BACKGROUND" -> manager.backgroundProbe()
             "SLIM" -> manager.slimUbuntu()
-            "UBUNTU_INSTALL" -> installComponent(RuntimeComponent.UBUNTU, false, intent)
-            "UBUNTU_REINSTALL" -> installComponent(RuntimeComponent.UBUNTU, true, intent)
-            "UBUNTU_UNINSTALL" -> manager.backends.current.uninstall()
-            "NODE_INSTALL" -> installComponent(RuntimeComponent.NODE, false, intent)
-            "NODE_REINSTALL" -> installComponent(RuntimeComponent.NODE, true, intent)
-            "NODE_UNINSTALL" -> manager.components.uninstall(RuntimeComponent.NODE)
             "DSH_UNINSTALL" -> manager.components.uninstallDsh(intent.getStringExtra("version"))
-            "DSH_SWITCH" -> manager.components.switchDsh(intent.getStringExtra("version"))
+            "DSH_SWITCH" -> manager.switchDsh(intent.getStringExtra("version"))
             "RECOVERY_TRIAL" -> scope.launch {
                 try { manager.tryNormalMode() }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -150,10 +149,6 @@ class RuntimeService : Service() {
             }
         }
         return START_NOT_STICKY
-    }
-    private fun installComponent(component: RuntimeComponent, force: Boolean, intent: Intent) {
-        try { manager.components.install(component, force, intent.getStringExtra("version")) }
-        catch (error: Exception) { manager.fail(error, "component-${component.name.lowercase()}") }
     }
     private fun watchingClients() = manager.control.background && manager.localAgentCount > 0
     private fun retention(s: Snapshot) = runtimeRetention(

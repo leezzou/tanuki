@@ -66,7 +66,9 @@ data class RemoteFailureInfo(
     val reason: String,
     val suggestion: String,
     val retryable: Boolean = true,
-    val changedKey: HostKeyReview? = null
+    val changedKey: HostKeyReview? = null,
+    /** 仅在中继明确拒绝原配对时提供更换入口，不能据提示文案推断。 */
+    val canReplaceRelayLink: Boolean = false
 ) {
     val stageLabel: String get() = stage?.label ?: "连接"
 
@@ -160,7 +162,11 @@ object RemoteConnectionErrors {
                 kind = RemoteFailureKind.RELAY,
                 reason = advice.reason,
                 suggestion = advice.suggestion,
-                retryable = error.retryable
+                retryable = error.retryable,
+                canReplaceRelayLink = when (error.kind) {
+                    RelayFailureKind.EXPIRED, RelayFailureKind.ROOM_NOT_FOUND, RelayFailureKind.AUTH -> true
+                    else -> false
+                }
             )
         }
         if (error is RemoteHostFailure) {

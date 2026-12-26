@@ -52,7 +52,7 @@ internal suspend fun <T> verifiedBackend(
     }
 }
 
-/** 三种加载方式共用同一组由宿主生成的参数，不传入 shell，不重写用户文件。 */
+/** 每个装载器给出完整命令、工作目录和额外宿主变量。启动器单独提供监护所需的租约。 */
 internal data class EngineLaunchPlan(
     val command: List<String>,
     val directory: File,
@@ -86,9 +86,20 @@ internal data class EngineLaunchPlan(
 
         fun proot(layout: GuestLayout) = with(layout) {
             EngineLaunchPlan(
-                listOf("$library/libsupervisor.so", "$library/libproot.so", "--link2symlink", "-0", "-r", root.absolutePath) +
-                    binds + listOf("-w", "/workspaces", "/usr/bin/env", "-i") + environment + argv, base)
+                listOf("$library/libsupervisor.so") + prootCommand(library, root, binds) +
+                    listOf("-w", "/workspaces", "/usr/bin/env", "-i") + environment + argv,
+                base, prootEnvironment(library, base))
         }
+
+        // Direct 的子命令也由此装载器执行。子命令环境不能混入 Direct 主进程。
+        fun prootCommand(library: String, root: File, binds: List<String>) =
+            listOf("$library/libproot.so", "--link2symlink", "-0", "-r", root.absolutePath) + binds
+
+        fun prootEnvironment(library: String, base: File) = mapOf(
+            "PROOT_LOADER" to "$library/libproot-loader.so",
+            "PROOT_TMP_DIR" to File(base, "proot-tmp").absolutePath,
+            "PROOT_L2S_DIR" to File(base, "link-store").absolutePath,
+        )
 
         fun tawcroot(layout: GuestLayout) = with(layout) {
             // supervisor 已建立会话，工作目录通过绑定反向映射。

@@ -526,7 +526,7 @@ class _ConversationState extends State<Conversation> {
           },
         );
       }
-      return Center(
+      final empty = Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -730,6 +730,23 @@ class _ConversationState extends State<Conversation> {
           ),
         ),
       );
+      if (!failed &&
+          needsSession &&
+          !computer &&
+          !canRestart &&
+          ModalRoute.isCurrentOf(context) == true) {
+        final target = _phoneStartTarget(chat);
+        if (target != null) {
+          return _PhoneStart(
+            key: ValueKey((chat, target)),
+            chat: chat,
+            open: widget.open,
+            target: target,
+            fallback: empty,
+          );
+        }
+      }
+      return empty;
     }
     return Stack(
       children: [

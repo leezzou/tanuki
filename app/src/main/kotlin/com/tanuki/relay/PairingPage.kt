@@ -97,7 +97,7 @@ internal fun ComputerEntryCard(
     }
     @Composable
     fun PreparationRow() {
-        ActionRow("电脑怎么准备？", if (guideFirst) "首次连接，选择 Mac、Windows 或 Linux" else null,
+        ActionRow("电脑怎么准备？", if (guideFirst) "同一 Wi-Fi 或跨网连接" else null,
             enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { open(ComputerEntry.GUIDE) })
     }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
