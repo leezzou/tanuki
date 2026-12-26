@@ -152,13 +152,15 @@ internal class DeepSeekBroker(
         return id
     }
 
-    private suspend fun invalidate(id: String, token: String) = withContext(NonCancellable + agentStorageIo) {
-        if (vault.get("auth_$id") == token) {
+    private suspend fun invalidate(id: String, token: String, expectedRevision: String? = null) =
+        withContext(NonCancellable + agentStorageIo) {
+            // 推理报错可能迟于退出再登录。即使新旧令牌值相同，也只能注销实际发起请求的授权版本。
+            if (expectedRevision != null && profiles.find(id)?.opt("revision") != expectedRevision) return@withContext
+            if (vault.get("auth_$id") != token) return@withContext
             profiles.deepSeek(id,null,"请重新登录",signedIn=false)
             vault.remove("auth_$id")
             changed()
         }
-    }
 
     suspend fun refresh(id: String): String = writes.withLock {
         val token = withContext(agentStorageIo) {
@@ -219,7 +221,7 @@ internal class DeepSeekBroker(
             }
         } catch (e: PlanApiFailure) {
             // 先退出本次在途登记。失效操作仍须取消同一旧授权的其他请求，但不能把当前 401 覆盖为取消。
-            if (e.status == 401) usedToken?.let { invalidate(choice.id,it) }
+            if (e.status == 401) usedToken?.let { invalidate(choice.id, it, choice.revision) }
             throw e
         }
     }

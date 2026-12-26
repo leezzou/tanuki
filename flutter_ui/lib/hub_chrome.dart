@@ -399,20 +399,76 @@ void _computerTerminal(BuildContext context, ChatModel chat) {
     return;
   }
   final scope = chat.text('agentScope');
+  final name = chat.text('host').trim();
+  bool current() => _hasSshTerminal(chat) && chat.text('agentScope') == scope;
   _pushHub(
     context,
     ListenableBuilder(
       listenable: chat,
       builder: (context, _) {
-        if (!_hasSshTerminal(chat) || chat.text('agentScope') != scope) {
-          return Scaffold(
-            appBar: AppBar(),
-            body: const Center(child: Text('连接已更改，请重新打开终端')),
+        void manage() {
+          if (!context.mounted || ModalRoute.of(context)?.isCurrent != true)
+            return;
+          Navigator.of(context).pop();
+          chat.action('hosts');
+        }
+
+        if (!current()) {
+          final other = _computerSession(chat);
+          final now = chat.text('host').trim();
+          return StudioToolPage(
+            title: const Text('连接状态'),
+            body: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.link_off_rounded,
+                      size: 42,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      other
+                          ? '连接已更改，请重新打开终端'
+                          : '与${name.isEmpty ? "原电脑" : name}的连接已断开',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    if (other && now.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        name.isNotEmpty && name != now
+                            ? '已从 $name 切换到 $now'
+                            : '当前电脑 · $now',
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
+                    const SizedBox(height: 18),
+                    FilledButton(
+                      onPressed: other
+                          ? () => Navigator.of(
+                              context,
+                            ).popUntil((route) => route.isFirst)
+                          : manage,
+                      child: Text(other ? '返回对话' : '管理连接'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           );
         }
         return TerminalPage(
           sessionId: 'ssh',
           sshScope: scope,
+          sshName: name,
+          stillConnected: current,
+          manageConnection: () {
+            if (current()) manage();
+          },
           onSession: (_) {},
         );
       },

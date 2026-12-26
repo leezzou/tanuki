@@ -36,6 +36,11 @@ void main() {
     bool independent = false,
     bool agy = false,
     bool emptyDeepSeek = false,
+    bool failedListing = false,
+    bool pausedListing = false,
+    bool anotherDeepSeek = false,
+    bool rejectListing = false,
+    bool rejectFirstListing = false,
     bool restrictCodex = false,
     bool rejectDsh = false,
     bool missingRevision = false,
@@ -83,6 +88,12 @@ void main() {
           return {'stage': 'pending', 'canCancel': true};
         if (method == 'hubDeepSeekRefresh') {
           expect(args['profileId'], 'deepseek-independent');
+          if (rejectListing ||
+              (rejectFirstListing &&
+                  calls.where((call) => call == 'hubDeepSeekRefresh').length ==
+                      1)) {
+            throw PlatformException(code: 'fixture-refresh');
+          }
           refreshed = true;
           return {'stage': 'connected', 'issue': ''};
         }
@@ -95,9 +106,32 @@ void main() {
         if (method == 'hubProfiles') {
           return {
             if (agy) 'managedAntigravity': true,
+            if (failedListing) ...{
+              'accessClients': ['CODEX', 'CLAUDE'],
+              'deepSeekState': {
+                'stage': 'connected',
+                'profileId': 'deepseek-independent',
+                'issue': refreshed ? '' : '模型获取失败，点此刷新',
+              },
+            },
             if (foreignAuthorization)
               'deepSeekState': {'stage': 'pending', 'canCancel': false},
             'profiles': [
+              if (anotherDeepSeek)
+                {
+                  'id': 'deepseek-other',
+                  'revision': 'other-1',
+                  'provider': 'deepseek-login',
+                  'name': '其他 DeepSeek',
+                  'account': true,
+                  'shared': true,
+                  'signedIn': true,
+                  'enabled': true,
+                  'available': true,
+                  'models': ['other-chat'],
+                  'model': 'other-chat',
+                  'visible': <String>[],
+                },
               if (independent)
                 {
                   'id': 'deepseek-independent',
@@ -106,7 +140,8 @@ void main() {
                   'name': 'DeepSeek',
                   'account': true,
                   'shared': true,
-                  'enabled': true,
+                  'enabled': !pausedListing,
+                  if (failedListing && !refreshed) 'issue': '模型获取失败，点此刷新',
                   'available': !emptyDeepSeek || refreshed,
                   'signedIn': true,
                   'models': emptyDeepSeek && !refreshed
@@ -1184,6 +1219,190 @@ void main() {
     });
   });
 
+  testWidgets('按助手开户前可以先选模型账号，不默认登录官方 CLI 或启动助手', (t) async {
+    await mount(t, {'id': ''});
+    await tap(t, account);
+    await tap(t, '按 Agent');
+    await tap(t, 'Codex');
+    expect(find.text('登录 Codex'), findsOneWidget);
+    await tap(t, '登录模型账号');
+    expect(find.text('登录 DeepSeek'), findsOneWidget);
+    expect(find.text('填写 API Key'), findsOneWidget);
+    expect(calls, ['hubProfiles']);
+    expect(writes, isEmpty);
+  });
+
+  for (final changed in [false, true]) {
+    testWidgets('按助手已有渠道未授权时可直达可见范围，主机变化 $changed', (t) async {
+      await mount(t, {'id': ''}, hasProfiles: true, restrictCodex: true);
+      await tap(t, account);
+      await tap(t, '按 Agent');
+      await tap(t, 'Codex');
+      expect(find.text('本地渠道'), findsNothing);
+      expect(find.text('local/demo'), findsNothing);
+      expect(find.text('登录模型账号'), findsNothing);
+      if (changed) chat.apply({'agentScope': 'different'});
+      await tap(t, '设置可用模型');
+      expect(find.text('本地渠道'), changed ? findsNothing : findsOneWidget);
+      expect(calls, ['hubProfiles']);
+      expect(writes, isEmpty);
+    });
+  }
+
+  for (final tab in ['按渠道', '账号登录']) {
+    testWidgets('DeepSeek 获取失败后在$tab原地刷新，新增入口不借用上个账号错误', (t) async {
+      await mount(
+        t,
+        {'id': ''},
+        independent: true,
+        emptyDeepSeek: true,
+        failedListing: true,
+      );
+      await tap(t, account);
+      await tap(t, tab);
+      const hint = '模型获取失败，点此刷新';
+      expect(find.text(hint), findsOneWidget);
+      if (tab == '账号登录') expect(find.text('添加 DeepSeek 账号'), findsOneWidget);
+      expect(calls, ['hubProfiles']);
+      await tap(t, hint);
+      expect(calls, ['hubProfiles', 'hubDeepSeekRefresh', 'hubProfiles']);
+      expect(find.text(hint), findsNothing);
+      await tap(t, '按 Agent');
+      await tap(t, 'Codex');
+      expect(find.text('选模型'), findsOneWidget);
+      expect(writes, isEmpty);
+    });
+  }
+
+  testWidgets('DeepSeek 获取失败后暂停渠道优先显示已暂停，点行不能发送模型请求', (t) async {
+    await mount(
+      t,
+      {'id': ''},
+      independent: true,
+      emptyDeepSeek: true,
+      failedListing: true,
+      pausedListing: true,
+    );
+    await tap(t, account);
+    await tap(t, '按渠道');
+    expect(find.text('模型获取失败，点此刷新'), findsNothing);
+    await tap(t, '已暂停');
+    expect(calls, ['hubProfiles']);
+    expect(writes, isEmpty);
+  });
+
+  for (final cached in [true, false]) {
+    testWidgets('DeepSeek 多账号刷新只针对失败的那个，仍有缓存 $cached', (t) async {
+      await mount(
+        t,
+        {'id': ''},
+        independent: true,
+        anotherDeepSeek: true,
+        emptyDeepSeek: !cached,
+        failedListing: true,
+      );
+      await tap(t, account);
+      await tap(t, '账号登录');
+      expect(find.text('其他 DeepSeek'), findsOneWidget);
+      expect(find.text('模型获取失败，点此刷新'), findsOneWidget);
+      await tap(t, '模型获取失败，点此刷新');
+      expect(calls, ['hubProfiles', 'hubDeepSeekRefresh', 'hubProfiles']);
+      expect(find.text('模型获取失败，点此刷新'), findsNothing);
+      expect(writes, isEmpty);
+    });
+  }
+
+  testWidgets('DeepSeek 刷新操作失败不把错误挂在另一个账号或重新授权入口', (t) async {
+    await mount(
+      t,
+      {'id': ''},
+      independent: true,
+      anotherDeepSeek: true,
+      emptyDeepSeek: true,
+      failedListing: true,
+      rejectListing: true,
+    );
+    await tap(t, account);
+    await tap(t, '账号登录');
+    await tap(t, '模型获取失败，点此刷新');
+    expect(calls, ['hubProfiles', 'hubDeepSeekRefresh']);
+    expect(find.text('获取模型失败，请重试'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text('获取模型失败，请重试'),
+        matching: find.byType(TextButton),
+      ),
+      findsNothing,
+    );
+    expect(calls, isNot(contains('hubDeepSeekStart')));
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('多个 DeepSeek 账号有缓存时刷新失败仍能在原账号重试，成功后清除提示', (t) async {
+    await mount(
+      t,
+      {'id': ''},
+      independent: true,
+      anotherDeepSeek: true,
+      failedListing: true,
+      rejectFirstListing: true,
+    );
+    await tap(t, account);
+    await tap(t, '账号登录');
+    await tap(t, '模型获取失败，点此刷新');
+    final retry = find.text('获取模型失败，请重试');
+    expect(
+      find.ancestor(
+        of: retry,
+        matching: find.byWidgetPredicate((w) => w is TextButton),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      t.getTopLeft(retry).dy,
+      greaterThan(t.getTopLeft(find.text('DeepSeek')).dy),
+    );
+    expect(
+      t.getTopLeft(retry).dy,
+      lessThan(t.getTopLeft(find.text('添加 DeepSeek 账号')).dy),
+    );
+    await tap(t, '获取模型失败，请重试');
+    expect(calls, [
+      'hubProfiles',
+      'hubDeepSeekRefresh',
+      'hubDeepSeekRefresh',
+      'hubProfiles',
+    ]);
+    expect(retry, findsNothing);
+    expect(find.text('模型获取失败，点此刷新'), findsNothing);
+    expect(writes, isEmpty);
+  });
+
+  testWidgets('账号空目录可以从助手分配跳到账户刷新，不主动请求模型或登录 CLI', (t) async {
+    await mount(t, {'id': ''}, independent: true, emptyDeepSeek: true);
+    await tap(t, account);
+    await tap(t, '按 Agent');
+    await tap(t, 'Codex');
+    expect(find.text('登录 Codex'), findsOneWidget);
+    expect(find.text('设置可用模型'), findsNothing);
+    await tap(t, '检查账号与模型');
+    expect(find.byTooltip('管理 DeepSeek 账号'), findsOneWidget);
+    expect(calls, ['hubProfiles']);
+    expect(writes, isEmpty);
+    await t.tap(find.byTooltip('管理 DeepSeek 账号'));
+    await t.pumpAndSettle();
+    await tap(t, '刷新模型');
+    expect(calls.where((v) => v == 'hubDeepSeekRefresh'), hasLength(1));
+    expect(writes, isEmpty);
+    await tap(t, '按 Agent');
+    await tap(t, 'Codex');
+    expect(find.text('选模型'), findsOneWidget);
+    expect(find.text('ds-other'), findsNothing);
+    expect(find.text('ds-hidden'), findsNothing);
+    expect(find.text('检查账号与模型'), findsNothing);
+    expect(writes, isEmpty);
+  });
+
   testWidgets('按 Agent 直接点渠道也必须提交展示出的模型和版本', (tester) async {
     await mount(tester, {'id': ''}, hasProfiles: true);
     await tap(tester, account);
@@ -1539,15 +1758,35 @@ void main() {
       'cli': true,
       'program': 'CODEX',
       'agent': 'Codex',
+      'currentModel': 'local/second',
+      'currentChannelId': 'channel-one',
     }, hasProfiles: true);
-    await tap(tester, picker);
+    await tap(tester, 'local/second');
     await tap(tester, '获取更多模型');
-    expect(tester.getTopLeft(find.text('local/second')).dy, greaterThan(440));
+    final selected = find.descendant(
+      of: find.byType(BottomSheet).last,
+      matching: find.widgetWithText(ListTile, 'local/second'),
+    );
+    expect(tester.getTopLeft(selected).dy, greaterThan(440));
+    expect(tester.widget<ListTile>(selected).selected, isTrue);
     expect(find.byIcon(Icons.check_rounded), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(writes, isEmpty);
     expect(find.text('获取更多模型'), findsOneWidget);
+  });
+  testWidgets('短模型列表无会话来源时不勾选渠道默认模型', (tester) async {
+    await mount(tester, {
+      'id': 'cli1',
+      'cli': true,
+      'program': 'CODEX',
+      'agent': 'Codex',
+    }, hasProfiles: true);
+    await tap(tester, picker);
+    await tap(tester, '获取更多模型');
+    expect(find.text('local/second'), findsOneWidget);
+    expect(find.byIcon(Icons.check_rounded), findsNothing);
+    expect(writes, isEmpty);
   });
   testWidgets('长模型目录支持别名和空结果，键盘收窄可见高度时不溢出', (tester) async {
     await mount(

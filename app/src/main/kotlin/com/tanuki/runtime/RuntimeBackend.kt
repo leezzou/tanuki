@@ -4,6 +4,16 @@ import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.CancellationException
 
+/** 启动扩展由宿主随会话提供，不从命令文本、配置文件或插件请求中反序列化。 */
+internal sealed interface GuestSessionTools {
+    data class Launch(
+        val bindings: List<String>,
+        val environment: List<String>,
+        val arguments: List<String>
+    )
+    fun resolve(root: File, arguments: List<String>, enablePhoneTools: Boolean): Launch?
+}
+
 /** 参数只由宿主构造。外部页面、模型与插件不能在这里指定 Android 路径或可执行文件。 */
 internal data class GuestCommand(
     val root: File,
@@ -14,14 +24,17 @@ internal data class GuestCommand(
     val engines: File,
     val node: File? = null,
     val phoneFiles: Boolean = false,
-    val startupTools: File? = null,
-    val startupConfig: DshStartupConfig? = null,
+    val sessionTools: GuestSessionTools? = null,
     val kind: CommandKind = CommandKind.MAINTENANCE,
     val managed: AgentProgram? = null
-)
+) {
+    init { require(sessionTools == null || kind == CommandKind.SESSION) }
+}
 
 internal enum class CommandKind {
-    MAINTENANCE, SESSION, BRIDGE, CLIENT, INVENTORY, ONLINE_INVENTORY, TERMINAL, PROBE;
+    MAINTENANCE, SESSION, BRIDGE, CLIENT, INVENTORY, ONLINE_INVENTORY, TERMINAL, PROBE,
+    // 与当前运行方式一致的固定检查。与启动前的能力探针不同，停机时不可执行。
+    DIAGNOSTIC;
     val isInventory get() = this == INVENTORY || this == ONLINE_INVENTORY
     val mapsProject get() = this == SESSION || this == BRIDGE || this == TERMINAL
 }
@@ -72,7 +85,6 @@ internal interface RuntimeBackend {
     /** 每个后端提供稳定的工作区对象，在后台恢复、首次安装前和停止后也能安全浏览。 */
     val workspace: RuntimeWorkspace
     fun restriction(): String? = null
-    suspend fun checkSession(): Boolean = healthCheck()
     suspend fun checkClient(): Boolean = healthCheck()
     suspend fun probe(): BackendProbe
     fun install()
@@ -136,7 +148,6 @@ internal abstract class LinuxBackend(
     override suspend fun healthCheck() = launcher.readOnlyHealth(this)
     override suspend fun checkInstalledBase() = launcher.readOnlyHealth(this, includeTools = true)
     override suspend fun checkClient() = launcher.probeBackend(this, cli = true)
-    override suspend fun checkSession() = launcher.probeBackend(this)
     override suspend fun mount(mapping: RuntimeMount) = owner.setMount(this, mapping)
     override suspend fun getMetrics(refreshStorage: Boolean) = owner.measure(refreshStorage)
     override fun repair() = owner.prepare(this, minimal = false, repair = true)
@@ -145,6 +156,7 @@ internal abstract class LinuxBackend(
     override fun spawn(command: GuestCommand): Child {
         // 用终端自己的装载路径检测，仍保留探测命令的最小映射，不能把 Direct 的 Node 成绩当成终端结果。
         val selected = loader(if (TerminalProbe.matches(command)) command.copy(kind = CommandKind.TERMINAL) else command)
+        if (command.kind == CommandKind.DIAGNOSTIC) check(selected === this) { "当前运行方式不支持此项检查" }
         return owner.launch(this, selected, command) {
             launcher.launchChecked(selected, command, workspace)
         }
@@ -155,6 +167,10 @@ internal abstract class LinuxBackend(
     override suspend fun execute(command: GuestCommand, timeoutMs: Long, onLine: (String) -> Unit): CommandResult {
         val child = spawn(command)
         return try { withCommandDeadline(timeoutMs) { launcher.collect(child, onLine) } }
+        catch (timeout: CommandTimeoutException) {
+            if (command.kind == CommandKind.DIAGNOSTIC) child.onProbeTimeout()
+            throw timeout
+        }
         finally { if (child.process.isAlive) child.stop() }
     }
 }
@@ -181,7 +197,7 @@ internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, En
     override fun getCapabilities() =
         RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, true, owner.compatible.title, owner.compatible.title)
     override fun loader(command: GuestCommand) = when (command.kind) {
-        CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE -> this
+        CommandKind.SESSION, CommandKind.BRIDGE, CommandKind.PROBE, CommandKind.DIAGNOSTIC -> this
         else -> owner.compatible
     }
     override fun plan(layout: GuestLayout) = with(layout) {

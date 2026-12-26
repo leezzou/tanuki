@@ -357,7 +357,7 @@ class ToolsBridge private constructor(
             else "无法确认计费渠道，请回到主对话重新选择模型。"
         is LocalFailure -> error.reason
         is SshTerminalUnavailable -> "SSH 连接已断开或电脑已切换，请重新打开终端。"
-        is Unavailable -> "当前服务不可用或主机已切换。请确认助手正常运行，重新打开此页。"
+        is Unavailable -> "当前连接不可用。请返回工作台，确认当前主机后重试。"
         is DshApiException -> when (error.code) {
             "terminal/unavailable" -> "此终端已关闭，请刷新列表。"
             "terminal/limit-reached" -> "此会话已达到终端上限，请先结束不再使用的终端。"

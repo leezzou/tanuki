@@ -287,8 +287,14 @@ class SshTerminalDeviceTest {
                 error("SSH_TEST_WAIT_$stage")
             }
             fun create(name: String) {
-                tap("新建终端","NEW_$name")
-                tap("新建","CONFIRM_$name")
+                if (name == "B") {
+                    tap("新建终端","NEW_$name")
+                    tap("新建","CONFIRM_$name")
+                } else {
+                    // 首次打开和重新进入都先核对电脑，确认前不能建立终端。
+                    waitFor("EMPTY_$name") { created.size == if (name == "A") 0 else 2 }
+                    tap("确认新建","CONFIRM_$name")
+                }
                 waitFor("PROMPT_$name") {
                     text.contains("~$name-豆芽🌱~") &&
                         if (name == "B") tabs.size == 2 && tabs.last() !in resized

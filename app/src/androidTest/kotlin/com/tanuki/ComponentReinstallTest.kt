@@ -38,6 +38,53 @@ class ComponentReinstallTest {
         RuntimeManager.deleteTree(directory)
     }
 
+    /** 合成组件标记只用于进入准入检查，不安装或执行客体，不改设备的运行方式。 */
+    @Test fun refusedBackgroundCheckPreservesHealthAndReport(): Unit = runBlocking(Dispatchers.IO) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "probe-refused-").toFile()
+        val fixture = FixtureContext(context, directory)
+        val m = RuntimeManager(fixture)
+        try {
+            check(m.awaitInitialized())
+            val paths = m.paths
+            marker(File(paths.root, ".base-verified"), RuntimeManager.UBUNTU + " " + RuntimeManager.UBUNTU_SHA)
+            marker(File(paths.node, ".component-version"), RuntimeManager.NODE)
+            marker(File(paths.node, "bin/node"), "fixture")
+            val npm = File(paths.node, "lib/node_modules/npm/bin/npm-cli.js")
+            marker(npm, "fixture")
+            check(npm.setExecutable(true, true))
+            android.system.Os.symlink("../lib/node_modules/npm/bin/npm-cli.js", File(paths.node, "bin/npm").path)
+            m.components.refresh(false)
+            check(m.components.baseReady() && !m.backends.rootAccess.allowed)
+            val original = """{"backend":"PROOT","count":60,"exit":0,"at":1234}"""
+            val report = "background-diagnostics.json"
+            paths.atomic(report, original)
+            val prefs = fixture.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            for (stopped in listOf(true, false)) {
+                check(prefs.edit().putBoolean("stopped", stopped).commit())
+                EngineLaunchPreferences.store(fixture, if (stopped) "PROOT" else RootLaunch.COMPAT, automatic = false)
+                check(stopped || m.backends.picker().fallback)
+                val hint = checkNotNull(m.backgroundProbeHint())
+                assertTrue(hint.contains(if (stopped) "启动环境" else "运行方式"))
+                m.state.value = m.state.value.copy(environment = EnvironmentState.READY, health = HealthState.HEALTHY)
+                val previous = m.state.value
+                val selection = EngineLaunchPreferences.snapshot(fixture)
+                m.backgroundProbe()
+                withTimeout(10_000) { while (m.hasActiveOperation) delay(10) }
+                assertEquals(original, paths.read(report))
+                assertEquals(previous.health, m.state.value.health)
+                assertEquals(previous.environment, m.state.value.environment)
+                assertEquals(previous.failedOperation, m.state.value.failedOperation)
+                assertEquals(previous.failureRevision, m.state.value.failureRevision)
+                assertNull(paths.read("transaction"))
+                assertTrue(m.state.value.stage.contains(if (stopped) "启动环境" else "运行方式"))
+                assertEquals(stopped, m.backends.stopped)
+                assertEquals(selection, EngineLaunchPreferences.snapshot(fixture))
+                assertFalse(m.hasLiveChild)
+            }
+        } finally { cleanup(m, directory) }
+    }
+
     /** 只验证临时环境的事务与偏好。未安装任何客体，不下载组件或运行命令。 */
     @Test fun recoveredComponentReplacementDropsOldResultsButKeepsUserChoice(): Unit = runBlocking(Dispatchers.IO) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -94,6 +141,7 @@ class ComponentReinstallTest {
         val directory=File(context.cacheDir,"component-real-${System.nanoTime()}").apply { mkdirs() }
         val m=RuntimeManager(FixtureContext(context,directory))
         try {
+            assertTrue(m.awaitInitialized())
             for((name,sha) in archives.take(2)) {
                 val source=File(downloads,name)
                 if(source.isFile) {
@@ -147,10 +195,24 @@ class ComponentReinstallTest {
             assertEquals(BaseStatus.VERIFIED, m.components.verification.status.value)
             assertEquals(nodeHash,Downloader.hash(File(m.paths.node,"bin/node")))
             nodeVersion();assertData()
+            suspend fun verifyStoppedAndResume() {
+                assertTrue(owner.stopped)
+                assertEquals(selection, EngineLaunchPreferences.snapshot(m.context))
+                assertEquals(0, m.localAgentCount)
+                assertFalse(m.hasLiveChild)
+                assertFalse(m.components.state.value.dshInstalled)
+                val denied = runCatching { m.launcher.run(m.paths.root, listOf("/bin/true")) }.exceptionOrNull()
+                assertTrue(denied is IllegalStateException && denied.message.orEmpty().contains("已停止"))
+                assertTrue(owner.stopped)
+                owner.current.start()
+                assertFalse(owner.stopped)
+            }
+            owner.current.stop()
             m.components.uninstall(RuntimeComponent.NODE);awaitIdle(m)
             assertFalse(m.components.state.value.nodeInstalled)
             assertTrue(m.components.state.value.ubuntuInstalled);assertData()
             m.components.install(RuntimeComponent.NODE);awaitIdle(m)
+            verifyStoppedAndResume()
             assertTrue(m.components.state.value.nodeInstalled);nodeVersion();assertData()
             assertFalse(m.components.state.value.dshInstalled)
             assertFalse(File(m.paths.pnpm, "${RuntimeManager.PNPM}/.verified").exists())
@@ -165,6 +227,7 @@ class ComponentReinstallTest {
                 archive.copyTo(File(m.paths.downloads, pluginArchive))
             }
             m.mutation.withLock { m.ensurePnpm() }
+            owner.current.stop()
             m.components.uninstall(RuntimeComponent.UBUNTU);awaitIdle(m)
             assertFalse(m.components.state.value.ubuntuInstalled)
             assertTrue(m.components.state.value.nodeInstalled)
@@ -172,6 +235,7 @@ class ComponentReinstallTest {
             assertEquals(nodeHash,Downloader.hash(File(m.paths.node,"bin/node")));assertData()
             // Reinstall Ubuntu again; required-tool checks must preserve the independent Node and user data.
             m.components.install(RuntimeComponent.UBUNTU);awaitIdle(m)
+            verifyStoppedAndResume()
             assertTrue(m.components.state.value.ubuntuInstalled);nodeVersion();assertData()
             val pnpm=m.launcher.run(m.paths.root,listOf("/opt/node/bin/node","/opt/pnpm/${RuntimeManager.PNPM}/package/bin/pnpm.cjs","--version"))
             assertEquals(pnpm.stderr,0,pnpm.exitCode)

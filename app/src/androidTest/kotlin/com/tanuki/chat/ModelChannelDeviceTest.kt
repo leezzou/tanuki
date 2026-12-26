@@ -97,7 +97,7 @@ class ModelChannelDeviceTest {
                 var runningEndpoint: DshEndpoint? = null
                 suspend fun withEngine(engine: EngineLaunchMode, block: suspend (DshNativeClient) -> Unit) {
                     val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node") + entry,
-                        phoneFiles = true, startupTools = startup, startupConfig = DshStartupConfig(), launchMode = engine)
+                        phoneFiles = true, sessionTools = DshSessionTools(startup, DshStartupConfig()), launchMode = engine)
                     process = child
                     check(child.launchMode == engine)
                     exercise(child, block, failures) { runningEndpoint = it }

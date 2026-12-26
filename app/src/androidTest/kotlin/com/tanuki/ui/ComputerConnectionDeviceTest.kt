@@ -407,6 +407,32 @@ class ComputerConnectionDeviceTest {
         }
     }
 
+    @Test fun preparingComputerCanShowQrInstructionsBeforeOpeningScanner() {
+        val fixture = choices()
+        choose("电脑怎么准备？")
+        val target = "https://github.com/leezzou/tanuki/releases/download/v${com.tanuki.BuildConfig.VERSION_NAME}/douya-ssh.mjs"
+        for (platform in listOf("Mac", "Windows", "Linux")) {
+            choose(platform)
+            compose.onNodeWithText("去填写地址").assertExists()
+            compose.onNodeWithText(target).assertDoesNotExist()
+            choose("用电脑生成二维码")
+            compose.onNodeWithText(target).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("复制下载链接").assertHasClickAction()
+            compose.onNodeWithText("node douya-ssh.mjs").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("从图片识别").assertDoesNotExist()
+            choose("收起二维码说明")
+            compose.onNodeWithText(target).assertDoesNotExist()
+        }
+        choose("用电脑生成二维码")
+        choose("去扫码")
+        compose.onNodeWithText("从图片识别").assertExists()
+        compose.onNodeWithText(target).assertDoesNotExist()
+        compose.runOnIdle {
+            assertNull(fixture.address)
+            assertEquals(0, fixture.launches)
+        }
+    }
+
     @Test fun preparationShowsOnePlatformAndEntersAddressWithoutScanning() {
         val fixture = choices()
         choose("电脑怎么准备？")
@@ -442,6 +468,8 @@ class ComputerConnectionDeviceTest {
         choose("地址和用户名在哪？")
         compose.onNode(secret).assertDoesNotExist()
         choose("Mac")
+        choose("用电脑生成二维码")
+        compose.onNode(secret).assertDoesNotExist()
         choose("去填写地址")
         assertEquals("fixture@example.invalid", compose.onNodeWithText("电脑地址")
             .fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
@@ -467,6 +495,7 @@ class ComputerConnectionDeviceTest {
         choose("二维码在哪？")
         compose.onNodeWithText("从图片识别").assertDoesNotExist()
         choose("Linux")
+        compose.onNodeWithText("复制下载链接").assertHasClickAction()
         compose.onNodeWithText("node douya-ssh.mjs").performScrollTo().assertIsDisplayed()
         choose("DSH Go 电脑版")
         compose.onNodeWithText("node douya-ssh.mjs").assertDoesNotExist()

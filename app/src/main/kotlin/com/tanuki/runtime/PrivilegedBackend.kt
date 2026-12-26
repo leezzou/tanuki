@@ -53,7 +53,7 @@ internal object RootPermission {
 // 只读清单与终端使用同一客体的普通用户。写操作和登录仍持互斥的兼容装载器租约。
 internal val CommandKind.inPrivilegedGuest: Boolean get() = when (this) {
     CommandKind.INVENTORY, CommandKind.ONLINE_INVENTORY, CommandKind.BRIDGE,
-    CommandKind.SESSION, CommandKind.TERMINAL, CommandKind.PROBE -> true
+    CommandKind.SESSION, CommandKind.TERMINAL, CommandKind.PROBE, CommandKind.DIAGNOSTIC -> true
     CommandKind.CLIENT, CommandKind.MAINTENANCE -> false
 }
 

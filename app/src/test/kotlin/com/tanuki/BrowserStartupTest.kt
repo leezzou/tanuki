@@ -3,6 +3,8 @@ package com.tanuki
 import com.tanuki.browser.BrowserStartup
 import com.tanuki.browser.awaitBrowserAction
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -32,6 +34,27 @@ class BrowserStartupTest {
             },
             closed = { it.closed }
         )
+    }
+
+    @Test fun passiveWindowOnlyObservesSuccessfulAcquisitions() = runBlocking {
+        withTimeout(10_000) {
+            val f = Load()
+            val window = async(start = CoroutineStart.UNDISPATCHED) { f.startup.available.filterNotNull().first() }
+            assertEquals(0, f.count.get())
+            assertNull(f.startup.acquire { false })
+            val tool = async { f.startup.acquire { true } }
+            f.reading.await()
+            assertFalse(window.isCompleted)
+            f.release.countDown()
+            val original = requireNotNull(tool.await())
+            assertSame(original, window.await())
+            assertSame(original, f.startup.available.value)
+            original.closed = true
+            val next = requireNotNull(f.startup.acquire { true })
+            assertNotSame(original, next)
+            assertSame(next, f.startup.available.value)
+            assertEquals(2, f.count.get())
+        }
     }
 
     @Test fun concurrentColdStartDoesNotPublishEmptyLibraryOrDuplicateController() = runBlocking {

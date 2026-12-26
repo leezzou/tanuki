@@ -191,8 +191,9 @@ class LocalEnginesTest {
         val version = InstrumentationRegistry.getArguments().getString("engineVersion") ?: RuntimeManager.DSH
         val args = RuntimeFailurePolicy().startArguments(version, false, false)
         val child = runtime.launcher.start(runtime.paths.root, listOf("/opt/node/bin/node") + args,
-            phoneFiles = true, startupTools = DshStartup.prepare(context, runtime.paths),
-            startupConfig = DshStartupConfig(), launchMode = mode)
+            phoneFiles = true, sessionTools = DshSessionTools(
+                checkNotNull(DshStartup.prepare(context, runtime.paths)), DshStartupConfig()
+            ), launchMode = mode)
         val endpoint = CompletableDeferred<String>()
         val collect = async(Dispatchers.IO) {
             val result = runtime.launcher.collect(child) { line ->

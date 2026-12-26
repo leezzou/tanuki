@@ -94,14 +94,22 @@ Future<List<String>?> _pickModels(
   required Iterable<String> initial,
   bool allowEmpty = false,
   bool complete = true,
+  bool chooseDefault = false,
   Wire? channel,
 }) => showModalBottomSheet<List<String>>(
   context: context,
   sheetAnimationStyle: panelMotion(context),
   useSafeArea: true,
   isScrollControlled: true,
-  builder: (context) =>
-      _MultiModelList(title, catalog, initial, allowEmpty, channel, complete),
+  builder: (context) => _MultiModelList(
+    title,
+    catalog,
+    initial,
+    allowEmpty,
+    channel,
+    complete,
+    chooseDefault: chooseDefault,
+  ),
 );
 
 class _MultiModelList extends StatefulWidget {
@@ -111,20 +119,22 @@ class _MultiModelList extends StatefulWidget {
     this.initial,
     this.allowEmpty,
     this.channel,
-    this.complete,
-  );
+    this.complete, {
+    required this.chooseDefault,
+  });
   final String title;
   final List<String> catalog;
   final Iterable<String> initial;
   final bool allowEmpty;
   final bool complete;
+  final bool chooseDefault;
   final Wire? channel;
   @override
   State<_MultiModelList> createState() => _MultiModelListState();
 }
 
 class _MultiModelListState extends State<_MultiModelList> {
-  late final selected = widget.initial.toSet();
+  late Set<String> selected = widget.initial.toSet();
   late final models = {...widget.catalog, ...widget.initial}.toList();
   String query = '';
   @override
@@ -203,7 +213,7 @@ class _MultiModelListState extends State<_MultiModelList> {
                               final id = shown[index];
                               final added = selected.contains(id);
                               final known = _channelLabel(widget.channel, id);
-                              return CheckboxListTile(
+                              final tile = CheckboxListTile(
                                 controlAffinity:
                                     ListTileControlAffinity.leading,
                                 value: added,
@@ -227,6 +237,33 @@ class _MultiModelListState extends State<_MultiModelList> {
                                     selected.remove(id);
                                   }
                                 }),
+                              );
+                              if (!widget.chooseDefault) return tile;
+                              final primary = added && selected.first == id;
+                              // 与勾选区域分开，设置默认值不改变勾选状态，返回时可放弃修改。
+                              return Row(
+                                children: [
+                                  Expanded(child: tile),
+                                  if (!added)
+                                    const SizedBox(width: 48)
+                                  else
+                                    IconButton(
+                                      tooltip: primary
+                                          ? '当前默认模型 $id'
+                                          : '将 $id 设为默认',
+                                      icon: Icon(
+                                        primary
+                                            ? Icons.star_rounded
+                                            : Icons.star_border_rounded,
+                                        color: primary
+                                            ? theme.colorScheme.primary
+                                            : null,
+                                      ),
+                                      onPressed: () => setState(
+                                        () => selected = {id, ...selected},
+                                      ),
+                                    ),
+                                ],
                               );
                             },
                           ),

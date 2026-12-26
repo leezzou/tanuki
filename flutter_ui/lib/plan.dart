@@ -101,6 +101,7 @@ class _AccountControlsState extends State<_AccountControls>
   bool reading = false;
   bool welcoming = false;
   String? problem;
+  final _failedRefreshes = <String>{};
 
   @override
   void initState() {
@@ -291,7 +292,12 @@ class _AccountControlsState extends State<_AccountControls>
       });
       if (!mounted || turn != generation || chat.has('remote')) return;
       if (reply is! Map) throw PlatformException(code: 'plan_state');
-      setState(() => frame = Wire.from(reply));
+      setState(() {
+        frame = Wire.from(reply);
+        if (method == 'hubPlanRefresh' || method == 'hubPlanLogout') {
+          _failedRefreshes.remove(row?['id']);
+        }
+      });
       if (_pendingPlan(frame)) {
         _schedule();
       } else {
@@ -303,14 +309,22 @@ class _AccountControlsState extends State<_AccountControls>
       }
     } on PlatformException {
       if (mounted && turn == generation)
-        setState(
-          () => problem = switch (method) {
+        setState(() {
+          // 有缓存时账号行仍可正常选模，刷新失败的重试入口跟随原账号。
+          if (widget.deepSeek &&
+              method == 'hubPlanRefresh' &&
+              row != null &&
+              row['available'] != false) {
+            _failedRefreshes.add(row['id'] as String);
+            return;
+          }
+          problem = switch (method) {
             'hubPlanRename' => '请使用不同的账号名称',
             'hubPlanStart' => '无法打开授权页，请检查系统浏览器',
             'hubPlanRefresh' => '获取模型失败，请重试',
             _ => '账号操作未完成，请重试',
-          },
-        );
+          };
+        });
     } finally {
       if (mounted && turn == generation) setState(() => working = false);
     }
@@ -438,12 +452,12 @@ class _AccountControlsState extends State<_AccountControls>
 
   Future<void> _select(Wire row) async {
     if (row['signedIn'] != true) return _menu('login', row);
+    if (row['enabled'] == false) return widget.scope(row);
     if (row['available'] == false) return _menu('refresh', row);
     if (_needsAudience(row)) return widget.scope(row);
     final target = chat.has('cli') ? chat.text('program') : 'DSH';
     if (!_idleModelSelection(chat) && !_canChoose(row, target))
       return widget.scope(row);
-    if (row['enabled'] == false) return widget.scope(row);
     await showModelPicker(context, chat, profileId: row['id'] as String);
     if (mounted) await widget.reload();
   }
@@ -501,10 +515,50 @@ class _AccountControlsState extends State<_AccountControls>
     };
     final connected = widget.rows.any((r) => r['signedIn'] == true);
     if (widget.deepSeek) {
+      // 账号自己的目录错误只出现在对应账号，新增入口不重复显示「点此刷新」。
+      final owner = frame['profileId'];
+      final forAccount = owner is String && owner.isNotEmpty;
+      String? retryLabel(Wire row) {
+        if (pending ||
+            row['signedIn'] != true ||
+            row['enabled'] == false ||
+            row['available'] == false)
+          return null;
+        if (_failedRefreshes.contains(row['id'])) return '获取模型失败，请重试';
+        return forAccount &&
+                row['id'] == owner &&
+                problem == null &&
+                issue.isNotEmpty
+            ? issue
+            : null;
+      }
+
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          for (final row in widget.rows) _account(row, working || pending),
+          if (!pending && problem != null)
+            Text(
+              problem!,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
+          for (final row in widget.rows) ...[
+            _account(row, working || pending),
+            if (retryLabel(row) case final String label)
+              TextButton.icon(
+                onPressed: working ? null : () => _menu('refresh', row),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: Text(label),
+              )
+            else if (forAccount &&
+                row['id'] == owner &&
+                row['signedIn'] != true &&
+                frame['stage'] == 'idle' &&
+                problem == null &&
+                issue.isNotEmpty)
+              Text(issue, style: theme.textTheme.bodySmall),
+          ],
           if (widget.rows.length < 32 || pending)
             _HubRow(
               Icons.person_outline_rounded,
@@ -512,7 +566,7 @@ class _AccountControlsState extends State<_AccountControls>
               working || pending ? null : () => _execute('hubPlanStart'),
               detail: pending
                   ? status
-                  : issue.isNotEmpty
+                  : !forAccount && problem == null && issue.isNotEmpty
                   ? issue
                   : '登录后选择可使用此账号的助手',
               end: pending && (frame['canCancel'] == true || problem != null)

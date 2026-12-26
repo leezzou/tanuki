@@ -109,3 +109,26 @@ object DshStartup {
         }
     }
 }
+
+/** 只在启动所选会话时附加缓存和文件工具，安装器、终端和其他助手均使用普通客体参数。 */
+internal class DshSessionTools(
+    private val script: File, private val config: DshStartupConfig
+) : GuestSessionTools {
+    override fun resolve(root: File, arguments: List<String>, enablePhoneTools: Boolean): GuestSessionTools.Launch? {
+        val directory = script.parentFile ?: return null
+        if (script.name != DshStartup.SCRIPT_NAME || arguments.firstOrNull() != "/opt/node/bin/node" ||
+            !Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+            !Files.isRegularFile(script.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        val mount = File(root, DshStartup.GUEST_DIR.removePrefix("/")).toPath()
+        check(!Files.isSymbolicLink(mount.parent) && !Files.isSymbolicLink(mount)) { "启动支持挂载点被重定向" }
+        Files.createDirectories(mount)
+        val overlay = File(directory, DshStartup.OVERLAY).toPath()
+        val prepared = DshStartup.overlay(arguments, enablePhoneTools &&
+            Files.isRegularFile(overlay, LinkOption.NOFOLLOW_LINKS))
+        return GuestSessionTools.Launch(
+            listOf("-b", "${directory.absolutePath}:${DshStartup.GUEST_DIR}"),
+            config.environment() + "TANUKI_DSH_SESSION_LOG=1",
+            listOf(arguments.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + prepared.drop(1)
+        )
+    }
+}

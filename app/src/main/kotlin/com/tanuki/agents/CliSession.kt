@@ -236,6 +236,8 @@ internal class CliSession(
                         val failure = if (kind == "error" && !remote && authorize != null && authorized &&
                             frame.optString("reason") == "modelRequest" && frame.opt("status") is Int)
                             modelFailure(frame.getInt("status"),provider,navigated) else null
+                        // 只让宿主复核真实请求所用的独立账号。桥发来的渠道名和复核标记都不能代替本机授权。
+                        val checkDeepSeekLogin = failure != null && provider == "deepseek-login" && frame.opt("status") == 401
                         // 本机工具历史检查先于 modelStarted，不能为显示原因而提交草稿。
                         val invalidHistory = pendingModel && frame.optString("cause") in setOf("toolHistory","toolReference")
                         val incomplete = if (kind == "error" && !remote && authorize != null && (authorized || invalidHistory) &&
@@ -270,7 +272,8 @@ internal class CliSession(
                             managedCodex && reason == "reasoningContext" -> "DeepSeek 思考上下文无法续接，请新建对话后重试"
                             managedCodex && reason == "reasoningUnsupported" -> "当前 Codex 或渠道不支持所选思考强度，请改用默认设置"
                             !remote && authorize != null && reason == "channel" ->
-                                "此渠道不可用，请检查账号、模型和可见范围"
+                                if (browserInterrupted) "浏览器已接收打开指令。后续请求未获本机授权，本轮未完成。请核对渠道权限"
+                                else "此渠道不可用，请检查账号、模型和可见范围"
                             limited -> "Claude Code 无法打开工作区，当前环境缺少进程目录。请在设置 → 运行环境选择免 Root 方式"
                             request -> "Gemini 需要确认本机工作区的信任设置"
                             gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
@@ -291,7 +294,11 @@ internal class CliSession(
                             reason == "cancelled" -> reason
                             else -> ""
                         }, "message" to message)
-                        emit(if (historyKind == null) result else result + ("historyKind" to historyKind))
+                        emit(when {
+                            checkDeepSeekLogin -> result + ("checkDeepSeekLogin" to true)
+                            historyKind != null -> result + ("historyKind" to historyKind)
+                            else -> result
+                        })
                     }
                     else -> throw Failure("CLI 消息格式无效")
                 }

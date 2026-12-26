@@ -79,6 +79,8 @@ internal class BrowserFixtureServer : AutoCloseable {
     val requests = AtomicInteger()
     @Volatile var redirect = "$base/file"
     @Volatile var userAgent = ""
+    val modePages = AtomicInteger()
+    @Volatile var modePageAgent = ""
     private val pool = java.util.concurrent.Executors.newCachedThreadPool { task -> Thread(task, "browser-fixture-client").apply { isDaemon = true } }
     private val thread = Thread {
         while (!server.isClosed) {
@@ -86,17 +88,31 @@ internal class BrowserFixtureServer : AutoCloseable {
             pool.execute { runCatching { socket.use { connection ->
                 connection.soTimeout = 4000
                 val reader = connection.getInputStream().bufferedReader()
+                var requestAgent = ""
                 val path = reader.readLine().orEmpty().split(' ').getOrNull(1).orEmpty().substringBefore('?')
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (line.isEmpty()) break
-                    if (line.startsWith("User-Agent:", true)) userAgent = line.substringAfter(':').trim()
+                    if (line.startsWith("User-Agent:", true)) {
+                        requestAgent = line.substringAfter(':').trim()
+                        userAgent = requestAgent
+                    }
                 }
                 requests.incrementAndGet()
                 val output = connection.getOutputStream()
                 if (path == "/redirect") { output.write("HTTP/1.1 302 Found\r\nLocation: $redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()); return@use }
                 val binary = path in setOf("/file", "/short", "/slow")
-                val data = if (binary) FILE_BODY.toByteArray() else when (path) { "/full" -> FULL_PAGE_HTML; "/dsh" -> DSH_HTML; else -> HTML }.toByteArray()
+                val data = if (binary) FILE_BODY.toByteArray() else when (path) {
+                    // 只标记显示模式测试的主文档，图标等附带请求不能代表用户点了重新加载。
+                    "/mode-sample" -> {
+                        modePageAgent = requestAgent
+                        val visit = modePages.incrementAndGet()
+                        HTML.replace("<html>", "<html data-visit='$visit'>")
+                    }
+                    "/full" -> FULL_PAGE_HTML
+                    "/dsh" -> DSH_HTML
+                    else -> HTML
+                }.toByteArray()
                 val length = when (path) { "/short" -> data.size + 100; "/slow" -> 1_000_000; else -> data.size }
                 output.write(("HTTP/1.1 200 OK\r\nContent-Type: ${if (binary) "application/octet-stream" else "text/html; charset=utf-8"}\r\nContent-Length: $length\r\n" +
                     (if (binary) "Content-Disposition: attachment; filename=browser-fixture.txt\r\n" else "") + "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray())

@@ -147,6 +147,12 @@ internal fun diskUsage(directory: File, mountPlaceholder: File? = null): Long {
 internal class BaseInstallation {
     private val context = ThreadLocal<Mutex?>()
 
+    // 仅允许初始化和两个明确的安装事务。卸载、助手安装或普通自检不能按操作前缀借权。
+    fun ownerFor(label: String): BaseInstallation? = when (label) {
+        "initialize", "component-ubuntu", "component-node" -> this
+        else -> null
+    }
+
     suspend fun <T> during(mutation: Mutex, block: suspend () -> T): T {
         check(mutation.holdsLock(this)) { "环境维护需要独占操作" }
         return withContext(context.asContextElement(mutation)) { block() }

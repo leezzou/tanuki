@@ -101,6 +101,14 @@ void main() {
             state = {'stage': 'idle'};
           case 'hubPlanWelcomed':
             state = {...state, 'welcome': false};
+          case 'hubPlanRefresh':
+            final index = profiles.indexWhere(
+              (row) => row['id'] == args['profileId'],
+            );
+            profiles[index] = listed().singleWhere(
+              (row) => row['id'] == args['profileId'],
+            );
+            state = {'stage': 'connected', 'profileId': args['profileId']};
           case 'hubPlanLogout':
             profiles[0] = {
               ...profiles[0],
@@ -291,6 +299,54 @@ void main() {
     expect(actions.last.$2['profileId'], id);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final specific in [true, false]) {
+    testWidgets('未安装助手时可主动刷新 ChatGPT 分配列表，仅刷新目标和已开放账号，指定账号 $specific', (
+      t,
+    ) async {
+      await mount(t, connected: true);
+      chat.apply({
+        'id': '',
+        'online': false,
+        'installed': false,
+        'agentReady': false,
+      });
+      await t.pumpAndSettle();
+      profiles = [
+        profile(),
+        {...profile(), 'id': 'other', 'name': '其他账号', 'enabled': specific},
+        {...profile(), 'id': 'hidden', 'name': '未开放', 'visible': <String>[]},
+        {...profile(), 'id': 'out', 'name': '已退出', 'signedIn': false},
+      ];
+      listed = () => [
+        for (final row in profiles)
+          if (row['id'] == id)
+            {
+              ...row,
+              'modelNames': {'gpt-demo-a': '更新后的甲'},
+            }
+          else
+            row,
+      ];
+      if (specific) {
+        await tap(t, '登录 / API Key');
+        await tap(t, '账号登录');
+        await tap(t, '工作账号');
+      } else {
+        await tap(t, '切换模型');
+      }
+      expect(find.text('测试模型甲'), findsOneWidget);
+      expect(actions, isEmpty);
+      await t.tap(find.byTooltip('刷新模型'));
+      await t.pumpAndSettle();
+      expect(actions.single.$1, 'hubPlanRefresh');
+      expect(actions.single.$2['profileId'], id);
+      expect(refreshes, isEmpty);
+      expect(find.text('更新后的甲'), findsOneWidget);
+      expect(find.text('测试模型甲'), findsNothing);
+      expect(find.text('测试模型乙'), findsNothing);
+    });
+  }
 
   testWidgets('模型弹窗先刷新账号目录，覆盖旧名称，暂停后不请求', (t) async {
     await mount(t, connected: true);

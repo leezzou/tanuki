@@ -25,6 +25,11 @@ internal fun cliRoute(binding: String, config: JSONObject, login: String?) =
 internal fun orderedThreads(threads: Collection<AgentThread>): List<AgentThread> =
     threads.sortedWith(compareBy<AgentThread> { it.archived }.thenByDescending { it.lastUsed })
 
+// 服务端拒绝只触发复核。账号层确认退出且已轮换授权版本后，旧版本的窗口才需要提示。
+internal fun ChannelBinding.confirmedDeepSeekLogout(row: JSONObject?): Boolean =
+    hosted && !plan && row?.isDeepSeek() == true && row.opt("id") == id && row.opt("signedIn") == false &&
+        (row.opt("revision") as? String)?.let { it.isNotBlank() && it != revision } == true
+
 /** 每个 CLI 独享进程、对话和通知。只在主线程修改界面投影。 */
 internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + UUID.randomUUID()) {
     var connection = ""
@@ -62,6 +67,15 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     private var contextMarker = ""
     private val effortMarker get() = if (effortSupported && program == AgentProgram.CODEX &&
         channel != null && connection.isNotEmpty() && live && !loading && !running && !models.blocked && channelIssue.isEmpty()) marker else ""
+
+    // 不按模型或助手名称匹配，避免漏掉共享同一旧授权的窗口，也不能影响刚重新登录的版本。
+    // 返回值只表示归档中的续聊授权记录是否需要撤回，界面状态由本次错误事件统一刷新。
+    fun showDeepSeekLogout(source: ChannelBinding): Boolean {
+        val bound = channel ?: return false
+        if (!bound.hosted || bound.plan || bound.id != source.id || bound.revision != source.revision) return false
+        channelIssue = "请重新登录 DeepSeek"
+        return models.checkAccess(null)
+    }
 
     fun effortFor(expected: String, name: String): String {
         require(expected.isNotEmpty() && expected == effortMarker && name in setOf("none","low","high","max"))
@@ -528,6 +542,18 @@ internal class AgentPool(
         if (binding.agent == AgentProgram.ANTIGRAVITY && !managedAntigravityReady) CliSession.AGY_VERSION
         else binding.issue(accounts)
 
+    private suspend fun recheckDeepSeekLogin(source: ChannelBinding) {
+        if (remote || !sameHost()) return
+        val signedOut = withContext(agentStorageIo) {
+            try { source.confirmedDeepSeekLogout(accounts.find(source.id)) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { false }
+        }
+        if (!signedOut || !sameHost()) return
+        // 账号层已中断该授权的在途请求。这里只同步界面和归档，不再发停止指令覆盖真实失败回执。
+        for (thread in all.values) if (thread.showDeepSeekLogout(source)) save(thread)
+    }
+
     // 对同一账号的所有活动窗口同步提示。授权仍逐次检查，不从界面状态推断权限。
     suspend fun refreshChannels() {
         if (remote || !sameHost()) return
@@ -952,6 +978,7 @@ internal class AgentPool(
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.receive(event, rounds) { save(thread) }
                             if (event["type"] == "done") thread.models.pending?.let { validateModel(thread, it) }
+                            if (channel != null && event["checkDeepSeekLogin"] == true) recheckDeepSeekLogin(channel)
                             if (event["reason"] == "agyVersion") setup.invalidateAntigravity()
                             if (event["reason"] == "channel" || event["reason"] == "agyVersion") refreshChannels()
                             changed()

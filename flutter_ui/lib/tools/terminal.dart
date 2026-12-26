@@ -69,7 +69,7 @@ class _TerminalScreen extends Terminal {
   }
 }
 
-/// 每次点选才申请终端控制权。退出页面仅分离，明确「结束」才请求 Host 收回进程。
+/// 每次点选才申请终端控制权。离开会关闭本页的 SSH 终端，其他终端只分离显示。
 class TerminalPage extends StatefulWidget {
   const TerminalPage({
     super.key,
@@ -77,10 +77,16 @@ class TerminalPage extends StatefulWidget {
     required this.onSession,
     this.local = false,
     this.sshScope,
+    this.sshName = '',
+    this.stillConnected,
+    this.manageConnection,
   }) : assert(
          sshScope == null || (!local && sessionId == 'ssh' && sshScope != ''),
        );
   final String? sshScope;
+  final String sshName;
+  final bool Function()? stillConnected;
+  final VoidCallback? manageConnection;
   final bool local;
   final String sessionId;
   final ValueChanged<String> onSession;
@@ -94,6 +100,9 @@ class _TerminalPageState extends State<TerminalPage> {
   Widget build(BuildContext context) => _TerminalPane(
     key: ValueKey((widget.sessionId, widget.local, widget.sshScope)),
     sshScope: widget.sshScope,
+    sshName: widget.sshName,
+    stillConnected: widget.stillConnected,
+    manageConnection: widget.manageConnection,
     sessionId: widget.sessionId,
     local: widget.local,
   );
@@ -105,8 +114,14 @@ class _TerminalPane extends StatefulWidget {
     required this.sessionId,
     required this.local,
     required this.sshScope,
+    required this.sshName,
+    required this.stillConnected,
+    required this.manageConnection,
   });
   final String? sshScope;
+  final String sshName;
+  final bool Function()? stillConnected;
+  final VoidCallback? manageConnection;
   final bool local;
   final String sessionId;
   @override
@@ -122,6 +137,7 @@ class _TerminalPaneState extends State<_TerminalPane>
   );
   bool get ssh => widget.sshScope != null;
   bool askingExit = false;
+  bool leaving = false;
   late final StreamSubscription<dynamic> subscription;
   final focus = FocusNode();
   _TerminalIme? ime;
@@ -283,6 +299,23 @@ class _TerminalPaneState extends State<_TerminalPane>
   bool connecting = false;
   bool busy = false;
   bool listed = false;
+  // 只接受当前这次空列表展示的确认，旧按钮不能跨刷新、重试或切换电脑复用。
+  int emptyRevision = 0;
+  bool uncertainCreation = false;
+  String? creationError;
+  bool get currentPage =>
+      mounted && !leaving && (!ssh || widget.stillConnected?.call() != false);
+  bool get firstSsh =>
+      ssh && listed && !uncertainCreation && items.isEmpty && selected == null;
+  bool get canCreate =>
+      currentPage &&
+      !busy &&
+      !askingExit &&
+      !uncertainCreation &&
+      listed &&
+      widget.sessionId.isNotEmpty &&
+      ModalRoute.of(context)?.isCurrent == true;
+
   String? error;
   (int, int)? remoteSize;
   Object? sizing;
@@ -328,10 +361,11 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   Future<void> request(Future<void> Function() run) async {
-    if (busy || !mounted) return;
+    if (busy || !mounted || leaving) return;
     setState(() {
       busy = true;
       error = null;
+      if (!uncertainCreation) creationError = null;
     });
     try {
       await run();
@@ -346,17 +380,26 @@ class _TerminalPaneState extends State<_TerminalPane>
     }
   }
 
-  Future<void> refresh() => request(() async {
+  Future<void> refresh() => request(readWindows);
+
+  Future<void> readWindows() async {
+    if (!currentPage) return;
+    if (firstSsh) {
+      emptyRevision++;
+      listed = false;
+    }
     final rows = (await api.call<List>('terminals')).cast<_Row>();
-    if (!mounted) return;
+    if (!currentPage) return;
     final next = {for (final row in rows) row['id'] as String: row};
     items
       ..clear()
       ..addAll(next);
+    uncertainCreation = false;
+    creationError = null;
     listed = true;
     recent.removeWhere((id) => items[id]?['state'] != 'running');
     if (!items.containsKey(selected)) clearScreen();
-  });
+  }
 
   void clearScreen() {
     pausedDisplay = null;
@@ -370,7 +413,23 @@ class _TerminalPaneState extends State<_TerminalPane>
     ticket = selected = null;
   }
 
+  bool firstActionAllowed(int revision) =>
+      canCreate && firstSsh && !connecting && revision == emptyRevision;
+
+  void cancelFirst(int revision) {
+    if (!firstActionAllowed(revision)) return;
+    emptyRevision++;
+    Navigator.maybePop(context);
+  }
+
+  Future<void> confirmFirst(int revision) async {
+    if (!firstActionAllowed(revision)) return;
+    emptyRevision++;
+    await createTerminal();
+  }
+
   Future<void> create() async {
+    if (!canCreate || firstSsh) return;
     if (!await _confirm(
           context,
           '新建终端？',
@@ -379,8 +438,13 @@ class _TerminalPaneState extends State<_TerminalPane>
               : '命令直接使用当前用户权限，跳过助手审批。离开后进程继续运行。',
           '新建',
         ) ||
-        !mounted)
+        !canCreate ||
+        firstSsh)
       return;
+    await createTerminal();
+  }
+
+  Future<void> createTerminal() async {
     await request(() async {
       // 仅沿用当前可写窗口已稳定且宿主已接收的网格。首次创建、旋转中或旧回包未到时重新测量。
       final measured =
@@ -393,13 +457,33 @@ class _TerminalPaneState extends State<_TerminalPane>
               emulator?.settledGrid == remoteSize
           ? remoteSize
           : null;
-      final item = await api.call<_Row>('create', {
-        'cols': measured?.$1 ?? 80,
-        'rows': measured?.$2 ?? 24,
-      });
-      if (!mounted) return;
-      final id = item['id'] as String;
-      items[id] = item;
+      // 远端创建和手机收到结果有时间差。请求一发出，返回键就须保护可能已创建的窗口。
+      if (ssh) uncertainCreation = true;
+      final String id;
+      try {
+        final item = await api.call<_Row>('create', {
+          'cols': measured?.$1 ?? 80,
+          'rows': measured?.$2 ?? 24,
+        });
+        if (!currentPage) return;
+        id = item['id'] as String;
+        items[id] = item;
+      } catch (e) {
+        if (!ssh) rethrow;
+        if (!currentPage) return;
+        // 限额拒绝和回执丢失都先在同一请求内只读核对。发现新窗口也由用户选择是否连接。
+        final known = items.keys.toSet();
+        try {
+          await readWindows();
+        } catch (_) {
+          // 保留未确认状态和原始错误，关闭旧窗口不能解除保护。
+        }
+        if (currentPage && !items.keys.any((key) => !known.contains(key))) {
+          creationError = _error(e);
+        }
+        return;
+      }
+      uncertainCreation = false;
       await attach(id);
     });
   }
@@ -802,6 +886,17 @@ class _TerminalPaneState extends State<_TerminalPane>
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final disabled = busy || widget.sessionId.isEmpty;
+    final waitingForList = !listed || (uncertainCreation && items.isEmpty);
+    final confirmation = emptyRevision;
+    final reconnect =
+        ssh &&
+        selected != null &&
+        emulator == null &&
+        !connecting &&
+        !uncertainCreation &&
+        info?['state'] == 'running' &&
+        error != null;
+    final retryId = selected;
     final media = MediaQuery.of(context);
     final height =
         media.size.height - media.padding.vertical - media.viewInsets.vertical;
@@ -854,13 +949,18 @@ class _TerminalPaneState extends State<_TerminalPane>
                   : '会话终端',
             ),
       actions: [
-        if (selected == null && listed)
+        if (uncertainCreation && items.isNotEmpty)
+          TextButton(
+            onPressed: disabled ? null : refresh,
+            child: const Text('核对终端列表'),
+          )
+        else if (selected == null && !waitingForList)
           IconButton(
             tooltip: '刷新列表',
             icon: const Icon(Icons.refresh_rounded),
             onPressed: disabled ? null : refresh,
           ),
-        if (listed)
+        if (listed && !firstSsh && !uncertainCreation)
           IconButton(
             tooltip: '新建终端',
             icon: const Icon(Icons.add_rounded),
@@ -988,10 +1088,16 @@ class _TerminalPaneState extends State<_TerminalPane>
                             ),
                           ),
                         ),
-                      if (error != null && listed)
+                      if (creationError != null &&
+                          !waitingForList &&
+                          error == null)
+                        _Notice(creationError!),
+                      if (error != null && !waitingForList && !reconnect)
                         _Notice(
                           error!,
-                          retry: selected == null
+                          retry: uncertainCreation
+                              ? null
+                              : selected == null
                               ? refresh
                               : () => request(() => attach(selected!)),
                         ),
@@ -1021,6 +1127,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                               const SizedBox(width: 6),
                               Text(status),
                               if (!writable &&
+                                  !reconnect &&
                                   !connecting &&
                                   info!['state'] == 'running')
                                 TextButton(
@@ -1038,8 +1145,53 @@ class _TerminalPaneState extends State<_TerminalPane>
               ),
             Expanded(
               key: const ValueKey('terminal-screen'),
-              child: !listed && widget.sessionId.isNotEmpty
-                  ? _TerminalInitial(error: error, retry: busy ? null : refresh)
+              child: waitingForList && widget.sessionId.isNotEmpty
+                  ? _TerminalInitial(
+                      error: error ?? creationError,
+                      retry: busy ? null : refresh,
+                      uncertainCreation: uncertainCreation,
+                      host: widget.sshName,
+                      manage:
+                          widget.manageConnection != null &&
+                              !uncertainCreation &&
+                              !busy
+                          ? () {
+                              if (!mounted ||
+                                  listed ||
+                                  busy ||
+                                  leaving ||
+                                  uncertainCreation ||
+                                  items.isNotEmpty)
+                                return;
+                              widget.manageConnection?.call();
+                            }
+                          : null,
+                    )
+                  : reconnect
+                  ? _TerminalInitial(
+                      error: error,
+                      host: widget.sshName,
+                      retry: disabled
+                          ? null
+                          : () {
+                              if (!mounted ||
+                                  selected != retryId ||
+                                  retryId == null ||
+                                  widget.stillConnected?.call() == false ||
+                                  ModalRoute.of(context)?.isCurrent != true)
+                                return;
+                              request(() => attach(retryId));
+                            },
+                      reconnect: true,
+                    )
+                  : firstSsh
+                  ? _NewComputerTerminal(
+                      host: widget.sshName,
+                      cancel: () => cancelFirst(confirmation),
+                      create: disabled || connecting
+                          ? null
+                          : () => confirmFirst(confirmation),
+                    )
                   : emulator != null
                   ? Stack(
                       fit: StackFit.expand,
@@ -1151,9 +1303,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                                     : connecting
                                     ? '正在连接终端…'
                                     : items.isEmpty
-                                    ? (ssh
-                                          ? '打开一个电脑终端'
-                                          : widget.local
+                                    ? (widget.local
                                           ? '打开一个本机终端'
                                           : '当前会话没有打开的终端')
                                     : '选择上方终端以连接',
@@ -1170,7 +1320,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 20),
-                              if (!connecting)
+                              if (!connecting && !ssh)
                                 FilledButton.icon(
                                   onPressed: disabled ? null : create,
                                   icon: const Icon(Icons.add),
@@ -1195,19 +1345,30 @@ class _TerminalPaneState extends State<_TerminalPane>
     );
     if (!ssh) return page;
     return PopScope<void>(
-      canPop: !items.values.any((item) => item['state'] == 'running'),
+      canPop:
+          !uncertainCreation &&
+          !items.values.any((item) => item['state'] == 'running'),
       onPopInvokedWithResult: (didPop, _) async {
-        if (didPop || askingExit || !mounted) return;
+        // 退场动画结束前仍然 mounted。用户确认离开后，迟到的创建结果不能触发连接。
+        if (didPop) {
+          leaving = true;
+          return;
+        }
+        if (askingExit || !mounted || leaving) return;
         askingExit = true;
         try {
           final close = await _confirm(
             context,
             '关闭电脑终端？',
-            '退出会关闭本页所有 SSH 终端，正在执行的命令可能中断。',
+            uncertainCreation
+                ? '电脑可能已打开终端，退出会关闭本页的 SSH 终端。取消后可核对窗口。'
+                : '退出会关闭本页所有 SSH 终端，正在执行的命令可能中断。',
             '退出',
           );
-          if (close && mounted && ModalRoute.of(context)?.isCurrent == true)
+          if (close && mounted && ModalRoute.of(context)?.isCurrent == true) {
+            leaving = true;
             Navigator.of(context).pop();
+          }
         } finally {
           askingExit = false;
         }
@@ -1297,9 +1458,77 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 }
 
+// 首次 SSH 确认与空状态合并。关闭确认不会创建远程进程。
+class _NewComputerTerminal extends StatelessWidget {
+  const _NewComputerTerminal({
+    required this.host,
+    required this.create,
+    required this.cancel,
+  });
+  final VoidCallback cancel;
+  final String host;
+  final VoidCallback? create;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 16),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.terminal_rounded, size: 46, color: colors.primary),
+              const SizedBox(height: 16),
+              Text(
+                host.isEmpty ? '当前电脑' : host,
+                style: theme.textTheme.titleLarge,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '命令将以登录用户身份在电脑上运行。退出此页会关闭本页的 SSH 终端。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 22),
+              FilledButton.icon(
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('确认新建'),
+                onPressed: create,
+              ),
+              if (Navigator.canPop(context))
+                TextButton(
+                  onPressed: create == null ? null : cancel,
+                  child: const Text('取消'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 // 列表未返回时无法确定有没有会话。只在成功后展示空列表和创建入口。
 class _TerminalInitial extends StatelessWidget {
-  const _TerminalInitial({required this.error, required this.retry});
+  const _TerminalInitial({
+    required this.error,
+    required this.retry,
+    this.uncertainCreation = false,
+    this.reconnect = false,
+    this.host = '',
+    this.manage,
+  });
+  final String host;
+  final bool uncertainCreation;
+  final bool reconnect;
+  final VoidCallback? manage;
 
   final String? error;
   final VoidCallback? retry;
@@ -1322,7 +1551,23 @@ class _TerminalInitial extends StatelessWidget {
                 color: theme.colorScheme.onSurfaceVariant,
               ),
               const SizedBox(height: 16),
-              Text('未能读取终端列表', style: theme.textTheme.titleMedium),
+              Text(
+                reconnect
+                    ? '窗口已创建，尚未连接'
+                    : uncertainCreation
+                    ? '未能确认新终端'
+                    : '未能读取终端列表',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium,
+              ),
+              if (host.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  host,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.labelLarge,
+                ),
+              ],
               const SizedBox(height: 8),
               Semantics(
                 liveRegion: true,
@@ -1338,8 +1583,16 @@ class _TerminalInitial extends StatelessWidget {
               FilledButton.icon(
                 onPressed: retry,
                 icon: const Icon(Icons.refresh_rounded),
-                label: const Text('重试'),
+                label: Text(
+                  reconnect
+                      ? '重连此窗口'
+                      : uncertainCreation
+                      ? '核对终端列表'
+                      : '重试',
+                ),
               ),
+              if (manage != null)
+                TextButton(onPressed: manage, child: const Text('管理连接')),
             ],
           ),
         ),

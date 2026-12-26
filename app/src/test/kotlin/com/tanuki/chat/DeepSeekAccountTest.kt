@@ -184,6 +184,91 @@ class DeepSeekAccountTest {
         }
     }
 
+    @Test fun 旧请求迟到的401不能注销已重连的同一账号() = runBlocking {
+        withTimeout(5_000) {
+            val id = broker.connect(grant, "fixture-user")
+            val row = profiles.changeAccess(id, mapOf("visible" to listOf("CODEX")))
+            val choice = PlanSelection(id, row.getString("revision"), model, "CODEX")
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            // 模拟已经读到响应码、但关闭旧连接与重新授权先完成的情况。
+            service.onRequest = {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    started.complete(Unit)
+                    release.await()
+                    throw PlanApiFailure(401)
+                }
+            }
+            val old = async { runCatching { broker.stream(choice,body,{},ByteArrayOutputStream()) } }
+            try {
+                started.await()
+                assertTrue(broker.logout(id))
+                assertEquals(id,broker.connect(grant,"fixture-user",renewal(id)))
+                val fresh = profiles.get(id).getString("revision")
+                assertNotEquals(choice.revision, fresh)
+                release.complete(Unit)
+                assertTrue(old.await().isFailure)
+                assertTrue(profiles.get(id).getBoolean("signedIn"))
+                assertEquals(fresh, profiles.get(id).getString("revision"))
+                assertEquals(grant, vault.get("auth_$id"))
+            } finally { release.complete(Unit) }
+        }
+    }
+
+    @Test fun 独立账号拒绝后只提示同一旧授权且保留两个窗口各自的失败与草稿() = runBlocking {
+        val id = broker.connect(grant, inlineId = "fixture-user")
+        val row = profiles.changeAccess(id, mapOf("visible" to listOf("CLAUDE", "CODEX")))
+        val revision = row.getString("revision")
+        fun binding(program: AgentProgram, selected: String) =
+            checkNotNull(profiles.launchBinding(program, AgentModelChoice(id,revision,selected)))
+        val source = binding(AgentProgram.CODEX, model)
+        val shared = binding(AgentProgram.CLAUDE, "deepseek-second")
+        val prior = checkNotNull(CliHistoryAccess.read(shared, row))
+        fun window(link: ChannelBinding, status: String) = AgentThread(link.agent).apply {
+            connection = "test"
+            channel = link
+            activeModel = link.model
+            live = true
+            loading = false
+            error = status
+            draft = "草稿-$status"
+        }
+        val codex = window(source, "401")
+        val claude = window(shared, "403").also { it.models.connected(prior) }
+        val other = window(shared.copy(id = "deepseek-" + "a".repeat(32)), "无关")
+        val next = window(source.copy(revision = "new"), "新授权")
+        val choice = PlanSelection(id, revision, model, "CODEX")
+        suspend fun send(status: Int) {
+            service.status = status
+            val error = runCatching { broker.stream(choice,body,{},ByteArrayOutputStream()) }.exceptionOrNull()
+            assertTrue(error is PlanApiFailure && error.status == status)
+        }
+        send(403)
+        assertFalse(source.confirmedDeepSeekLogout(profiles.get(id)))
+        send(401)
+        val expired = profiles.get(id)
+        assertTrue(source.confirmedDeepSeekLogout(expired))
+        assertFalse(source.confirmedDeepSeekLogout(null))
+        assertFalse(other.channel!!.confirmedDeepSeekLogout(expired))
+        val changedHistory = listOf(codex,claude,other,next).filter { it.showDeepSeekLogout(source) }
+        assertEquals(listOf(claude), changedHistory)
+        assertFalse(claude.showDeepSeekLogout(source))
+        for ((thread,status) in listOf(codex to "401",claude to "403",other to "无关",next to "新授权")) {
+            val affected = thread === codex || thread === claude
+            val frame = thread.frame()
+            assertEquals(affected, frame["agentChannelBlocked"])
+            assertEquals(if (affected) "" else thread.activeModel, frame["currentModel"])
+            assertEquals(affected, "重新登录" in thread.channelIssue)
+            assertEquals(status, thread.error)
+            assertEquals("草稿-$status", thread.draft)
+            assertTrue(thread.live)
+        }
+        service.status = 200
+        val renewal = DeepSeekRenewal(id,expired.getString("revision"))
+        assertEquals(id,broker.connect(grant,"fixture-user",renewal))
+        assertFalse(source.confirmedDeepSeekLogout(profiles.get(id)))
+    }
+
     @Test fun 暂时断网保留缓存而拒绝授权会使既有会话失效() = runBlocking {
         val id = broker.connect(grant)
         profiles.changeAccess(id,mapOf("visible" to listOf("CODEX")))

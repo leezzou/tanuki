@@ -189,7 +189,8 @@ data class TanukiUiCallbacks(
     val onboardingOpen: () -> Unit = {},
     val onboardingDismissBanner: () -> Unit = {},
     val computerVerified: () -> Unit = {},
-    val forgetChangedHostKey: suspend (HostKeyReview) -> Boolean = { false }
+    val forgetChangedHostKey: suspend (HostKeyReview) -> Boolean = { false },
+    val backgroundProbeHint: () -> String? = { null }
 )
 
 internal val Snapshot.tanukiBusy: Boolean get() = operationActive
@@ -777,8 +778,11 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         Caption("模型上下文会发送至你选择的 API 服务商。工具执行在 DSH 中逐次确认；停止后的任务不会自动重放。")
         ActionRow("重启 DSH", "可能中断当前任务", enabled = s.dsh.matches(DshVersions.VERSION) && s.environment == EnvironmentState.READY && !s.tanukiBusy && s.update != UpdateState.RECOVERY_REQUIRED) { c.command("RESTART") }
         ActionRow("固定健康检查", enabled = s.tanukiIdle && s.environment == EnvironmentState.READY) { c.command("HEALTH") }
-        ActionRow("一分钟后台自检", "专用目录计数 60 次，不调用模型 API", enabled = !s.tanukiBusy && s.environment == EnvironmentState.READY) { c.command("BACKGROUND") }
+        val probeHint = c.backgroundProbeHint()
+        ActionRow("一分钟后台自检", probeHint ?: "用当前运行方式计时并写入临时文件 60 次，不调用模型 API",
+            enabled = probeHint == null && !s.tanukiBusy && s.environment == EnvironmentState.READY) { c.command("BACKGROUND") }
         Text(s.stage, style = MaterialTheme.typography.bodySmall)
+        if (model.backgroundResult != null) Caption("上次完成的后台自检")
         SelectableCopy(model.backgroundResult ?: "暂无完整的后台自检结果")
         TanukiDetails("设备信息") { SelectableCopy(model.deviceInfo) }
         TanukiDetails("最近事件") { SelectableCopy(s.events.takeLast(12).joinToString("\n").ifBlank { "暂无事件" }) }

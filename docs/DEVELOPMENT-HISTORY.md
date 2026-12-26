@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-25 手机连接电脑与模型回传
+
+[0.1.46](https://github.com/leezzou/tanuki/releases/tag/v0.1.46) 对应 133a6915776f034fb507f1d504466bea15ef1c45，[PR #137](https://github.com/leezzou/tanuki/pull/137)。开发签名 ARM64，包名 com.tanuki.modern.workspacecheck，版本码 51，minSdk 26，targetSdk 28。APK 共 31,660,864 字节，SHA-256 为 e65407b8b2e205a6cff3ab9198ffb0908195360353b378af6f8ab150368f6589。
+
+该版打通普通 SSH、电脑多窗口终端、桌面配对与 Claude 工具回传错误提示。后续版本补充桌面端 Codex 和 Claude Code、普通 SSH 二维码、单独配置账号及覆盖升级验证。各版本测试范围和原有限制见[验收记录](TEST-REPORT.md)，连接和权限说明见[远程主机](REMOTE-HOST.md)。公网、真实手机、真实账号及长时间后台仍需单独验收。
+
 ## 2026-12-25 账号、助手与工作区
 
 [0.1.45](https://github.com/leezzou/tanuki/releases/tag/v0.1.45) 对应 6344cf945d1c94630f46c6b1ca7224bd37ea8d70，由 [PR #136](https://github.com/leezzou/tanuki/pull/136) 合入。开发签名 ARM64 包版本码 50，29,173,488 字节，SHA-256 为 `f4b7764a6e59c479764b5bad7acfa17e432c7d436c697301c51a75478ed70e2a`。该版拆开了助手可见范围、账号授权和默认模型，验证八款官方 CLI。旧账号不自动扩大权限，个人 CLI 登录不会变成其他助手的通用授权。

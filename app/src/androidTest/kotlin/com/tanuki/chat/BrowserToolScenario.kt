@@ -107,13 +107,14 @@ internal class BrowserToolScenario(
             it.optString("type") == "text" && "accepted" in it.optString("text")
         }
         check(JSONObject(receipt.getString("text")).getBoolean("accepted"))
-        awaitTitle("Ready")
         verifyOpenedOnce()
         stage("web-navigation-confirmed")
         return null
     }
 
     fun verifyOpenedOnce() {
+        // 本机在第二次推理前拒绝授权时，上游不会收到导航回执，也不能靠它等待 WebView 加载。
+        awaitTitle("Ready")
         check(navigations.get() == 1)
         check(last.getBoolean("ok") && last.getJSONObject("result").getBoolean("accepted"))
         val state = browser.state.value
