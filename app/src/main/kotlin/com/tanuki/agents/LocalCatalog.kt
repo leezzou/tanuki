@@ -16,6 +16,7 @@ internal class LocalEntry private constructor(
     val body: String?,
 ) {
     val skill get() = server == null
+    val http get() = server != null && JSONObject(server).getString("transport") == "streamable-http"
 
     fun visibleTo(program: AgentProgram) = enabled && program.name in agents
 
@@ -23,7 +24,7 @@ internal class LocalEntry private constructor(
         put("name",name)
         put("enabled",enabled)
         put("agents",agents.sorted())
-        if (server != null) put("http", JSONObject(server).getString("transport") != "stdio")
+        if (server != null) put("http", http)
         if (description != null) put("description", description)
     }
 
@@ -115,11 +116,19 @@ internal class LocalEntry private constructor(
     }
 }
 
+/** 仅限设置页手动检测。使用已保存的传输方式，不能影响服务启用、分配或调用授权。 */
+internal enum class LocalProbeAccess {
+    BLOCKED, HTTP_ONLY, READY;
+
+    fun permits(entry: LocalEntry) = !entry.skill && (this == READY || this == HTTP_ONLY && entry.http)
+}
+
 internal class LocalLibrary(val revision: Long, val rows: List<LocalEntry>) {
     fun find(skill: Boolean, name: String) = rows.singleOrNull { it.skill == skill && it.name == name }
     fun visible(program: AgentProgram, skill: Boolean) = rows.filter { it.skill == skill && it.visibleTo(program) }
-    fun view(ready: Boolean) = mapOf(
-        "revision" to revision, "ready" to ready,
+    fun view(access: LocalProbeAccess) = mapOf(
+        "revision" to revision, "ready" to (access == LocalProbeAccess.READY),
+        "httpReady" to (access != LocalProbeAccess.BLOCKED),
         "agents" to DeviceToolPolicy.supported.map { mapOf("program" to it.name,"title" to it.title) },
         "servers" to rows.filterNot { it.skill }.map { it.summary() },
         "skills" to rows.filter { it.skill }.map { it.summary() },

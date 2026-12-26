@@ -294,10 +294,22 @@ internal class CliSession(
                             reason == "cancelled" -> reason
                             else -> ""
                         }, "message" to message)
-                        emit(when {
-                            checkDeepSeekLogin -> result + ("checkDeepSeekLogin" to true)
-                            historyKind != null -> result + ("historyKind" to historyKind)
-                            else -> result
+                        // 只有这次真实执行过的本机工具和渠道判断能提供入口。忽略外部程序传入的入口、网址和错误原文。
+                        emit(buildMap<String,Any?> {
+                            putAll(result)
+                            if (checkDeepSeekLogin) put("checkDeepSeekLogin", true)
+                            if (historyKind != null) put("historyKind", historyKind)
+                            if (!remote && kind == "error" && reason != "cancelled") {
+                                if (browserInterrupted) put("errorBrowser", true)
+                                val accountIssue = when (result["reason"]) {
+                                    "modelRequest" -> frame.getInt("status") in setOf(401,402,403,404)
+                                    "modelIncomplete" -> frame.optString("cause") in setOf(
+                                        "localChannel","permission_error","authentication_error")
+                                    "channel" -> true
+                                    else -> false
+                                }
+                                if (accountIssue) put("errorAccounts", true)
+                            }
                         })
                     }
                     else -> throw Failure("CLI 消息格式无效")

@@ -253,6 +253,7 @@ private fun RemoteHostSettingsContent(
             it.sourceProfileId == model.remoteSourceProfileId && connectionsEnabled
     }
     val last = remember(expected) { expected?.recovery(RemoteRecoverySource.SAVED) }
+    val editable = remember(expected) { expected?.recovery(RemoteRecoverySource.SAVED, forEdit = true) }
     val failed = remember(expected) { expected?.recovery(RemoteRecoverySource.FAILED) }
     var confirmRetry by remember(active) { mutableStateOf<RemoteRecoverySource?>(null) }
 
@@ -267,7 +268,7 @@ private fun RemoteHostSettingsContent(
     }
 
     fun recover(source: RemoteRecoverySource, edit: Boolean = false, confirmed: Boolean = false) {
-        val target = expected?.let { controller.recoveryTarget(it, source) }
+        val target = expected?.let { controller.recoveryTarget(it, source, forEdit = edit) }
         if (target == null) {
             scanNotice = "连接已变化，请重新选择电脑"
             return
@@ -299,13 +300,13 @@ private fun RemoteHostSettingsContent(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        StatusCard(
+        ComputerStatusCard(
             model = model,
             onOpen = onConnected,
             onCancel = { model.remoteCancellableId?.let { c.cancelRemoteAttempt(it) } },
             onDisconnect = c.disconnectRemoteHost,
             onStopManaged = c.stopManagedRemote,
-            onEdit = last?.let { { recover(RemoteRecoverySource.SAVED, edit = true) } },
+            onEdit = editable?.let { { recover(RemoteRecoverySource.SAVED, edit = true) } },
             onForget = { confirmForget = c.forgetRemoteHost },
             onConnectSaved = last?.takeUnless {
                 failed != null && !failed.testOnly && it.config == failed.config && it.profileId == failed.profileId
@@ -625,7 +626,7 @@ private fun SafetyNote() {
 }
 
 @Composable
-private fun StatusCard(
+internal fun ComputerStatusCard(
     model: TanukiUiModel,
     onOpen: () -> Unit,
     onCancel: () -> Unit,
@@ -717,11 +718,19 @@ private fun StatusCard(
             }
 
             if (saved != null && available && !status.sshConnected && onEdit == null) {
-                Text("上次的配置已变化，请从“我的连接”重新选择。", style = MaterialTheme.typography.bodySmall)
+                Text(if (model.remoteSourceProfileId != null) "上次的配置已变化，请从“我的连接”重新选择。"
+                    else "上次的配置已变化，请重新输入电脑地址。", style = MaterialTheme.typography.bodySmall)
             }
             if (saved != null && available && !status.sshConnected && onConnectSaved != null) {
                 Button(onClick = onConnectSaved,modifier = Modifier.fillMaxWidth()) {
                     Text(if (saved.installLatest) "连接并准备最新版" else "连接上次的电脑")
+                }
+            }
+            // 用地址直连的电脑没有命名记录，主要操作不应藏在详情内。复用原来的身份与换机审批。
+            val quickLogin = saved?.sshOnly == true && saved.relay == null && model.remoteSourceProfileId == null
+            if (quickLogin && onEdit != null) {
+                OutlinedButton(onClick = onEdit, enabled = available, modifier = Modifier.fillMaxWidth()) {
+                    Text("修改登录")
                 }
             }
             if (saved != null || status.sshConnected) {
@@ -731,7 +740,7 @@ private fun StatusCard(
                         RemoteFact("主机密钥", status.fingerprint)
                     }
                     if (saved != null) {
-                        if (onEdit != null) TextButton(onClick = onEdit, enabled = available) { Text("编辑配置") }
+                        if (!quickLogin && onEdit != null) TextButton(onClick = onEdit, enabled = available) { Text("编辑配置") }
                         TextButton(onClick = onForget, enabled = available) { Text("清除配置与主机密钥") }
                     }
                 }

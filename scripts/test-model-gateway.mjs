@@ -508,9 +508,9 @@ async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelSta
     authorize:async()=>({provider:'deepseek-login',address,ticket:randomUUID(),reasoningRevision:revision}),
     onDenied:()=>assert.fail(),onReasoningUnavailable:()=>unavailable++}));
   const body={...sample('responses',false),model:selected,reasoning:{effort:selection??'high'}};
-  async function invoke(request=body) {
+  async function invoke(request=body,headers={}) {
     const reply=await fetch(local+(request.messages?'/v1/messages':'/v1/responses'),
-      {method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify(request)});
+      {method:'POST',headers:{...headers,authorization:'Bearer '+token},body:JSON.stringify(request)});
     const text=await reply.text();
     for(const hidden of ['internal-',revision,token,address,...tickets])assert.ok(!text.includes(hidden));
     return {text,status:reply.status};
@@ -1359,6 +1359,25 @@ function systemAddition() {
   body.messages.push(assistant,{role:'user',content:[result]},mid,{role:'user',content:'继续'});
   return {body,name,def,ref,addition,mid,result,assistant};
 }
+
+test('Claude 提供的兼容标记不随账号请求或跨协议渠道传递',async t=>{
+  const beta='mid-conversation-tool-changes-2026-07-01';
+  const headers={'anthropic-beta':beta+',unknown','anthropic-version':'forged'};
+  const {invoke,seen}=await deepSeekAccount(t,{claudeTools:['browser_view']});
+  const {body,mid}=systemAddition();
+  body.headers=headers;
+  body['anthropic-beta']=beta;
+  assert.equal((await invoke(body,headers)).status,200);
+  assert.deepEqual(seen[0].messages[3],mid);
+  assert.equal(seen[0].headers,undefined);
+  assert.equal(JSON.stringify(seen[0]).includes(beta),false);
+  for(const provider of ['openai','google']){
+    const other=await setup(t,provider);
+    assert.equal((await other.invoke('messages',false,{headers})).status,200);
+    assert.equal(other.seen[0].headers['anthropic-beta'],undefined);
+    assert.equal(other.seen[0].headers['anthropic-version'],undefined);
+  }
+});
 
 test('Claude 在 DeepSeek Flash 账号中途加载延迟工具，原位置、工具回执和截图完整保留',async t=>{
   const causes=[],claudeTools=['browser_view'];

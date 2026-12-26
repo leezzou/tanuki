@@ -7,14 +7,13 @@ internal const val START_REQUEST_GENERATION = "runtime-start-generation"
  */
 internal fun Snapshot.permitsLocalClient(inventory: ComponentInventory, dshClaimed: Boolean): Boolean {
     if (!remote.usingPhone || update.protectsData) return false
-    if (recovery.mode == RecoveryMode.NORMAL) {
-        // 缺少 npm 不能安装依赖它的程序。已核对基础组件且没有未完成事务时仍可使用终端。
-        return environment in setOf(EnvironmentState.READY, EnvironmentState.ABSENT) ||
-            (environment == EnvironmentState.REPAIR && inventory.npmMissing && inventory.ubuntuInstalled &&
-                inventory.nodeInstalled && !inventory.incompleteNode && !operationActive)
-    }
+    // npm 仅用于部分安装任务。DSH 的历史恢复记录不能把可运行的独立客户端挡在修复页。
+    val npmRepair = environment == EnvironmentState.REPAIR && inventory.npmMissing && inventory.ubuntuInstalled &&
+        inventory.nodeInstalled && !inventory.incompleteNode && !operationActive
+    if (recovery.mode == RecoveryMode.NORMAL)
+        return environment in setOf(EnvironmentState.READY, EnvironmentState.ABSENT) || npmRepair
     return !dshClaimed && service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED) &&
-        environment == EnvironmentState.READY && inventory.ubuntuInstalled && inventory.nodeInstalled &&
+        (environment == EnvironmentState.READY || npmRepair) && inventory.ubuntuInstalled && inventory.nodeInstalled &&
         !operationActive && update in setOf(UpdateState.UNCHECKED, UpdateState.CHECK_FAILED,
             UpdateState.AVAILABLE, UpdateState.CURRENT, UpdateState.SUCCESS, UpdateState.FAILED)
 }

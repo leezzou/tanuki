@@ -396,6 +396,13 @@ class RuntimeManager(
         }
     }
 
+    /** 只供扩展页判断能否检测，不选择或启动后端。实际发起时仍由 localPipe 持锁复核。 */
+    internal fun permitsExtensionProbe(): Boolean {
+        val current = state.value
+        return initialization.succeeded && !backends.stopped && !stopping && !current.operationActive &&
+            !externalBusyActive() && current.permitsLocalClient(components.state.value, hasDshService())
+    }
+
     internal suspend fun openExtension(): AgentPipe = selectedPipe(null, launcher::extension)
 
     internal suspend fun openTerminalPipe(backend: RuntimeBackend): AgentPipe =
@@ -816,17 +823,7 @@ class RuntimeManager(
         check(Build.SUPPORTED_ABIS.contains("arm64-v8a")) { "第一版仅支持 ARM64：${Build.SUPPORTED_ABIS.toList()}" }
         backends.tracking.requireAvailable()
         event(deviceInfo())
-        val marker = File(paths.root, ".base-verified")
-        val usableSpace = paths.base.usableSpace
-        if (Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            check(Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS) && components.installedUbuntuVersion()!=null) {
-                "Ubuntu 镜像校验记录未知，已保留环境；请使用组件重新安装入口"
-            }
-            requireUbuntuSpace(usableSpace, verified = true)
-            return
-        }
-        requireUbuntuSpace(usableSpace, verified = false)
-        if (File(paths.root, ".base-uncommitted").exists()) { finishBase(); return }
+        if (resumeUbuntuBase(paths.root, paths.base.usableSpace, ::finishBaseLinks)) return
         val artifact=components.selected(RuntimeComponent.UBUNTU)
         phase("Ubuntu ${artifact.version} 下载", EnvironmentState.DOWNLOADING)
         state.update { it.copy(download=RuntimeDownloadProgress("ubuntu","正在选择下载源",0,artifact.size,0)) }
@@ -851,17 +848,21 @@ class RuntimeManager(
         phase("验证暂存 Ubuntu 启动能力", EnvironmentState.VERIFYING)
         val test = launcher.run(paths.stage, listOf("/bin/true"), 30000)
         check(test.exitCode == 0) { "Ubuntu 启动失败 exit=${test.exitCode} ${test.stderr}; target=${context.applicationInfo.targetSdkVersion}" }
-        File(paths.stage, ".base-uncommitted").writeText("${artifact.version} ${artifact.sha256}")
+        check(Files.notExists(paths.stage.toPath().resolve(".base-verified"), LinkOption.NOFOLLOW_LINKS)) {
+            "Ubuntu 暂存镜像存在冲突的校验记录"
+        }
+        Files.write(paths.stage.toPath().resolve(".base-uncommitted"),
+            "${artifact.version} ${artifact.sha256}".toByteArray(), java.nio.file.StandardOpenOption.CREATE_NEW)
         backends.changes.commit {
             check(!paths.root.exists()) { "已有不完整环境，请通过专用修复入口处理" }
             check(paths.stage.renameTo(paths.root)) { "无法提交 Ubuntu 环境" }
         }
-        finishBase()
+        commitPendingUbuntu(paths.root, ::finishBaseLinks)
     }
-    private suspend fun finishBase() {
-        val artifact=RuntimeCatalog.ubuntuFromMarker(File(paths.root,".base-uncommitted").readText()) ?: error("Ubuntu 暂存镜像身份不匹配，已保留文件")
+    private suspend fun finishBaseLinks() {
         val journal = File(paths.root, ".hp-hardlinks.json")
-        if (journal.exists()) {
+        if (!Files.notExists(journal.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            check(Files.isRegularFile(journal.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Ubuntu 链接恢复记录异常，已保留文件" }
             val links = org.json.JSONArray(journal.readText())
             for (i in 0 until links.length()) {
                 val link = links.getJSONObject(i)
@@ -869,10 +870,8 @@ class RuntimeManager(
                 SafeTar.entryPath(paths.root.toPath(), path); SafeTar.entryPath(paths.root.toPath(), target)
                 checked(listOf("/bin/ln", "-f", "/$target", "/$path"), 30000)
             }
-            journal.delete()
+            Files.delete(journal.toPath())
         }
-        File(paths.root, ".base-verified").writeText("${artifact.version} ${artifact.sha256}")
-        File(paths.root, ".base-uncommitted").delete()
     }
     suspend fun download(url: String, name: String, sha: String, component: String = "", source: String = "", expectedSize: Long = -1): File {
         components.sourceTests.values.forEach { it.cancel() }
@@ -1483,7 +1482,7 @@ class RuntimeManager(
                                 selection?.mayFallback == true,
                                 attempt.trace.snapshot().stage >= StartupStage.ENDPOINT, isCurrent(),
                                 error is CancellationException && error !is TimeoutCancellationException)
-                            if (error is EngineProbeCleanupFailure || error is LaunchSelectionRequired ||
+                            if (error is EngineProbeCleanupFailure || error.localLaunchNotice != null ||
                                 error is DshPrerequisiteFailure) throw error
                             if (!launched && selection?.mayFallback == false &&
                                 (error !is CancellationException || error is TimeoutCancellationException))
@@ -1599,17 +1598,15 @@ class RuntimeManager(
                         val kind = failurePolicy.classify(evidence)
                         synchronized(this@RuntimeManager) {
                             if (runtimeGeneration == attempt.trace.snapshot().attemptId && !stopping) {
-                                if (t is LaunchSelectionRequired && cleanup == null) {
-                                    // 后端选择失效不计为 DSH 崩溃。保留偏好和恢复状态，只接受用户的新请求。
-                                    val message = t.notice
-                                    val problem = AppFailure(FailureDomain.RUNTIME, FailureCause.COMPATIBILITY,
-                                        if (t.project) "请重新确认项目映射" else "请重新确认运行方式", message, message,
-                                        FailureAction(FailureActionKind.OPEN_SETTINGS, "打开设置"),
-                                        occurredAtMillis = System.currentTimeMillis())
+                                val blocked = t.localStartupBlock(launched, cleanup != null, System.currentTimeMillis())
+                                if (blocked != null) {
+                                    // 选择被拒或维护尚未结束都不计为 DSH 崩溃。不自动换后端或重启。
+                                    val message = blocked.reason
+                                    EngineLaunchPreferences.report(message)
                                     runCatching { paths.atomic("service", "failed") }
                                     runCatching { paths.atomic("last-error", message) }
                                     state.update { it.copy(service = ServiceState.FAILED, webHealthy = false,
-                                        error = message, failure = problem, failureRevision = it.failureRevision + 1) }
+                                        error = message, failure = blocked, failureRevision = it.failureRevision + 1) }
                                     event(message)
                                 } else if (!launched && t is com.tanuki.storage.WorkspaceBudgetExceeded) {
                                     // 本机配额需要用户主动调整。保留具体原因，不触发故障重启或安全模式。

@@ -1,5 +1,11 @@
 # 运行环境、程序与模型
 
+## 0.1.53 安装中断与维护占用
+
+- [Ubuntu 组件](../app/src/main/kotlin/com/tanuki/runtime/UbuntuInstall.kt)把已校验但尚未完成链接的目录和已提交的基础目录分开。恢复前核对目录类型、发行信息和剩余空间。完成 Ubuntu 的提交不会替 Node、开发工具或任何助手写入准备完成状态。
+- [下载器](../app/src/main/kotlin/com/tanuki/download/Downloader.kt)在归档大小和 SHA-256 确定时可以为备用来源保留另一份进度。同一来源继续下载前检查来源标识和范围响应。恢复完整归档时重验摘要。只有校验成功才提交并清理其他断点。
+- 本机维护冲突和失效的运行方式分开处理。进程还未启动且没有清理问题时，可在占用结束后重试启动。未完成清理时不能直接重试写入。文件映射失效时需要重新确认。本机 MCP 检查和助手启动都要遵守本机占用边界，不使用远端身份作为替代。
+
 ## 0.1.52 后端注册与写入互斥
 
 [后端注册](../app/src/main/kotlin/com/tanuki/runtime/BackendSelection.kt)提供唯一标识、监管方式和候选顺序。[RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt)分别提供命令、终端和维护能力。[协调器](../app/src/main/kotlin/com/tanuki/runtime/RuntimeCoordinator.kt)根据注册项决定探测与展示，并核对注册声明和实际监管方式。新增后端不能凭标识直接取得特权。

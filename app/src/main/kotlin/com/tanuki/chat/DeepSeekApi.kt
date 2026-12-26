@@ -20,7 +20,7 @@ internal interface DeepSeekApi {
     fun profileId(token: String): String? = null
     fun list(token: String): JSONObject
     fun logout(token: String)
-    suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream)
+    suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream)
 }
 
 // 只接受官方当前用户接口与授权响应内的稳定 ID，不使用名称、联系方式或设备标识猜测身份。
@@ -44,12 +44,20 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
 
     fun locale() = if (Locale.getDefault().language == "zh") "zh_CN" else "en_US"
 
+    // 与官方账号客户端的 Messages 请求一致。只追加本机常量，绝不透传助手提交的头。
+    internal fun messageHeaders(messages: DeepSeekMessages, add: (String,String) -> Unit) {
+        add("anthropic-version","2023-06-01")
+        if (messages.hasToolAddition) add("anthropic-beta","mid-conversation-tool-changes-2026-07-01")
+    }
+
     private fun <T> request(
-        endpoint: Endpoint, token: String? = null, data: ByteArray? = null,
-        owner: CoroutineScope? = null, consume: (InputStream) -> T
+        endpoint: Endpoint, token: String? = null, platformBody: ByteArray? = null,
+        messages: DeepSeekMessages? = null, owner: CoroutineScope? = null, consume: (InputStream) -> T
     ): T {
         require(endpoint.needsGrant == (token != null))
         val stream = endpoint == Endpoint.MESSAGES
+        require(stream == (messages != null) && (!stream || platformBody == null))
+        val data = messages?.body ?: platformBody
         val connection = URL(endpoint.address).openConnection() as HttpsURLConnection
         val transport = owner?.streamTransport(connection::disconnect)
         try {
@@ -78,7 +86,7 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
                 require(validDeepSeekToken(token))
                 connection.setRequestProperty("x-dsh-auth-token",token)
             }
-            if (stream) connection.setRequestProperty("anthropic-version","2023-06-01")
+            if (messages != null) messageHeaders(messages,connection::addRequestProperty)
             if (data != null) {
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type","application/json")
@@ -127,8 +135,8 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
     override fun profileId(token: String) = deepSeekSubject(platform(Endpoint.PROFILE, token = token))
     override fun list(token: String) = request(Endpoint.MODELS,token,consume = ::read)
     override fun logout(token: String) { platform(Endpoint.LOGOUT,token = token) }
-    override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) = coroutineScope {
-        request(Endpoint.MESSAGES,token,data,owner = this) { input ->
+    override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) = coroutineScope {
+        request(Endpoint.MESSAGES,token,messages = data,owner = this) { input ->
             started()
             val bytes = ByteArray(8192)
             while (true) {

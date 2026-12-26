@@ -147,6 +147,41 @@ data class ComponentInventory(val ubuntuInstalled: Boolean = false, val nodeInst
     val developmentReady get() = ubuntuInstalled && nodeInstalled && !incompleteNode && !npmMissing
 }
 
+/** 手动指定的是长期偏好。下载重试和测速只能在仍处于自动模式时记住来源。 */
+internal class RuntimeSourceChoices(private val read: () -> String?, private val write: (String) -> Unit) {
+    constructor(paths: Paths) : this(
+        { paths.read("download-sources.json") }, { paths.atomic("download-sources.json", it) },
+    )
+
+    data class Choice(val mode: String, val id: String)
+
+    private fun preferences() = runCatching { JSONObject(read() ?: "{}") }.getOrDefault(JSONObject())
+    private fun choice(values: JSONObject, component: RuntimeComponent): Choice {
+        val stored = values.optJSONObject(component.name) ?: return Choice(AUTO, "")
+        return Choice(if (stored.optString("mode") == MANUAL) MANUAL else AUTO, stored.optString("id"))
+    }
+    private fun save(values: JSONObject, component: RuntimeComponent, mode: String, id: String) {
+        write(values.put(component.name, JSONObject().put("mode", mode).put("id", id)).toString())
+    }
+
+    @Synchronized fun choice(component: RuntimeComponent) = choice(preferences(), component)
+
+    @Synchronized fun select(component: RuntimeComponent, id: String) {
+        val values = preferences()
+        if (id == AUTO) save(values, component, AUTO, choice(values, component).id)
+        else save(values, component, MANUAL, id)
+    }
+
+    // 在同一把锁下复核和写回，避免迟到的结果覆盖刚完成的手动选择。
+    @Synchronized fun remember(component: RuntimeComponent, id: String, startedMode: String): Boolean {
+        if (startedMode != AUTO) return false
+        val values = preferences()
+        if (choice(values, component).mode != AUTO) return false
+        save(values, component, AUTO, id)
+        return true
+    }
+}
+
 class RuntimeComponents(private val manager: RuntimeManager) {
     private val paths get() = manager.paths
     val state = MutableStateFlow(ComponentInventory())
@@ -211,7 +246,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         if(!sameArtifact(artifact,selected(component)))return
         if(snapshot.measuredAtMillis<=0L)return
         val best=snapshot.bestSourceId?.let { id -> sources(component,artifact).firstOrNull { it.id==id } } ?: return
-        persist(component,SourceChoice(AUTO,best.id))
+        if (!sourceChoices.remember(component, best.id, AUTO)) return
         refresh(false)
         manager.event("自动测速完成，已选择下载源：${best.title}")
     }
@@ -259,16 +294,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                 RuntimeSource("nju", "南京大学 NJU", "https://mirror.nju.edu.cn/nodejs-release/$node", "mirror.nju.edu.cn",bytes))
         }
     }
-    private data class SourceChoice(val mode:String,val id:String)
-    private fun preferences() = runCatching { JSONObject(paths.read("download-sources.json") ?: "{}") }.getOrDefault(JSONObject())
-    private fun choice(component:RuntimeComponent):SourceChoice {
-        val stored = preferences().optJSONObject(component.name) ?: return SourceChoice(AUTO, "")
-        return SourceChoice(if (stored.optString("mode") == MANUAL) MANUAL else AUTO, stored.optString("id"))
-    }
-    @Synchronized private fun persist(component:RuntimeComponent,choice:SourceChoice) {
-        paths.atomic("download-sources.json",preferences().put(component.name,
-            JSONObject().put("mode",choice.mode).put("id",choice.id)).toString())
-    }
+    private val sourceChoices = RuntimeSourceChoices(paths)
+    private fun choice(component: RuntimeComponent) = sourceChoices.choice(component)
     /** The actual source used next: the fresh measured best in auto mode, else the chosen/official one. */
     fun sourceFor(component: RuntimeComponent): RuntimeSource {
         val options=sources(component)
@@ -282,7 +309,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         check(!manager.hasActiveOperation && !manager.hasLiveChild) { "请等待当前操作完成并停止 DSH" }
         val options=sources(component)
         if(id==AUTO) {
-            persist(component,SourceChoice(AUTO,choice(component).id))
+            sourceChoices.select(component, id)
             bumpEpoch(component)
             sourceTests.getValue(component).cancel()
             refresh(false)
@@ -291,7 +318,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             return
         }
         require(options.any { it.id==id }) { "未知下载源" }
-        persist(component,SourceChoice(MANUAL,id))
+        sourceChoices.select(component, id)
         // A running probe must not overwrite a manual choice; its epoch is invalidated.
         bumpEpoch(component)
         refresh(false)
@@ -317,7 +344,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         if(Files.exists(cached.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             check(Files.isRegularFile(cached.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) { "下载缓存路径被重定向，已保留原文件" }
         }
-        if(cached.isFile && cached.length()==artifact.size && Downloader.hash(cached)==artifact.sha256) {
+        if (Downloader.recoverArchive(cached, artifact.sha256, artifact.size)) {
             currentCoroutineContext().ensureActive()
             manager.state.update { it.copy(bytes=artifact.size,total=artifact.size,phasePercent=null,
                 download=RuntimeDownloadProgress(component.name.lowercase(),"已校验缓存",artifact.size,artifact.size,0,true)) }
@@ -340,7 +367,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
             try {
                 manager.event("下载 ${artifact.cacheName}：${source.title}")
                 val file=manager.download(source.url,artifact.cacheName,artifact.sha256,component.name.lowercase(),source.title,expectedSize=source.expectedBytes)
-                persist(component,SourceChoice(choice(component).mode,source.id))
+                sourceChoices.remember(component, source.id, mode)
                 refresh(false)
                 manager.event("已从 ${source.title} 下载 ${artifact.cacheName} 并通过 SHA-256 校验")
                 return file
@@ -367,7 +394,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         return freshSample(component,options) ?: snapshot
     }
     private fun orderedSources(component:RuntimeComponent,options:List<RuntimeSource>,mode:String,sample:SourceSpeedSnapshot?):List<RuntimeSource> {
-        val resolved=options.firstOrNull { it.id==choice(component).id } ?: options.first()
+        val preferred = choice(component).id
+        val resolved=options.firstOrNull { it.id==preferred } ?: options.first()
         val best=sample?.bestSourceId?.let { id -> options.firstOrNull { it.id==id } }
         val successful=sample?.results?.values.orEmpty()
             .filter { it.status==SourceProbeStatus.SUCCESS && it.bytesPerSecond>0 }

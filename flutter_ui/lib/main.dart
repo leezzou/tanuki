@@ -5,6 +5,7 @@ import 'dart:math' as math;
 // Markdown 和终端依赖 SDK 版 Material 的主题与本地化类型。
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderSliverList, SliverGeometry;
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:gpt_markdown/gpt_markdown.dart' as md;

@@ -108,8 +108,15 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var loading = true
     var running = false
     private var cliReselect = false
+    private var errorBrowser = false
+    private var errorAccounts = false
     var error = ""
-        set(value) { field = value; cliReselect = false }
+        set(value) {
+            field = value
+            cliReselect = false
+            errorBrowser = false
+            errorAccounts = false
+        }
     var draft = ""
     var lastUsed = 0L
     // 仅在无消息、未命名的归档中显示草稿第一行，用于在侧栏区分同名助手。
@@ -301,7 +308,11 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                 trustMarker = if (running && event["type"] == "error" && event["reason"] == "workspaceTrust" &&
                     program == AgentProgram.GEMINI && history.lastOrNull()?.get("user") == true) marker else ""
                 models.finishTurn(!interrupted, event["historyKind"])
-                if (event["type"] == "error") error = event["message"] as? String ?: "Agent 未完成本轮"
+                if (event["type"] == "error") {
+                    error = event["message"] as? String ?: "Agent 未完成本轮"
+                    errorBrowser = event["errorBrowser"] == true
+                    errorAccounts = event["errorAccounts"] == true
+                }
                 if (event["reason"] != "cancelled") response++
             }
         }
@@ -371,11 +382,16 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         trustMarker = ""
         session = null
         // 本轮已有的安全提示优先。新消息开始时会清空它，退出时不展示进程输出。
-        error = if (owner.isCancelled) ""
-            else if (connected && error.isNotEmpty()) error
-            else if (connected && !remote && browserInterrupted) CliSession.interruptedPage(program)
-            else if (connected) "进程已断开，可点按继续对话"
-            else failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
+        when {
+            owner.isCancelled -> error = ""
+            connected && error.isNotEmpty() -> Unit
+            connected && !remote && browserInterrupted -> {
+                error = CliSession.interruptedPage(program)
+                errorBrowser = true
+            }
+            connected -> error = "进程已断开，可点按继续对话"
+            else -> error = failure ?: "无法启动 ${program.title}。请在「选择 Agent」中检测或安装 ${program.argv.first()}，并在${if (remote) "远程主机" else "这台手机上"}登录。"
+        }
         cliReselect = reselect && !remote && !connected && !owner.isCancelled
         live = false
         if (connected) onDisconnected()
@@ -400,6 +416,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "draft" to if (staged?.composerEdit == edit) "" else draft,
             "edit" to edit, "stream" to stream.toString(),
             "history" to if (staged == null) history.toList() else history + staged.row,
+            "errorBrowser" to errorBrowser, "errorAccounts" to errorAccounts,
             "approval" to "", "error" to error, "trustMarker" to trustMarker, "cliReselect" to cliReselect
         )
     }

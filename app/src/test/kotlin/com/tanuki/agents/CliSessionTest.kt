@@ -178,7 +178,7 @@ class CliSessionTest {
                 h.client.receive()
                 h.send("""{"type":"ready"}""")
                 h.events.receive()
-                for (code in listOf(403, 998, 997, 401, 402, 422, 504, 429, 999)) {
+                for (code in listOf(403, 998, 997, 401, 402, 404, 422, 504, 429, 999)) {
                     h.cli.prompt("合成回归")
                     h.client.receive()
                     h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
@@ -190,7 +190,7 @@ class CliSessionTest {
                         assertTrue(h.client.receive().getBoolean("last"))
                     }
                     if (code == 997) h.send("""{"type":"error","message":"private"}""")
-                    else h.send("""{"type":"error","reason":"modelRequest","status":$code,"message":"private","provider":"private"}""")
+                    else h.send("""{"type":"error","reason":"modelRequest","status":$code,"message":"private","provider":"private","errorBrowser":true,"errorAccounts":true}""")
                     val event = h.events.receive()
                     val message = event["message"].toString()
                     assertFalse(message.contains("private"))
@@ -198,6 +198,8 @@ class CliSessionTest {
                     assertEquals(code < 997, "DeepSeek" in message && code.toString() in message)
                     assertEquals(if (code >= 997) "" else "modelRequest", event["reason"])
                     assertEquals(code == 401, event["checkDeepSeekLogin"] == true)
+                    assertEquals(opened, event["errorBrowser"] == true)
+                    assertEquals(code in setOf(401,402,403,404), event["errorAccounts"] == true)
                     if (code in 997..998) {
                         assertTrue("回复" in message && "重复" in message)
                         assertTrue(listOf("登录", "网络", "403", "DeepSeek").none { it in message })
@@ -241,6 +243,8 @@ class CliSessionTest {
                     val message = denied["message"].toString()
                     assertEquals("channel", denied["reason"])
                     assertFalse("checkDeepSeekLogin" in denied)
+                    assertEquals(accepted, denied["errorBrowser"] == true)
+                    assertTrue(denied["errorAccounts"] == true)
                     assertEquals(accepted, "浏览器已接收" in message)
                     if (accepted) assertTrue("本机" in message && "未完成" in message)
                     assertTrue("渠道" in message)
@@ -406,6 +410,7 @@ class CliSessionTest {
                     val event=h.events.receive()
                     assertEquals("",event["reason"])
                     assertFalse("403" in event.toString() || "private" in event.toString())
+                    assertFalse("errorAccounts" in event || "errorBrowser" in event)
                     h.cli.prompt("模拟断流")
                     h.client.receive()
                     h.send("""{"type":"error","reason":"modelIncomplete","cause":"permission_error","message":"private"}""")

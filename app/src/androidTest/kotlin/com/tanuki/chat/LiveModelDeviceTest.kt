@@ -126,10 +126,10 @@ class LiveModelDeviceTest {
             return model
         }
 
-        override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
+        override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) {
             val index = calls.getAndIncrement()
             val model = try {
-                verify(index, token, data.toString(Charsets.UTF_8))
+                verify(index, token, data.body.toString(Charsets.UTF_8))
             } catch (error: Exception) {
                 invalid.set(index + 1)
                 opened.getOrNull(index)?.complete(Unit)

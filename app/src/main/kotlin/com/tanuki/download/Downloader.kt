@@ -55,6 +55,7 @@ class Downloader private constructor(
     private val progress: (Long, Long) -> Unit,
     private val allowedHosts: Set<String>,
     private val retryDelay: suspend (Int) -> Unit,
+    private val mirrorCache: Boolean = true,
 ) {
     internal constructor(connection: (URL) -> HttpURLConnection, progress: (Long, Long) -> Unit) :
         this(connection, progress, ALLOWED_HOSTS, { delay(DownloadRetryPolicy.delayMillis(it)) })
@@ -67,7 +68,8 @@ class Downloader private constructor(
 
     suspend fun fetch(url: String, target: File, sha256: String, expectedBytes: Long = -1): File {
         require(SHA256_HEX.matches(sha256)) { "SHA-256 校验值格式无效" }
-        return download(url, target, DigestCheck("SHA-256", "SHA-256", hexToBytes(sha256)), expectedBytes.declaredSize())
+        return download(url, target, DigestCheck("SHA-256", "SHA-256", hexToBytes(sha256)),
+            expectedBytes.declaredSize(), keepMirror = mirrorCache && expectedBytes > 0)
     }
 
     /** Strict npm SRI: exactly `sha512-<base64>` decoding to 64 bytes; weak or mixed algorithms are rejected. */
@@ -75,40 +77,23 @@ class Downloader private constructor(
                                maxBytes: Long = Long.MAX_VALUE): File =
         download(url, target, DigestCheck("SHA-512", "SHA-512", sha512Integrity(integrity)), expectedBytes.declaredSize(), maxBytes)
 
-    private suspend fun download(url: String, target: File, check: DigestCheck, expected: Long?, maxBytes: Long = Long.MAX_VALUE): File {
+    private suspend fun download(url: String, target: File, check: DigestCheck, expected: Long?,
+                                 maxBytes: Long = Long.MAX_VALUE, keepMirror: Boolean = false): File {
         currentCoroutineContext().ensureActive()
         require(maxBytes > 0)
         if (expected != null && expected > maxBytes) throw DownloadLimitException()
         val parent = target.absoluteFile.parentFile ?: throw IllegalStateException("下载目标路径无效")
         if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) throw IllegalStateException("无法创建下载目录")
         parse(url, "下载地址无效")
-        val part = File(target.path + ".part")
-        val validator = File(target.path + ".etag")
-        val source = File(target.path + ".source")
+        val cache = Cache(target, expected, maxBytes, keepMirror, progress)
+        if (cache.recover(check)) return target
+        val slots = cache.slots
         val sourceIdentity = sourceKey(url)
-        fun sameSource() = Files.isRegularFile(source.toPath(), NOFOLLOW_LINKS) && source.length() == 64L &&
-            source.readText() == sourceIdentity
-        denySymlinks(target, part, validator, source)
-        if (target.exists() && !target.isFile) throw IllegalStateException("下载目标不是普通文件")
-        if (part.exists() && !part.isFile) throw IllegalStateException("下载缓存不是普通文件")
-        if (validator.exists() && !validator.isFile) throw IllegalStateException("下载校验缓存不是普通文件")
-        if (source.exists() && !source.isFile) throw IllegalStateException("下载来源缓存不是普通文件")
-        if (target.isFile && target.length() <= maxBytes && (expected == null || target.length() == expected) && check.verify(target)) return target
-        suspend fun commit(written: Long): File {
-            currentCoroutineContext().ensureActive()
-            denySymlinks(target, part, validator, source)
-            check(part.length() == written) { "下载内容长度不一致" }
-            // 哈希通过后才把临时文件原子提交为目标；失败不会留下半个“已下载”文件。
-            try { Files.move(part.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
-            catch (_: AtomicMoveNotSupportedException) { Files.move(part.toPath(), target.toPath(), REPLACE_EXISTING) }
-            validator.delete(); source.delete()
-            progress(written, written)
-            return target
-        }
-        // 最后一块已写入、校验前进程被中断。完整归档按声明大小和摘要确认，无需再联网。
-        val retained = part.length()
-        if (part.isFile && retained in 1..maxBytes && (expected == null || retained == expected) && check.verify(part))
-            return commit(retained)
+        val slot = if (keepMirror) selectPartial(slots, sourceIdentity, checkNotNull(expected)) else slots.first()
+        val part = slot.part
+        val validator = slot.validator
+        val source = slot.source
+        fun sameSource() = slot.sourceId() == sourceIdentity
         var attempt = 0
         while (true) {
             attempt++
@@ -159,7 +144,59 @@ class Downloader private constructor(
             if (part.length() != written) { part.delete(); validator.delete(); throw IllegalStateException("下载内容长度不一致") }
             if (expected != null && written != expected) { part.delete(); validator.delete(); throw IllegalStateException("下载内容长度与声明不一致") }
             if (!check.verify(part)) { part.delete(); validator.delete(); throw IllegalStateException("${check.label} 校验失败") }
-            return commit(written)
+            cache.commit(slot, written)
+            return target
+        }
+    }
+
+    /** 重试前先检查本地完整归档。只有通过摘要校验后才清理两份断点。 */
+    private class Cache(
+        private val target: File,
+        private val expected: Long?,
+        private val maxBytes: Long,
+        private val keepMirror: Boolean,
+        private val progress: (Long, Long) -> Unit,
+    ) {
+        val slots = partials(target, keepMirror)
+
+        suspend fun recover(check: DigestCheck): Boolean {
+            currentCoroutineContext().ensureActive()
+            denySymlinks(target)
+            if (target.exists() && !target.isFile) throw IllegalStateException("下载目标不是普通文件")
+            slots.forEach { it.validate() }
+            if (target.isFile && target.length() <= maxBytes && (expected == null || target.length() == expected) && check.verify(target)) {
+                // 上次可能在改名之后、回收其他镜像的分片之前退出。
+                if (keepMirror) cleanup()
+                return true
+            }
+            // 归档已写完但尚未校验。即使续传标识缺失，也可以离线核验整个文件。
+            for (entry in slots) {
+                val retained = entry.part.length()
+                if (entry.part.isFile && retained in 1..maxBytes && (expected == null || retained == expected) && check.verify(entry.part)) {
+                    commit(entry, retained)
+                    return true
+                }
+            }
+            return false
+        }
+
+        suspend fun commit(slot: Partial, written: Long) {
+            currentCoroutineContext().ensureActive()
+            denySymlinks(target)
+            slots.forEach { it.validate() }
+            val part = slot.part
+            check(part.length() == written) { "下载内容长度不一致" }
+            // 哈希通过后才把临时文件原子提交为目标；失败不会留下半个“已下载”文件。
+            try { Files.move(part.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
+            catch (_: AtomicMoveNotSupportedException) { Files.move(part.toPath(), target.toPath(), REPLACE_EXISTING) }
+            cleanup()
+            progress(written, written)
+        }
+
+        private fun cleanup() {
+            for (slot in slots) for (file in listOf(slot.part, slot.validator, slot.source)) {
+                if (Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) file.delete()
+            }
         }
     }
 
@@ -304,17 +341,20 @@ class Downloader private constructor(
     private data class ResumePoint(val offset: Long, val validator: String?)
 
     companion object {
-        /** 仅用于自动选源排序。真正续传时会重新核对地址、强 ETag 和 Content-Range。 */
+        /** 基础环境安装在测速之前复用已核验的完整包，缺少完整包时保留原断点。 */
+        internal suspend fun recoverArchive(target: File, sha256: String, expected: Long): Boolean {
+            require(expected > 0 && SHA256_HEX.matches(sha256)) { "归档大小或 SHA-256 校验值无效" }
+            return Cache(target, expected, Long.MAX_VALUE, keepMirror = true) { _, _ -> }
+                .recover(DigestCheck("SHA-256", "SHA-256", hexToBytes(sha256)))
+        }
+
+        /** 完整归档先离线校验。自动选源只比较可续传的分片，下载时再核对地址、强 ETag 和 Content-Range。 */
         internal fun interruptedSource(target: File, expected: Long, urls: List<String>): String? {
-            val part = File(target.path + ".part")
-            val source = File(target.path + ".source")
-            val validator = File(target.path + ".etag")
-            if (!Files.isRegularFile(part.toPath(), NOFOLLOW_LINKS) || part.length() !in 1..expected ||
-                !Files.isRegularFile(source.toPath(), NOFOLLOW_LINKS) || source.length() != 64L) return null
-            if (part.length() < expected && (!Files.isRegularFile(validator.toPath(), NOFOLLOW_LINKS) ||
-                    readStrongEtag(validator) == null)) return null
-            val key = try { source.readText() } catch (_: IOException) { return null }
-            return urls.firstOrNull { sourceKey(it) == key }
+            return partials(target, keepMirror = true).mapNotNull { slot ->
+                val key = slot.reusableId(expected) ?: return@mapNotNull null
+                val url = urls.firstOrNull { sourceKey(it) == key } ?: return@mapNotNull null
+                url to slot.part.length()
+            }.maxByOrNull { it.second }?.first
         }
 
         // 应用 APK 的来源与 Ubuntu/Node/npm 完全分离，不扩大既有运行环境下载边界。
@@ -322,9 +362,47 @@ class Downloader private constructor(
                                         progress: (Long, Long) -> Unit): Downloader =
             Downloader(connection, progress,
                 setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"),
-                { delay(DownloadRetryPolicy.delayMillis(it)) })
+                { delay(DownloadRetryPolicy.delayMillis(it)) }, mirrorCache = false)
         fun hash(file: File): String = digest(file, "SHA-256").joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
+}
+
+/** 每份断点独立绑定自己的来源和强 ETag。跨镜像时只比较进度，不拼接字节。 */
+private class Partial(prefix: String) {
+    val part = File("$prefix.part")
+    val validator = File("$prefix.etag")
+    val source = File("$prefix.source")
+
+    fun validate() {
+        denySymlinks(part, validator, source)
+        check(!part.exists() || part.isFile) { "下载缓存不是普通文件" }
+        check(!validator.exists() || validator.isFile) { "下载校验缓存不是普通文件" }
+        check(!source.exists() || source.isFile) { "下载来源缓存不是普通文件" }
+    }
+
+    fun sourceId(): String? {
+        if (!Files.isRegularFile(source.toPath(), NOFOLLOW_LINKS) || source.length() != 64L) return null
+        return source.readText()
+    }
+
+    fun reusableId(expected: Long): String? {
+        if (!Files.isRegularFile(part.toPath(), NOFOLLOW_LINKS) || part.length() !in 1L until expected) return null
+        if (!Files.isRegularFile(validator.toPath(), NOFOLLOW_LINKS) || readStrongEtag(validator) == null) return null
+        return try { sourceId()?.takeIf(SHA256_HEX::matches) } catch (_: IOException) { null }
+    }
+}
+
+private fun partials(target: File, keepMirror: Boolean): List<Partial> = buildList {
+    add(Partial(target.path))
+    if (keepMirror) add(Partial(target.path + ".fallback"))
+}
+
+/** 已知长度的基础镜像最多保留两份分片，换第三个源时复用较短或无效的那份。 */
+private fun selectPartial(slots: List<Partial>, id: String, expected: Long): Partial {
+    // 完整分片已在调用方验证过；还留在这里的完整文件校验失败，不算可续传进度。
+    val usable = slots.associateWith { it.reusableId(expected) }
+    return slots.firstOrNull { usable[it] == id }
+        ?: slots.minBy { if (usable[it] == null) 0L else it.part.length() }
 }
 
 private fun sourceKey(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))

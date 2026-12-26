@@ -108,6 +108,138 @@ void main() {
     expect(calls.map((e) => e.$1), ['refresh']);
   });
 
+  for (final empty in [false, true]) {
+    testWidgets('模型拒绝后查看网页和账号，不重发也不改草稿，空历史 $empty', (tester) async {
+      await mount(tester);
+      const message = '浏览器已接收打开指令。随后 DeepSeek（403）模型请求被拒绝，请检查该渠道的调用权限';
+      final opened = <String>[];
+      chat.apply({
+        'cli': true,
+        'live': true,
+        'agentScope': 'phone',
+        'attempt': 4,
+        'error': message,
+        'errorBrowser': true,
+        'errorAccounts': true,
+        if (empty) 'history': <Wire>[],
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 318,
+                height: 366,
+                child: MediaQuery(
+                  data: const MediaQueryData(
+                    textScaler: TextScaler.linear(1.65),
+                  ),
+                  child: Conversation(chat: chat, open: opened.add),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsOneWidget);
+      expect(find.text('重试'), findsNothing);
+      final before = chat.input.value;
+      calls.clear();
+      for (final title in ['查看网页', '账号与模型']) {
+        final button = find.widgetWithText(TextButton, title);
+        expect(button, findsOneWidget);
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+      expect(opened, ['openBrowser', 'accounts']);
+      expect(chat.input.value, before);
+      expect(chat.id, 'one');
+      expect(calls.where((x) => x.$1 != 'viewport'), isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('只采信本机当前轮入口，切换对话或主机后旧按钮失效', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'cli': true,
+      'live': true,
+      'agentScope': 'phone',
+      'attempt': 1,
+      'error': '浏览器已接收打开指令，检查账号与模型',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('查看网页'), findsNothing);
+    expect(find.text('账号与模型'), findsNothing);
+    chat.apply({'errorBrowser': true, 'errorAccounts': true});
+    await tester.pumpAndSettle();
+    final inspect = tester
+        .widget<TextButton>(find.widgetWithText(TextButton, '查看网页'))
+        .onPressed!;
+    final accounts = tester
+        .widget<TextButton>(find.widgetWithText(TextButton, '账号与模型'))
+        .onPressed!;
+    calls.clear();
+    for (final change in <Wire>[
+      {'attempt': 2},
+      {'attempt': 1, 'id': 'two'},
+      {'id': 'one', 'agentScope': 'another'},
+      {'agentScope': 'phone', 'running': true},
+      {'running': false, 'remote': true},
+    ]) {
+      chat.apply(change);
+      inspect();
+      accounts();
+    }
+    await tester.pumpAndSettle();
+    expect(calls, isEmpty);
+    expect(find.text('查看网页'), findsNothing);
+    expect(find.text('账号与模型'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('浏览器已受理后仍可查看网页，继续对话只重连', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'cli': true,
+      'live': false,
+      'error': '回复中断',
+      'errorBrowser': true,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('账号与模型'), findsNothing);
+    calls.clear();
+    await tester.tap(find.text('查看网页'));
+    await tester.pumpAndSettle();
+    expect(calls.map((x) => x.$1), ['openBrowser']);
+    expect(calls.single.$2.containsKey('url'), isFalse);
+    await tester.tap(find.text('继续对话'));
+    await tester.pumpAndSettle();
+    expect(calls.map((x) => x.$1), ['openBrowser', 'refresh']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('账号问题独立显示账号入口，收起只清除当前提示', (tester) async {
+    await mount(tester);
+    chat.apply({
+      'cli': true,
+      'live': true,
+      'error': '渠道无法使用',
+      'errorAccounts': true,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('查看网页'), findsNothing);
+    expect(find.text('账号与模型'), findsOneWidget);
+    calls.clear();
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(calls.map((x) => x.$1), ['refresh']);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('引用保留原有文字和选区，撤销恢复草稿，不会发送', (tester) async {
     await mount(tester);
     chat.input.selection = const TextSelection(baseOffset: 1, extentOffset: 3);

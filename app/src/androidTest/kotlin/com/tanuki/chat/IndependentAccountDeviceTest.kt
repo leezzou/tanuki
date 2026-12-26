@@ -187,6 +187,10 @@ class IndependentAccountDeviceTest {
                                     if (failure != null || flow != null) {
                                         failureReason = event["reason"] as? String ?: ""
                                         failureMessage = event["message"] as? String ?: ""
+                                        if (failureReason == "modelRequest" && failure != null) {
+                                            check(event["errorBrowser"] == true)
+                                            check((event["errorAccounts"] == true) == (failure in setOf("401","402","403","404")))
+                                        }
                                         stage("model-error")
                                     } else stage(if (event["reason"] == "channel") "denied" else "failed")
                                     done.send(false)
@@ -369,9 +373,9 @@ class IndependentAccountDeviceTest {
             return JSONObject().put("data",JSONArray().put(JSONObject().put("id","deepseek-test"))
                 .put(JSONObject().put("id",model)))
         }
-        override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
+        override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) {
             val turn = calls.incrementAndGet()
-            val text = data.toString(Charsets.UTF_8)
+            val text = data.body.toString(Charsets.UTF_8)
             val input = JSONObject(text)
             inspect(text)
             check(token == "fixture-deepseek" && token !in text)

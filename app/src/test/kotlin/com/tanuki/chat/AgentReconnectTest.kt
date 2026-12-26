@@ -15,11 +15,14 @@ class AgentReconnectTest {
             thread.update(mapOf("type" to "ready"))
             thread.begin("测试")
             if (case in listOf("model", "cancel", "next"))
-                thread.update(mapOf("type" to "error", "reason" to "modelRequest", "message" to notice))
+                thread.update(mapOf("type" to "error", "reason" to "modelRequest", "message" to notice,
+                    "errorBrowser" to true, "errorAccounts" to true))
             if (case == "next") thread.begin("新的任务")
             if (case == "cancel") owner.cancel()
             assertTrue(thread.finishConnection(owner, "private details", browserInterrupted = case == "navigation"))
             val error = thread.frame()["error"].toString()
+            assertEquals(case in setOf("navigation","model"), thread.frame()["errorBrowser"] == true)
+            assertEquals(case == "model", thread.frame()["errorAccounts"] == true)
             assertFalse(thread.live || thread.running || "private" in error)
             when (case) {
                 "navigation" -> assertTrue("浏览器已接收" in error && "重复" in error && "登录" !in error)
@@ -28,6 +31,27 @@ class AgentReconnectTest {
                 else -> assertTrue("断开" in error && "403" !in error && "浏览器" !in error)
             }
             owner.complete()
+        }
+    }
+
+    @Test fun failureActionsCannotLeakToAnotherMessageOrArchive() {
+        val thread = AgentThread(AgentProgram.CLAUDE)
+        thread.update(mapOf("type" to "ready"))
+        val notice = "浏览器已接收打开指令。随后 DeepSeek（403）模型请求被拒绝"
+        thread.begin("确认后再操作")
+        thread.update(mapOf("type" to "error", "message" to notice))
+        fun cleared() {
+            assertFalse(thread.frame()["errorBrowser"] == true || thread.frame()["errorAccounts"] == true)
+        }
+        cleared()
+        for (replacement in listOf("", "其他提示", notice)) {
+            thread.begin("继续这一轮")
+            cleared()
+            thread.update(mapOf("type" to "error", "message" to notice, "errorBrowser" to true, "errorAccounts" to true))
+            assertTrue(thread.frame()["errorBrowser"] == true && thread.frame()["errorAccounts"] == true)
+            assertTrue(thread.history.none { "errorBrowser" in it || "errorAccounts" in it })
+            thread.error = replacement
+            cleared()
         }
     }
 

@@ -85,6 +85,52 @@ class ComponentReinstallTest {
         } finally { cleanup(m, directory) }
     }
 
+    /** 从旧 DSH 记录冷启动。用临时组件标记核对列表和拒绝路径，不执行客体。 */
+    @Test fun restoredDshSafetyKeepsHttpProbeIndependentOfNpm(): Unit = runBlocking(Dispatchers.IO) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "mcp-safety-").toFile()
+        val fixture = FixtureContext(context, directory)
+        val paths = Paths(fixture)
+        marker(File(paths.root, ".base-verified"), RuntimeManager.UBUNTU + " " + RuntimeManager.UBUNTU_SHA)
+        marker(File(paths.node, ".component-version"), RuntimeManager.NODE)
+        val node = File(paths.node, "bin/node")
+        marker(node, "fixture")
+        val record = RuntimeFailurePolicy().encode(RuntimeRecoveryState(mode = RecoveryMode.SAFE))
+        paths.atomic("failure-state", record)
+        val m = RuntimeManager(fixture)
+        try {
+            check(m.awaitInitialized() && !m.backends.rootAccess.allowed)
+            val restored = m.state.value
+            assertEquals(RecoveryMode.SAFE, restored.recovery.mode)
+            assertEquals(EnvironmentState.REPAIR, restored.environment)
+            assertFalse(m.components.state.value.dshInstalled)
+            val tools = McpProbeScenario(m)
+            tools.checkList(http = true)
+            val prefs = fixture.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            check(prefs.edit().putBoolean("stopped", true).commit())
+            tools.checkList(http = false)
+            assertTrue(m.backends.stopped)
+            check(prefs.edit().putBoolean("stopped", false).commit())
+            m.registerBusySignal { true }
+            tools.checkList(http = false)
+            m.registerBusySignal { false }
+            for (blocked in listOf(restored.copy(service = ServiceState.RUNNING),
+                restored.copy(operation = "component-ubuntu"),
+                restored.copy(update = UpdateState.RECOVERY_REQUIRED),
+                restored.copy(update = UpdateState.RESTORED_PENDING_CHECK))) {
+                m.state.value = blocked
+                tools.checkList(http = false)
+            }
+            m.state.value = restored
+            tools.checkList(http = true)
+            check(node.delete())
+            tools.checkList(http = false)
+            assertEquals(record, paths.read("failure-state"))
+            assertFalse(m.backends.rootAccess.allowed)
+            assertFalse(m.hasLiveChild)
+        } finally { cleanup(m, directory) }
+    }
+
     /** 只验证临时环境的事务与偏好。未安装任何客体，不下载组件或运行命令。 */
     @Test fun recoveredComponentReplacementDropsOldResultsButKeepsUserChoice(): Unit = runBlocking(Dispatchers.IO) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -273,6 +319,7 @@ class ComponentReinstallTest {
             assertFalse(m.components.baseReady())
             assertTrue(m.components.state.value.npmMissing)
             assertEquals(EnvironmentState.REPAIR, m.state.value.environment)
+            McpProbeScenario(m).checkLoopback()
             val npmrc = File(m.paths.node, "etc/npmrc")
             check(npmrc.parentFile!!.mkdir() && npmrc.createNewFile())
             val setting = "registry=https://example.invalid/"

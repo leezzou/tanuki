@@ -2,7 +2,7 @@
 
 豆芽是 Android 上的 AI 编程工作台。可以在手机上准备 Ubuntu ARM64 和常用开发工具，也可以连接自己的电脑。无需 Root 或单独安装 Termux。
 
-打开豆芽就能登录账号或添加 API Key。准备本机环境后，选择安装一个或多个 Agent，也可以稍后再选。点左上角可切换对话，打开文件管理器或浏览器。右上角「⋯ → 会话详情」可以看执行轨迹、文件改动和进度。
+打开豆芽就能登录账号或添加 API Key。准备本机环境后，选择安装一个或多个 Agent，也可以稍后再选。点左上角可切换对话，打开文件管理器或浏览器。右上角「⋯ → 会话详情」可以看执行轨迹、文件改动和进度。上翻对话时可以停在原处阅读，点回到最新消息继续跟随回复。
 
 想用 DeepSeek 模型搭配 Codex，在「登录 / API Key」里登录 DeepSeek 或添加 API Key，把渠道开放给 Codex 并安装、选用它。点输入框下方的模型名，选择 DeepSeek 渠道和模型。无需安装 DSH 或登录 ChatGPT。按渠道可以选择多个模型、独立开关和设置可见范围，按 Agent 可以分配默认模型。
 
@@ -10,7 +10,7 @@
 
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。本机可从项目导入 Python、Node.js 或 Shell 脚本。
 
-点「[连接电脑](docs/REMOTE-HOST.md)」，第一次连接可先选「电脑怎么准备？」查看自己电脑系统的操作。已有配对码或 SSH 命令可以直接扫码或粘贴。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。通过 SSH 连上后，在空白对话点「电脑终端」或「选择 Agent」。连接 DSH Go 电脑版也能选用电脑上的 Codex、Claude Code 或 DSH。
+点「[连接电脑](docs/REMOTE-HOST.md)」，第一次连接可先选「电脑怎么准备？」查看自己电脑系统的操作。已有配对码或 SSH 命令可以直接扫码或粘贴。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。要换账号，点电脑卡片上的「修改登录」。通过 SSH 连上后，在空白对话点「电脑终端」或「选择 Agent」。连接 DSH Go 电脑版也能选用电脑上的 Codex、Claude Code 或 DSH。
 
 下载 Android ARM64 开发签名预发布版，请前往 [Releases](https://github.com/leezzou/tanuki/releases)。
 

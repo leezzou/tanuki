@@ -21,10 +21,10 @@ internal class ProjectEditInference(private val fixture: ProjectEditFixture, pri
         return JSONObject().put("data", JSONArray().put(JSONObject().put("id", model)))
     }
 
-    override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: OutputStream) {
+    override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) {
         val turn = calls.incrementAndGet()
         stage("request-$turn")
-        val body = data.toString(Charsets.UTF_8)
+        val body = data.body.toString(Charsets.UTF_8)
         check(token == this.token && token !in body && turn in 1..3)
         val input = JSONObject(body)
         check(input.getString("model") == model && input.getBoolean("stream"))

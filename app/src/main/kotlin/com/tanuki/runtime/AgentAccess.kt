@@ -78,10 +78,9 @@ internal class AgentAccess {
             release()
             // 仅在实际申请同一后端的兼容装载器、与在用的特权挂载冲突时提示。
             // 单凭已授权、存在终端或错误文案不能判断互斥，普通更新仍能与对话并存。
-            if (host == null && install != null && e is RuntimeWriterConflict &&
-                e.active.supervisor.privileged && e.active.id == e.requested.id &&
-                !e.requested.supervisor.privileged && e.requested.compatibilityLoader != null) {
-                throw AgentMaintenanceBusy()
+            if (host == null && e is RuntimeWriterConflict) {
+                if (install != null && e.maintenanceBlockedByWork) throw AgentMaintenanceBusy()
+                if (install == null && e.launchBlockedByMaintenance) throw AgentBusy(LOCAL_MAINTENANCE_NOTICE)
             }
             throw e
         }

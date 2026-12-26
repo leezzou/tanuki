@@ -45,8 +45,11 @@ internal suspend fun <T> verifiedBackend(
         if (probe()) preferred else compatible
     } catch (e: CancellationException) { throw e }
     catch (e: EngineProbeCleanupFailure) { throw e }
-    catch (e: LaunchSelectionRequired) { throw e }
-    catch (_: Exception) { compatible }
+    catch (e: Exception) {
+        // 租约未获准时尚未执行探针，不得当作兼容性检查失败。
+        if (e.localLaunchNotice != null) throw e
+        compatible
+    }
 }
 
 /** 三种加载方式共用同一组由宿主生成的参数，不传入 shell，不重写用户文件。 */

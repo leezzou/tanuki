@@ -145,14 +145,15 @@ class BrowserOverlayPresentationTest {
                 browser.selectTab(before.activeTab)
                 if (before.authorizedClient == browser.connection.clientId) browser.grantConnection() else browser.revoke()
                 browser.library.setAiControlEnabled(wasEnabled)
+                if (before.backgroundEnabled && before.authorizedClient == null) restoreManualBackground(browser)
                 ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().forEach { it.finish() }
                 if (!activity.isDestroyed) activity.finish()
             }
             // 通知停止会真正销毁服务。若测试之前已有授权，恢复它也会异步申请前台服务。
-            if (before.authorizedClient == browser.connection.clientId) {
-                check(before.backgroundEnabled)
-                await("恢复授权后未完成前台注册") { browser.state.value.backgroundEnabled }
-            } else if (!before.backgroundEnabled && browser.state.value.backgroundEnabled) {
+            if (before.backgroundEnabled) {
+                await("恢复浏览器后台后未完成前台注册") { browser.state.value.backgroundEnabled }
+                assertEquals(before.authorizedClient, browser.state.value.authorizedClient)
+            } else if (browser.state.value.backgroundEnabled) {
                 context.stopService(Intent(context, BrowserService::class.java))
                 await("测试创建的浏览器服务未退出") { !browser.state.value.backgroundEnabled }
             }
@@ -165,6 +166,25 @@ class BrowserOverlayPresentationTest {
             automation.serviceInfo = automation.serviceInfo.apply { flags = oldFlags }
         }
     }
+    private fun restoreManualBackground(browser: AgentBrowserController) {
+        // 只恢复这台测试机原有的后台服务，不能把手动浏览状态变成 AI 获权。
+        check(browser.state.value.authorizedClient == null)
+        if (!browser.state.value.backgroundEnabled) app.startBrowserBackground()
+    }
+
+    @Test fun backgroundWithoutAiControlCanBeRestoredIndependently() = fixture { _, browser, _ ->
+        ui { browser.takeControl() }
+        assertFalse(browser.library.state.value.aiControlEnabled)
+        val service = Intent(context, BrowserService::class.java)
+        check(context.stopService(service))
+        await { !browser.state.value.backgroundEnabled }
+        ui { restoreManualBackground(browser) }
+        await { browser.state.value.backgroundEnabled }
+        assertFalse(browser.library.state.value.aiControlEnabled)
+        assertNull(browser.state.value.authorizedClient)
+        assertFalse(rpc(browser, "back").getBoolean("ok"))
+    }
+
     private fun show(browser: AgentBrowserController, server: BrowserFixtureServer) {
         permission(true)
         ui { browser.navigate(server.base + "/") }

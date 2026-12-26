@@ -1,7 +1,9 @@
 package com.tanuki
 
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.os.Handler
@@ -70,11 +72,7 @@ import org.junit.runner.RunWith
 
 /** 真实 Flutter 引擎、宿主通道及语义树。只用合成会话，不启动 Agent、终端或语音服务。 */
 @RunWith(AndroidJUnit4::class)
-class FlutterChatIntegrationTest {
-    @get:Rule val accessibility = VisibleAccessibilityRule()
-    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
-    private val context get() = instrumentation.targetContext
-
+class FlutterChatIntegrationTest : FlutterSurfaceFixture() {
     private companion object {
         const val SESSION = "synthetic-workbench"
         const val TITLE = "整理周末行程"
@@ -177,112 +175,9 @@ class FlutterChatIntegrationTest {
         }
     }
 
-    private fun find(label: String, action: Boolean): AccessibilityNodeInfo? {
-        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return null
-        if (root.packageName?.toString() != context.packageName) return null
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var visited = 0
-        while (queue.isNotEmpty() && ++visited < 1200) {
-            val item = queue.removeFirst()
-            if (!item.refresh()) continue
-            if (item.isVisibleToUser && item.packageName?.toString() == context.packageName) {
-                val tooltip = if (Build.VERSION.SDK_INT >= 28) item.tooltipText else null
-                if (listOf(item.text, item.contentDescription, tooltip).any { value ->
-                        // 模型名、操作名及副标题可能合并在同一个按钮。可点击目标须精确匹配一整行。
-                        if (action) value?.toString()?.lineSequence()?.any { it.trim() == label } == true
-                        else value?.contains(label) == true
-                    }) {
-                    if (!action) return item
-                    var button = item
-                    while (!button.isClickable && button.parent != null) button = button.parent ?: break
-                    if (button.isEnabled && button.isClickable && button.isVisibleToUser) return button
-                }
-            }
-            repeat(item.childCount) { item.getChild(it)?.let(queue::addLast) }
-        }
-        return null
-    }
-
-    private fun await(label: String, action: Boolean = false): AccessibilityNodeInfo {
-        val deadline = SystemClock.elapsedRealtime() + 20_000
-        do {
-            val match = find(label, action)
-            if (match != null) return match
-            SystemClock.sleep(100)
-        } while (SystemClock.elapsedRealtime() < deadline)
-        error("Flutter 界面未出现预期控件：$label")
-    }
-
-    private fun tap(label: String) {
-        assertTrue("点击失败：$label", await(label, action = true).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-    }
-
-    private fun flutterSurface(view: View): SurfaceView? {
-        if (view is SurfaceView && view.javaClass.simpleName == "FlutterSurfaceView") return view
-        if (view is ViewGroup) {
-            for (index in 0 until view.childCount) {
-                val surface = flutterSurface(view.getChildAt(index))
-                if (surface != null) return surface
-            }
-        }
-        return null
-    }
-
-    private fun capture(scenario: ActivityScenario<MainActivity>, name: String, marker: String) {
-        await(marker)
-        // 语义树可先于弹层动画完成更新。只读取 Flutter 自身的绘制表面，避开通知、状态栏和其他窗口。
-        SystemClock.sleep(1500)
-        await(marker)
-        val copied = CountDownLatch(1)
-        var result = PixelCopy.ERROR_UNKNOWN
-        var frame: Bitmap? = null
-        scenario.onActivity { activity ->
-            val surface = requireNotNull(flutterSurface(activity.window.decorView))
-            check(surface.isShown && surface.holder.surface.isValid && surface.hasWindowFocus())
-            val snapshot = Bitmap.createBitmap(surface.width, surface.height, Bitmap.Config.ARGB_8888)
-            frame = snapshot
-            PixelCopy.request(surface, snapshot, { code ->
-                result = code
-                copied.countDown()
-            }, Handler(Looper.getMainLooper()))
-        }
-        check(copied.await(8, TimeUnit.SECONDS)) { "Flutter 画面复制超时" }
-        val image = requireNotNull(frame)
-        try {
-            check(result == PixelCopy.SUCCESS) { "Flutter 画面复制失败 ($result)" }
-            assertTrue("Flutter 绘制表面面积异常", image.width >= 240 && image.height >= 240)
-            val colors = HashSet<Int>()
-            for (y in 0 until image.height step 5) {
-                for (x in 0 until image.width step 5) colors += image.getPixel(x, y)
-                if (colors.size >= 16) break
-            }
-            assertTrue("Flutter 绘制表面没有可见内容", colors.size >= 16)
-            val directory = File(context.filesDir, "flutter-ui-test")
-            check(!Files.isSymbolicLink(directory.toPath()))
-            Files.createDirectories(directory.toPath())
-            val target = File(directory, "$name.png")
-            check(!Files.isSymbolicLink(target.toPath()))
-            target.outputStream().use { assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-        } finally {
-            image.recycle()
-        }
-    }
-
     @Test fun chatAgentPickerAndTerminalUseRealFlutterSurface() {
         check(context.packageName.endsWith(".workspacecheck")) { "仅允许独立的工作区验证包" }
-        val runtime = (context.applicationContext as TanukiApp).runtime
-        // 冷进程先等磁盘恢复完成，避免把应用启动时的短暂内部互斥误判为用户操作。
-        runBlocking { withTimeout(30_000) { check(runtime.awaitInitialized()) } }
-        val deadline = SystemClock.elapsedRealtime() + 2_000
-        while (runtime.hasActiveOperation && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50)
-        fun requireIdle() {
-            val state = runtime.state.value
-            check(!runtime.hasLiveChild && !runtime.hasActiveOperation && !state.operationActive &&
-                state.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING) &&
-                !state.remote.connected && state.remote.agentConnectionId == null) { "请勿干扰正在运行的环境或连接" }
-        }
-        requireIdle()
+        awaitIdleWorkbench()
         val args = InstrumentationRegistry.getArguments()
         val prepared = args.getString("douyaUi") == "prepared"
         if (prepared) check(benchmarkDevice(args.getString("douyaFixture"), context.packageName,
@@ -389,6 +284,133 @@ class FlutterChatIntegrationTest {
             }
             assertFalse("出现非预期调用", sample.unexpected.get() || replacement.unexpected.get())
             requireIdle()
+        }
+    }
+}
+
+/** 只导出当前测试 Flutter 表面的画面。坐标原点取自同一个 Surface，避免系统栏和宿主边距造成误差。 */
+abstract class FlutterSurfaceFixture {
+    @get:Rule val accessibility = VisibleAccessibilityRule()
+    protected val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    protected val context get() = instrumentation.targetContext
+
+    protected fun awaitIdleWorkbench() {
+        val runtime = (context.applicationContext as TanukiApp).runtime
+        // 冷进程先等磁盘恢复完成，避免把应用启动时的短暂内部互斥误判为用户操作。
+        runBlocking { withTimeout(30_000) { check(runtime.awaitInitialized()) } }
+        val deadline = SystemClock.elapsedRealtime() + 2_000
+        while (runtime.hasActiveOperation && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50)
+        requireIdle()
+    }
+
+    protected fun requireIdle() {
+        val runtime = (context.applicationContext as TanukiApp).runtime
+        val state = runtime.state.value
+        check(!runtime.hasLiveChild && !runtime.hasActiveOperation && !state.operationActive &&
+            state.service !in setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.STOPPING) &&
+            !state.remote.connected && state.remote.agentConnectionId == null) { "请勿干扰正在运行的环境或连接" }
+    }
+
+    protected fun find(label: String, action: Boolean): AccessibilityNodeInfo? {
+        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return null
+        if (root.packageName?.toString() != context.packageName) return null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && ++visited < 1200) {
+            val item = queue.removeFirst()
+            if (!item.refresh()) continue
+            if (item.isVisibleToUser && item.packageName?.toString() == context.packageName) {
+                val tooltip = if (Build.VERSION.SDK_INT >= 28) item.tooltipText else null
+                if (listOf(item.text, item.contentDescription, tooltip).any { value ->
+                        // 模型名、操作名及副标题可能合并在同一个按钮。可点击目标须精确匹配一整行。
+                        if (action) value?.toString()?.lineSequence()?.any { it.trim() == label } == true
+                        else value?.contains(label) == true
+                    }) {
+                    if (!action) return item
+                    var button = item
+                    while (!button.isClickable && button.parent != null) button = button.parent ?: break
+                    if (button.isEnabled && button.isClickable && button.isVisibleToUser) return button
+                }
+            }
+            repeat(item.childCount) { item.getChild(it)?.let(queue::addLast) }
+        }
+        return null
+    }
+
+    protected fun await(label: String, action: Boolean = false): AccessibilityNodeInfo {
+        val deadline = SystemClock.elapsedRealtime() + 20_000
+        do {
+            val match = find(label, action)
+            if (match != null) return match
+            SystemClock.sleep(100)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        error("Flutter 界面未出现预期控件：$label")
+    }
+
+    protected fun tap(label: String) {
+        assertTrue("点击失败：$label", await(label, action = true).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+    }
+
+    protected fun flutterSurface(view: View): SurfaceView? {
+        if (view is SurfaceView && view.javaClass.simpleName == "FlutterSurfaceView") return view
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                val surface = flutterSurface(view.getChildAt(index))
+                if (surface != null) return surface
+            }
+        }
+        return null
+    }
+
+    protected fun <A : Activity, T> readPixels(
+        scenario: ActivityScenario<A>, sample: (Bitmap, Rect) -> T
+    ): T {
+        val copied = CountDownLatch(1)
+        var result = PixelCopy.ERROR_UNKNOWN
+        var frame: Bitmap? = null
+        val location = IntArray(2)
+        scenario.onActivity { activity ->
+            val surface = requireNotNull(flutterSurface(activity.window.decorView))
+            check(surface.isShown && surface.holder.surface.isValid && surface.hasWindowFocus())
+            val snapshot = Bitmap.createBitmap(surface.width, surface.height, Bitmap.Config.ARGB_8888)
+            surface.getLocationOnScreen(location)
+            frame = snapshot
+            PixelCopy.request(surface, snapshot, { code ->
+                result = code
+                copied.countDown()
+            }, Handler(Looper.getMainLooper()))
+        }
+        check(copied.await(8, TimeUnit.SECONDS)) { "Flutter 画面复制超时" }
+        val image = requireNotNull(frame)
+        try {
+            check(result == PixelCopy.SUCCESS) { "Flutter 画面复制失败 ($result)" }
+            assertTrue("Flutter 绘制表面面积异常", image.width >= 240 && image.height >= 240)
+            val colors = HashSet<Int>()
+            for (y in 0 until image.height step 5) {
+                for (x in 0 until image.width step 5) colors += image.getPixel(x, y)
+                if (colors.size >= 16) break
+            }
+            assertTrue("Flutter 绘制表面没有可见内容", colors.size >= 16)
+            val bounds = Rect(0, 0, image.width, image.height).apply { offset(location[0], location[1]) }
+            return sample(image, bounds)
+        } finally {
+            image.recycle()
+        }
+    }
+
+    protected fun capture(scenario: ActivityScenario<MainActivity>, name: String, marker: String) {
+        await(marker)
+        // 语义树可先于弹层动画完成更新。只读取 Flutter 自身的绘制表面，避开通知、状态栏和其他窗口。
+        SystemClock.sleep(1500)
+        await(marker)
+        readPixels(scenario) { image, _ ->
+            val directory = File(context.filesDir, "flutter-ui-test")
+            check(!Files.isSymbolicLink(directory.toPath()))
+            Files.createDirectories(directory.toPath())
+            val target = File(directory, "$name.png")
+            check(!Files.isSymbolicLink(target.toPath()))
+            target.outputStream().use { assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         }
     }
 }

@@ -198,6 +198,73 @@ class ComputerConnectionDeviceTest {
         }
     }
 
+    private class LastLogin {
+        val config = RemoteHostConfig("fixture.invalid", 2222, "tester", RemoteAuthType.PASSWORD,
+            password = "previous-example", sshOnly = true)
+        var model by mutableStateOf<TanukiUiModel?>(null)
+        var available by mutableStateOf(true)
+        var changes = 0
+    }
+
+    private fun lastLogin(): LastLogin {
+        val login = LastLogin()
+        login.model = RemoteHostUiState(saved = login.config).render()
+        compose.setContent {
+            TanukiDesignTheme {
+                val density = LocalDensity.current
+                CompositionLocalProvider(LocalDensity provides Density(density.density, 1.4f)) {
+                    Column(Modifier.width(300.dp).verticalScroll(rememberScrollState())) {
+                        ComputerStatusCard(checkNotNull(login.model),
+                            onOpen = { error("修改登录不能进入电脑") }, onCancel = { error("不能取消连接") },
+                            onDisconnect = { error("不能断开旧连接") }, onStopManaged = { error("不能停止服务") },
+                            onEdit = if (login.available) ({ login.changes += 1 }) else null,
+                            onForget = { error("不能清除配置") }, onConnectSaved = { error("不能发起连接") })
+                    }
+                }
+            }
+        }
+        return login
+    }
+
+    @Test fun quickLoginIsEditableWithoutExpandingDetailsWhenConnectedOrDisconnected() {
+        val login = lastLogin()
+        val action = compose.onNodeWithText("修改登录")
+        action.performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(1, login.changes)
+            login.model = checkNotNull(login.model).copy(remote = RemoteHostStatus(
+                RemotePhase.SSH_ONLY, host = "合成电脑", agentConnectionId = 7))
+        }
+        action.performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("连接详情").performScrollTo().performClick()
+        compose.onNodeWithText("编辑配置").assertDoesNotExist()
+        compose.onNodeWithText("清除配置与主机密钥").assertExists()
+        compose.runOnIdle { assertEquals(2, login.changes) }
+    }
+
+    @Test fun quickLoginHonorsPendingConsentAndNamedOrManagedHostsKeepTheirOwnEditor() {
+        val login = lastLogin()
+        val initial = checkNotNull(login.model)
+        val action = compose.onNodeWithText("修改登录")
+        compose.runOnIdle { login.model = initial.copy(remotePendingFingerprint = "合成指纹") }
+        action.assertIsNotEnabled()
+        compose.runOnIdle { login.model = initial.copy(remoteBusy = true) }
+        action.assertIsNotEnabled()
+        compose.runOnIdle { login.model = initial.copy(remoteSourceProfileId = "saved") }
+        action.assertDoesNotExist()
+        compose.runOnIdle { login.model = initial.copy(remoteHost = login.config.copy(sshOnly = false, managed = true)) }
+        action.assertDoesNotExist()
+        compose.onNodeWithText("连接详情").performScrollTo().performClick()
+        compose.onNodeWithText("编辑配置").performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(1, login.changes)
+            login.model = initial
+            login.available = false
+        }
+        action.assertDoesNotExist()
+        compose.onNodeWithText("编辑配置").assertDoesNotExist()
+    }
+
     @Test fun savedSshUsesLoginCorrectionAndKeepsAdvancedEditingBehindMore() {
         val ssh = RemoteHostProfile("saved-b", "电脑 B", RemoteHostConfig("fixture.invalid", 2222, "second",
             RemoteAuthType.PASSWORD, password = "previous-example", sshOnly = true))

@@ -11,6 +11,7 @@ class Conversation extends StatefulWidget {
 class _ConversationState extends State<Conversation> {
   ChatModel get chat => widget.chat;
   final _scroll = ScrollController();
+  bool _reading = false;
   bool _away = false;
   int _attempt = 0;
   int _revision = -1;
@@ -90,6 +91,8 @@ class _ConversationState extends State<Conversation> {
   String _lastText = '';
   bool _busy = false;
   bool _newStream = false;
+  bool _waiting = false;
+  Key? _waitingKey;
   int _tail = -1;
   DateTime? _anchoring;
 
@@ -110,7 +113,7 @@ class _ConversationState extends State<Conversation> {
       return;
     }
     final initial = _revision < 0;
-    final shouldAnimate = !initial && !chat.has('loading') && !_away;
+    final shouldAnimate = !initial && !chat.has('loading') && !_reading;
     final previousPrompt = _shownPrompt;
     final submitted = chat.preview;
     if (changed && previousPrompt != null && submitted == null) {
@@ -187,7 +190,13 @@ class _ConversationState extends State<Conversation> {
     _anchoring = DateTime.now().add(const Duration(milliseconds: 360));
   }
 
-  bool get _anchor => _away || (_anchoring?.isAfter(DateTime.now()) ?? false);
+  // 列表内侧的偏移不包含底部留白。收起步骤时按完整滚动距离限制回退量。
+  double? _heldOffset() {
+    if (!_scroll.hasClients) return null;
+    if (!_reading && !(_anchoring?.isAfter(DateTime.now()) ?? false))
+      return null;
+    return math.max(0, _scroll.offset);
+  }
 
   // 只复用最近构建的行，不随输入和流式增量重复排版较早的消息。
   Widget _historyRow(int index, Wire row) {
@@ -249,13 +258,22 @@ class _ConversationState extends State<Conversation> {
     super.initState();
     _attempt = chat.number('attempt');
     _scroll.addListener(() {
-      final away = _scroll.offset > 96;
-      if (away != _away) {
-        setState(() => _away = away);
-        chat.action('viewport', {'reading': away});
-      }
+      _anchoring = null;
+      _reading = _scroll.offset > 2;
+      _syncViewport();
     });
     chat.addListener(_changed);
+  }
+
+  void _syncViewport() {
+    if (!mounted || !_scroll.hasClients) return;
+    // 只在主动上翻时显示按钮，展开卡片产生的补偿不能遮住折叠入口。
+    if (_scroll.offset <= 2) _reading = false;
+    final away = _reading && _scroll.offset > (_away ? 18 : 96);
+    if (away != _away) {
+      setState(() => _away = away);
+      chat.action('viewport', {'reading': away});
+    }
   }
 
   String? _lastQuestion;
@@ -263,7 +281,7 @@ class _ConversationState extends State<Conversation> {
     final question = _inlineRequest(chat)?['key'] as String?;
     if (question != null &&
         question != _lastQuestion &&
-        !_away &&
+        !_reading &&
         chat.input.text.isEmpty) {
       FocusManager.instance.primaryFocus?.unfocus();
     }
@@ -356,6 +374,76 @@ class _ConversationState extends State<Conversation> {
     final problem = starting ? '' : chat.text('error');
     final session = chat.id;
     final scope = chat.text('agentScope');
+    final attempt = chat.number('attempt');
+    bool eligibleForHelp() =>
+        chat.has('cli') &&
+        !_computerSession(chat) &&
+        !chat.has('loading') &&
+        !chat.has('running') &&
+        !chat.has('sending') &&
+        session.isNotEmpty &&
+        chat.id == session &&
+        chat.text('agentScope') == scope &&
+        chat.number('attempt') == attempt &&
+        problem.isNotEmpty &&
+        chat.text('error') == problem;
+    final inspectBrowser = chat.has('errorBrowser');
+    final inspectAccount = chat.has('errorAccounts');
+    final help = (inspectBrowser || inspectAccount) && eligibleForHelp();
+    // 只打开应用现有页面，不把对话、工具输出或错误里的文字当成网址和操作。
+    void assist(String method) {
+      if (!context.mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          !eligibleForHelp())
+        return;
+      if (method == 'openBrowser' && chat.has('errorBrowser') ||
+          method == 'accounts' && chat.has('errorAccounts')) {
+        widget.open(method);
+      }
+    }
+
+    Widget failureActions() {
+      final recover = chat.canRecover;
+      final live = chat.has('live');
+      return Wrap(
+        alignment: WrapAlignment.center,
+        children: [
+          if (inspectBrowser)
+            TextButton(
+              onPressed: () => assist('openBrowser'),
+              child: const Text('查看网页'),
+            ),
+          if (inspectAccount)
+            TextButton(
+              onPressed: () => assist('accounts'),
+              child: const Text('账号与模型'),
+            ),
+          TextButton(
+            onPressed: () {
+              if (!context.mounted ||
+                  ModalRoute.of(context)?.isCurrent != true ||
+                  !eligibleForHelp() ||
+                  recover != chat.canRecover ||
+                  live != chat.has('live'))
+                return;
+              if (recover) {
+                chat.recoverPrompt();
+              } else {
+                chat.action('refresh');
+              }
+            },
+            child: Text(
+              recover
+                  ? '取回提问'
+                  : live
+                  ? '关闭'
+                  : '继续对话',
+            ),
+          ),
+        ],
+      );
+    }
+
     bool needsSelection() =>
         chat.has('cliReselect') &&
         chat.has('cli') &&
@@ -446,7 +534,11 @@ class _ConversationState extends State<Conversation> {
             children: [
               if (failed)
                 Icon(
-                  Icons.cloud_off_outlined,
+                  help
+                      ? (inspectBrowser
+                            ? Icons.language_rounded
+                            : Icons.manage_accounts_outlined)
+                      : Icons.cloud_off_outlined,
                   size: 38,
                   color: colors.onSurfaceVariant,
                 )
@@ -457,6 +549,8 @@ class _ConversationState extends State<Conversation> {
                 failed
                     ? chat.canRecover
                           ? '尚未确认送达'
+                          : help
+                          ? '回复未完成'
                           : '暂时无法载入对话'
                     : setup
                     ? (progress ? '正在准备本机环境' : '在哪里运行？')
@@ -535,7 +629,9 @@ class _ConversationState extends State<Conversation> {
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                if (failed && needsSelection())
+                if (help)
+                  failureActions()
+                else if (failed && needsSelection())
                   FilledButton.icon(
                     onPressed: reselect,
                     icon: const Icon(Icons.swap_horiz_rounded),
@@ -639,14 +735,11 @@ class _ConversationState extends State<Conversation> {
       children: [
         Align(
           alignment: Alignment.topCenter,
-          child: ListView.builder(
-            // 父级限定了可见高度。短列表从顶部开始，长列表仍按视口构建，不按条数切换布局。
-            shrinkWrap: true,
+          child: _ConversationList(
             controller: _scroll,
-            reverse: true,
-            physics: _ConversationPhysics(hold: () => _anchor),
+            heldOffset: _heldOffset,
+            onMetrics: _syncViewport,
             findChildIndexCallback: (key) => _indices[key],
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: EdgeInsets.fromLTRB(16, problem.isEmpty ? 8 : 72, 16, 12),
             itemCount: rows.length + 2 + extra,
             itemBuilder: (context, i) {
@@ -663,6 +756,23 @@ class _ConversationState extends State<Conversation> {
                 );
               }
               if (i == 0) {
+                final waiting =
+                    busy &&
+                    stream.isEmpty &&
+                    problem.isEmpty &&
+                    !chat.has('stopping') &&
+                    chat.text('approval').isEmpty &&
+                    chat.rows('questions').isEmpty &&
+                    !(rows.lastOrNull?.containsKey('steps') ?? false);
+                // 每轮提示首次出现时直接给足高度，切换到回答后沿用原来的布局位置。
+                if (waiting && !_waiting) _waitingKey = UniqueKey();
+                _waiting = waiting;
+                final activity = waiting
+                    ? _ReplyActivity(
+                        sending: chat.has('sending'),
+                        thinking: chat.has('thinking'),
+                      )
+                    : const SizedBox.shrink();
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -691,16 +801,15 @@ class _ConversationState extends State<Conversation> {
                               },
                             ),
                     ),
-                    if (busy &&
-                        stream.isEmpty &&
-                        problem.isEmpty &&
-                        !chat.has('stopping') &&
-                        chat.text('approval').isEmpty &&
-                        chat.rows('questions').isEmpty &&
-                        !(rows.lastOrNull?.containsKey('steps') ?? false))
-                      _ReplyActivity(
-                        sending: chat.has('sending'),
-                        thinking: chat.has('thinking'),
+                    // 提示文字立即退场，原高度随回答展开同步收起，避免上一条消息先下坠再上移。
+                    if (_reading || MediaQuery.disableAnimationsOf(context))
+                      activity
+                    else
+                      AnimatedSize(
+                        key: _waitingKey,
+                        duration: _replyEntrance,
+                        curve: _replyGrowth,
+                        child: activity,
                       ),
                   ],
                 );
@@ -742,6 +851,23 @@ class _ConversationState extends State<Conversation> {
                       )
                     else if (canRestart)
                       _Notice(message: problem, label: '新建对话', onTap: restart)
+                    else if (help)
+                      Flexible(
+                        child: SingleChildScrollView(
+                          primary: false,
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                problem,
+                                style: Theme.of(context).textTheme.bodyMedium,
+                              ),
+                              failureActions(),
+                            ],
+                          ),
+                        ),
+                      )
                     else if (problem.isNotEmpty)
                       _Notice(
                         message: problem,
@@ -821,6 +947,12 @@ class _Message extends StatelessWidget {
         ),
       );
     }
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final footer = streaming && !reduced
+        ? const StreamingCursor(width: 15, height: 2)
+        : !streaming && text.isNotEmpty
+        ? _ReplyActions(chat: chat, text: text, seq: seq)
+        : const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(top: 4, bottom: 6),
       child: Column(
@@ -832,10 +964,15 @@ class _Message extends StatelessWidget {
             streaming: streaming,
             reveal: reveal,
           ),
-          if (streaming && !MediaQuery.disableAnimationsOf(context))
-            const StreamingCursor(width: 15, height: 2),
-          if (!streaming && text.isNotEmpty)
-            _ReplyActions(chat: chat, text: text, seq: seq),
+          if (reveal && !reduced)
+            AnimatedSize(
+              alignment: Alignment.topLeft,
+              duration: _replyEntrance,
+              curve: _replyGrowth,
+              child: footer,
+            )
+          else
+            footer,
         ],
       ),
     );
@@ -1232,6 +1369,14 @@ class _StepsState extends State<_Steps> {
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 160);
+    Widget resize(Widget child) => motion == Duration.zero
+        ? child
+        : AnimatedSize(
+            duration: motion,
+            alignment: Alignment.topCenter,
+            curve: Curves.easeOutCubic,
+            child: child,
+          );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Material(
@@ -1245,11 +1390,8 @@ class _StepsState extends State<_Steps> {
           borderRadius: BorderRadius.circular(16),
         ),
         clipBehavior: Clip.antiAlias,
-        child: AnimatedSize(
-          duration: motion,
-          alignment: Alignment.topCenter,
-          curve: Curves.easeOutCubic,
-          child: Padding(
+        child: resize(
+          Padding(
             padding: EdgeInsets.symmetric(horizontal: current ? 0 : 12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

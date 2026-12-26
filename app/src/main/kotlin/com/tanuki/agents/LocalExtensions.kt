@@ -4,8 +4,8 @@ import com.tanuki.chat.AgentFiles
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.AndroidKeystoreVault
 import com.tanuki.runtime.RuntimeManager
+import com.tanuki.runtime.RuntimeWriterConflict
 import com.tanuki.runtime.usingPhone
-import com.tanuki.runtime.operationActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -21,8 +21,14 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
     val projectTools by lazy { ProjectTools(runtime,projects::current) }
     private val probes = Semaphore(1)
     private fun local() = runtime.state.value.remote.usingPhone
-    private fun ready() = local() && !runtime.backends.stopped && runtime.components.baseReady() &&
-        !runtime.state.value.operationActive
+
+    // HTTP 由内置 Node 直接取工具列表。本地命令可能间接依赖 npm，仍沿用完整检查。
+    private fun probeAccess() = when {
+        !runtime.permitsExtensionProbe() -> LocalProbeAccess.BLOCKED
+        runtime.components.baseReady() -> LocalProbeAccess.READY
+        !runtime.components.state.value.incompleteNode && runtime.components.canRunNode() -> LocalProbeAccess.HTTP_ONLY
+        else -> LocalProbeAccess.BLOCKED
+    }
 
     fun projectView(program: AgentProgram): Map<String, Any?> {
         val grant = projects.current(program.name)
@@ -47,7 +53,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
             return@withContext projectView(program) + mapOf("projects" to names)
         }
         val library = catalog.read()
-        if (method == "hubExtLocalList") return@withContext library.view(ready())
+        if (method == "hubExtLocalList") return@withContext library.view(probeAccess())
         val skill = when (method) {
             "hubExtLocalSkill" -> true
             "hubExtLocalServer" -> false
@@ -62,8 +68,9 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
                 mapOf("body" to entry.body)
             }
             "probe" -> {
-                require(!skill && ready())
+                require(!skill)
                 val entry = requireNotNull(library.find(false,args["name"] as String))
+                require(probeAccess().permits(entry))
                 check(probes.tryAcquire())
                 val start = System.nanoTime()
                 try {
@@ -77,6 +84,10 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
                 } catch (e: CancellationException) { throw e }
                 catch (selection: com.tanuki.runtime.LaunchSelectionRequired) {
                     mapOf("ok" to false, "issue" to if (selection.project) "project" else "selection")
+                }
+                catch (conflict: RuntimeWriterConflict) {
+                    if (conflict.launchBlockedByMaintenance) mapOf("ok" to false, "issue" to "maintenance")
+                    else mapOf("ok" to false)
                 }
                 catch (_: Exception) { mapOf("ok" to false) }
                 finally { probes.release() }

@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-26 运行环境与电脑连接
+
+[0.1.48](https://github.com/leezzou/tanuki/releases/tag/v0.1.48) 的提交 d61f7ab96e021148b5cfa78e3368feeae617ccd5 通过 [PR #139](https://github.com/leezzou/tanuki/pull/139) 合入 6f1382b703c1900e036ca14c6a31fae3e976141c。开发签名 Android ARM64 包 com.tanuki.modern.workspacecheck，版本码 53，minSdk 26，targetSdk 28，31,965,068 字节，SHA-256 为 29f22cf96bb93279bd184febe8272760fc41d60e6204b7f7a8046faa6c615887。
+
+该版验证运行环境与模型分离、主机生命周期、文件写入互斥、项目授权、自定义 CLI、终端和更新。后续在单独的临时目录复测了只安装 Codex 和只安装 Claude Code。[设备验证](TEST-REPORT.md)与[运行方式](RUNTIME-ARCHITECTURE.md)记录各版实测与边界。旧式 DSH 登录依赖本地 DSH 服务，独立账号不受此限制。不同客户端并发更改同一 DSH 会话的两次 RPC 之间仍有时序风险。还需检验真实 Root、实际 DeepSeek 授权及拒绝原因、原生 DSH 的细分失败提示、低版本手机、相机实扫、公网中继、后台耗电和声学全双工。
+
 ## 2026-12-26 电脑助手、模型切换和浏览器回传
 
 [0.1.47](https://github.com/leezzou/tanuki/releases/tag/v0.1.47) 的标签仍指向 0100a0435e17bfb8d68c85aaabe40dd1c31675c9。[PR #138](https://github.com/leezzou/tanuki/pull/138) 在 2807cd1fec27bb7b3f14b244773bde1c9b3ed7c2 完成复核后合入，合并提交 48c7c77f9386bc986b690768e4bd7c7ee73c93ac。开发签名 Android ARM64 包 com.tanuki.modern.workspacecheck，版本码 52，minSdk 26，targetSdk 28。APK 共 31,779,628 字节，SHA-256 为 46c2ac33635c2c6946e4bc5fbd09c6f026e01e9ac0e20ed1318d46eaf6fa15d9。
