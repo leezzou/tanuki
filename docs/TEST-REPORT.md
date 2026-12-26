@@ -23,6 +23,8 @@
 
 ### 电脑端验收
 
+- [三平台复测](https://github.com/leezzou/tanuki/actions/runs/51972176793)中 macOS、Linux 通过，Windows 报配对测试失败。调整顺序，在安装 CLI 之前独立测试服务，补充 Windows 受限的失败行号和错误分类检查。
+
 - [复核电脑服务](https://github.com/leezzou/tanuki/actions/runs/51971530684)定位到 macOS 的系统名称校验和 Windows TLS 环节。增加长域名配对、异常名称拒绝和重启后指纹一致回归。Mac 本机 Node.js 22.24.0 的服务测试从 3/4 恢复到 4/4。Windows 新建身份用系统 CNG 和 PEM，不使用系统证书库，原有 PFX 继续按原路径读取。首次 [Android 云端编译](https://github.com/leezzou/tanuki/actions/runs/51970297810) 报 Kotlin 编译器堆空间不足，已将 CI 上限从 1024 MiB 调整到 2304 MiB，保持设备侧内存参数和构建任务不变。
 
 - [首次托管检查](https://github.com/leezzou/tanuki/actions/runs/51970297798)中 Linux 通过，Windows 和 macOS 在服务测试阶段失败。已补齐 Windows 独立测试目录的启动文件，并添加受限诊断。Mac 本机 Node.js 22.24.0 以独立 HOME 和临时目录复测服务 3/3。托管检查结果以最终提交为准。

@@ -99,7 +99,7 @@ try {
     $child = [Diagnostics.Process]::Start($info)
     # 不转发任意原始输出。测试入口按阶段给出固定退出码。
     $stdout = $child.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
-    $stderr = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+    $stderr = $child.StandardError.ReadToEndAsync()
     if (-not $child.WaitForExit(960000)) {
         $stage = 'timeout'
         $child.Kill($true)
@@ -117,6 +117,12 @@ try {
         $status = 0
     } elseif ($code -ge 20 -and $code -lt (20 + $names.Count)) {
         $stage = $names[$code - 20]
+        # 只接受平台脚本预定义的文件名、用例编号、行号和错误分类。丢弃其他所有文本。
+        if ($stderr.Wait(3000)) {
+            $allowed = '(?m)^Service checks [1-4,]{1,8} at (?:(?:identity|service(?:\.test)?|host|access|sessions|protocol|session-store):[0-9]{1,4},?){0,12} kinds [0-9,]{0,72} HTTP [0-9,]{0,32}\r?$'
+            $row = [regex]::Match($stderr.Result, $allowed)
+            if ($row.Success) { Write-Host $row.Value.Trim() }
+        }
     }
 } catch {
     $status = 1

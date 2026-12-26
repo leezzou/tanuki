@@ -114,8 +114,15 @@ function tests(env, file) {
   if (file === 'service' && (result.error || result.status !== 0)) {
     // 仅报告固定错误类别、用例编号与本仓库中的行号，避免泄露临时路径和请求内容。
     const failures = [...tap.matchAll(/^not ok (\d+) - /gm)].map(m => Number(m[1])).filter(n => n >= 1 && n <= 4);
-    const source = [...tap.matchAll(/[\\/](identity|service(?:\.test)?|host|access|sessions|protocol)\.cjs:(\d+):\d+/g)]
-      .slice(0, 10).map(m => m[1] + ':' + Number(m[2]));
+    const source = [...tap.matchAll(/[\\/](identity|service(?:\.test)?|host|access|sessions|protocol|session-store)\.cjs:(\d{1,4}):\d+/g)]
+      .slice(0, 12).map(m => m[1] + ':' + Number(m[2]));
+    const codes = ['ERR_ASSERTION','ECONNRESET','ECONNREFUSED','ERR_SQLITE_ERROR','EBUSY',
+      'ENOTEMPTY','EINVAL','EADDRINUSE','EEXIST','EACCES','EPERM','ENOENT','ERR_TEST_FAILURE',
+      'unavailable','stale','forbidden','invalid_request','wrong identity','socket hang up',
+      'Command failed','SyntaxError','TypeError','RangeError','AbortError','AssertionError'];
+    const kinds = codes.filter(code => tap.includes(code)).map(code => codes.indexOf(code) + 1);
+    const statuses = [...tap.matchAll(/^\s+(?:actual|expected): (200|400|403|404|409|410|422|429|500|503)$/gm)]
+      .slice(0, 8).map(row => Number(row[1]));
     if (failures.length) phase = failures[0] === 4 ? 24 : 16 + failures[0];
     if (/ERR_(?:SSL|TLS|OSSL)|CERT_|certificate|openssl/i.test(tap)) phase = 20;
     if (/EACCES|EPERM|ENOENT/.test(tap)) phase = 21;
@@ -124,7 +131,8 @@ function tests(env, file) {
     if (windows && /Command failed/.test(tap) && /makeIdentity /.test(tap)) phase = 25;
     if (/createSecureContext|configSecureContext/.test(tap)) phase = 26;
     if (/CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|self-signed/i.test(tap)) phase = 27;
-    console.error('Service checks ' + failures.join(',') + ' at ' + source.join(','));
+    console.error('Service checks ' + failures.join(',') + ' at ' + source.join(',') +
+      ' kinds ' + kinds.join(',') + ' HTTP ' + statuses.join(','));
   }
   verify(!result.error && result.status === 0 && passed.length > 0);
   for (const field of ['skipped', 'fail', 'cancelled', 'todo']) {
@@ -148,6 +156,9 @@ async function run() {
   const root = fs.mkdtempSync(join(os.tmpdir(), 'dy-cli-'));
   try {
     const env = environment(root);
+    // 先验证独立服务，不让安装 CLI 改变服务的运行环境。
+    phase = 9;
+    tests(env, 'service');
     phase = 3;
     install(root, env);
     phase = 5;
@@ -165,8 +176,6 @@ async function run() {
     }
     phase = 8;
     tests(env, 'sessions');
-    phase = 9;
-    tests(env, 'service');
   } finally {
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 }); }
     catch (error) { phase = 10; throw error; }
