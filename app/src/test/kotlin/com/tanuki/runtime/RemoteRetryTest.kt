@@ -165,7 +165,8 @@ class RemoteRetryTest {
         reject = false
         assertTrue(edited.connect(replacement, oldId))
         if (ui.pendingFingerprint != null) controller.confirmHostKey()
-        assertFalse(active.live)
+        assertTrue(active.live)
+        assertTrue(controller.activeHosts.value.any { it.agentConnectionId == oldId })
         assertEquals(2, profiles.list().size)
         assertEquals(first, profiles.load(first.id))
         assertEquals(second.copy(config = replacement), profiles.load(second.id))
@@ -284,7 +285,8 @@ class RemoteRetryTest {
         assertEquals(second.id, profiles.activeId())
         assertEquals(first, profiles.load(first.id))
         assertEquals(next, storage.load())
-        assertFalse(active.live)
+        assertTrue(active.live)
+        assertTrue(controller.keeps(initial.status))
         assertFalse(change.connect(b, ui.status.agentConnectionId))
     }
 

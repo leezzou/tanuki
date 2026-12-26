@@ -1221,7 +1221,8 @@ class RemoteWizardTest {
     fun newManualConnectDoesNotInheritPreviousSourceProfile() = runBlocking {
         val fixture = Fixture()
         val profileStore = RemoteHostProfileStore(fixture.profileConfig, AesGcmSecretVault(fixture.key, fixture.profileSecrets))
-        val transport = StagedFakeTransport(tunnel = FakeTunnel(45678))
+        // 两台电脑可同时在线，必须像真实传输一样分别提供已认证的隧道。
+        val transport = StagedFakeTransport(newTunnel = { FakeTunnel(45677 + it) })
         fixture.storage.trustFingerprint("a.example.test", 22, "SHA256:staged")
         fixture.storage.trustFingerprint("c.example.test", 22, "SHA256:staged")
         val machine = RemoteHostMachine()
@@ -1260,6 +1261,7 @@ class RemoteWizardTest {
         }
         assertEquals("c.example.test", fixture.storage.load()?.host)
         assertEquals("c.example.test", controller.ui.value.saved?.host)
+        assertEquals(setOf("a.example.test", "c.example.test"), controller.activeHosts.value.map { it.host }.toSet())
     }
 
     @Test
@@ -1706,6 +1708,7 @@ class RemoteWizardTest {
         /** 只让指定主机的 open 失败，用于“A 成功、B 失败”的重试归属回归。 */
         private val openErrorHost: String? = null,
         private val tunnel: FakeTunnel = FakeTunnel(),
+        private val newTunnel: ((Int) -> FakeTunnel)? = null,
         private val beforeHandshake: suspend () -> Unit = {}
     ) : StagedSshTransport {
         var probeCalls = 0
@@ -1739,7 +1742,7 @@ class RemoteWizardTest {
             openError?.let {
                 if (openErrorHost == null || config.host == openErrorHost) throw it
             }
-            return tunnel
+            return newTunnel?.invoke(openCalls) ?: tunnel
         }
     }
 

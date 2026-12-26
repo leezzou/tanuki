@@ -1,0 +1,266 @@
+package com.tanuki.chat
+
+import com.tanuki.host.AndroidHost
+import com.tanuki.host.Host
+import com.tanuki.host.HostDirectory
+import com.tanuki.host.HostKey
+import com.tanuki.host.HostPage
+import com.tanuki.host.SshHost
+import com.tanuki.host.hostKeyOrNull
+import com.tanuki.runtime.RemoteHostProfile
+import com.tanuki.runtime.RemoteHostStatus
+import com.tanuki.runtime.RuntimeManager
+import java.io.Closeable
+import java.util.UUID
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+/** 此处的票据仅定位界面上已展示的连接。发给 Flutter 的列表不包含主机配置或认证信息。 */
+internal class HostView(
+    private val manager: HostManager,
+    val page: HostPage,
+    val agents: AgentPool,
+    val drafts: com.tanuki.ui.MemoryDshDraftStore,
+    private val original: RemoteHostStatus,
+) {
+    private val tickets = mutableMapOf<HostManager.Target, String>()
+    val revision get() = manager.revision
+    var composer = ""
+        private set
+
+    fun current() = manager.current(page, original)
+
+    fun rows(): List<Frame> {
+        if (!current()) return emptyList()
+        val shown = manager.devices(page)
+        tickets.keys.retainAll(shown.mapTo(mutableSetOf()) { it.first })
+        return shown.map { (target, item) ->
+            item + ("token" to tickets.getOrPut(target) { UUID.randomUUID().toString() })
+        }
+    }
+
+    fun requestComposer() {
+        composer = UUID.randomUUID().toString()
+        manager.changed()
+    }
+
+    fun composed() { composer = "" }
+
+    suspend fun dispatch(disconnect: Boolean, token: String, session: String?, create: Boolean): Boolean {
+        check(current())
+        val target = checkNotNull(tickets.entries.singleOrNull { it.value == token }?.key)
+        return manager.dispatch(this, target, disconnect, session, create)
+    }
+}
+
+/** 应用持有进程和会话。Activity 只在前台借用对应的池，不挂住视图、登录窗口或麦克风。 */
+internal class HostManager(
+    private val runtime: RuntimeManager,
+    private val remote: com.tanuki.runtime.RemoteHostController = runtime.remoteHost,
+    private val access: com.tanuki.runtime.AgentAccess = runtime.agentAccess,
+    private val openPool: (Host) -> AgentPool = { AgentPool(runtime, it.key.connectionId, host = it) },
+) : Closeable {
+    private val scope = CoroutineScope(SupervisorJob(runtime.scope.coroutineContext.job) + Dispatchers.Main.immediate)
+    val revision = MutableStateFlow(0L)
+    private var active: HostView? = null
+    private var choosing = false
+    private val phone = AndroidHost(runtime)
+    private var online = emptyMap<HostKey, Host>()
+    private val directory = HostDirectory { key -> Seat(online.getValue(key)) }
+
+    private inner class Seat(val host: Host) : Closeable {
+        val pool = openPool(host)
+        val anchor = UUID.randomUUID().toString()
+        val drafts = com.tanuki.ui.MemoryDshDraftStore()
+        // 后台输出只在标题、任务状态等侧栏字段变化时刷新，不转发消息正文和草稿。
+        private val watch = scope.launch {
+            pool.changes.map { headline(pool) }.distinctUntilChanged().collect { changed() }
+        }
+        override fun close() {
+            watch.cancel()
+            pool.close()
+        }
+    }
+
+    internal data class Target(
+        val key: HostKey?,
+        val profile: RemoteHostProfile? = null,
+        val activity: List<String> = emptyList(),
+    ) {
+        override fun toString() = "HostTarget(online=${key != null})"
+    }
+
+    private data class Intent(val key: HostKey, val session: String?, val create: Boolean)
+    private var pending: Intent? = null
+
+    init {
+        scope.launch {
+            combine(remote.activeHosts, remote.ui, runtime.state.map { it.remote }.distinctUntilChanged()) { _, _, _ -> Unit }
+                .collect {
+                    sync()
+                    changed()
+                }
+        }
+        scope.coroutineContext.job.invokeOnCompletion { directory.close() }
+    }
+
+    private fun sync() {
+        val live = linkedMapOf<HostKey, Host>(HostKey.Phone to phone)
+        for (status in remote.activeHosts.value + runtime.state.value.remote) {
+            val key = status.hostKeyOrNull() ?: continue
+            if (key != HostKey.Phone && remote.keeps(status)) live[key] = SshHost(runtime.context, remote, access, status)
+        }
+        online = live
+        directory.reconcile(live.keys)
+    }
+
+    fun changed() { revision.value++ }
+
+    fun saveDrafts() {
+        for (key in directory.keys) directory.require(key).pool.flushDrafts()
+    }
+
+    fun bind(status: RemoteHostStatus): HostView {
+        sync()
+        val desired = status.hostKeyOrNull()
+        // 连接切换的间隙没有可提交的界面。不能将原电脑上排队的操作发给本机。
+        val key = desired?.takeIf { it in online } ?: HostKey.Phone
+        val old = active
+        if (old != null && old.current() && old.page.key == key) return old
+        old?.agents?.leavePage()
+        val page = directory.select(key, refresh = true)
+        val seat = directory.require(key)
+        val next = HostView(this, page, seat.pool, seat.drafts, status)
+        active = next
+        applyIntent(next)
+        return next
+    }
+
+    fun current(page: HostPage, original: RemoteHostStatus): Boolean {
+        val current = runtime.state.value.remote
+        return current === original && directory.current(page) && current.hostKeyOrNull() == page.key &&
+            online[page.key]?.selected() == true
+    }
+
+    private fun applyIntent(view: HostView) {
+        val pick = pending ?: return
+        if (!view.current() || pick.key != view.page.key) return
+        pending = null
+        val session = pick.session
+        if (session != null && view.agents.threads.any { it.id == session }) view.agents.select(session)
+        if (pick.create) view.requestComposer()
+    }
+
+    private fun AgentThread.needsAttention() = models.blocked || trustMarker.isNotBlank()
+
+    private fun activity(pool: AgentPool): List<String> = buildList {
+        for (t in pool.threads) {
+            if (t.running || t.loading || t.needsAttention()) add(t.id + ":" + t.marker)
+        }
+        pool.setup.active?.let { add("setup:${it.name}") }
+        if (pool.rounds.active) add("team:${pool.rounds.token}")
+    }
+
+    private fun headline(pool: AgentPool): List<Any> = buildList {
+        add(activity(pool))
+        for (s in pool.threads) {
+            add(s.id)
+            add(s.title)
+            add(s.running)
+            add(s.loading)
+            add(s.archived)
+            add(s.needsAttention())
+            add(s.activeModel)
+        }
+    }
+
+    private fun sessions(pool: AgentPool): List<Frame> =
+        orderedThreads(pool.threads).groupBy { it.program }.map { (agent, items) ->
+            mapOf("id" to agent.name, "name" to agent.title, "sessions" to items.map {
+                mapOf("id" to it.id, "title" to it.title.take(180), "running" to (it.running || it.loading),
+                    "attention" to it.needsAttention(), "archived" to it.archived, "model" to it.activeModel,
+                    "cwd" to it.workspace)
+            })
+        }
+
+    fun devices(page: HostPage): List<Pair<Target, Frame>> {
+        val ui = remote.ui.value
+        val busy = choosing || ui.busy || ui.pendingFingerprint != null
+        val paired = ui.profiles.toMutableList()
+        val result = mutableListOf<Pair<Target, Frame>>()
+        for (key in directory.keys) {
+            val (pool, host) = directory.require(key).let { it.pool to it.host }
+            val label = if (host !is SshHost) null else paired.firstOrNull { host.matches(it) }
+            if (label != null) paired.remove(label)
+            val target = Target(key, activity = activity(pool))
+            result.add(target to mapOf(
+                "id" to key.id, "anchor" to directory.require(key).anchor, "name" to (label?.let { "${it.name} · ${host.name}" } ?: host.name), "kind" to host.kind,
+                "current" to (key == page.key), "online" to host.connected(), "busy" to busy,
+                "running" to pool.threads.count { it.running || it.loading } + if (pool.setup.active != null) 1 else 0,
+                "attention" to pool.threads.count { it.needsAttention() },
+                "agents" to if (key == page.key) emptyList() else sessions(pool),
+            ))
+        }
+        for (profile in paired) {
+            result.add(Target(null, profile) to mapOf(
+                "id" to "saved:${profile.id}", "name" to profile.name,
+                "kind" to if (profile.config.sshOnly) "ssh" else "dsh",
+                "current" to false, "online" to false, "busy" to busy,
+                "running" to 0, "attention" to 0, "agents" to emptyList<Frame>(),
+            ))
+        }
+        return result
+    }
+
+    /** 返回 true 表示需要打开现有的连接页，继续指纹核对或处理错误，不能自动批准。 */
+    suspend fun dispatch(
+        view: HostView, target: Target, disconnect: Boolean, session: String?, create: Boolean,
+    ): Boolean {
+        check(view.current() && !choosing && !remote.ui.value.busy && remote.ui.value.pendingFingerprint == null)
+        require(session == null || session.isNotBlank() && !create)
+        check(devices(view.page).any { it.first == target })
+        val key = target.key
+        if (key == null) {
+            require(!disconnect && !create && session == null)
+            val profile = checkNotNull(target.profile)
+            check(profile in remote.ui.value.profiles)
+            remote.reviewProfile(profile)
+            return true
+        }
+        require(!disconnect || key != HostKey.Phone && session == null && !create)
+        val dest = directory.require(key)
+        check(dest.host.connected() && (session == null || dest.pool.threads.any { it.id == session }))
+        choosing = true
+        changed()
+        // 切换时源页面会被释放。连接提交与目标定位由管理器收尾，绝不在新页面重发一轮消息。
+        return scope.async(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (disconnect) {
+                    check(remote.disconnectConnected(checkNotNull(key.connectionId)))
+                } else {
+                    pending = Intent(key, session, create)
+                    if (key != view.page.key) {
+                        check(remote.selectConnected(view.page.key.connectionId, key.connectionId))
+                    }
+                    check(runtime.state.value.remote.hostKeyOrNull() == key)
+                    val shown = active
+                    if (shown != null && shown.page.key == key) applyIntent(shown)
+                }
+                false
+            } catch (e: Throwable) {
+                pending = null
+                throw e
+            } finally {
+                choosing = false
+                changed()
+            }
+        }.await()
+    }
+
+    override fun close() {
+        active = null
+        pending = null
+        scope.cancel()
+        directory.close()
+    }
+}

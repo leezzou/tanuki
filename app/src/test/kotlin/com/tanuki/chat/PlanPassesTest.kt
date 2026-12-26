@@ -10,6 +10,35 @@ class PlanPassesTest {
     private val selection = PlanSelection("plan-" + "a".repeat(32), "rev1", "gpt-test", "CODEX")
 
     @Test
+    fun onlyPreviouslyGrantedLocalWorkCanOutliveForegroundSelection() {
+        var active = true
+        val ordinary = checkNotNull(passes.redeem(passes.issue(selection)))
+        assertFalse(ordinary.valid(phoneSelected = false))
+        assertTrue(ordinary.valid(phoneSelected = true))
+        val id = passes.issue(selection) { active }
+        val grant = checkNotNull(passes.redeem(id))
+        assertEquals(selection, grant.choice)
+        assertTrue(grant.valid(phoneSelected = false))
+        assertNull(passes.redeem(id))
+        active = false
+        assertFalse(grant.valid(phoneSelected = false))
+        assertFalse(grant.valid(phoneSelected = true))
+        val stopped = passes.issue(selection) { false }
+        assertNull(passes.redeem(stopped))
+    }
+
+    @Test
+    fun boundGrantExpiresWhileReadingPayloadAndCannotFollowAnotherAttempt() {
+        var attempt = 7
+        val grant = checkNotNull(passes.redeem(passes.issue(selection) { attempt == 7 }))
+        attempt++
+        assertFalse(grant.valid(true))
+        val another = checkNotNull(passes.redeem(passes.issue(selection) { attempt == 8 }))
+        now += 15_000L
+        assertFalse(another.valid(false))
+    }
+
+    @Test
     fun onePassDeliversExactlyTheSelectedAccountAndModelOnce() {
         val id = passes.issue(selection)
         assertNull(passes.consume("other"))

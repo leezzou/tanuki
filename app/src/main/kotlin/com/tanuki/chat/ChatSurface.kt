@@ -55,9 +55,10 @@ internal fun ChatSurface(
     onStart: () -> Unit, onNavigate: (String) -> Unit = {},
     hub: WorkspaceHub? = null, overview: Frame = emptyMap(), forwardIme: Boolean = false,
     retained: WorkbenchEngine? = null,
+    hostView: HostView? = null,
     beforeBrowser: suspend () -> Unit = {},
     onHubCommand: (String) -> Unit = {}
-) = WorkbenchViewport(activity, agents, transport, retained, modifier) { holder ->
+) = WorkbenchViewport(activity, agents, transport, retained, modifier, hostView) { holder ->
     val engine = holder.engine
     val channel = holder.channel
     val scope = rememberCoroutineScope()
@@ -69,6 +70,9 @@ internal fun ChatSurface(
     val localCards by extensions.approvals.state.collectAsState()
     val edits by extensions.projectTools.state.collectAsState()
     val version by agents.changes.collectAsState()
+    val directoryRevision = hostView?.revision?.collectAsState()?.value
+    val devices = remember(hostView, directoryRevision) { hostView?.rows().orEmpty() }
+    val opening = hostView?.composer?.takeIf { devices.any { it["current"] == true && it["busy"] == false } }.orEmpty()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
     val connected by rememberUpdatedState(online)
@@ -181,7 +185,8 @@ internal fun ChatSurface(
         val questionsBySession = questions.pending.groupBy { it.request.session }
         orderedThreads(agents.threads).map {
             mapOf("id" to it.id, "title" to it.title, "hasDraft" to it.draft.isNotBlank(),
-                "draftHint" to it.draftHint, "cwd" to it.program.title, "program" to it.program.name,
+                "draftHint" to it.draftHint, "name" to it.program.title, "cwd" to it.workspace.ifBlank { it.program.title },
+                "program" to it.program.name,
                 "connection" to it.marker, "model" to it.activeModel, "error" to it.error,
                 "external" to true, "live" to it.live, "preview" to it.preview,
                 "running" to it.running, "pending" to it.models.blocked, "archived" to it.archived, "loading" to it.loading)
@@ -201,6 +206,7 @@ internal fun ChatSurface(
         ?: (model["currentProvider"] as? String)?.removePrefix("douya-")
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
         model + mapOf(
+        "hosts" to devices, "hostCompose" to opening,
         "planLimited" to (!agents.remote && planId != null && planId in limits),
         "localToolRequest" to if (agents.remote) null else thread?.id?.let { localCards[it] },
         // 不向对话、历史、日志或归档同步原文。只有用户在本机会话点开时才能单独读取。
@@ -224,6 +230,7 @@ internal fun ChatSurface(
         val first = delta.initial
         val changes = delta.next(frame)
         if (changes.isNotEmpty()) channel.invokeMethod(if (first) "snapshot" else "state", changes)
+        if (opening.isNotEmpty() && changes["hostCompose"] == opening) hostView?.composed()
     }
     // 输入法动画只改变 Flutter 内部可用高度。原生表面不随输入法逐帧申请新的缓冲区。
     // 单独传像素，不重新投影历史、草稿或协作状态。系统已负责缩窗的独立 Activity 不重复扣减。
@@ -253,7 +260,14 @@ internal fun ChatSurface(
             } else scope.launch {
                 try {
                     if (agents.relayOnly) require(relayChatAction(call.method))
-                    if (call.method == "questionReply") {
+                    check(hostView?.current() != false)
+                    if (call.method == "hostPick" || call.method == "hostDisconnect") {
+                        val view = checkNotNull(hostView)
+                        val show = view.dispatch(call.method == "hostDisconnect", requireNotNull(call.argument("token")),
+                            call.argument("session"), call.argument<Boolean>("newChat") == true)
+                        if (show && view.current()) onHosts()
+                        result.success(null)
+                    } else if (call.method == "questionReply") {
                         val selected = requireNotNull(call.argument<String>("id"))
                         approval.questions.reply(
                             selected, requireNotNull(call.argument<String>("key")),
@@ -304,6 +318,7 @@ internal fun ChatSurface(
                         if (finishGuide) require(!agents.remote && (activity.application as com.tanuki.TanukiApp).runtime.state.value.remote.usingPhone)
                         // 冷启动只等待准备，不暂存或重放链接。会话和地址仍由分发器在等待后验证。
                         if (call.method == "link" || call.method == "browser") awaitBrowser()
+                        check(hostView?.current() != false)
                         actions.dispatch(call)
                         // 会话在此处已切换，新编号下一帧才抵达 Flutter。只在创建成功后原子退出引导。
                         if (finishGuide) hubCommand("hubDone")
@@ -320,6 +335,7 @@ internal fun ChatSurface(
                     result.error("channel_changed", "无法确认原渠道，请重新选择助手和模型", null)
                 } catch (_: Exception) {
                     val message = when (call.method) {
+                        "hostPick", "hostDisconnect" -> "设备状态已变化，请重新选择"
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
                         "trustGemini" -> "本次请求已失效，请检查 Gemini 会话或等待协作结束"
@@ -424,11 +440,13 @@ private fun WorkbenchViewport(
     transport: DshTransport,
     retained: WorkbenchEngine?,
     modifier: Modifier,
+    hostView: HostView?,
     bind: @Composable (WorkbenchEngine) -> Unit,
 ) {
     val holder = retained ?: rememberWorkbenchEngine(activity, agents, transport)
     WorkbenchFrame(activity, holder, modifier)
-    key(holder, transport, agents) { bind(holder) }
+    // 连接失败返回本机时引擎可以复用。旧页面的监听和协程必须一起释放，避免操作落在过期的主机身份上。
+    key(holder, transport, agents, hostView) { bind(holder) }
 }
 
 /** 画面与协议分离。电脑会话复用绘制和输入栈，保留各自的引擎及原生通道。 */

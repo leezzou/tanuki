@@ -1,6 +1,9 @@
 package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
+import com.tanuki.host.Host
+import com.tanuki.host.HostKey
+import java.lang.ref.WeakReference
 import com.tanuki.agents.DeviceTools
 import com.tanuki.storage.DataSnapshots
 import com.tanuki.runtime.*
@@ -103,10 +106,12 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     val checkingAccess get() = pending?.dispatched == false
     val archiveSession get() = if (pending?.dispatched == true) "" else continuation
     val archived get() = !live && !loading && !emptyFailure()
+    var workspace = ""
+        private set
     var title = program.title
     var live = false
     var loading = true
-    var running = false
+    @Volatile var running = false
     private var cliReselect = false
     private var errorBrowser = false
     private var errorAccounts = false
@@ -125,7 +130,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         val line = draft.trimStart().lineSequence().first().trimEnd().ifEmpty { return null }
         return line.substring(0, line.offsetByCodePoints(0, minOf(36, line.codePointCount(0, line.length))))
     }
-    var attempt = 0
+    @Volatile var attempt = 0
     var trustMarker = ""
         private set
     var response = 0
@@ -140,7 +145,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     val history = ArrayList<Frame>()
     val stream = StringBuilder()
     @Volatile var session: CliSession? = null
-    var job: Job? = null
+    @Volatile var job: Job? = null
 
     fun emptyFailure() = !loading && !live && history.isEmpty() && draft.isEmpty() && error.isNotEmpty()
 
@@ -265,7 +270,11 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         }
         when (event["type"]) {
             "authorized" -> if (running) models.authorized()
-            "ready" -> { loading = false; live = true }
+            "ready" -> {
+                workspace = event["cwd"] as? String ?: ""
+                loading = false
+                live = true
+            }
             "chunk" -> {
                 val text = event["text"] as? String ?: return
                 stream.append(text.take(262144 - stream.length))
@@ -402,7 +411,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         val staged = pending?.takeIf { it.dispatched }
         return mapOf(
             "id" to id, "title" to title, "agent" to program.title, "cli" to true, "archived" to archived,
-            "program" to program.name, "currentModel" to activeModel.takeIf { channelIssue.isBlank() }.orEmpty(),
+            "program" to program.name, "cwd" to workspace, "currentModel" to activeModel.takeIf { channelIssue.isBlank() }.orEmpty(),
             "modelStatus" to channelIssue, "agentChannelBlocked" to channelIssue.isNotEmpty(),
             "usingPlan" to (channel?.plan == true),
             "currentChannelId" to channel?.id.orEmpty(),
@@ -440,6 +449,7 @@ internal class AgentPool(
     private val runtime: RuntimeManager, private val connectionId: Int?, val relayOnly: Boolean = false,
     store: AgentSessionStore = AgentSessionStore(AgentFiles(runtime.context)),
     customFactory: (RuntimeManager, () -> Long, () -> Boolean) -> CustomCli = ::localCustomCli,
+    private val host: Host? = null,
     private val device: (AgentProgram, () -> Boolean) -> DeviceTools? = { program, active ->
         runtime.deviceTools.forAgent(program, active)
     },
@@ -447,7 +457,8 @@ internal class AgentPool(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val all = linkedMapOf<String, AgentThread>()
     // 每个主机连接有独立的界面身份，不向 Flutter 传递 SSH 或认证信息。
-    val scopeId = UUID.randomUUID().toString()
+    var scopeId = UUID.randomUUID().toString()
+        private set
     val changes = MutableStateFlow(0L)
     var current: AgentThread? = null
         private set
@@ -455,20 +466,63 @@ internal class AgentPool(
     val threads get() = all.values
     fun changed() { changes.value++ }
 
-    private val originalHost = runtime.state.value.remote
+    private val originalHost = if (host == null) runtime.state.value.remote else null
+    init {
+        require(host == null || !relayOnly && host.key.connectionId == connectionId)
+    }
+
+    /** 工作归属不随前台选择变化。手势和新授权另行检查当前页面。 */
+    private fun taskOwner(): Boolean = scope.isActive && (host?.connected() ?: sameHost())
+
+    private val draftJobs = mutableMapOf<AgentThread, Job>()
+
+    fun editDraft(thread: AgentThread, revision: Int, text: String) {
+        check(current === thread && all[thread.id] === thread && sameHost())
+        thread.edit = revision
+        thread.draft = text
+        draftJobs.remove(thread)?.cancel()
+        draftJobs[thread] = scope.launch {
+            delay(550)
+            if (draftJobs[thread] === coroutineContext.job) {
+                draftJobs.remove(thread)
+                if (thread.edit == revision) save(thread)
+            }
+        }
+        changed()
+    }
+
+    // 只快照仍未持久化的编辑。清空也必须写入，避免重启后复活旧草稿。
+    internal fun flushDrafts() {
+        draftJobs.keys.toList().forEach { thread ->
+            draftJobs.remove(thread)?.cancel()
+            save(thread)
+        }
+    }
+
+    internal fun leavePage() {
+        flushDrafts()
+        scopeId = UUID.randomUUID().toString()
+        customWindow++
+        current?.models?.leave()
+        projectReview.invalidate()
+        startReview.invalidate()
+        changed()
+    }
+
     private fun sameHost(): Boolean {
+        if (host != null) return scope.isActive && host.selected()
         val host = runtime.state.value.remote
         return !relayOnly && scope.isActive && if (!remote) host.usingPhone else
             host.sshConnected && host.agentConnectionId == connectionId &&
-                host.agentScope == originalHost.agentScope && host.fingerprint == originalHost.fingerprint
+                host.agentScope == originalHost?.agentScope && host.fingerprint == originalHost.fingerprint
     }
     internal fun sshTerminalOwner(pageScope: String): Int? = connectionId?.takeIf {
-        pageScope == scopeId && originalHost.phase == RemotePhase.SSH_ONLY &&
+        pageScope == scopeId && (host?.kind == "ssh" || originalHost?.phase == RemotePhase.SSH_ONLY) &&
             runtime.state.value.remote.phase == RemotePhase.SSH_ONLY && sameHost()
     }
 
     val rounds = ParallelRounds(
-        hostCurrent = ::sameHost,
+        hostCurrent = ::taskOwner,
         peer = { id ->
             all[id]?.let { member ->
                 val peers = all.values.filter {
@@ -544,7 +598,7 @@ internal class AgentPool(
     }
 
     val accounts = if (remote) AccountProfiles(store.vault) else AccountProfiles(store.vault, runtime.paths)
-    private val archive = AgentArchive(store.names, store.vault, if (remote) runtime.state.value.remote.let {
+    private val archive = AgentArchive(store.names, store.vault, host?.key?.archive ?: if (remote) runtime.state.value.remote.let {
         "ssh:${it.agentScope}:${it.fingerprint}"
     } else "phone")
     init {
@@ -556,7 +610,7 @@ internal class AgentPool(
     }
 
     private fun issue(binding: ChannelBinding) =
-        if (binding.agent == AgentProgram.ANTIGRAVITY && !managedAntigravityReady) CliSession.AGY_VERSION
+        if (binding.agent == AgentProgram.ANTIGRAVITY && !setup.verifiedAgy(!remote && taskOwner())) CliSession.AGY_VERSION
         else binding.issue(accounts)
 
     private suspend fun recheckDeepSeekLogin(source: ChannelBinding) {
@@ -696,18 +750,18 @@ internal class AgentPool(
     val setup: AgentSetup = AgentSetup(scope, ::changed, recheckAgy = {
         if (!remote && sameHost()) refreshPrograms()
     }) { program, install ->
-        runtime.openAgentSetup(program, install, connectionId)
+        host?.prepare(program, install) ?: runtime.openAgentSetup(program, install, connectionId)
     }
 
     suspend fun refreshPrograms(online: Boolean = false, only: AgentProgram? = null) {
         check(sameHost())
-        setup.refresh(online) { runtime.openAgentInventory(connectionId, online, only) }
+        setup.refresh(online) { host?.inventory(online, only) ?: runtime.openAgentInventory(connectionId, online, only) }
         if (all.values.any { it.channel?.agent == AgentProgram.ANTIGRAVITY }) refreshChannels()
     }
 
     fun upgrade(program: AgentProgram, version: AgentUpgrade, scope: String) {
         check(sameHost() && scope == scopeId && loginJob == null)
-        setup.upgrade(program, version) { runtime.openAgentUpdate(program, version, connectionId) }
+        setup.upgrade(program, version) { host?.upgrade(program, version) ?: runtime.openAgentUpdate(program, version, connectionId) }
     }
 
     fun prepare(program: AgentProgram, install: Boolean) {
@@ -892,7 +946,7 @@ internal class AgentPool(
                 // 脚本尚未运行，也没有绑定渠道。直到整个会话退出都禁止更换这份副本。
                 val customProgram = if (program != AgentProgram.CUSTOM || remote) null else {
                     check(sameHost())
-                    reserved = runtime.openProgram(program, null)
+                    reserved = host?.launch(program) ?: runtime.openProgram(program, null)
                     val value = try { custom.load() } catch (_: Exception) {
                         throw CliSession.Failure("无法读取自定义 CLI，请检查脚本设置")
                     }
@@ -967,7 +1021,7 @@ internal class AgentPool(
                     thread.effortSupported = effort
                     thread.models.connected(access)
                 }
-                (reserved ?: runtime.openProgram(program, connectionId)).use { pipe ->
+                (reserved ?: host?.launch(program) ?: runtime.openProgram(program, connectionId)).use { pipe ->
                     reserved = null
                     ensureActive()
                     // 读取登录代次与拿到进程租约之间可能已完成快照恢复。此时不能把历史发给替换后的主目录。
@@ -976,9 +1030,11 @@ internal class AgentPool(
                     val authorize: (suspend () -> JSONObject)? = channel?.takeUnless { it.direct }?.let { source ->
                         suspend {
                             if (program == AgentProgram.ANTIGRAVITY) recheckAgyIfNeeded()
-                            check(sameHost() && owner.isActive)
-                            check(program != AgentProgram.ANTIGRAVITY || managedAntigravityReady)
-                            source.authorize(accounts, thread.models.firstUse)
+                            val attempt = thread.attempt
+                            check(taskOwner() && !remote && owner.isActive && thread.job === owner && thread.running)
+                            check(program != AgentProgram.ANTIGRAVITY || setup.verifiedAgy(true))
+                            val bound = if (host?.key == HostKey.Phone) phoneTurn(thread, owner, attempt) else null
+                            source.authorize(accounts, thread.models.firstUse, bound)
                         }
                     }
                     val agy = program == AgentProgram.ANTIGRAVITY
@@ -989,7 +1045,7 @@ internal class AgentPool(
                     val verifyTools: (suspend () -> Boolean)? = if (channel == null) null else {
                         suspend {
                             if (agy) recheckAgyIfNeeded()
-                            sameHost() && owner.isActive && (!agy || managedAntigravityReady) &&
+                            taskOwner() && owner.isActive && (!agy || setup.verifiedAgy(!remote)) &&
                                 withContext(agentStorageIo) { channel.issue(accounts).isEmpty() }
                         }
                     }
@@ -1008,7 +1064,7 @@ internal class AgentPool(
                             if (thread.job !== owner || !owner.isActive) throw CancellationException()
                             thread.session = session
                         }
-                        session.run(config)
+                        session.run(config, includeDirectory = host != null)
                     }
                 }
             } catch (e: CancellationException) {
@@ -1178,6 +1234,18 @@ internal class AgentPool(
         submit(thread, session, text, trustWorkspace = true)
     }
 
+    // 请求只绑定原始回合。弱引用避免短命票据延长整个会话和工作区的生命周期。
+    private fun phoneTurn(thread: AgentThread, owner: Job, attempt: Int): () -> Boolean {
+        val target = WeakReference(thread)
+        val prior = WeakReference(owner)
+        return {
+            val live = target.get()
+            val job = prior.get()
+            live != null && job != null && job.isActive && live.job === job &&
+                live.running && live.attempt == attempt
+        }
+    }
+
     private fun submit(
         thread: AgentThread, session: CliSession, text: String, trustWorkspace: Boolean,
         original: String? = null, effort: String? = null,
@@ -1191,7 +1259,7 @@ internal class AgentPool(
                     if (source.agent == AgentProgram.ANTIGRAVITY) recheckAgyIfNeeded()
                     val issue = withContext(agentStorageIo) { issue(source) }
                     if (thread.session !== session || thread.attempt != attempt || !thread.running) return@launch
-                    check(sameHost())
+                    check(taskOwner())
                     thread.channelIssue = issue
                     if (issue.isNotEmpty()) {
                         thread.failSend(issue)
@@ -1278,12 +1346,14 @@ internal class AgentPool(
             current = null
         }
         rounds.forget(thread.id)
+        draftJobs.remove(thread)?.cancel()
         all.remove(thread.id)
         thread.job?.cancel()
         runtime.scope.launch(agentStorageIo) { archive.delete(thread.id) }
         changed()
     }
     override fun close() {
+        flushDrafts()
         startReview.invalidate()
         projectReview.invalidate()
         if (!remote) all.keys.forEach { runtime.extensions.projectTools.revoke(it) }

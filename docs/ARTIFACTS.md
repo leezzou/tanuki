@@ -1,5 +1,13 @@
 # 豆芽构建产物
 
+## 0.1.57 多台设备与会话
+
+[下载 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.57/Tanuki-0.1.57-workspacecheck-arm64-release.apk) 或在豆芽里检查更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 62，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.56。
+
+APK 共 32,269,784 字节，SHA-256 `9df1ec6324060446d135504010192c2e50bc1481d40e5d7dc2bae81cf85c2eb0`。用于测试的调试包和 AOT 探针包有独立包名，不作为更新安装包。
+
+[七份附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.57) 对应本机 artifacts/releases/0.1.57/。包括 APK、app-update.json、电脑端 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.57/douya-ssh.mjs)、源码 ZIP、原生对应源码与两份摘要清单。也可以直接在手机粘贴 SSH 登录命令，详见[连接电脑](REMOTE-HOST.md)。
+
 ## 0.1.56 基础环境和安装进度
 
 [下载 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.56/Tanuki-0.1.56-workspacecheck-arm64-release.apk) 或在豆芽里检查更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 61，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.55。

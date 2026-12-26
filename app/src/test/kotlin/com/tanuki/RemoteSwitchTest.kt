@@ -147,14 +147,16 @@ class RemoteSwitchTest {
         unchanged(previous)
     }
 
-    @Test fun connectedSwitchRetiresIdAndClosesOldTunnelExactlyAtCommit() {
+    @Test fun connectingAnotherComputerKeepsTheEstablishedTunnel() {
         val previous = ready()
         controller.connect(b, nextId)
         val id = requireNotNull(controller.ui.value.cancellableAttemptId)
         connect = { unchanged(previous); candidate }
         controller.confirmHostKey()
-        assertTrue(active.closed)
+        assertFalse(active.closed)
         assertFalse(candidate.closed)
+        assertTrue(controller.keeps(previous))
+        assertEquals(listOf(previous, machine.status), controller.activeHosts.value)
         assertNotEquals(previous.agentConnectionId, machine.status.agentConnectionId)
         assertEquals(b.cookieScope(), machine.status.agentScope)
         assertEquals(b, storage.load())

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -675,8 +676,10 @@ class SharedChannelDeviceTest {
             requirePlain(original)
             val thread = original.thread
             api.originalSession = thread.continuation.also { check(it.isNotBlank()) }
-            thread.edit++
-            thread.draft = rejected
+            pool.editDraft(thread, thread.edit + 1, "丢弃的旧内容")
+            pool.editDraft(thread, thread.edit + 1, rejected)
+            pool.leavePage()
+            check(thread.draft == rejected)
             pool.archive(thread)
             check(thread.archived && pool.current == null)
             thread.id
@@ -760,7 +763,151 @@ class SharedChannelDeviceTest {
         withContext(agentStorageIo) { if (clear) memory.clear() }
     }
 
-    private suspend fun runOffline(reopen: Boolean, loginFailure: Boolean) = coroutineScope {
+    /** 仅使用本次夹具创建的两条真实 SSH 连接。测试账号、主机密钥和归档都在内存里。 */
+    private class TestHostSettings : KeyValueStore {
+        private val values = mutableMapOf<String, String>()
+        override fun getString(key: String) = values[key]
+        override fun putString(key: String, value: String) { values[key] = value }
+        override fun remove(key: String) { values.remove(key) }
+        override fun clear() { values.clear() }
+    }
+
+    private suspend fun exerciseHosts(api: Loopback) {
+        val route = withContext(agentStorageIo) {
+            val form = editor(api, a.model) + mapOf("apiKey" to api.key,
+                "models" to listOf(a.model), "agents" to listOf(codex.name))
+            val id = profiles.saveFromEditor(form, false)
+            checkNotNull(profiles.binding(codex)).also { check(it.id == id) }
+        }
+        homes.reserve(listOf(route))
+        val args = InstrumentationRegistry.getArguments()
+        val original = runtime.state.value.remote
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = RemoteHostController(
+            RemoteHostStorage(TestHostSettings(), TestHostSettings(), Memory()),
+            JschSshTransport(timeoutMs = 9000), scope, RemoteHostMachine(),
+            onStatus = { next -> runtime.state.update { it.copy(remote = next) } },
+            httpProbe = { error("不应访问 DSH") },
+        )
+        val network = withContext(Dispatchers.Main) {
+            HostManager(runtime, controller, access = AgentAccess(controller::maintenanceOwner)) { device ->
+                val data = if (device.key.connectionId == null) memory else Memory()
+                AgentPool(runtime, device.key.connectionId, store = AgentSessionStore(data, data::names),
+                    host = device, device = { _, _ -> null })
+            }
+        }
+        suspend fun attach(side: String): HostView {
+            val port = requireNotNull(args.getString("port$side")).toInt()
+            val code = requireNotNull(args.getString("fingerprint$side"))
+            val secret = requireNotNull(args.getString("proof$side"))
+            require(port in 1024..65535 && code.matches(Regex("[a-zA-Z0-9_-]{43}")))
+            require(secret.matches(Regex("[a-zA-Z0-9_-]{32}")))
+            val config = RemoteHostConfig("127.0.0.1", port, "fixture", RemoteAuthType.PASSWORD,
+                password = secret, sshOnly = true)
+            val pending = controller.attempt(config, true)
+            check(pending is RemoteAttemptResult.HostKeyConfirmation &&
+                pending.fingerprint == "SHA256:" + code.replace('-', '+').replace('_', '/'))
+            check(controller.confirmHostKeyNow() is RemoteAttemptResult.Success)
+            return withContext(Dispatchers.Main) { network.bind(runtime.state.value.remote) }
+        }
+        suspend fun dispatch(view: HostView, text: String): AgentThread = withContext(Dispatchers.Main) {
+            val pool = view.agents
+            check(view.current() && pool.remote && pool.threads.isEmpty())
+            pool.start(AgentProgram.CODEX)
+            val target = checkNotNull(pool.current)
+            withTimeout(25_000) { pool.changes.first { !target.loading } }
+            check(target.live && target.workspace.isNotBlank() && target.error.isEmpty() && target.channel == null)
+            pool.send(target, text).join()
+            target
+        }
+        fun token(view: HostView, dest: HostView): String = view.rows()
+            .single { it["id"] == dest.page.key.id }.getValue("token") as String
+        suspend fun pick(from: HostView, to: HostView, session: AgentThread): HostView {
+            check(!from.dispatch(false, token(from, to), session.id, false))
+            val foreground = network.bind(runtime.state.value.remote)
+            check(foreground.current() && foreground.agents === to.agents && foreground.agents.current === session)
+            return foreground
+        }
+        try {
+            stage("phone-in-flight")
+            val local = withContext(Dispatchers.Main) { network.bind(original).also { active = it.agents } }
+            val phone = connect(route)
+            begin(phone, a)
+            streaming(phone, a)
+            stage("join-a")
+            val first = attach("A")
+            val one = dispatch(first, "only-A")
+            stage("join-b")
+            val second = attach("B")
+            val two = dispatch(second, "only-B")
+            withContext(Dispatchers.Main) {
+                check(controller.activeHosts.value.size == 2 && second.rows().size == 3)
+                check(threeDistinct(local, first, second))
+                val stale = token(second, first)
+                // 不同设备可能有相同的服务会话号，草稿只能留在对应设备。
+                local.drafts.write("same", "phone-draft")
+                first.drafts.write("same", "computer-a-draft")
+                second.drafts.write("same", "computer-b-draft")
+                second.agents.editDraft(two, two.edit + 1, "only-b-draft")
+                check(runCatching { first.agents.editDraft(one, one.edit + 1, "stale") }.isFailure)
+                check(second.rows().none { api.key in it.toString() || "history=" in it.toString() || "draft=" in it.toString() })
+                check(one.workspace != two.workspace && one.id != two.id && phone.thread.id != two.id)
+                phone.pending(a)
+                check(two.running && !local.current() && !first.current())
+                check(runCatching { second.dispatch(false, token(second, first), two.id, false) }.isFailure)
+                stage("switch-local")
+                val back = pick(second, local, phone.thread)
+                check(runCatching { second.dispatch(true, "lost", null, false) }.isFailure)
+                check(back.drafts.read("same") == "phone-draft")
+                check(two.draft == "only-b-draft" && one.draft.isEmpty())
+                val review = pick(back, first, one)
+                check(review.drafts.read("same") == "computer-a-draft")
+                check(runCatching { review.dispatch(true, stale, null, false) }.isFailure)
+                check(!first.current() && review.current() && two.running)
+                a.release.complete(Unit)
+                withTimeout(25_000) { first.agents.changes.first { !one.running } }
+                check(one.latest == "confirmed-A" && one.live && one.error.isEmpty())
+                completed(phone, a)
+                stage("drop-a")
+                check(!review.dispatch(true, token(review, review), null, false))
+                val returned = network.bind(runtime.state.value.remote)
+                check(returned.current() && returned.agents === local.agents)
+                check(returned.rows().size == 2 && controller.activeHosts.value.size == 1)
+                val again = pick(returned, second, two)
+                check(again.drafts.read("same") == "computer-b-draft")
+                check(two.draft == "only-b-draft" && again.current() && !second.current())
+                check(runCatching { second.dispatch(true, stale, null, false) }.isFailure)
+                again.agents.editDraft(two, two.edit + 1, "")
+                network.saveDrafts()
+                withTimeout(25_000) { second.agents.changes.first { !two.running } }
+                check(two.latest == "confirmed-B" && two.live && two.error.isEmpty())
+                check("only-A" !in two.history.toString() && "only-B" !in one.history.toString())
+                check(!again.dispatch(true, token(again, again), null, false))
+                check(controller.activeHosts.value.isEmpty() && runtime.state.value.remote.usingPhone)
+                check(network.bind(runtime.state.value.remote).agents === local.agents)
+                phone.verify()
+            }
+            stage("phone-plus-two-ssh")
+        } finally {
+            withContext(NonCancellable) {
+                a.release.complete(Unit)
+                controller.close()
+                scope.cancel()
+                runtime.state.update { it.copy(remote = original) }
+                withContext(Dispatchers.Main) {
+                    network.close()
+                    active = null
+                }
+            }
+        }
+    }
+
+    private fun threeDistinct(vararg views: HostView) =
+        views.map { it.page.key.id }.distinct().size == 3 && views.map { it.agents }.distinct().size == 3
+
+    private suspend fun runOffline(
+        reopen: Boolean, loginFailure: Boolean, hosts: Boolean,
+    ) = coroutineScope {
         val network = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
         val owner = coroutineContext.job
         val watch = object : ConnectivityManager.NetworkCallback() {
@@ -773,7 +920,7 @@ class SharedChannelDeviceTest {
             isolated(reopen)
             stage("isolated")
             val scheduled = when {
-                loginFailure -> listOf(a)
+                loginFailure || hosts -> listOf(a)
                 reopen -> listOf(a, switched)
                 else -> turns
             }
@@ -782,6 +929,7 @@ class SharedChannelDeviceTest {
             var done = false
             try {
                 when {
+                    hosts -> exerciseHosts(api)
                     loginFailure -> exerciseLoginFailure(api)
                     reopen -> exerciseReopen(api)
                     else -> exercise(api)
@@ -821,12 +969,17 @@ class SharedChannelDeviceTest {
     @Test fun deepSeekUnauthorizedOnlyBlocksSharedLogin() =
         verifyOffline("sharedLoginFailure", reopen = false, loginFailure = true)
 
-    private fun verifyOffline(flag: String, reopen: Boolean, loginFailure: Boolean = false): Unit = runBlocking(Dispatchers.IO) {
+    @Test fun twoHostsKeepRunningAcrossPhoneAndSessionSwitches() =
+        verifyOffline("twoSshDevices", reopen = true, hosts = true)
+
+    private fun verifyOffline(
+        flag: String, reopen: Boolean, loginFailure: Boolean = false, hosts: Boolean = false,
+    ): Unit = runBlocking(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("douyaFixture") == "clean-base" && args.getString(flag) == "yes")
         try {
             check(instrumentation.targetContext.packageName == "com.tanuki.modern.rewrite.workspacecheck")
-            withTimeout(300_000) { runOffline(reopen, loginFailure) }
+            withTimeout(300_000) { runOffline(reopen, loginFailure, hosts) }
         } catch (failure: Throwable) {
             // 异常可能含路径或请求内容。仅报告阶段、行号和类型。
             val line = rejectedAt.get().takeIf { it != 0 } ?: sourceLine(failure)

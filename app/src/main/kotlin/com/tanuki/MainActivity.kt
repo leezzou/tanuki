@@ -49,7 +49,6 @@ import com.tanuki.ui.DshApprovalController
 import com.tanuki.ui.DshComposerController
 import com.tanuki.ui.DshComposerSendRecorder
 import com.tanuki.ui.DshNativeController
-import com.tanuki.chat.AgentPool
 import com.tanuki.chat.PlanPort
 import com.tanuki.chat.WorkspaceHub
 import com.tanuki.chat.ChatSurface
@@ -210,6 +209,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        manager.hosts.saveDrafts()
         launchRequest?.cancel()
         launchRequest = null
         super.onStop()
@@ -405,11 +405,9 @@ class MainActivity : ComponentActivity() {
                 val connectionId = s.remote.agentConnectionId
                 val sshOnly = connectionId != null && !s.remote.connected
                 val agentReady = connectionId != null || componentBackend.maintenance.clientInstalled
-                // 本机安装完成只改变可用性。保留同一主机的会话、首启引导与 Flutter 画面。
-                val agents = remember(connectionId, s.remote.cookieScope) {
-                    AgentPool(manager, connectionId)
-                }
-                DisposableEffect(agents) { onDispose { agents.close() } }
+                // 切换只重新绑定前台视图，进程、已打开的助手和草稿仍由原设备持有。
+                val hostView = remember(manager, s.remote) { manager.hosts.bind(s.remote) }
+                val agents = hostView.agents
                 val endpointReady = !sshOnly && manager.cookieReady() &&
                     (s.remote.connected || (s.service == ServiceState.RUNNING && s.recovery.mode == RecoveryMode.NORMAL))
                 val origin = manager.origin
@@ -516,7 +514,7 @@ class MainActivity : ComponentActivity() {
                 val nativeComposer = remember(nativeClient) {
                     DshComposerController(
                         client = DshComposerClient(composerRecorder),
-                        drafts = if (s.remote.connected) com.tanuki.ui.MemoryDshDraftStore() else SharedPreferencesDshDraftStore(this@MainActivity),
+                        drafts = if (s.remote.connected) hostView.drafts else SharedPreferencesDshDraftStore(this@MainActivity),
                         scope = lifecycleScope,
                         onSent = nativeController::onPromptAccepted
                     )
@@ -761,7 +759,7 @@ class MainActivity : ComponentActivity() {
                     nativeDshPage = { modifier, navigate ->
                         ChatSurface(
                             this@MainActivity, nativeClient, nativeController, nativeComposer,
-                            approvalController, agents, modifier, forwardIme = true, retained = workbench,
+                            approvalController, agents, modifier, forwardIme = true, retained = workbench, hostView = hostView,
                             host = if (s.remote.connected || sshOnly) s.remote.host else "本机",
                             online = endpointReady, sshOnly = sshOnly,
                             installed = components.dshInstalled && agentReady, busy = s.operationActive, agentReady = agentReady,

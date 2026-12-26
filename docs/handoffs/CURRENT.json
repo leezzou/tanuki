@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-1349-installed-base.md",
-  "recordSha256": "81918a66a2914538efda2559bca8a6a45e14b061009a93116748df3b3c58560b",
-  "sourceFingerprint": "9fd30d25f5f6639c9d96c585c1fafa3360dbc42d100c3057d215de8371cde890",
-  "evidenceFingerprint": "e196f6c41461bd9c8fc1be23d08f97be15af532940c959cc984ee2cae0eca34d",
-  "fileCount": 1509
+  "record": "docs/handoffs/20261226-1532-multi-host.md",
+  "recordSha256": "0320060ae4dcffd078f24816b1d3838c0d3b0f52817ee3a37d9e4ecf02390954",
+  "sourceFingerprint": "f66e58687988061673cbc9cffa3d3a99ba39d5ec0cb98ac290da7854d4f0a825",
+  "evidenceFingerprint": "31a76874bb2b3bb07d30845d9a3cd995d9e4faa61b8443ac25b9630e1ee9ebe8",
+  "fileCount": 1519
 }

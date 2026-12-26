@@ -20,9 +20,17 @@ internal enum class AgentRuntimeIssue(val notice: String) {
 
 internal class AgentRuntimeBlocked(val issue: AgentRuntimeIssue) : AgentBusy(issue.notice)
 
+/** 只用于互斥。连接、通道、审批和历史仍按各自的身份区分。 */
+internal data class SshMaintenanceOwner(private val fingerprint: String, private val login: String) {
+    init { require(fingerprint.isNotBlank() && login.isNotBlank()) }
+    override fun toString() = "SshMaintenanceOwner"
+}
+
 /** 同一个应用进程的所有窗口共用。首次安装和登录独占对应程序，已校验的分版本更新可与对话共存。 */
-internal class AgentAccess {
-    private class Use(val host: Int?, val program: AgentProgram, val install: Boolean?) {
+internal class AgentAccess(private val owner: ((Int) -> SshMaintenanceOwner)? = null) {
+    private inner class Use(val host: Int?, val program: AgentProgram, val install: Boolean?) {
+        val maintenance = host?.let { owner?.invoke(it) }
+        fun shares(other: Use) = other.host == host || maintenance != null && maintenance == other.maintenance
         val exiting = AtomicBoolean()
         val released = CompletableDeferred<Unit>()
     }
@@ -40,7 +48,7 @@ internal class AgentAccess {
         val install = use.install
         fun admit(wait: Boolean): Use? = synchronized(uses) {
             val conflict = uses.firstOrNull { other ->
-                other.host == host && ((install != null && other.install != null) ||
+                use.shares(other) && ((install != null && other.install != null) ||
                     (other.program == program && (install == true || other.install == true)))
             }
             if (conflict == null) {

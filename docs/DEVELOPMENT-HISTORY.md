@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-26 连接电脑与运行后端登记
+
+[0.1.52](https://github.com/leezzou/tanuki/releases/tag/v0.1.52) 由 2fc687e9090235cc5059505ac2ec7938cb5522cf 经 [PR #143](https://github.com/leezzou/tanuki/pull/143) 合至 b5d7cd51188ee6af0463569511a158ce0291bd09。连接电脑的引导、SSH 终端、多助手协作和运行方式登记见[连接电脑](REMOTE-HOST.md)与[运行环境架构](RUNTIME-ARCHITECTURE.md)。运行与升级依据见[测试报告](TEST-REPORT.md)、[运行基准](RUNTIME-BENCHMARK.md)与[应用内更新](APP-UPDATES.md)。
+
+涉及真实账号、公网和物理设备的验证不由模拟器代替。特权运行还需在专用 Root 手机核对用户取消、撤权与命名空间回收。保留[运行环境架构](RUNTIME-ARCHITECTURE.md)和[特权后端](ROOT-RUNTIME.md)的后续验收入口。
+
 ## 2026-12-26 电脑终端、共享授权与运行自检
 
 [0.1.51](https://github.com/leezzou/tanuki/releases/tag/v0.1.51) 由 393a3ccfa61312c48ad2d18b9cb214ad7bbd0f09 经 [PR #142](https://github.com/leezzou/tanuki/pull/142) 合至 545d8bec36d42a8f5e3305193bea66c6f9abbd63。手机和 SSH 电脑各自保留助手选择、运行入口与项目权限。终端写满时的输入与控制、浏览器按需初始化、受控模型回复和应用更新见[测试报告](TEST-REPORT.md)、[运行基准](RUNTIME-BENCHMARK.md)与[应用内更新](APP-UPDATES.md)。

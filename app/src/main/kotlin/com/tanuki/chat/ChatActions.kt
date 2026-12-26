@@ -331,9 +331,7 @@ internal class ChatActions(
                 require(text.length <= com.tanuki.web.DshComposerProtocol.MAX_TEXT_CHARS)
                 val revision = requireNotNull(call.argument<Int>("edit"))
                 if (agent != null) {
-                    agent.edit = revision
-                    agent.draft = text
-                    agents.changed()
+                    agents.editDraft(agent, revision, text)
                 } else {
                     require(id.isNotEmpty() && composer.state.value.sessionId == id)
                     composer.updateText(text, call.argument<Int>("cursor") ?: text.length, inputRevision = revision)

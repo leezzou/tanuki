@@ -2,7 +2,7 @@ package com.tanuki.runtime
 
 import android.content.Context
 
-/** 一条可命名的已保存连接；同一时间仍只允许一个活动远程连接。 */
+/** 一条已保存的连接。多台电脑可以同时在线，界面只选中其中一台。 */
 data class RemoteHostProfile(
     val id: String,
     val name: String,

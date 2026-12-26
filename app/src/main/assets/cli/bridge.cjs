@@ -201,7 +201,10 @@ function init(frame) {
     waitForModelStart:managed && (program==='CODEX' || frame.waitForModelStart===true)};
   if (!managed) environment(result);
   config = result;
-  send({type:'ready'});
+  // 只有请求设备信息的原生客户端才接收目录，不把路径写入进程诊断和历史。
+  const cwd = frame.hostDetails === true && !(program === 'ANTIGRAVITY' && managed)
+    ? process.cwd() : '';
+  send(cwd ? {type:'ready',cwd} : {type:'ready'});
 }
 
 function isolatedHome(baseUrl,provider,scope) {

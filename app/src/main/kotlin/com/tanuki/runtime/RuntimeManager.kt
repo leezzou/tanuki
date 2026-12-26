@@ -82,6 +82,8 @@ class RuntimeManager(
         )
     )
     private val remoteProfiles = androidRemoteHostProfileStore(context)
+    // 一个进程只保留一套主机目录，屏幕旋转与页面切换均不结束后台会话。
+    internal val hosts by lazy { com.tanuki.chat.HostManager(this) }
     val remoteHost = RemoteHostController(
         storage = androidRemoteHostStorage(context, remoteProfiles),
         transport = androidRemoteSshTransport(context),
@@ -311,7 +313,7 @@ class RuntimeManager(
     internal fun cancelOperation(expected: Long) = batches.cancel(expected, state.value)
     fun cancel() { job?.cancel() }
 
-    private val agentAccess = AgentAccess()
+    internal val agentAccess = AgentAccess(remoteHost::maintenanceOwner)
     internal suspend fun <T> changeCustom(change: suspend () -> T): T = agentAccess.changeCustom(change)
 
     internal suspend fun openProgram(program: AgentProgram, connectionId: Int?): AgentPipe {
