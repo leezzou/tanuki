@@ -368,11 +368,28 @@ class MergeReleaseTests(unittest.TestCase):
             self.assertEqual(initial, r.read_json(self.home / "state.json"))
         provider.create.assert_not_called()
 
+    def test_desktop_kit_and_helper_follow_release_version(self):
+        six = r.attachment_names("0.1.46")
+        self.assertEqual(6, len(six))
+        for version in ("0.1.47", "0.1.57", "0.1.58", "0.1.100"):
+            names = r.attachment_names(version)
+            self.assertIn("douya-ssh.mjs", names)
+            self.assertEqual("douya-host.zip" in names, r.version_key(version) >= 58)
+            self.assertEqual(len(names), 8 if r.version_key(version) >= 58 else 7)
+            folder = self.home / "bundles" / version
+            job = dict(self.job, version=version)
+            fixture(folder, job)
+            self.assertEqual(set(r.bundle_inventory(folder, job)), names)
+            extra = "douya-host.zip" if r.version_key(version) >= 58 else "douya-ssh.mjs"
+            (folder / extra).unlink()
+            with self.assertRaisesRegex(r.ReleaseError, "附件"):
+                r.bundle_inventory(folder, job)
+
     def test_build_runner_receives_exact_commit_parent_version_and_retry_hash(self):
         runner = mock.Mock()
         executor = r.Executor({}, self.home, runner, self.provider)
         calls = []
-        job = self.job.copy()
+        job = dict(self.job, version="0.1.58")
         candidate = executor.checkout / "app/build/outputs/apk/modern/release/app-modern-release.apk"
         (executor.checkout / "scripts").mkdir(parents=True)
         for name in ("release-source.py", "native-cache-identity.py", "native-cache.init.gradle"):
@@ -402,7 +419,9 @@ class MergeReleaseTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(B, command[command.index("--source-commit") + 1])
             self.assertEqual(A, command[command.index("--merge-base") + 1])
-            self.assertEqual("0.1.15", command[command.index("--version") + 1])
+            self.assertEqual("0.1.58", command[command.index("--version") + 1])
+            self.assertIn("--include-host", command)
+            self.assertIn("--include-ssh-helper", command)
             self.assertEqual("20", command[command.index("--version-code") + 1])
         self.assertNotIn("--verified-apk", commands[0])
         self.assertIn("--force-native", commands[0])

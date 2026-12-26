@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-1532-multi-host.md",
-  "recordSha256": "0320060ae4dcffd078f24816b1d3838c0d3b0f52817ee3a37d9e4ecf02390954",
-  "sourceFingerprint": "f66e58687988061673cbc9cffa3d3a99ba39d5ec0cb98ac290da7854d4f0a825",
-  "evidenceFingerprint": "31a76874bb2b3bb07d30845d9a3cd995d9e4faa61b8443ac25b9630e1ee9ebe8",
-  "fileCount": 1519
+  "record": "docs/handoffs/20261226-1605-host-service.md",
+  "recordSha256": "3387287ef4863e9114d2f773961d8aa35e9e769f593375984a1b3866da8bbf4c",
+  "sourceFingerprint": "fd523fc68f6b3aab4664a0c5cb52c24961ee179214d7ee394bff945482646349",
+  "evidenceFingerprint": "def48d6f7b852877dbac4ad37fe3ac8aee56ccf75b674389cb5268cfd4a4f5fc",
+  "fileCount": 1569
 }

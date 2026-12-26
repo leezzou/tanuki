@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package com.tanuki.host.net
+
+import java.io.DataInputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import kotlinx.coroutines.*
+import org.json.JSONObject
+
+/** 仅供受控模拟器和 JVM 回环。两个端口分别是真实的 Node HTTPS 服务和独立 SQLite 目录。 */
+internal suspend fun exerciseDesktops(
+    port: Int, native: Boolean, createVault: (() -> HostVault)? = null, stage: (String) -> Unit,
+) = coroutineScope {
+    val memory = object : HostVault {
+        var rows = emptyList<HostCredential>()
+        override suspend fun read() = rows
+        override suspend fun write(all: List<HostCredential>) { rows = all.toList() }
+    }
+    fun vault(): HostVault = createVault?.invoke() ?: memory
+    val prefs = object : DesktopPreferences {
+        val seen = mutableMapOf<String, Long>()
+        var changes = 0
+        val pausedIds = mutableSetOf<String>()
+        override fun paused(id: String) = id in pausedIds
+        override fun pause(id: String, value: Boolean) {
+            if (value) pausedIds.add(id) else pausedIds.remove(id)
+        }
+        override fun unread(host: DesktopHost, row: DesktopSession) =
+            row.seq > (seen[host.device.deviceId + row.id] ?: 0L)
+        override fun read(host: DesktopHost, row: DesktopSession) {
+            seen[host.device.deviceId + row.id] = row.seq
+        }
+        override fun update(host: DesktopHost, old: DesktopSession?, row: DesktopSession) { changes++ }
+    }
+    val wire = TlsHostWire()
+    var owner = DesktopNetwork(this, wire, vault(), prefs) {}
+    suspend fun control(action: String) = withContext(Dispatchers.IO) {
+        Socket().use { socket ->
+            socket.soTimeout = 72_000
+            socket.connect(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127,0,0,1)), port), 4_000)
+            socket.getOutputStream().write((action + "\n").toByteArray(Charsets.US_ASCII))
+            val input = DataInputStream(socket.getInputStream())
+            val line = StringBuilder()
+            while (true) {
+                val b = input.readUnsignedByte()
+                if (b == 10) break
+                check(b in 32..126 && line.length < 2048)
+                line.append(b.toChar())
+            }
+            JSONObject(line.toString())
+        }
+    }
+    suspend fun until(label: String, condition: () -> Boolean) {
+        stage(label)
+        check(withTimeoutOrNull(59_000) {
+            while (!condition()) {
+                check(owner.all.none { it.phase == "blocked" })
+                delay(25)
+            }
+            true
+        } == true)
+    }
+    fun DesktopHost.op(name: String, vararg extra: Pair<String, Any?>): DesktopFrame {
+        val view = panel().filterKeys { it in setOf("id","ticket","session","task","agent","seq") }
+        return view + mapOf(*extra) + ("op" to name)
+    }
+    fun DesktopHost.act(name: String, vararg extra: Pair<String, Any?>) = owner.action(op(name, *extra))
+    fun DesktopHost.events() = (panel()["messages"] as Map<*, *>)["events"] as List<*>
+    fun DesktopHost.text() = events().filterIsInstance<Map<*, *>>().filter { it["type"] == "delta" }
+        .joinToString("") { it["text"] as String }
+    suspend fun create(host: DesktopHost) {
+        owner.show(host.anchor, create = true)
+        host.act("create", "program" to "CODEX")
+        until("create") { host.current != null && host.panel()["busy"] == false && host.panel()["loaded"] == true }
+        check(host.current?.agent == "CODEX" && host.sessions.size == 1)
+    }
+    try {
+        owner.awaitReady()
+        stage("pair")
+        val links = control("begin").getJSONArray("data")
+        val first = HostInvitation.parse(links.getString(0))
+        val second = HostInvitation.parse(links.getString(1))
+        for (invite in listOf(first,second)) {
+            owner.pair(invite, "Android fixture").join()
+            check(owner.links.value.problem.isEmpty())
+        }
+        until("connect") { owner.all.size == 2 && owner.all.all { it.connected() } }
+        val (a,b) = owner.all
+        check(a.name == "Lab A" && b.name == "Lab B" && a.key != b.key)
+        check(a.device.cwd != b.device.cwd && a.device.hostId != b.device.hostId)
+        check(a.device.deviceId != b.device.deviceId && a.anchor != b.anchor)
+        check(a.fileLimits?.maxChunk == 65536 && b.fileLimits == null)
+        val inspect = HostCall("files.list", JSONObject().put("workspaceId", a.device.workspaceId).put("path",""))
+        val files = a.fileCall(inspect).getJSONArray("entries")
+        val names = (0 until files.length()).map { files.getJSONObject(it).getString("name") }
+        check("A.txt" in names && "B.txt" !in names)
+        check(runCatching { b.fileCall(inspect) }.isFailure)
+        check(runCatching { wire.request(b.device, inspect) }.exceptionOrNull().let { it is HostFailure && it.code == "forbidden" })
+        stage("two-files")
+        create(a)
+        val one = checkNotNull(a.current).id
+        val openFiles = a.op("files")
+        val project = a.openFiles(openFiles)
+        check(project.valid && project.host === a)
+        check(runCatching { b.openFiles(openFiles) }.isFailure)
+        check(runCatching { a.openFiles(openFiles + ("session" to "other")) }.isFailure)
+        val send = a.op("send","text" to "alpha-1")
+        owner.action(send)
+        check(runCatching { owner.action(send) }.isFailure)
+        until("waiting") { a.current?.approval?.id == "a-1" && a.panel()["loaded"] == true }
+        val permission = a.op("approve","approval" to "a-1")
+        create(b)
+        val two = checkNotNull(b.current).id
+        check(!project.valid && runCatching { a.openFiles(openFiles) }.isFailure)
+        check(runCatching { b.openFiles(b.op("files")) }.isFailure)
+        check(runCatching { b.openFiles() }.isFailure)
+        check(runCatching { owner.action(permission) }.isFailure)
+        check(runCatching { owner.show(b.anchor, one) }.isFailure)
+        b.act("send","text" to "bravo-1")
+        until("both-active") { b.current?.active == true && b.panel()["busy"] != true }
+        check(a.current?.approval?.id == "a-1" && a.current?.task != b.current?.task)
+        owner.show(a.anchor, one)
+        until("return") { a.panel()["loaded"] == true }
+        check(runCatching { owner.action(permission) }.isFailure)
+        a.act("approve","approval" to "a-1")
+        until("answer") { a.current?.status == "running" && a.panel()["busy"] != true }
+        owner.pause(b.anchor)
+        check(!b.connected() && a.connected())
+        check(control("release").getString("data") == "released")
+        until("finish-a") { a.current?.status == "completed" && a.panel()["loaded"] == true }
+        check(a.text() == "alpha-reply-1")
+        check(a.events().filterIsInstance<Map<*,*>>().count { it["type"] == "approval.result" } == 1)
+        check(runCatching { owner.action(send) }.isFailure)
+        check(b.phase == "paused" && prefs.paused(b.device.deviceId))
+        owner.show(b.anchor,two)
+        b.act("refresh")
+        check(!prefs.paused(b.device.deviceId))
+        until("resume-b") { b.connected() && b.current?.status == "completed" }
+        check(prefs.unread(b, checkNotNull(b.current)))
+        owner.show(b.anchor,two)
+        until("catch-up") { b.panel()["loaded"] == true }
+        check(b.text() == "bravo-reply-1")
+        b.act("read")
+        check(!prefs.unread(b, checkNotNull(b.current)))
+        stage("drop-a")
+        check(control("stop-a").getString("data") == "stopped")
+        until("lost-a") { !a.connected() }
+        check(b.connected() && b.selected())
+        b.act("send","text" to "bravo-2")
+        until("second-b") {
+            b.current?.status == "completed" && b.panel()["loaded"] == true &&
+                b.events().size >= 6 && b.panel()["busy"] == false
+        }
+        check(b.text() == "bravo-reply-1bravo-reply-2")
+        check(b.events().filterIsInstance<Map<*, *>>().map { it["id"] }.distinct().size == b.events().size)
+        check(b.events().none { "alpha-" in it.toString() })
+        if (native) check(b.current?.model == "gpt-5.4")
+        val previous = b.op("send","text" to "bravo-3")
+        stage("recreate")
+        val before = b.events()
+        owner.close()
+        owner = DesktopNetwork(this, wire, vault(), prefs) {}
+        owner.awaitReady()
+        val next = owner.all.single { it.name == "Lab B" }
+        until("restore-b") { next.connected() && next.sessions.singleOrNull()?.id == two }
+        owner.show(next.anchor,two)
+        check(runCatching { owner.action(previous) }.isFailure)
+        until("restore-history") { next.panel()["loaded"] == true }
+        check(next.events() == before && prefs.changes > 5)
+        owner.remove(next.anchor, revoke = true).join()
+        check(owner.current == null && owner.all.size == 1 && vault().read().single().hostId == first.hostId)
+        val error = runCatching { wire.request(next.device, HostCall("host.info")) }.exceptionOrNull()
+        check(error is HostFailure && error.code == "forbidden")
+        check(control("check").getString("data") == "checked")
+        stage(if (native) "desktop-codex-ok" else "desktop-ok")
+    } finally { owner.close() }
+}
