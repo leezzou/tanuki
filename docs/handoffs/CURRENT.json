@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261226-1605-host-service.md",
-  "recordSha256": "0589fda0941a085bcb6b3073f8208879e645db950dc31ffb318d0abb56112f0b",
-  "sourceFingerprint": "37cea8fc2d90ad7d82a96497a70dabc17067f291619ca9b0722b0575fa98f822",
-  "evidenceFingerprint": "34a6e1067a792287a2f1d6ba14267f2670b84bed8bc1000b76e8d9e54ddbf981",
+  "recordSha256": "3387287ef4863e9114d2f773961d8aa35e9e769f593375984a1b3866da8bbf4c",
+  "sourceFingerprint": "fd523fc68f6b3aab4664a0c5cb52c24961ee179214d7ee394bff945482646349",
+  "evidenceFingerprint": "def48d6f7b852877dbac4ad37fe3ac8aee56ccf75b674389cb5268cfd4a4f5fc",
   "fileCount": 1569
 }

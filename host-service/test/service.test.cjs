@@ -10,7 +10,7 @@ const {randomUUID, X509Certificate} = require('node:crypto');
 const {setTimeout:delay} = require('node:timers/promises');
 const {startHost} = require('../service.cjs');
 const {hash, token, pairingLink} = require('../protocol.cjs');
-const {workspace} = require('../identity.cjs');
+const {privateDir} = require('../identity.cjs');
 
 function setup(t, options={}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(),'douya-service-'));
@@ -250,6 +250,8 @@ test('在电脑菜单等待输入时，Ctrl+C、进程信号和输入关闭都�
 // 系统名称仅用于显示。托管电脑可能有很长的完整域名，配对身份仍以证书和主机 ID 为准。
 test('过长的系统主机名可配对，用户指定的非法名称仍会被拒绝',async t => {
   const lab = setup(t);
+  // 和电脑菜单相同，选择项目时已保护专属目录，服务启动和重启会再次校验。
+  assert.equal(privateDir(lab.root),fs.realpathSync(lab.root));
   const fqdn = 'build-mac.'+'development.'.repeat(6)+'example.org';
   const hostname = t.mock.method(os,'hostname',()=>fqdn);
   const first = await lab.start();

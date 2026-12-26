@@ -39,12 +39,22 @@ function privateDir(root) {
   owned(root, true);
   // 仅收窄专属数据子目录的权限。绝不改用户项目 ACL。
   if (windows) {
+    // 直接用 SID 读取所有者与访问规则，避免 PowerShell 在离线电脑上解析域账号。
+    // 目录符合要求时只核验，不重复改写已有工作目录树上的继承权限。
     ps('$p=$env:DOUYA_ACL_PATH;$s=[Security.Principal.WindowsIdentity]::GetCurrent().User;' +
-       '$a=Get-Acl -LiteralPath $p;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s.Value){throw "owner"};' +
-       '$a.SetAccessRuleProtection($true,$false);' +
-       'foreach($r in $a.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])){$a.RemoveAccessRuleSpecific($r)};' +
-       '$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s,"FullControl","ContainerInherit,ObjectInherit","None","Allow"));' +
-       'Set-Acl -LiteralPath $p -AclObject $a',root);
+       '$rule=[Security.AccessControl.FileSystemAccessRule]::new($s,"FullControl","ContainerInherit,ObjectInherit","None","Allow");' +
+       'function Test-PrivateDirectory {' +
+       '$a=[IO.Directory]::GetAccessControl($p,[Security.AccessControl.AccessControlSections]"Owner,Access");' +
+       'if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s.Value){throw "owner"};' +
+       '$r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));' +
+       'return ($a.AreAccessRulesProtected -and $r.Count -eq 1 -and !$r[0].IsInherited -and ' +
+       '$r[0].IdentityReference.Value -eq $s.Value -and $r[0].AccessControlType -eq $rule.AccessControlType -and ' +
+       '$r[0].FileSystemRights -eq $rule.FileSystemRights -and $r[0].InheritanceFlags -eq $rule.InheritanceFlags -and ' +
+       '$r[0].PropagationFlags -eq $rule.PropagationFlags)};' +
+       'if(!(Test-PrivateDirectory)){' +
+       '$acl=[Security.AccessControl.DirectorySecurity]::new();$acl.SetAccessRuleProtection($true,$false);' +
+       '$acl.AddAccessRule($rule);[IO.Directory]::SetAccessControl($p,$acl);' +
+       'if(!(Test-PrivateDirectory)){throw "acl"}}',root);
   }
   return fs.realpathSync(root);
 }
