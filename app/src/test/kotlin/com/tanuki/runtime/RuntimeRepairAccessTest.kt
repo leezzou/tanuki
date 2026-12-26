@@ -14,6 +14,25 @@ import org.junit.rules.TemporaryFolder
 class RuntimeRepairAccessTest {
     @get:Rule val directory = TemporaryFolder()
 
+    @Test fun onlyInstallationTransactionsMayRunMaintenanceWhileStopped() = runBlocking {
+        val gate = BaseInstallation()
+        val mutation = Mutex()
+        for (action in listOf("initialize", "component-ubuntu", "component-node")) {
+            val owner = gate.ownerFor(action)
+            assertSame(gate, owner)
+            mutation.withLock(owner) {
+                gate.during(mutation) {
+                    for (kind in CommandKind.entries)
+                        assertEquals(kind == CommandKind.MAINTENANCE, gate.permits(mutation, kind))
+                }
+                assertFalse(gate.permits(mutation, CommandKind.MAINTENANCE))
+            }
+        }
+        for (action in listOf("component-tools", "component-install-dsh", "component-uninstall-ubuntu",
+            "component-uninstall-node", "background-probe", "health", "component-node-bogus", ""))
+            assertNull(action, gate.ownerFor(action))
+    }
+
     @Test fun successFailureCancellationAndRecreationLeaveNoPermit() = runBlocking {
         val mutation = Mutex()
         val gate = BaseInstallation()

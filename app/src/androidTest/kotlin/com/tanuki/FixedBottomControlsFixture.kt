@@ -15,7 +15,11 @@ internal object FixedBottomControlsFixture {
         <h1>Browser laboratory</h1><p>合成底部操作区，不读取工作区或调用模型。</p>
         <div id="fixed-controls"><input id="fixed-input" aria-label="底部合成输入框" value="合成输入" readonly>
         <button id="fixed-send">合成发送</button><button id="fixed-more">合成更多</button></div>
-        <script>window.__fixedBottomEvents={send:0,more:0,focus:0};
+        <script>
+        const events=window.__fixedBottomEvents={send:0,more:0,focus:0,down:0,up:0,menus:0,target:""};
+        document.addEventListener("pointerdown",e=>{events.down=e.timeStamp;events.up=0;events.target=e.target.id;});
+        document.addEventListener("pointerup",e=>{events.up=e.timeStamp;});
+        document.addEventListener("contextmenu",()=>events.menus++);
         document.getElementById('fixed-send').onclick=()=>window.__fixedBottomEvents.send++;
         document.getElementById('fixed-more').onclick=()=>window.__fixedBottomEvents.more++;
         document.getElementById('fixed-input').onfocus=()=>window.__fixedBottomEvents.focus++;

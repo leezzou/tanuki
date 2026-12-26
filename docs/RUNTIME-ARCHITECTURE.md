@@ -1,5 +1,12 @@
 # 运行环境、程序与模型
 
+## 0.1.51 运行探测与会话分工
+
+- [RuntimeBackend](../app/src/main/kotlin/com/tanuki/runtime/RuntimeBackend.kt) 与 [Launcher](../app/src/main/kotlin/com/tanuki/runtime/Launcher.kt) 以本次选定的后端运行诊断。[后台自检](../app/src/main/kotlin/com/tanuki/runtime/GuestDiagnostics.kt) 按进程文件系统能力准备命令，核对退出状态、计时写入和报告落盘。开始检查后若进程中止，不能继续展示上次通过的结果。未获准开始的检查不覆盖原报告。
+- [RuntimeManager](../app/src/main/kotlin/com/tanuki/runtime/RuntimeManager.kt) 负责启动协调。[DshStartup](../app/src/main/kotlin/com/tanuki/runtime/DshStartup.kt) 只提供本次会话需要的校验和启动资源。首次打开普通聊天无需创建浏览器。启动本机 DSH 时检查当前请求，准备工具后再次核对，浏览器不可用时保留其他功能。
+- [客体 PTY](../app/src/main/assets/cli/guest_pty.py) 将分帧输出改为可以暂停的写入。收到部分写入时保留剩余字节，继续处理键盘、窗口大小和退出事件。子进程退出时先送完已读到的输出再报告状态。Direct 运行普通命令，交互式终端仍用 PRoot。
+- [独立授权](../app/src/main/kotlin/com/tanuki/chat/DeepSeekBroker.kt) 对发起请求的账号和版本复核。共享同一授权的窗口只同步过期结果，不停止其他账号、不改默认模型、不重发工具操作。
+
 ## 0.1.50 设备、安装、登录与进程
 
 | 用户操作 | 核对范围 | 授权与状态 |

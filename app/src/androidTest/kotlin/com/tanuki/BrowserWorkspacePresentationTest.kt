@@ -192,6 +192,7 @@ class BrowserWorkspacePresentationTest {
     private fun fixture(block: (MainActivity, AgentBrowserController, BrowserFixtureServer) -> Unit) {
         check(context.packageName.endsWith(".workspacecheck")); check(!app.runtime.hasLiveChild)
         val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
+        prepareTestBrowser(app)
         await { app.browserController?.state?.value?.closed == false }
         val browser = requireNotNull(app.browserController)
         // Clean only our prior failed public fixtures, never arbitrary user pages.
@@ -296,6 +297,7 @@ class BrowserWorkspacePresentationTest {
                 try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
                 SystemClock.sleep(60)
             }
+            val takeoverStart = SystemClock.elapsedRealtime()
             click("临时接管")
             val human = icon("你在临时操作，空闲30秒后交回 AI", false)
             assertNotNull(browser.state.value.idleReturnSeconds)
@@ -304,8 +306,15 @@ class BrowserWorkspacePresentationTest {
             // 切页后实际等待 30 秒，回到浏览器再核对授权、语义与图标。
             val deadline = SystemClock.elapsedRealtime() + 40_000
             while (browser.state.value.authorizedClient == null && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
-            assertEquals(browser.connection.clientId, browser.state.value.authorizedClient)
-            assertEquals("30 秒未操作，浏览器权限已交回 AI", browser.state.value.notice)
+            // 授权和提示在同一个主线程回调内依次写入。在下一条主线程消息取一次快照，避免读到中间状态。
+            lateinit var returned: com.tanuki.browser.BrowserState
+            ui { returned = browser.state.value }
+            val elapsed = SystemClock.elapsedRealtime() - takeoverStart
+            assertEquals(browser.connection.clientId, returned.authorizedClient)
+            assertEquals("30 秒未操作，浏览器权限已交回 AI", returned.notice)
+            assertNull(returned.idleReturnSeconds)
+            assertTrue("临时接管提前结束", elapsed >= 30_000)
+            instrumentation.sendStatus(2, Bundle().apply { putString("idleReturn", "afterMs=$elapsed notice=true") })
             openFromChatDrawer("浏览器", ::nodes); await { browser.state.value.visible }
             assertTrue("Robot pixels must return without user input",
                 changed(ai, icon("AI 可操作浏览器", true)) < ai.width * ai.height / 50)
@@ -441,16 +450,39 @@ class BrowserWorkspacePresentationTest {
                 val x = location[0] + geometry.getDouble("x").toFloat() * width / geometry.getDouble("w").toFloat()
                 val y = location[1] + geometry.getDouble("y").toFloat() * height / geometry.getDouble("h").toFloat()
                 // 只从 DOM 读取坐标；事件必须经过屏幕触摸，不能用无障碍或 JS 点击绕过导航。
+                // 同步发送按下事件会等待窗口事务。在设备繁忙时，等到可以发抬起事件已经成了长按。
+                // 保留真实触摸和时间戳，只让抬起事件等待派发。禁止重复点击补偿失败。
+                val automation = instrumentation.uiAutomation
                 val down = SystemClock.uptimeMillis()
-                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-                    val touch = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
-                    try { instrumentation.sendPointerSync(touch) } finally { touch.recycle() }
-                    SystemClock.sleep(60)
+                fun inject(action: Int, at: Long) {
+                    val touch = MotionEvent.obtain(down, at, action, x, y, 0).apply {
+                        source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+                    }
+                    try {
+                        assertTrue("触摸未注入 $id", automation.injectInputEvent(touch, action == MotionEvent.ACTION_UP))
+                    } finally { touch.recycle() }
                 }
-                instrumentation.waitForIdleSync(); SystemClock.sleep(250)
-                val count = (js(browser, "window.__fixedBottomEvents.$event") as Number).toInt()
+                inject(MotionEvent.ACTION_DOWN, down)
+                SystemClock.sleep(60)
+                val up = SystemClock.uptimeMillis()
+                inject(MotionEvent.ACTION_UP, up)
+                val limit = android.view.ViewConfiguration.getLongPressTimeout()
+                // 由合成网页记录实际收到的触摸及点击次数。读取不改变当前选择或焦点。
+                val deadline = SystemClock.elapsedRealtime() + 3_000
+                var report: JSONObject
+                do {
+                    report = js(browser, "window.__fixedBottomEvents") as JSONObject
+                    if (report.getInt(event) != 0 || report.getInt("menus") != 0) break
+                    SystemClock.sleep(50)
+                } while (SystemClock.elapsedRealtime() < deadline)
+                val count = report.getInt(event)
+                val elapsed = report.getDouble("up") - report.getDouble("down")
                 val selected = browserSelected()
-                assertTrue("Fixed-bottom $id must receive its center touch ($x,$y), event=$count, browserSelected=$selected", count == 1 && selected)
+                val evidence = "control=$event downMs=${up - down} pageMs=$elapsed count=$count selected=$selected"
+                instrumentation.sendStatus(2, Bundle().apply { putString("bottomControl", evidence) })
+                assertTrue("网页底部控件触摸失败 $evidence", up - down in 1 until limit.toLong() &&
+                    elapsed > 0 && elapsed < limit && report.getInt("menus") == 0 &&
+                    report.getString("target") == id && count == 1 && selected)
             }
             // 兼容旧版已开启避让的用户，无底栏时不能缩小可见区域。
             ui { browser.library.setAvoidBottomControls(true) }
@@ -676,19 +708,32 @@ class BrowserWorkspacePresentationTest {
         find("浏览器进入全屏")
     }
     @Test fun displayModesSearchFindZoomCaptureAndDownloadAreUsable() = fixture { _, browser, server ->
-        openPage(browser, server.base + "/")
+        openPage(browser, server.base + "/mode-sample")
         if (browser.state.value.authorizedClient != null) click("浏览器控制")
         click("浏览器菜单"); screenshot("browser-menu-grouped.png"); click("浏览器设置"); screenshot("browser-settings-groups.png")
         click("通用"); click("搜索引擎"); click("DuckDuckGo"); click("完成")
         assertEquals("DUCKDUCKGO", browser.library.state.value.searchEngine)
         click("返回浏览器"); click("返回浏览器")
-        click("浏览器菜单"); click("工具箱"); screenshot("browser-toolbox.png"); click("页面显示模式"); click("Windows PC"); click("应用并重新加载")
-        await { browser.state.value.pageMode == "WINDOWS" && server.userAgent.contains("Windows NT") && !browser.state.value.loading }
-        assertTrue(js(browser, "navigator.userAgent").toString().contains("Windows NT"))
-        click("浏览器菜单"); click("工具箱"); click("页面显示模式"); click("Mac"); screenshot("browser-display-modes.png"); click("应用并重新加载")
-        await { browser.state.value.pageMode == "MAC" && server.userAgent.contains("Macintosh") && !browser.state.value.loading }
-        click("浏览器菜单"); click("工具箱"); click("页面显示模式"); click("移动端"); click("应用并重新加载")
-        await { browser.state.value.pageMode == "MOBILE" && server.userAgent.contains("Android") && !browser.state.value.loading }
+        fun applyMode(label: String, mode: String, expected: String) {
+            click("浏览器菜单"); click("工具箱")
+            if (mode == "WINDOWS") screenshot("browser-toolbox.png")
+            click("页面显示模式"); click(label)
+            if (mode == "MAC") screenshot("browser-display-modes.png")
+            // 默认已经是 Windows。旧文档的模式、请求头和空闲状态可能同时满足，必须先看到新的文档请求。
+            val before = server.modePages.get()
+            click("应用并重新加载")
+            await { server.modePages.get() > before && server.modePageAgent.contains(expected) &&
+                browser.state.value.pageMode == mode && !browser.state.value.loading }
+            visualFrame(browser.webView)
+            val result = js(browser, "({visit:Number(document.documentElement.dataset.visit),agent:navigator.userAgent})") as JSONObject
+            val visit = result.getInt("visit")
+            assertTrue("未核对到重载后的主文档", visit > before && visit == server.modePages.get())
+            assertTrue("显示模式未更新", result.getString("agent").contains(expected))
+            instrumentation.sendStatus(2, Bundle().apply { putString("displayMode", "mode=$mode before=$before visit=$visit") })
+        }
+        applyMode("Windows PC", "WINDOWS", "Windows NT")
+        applyMode("Mac", "MAC", "Macintosh")
+        applyMode("移动端", "MOBILE", "Android")
         val mobileTab = browser.state.value.activeTab
         ui { assertNotNull(browser.newTab()) }
         assertEquals("WINDOWS", browser.state.value.pageMode)

@@ -279,25 +279,25 @@ class Launcher(private val manager: RuntimeManager) {
         }
     }
 
-    fun start(root: File, args: List<String>, home: File = paths.home, dshHome: File = paths.dshData,
+    internal fun start(root: File, args: List<String>, home: File = paths.home, dshHome: File = paths.dshData,
               workspace: File = backends.current.workspace.projectsRoot(), engineHome: File = paths.engines, nodeHome: File? = null,
-              phoneFiles: Boolean = false, startupTools: File? = null, startupConfig: DshStartupConfig? = null,
+              phoneFiles: Boolean = false, sessionTools: GuestSessionTools? = null,
               launchMode: EngineLaunchMode? = null): Child {
         val backend = launchMode?.let { backends.find(it.name) } ?: backends.current
         return backend.spawn(GuestCommand(root, args, home, dshHome, workspace, engineHome, nodeHome,
-            phoneFiles, startupTools, startupConfig, if (launchMode == null) CommandKind.MAINTENANCE else CommandKind.SESSION))
+            phoneFiles, sessionTools, if (launchMode == null) CommandKind.MAINTENANCE else CommandKind.SESSION))
     }
 
     internal fun launchChecked(loader: LinuxBackend, command: GuestCommand, files: RuntimeWorkspace): Child {
         val (root, args, home, dshHome, workspace, engineHome, nodeHome, phoneFiles,
-            startupTools, startupConfig, kind, managed) = command
+            _, kind, managed) = command
         // 兼容装载器不改变项目归属。用于维护测试的独立工作区仍按原规则隔离。
         val shared = files.projectsRoot()
         check(shared == paths.workspaces) { "当前安卓装载器只允许应用内的项目目录" }
         val launchMode = loader.mode
         val supervisor = backends.accessOf(loader).supervisor
         val agent = kind.isInventory || kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT,
-            CommandKind.PROBE, CommandKind.TERMINAL)
+            CommandKind.PROBE, CommandKind.DIAGNOSTIC, CommandKind.TERMINAL)
         val lib = context.applicationInfo.nativeLibraryDir
         val node = nodeHome ?: paths.node
         val pnpm = paths.pnpm
@@ -330,26 +330,18 @@ class Launcher(private val manager: RuntimeManager) {
             listOf("-b", "${phoneTools.absolutePath}:/opt/tanuki-phone")
         } else emptyList()
         val phoneEnvironment = if (phoneBinding.isEmpty()) emptyList() else listOf("TANUKI_PHONE_FILES=/opt/tanuki-phone")
-        // 启动期只读路径缓存：仅在宿主准备成功时绑定；目录/脚本异常则完全退回原生启动。
-        val startupBinding = if (startupTools != null && startupTools.isFile && !java.nio.file.Files.isSymbolicLink(startupTools.toPath())) {
-            runCatching {
-                val tools = startupTools.parentFile ?: error("DSH 启动支持目录缺失")
-                val mount = File(root, DshStartup.GUEST_DIR.removePrefix("/")).toPath()
-                check(!java.nio.file.Files.isSymbolicLink(mount)) { "DSH 启动支持挂载点被重定向" }
-                java.nio.file.Files.createDirectories(mount)
-                listOf("-b", "${tools.absolutePath}:${DshStartup.GUEST_DIR}")
-            }.onFailure {
-                log.append("DSH 启动路径缓存绑定失败，按原生方式启动：${it.message}")
-            }.getOrElse { emptyList() }
-        } else emptyList()
-        // 只有绑定成功才注入 --require 和受控配置；准备失败时保持原生 node 启动参数与环境边界。
-        val startupEnvironment = if (startupBinding.isNotEmpty())
-            startupConfig?.environment().orEmpty() + "TANUKI_DSH_SESSION_LOG=1" else emptyList()
-        val effectiveArgs = if (startupBinding.isNotEmpty() && args.firstOrNull()?.endsWith("/node") == true) {
-            val withTools = DshStartup.overlay(args, !agent && phoneFiles && dshHome == paths.dshData &&
-                File(startupTools?.parentFile, DshStartup.OVERLAY).isFile)
-            listOf(args.first(), "--require", "${DshStartup.GUEST_DIR}/${DshStartup.SCRIPT_NAME}") + withTools.drop(1)
-        } else args
+        // 只有会话可以提供额外资源。准备失败时沿用原始参数，不留下半套环境变量。
+        val session = command.sessionTools?.let {
+            try {
+                it.resolve(root, args, !agent && phoneFiles && dshHome == paths.dshData)
+            } catch (failure: Exception) {
+                log.append("会话启动支持不可用，使用原始参数：${failure.javaClass.simpleName}")
+                null
+            }
+        }
+        val startupBinding = session?.bindings.orEmpty()
+        val startupEnvironment = session?.environment.orEmpty()
+        val effectiveArgs = session?.arguments ?: args
         val binds = browserBinding + phoneBinding + startupBinding + backends.bindings(command, files) + listOf(
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "${paths.guestTmp.absolutePath}:/tmp",
             // link2symlink writes host-absolute targets; the same guest path must resolve to this store.
@@ -364,7 +356,7 @@ class Launcher(private val manager: RuntimeManager) {
             "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=${prefix}/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
             "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=xterm-256color", "DEBIAN_FRONTEND=noninteractive",
             "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4",
-            if (kind == CommandKind.PROBE || kind.isInventory) "NODE_DISABLE_COMPILE_CACHE=1"
+            if (kind == CommandKind.PROBE || kind == CommandKind.DIAGNOSTIC || kind.isInventory) "NODE_DISABLE_COMPILE_CACHE=1"
             else "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
         if (launchMode != EngineLaunchMode.PROOT) {
@@ -427,7 +419,27 @@ class Launcher(private val manager: RuntimeManager) {
         return collectProbe(probe, if (includeTools) 60_000 else 12_000)
     }
 
-    internal suspend fun probeBackend(backend: RuntimeBackend, cli: Boolean = false, workload: Boolean = false): Boolean {
+    private fun diagnostic(backend: RuntimeBackend, program: String): GuestCommand {
+        val data = File(paths.runtime, "cli-data")
+        check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
+        return GuestCommand(paths.root, listOf("/opt/node/bin/node", "-e", program),
+            paths.home, data, backend.workspace.projectsRoot(), paths.engines, kind = CommandKind.DIAGNOSTIC)
+    }
+
+    internal suspend fun backgroundCheck(backend: RuntimeBackend, onLine: (String) -> Unit): CommandResult {
+        val program = BackgroundDiagnostic.program(backend.getCapabilities().processFileProbe())
+        return backend.execute(diagnostic(backend, program), 90_000, onLine)
+    }
+
+    internal suspend fun probeBackend(
+        backend: RuntimeBackend, cli: Boolean = false, workload: Boolean = false, startup: DshSessionCheck? = null
+    ): Boolean {
+        require(startup == null || (!cli && !workload))
+        // PRoot 启动和安全救援不依赖手机工具。其他装载器复用既有会话探针，不增加授权次数。
+        if (startup != null && backend === backends.compatible) {
+            val command = diagnostic(backend, startup.script + "\nprocess.stdout.write('TANUKI_ENGINE_OK')")
+            return collectProbe(backend.spawn(command), 45_000, startup)
+        }
         val ioCheck = if (!workload) "" else """
             for (let i = 0; i < 48; i++) {
                 const name=dir + '/probe-' + i
@@ -467,6 +479,7 @@ class Launcher(private val manager: RuntimeManager) {
             if (process.cwd() !== '/workspaces' || process.env.DSH_HOME !== '/dsh-data') process.exit(2)
             $checkTools
             ${backend.getCapabilities().processFileProbe()}
+            ${startup?.script.orEmpty()}
             for (const path of ['/home/tanuki', '/dsh-data', '/opt/engines'])
                 fs.accessSync(path, fs.constants.R_OK)
             const dir = fs.mkdtempSync('/dev/shm/douya-')
@@ -492,9 +505,10 @@ class Launcher(private val manager: RuntimeManager) {
             backend.spawn(GuestCommand(paths.root, args, paths.home, data, backend.workspace.projectsRoot(),
                 paths.engines, kind = CommandKind.PROBE))
         } else backend.spawn(GuestCommand(paths.root, args, paths.home, paths.dshData, backend.workspace.projectsRoot(),
-            paths.engines, phoneFiles = true, startupTools = DshStartup.prepare(context, paths) ?: return false,
-            startupConfig = DshStartupConfig(enabled = false), kind = CommandKind.SESSION))
-        return collectProbe(probe)
+            paths.engines, phoneFiles = true, sessionTools = DshSessionTools(
+                DshStartup.prepare(context, paths) ?: return false, DshStartupConfig(enabled = false)
+            ), kind = CommandKind.SESSION))
+        return collectProbe(probe, if (startup == null) 12_000 else 45_000, startup)
     }
 
     internal suspend fun checkTerminal(backend: RuntimeBackend): Boolean {
@@ -504,9 +518,10 @@ class Launcher(private val manager: RuntimeManager) {
             paths.home,data,backend.workspace.projectsRoot(),paths.engines,kind = CommandKind.PROBE)))
     }
 
-    private suspend fun collectProbe(probe: Child, deadline: Long = 12_000): Boolean {
+    private suspend fun collectProbe(probe: Child, deadline: Long = 12_000, startup: DshSessionCheck? = null): Boolean {
         return try {
             val result = withCommandDeadline(deadline) { collect(probe) }
+            startup?.checkResult(result)
             result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"
         } catch (timeout: CommandTimeoutException) {
             // 自检可能先于原生授权窗口超时。此时取消客户端不会再产生 denied 帧。
@@ -581,8 +596,8 @@ class Launcher(private val manager: RuntimeManager) {
             backends.retire(child)
         }
     }
-    suspend fun run(root: File, args: List<String>, timeoutMs: Long = 120000, home: File = paths.home, dshHome: File = paths.dshData, workspace: File = backends.current.workspace.projectsRoot(), engineHome: File = paths.engines, nodeHome: File? = null, phoneFiles: Boolean = false, startupTools: File? = null, startupConfig: DshStartupConfig? = null, onLine: (String) -> Unit = {}): CommandResult {
+    suspend fun run(root: File, args: List<String>, timeoutMs: Long = 120000, home: File = paths.home, dshHome: File = paths.dshData, workspace: File = backends.current.workspace.projectsRoot(), engineHome: File = paths.engines, nodeHome: File? = null, phoneFiles: Boolean = false, onLine: (String) -> Unit = {}): CommandResult {
         return backends.current.execute(GuestCommand(root, args, home, dshHome, workspace, engineHome,
-            nodeHome, phoneFiles, startupTools, startupConfig), timeoutMs, onLine)
+            nodeHome, phoneFiles), timeoutMs, onLine)
     }
 }

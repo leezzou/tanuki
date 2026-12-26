@@ -14,6 +14,51 @@ import unittest
 
 SOURCE = Path(__file__).resolve().parents[1] / 'app/src/main/assets/cli/guest_pty.py'
 
+# 通过真的 PTY 写到从端再次不可写。宿主在收到独立回执前不读标准输出，
+# 不能用恢复读取后才排到的回显冒充按键已送达。控制字、代理对和尾部半个字符都要按序交付。
+PATTERN = '豆芽🌱\x00"\\\tXYZ'.encode()
+BLOCKED = f'#!{sys.executable} -I\npattern = {PATTERN!r}\n' + r'''
+import os
+from pathlib import Path
+import select
+import sys
+import termios
+import tty
+
+tty.setraw(0)
+rest = memoryview(pattern * 65536)
+os.set_blocking(1, False)
+while rest:
+    try:
+        rest = rest[os.write(1, rest):]
+    except BlockingIOError:
+        if not select.select([], [1], [], .2)[1]:
+            break
+if not rest:
+    sys.exit(70)
+os.set_blocking(1, True)
+Path('pid').write_text(str(os.getpid()))
+Path('blocked').touch()
+key = os.read(0, 1)
+cols, rows = os.get_terminal_size(0)
+Path('key').write_bytes(key + bytes([cols, rows]))
+Path('received').touch()
+if key == b'!':
+    # macOS 关闭从端会丢弃仍在从端内核队列里的字节，Linux 主端则可继续读取。
+    count = len(pattern) * 65536 - len(rest)
+    if sys.platform == 'darwin':
+        import fcntl
+        import struct
+        count -= struct.unpack('i', fcntl.ioctl(1, termios.TIOCOUTQ, bytes(4)))[0]
+    Path('amount').write_text(str(count))
+    sys.exit(19)
+while rest:
+    rest = rest[os.write(1, rest):]
+os.write(1, b'\xf0\x9f')
+termios.tcdrain(1)
+sys.exit(37)
+'''
+
 
 # 与官方安装器的 Linux ARM64 入口相同。全部是合成脚本，不执行主机现有的同名 CLI。
 PROGRAMS = {
@@ -341,6 +386,110 @@ echo "marker:$value"
             self.assertIn('豆芽',text)
             self.assertNotIn('opaque',text)
             self.assertGreaterEqual(len(text),70000)
+
+    def await_flag(self, proc, flag):
+        deadline = time.monotonic() + 4
+        while not flag.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(flag.exists(), f'合成程序未到达 {flag.name} 阶段')
+
+    @contextlib.contextmanager
+    def stalled(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root).resolve()
+            with self.start('CLAUDE', BLOCKED, directory=home) as proc:
+                try:
+                    self.send(proc, type='open', cols=80, rows=24)
+                    self.await_flag(proc, home/'blocked')
+                    self.assertTrue(select.select([proc.stdout], [], [], 0)[0])
+                    yield proc, home
+                finally:
+                    # 失败时也让旧实现从阻塞写中退出，自行回收它的子进程。
+                    proc.stdout.close()
+
+    def assert_reaped(self, home):
+        pid = int((home/'pid').read_text())
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(.01)
+        self.fail('合成 PTY 进程未及时回收')
+
+    def drain(self, proc, expected, status):
+        data = bytearray()
+        deadline = time.monotonic() + 10
+        while True:
+            self.assertTrue(select.select([proc.stdout], [], [], max(0, deadline-time.monotonic()))[0])
+            block = os.read(proc.stdout.fileno(), 65536)
+            if not block:
+                break
+            data.extend(block)
+        self.assertTrue(data.endswith(b'\n'))
+        frames = data.split(b'\n')[:-1]
+        self.assertTrue(all(0 < len(frame) < 256 * 1024 for frame in frames))
+        self.assertEqual({'ok': False, 'exit': status}, json.loads(frames.pop()))
+        self.assertTrue(expected == ''.join(json.loads(frame)['data'] for frame in frames), '终端输出残缺或乱序')
+        self.assertEqual(0, proc.wait(3))
+        self.assertEqual(b'', proc.stderr.read())
+
+    def test_stalled_output_does_not_hold_keys_or_resize(self):
+        with self.stalled() as (proc, home):
+            self.send(proc, type='resize', cols=103, rows=39)
+            proc.stdin.write(b'{"type":"write","data":')
+            proc.stdin.write(b'"\\t"}\n')
+            self.await_flag(proc, home/'received')
+            self.assertEqual(b'\t' + bytes([103, 39]), (home/'key').read_bytes())
+            self.drain(proc, PATTERN.decode() * 65536 + '\ufffd', 37)
+            self.assert_reaped(home)
+
+    def test_stalled_output_preserves_partial_frame_when_child_exits(self):
+        with self.stalled() as (proc, home):
+            self.send(proc, type='write', data='!')
+            self.await_flag(proc, home/'received')
+            self.assert_reaped(home)
+            count = int((home/'amount').read_text())
+            self.drain(proc, (PATTERN * 65536)[:count].decode(errors='replace'), 19)
+
+    def test_full_input_and_output_do_not_hide_eof(self):
+        with self.stalled() as (proc, home):
+            # 写满 PTY 输入及客体待发区，暂停接收下一条请求时也必须能发现管道关闭。
+            stream = proc.stdin.fileno()
+            os.set_blocking(stream, False)
+            data = (json.dumps(dict(type='write', data='a'*4096)) + '\n').encode() * 64
+            sent = 0
+            deadline = time.monotonic() + 4
+            while sent < len(data) and time.monotonic() < deadline:
+                if not select.select([], [stream], [], .3)[1]:
+                    if sent > 131072:
+                        break
+                    continue
+                try:
+                    sent += os.write(stream, data[sent:])
+                except BlockingIOError:
+                    pass
+            self.assertGreater(sent, 131072)
+            proc.stdin.close()
+            self.assert_reaped(home)
+            proc.wait(3)
+
+    def test_stalled_output_can_close_and_reap_child(self):
+        for close in ('eof', 'signal', 'exit'):
+            with self.subTest(close=close), self.stalled() as (proc, home):
+                if close == 'eof':
+                    proc.stdin.close()
+                elif close == 'signal':
+                    proc.terminate()
+                else:
+                    self.send(proc, type='write', data='!')
+                    self.await_flag(proc, home/'received')
+                self.assert_reaped(home)
+                if close == 'exit':
+                    proc.terminate()
+                self.assertEqual(1 if close == 'eof' else 0, proc.wait(3))
+                self.assertEqual(b'', proc.stderr.read())
 
     def test_uses_installed_login_binary_without_any_engine(self):
         with self.start('CLAUDE','#!/bin/sh\nprintf "%s %s\\n" "$1" "$2"; stty size\n') as proc:

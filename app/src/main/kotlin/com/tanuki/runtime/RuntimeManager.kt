@@ -61,7 +61,11 @@ internal fun requireUbuntuSpace(free: Long, verified: Boolean) {
     }
 }
 
-class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) {
+class RuntimeManager(
+    val context: Context,
+    backgroundRecovery: Boolean = false,
+    private val prepareSessionTools: suspend (() -> Boolean) -> Unit = {}
+) {
     val paths = Paths(context)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val log = EventLog(paths, scope)
@@ -482,11 +486,18 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         operationRetry.retry(id)
     }
     internal fun launchExclusive(label: String, retry: FailureRetry? = null, block: suspend () -> Unit) {
+        launchPrepared(label, retry, { Unit }) { block() }
+    }
+
+    /** 拿到环境锁后才确认本次目标。拒绝准入不覆盖上次的健康状态、失败记录或重试入口。 */
+    private fun <T> launchPrepared(
+        label: String, retry: FailureRetry?, prepare: () -> T, block: suspend (T) -> Unit
+    ) {
         synchronized(this) {
             if (job?.isActive == true) { event("已有环境操作正在进行"); return }
             job = scope.launch {
                 if (!awaitInitialized()) return@launch
-                val base = backends.installation.takeIf { label == "initialize" }
+                val base = backends.installation.ownerFor(label)
                 if (!mutation.tryLock(base)) {
                     event("另一个操作占用环境，请稍后重试")
                     // 不能只写事件日志：版本按钮失败时用户需要看到中文原因。
@@ -504,20 +515,36 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                     mutation.unlock(base)
                     return@launch
                 }
+                val target = try {
+                    prepare()
+                } catch (error: Throwable) {
+                    try {
+                        if (error is CancellationException) throw error
+                        val reason = when (error) {
+                            is LaunchSelectionRequired -> error.notice
+                            is CheckNotStarted -> error.reason
+                            else -> "请检查本机运行环境后重试"
+                        }
+                        val message = "后台自检未开始。$reason"
+                        state.update { it.copy(stage = message) }
+                        event(message)
+                    } finally { mutation.unlock(base) }
+                    return@launch
+                }
                 val before=state.value
                 val retryId = beginOperationRetry(operationRetryAction(
                     request = retry,
                     installComponent = components::install,
-                    replay = { launchExclusive(label, retry, block) },
+                    replay = { launchPrepared(label, retry, prepare, block) },
                 ))
                 state.update { it.copy(operation=label,operationRetry=retry,stage=operationLabel(label),bytes=0,total=-1,download=null,phasePercent=null,error="",failure=null) }
                 var hadNode = false
                 try {
-                    if (base != null) hadNode = components.canRunNode()
+                    if (label == "initialize") hadNode = components.canRunNode()
                     check(child == null || label in setOf("background-probe", "service-http-check")) { "请先停止服务；可能中断正在执行的任务" }
                     if (label.startsWith("component-")) backends.requireIdle()
                     paths.atomic("transaction", label)
-                    if (base == null) block() else base.during(mutation, block)
+                    if (base == null) block(target) else base.during(mutation) { block(target) }
                     File(paths.state, "transaction").delete()
                     completeOperationRetry(retryId)
                 } catch (e: CancellationException) {
@@ -689,6 +716,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         configureMinimalUbuntu()
         RuntimeRequirements(this).ensure()
         ensureWorkspaceSupport()
+        checked(listOf("/usr/bin/xdg-user-dir","DOCUMENTS"),30000)
         cleanUbuntuCache()
     }
     internal suspend fun ensureNodeLibraries() {
@@ -717,7 +745,6 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             try { output.write("XDG_DOCUMENTS_DIR=\"/workspaces\"\n".toByteArray(Charsets.UTF_8));atomic.finishWrite(output) }
             catch(t:Throwable){atomic.failWrite(output);throw t}
         }
-        checked(listOf("/usr/bin/xdg-user-dir","DOCUMENTS"),30000)
     }
     internal fun configureMinimalUbuntu() {
         fun managed(relative:String,body:String) {
@@ -963,23 +990,56 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
     private suspend fun checked(args: List<String>, timeout: Long = 120000) = launcher.run(paths.root, args, timeout).also {
         check(it.exitCode == 0) { "${args.first()} 失败 exit=${it.exitCode}: ${it.stderr.takeLast(5000)}" }
     }
-    fun backgroundProbe() = launchExclusive("background-probe") {
-        check(components.baseReady()) { "请先完成环境初始化" }
-        state.update { it.copy(health = HealthState.CHECKING, stage = "后台自检运行中：0/60", bytes = 0, total = -1) }
-        File(paths.state,"background-diagnostics.json").delete()
-        val workspace=File(paths.runtime,"background-workspace")
-        val program="const fs=require('fs');let count=0;const timer=setInterval(()=>{count++;fs.writeFileSync('background-proof.json',JSON.stringify({count,at:Date.now(),pid:process.pid}));console.log('BACKGROUND_TICK '+count);if(count===60)clearInterval(timer)},1000)"
-        val c=launcher.start(paths.root,listOf("/opt/node/bin/node","-e",program),workspace=workspace)
-        val result=try { withTimeout(90000) { launcher.collect(c) { line ->
-            if(line.startsWith("BACKGROUND_TICK ")) state.update { it.copy(stage="后台自检运行中：${line.substringAfter(' ')}/60") }
-        } } }finally{if(c.process.isAlive)c.stop()}
-        check(result.exitCode==0) { "后台自检中断 exit=${result.exitCode}，不会自动重放任务" }
-        val proof=JSONObject(File(workspace,"background-proof.json").readText())
-        check(proof.getInt("count")==60)
-        proof.put("hostUid",Process.myUid()).put("appPid",Process.myPid()).put("debuggable",BuildConfig.DEBUG).put("exit",result.exitCode)
-        paths.atomic("background-diagnostics.json",proof.toString(2))
-        state.update { it.copy(health=HealthState.HEALTHY,stage="后台自检完成：60/60，详见诊断结果") }
-        event("后台自检实际完成 60 次计时与文件写入，exit=0")
+    private val backgroundReportLock = Any()
+    private val backgroundReport = "background-diagnostics.json"
+    private class CheckNotStarted(val reason: String) : IllegalStateException(reason)
+
+    // AtomicFile.openRead 可能清理正在替换的 .new 文件，设置页与自检必须串行访问同一份报告。
+    internal fun readBackgroundReport() = synchronized(backgroundReportLock) { paths.read(backgroundReport) }
+
+    private fun backgroundStoppedHint() = if (backends.stopped)
+        "运行环境已停止，请到「设置 → 运行环境」点「启动环境」。" else null
+
+    /** 只在用户展开诊断时读取。点击和通知重试仍需在环境锁内重新校验。 */
+    internal fun backgroundProbeHint(): String? {
+        backgroundStoppedHint()?.let { return it }
+        val picker = backends.picker()
+        return if (picker.fallback || picker.decision.active == null)
+            "请在「设置 → 运行环境」中确认运行方式。" else null
+    }
+
+    fun backgroundProbe() = launchPrepared("background-probe", null, prepare = {
+        backgroundStoppedHint()?.let { throw CheckNotStarted(it) }
+        val selection = backends.picker().launchTarget(backends.workspaceGeneration.value)
+        if (!components.baseReady()) throw CheckNotStarted("请先完成环境初始化")
+        selection.requireCurrent(backends.workspaceGeneration.value)
+        selection
+    }) { selection ->
+        val backend = backends.find(selection.id)
+        val total = BackgroundDiagnostic.COUNT
+        val title = "${backend.title} 后台自检"
+        selection.requireCurrent(backends.workspaceGeneration.value)
+        state.update { it.copy(health = HealthState.CHECKING, stage = "$title 0/$total", bytes = 0, total = -1) }
+        val result = launcher.backgroundCheck(backend) { line ->
+            if (line.startsWith("BACKGROUND_TICK ")) {
+                val tick = line.substringAfter(' ').toIntOrNull()
+                if (tick != null && tick in 1..total) state.update { it.copy(stage = "$title $tick/$total") }
+            }
+        }
+        val proof = BackgroundDiagnostic.verify(result)
+        currentCoroutineContext().ensureActive()
+        selection.requireCurrent(backends.workspaceGeneration.value)
+        val report = JSONObject().put("backend", backend.id).put("backendTitle", backend.title)
+            .put("count", total).put("at", proof.at).put("pid", proof.pid)
+            .put("hostUid", Process.myUid()).put("appPid", Process.myPid()).put("debuggable", BuildConfig.DEBUG)
+            .put("exit", result.exitCode)
+        val text = report.toString(2)
+        synchronized(backgroundReportLock) {
+            paths.atomic(backgroundReport, text)
+            check(paths.read(backgroundReport) == text) { "后台自检已完成，但报告未能保存" }
+        }
+        state.update { it.copy(health = HealthState.HEALTHY, stage = "$title 完成 $total/$total，详见诊断结果") }
+        event("$title 实际完成 $total 次计时与文件写入，exit=0")
     }
     fun healthCheck() {
         val running = synchronized(this) { child?.takeIf { it.process.isAlive }?.let { it to runtimeGeneration } }
@@ -1306,6 +1366,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                     try {
                         attempt.trace.phase(StartupStage.CHECKING)
                         check(state.value.environment == EnvironmentState.READY) { "请先完成初始化" }
+                        check(!backends.stopped) { "运行环境已停止，请先启动" }
                         check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先恢复匹配快照或完成中断版本检查" }
                         val safe = attempt.mode == RecoveryMode.SAFE
                         selection = dshLaunch(safe, state.value.update == UpdateState.RESTORED_PENDING_CHECK,
@@ -1323,12 +1384,13 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                             DataSnapshots.requireRestoredDsh(paths, v)
                         }
                         attempt.trace.phase(StartupStage.COMPATIBILITY)
-                        components.checkDshNodeCompatibility(v)
+                        val sessionCheck = DshSessionCheck(v, components.dshNodeRequirement(v))
                         check(paths.base.usableSpace > WorkspaceCapacity.DISK_RESERVE) { "设备剩余空间不足 64 MiB，请先清理存储" }
                         // 启动期只读路径缓存只覆盖官方 web 启动；准备失败时按原生方式启动。
                         attempt.trace.phase(StartupStage.TOOLS)
-                        val startupTools = DshStartup.prepare(context, paths)
-                        val startupConfig = DshStartupConfig.fromEnvironment()
+                        val tools = DshStartup.prepare(context, paths)?.let {
+                            DshSessionTools(it, DshStartupConfig.fromEnvironment())
+                        }
                         val safeDshData = paths.safeDshData
                         val rescueProfileExists = File(safeDshData, "profiles/rescue").isDirectory
                         val dshArguments = failurePolicy.startArguments(v, safe, rescueProfileExists)
@@ -1338,6 +1400,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                         val selected = selection?.let { backends.find(it.id) } ?: backends.compatible
                         val attemptId = attempt.trace.snapshot().attemptId
                         fun isCurrent() = runtimeGeneration == attemptId && !stopping
+                        var sessionToolsChecked = false
                         var fallback = ""
                         suspend fun launchAndAwait(mode: RuntimeBackend): Pair<Child, Deferred<CommandResult>> {
                             currentCoroutineContext().ensureActive()
@@ -1348,19 +1411,35 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                 check(fallback.isEmpty())
                                 fallback = "${mode.title} 兼容性检查未通过"
                                 EngineLaunchPreferences.report("正在检查 ${mode.title} 的兼容性")
-                                check(mode.checkSession())
-                                currentCoroutineContext().ensureActive()
-                                if (!isCurrent()) throw CancellationException("启动请求已失效")
+                            }
+                            // 助手只提供本次要核对的依赖，探针仍由本次选中的后端创建和回收。
+                            check(launcher.probeBackend(mode, startup = sessionCheck)) { "启动前检查未通过" }
+                            currentCoroutineContext().ensureActive()
+                            if (!isCurrent()) throw CancellationException("启动请求已失效")
+                            if (mode !== backends.compatible) {
                                 fallback = "${mode.title} 未能启动助手"
                                 EngineLaunchPreferences.report("正在使用 ${mode.title} 启动助手")
                             }
                             selection?.requireCurrent(backends.workspaceGeneration.value)
+                            if (!safe && !sessionToolsChecked) {
+                                sessionToolsChecked = true
+                                try {
+                                    prepareSessionTools(::isCurrent)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    event("浏览器工具未就绪，请检查 WebView 和同名 Skill。其余功能可以继续使用。")
+                                }
+                                currentCoroutineContext().ensureActive()
+                                if (!isCurrent()) throw CancellationException("启动请求已失效")
+                                selection?.requireCurrent(backends.workspaceGeneration.value)
+                            }
                             val c = mode.spawn(GuestCommand(
                                 paths.root, listOf("/opt/node/bin/node") + dshArguments,
                                 home = if (safe) paths.safeHome else paths.home,
                                 guestData = if (safe) safeDshData else paths.dshData,
                                 projects = mode.workspace.projectsRoot(), engines = paths.engines,
-                                phoneFiles = !safe, startupTools = startupTools, startupConfig = startupConfig,
+                                phoneFiles = !safe, sessionTools = tools,
                                 kind = CommandKind.SESSION
                             ))
                             launchedChild = c
@@ -1403,7 +1482,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
                                 selection?.mayFallback == true,
                                 attempt.trace.snapshot().stage >= StartupStage.ENDPOINT, isCurrent(),
                                 error is CancellationException && error !is TimeoutCancellationException)
-                            if (error is EngineProbeCleanupFailure || error is LaunchSelectionRequired) throw error
+                            if (error is EngineProbeCleanupFailure || error is LaunchSelectionRequired ||
+                                error is DshPrerequisiteFailure) throw error
                             if (!launched && selection?.mayFallback == false &&
                                 (error !is CancellationException || error is TimeoutCancellationException))
                                 throw LaunchSelectionRequired()

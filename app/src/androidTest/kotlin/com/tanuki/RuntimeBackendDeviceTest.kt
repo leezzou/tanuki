@@ -9,6 +9,8 @@ import com.tanuki.runtime.*
 import com.tanuki.tools.LocalTerminal
 import com.tanuki.tools.TerminalFeed
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -28,6 +30,8 @@ class RuntimeBackendDeviceTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("douyaFixture") == "isolated")
         check(context.packageName.endsWith(".rewrite.workspacecheck"))
         check(manager.awaitInitialized() && manager.components.baseReady() && !manager.hasLiveChild)
+        // 首次使用旧设备夹具可能仍在离线复核工具。保持操作互斥，等自动复核结束再切换。
+        withTimeout(75_000) { while (manager.components.verification.status.value == BaseStatus.CHECKING) delay(50) }
         val selected = owner.current.id
         val manual = EngineLaunchPreferences.manual(context)
         val mapping = owner.project
@@ -170,6 +174,10 @@ class RuntimeBackendDeviceTest {
                 assertTrue(owner.stopped)
                 rejected { owner.current.openPty().close() }
                 rejected { owner.current.execute(command("process.exit(0)"),5000) }
+                // 能力测量可由用户在停止时发起，启动前提和后台计时任务不得借用这个入口。
+                rejected { manager.launcher.probeBackend(owner.current, startup = DshSessionCheck("0.3.0", null)) }
+                rejected { manager.launcher.backgroundCheck(owner.current) {} }
+                assertTrue(owner.stopped)
                 owner.current.start()
                 assertFalse(owner.stopped)
                 owner.current.restart()
@@ -255,8 +263,7 @@ class RuntimeBackendDeviceTest {
             assertEquals(File(manager.paths.runtime,"cli-data"), request.guestData)
             assertEquals(manager.paths.workspaces, request.projects)
             assertFalse(request.phoneFiles)
-            assertNull(request.startupTools)
-            assertNull(request.startupConfig)
+            assertNull(request.sessionTools)
             assertNull(request.managed)
         }
     }
@@ -407,6 +414,101 @@ class RuntimeBackendDeviceTest {
         for (backend in owner.backends.filter { !it.getCapabilities().privileged }) {
             owner.select(backend.id)
             exerciseTerminal(backend)
+        }
+    }
+
+    /** 对同一实例先持有终端租约，再执行真正的工作区和 Node 版本检查，不启动 DSH。 */
+    @Test fun startupChecksWhileTerminalOpen() = checked {
+        val available = owner.options().filter { !it.privileged && it.available }
+        check(available.isNotEmpty())
+        // 全新夹具可能没有启动过 DSH，仅补 APK 自带的公开文件，不创建服务或发布连接。
+        val tools = com.tanuki.storage.PhoneFileIntegration.directory(manager.paths).toPath()
+        val client = tools.resolve("tanuki-phone.mjs")
+        val newDirectory = Files.notExists(tools, NOFOLLOW_LINKS)
+        var copied = false
+        if (newDirectory) Files.createDirectory(tools)
+        try {
+            check(Files.isDirectory(tools, NOFOLLOW_LINKS))
+            if (Files.notExists(client, NOFOLLOW_LINKS)) {
+                context.assets.open("phone/tanuki-phone.mjs").use { Files.copy(it, client) }
+                copied = true
+            }
+            check(Files.isRegularFile(client, NOFOLLOW_LINKS))
+            for (option in available) {
+                owner.select(option.id)
+                val selected = owner.current
+                assertEquals(option.id, selected.id)
+                val tab = manager.terminals.create(83, 29)
+                try {
+                    val feed = tab.attach()
+                    check(feed.receive()["type"] == "snapshot")
+                    tab.write(feed, "stty -echo; printf '\\036ready\\036'\n")
+                    until(feed, "\u001eready\u001e")
+                    assertTrue(selected.title, manager.launcher.probeBackend(selected, startup = DshSessionCheck("0.3.0", ">=1.0.0")))
+                    val incompatible = runCatching {
+                        manager.launcher.probeBackend(selected, startup = DshSessionCheck("0.3.0", "<1.0.0"))
+                    }.exceptionOrNull()
+                    assertTrue(incompatible is DshPrerequisiteFailure)
+                    assertEquals(option.id, owner.current.id)
+                    assertTrue(manager.localAgentCount > 0)
+                    tab.write(feed, "printf '\\036alive\\036'\n")
+                    until(feed, "\u001ealive\u001e")
+                } finally {
+                    manager.terminals.close(tab.id)
+                    withTimeout(16_000) { while (manager.localAgentCount != 0) delay(50) }
+                }
+            }
+        } finally {
+            if (copied) Files.deleteIfExists(client)
+            if (newDirectory) Files.deleteIfExists(tools)
+        }
+    }
+
+    /** 截获实际后台自检命令。两类特权后端只检查路由，不请求权限或调用 su。 */
+    @Test fun backgroundCheckUsesOnlyTheSelectedLoader() = checked {
+        check(!owner.rootAccess.allowed)
+        for (id in EngineLaunchMode.entries.map { it.name } + listOf(RootLaunch.COMPAT, RootLaunch.CONTAINER)) {
+            val backend = owner.find(id) as LinuxBackend
+            var calls = 0
+            val capture = object : RuntimeBackend by backend {
+                override suspend fun execute(command: GuestCommand, timeoutMs: Long, onLine: (String) -> Unit): CommandResult {
+                    calls++
+                    assertEquals(90_000L, timeoutMs)
+                    assertEquals(CommandKind.DIAGNOSTIC, command.kind)
+                    assertSame(id, backend, backend.loader(command))
+                    assertFalse(command.kind.mapsProject)
+                    assertEquals(File(manager.paths.runtime, "cli-data"), command.guestData)
+                    assertFalse(command.phoneFiles)
+                    assertNull(command.sessionTools)
+                    assertNull(command.managed)
+                    assertEquals(listOf("/opt/node/bin/node", "-e"), command.args.take(2))
+                    assertTrue(command.args.last().contains("BACKGROUND_PROOF"))
+                    return CommandResult(1, "", "")
+                }
+            }
+            assertEquals(1, manager.launcher.backgroundCheck(capture) {}.exitCode)
+            assertEquals(1, calls)
+        }
+        assertFalse(owner.rootAccess.allowed)
+    }
+
+    /** 显式指定一种已安装的免 Root 方式，避免普通冒烟套件意外多等一分钟。 */
+    @Test fun backgroundCheckUsesRequestedBackend() {
+        val id = InstrumentationRegistry.getArguments().getString("backgroundBackend")
+        assumeTrue(!id.isNullOrBlank())
+        val mode = EngineLaunchMode.valueOf(requireNotNull(id))
+        checked {
+            owner.select(mode.name)
+            val before = System.currentTimeMillis()
+            manager.backgroundProbe()
+            withTimeout(105_000) { while (manager.hasActiveOperation) delay(100) }
+            val proof = JSONObject(checkNotNull(manager.paths.read("background-diagnostics.json")))
+            assertTrue(proof.getLong("at") >= before)
+            assertEquals(mode.name, proof.getString("backend"))
+            assertEquals(60, proof.getInt("count"))
+            assertEquals(0, proof.getInt("exit"))
+            assertEquals(mode.name, owner.current.id)
+            assertEquals(HealthState.HEALTHY, manager.state.value.health)
         }
     }
 

@@ -54,6 +54,7 @@ class FilesBrowserPresentationTest {
     }
     private fun activeBrowser(): AgentBrowserController {
         val app = context.applicationContext as TanukiApp
+        prepareTestBrowser(app)
         await { app.browserController?.state?.value?.closed == false }
         return requireNotNull(app.browserController)
     }

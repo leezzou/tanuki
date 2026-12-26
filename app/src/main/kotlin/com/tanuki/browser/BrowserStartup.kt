@@ -2,6 +2,8 @@ package com.tanuki.browser
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -18,8 +20,10 @@ internal class BrowserStartup<L, C : Any>(
     private val closed: (C) -> Boolean,
 ) {
     private val gate = Mutex()
-    @Volatile var current: C? = null
-        private set
+    // 窗口只订阅现有控制器。无论首次请求来自用户、工具还是本机服务，都在同一处发布。
+    private val published = MutableStateFlow<C?>(null)
+    val available = published.asStateFlow()
+    val current: C? get() = available.value
 
     suspend fun acquire(valid: () -> Boolean): C? = gate.withLock {
         currentCoroutineContext().ensureActive()
@@ -28,7 +32,7 @@ internal class BrowserStartup<L, C : Any>(
         val library = withContext(Dispatchers.IO) { load() }
         currentCoroutineContext().ensureActive()
         if (!valid()) return@withLock null
-        create(library).also { current = it }
+        create(library).also { published.value = it }
     }
 }
 

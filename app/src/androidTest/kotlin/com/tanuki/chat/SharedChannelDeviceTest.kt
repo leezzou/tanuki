@@ -100,7 +100,7 @@ class SharedChannelDeviceTest {
         private fun matches(dir: File, expected: Pair<Long, Long>) =
             dir.canonicalFile == dir && Files.isDirectory(dir.toPath(), NOFOLLOW_LINKS) && identity(dir) == expected
 
-        suspend fun reserve(routes: List<ChannelBinding>) = runtime.mutation.withLock {
+        suspend fun reserve(routes: List<ChannelBinding>, testLogin: String? = null) = runtime.mutation.withLock {
             runtime.backends.changes.commit {
                 check(!runtime.hasLiveChild && parent.canonicalFile == parent)
                 if (!parent.isDirectory) {
@@ -115,7 +115,10 @@ class SharedChannelDeviceTest {
                         else -> error("不支持的测试助手")
                     }
                     val config = route.config()
-                    check(!route.account && !route.hosted && !config.has("apiKey") && !config.has("baseUrl"))
+                    if (testLogin != null && route.id == testLogin) {
+                        check(validDeepSeekId(testLogin) && route.account && route.hosted && !route.plan)
+                    } else check(!route.account && !route.hosted)
+                    check(!config.has("apiKey") && !config.has("baseUrl"))
                     val scope = JSONArray(listOf(route.agent.name, provider, "managed",
                         config.getString("profileRevision"), route.model)).toString()
                     val hash = MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
@@ -436,6 +439,87 @@ class SharedChannelDeviceTest {
             device = { _, _ -> null })
     }
 
+    /** 同一独立授权供两个官方 CLI 选择不同模型。第三个窗口经独立渠道保持流式请求。 */
+    private suspend fun exerciseLoginFailure(api: Loopback) {
+        val control = configure(api).first()
+        val forbidden = "F" + UUID.randomUUID()
+        val expired = "X" + UUID.randomUUID()
+        val attempts = AtomicInteger()
+        val fixture = object : DeepSeekApi {
+            override fun initialize(data: JSONObject): JSONObject = error("不应联网")
+            override fun exchange(data: JSONObject): JSONObject = error("不应联网")
+            override fun cancel(data: JSONObject) = Unit
+            override fun logout(token: String) = Unit
+            override fun list(token: String): JSONObject =
+                JSONObject("""{"data":[{"id":"${a.model}"},{"id":"${b.model}"}]}""")
+            override suspend fun stream(token: String, data: ByteArray, started: () -> Unit, output: java.io.OutputStream) {
+                val n = attempts.incrementAndGet()
+                val request = JSONObject(String(data, Charsets.UTF_8))
+                val messages = request.getJSONArray("messages").toString()
+                check(token == "fixture-deepseek" && token !in messages && a.question !in messages && rejected !in messages)
+                check(request.getBoolean("stream") && n in 1..2)
+                check(request.getString("model") == if (n == 1) a.model else b.model)
+                check((forbidden in messages) == (n == 1) && (expired in messages) == (n == 2))
+                throw PlanApiFailure(if (n == 1) 403 else 401)
+            }
+        }
+        val service = PlanBroker(memory, OpenAiPlanApi, deepSeekApi = fixture)
+        val id = service.deepSeek.connect("fixture-deepseek")
+        val routes = withContext(agentStorageIo) {
+            val row = profiles.changeAccess(id, mapOf("visible" to listOf(codex.name, claude.name)))
+            listOf(claude to a.model, codex to b.model).map { (program, model) ->
+                checkNotNull(profiles.launchBinding(program, AgentModelChoice(id, row.getString("revision"), model)))
+            }
+        }
+        homes.reserve(routes + control, testLogin = id)
+        PlanPort.attach(runtime, service)
+        openPool()
+        val independent = connect(control)
+        withContext(agentStorageIo) {
+            for (route in routes) {
+                check(profiles.bindChoice(route.agent, AgentModelChoice(id, route.revision, route.model)) == route)
+            }
+        }
+        val first = connect(routes[0])
+        val second = connect(routes[1])
+        stage("login-403")
+        send(first, forbidden)
+        val refusal = withContext(Dispatchers.Main) {
+            withTimeout(65_000) { pool.changes.first { !first.thread.running } }
+            check(first.thread.live && first.thread.channelIssue.isEmpty() && attempts.get() == 1)
+            check("DeepSeek" in first.thread.error && "403" in first.thread.error)
+            second.verify()
+            first.thread.edit++
+            first.thread.draft = rejected
+            first.thread.error
+        }
+        check(withContext(agentStorageIo) { profiles.get(id).getBoolean("signedIn") })
+        stage("login-401")
+        begin(independent, a)
+        streaming(independent, a)
+        send(second, expired)
+        withContext(Dispatchers.Main) {
+            withTimeout(65_000) {
+                pool.changes.first { !second.thread.running && second.thread.channelIssue.isNotEmpty() &&
+                    first.thread.channelIssue.isNotEmpty() }
+            }
+            check("DeepSeek" in second.thread.error && "401" in second.thread.error)
+            check(first.thread.error == refusal && first.thread.draft == rejected)
+            for (window in listOf(first, second)) {
+                val frame = window.thread.frame()
+                check(window.thread.live && window.thread.channel == window.route)
+                check(frame["agentChannelBlocked"] == true && frame["currentModel"] == "")
+                check("重新登录" in window.thread.channelIssue)
+            }
+            independent.pending(a)
+        }
+        check(withContext(agentStorageIo) { !profiles.get(id).getBoolean("signedIn") })
+        a.release.complete(Unit)
+        completed(independent, a)
+        check(attempts.get() == 2 && calls.get() == 1)
+        stage("login-isolated")
+    }
+
     private suspend fun exercise(api: Loopback) {
         val routes = configure(api)
         homes.reserve(routes)
@@ -652,7 +736,7 @@ class SharedChannelDeviceTest {
         withContext(agentStorageIo) { if (clear) memory.clear() }
     }
 
-    private suspend fun runOffline(reopen: Boolean) = coroutineScope {
+    private suspend fun runOffline(reopen: Boolean, loginFailure: Boolean) = coroutineScope {
         val network = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
         val owner = coroutineContext.job
         val watch = object : ConnectivityManager.NetworkCallback() {
@@ -664,12 +748,20 @@ class SharedChannelDeviceTest {
             check(network.activeNetwork == null)
             isolated(reopen)
             stage("isolated")
-            val scheduled = if (reopen) listOf(a, switched) else turns
+            val scheduled = when {
+                loginFailure -> listOf(a)
+                reopen -> listOf(a, switched)
+                else -> turns
+            }
             val api = Loopback(scheduled)
             val listener = api.serve(this)
             var done = false
             try {
-                if (reopen) exerciseReopen(api) else exercise(api)
+                when {
+                    loginFailure -> exerciseLoginFailure(api)
+                    reopen -> exerciseReopen(api)
+                    else -> exercise(api)
+                }
                 done = true
             } finally {
                 withContext(NonCancellable) {
@@ -680,6 +772,10 @@ class SharedChannelDeviceTest {
                         try {
                             withTimeout(35_000) { closePool() }
                         } finally {
+                            if (loginFailure) {
+                                PlanPort.attach(runtime, app.planAccounts.broker)
+                                ChannelHost.refreshPlans()
+                            }
                             withTimeout(10_000) { homes.clear(done) }
                         }
                     }
@@ -698,12 +794,15 @@ class SharedChannelDeviceTest {
 
     @Test fun codexReopensAndSwitchesWithVerifiedText() = verifyOffline("reopenCodex", reopen = true)
 
-    private fun verifyOffline(flag: String, reopen: Boolean): Unit = runBlocking(Dispatchers.IO) {
+    @Test fun deepSeekUnauthorizedOnlyBlocksSharedLogin() =
+        verifyOffline("sharedLoginFailure", reopen = false, loginFailure = true)
+
+    private fun verifyOffline(flag: String, reopen: Boolean, loginFailure: Boolean = false): Unit = runBlocking(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("douyaFixture") == "clean-base" && args.getString(flag) == "yes")
         try {
             check(instrumentation.targetContext.packageName == "com.tanuki.modern.rewrite.workspacecheck")
-            withTimeout(300_000) { runOffline(reopen) }
+            withTimeout(300_000) { runOffline(reopen, loginFailure) }
         } catch (failure: Throwable) {
             // 异常可能含路径或请求内容。仅报告阶段、行号和类型。
             val line = rejectedAt.get().takeIf { it != 0 } ?: sourceLine(failure)

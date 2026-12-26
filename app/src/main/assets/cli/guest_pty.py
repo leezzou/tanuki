@@ -241,14 +241,19 @@ def frames(buffer):
         raise ValueError
 
 
-def send(**event):
-    # SIGCHLD 可能在大于 PIPE_BUF 的帧写到一半时到达。逐段写完，避免截断 JSON 与尾部字符。
-    view = memoryview((json.dumps(event, ensure_ascii=False) + "\n").encode())
-    while view:
+def packet(**event):
+    return memoryview((json.dumps(event, ensure_ascii=False) + "\n").encode())
+
+
+def send(view):
+    # 管道一次可能只接受 JSON 的前半帧。余下部分必须排在后续数据和退出状态之前。
+    try:
         count = os.write(1, view)
-        if count <= 0:
-            raise EOFError
-        view = view[count:]
+    except BlockingIOError:
+        return view
+    if count <= 0:
+        raise EOFError
+    return view[count:] if count < len(view) else None
 
 
 def launch(fd, slave, program, home, work, argv, bins):
@@ -283,14 +288,21 @@ def stop(pid):
     for sig in (signal.SIGHUP, signal.SIGKILL):
         if os.waitpid(pid, os.WNOHANG)[0]:
             return
+        failure = None
         try:
-            os.killpg(pid, sig)
-        except ProcessLookupError:
-            os.kill(pid, sig)
+            try:
+                os.killpg(pid, sig)
+            except ProcessLookupError:
+                os.kill(pid, sig)
+        except (PermissionError, ProcessLookupError) as error:
+            # 关闭主端触发的 HUP 可能恰好已让子进程退出。只有确实回收到它才能忽略发信号失败。
+            failure = error
         for _ in range(20):
             if os.waitpid(pid, os.WNOHANG)[0]:
                 return
             time.sleep(.01)
+        if failure:
+            raise failure
 
 
 def receive(fd):
@@ -315,12 +327,12 @@ def finish(fd, decode, status):
         left -= len(output)
         text = decode.decode(output)
         if text:
-            send(data=text)
+            yield packet(data=text)
     text = decode.decode(b"", final=True)
     if text:
-        send(data=text)
+        yield packet(data=text)
     code = os.waitstatus_to_exitcode(status)
-    send(ok=code == 0, exit=code if code >= 0 else 128 - code)
+    yield packet(ok=code == 0, exit=code if code >= 0 else 128 - code)
 
 
 def session():
@@ -331,29 +343,51 @@ def session():
     pid = None
     buffer, pending = bytearray(), bytearray()
     decode = codecs.getincrementaldecoder("utf-8")("replace")
-    # 唤醒阻塞中的 select。仅结束亲自启动的主进程，复制到后台作业的描述符不决定终端寿命。
+    # 唤醒阻塞中的 poll。仅结束亲自启动的主进程，复制到后台作业的描述符不决定终端寿命。
     wake, notify = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     previous = signal.set_wakeup_fd(notify, warn_on_full_buffer=False)
     signal.signal(signal.SIGCHLD, lambda *_: None)
     eof = False
     bins = None
+    output = tail = None
+    blocking = os.get_blocking(1)
     try:
         os.set_blocking(fd, False)
+        os.set_blocking(1, False)
         while not stopping:
-            readable, writable, _ = select.select(
-                [wake] + ([0] if len(pending) < 131072 else []) + ([fd] if pid and not eof else []),
-                [fd] if pending and not eof else [], [])
-            if wake in readable:
+            # 最多持有一帧未发完的输出。显示端慢时停读 PTY，仍处理按键、尺寸和退出信号。
+            if tail is not None and output is None:
+                output = next(tail, None)
+                if output is None:
+                    return
+            poll = select.poll()
+            poll.register(wake, select.POLLIN)
+            # 双向管道都满或正在退出时仍监听宿主断开。部分系统单独的 HUP 不唤醒
+            # 已经阻塞的 poll，只在停读输入时定时复核，正常空闲终端无需定时唤醒。
+            accept = tail is None and len(pending) < 131072
+            poll.register(0, select.POLLIN if accept else select.POLLHUP)
+            if output is not None:
+                poll.register(1, select.POLLOUT)
+            if pid and not eof:
+                events = (select.POLLIN if output is None else 0) | (select.POLLOUT if pending else 0)
+                if events:
+                    poll.register(fd, events)
+            ready = dict(poll.poll(None if accept else 250))
+            if wake in ready:
                 os.read(wake, 4096)
                 if stopping:
                     break
-                if pid:
-                    done, status = os.waitpid(pid, os.WNOHANG)
-                    if done:
-                        pid = None
-                        finish(fd, decode, status)
-                        return
-            if 0 in readable:
+            if pid and (wake in ready or eof):
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    # 先回收直属进程，再按原顺序发完半帧、尾部和退出状态。此时仍可随宿主停止。
+                    pid = None
+                    pending.clear()
+                    tail = finish(fd, decode, status)
+                    continue
+            if 0 in ready:
+                if not ready[0] & select.POLLIN:
+                    raise EOFError
                 for req in frames(buffer):
                     kind = req["type"]
                     if kind == "open" and not pid:
@@ -361,7 +395,7 @@ def session():
                         if program == "SHELL":
                             bins = shell_bins(home)
                             if bins:
-                                send(data="豆芽安装的 CLI 与聊天分开登录，本机终端间共用。\r\n")
+                                output = send(packet(data="豆芽安装的 CLI 与聊天分开登录，本机终端间共用。\r\n"))
                         pid = launch(fd, slave, program, home, work, argv, bins)
                         os.close(slave)
                         slave = None
@@ -371,27 +405,27 @@ def session():
                         pending.extend(req["data"].encode())
                     else:
                         raise ValueError
-            if fd in writable:
+            # 新到的输入在本轮就尝试非阻塞写，不让同时到达的输出再抢先一轮。
+            closed = ready.get(fd, 0) & (select.POLLHUP | select.POLLERR)
+            if closed:
+                pending.clear()
+            elif pending and not eof and (0 in ready or ready.get(fd, 0) & select.POLLOUT):
                 try:
                     del pending[:os.write(fd, pending)]
                 except BlockingIOError:
                     pass
-            if fd in readable:
-                output = receive(fd)
-                if output is None:
+            if 1 in ready:
+                output = send(output)
+            if output is None and (closed or ready.get(fd, 0) & select.POLLIN):
+                block = receive(fd)
+                if block is None:
                     continue
-                if not output:
+                if not block:
                     eof = True
                 else:
-                    text = decode.decode(output)
+                    text = decode.decode(block)
                     if text:
-                        send(data=text)
-            if eof and pid:
-                done, status = os.waitpid(pid, os.WNOHANG)
-                if done:
-                    pid = None
-                    finish(fd, decode, status)
-                    return
+                        output = send(packet(data=text))
     finally:
         signal.set_wakeup_fd(previous)
         os.close(wake)
@@ -404,6 +438,7 @@ def session():
                 stop(pid)
         finally:
             release_bins(bins)
+            os.set_blocking(1, blocking)
 
 
 stopping = False

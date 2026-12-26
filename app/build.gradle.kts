@@ -15,8 +15,8 @@ android {
         minSdk = 26
         // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 55
-        versionName = requestedVersion ?: "0.1.50"
+        versionCode = configuredCode ?: 56
+        versionName = requestedVersion ?: "0.1.51"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

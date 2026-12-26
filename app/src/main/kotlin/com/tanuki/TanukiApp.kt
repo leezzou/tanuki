@@ -2,10 +2,13 @@ package com.tanuki
 
 import android.app.Application
 import com.tanuki.browser.AgentBrowserController
+import com.tanuki.browser.BrowserIntegration
 import com.tanuki.browser.BrowserLibrary
 import com.tanuki.browser.BrowserStartup
 import com.tanuki.power.DeviceConditionMonitor
 import com.tanuki.runtime.RuntimeManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -43,6 +46,17 @@ class TanukiApp : Application() {
         closed = { it.state.value.closed },
     )
     val browserController get() = browserStartup.current
+    internal val availableBrowser get() = browserStartup.available
+
+    /** 普通本机会话在挂载工具前等待发布。恢复过主目录时再次核对 Skill，不依赖前台窗口。 */
+    internal suspend fun publishSessionBrowser(current: () -> Boolean) {
+        val controller = withContext(Dispatchers.Main.immediate) { acquireBrowser(current) } ?: return
+        withContext(Dispatchers.IO) {
+            if (current() && browserController === controller && !controller.state.value.closed) {
+                BrowserIntegration.publish(this@TanukiApp, runtime.paths, controller.connection)
+            }
+        }
+    }
 
     suspend fun acquireBrowser(valid: () -> Boolean): AgentBrowserController? {
         check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
@@ -76,7 +90,7 @@ class TanukiApp : Application() {
         android.webkit.WebView.enableSlowWholeDocumentDraw()
         cacheDir.listFiles()?.filter { it.isFile && it.name.startsWith("tanuki-blob-") }?.forEach { it.delete() }
         // 恢复可能递归清理中断组件；后台持独占锁完成，首帧不等待磁盘树遍历。
-        runtime = RuntimeManager(this, backgroundRecovery = true)
+        runtime = RuntimeManager(this, backgroundRecovery = true, prepareSessionTools = ::publishSessionBrowser)
         com.tanuki.chat.PlanPort.attach(runtime,planAccounts.broker)
         // 先绑定恢复回调再开始采样：进程重启后若设备已恢复，会立即补跑被延后的后台检查。
         deviceConditions.onBackgroundWorkResumed = { checks ->

@@ -75,6 +75,12 @@ void main() {
               'openai': ['CLAUDE', 'CODEX'],
             },
           };
+        if (method == 'hubSavedModels') {
+          final row = rows.singleWhere((r) => r['id'] == args['profileId']);
+          expect(args['program'], cli ? 'CODEX' : 'DSH');
+          expect(args['revision'], row['revision']);
+          return row['models'];
+        }
         if (rejectSend && method == 'send') {
           chat.apply({'modelIssue': '渠道已暂停，请切换模型', 'modelBlocked': true});
           throw PlatformException(code: 'channel_unavailable', message: '重复提示');
@@ -470,6 +476,60 @@ void main() {
     expect(find.text('当前渠道  下次使用'), findsNothing);
     expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
   });
+  for (final useCli in [true, false]) {
+    testWidgets('全部模型按当前会话和渠道打勾，未选择的同名渠道不打勾，CLI $useCli', (t) async {
+      await mount(t, cli: useCli, emptyCatalog: true);
+      final models = List.generate(8, (i) => 'test/model-$i');
+      rows = [
+        for (final id in ['a', 'b'])
+          {
+            'id': id,
+            'revision': 'rev-$id',
+            'provider': 'openai',
+            'hasKey': true,
+            'shared': true,
+            'name': '测试渠道$id',
+            'model': models.first,
+            'models': models,
+            'visible': ['DSH', 'CODEX'],
+          },
+      ];
+      chat.apply({
+        'currentModel': models.last,
+        if (useCli) 'currentChannelId': 'a' else 'currentProvider': 'douya-a',
+      });
+      await t.pumpAndSettle();
+      await tap(t, models.last);
+      for (final id in ['a', 'b']) {
+        final open = find.byTooltip('获取测试渠道${id}的更多模型');
+        await t.ensureVisible(open);
+        await t.pumpAndSettle();
+        await t.tap(open);
+        await t.pumpAndSettle();
+        final panel = find.byType(BottomSheet).last;
+        final search = find.descendant(
+          of: panel,
+          matching: find.byType(TextField),
+        );
+        for (final model in [models.first, models.last]) {
+          await t.enterText(search, model);
+          await t.pumpAndSettle();
+          final tile = find.descendant(
+            of: panel,
+            matching: find.widgetWithText(ListTile, model),
+          );
+          expect(
+            t.widget<ListTile>(tile).selected,
+            id == 'a' && model == models.last,
+          );
+        }
+        await t.binding.handlePopRoute();
+        await t.pumpAndSettle();
+      }
+      expect(writes, isEmpty);
+    });
+  }
+
   testWidgets('无来源时同名模型不冒充已选择', (tester) async {
     await mount(tester);
     chat.apply({'currentModel': 'local/fast', 'currentProvider': ''});
@@ -617,6 +677,7 @@ void main() {
       'revision': 'current-r',
       'provider': 'deepseek-login',
       'name': '合成账号',
+      'signedIn': true,
       'canGrantAntigravity': true,
       'antigravity': false,
       'visible': ['DSH', 'CODEX', 'CLAUDE', 'ANTIGRAVITY'],

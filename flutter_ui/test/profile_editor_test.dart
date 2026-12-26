@@ -25,6 +25,7 @@ void main() {
     WidgetTester tester, {
     bool offline = false,
     Object? Function(String, Wire)? catalog,
+    Wire? profile,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(350, 690);
@@ -36,7 +37,8 @@ void main() {
         if (method == 'hubSave') saved = args['profile'] as Map;
         if (method == 'hubProfiles')
           return {
-            'profiles': [],
+            'profiles': [?profile],
+            if (profile != null) 'accessClients': ['CODEX', 'QWEN'],
             'compatible': {
               'openai': ['QWEN', 'CODEX'],
               'magpie': ['QWEN', 'CODEX'],
@@ -56,9 +58,140 @@ void main() {
     );
     chat.apply({'id': 's', 'online': true});
     await tester.pumpWidget(DouyaApp(chat: chat));
+    if (profile != null) {
+      showAccounts(tester.element(find.byType(Scaffold).first), chat);
+      await tester.pumpAndSettle();
+      await tap(tester, find.byTooltip('渠道操作'));
+      await tap(tester, find.text('编辑渠道'));
+      return;
+    }
     await tap(tester, find.text('登录 / API Key'));
     await tap(tester, find.text('填写 API Key'));
   }
+
+  final eight = List.generate(8, (i) => 'demo/model-$i');
+  Future<void> selectEight(WidgetTester tester) async {
+    await open(tester, catalog: (_, _) => eight);
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tap(tester, find.text('获取模型'));
+    await tap(tester, find.text('全选'));
+    await tap(tester, find.text('确定（8）'));
+    expect(find.text('管理全部'), findsOneWidget);
+  }
+
+  Future<void> search(WidgetTester tester, String query) async {
+    await tester.enterText(
+      find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.hintText == '搜索模型',
+      ),
+      query,
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('管理全部可搜索并将第八个模型设为默认，保留所有模型和助手范围', (tester) async {
+    await selectEight(tester);
+    await tap(tester, find.widgetWithText(FilterChip, 'Codex'));
+    await tap(tester, find.text('按助手限制模型'));
+    await tap(tester, find.text('全部模型').first);
+    expect(find.byTooltip('将 demo/model-1 设为默认'), findsNothing);
+    await tap(tester, find.text('取消全选'));
+    await tap(tester, find.text(eight.first));
+    await tap(tester, find.text('确定（1）'));
+    await tap(tester, find.text('保存').last);
+    await tap(tester, find.text('管理全部'));
+    await search(tester, 'model-7');
+    await tap(tester, find.byTooltip('将 demo/model-7 设为默认'));
+    expect(find.byTooltip('当前默认模型 demo/model-7'), findsOneWidget);
+    await tap(tester, find.text('确定（8）'));
+    await tap(tester, find.text('保存'));
+    expect(saved['model'], eight.last);
+    expect(saved['models'], [eight.last, ...eight.take(7)]);
+    expect(saved['visible'], ['CODEX']);
+    expect(saved['agents'], isEmpty);
+    expect(saved['modelAccess'], {
+      'CODEX': [eight.first],
+    });
+  });
+
+  testWidgets('管理全部切换默认并取消勾选后返回，不修改表单', (tester) async {
+    await selectEight(tester);
+    await tap(tester, find.text('管理全部'));
+    await search(tester, 'model-7');
+    await tap(tester, find.byTooltip('将 demo/model-7 设为默认'));
+    await search(tester, 'model-0');
+    await tap(tester, find.text(eight.first).last);
+    expect(find.text('确定（7）'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('保存'));
+    expect(saved['model'], eight.first);
+    expect(saved['models'], eight);
+  });
+
+  testWidgets('手填模型 ID 与已有模型相同时仅切换默认，不丢弃旧默认或保存输入片段', (tester) async {
+    await open(
+      tester,
+      profile: {
+        'id': 'demo',
+        'name': '测试渠道',
+        'provider': 'openai',
+        'hasKey': true,
+        'revision': 'v1',
+        'baseUrl': '',
+        'model': eight.first,
+        'models': eight,
+        'agents': ['CODEX'],
+        'visible': ['CODEX'],
+        'modelAccess': {
+          'CODEX': [eight.first],
+        },
+      },
+    );
+    await tester.enterText(input('模型 ID'), 'demo/model-');
+    await tester.pumpAndSettle();
+    await tester.enterText(input('模型 ID'), ' demo/model-7 ');
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('保存'));
+    expect(saved['revision'], 'v1');
+    expect(saved['agents'], ['CODEX']);
+    expect(saved.containsKey('visible'), isFalse);
+    expect(saved.containsKey('modelAccess'), isFalse);
+    expect(saved['model'], eight.last);
+    expect(saved['models'], [eight.last, ...eight.take(7)]);
+  });
+
+  testWidgets('获取模型时可直接设置默认，取消勾选默认时仅移除该模型', (tester) async {
+    await open(tester, catalog: (_, _) => eight);
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tap(tester, find.text('获取模型'));
+    await tap(tester, find.text('全选'));
+    await search(tester, 'model-7');
+    await tap(tester, find.byTooltip('将 demo/model-7 设为默认'));
+    await tap(tester, find.text('确定（8）'));
+    expect(
+      tester.widget<TextField>(input('模型 ID')).controller!.text,
+      eight.last,
+    );
+    await tap(tester, find.text('管理全部'));
+    await tap(tester, find.text(eight.last).last);
+    expect(find.byTooltip('当前默认模型 demo/model-0'), findsOneWidget);
+    await tap(tester, find.text('确定（7）'));
+    await tap(tester, find.text('保存'));
+    expect(saved['model'], eight.first);
+    expect(saved['models'], eight.take(7).toList());
+  });
+
+  testWidgets('手填新的模型 ID 仍可改名，不保留输入途中与其他模型相同的前缀', (tester) async {
+    await selectEight(tester);
+    await tester.enterText(input('模型 ID'), eight.last);
+    await tester.pumpAndSettle();
+    await tester.enterText(input('模型 ID'), 'demo/model-70');
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('保存'));
+    expect(saved['model'], 'demo/model-70');
+    expect(saved['models'], ['demo/model-70', ...eight.skip(1)]);
+  });
 
   testWidgets('部分目录默认保留原选择，取消后可再次确认并追加手填模型', (tester) async {
     await open(

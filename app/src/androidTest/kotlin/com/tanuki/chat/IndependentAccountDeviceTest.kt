@@ -83,7 +83,7 @@ class IndependentAccountDeviceTest {
             require(failure == null && !tools && !extensions && args.getString("browserTurn") == null)
         }
         if (failure != null) {
-            require(program == AgentProgram.CLAUDE && failure in setOf("402", "403", "422", "timeout", "503", "local"))
+            require(program == AgentProgram.CLAUDE && failure in setOf("401", "402", "403", "422", "timeout", "503", "local", "pregrant"))
         }
         if (failure != null || flow != null) {
             check(runtime.localAgentCount == 0 && runtime.terminals.list().isEmpty() && !runtime.hasActiveOperation)
@@ -146,9 +146,17 @@ class IndependentAccountDeviceTest {
                     lateinit var cli: CliSession
                     cli = CliSession(program, pipe, false, {
                         stage("authorization")
+                        val attempt = grants.incrementAndGet()
+                        if (attempt == 2 && failure == "pregrant") {
+                            // 导航工具已经回传，签发第二张票据前撤销此助手的可见范围。
+                            withContext(agentStorageIo) {
+                                profiles.changeAccess(id, mapOf("visible" to emptyList<String>()))
+                                check(link.issue(profiles).isNotEmpty())
+                            }
+                        }
                         link.authorize(profiles).also {
                             // 第二轮以不存在的合成票据模拟本机授权过期，不连接真实账号。
-                            if (grants.incrementAndGet() == 2 && failure == "local") {
+                            if (attempt == 2 && failure == "local") {
                                 check(it.optBoolean("statusOrigin"))
                                 it.put("ticket",java.util.UUID.randomUUID().toString())
                             }
@@ -209,13 +217,14 @@ class IndependentAccountDeviceTest {
                             stage("verified-claude-$flow")
                             return@use
                         }
-                        if (failure == "local") {
+                        if (failure == "local" || failure == "pregrant") {
                             check(!completed && !api.injected && api.calls.get() == 1 && grants.get() == 2)
                             checkNotNull(scenario).verifyOpenedOnce()
-                            check(failureReason == "modelIncomplete" && output.isEmpty())
+                            check(failureReason == (if (failure == "local") "modelIncomplete" else "channel") && output.isEmpty())
                             check("浏览器" in failureMessage && "本机" in failureMessage && "未完成" in failureMessage)
-                            check("403" !in failureMessage && "DeepSeek" !in failureMessage && "登录" !in failureMessage)
-                            stage("verified-model-local")
+                            check(listOf("401","403","DeepSeek","登录").none { it in failureMessage })
+                            check(withContext(agentStorageIo) { profiles.get(id).getBoolean("signedIn") })
+                            stage("verified-model-$failure")
                             return@use
                         }
                         if (failure != null) {
@@ -228,6 +237,7 @@ class IndependentAccountDeviceTest {
                             check("DeepSeek" in failureMessage && "浏览器" in failureMessage)
                             check(Regex("(?<![0-9])$status(?![0-9])").containsMatchIn(failureMessage))
                             check("登录、模型或网络" !in failureMessage && "Channel unavailable" !in failureMessage)
+                            check(withContext(agentStorageIo) { profiles.get(id).getBoolean("signedIn") } == (status != "401"))
                             stage("verified-model-$status")
                             return@use
                         }

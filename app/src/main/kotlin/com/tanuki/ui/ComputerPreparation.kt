@@ -1,12 +1,17 @@
 package com.tanuki.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.tanuki.BuildConfig
+import com.tanuki.update.AppUpdatePolicy
 
 private enum class ComputerPlatform(val label: String) {
     MAC("Mac"), WINDOWS("Windows"), LINUX("Linux"), DESKTOP("DSH Go 电脑版")
@@ -74,13 +79,41 @@ internal fun ComputerPreparation(
                 Button(onClick = onAddress, modifier = Modifier.fillMaxWidth()) {
                     Text("去填写地址")
                 }
-                if (fromScanner && onScan != null) {
-                    Text("想扫码填地址？电脑已有 Node.js 和豆芽同版发布页的 douya-ssh.mjs 时，在脚本目录运行",
-                        style = MaterialTheme.typography.bodyMedium)
-                    SelectionContainer { Text("node douya-ssh.mjs", fontFamily = FontFamily.Monospace) }
-                    OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) { Text("去扫码") }
-                }
+                if (onScan != null) ComputerQrHelp(fromScanner, onScan)
             }
         }
     }
+}
+
+/** 只复制当前发布版本的公开脚本链接，不访问剪贴板内容，也不包含连接草稿。 */
+@Composable
+private fun ComputerQrHelp(fromScanner: Boolean, onScan: () -> Unit) {
+    var expanded by remember { mutableStateOf(fromScanner) }
+    TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
+        Text(if (expanded) "收起二维码说明" else "用电脑生成二维码")
+    }
+    if (!expanded) return
+    val context = LocalContext.current
+    val link = "https://github.com/${AppUpdatePolicy.REPOSITORY}/releases/download/v${BuildConfig.VERSION_NAME}/douya-ssh.mjs"
+    var copyStatus by remember { mutableStateOf<String?>(null) }
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("电脑开启 SSH 并安装 Node.js 后，下载这个脚本。", style = MaterialTheme.typography.bodyMedium)
+            SelectionContainer { Text(link, style = MaterialTheme.typography.bodySmall) }
+            TextButton(onClick = {
+                copyStatus = try {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("douya-ssh.mjs", link))
+                    "已复制下载链接"
+                } catch (_: RuntimeException) {
+                    "请长按上方链接复制"
+                }
+            }) { Text(copyStatus ?: "复制下载链接") }
+            Text("在电脑的下载目录运行", style = MaterialTheme.typography.bodyMedium)
+            SelectionContainer { Text("node douya-ssh.mjs", fontFamily = FontFamily.Monospace) }
+            Text("扫码只填写地址和用户名，连接前仍需核对指纹。", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) { Text("去扫码") }
 }

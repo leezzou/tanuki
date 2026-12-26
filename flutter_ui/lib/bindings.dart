@@ -93,10 +93,10 @@ class _AgentBindings extends StatelessWidget {
     this.reload,
     this.add,
     this.chooseDsh,
-    this.openChannels,
+    this.openView,
   );
   final Future<void> Function() chooseDsh;
-  final VoidCallback openChannels;
+  final ValueChanged<_AccountView> openView;
   final ChatModel chat;
   final Wire data;
   final Future<void> Function() reload;
@@ -119,12 +119,29 @@ class _AgentBindings extends StatelessWidget {
     final options = _options(id).map((row) {
       return <String, dynamic>{...row, 'model': _choiceFor(row, id)};
     }).toList();
+    // 先在用户自己的账号页处理可见范围与空目录。助手列表只提示入口，不能显示未授权渠道的内容。
+    final compatible = data['compatible'] as Map?;
+    final offered = options.map((row) => row['id']).toSet();
+    final pending = records(data['profiles']).where((row) {
+      final allowed = compatible?[row['provider']];
+      return (allowed is! List || allowed.contains(id)) &&
+          (id == 'CUSTOM' || row['localCustom'] != true) &&
+          !offered.contains(row['id']);
+    }).toList();
+    bool needsAccount(Wire row) =>
+        (_isDeepSeek(row) || _isPlan(row)) &&
+        row['enabled'] != false &&
+        (row['signedIn'] != true ||
+            row['available'] == false ||
+            _channelModels(row).isEmpty);
+    final checkAccount = pending.any(needsAccount);
+    final checkAccess = pending.any((row) => !needsAccount(row));
     final source = chat.id;
     final scope = chat.text('agentScope');
     bool currentHost() =>
         context.mounted &&
         chat.id == source &&
-        !chat.has('remote') &&
+        !_computerSession(chat) &&
         scope == chat.text('agentScope');
     final pick = await showModalBottomSheet<(String, String?)>(
       context: context,
@@ -171,6 +188,23 @@ class _AgentBindings extends StatelessWidget {
                   onTap: () =>
                       Navigator.pop(ctx, (current['id'] as String, 'default')),
                 ),
+              if (id != 'ANTIGRAVITY' && checkAccess)
+                ListTile(
+                  leading: const Icon(Icons.tune_rounded),
+                  title: const Text('设置可用模型'),
+                  subtitle: Text('点一个渠道，检查开关和 $name 的可见范围'),
+                  onTap: () => Navigator.pop(ctx, ('access', null)),
+                ),
+              if (id != 'ANTIGRAVITY' &&
+                  (checkAccount || (options.isEmpty && pending.isEmpty)))
+                ListTile(
+                  leading: const Icon(Icons.account_circle_outlined),
+                  title: Text(checkAccount ? '检查账号与模型' : '登录模型账号'),
+                  subtitle: Text(
+                    checkAccount ? '查看登录状态或刷新模型' : '使用 DeepSeek 或 ChatGPT 账号',
+                  ),
+                  onTap: () => Navigator.pop(ctx, ('accounts', null)),
+                ),
               if (id == 'ANTIGRAVITY') ...[
                 ListTile(
                   leading: const Icon(Icons.visibility_outlined),
@@ -211,8 +245,10 @@ class _AgentBindings extends StatelessWidget {
       ),
     );
     if (pick == null || !currentHost()) return;
-    if (pick.$1 == 'access') {
-      openChannels();
+    if (pick.$1 == 'access' || pick.$1 == 'accounts') {
+      openView(
+        pick.$1 == 'access' ? _AccountView.channels : _AccountView.signIn,
+      );
       return;
     }
     if (pick.$1 == 'inspect') {

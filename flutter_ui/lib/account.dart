@@ -386,6 +386,38 @@ class _AccountsState extends State<_Accounts> {
     }
   }
 
+  Future<void> _openChannel(Wire row) async {
+    if (working || _changed || _computerSession(chat)) return;
+    final deepSeek = _isDeepSeek(row);
+    if (deepSeek || _isPlan(row)) {
+      if (row['signedIn'] != true) return _change('plan', row);
+      if (row['enabled'] != false && row['available'] == false) {
+        // 渠道行上的刷新只查询点选的账号，不触发新授权，也不替用户改变可见范围。
+        if (_pendingPlan(deepSeek ? _deepSeekState : _planState)) return;
+        setState(() => working = true);
+        try {
+          final result = await chat.query(
+            deepSeek ? 'hubDeepSeekRefresh' : 'hubPlanRefresh',
+            {'profileId': row['id']},
+          );
+          if (!mounted || _changed) return;
+          if (result is! Map) throw PlatformException(code: 'account_refresh');
+          await _load();
+        } on PlatformException {
+          if (mounted && !_changed) {
+            chat.message('暂时无法获取模型，点击该账号重试');
+            await _load();
+          }
+        } finally {
+          if (mounted) setState(() => working = false);
+        }
+        return;
+      }
+      if (clients.isEmpty) return _change('plan', row);
+    }
+    return clients.isEmpty ? _edit(row) : _access(row);
+  }
+
   Future<void> _change(String method, Wire row) async {
     if (method == 'plan') {
       setState(() => _view = _AccountView.signIn);
@@ -636,7 +668,7 @@ class _AccountsState extends State<_Accounts> {
                         _load,
                         (agent) => _edit(null, agent),
                         () => _chooseModel(forDsh: true),
-                        () => setState(() => _view = _AccountView.channels),
+                        (target) => setState(() => _view = target),
                       )
                     else if (view == _AccountView.channels && rows.isEmpty)
                       _HubGroup('', [
@@ -655,17 +687,13 @@ class _AccountsState extends State<_Accounts> {
                                 ? Icons.account_circle_outlined
                                 : Icons.key_outlined,
                             row['name'] as String,
-                            working
-                                ? null
-                                : () => clients.isEmpty
-                                      ? _edit(row)
-                                      : _access(row),
+                            working ? null : () => _openChannel(row),
                             detail: [
                               if (row['awaitingDsh'] == true) '待同步 DSH',
-                              if (row['available'] == false)
-                                row['issue'] as String? ?? '暂不可用'
-                              else if (row['enabled'] == false)
+                              if (row['enabled'] == false)
                                 '已暂停'
+                              else if (row['available'] == false)
+                                row['issue'] as String? ?? '暂不可用'
                               else if (clients.isNotEmpty) ...[
                                 '${_channelModels(row).length} 个模型',
                                 if (!remote &&
@@ -874,28 +902,35 @@ class _ProfileEditorState extends State<_ProfileEditor>
   late final name = TextEditingController(
     text: widget.profile?['name'] as String?,
   );
-  late final model = TextEditingController(
-    text: widget.profile?['model'] as String?,
-  );
+  late String _listedDefault = widget.profile?['model'] as String? ?? '';
+  late final model = TextEditingController(text: _listedDefault);
   late final extras = <String>{
     if (widget.profile != null) ..._channelModels(widget.profile!),
-  }..remove(widget.profile?['model']);
-  Iterable<String> get selectedModels => <String>{
-    if (model.text.trim().isNotEmpty) model.text.trim(),
-    ...extras,
-  };
+  }..remove(_listedDefault);
+  Set<String> get selectedModels {
+    final id = model.text.trim();
+    // 输入已有 ID 只切换默认模型。输入新 ID 则替换原默认，不记录输入过程中的片段。
+    return {
+      if (id.isNotEmpty) id,
+      if (extras.contains(id) && _listedDefault.isNotEmpty) _listedDefault,
+      ...extras,
+    };
+  }
+
   void _clearList() {
     // 更换服务时旧模型限制失效。要求重新选择助手，不能把限量授权扩大为全部模型。
     if (_creating && _limits.isNotEmpty) assigned.removeAll(_limits.keys);
     _limits.clear();
     extras.clear();
+    _listedDefault = '';
     model.clear();
   }
 
   void _useList(List<String> ids) {
     if (ids.isEmpty) return;
     setState(() {
-      model.text = ids.first;
+      _listedDefault = ids.first;
+      model.text = _listedDefault;
       extras
         ..clear()
         ..addAll(ids.skip(1));
@@ -1154,6 +1189,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
           catalog: catalog.models,
           complete: catalog.complete,
           initial: selectedModels,
+          chooseDefault: true,
         );
         if (mounted && !_changed && result != null) _useList(result);
       } else {
@@ -1598,9 +1634,10 @@ class _ProfileEditorState extends State<_ProfileEditor>
                 onPressed: () async {
                   final result = await _pickModels(
                     context,
-                    title: '已选模型',
+                    title: '点星标设为默认',
                     catalog: selectedModels.toList(),
                     initial: selectedModels,
+                    chooseDefault: true,
                   );
                   if (mounted && result != null) _useList(result);
                 },
@@ -2127,7 +2164,9 @@ class _ModelPickerState extends State<_ModelPicker> {
               (channels['managedAntigravity'] != true ||
                   row['antigravity'] != true))
             continue;
-          if (!_isDeepSeek(row) ||
+          // 已有会话会通过 hubPlanCatalog 获取方案模型。空会话没有目标助手，按账号独立刷新。
+          final deepSeek = _isDeepSeek(row);
+          if (!(deepSeek || (independent && _isPlan(row))) ||
               row['enabled'] == false ||
               row['signedIn'] != true ||
               selected != null && selected != row['id'])
@@ -2139,16 +2178,19 @@ class _ModelPickerState extends State<_ModelPicker> {
                   : !visible.contains(program)))
             continue;
           try {
-            final result = await chat.query('hubDeepSeekRefresh', {
-              'profileId': row['id'],
-            });
+            final result = await chat.query(
+              deepSeek ? 'hubDeepSeekRefresh' : 'hubPlanRefresh',
+              {'profileId': row['id']},
+            );
             if (result is Map &&
                 result['issue'] is String &&
                 result['issue'] != '') {
               accountIssue ??= result['issue'] as String;
             }
           } on PlatformException {
-            accountIssue ??= 'DeepSeek 模型获取失败，请稍后刷新';
+            accountIssue ??= deepSeek
+                ? 'DeepSeek 模型获取失败，请稍后刷新'
+                : 'ChatGPT 模型获取失败，请稍后刷新';
           }
           if (!active()) return;
           changed = true;
@@ -2285,6 +2327,18 @@ class _ModelPickerState extends State<_ModelPicker> {
         .contains(program);
   }
 
+  // 主列表和全部模型都按当前会话的实际来源打勾，不能用渠道默认值或同名模型推断。
+  bool _currentChannel(Wire row) {
+    if (independent) return false;
+    final source = chat.text(cli ? 'currentChannelId' : 'currentProvider');
+    final channel = cli
+        ? row['id']
+        : row['id'] == null
+        ? row['provider']
+        : _channelRoute(row);
+    return source.isNotEmpty && source == channel;
+  }
+
   Future<void> _more(Wire row) async {
     if (working || _changed) return;
     final source = chat.id;
@@ -2298,7 +2352,13 @@ class _ModelPickerState extends State<_ModelPicker> {
         scope == chat.text('agentScope') &&
         !remote;
     if (independent) {
-      final id = await _selectSavedModel(context, _modelsFor(row), row, '选择模型');
+      final id = await _selectSavedModel(
+        context,
+        _modelsFor(row),
+        row,
+        '选择模型',
+        selectedModel: '',
+      );
       if (id != null && current() && independent) {
         await _assign({...row, 'model': id});
       }
@@ -2332,6 +2392,7 @@ class _ModelPickerState extends State<_ModelPicker> {
       row,
       cli ? chat.text('agent') : 'DSH',
       complete: result.complete,
+      selectedModel: _currentChannel(row) ? chat.text('currentModel') : '',
     );
     if (selected == null || !current()) return;
     await _choose({...row, 'model': selected}, saved: true, model: selected);
@@ -2694,15 +2755,8 @@ class _ModelPickerState extends State<_ModelPicker> {
           (cli ? chat.has('loading') || remote : chat.has('running'));
       final visible = hostModels.where(matches);
       final provider = chat.text('currentProvider');
-      final binding = chat.text('currentChannelId');
-      // 当前会话的渠道与下次新对话的默认项是独立的。来源不明时不按同名模型猜测。
-      bool selected(Wire row) {
-        if (current.isEmpty || row['model'] != current) return false;
-        if (cli) return binding.isNotEmpty && binding == row['id'];
-        if (provider.isEmpty) return false;
-        return provider ==
-            (row['id'] == null ? row['provider'] : _channelRoute(row));
-      }
+      bool selected(Wire row) =>
+          current.isNotEmpty && current == row['model'] && _currentChannel(row);
 
       final actual = localModels.values.where(selected).firstOrNull;
       final host = hostModels.where(selected).firstOrNull;
@@ -3079,6 +3133,7 @@ Future<String?> _selectSavedModel(
   Wire row,
   String agent, {
   bool complete = true,
+  String? selectedModel,
 }) {
   String filter = '';
   final searchable = models.length > 6;
@@ -3163,7 +3218,8 @@ Future<String?> _selectSavedModel(
                             );
                           final id = matches[i];
                           final name = _channelLabel(row, id);
-                          final selected = id == row['model'];
+                          final selected =
+                              id == (selectedModel ?? row['model']);
                           return Pressable(
                             child: ListTile(
                               contentPadding: const EdgeInsets.symmetric(

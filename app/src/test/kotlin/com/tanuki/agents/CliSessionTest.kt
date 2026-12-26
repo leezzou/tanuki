@@ -178,7 +178,7 @@ class CliSessionTest {
                 h.client.receive()
                 h.send("""{"type":"ready"}""")
                 h.events.receive()
-                for (code in listOf(403, 998, 997, 402, 422, 504, 429, 999)) {
+                for (code in listOf(403, 998, 997, 401, 402, 422, 504, 429, 999)) {
                     h.cli.prompt("合成回归")
                     h.client.receive()
                     h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
@@ -197,6 +197,7 @@ class CliSessionTest {
                     assertEquals(opened, "浏览器" in message)
                     assertEquals(code < 997, "DeepSeek" in message && code.toString() in message)
                     assertEquals(if (code >= 997) "" else "modelRequest", event["reason"])
+                    assertEquals(code == 401, event["checkDeepSeekLogin"] == true)
                     if (code in 997..998) {
                         assertTrue("回复" in message && "重复" in message)
                         assertTrue(listOf("登录", "网络", "403", "DeepSeek").none { it in message })
@@ -204,6 +205,75 @@ class CliSessionTest {
                     assertTrue(h.events.tryReceive().isFailure)
                 }
             } finally { h.cli.close(); worker.cancelAndJoin() }
+        }
+    }
+
+    @Test fun deniedSecondGrantKeepsOnlyAnAcceptedNavigation() = runBlocking {
+        withTimeout(5_000) {
+            for (accepted in listOf(true, false)) {
+                val browser = object : DeviceTools {
+                    override fun names() = setOf("browser_action")
+                    override suspend fun invoke(name: String, method: String, params: JSONObject, active: () -> Boolean) =
+                        JSONObject().put("ok", accepted && active())
+                }
+                var grants = 0
+                val h = Harness(false, AgentProgram.CLAUDE, browser) {
+                    check(++grants == 1) { "private" }
+                    JSONObject().put("provider","deepseek-login")
+                }
+                val worker = launch(Dispatchers.IO) { h.cli.run(JSONObject().put("managed",true)) }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("合成导航")
+                    h.client.receive()
+                    h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000001","pendingModel":true}""")
+                    assertFalse(h.client.receive().isNull("route"))
+                    h.send("""{"type":"modelStarted"}""")
+                    assertEquals("authorized", h.events.receive()["type"])
+                    h.send("""{"type":"device","request":"11111111-1111-1111-1111-111111111111","tool":"browser_action","method":"new_tab","params":{"url":"https://example.invalid"}}""")
+                    assertTrue(h.client.receive().getBoolean("last"))
+                    h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000002"}""")
+                    assertTrue(h.client.receive().isNull("route"))
+                    h.send("""{"type":"error","reason":"channel","status":401,"message":"private"}""")
+                    val denied = h.events.receive()
+                    val message = denied["message"].toString()
+                    assertEquals("channel", denied["reason"])
+                    assertFalse("checkDeepSeekLogin" in denied)
+                    assertEquals(accepted, "浏览器已接收" in message)
+                    if (accepted) assertTrue("本机" in message && "未完成" in message)
+                    assertTrue("渠道" in message)
+                    assertTrue(listOf("401", "403", "登录", "DeepSeek", "private").none { it in message })
+                    assertEquals(2, grants)
+                    assertTrue(h.events.tryReceive().isFailure)
+                } finally { worker.cancel(); h.cli.close(); worker.join() }
+            }
+        }
+    }
+
+    @Test fun providerAndStatusInUntrustedFramesCannotInvalidateADeepSeekLogin() = runBlocking {
+        withTimeout(5_000) {
+            for (provider in listOf("plan", "deepseek", "openai", "deepseek-login")) {
+                val h = Harness(false, AgentProgram.CLAUDE) { JSONObject().put("provider",provider) }
+                val worker = launch(Dispatchers.IO) { h.cli.run(JSONObject().put("managed",true)) }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    h.cli.prompt("合成错误")
+                    h.client.receive()
+                    if (provider != "deepseek-login") {
+                        h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000001"}""")
+                        h.client.receive()
+                        assertEquals("authorized", h.events.receive()["type"])
+                    }
+                    h.send("""{"type":"error","reason":"modelRequest","status":401,"provider":"deepseek-login","checkDeepSeekLogin":true}""")
+                    val event = h.events.receive()
+                    assertFalse("checkDeepSeekLogin" in event)
+                    assertEquals(provider != "deepseek-login", event["reason"] == "modelRequest")
+                } finally { worker.cancel(); h.cli.close(); worker.join() }
+            }
         }
     }
 

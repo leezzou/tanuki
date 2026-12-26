@@ -72,7 +72,7 @@ class BrowserOverlayPresentationTest {
         }
         SystemClock.sleep(200)
     }
-    private fun tap(label: String) {
+    private fun tap(label: String, settleMs: Long = 200) {
         val r = bounds(label); val down = SystemClock.uptimeMillis()
         // A tap is not the multi-MOVE drag helper: a slow injected drag can become an
         // EditText selection long-press, which correctly suppresses click/soft keyboard.
@@ -82,7 +82,7 @@ class BrowserOverlayPresentationTest {
             try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
             if (action == MotionEvent.ACTION_DOWN) SystemClock.sleep(45)
         }
-        SystemClock.sleep(200)
+        if (settleMs > 0) SystemClock.sleep(settleMs)
     }
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync(); SystemClock.sleep(350)
@@ -114,6 +114,7 @@ class BrowserOverlayPresentationTest {
         automation.serviceInfo = automation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
         val oldMode = Regex("SYSTEM_ALERT_WINDOW: (allow|deny|ignore|default)").find(shell("appops get ${context.packageName} SYSTEM_ALERT_WINDOW"))?.groupValues?.get(1) ?: "default"
         val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
+        prepareTestBrowser(app)
         await { app.browserController?.state?.value?.closed == false }
         val browser = requireNotNull(app.browserController)
         check(browser.state.value.overlayFrame == null) { "Do not disrupt an existing user overlay" }
@@ -128,6 +129,7 @@ class BrowserOverlayPresentationTest {
                 check(browser.newTab() != null); browser.grantConnection()
                 assertEquals(browser.connection.clientId, browser.state.value.authorizedClient)
             }
+            await("浏览器前台服务没有完成启动") { browser.state.value.backgroundEnabled }
             BrowserFixtureServer().use { block(activity, browser, it) }
         }
         catch (error: Throwable) {
@@ -146,7 +148,14 @@ class BrowserOverlayPresentationTest {
                 ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().forEach { it.finish() }
                 if (!activity.isDestroyed) activity.finish()
             }
-            if (!before.backgroundEnabled) context.stopService(Intent(context, BrowserService::class.java))
+            // 通知停止会真正销毁服务。若测试之前已有授权，恢复它也会异步申请前台服务。
+            if (before.authorizedClient == browser.connection.clientId) {
+                check(before.backgroundEnabled)
+                await("恢复授权后未完成前台注册") { browser.state.value.backgroundEnabled }
+            } else if (!before.backgroundEnabled && browser.state.value.backgroundEnabled) {
+                context.stopService(Intent(context, BrowserService::class.java))
+                await("测试创建的浏览器服务未退出") { !browser.state.value.backgroundEnabled }
+            }
             geometry.edit().clear().apply {
                 oldGeometry.forEach { (key, value) -> when (value) {
                     is Float -> putFloat(key, value); is Int -> putInt(key, value); is Long -> putLong(key, value)
@@ -346,7 +355,8 @@ class BrowserOverlayPresentationTest {
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_HOME)
         automation.waitForIdle(250, 5_000)
         await("打开小窗时不抢输入焦点") { !keyboardVisible() }
-        tap("悬浮窗网址输入框")
+        // 立即提交收起操作，不额外等待编辑器就绪。
+        tap("悬浮窗网址输入框", settleMs = 0)
         click("收起浏览器悬浮窗")
         await("收起后释放键盘") { browser.state.value.overlayCollapsed && !keyboardVisible() }
         click("展开浏览器悬浮窗")
@@ -402,18 +412,19 @@ class BrowserOverlayPresentationTest {
         tap("Browser laboratory"); click("撤销 AI 操作权限")
         assertNull(browser.state.value.authorizedClient); assertFalse(browser.library.state.value.aiControlEnabled)
         click("交回 AI 浏览器操作权限"); assertTrue(snapshot(browser).getBoolean("ok"))
+        val originalPage = browser.webView
         permission(false)
         await("Revoking the OS permission must remove the overlay") { browser.state.value.overlayFrame == null }
         assertTrue(browser.state.value.backgroundEnabled); assertTrue(snapshot(browser).getBoolean("ok"))
         assertFalse(nodes().any { it.contentDescription?.toString() == "浏览器系统悬浮窗" && it.isVisibleToUser })
         // 系统返回应用时可能直接恢复浏览器，先等宿主页面就绪，不能在后台误判需要打开抽屉。
-        val originalPage = browser.webView
         shell("am start -W -n ${context.packageName}/com.tanuki.MainActivity")
         await("切回豆芽后应恢复浏览器或显示对话入口") {
             browser.state.value.visible || nodes().any { node ->
-                node.isVisibleToUser && (node.contentDescription?.toString() == "对话列表" ||
-                    node.text?.toString() == "对话列表" ||
-                    (android.os.Build.VERSION.SDK_INT >= 28 && node.tooltipText?.toString() == "对话列表"))
+                // 宽屏常驻侧栏，可直接选择浏览器。
+                fun entry(label: CharSequence?) = label?.toString()?.trim() in setOf("对话列表", "浏览器")
+                node.isVisibleToUser && (entry(node.contentDescription) || entry(node.text) ||
+                    (android.os.Build.VERSION.SDK_INT >= 28 && entry(node.tooltipText)))
             }
         }
         if (!browser.state.value.visible) openFromChatDrawer("浏览器") { nodes() }
