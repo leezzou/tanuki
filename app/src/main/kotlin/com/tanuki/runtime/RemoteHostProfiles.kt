@@ -11,6 +11,12 @@ data class RemoteHostProfile(
     override fun toString(): String = "RemoteHostProfile(id=$id, name=$name, config=$config)"
 }
 
+/** 切换前后的两个槽位都已写完。不在提交记录中复制登录内容。 */
+internal class ProfileSelection(
+    val owner: RemoteHostProfileStore, val id: String, val marker: String,
+    val previous: String, val next: String
+)
+
 /**
  * 命名连接的本地库。
  *
@@ -21,6 +27,20 @@ class RemoteHostProfileStore(
     private val config: KeyValueStore,
     private val vault: SecretVault
 ) {
+    // 活动记录仍在原文件。两种连接的可见指针放在一起，旧版的活动指针只在首次迁移前读取。
+    internal fun connectionSlot() = config.getString(KEY_CONNECTION)
+    internal fun selectConnection(code: String, change: ProfileSelection?, restoring: Boolean) {
+        if (change == null) {
+            config.putString(KEY_CONNECTION, code)
+        } else {
+            check(change.owner === this && config is SelectionStore)
+            val selected = if (restoring) change.previous else change.next
+            config.putSelections(KEY_CONNECTION, code, change.marker, selected)
+            check(config.getString(change.marker) == selected)
+        }
+        check(connectionSlot() == code) { "电脑连接未能保存" }
+    }
+
     /** 读取全部可解析连接；损坏的单条不会让整个列表不可用。 */
     @Synchronized fun list(): List<RemoteHostProfile> = ids().mapNotNull { id ->
         runCatching { read(id, selectedPrefix(id)) }.getOrNull()
@@ -99,7 +119,21 @@ class RemoteHostProfileStore(
      * @param id 为空表示新增；非空表示编辑已有连接。
      * @return 写入后的连接（包含生成的 id）。
      */
-    @Synchronized fun save(name: String, value: RemoteHostConfig, id: String? = null): RemoteHostProfile {
+    @Synchronized fun save(name: String, value: RemoteHostConfig, id: String? = null): RemoteHostProfile =
+        publish(name, value, id, null) {}
+
+    /** 简洁表单改密必须先通过主机核对和认证。接替旧连接失败时恢复原索引和原凭据。 */
+    @Synchronized internal fun replaceAndAccept(
+        previous: RemoteHostProfile, value: RemoteHostConfig, storage: RemoteHostStorage, accept: () -> Unit
+    ) {
+        require(previous.config.sshOnly && previous.config.relay == null && value.sshOnly && value.relay == null)
+        check(load(previous.id) == previous) { "电脑记录已变化，请重新选择" }
+        publish(previous.name, value, previous.id, storage, accept)
+    }
+
+    private fun publish(
+        name: String, value: RemoteHostConfig, id: String?, storage: RemoteHostStorage?, accept: () -> Unit
+    ): RemoteHostProfile {
         RemoteWizardValidation.name(name)?.let { throw IllegalArgumentException(it) }
         value.validationError()?.let { throw IllegalArgumentException("连接配置不完整：$it") }
         val trimmedName = name.trim()
@@ -135,15 +169,22 @@ class RemoteHostProfileStore(
             discard(next)
             error("连接配置未能完整保存，原连接保持不变")
         }
-        try {
-            config.putString(marker, published)
-        } catch (_: Exception) {
-            // SharedPreferences 提交失败时内存值有可能已经改变。恢复失败则保留两份完整记录。
-            val restored = runCatching {
-                if (previous == null) config.remove(marker) else config.putString(marker, previous)
-            }.isSuccess
-            if (restored) discard(next)
-            error("连接配置提交失败，请刷新后核对")
+        if (storage != null) {
+            // 登录成功后才提交。若连提交结果也无法确认，保留两个完整的加密槽，下次编辑时再覆盖备用槽。
+            check(id != null && prior != null)
+            val slots = ProfileSelection(this, id, marker, previous ?: "0", published)
+            storage.saveAndAccept(clean, id, slots, accept)
+        } else {
+            try {
+                config.putString(marker, published)
+            } catch (_: Exception) {
+                // SharedPreferences 提交失败时内存值有可能已经改变。恢复失败则保留两份完整记录。
+                val restored = runCatching {
+                    if (previous == null) config.remove(marker) else config.putString(marker, previous)
+                }.isSuccess
+                if (restored) discard(next)
+                error("连接配置提交失败，请刷新后核对")
+            }
         }
         if (prior != null) discard(prior)
         return profile
@@ -250,6 +291,7 @@ class RemoteHostProfileStore(
     companion object {
         const val MAX_PROFILES = 50
         private val ID_PATTERN = Regex("[A-Za-z0-9-]{1,64}")
+        private const val KEY_CONNECTION = "connection.slot"
         private const val KEY_SLOT = "slot"
         private const val KEY_IDS = "ids"
         private const val KEY_ACTIVE = "active"

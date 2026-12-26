@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-26 电脑助手、模型切换和浏览器回传
+
+[0.1.47](https://github.com/leezzou/tanuki/releases/tag/v0.1.47) 的标签仍指向 0100a0435e17bfb8d68c85aaabe40dd1c31675c9。[PR #138](https://github.com/leezzou/tanuki/pull/138) 在 2807cd1fec27bb7b3f14b244773bde1c9b3ed7c2 完成复核后合入，合并提交 48c7c77f9386bc986b690768e4bd7c7ee73c93ac。开发签名 Android ARM64 包 com.tanuki.modern.workspacecheck，版本码 52，minSdk 26，targetSdk 28。APK 共 31,779,628 字节，SHA-256 为 46c2ac33635c2c6946e4bc5fbd09c6f026e01e9ac0e20ed1318d46eaf6fa15d9。
+
+该版接入电脑上的 Codex、Claude Code，支持模型切换和浏览器操作后单独辨认模型错误。会话归属、连接恢复和权限见[远程主机](REMOTE-HOST.md)，失败和复测见[验收记录](TEST-REPORT.md)。特权互斥、项目身份失效、软件清单和自定义 CLI 在后续版本继续跟踪。还需检验实际 Root 手机、真实 DeepSeek 授权与额度、相机扫码、跨网连接与休眠恢复、长时间后台和声学全双工。电脑端不能继承手机的浏览器控制权和登录凭据。
+
 ## 2026-12-25 手机连接电脑与模型回传
 
 [0.1.46](https://github.com/leezzou/tanuki/releases/tag/v0.1.46) 对应 133a6915776f034fb507f1d504466bea15ef1c45，[PR #137](https://github.com/leezzou/tanuki/pull/137)。开发签名 ARM64，包名 com.tanuki.modern.workspacecheck，版本码 51，minSdk 26，targetSdk 28。APK 共 31,660,864 字节，SHA-256 为 e65407b8b2e205a6cff3ab9198ffb0908195360353b378af6f8ab150368f6589。

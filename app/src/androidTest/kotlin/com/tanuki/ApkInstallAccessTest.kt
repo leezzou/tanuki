@@ -49,6 +49,8 @@ class ApkInstallAccessTest {
             assertEquals(uri, intent.data); assertEquals(uri, intent.clipData!!.getItemAt(0).uri)
             assertEquals(1, intent.clipData!!.itemCount)
             assertEquals(read, intent.flags and read)
+            assertTrue("安装完成页不能留在即将被替换的豆芽任务中", intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+            assertEquals(0, intent.flags and (Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
             assertEquals(0, intent.flags and (Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION))
             assertTrue("系统安装器在Activity开始前的预读已获授权", allowed(uri, installerApp.uid))
             val other = app.packageManager.getApplicationInfo(instrumentation.context.packageName, 0)
@@ -105,6 +107,8 @@ class ApkInstallAccessTest {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
             val intent = ApkInstallAccess.prepare(app, uri)
             val installer = requireNotNull(intent.component).packageName
+            val expectedLabel = app.applicationInfo.loadLabel(app.packageManager).toString()
+            assertTrue(expectedLabel.isNotBlank())
             try {
                 instrumentation.runOnMainSync { activity.startActivity(intent) }
                 withTimeout(20_000) {
@@ -113,14 +117,18 @@ class ApkInstallAccessTest {
                         val root = instrumentation.uiAutomation.rootInActiveWindow
                         fun containsLabel(node: android.view.accessibility.AccessibilityNodeInfo?): Boolean {
                             if (node == null) return false
-                            if (node.packageName?.toString() == installer && node.text?.toString() == "Tanuki") return true
+                            if (node.packageName?.toString() == installer && node.text?.toString() == expectedLabel) return true
                             return (0 until node.childCount).any { containsLabel(node.getChild(it)) }
                         }
                         found = containsLabel(root)
                         if (!found) delay(100)
                     }
                 }
-                // 只核对安装器已成功读取APK标签；不点击最终安装，不替用户批准安装。
+                // 系统确认页已读取名称。系统替换包时会结束原任务，确认安装器没有留在其中。
+                val tasks = requireNotNull(app.getSystemService(android.app.ActivityManager::class.java)).appTasks
+                @Suppress("DEPRECATION")
+                val original = tasks.map { it.taskInfo }.single { it.id == activity.taskId }
+                assertEquals("安装确认页不能叠在豆芽的任务栈中", 1, original.numActivities)
             } catch (error: Throwable) {
                 val rows = mutableListOf("resolved=$installer")
                 fun record(node: android.view.accessibility.AccessibilityNodeInfo?) {

@@ -60,6 +60,7 @@ internal class CliLoginTerminal(
                     }
                     result.success(null)
                 } catch (e: CancellationException) { throw e }
+                catch (_: AgentMaintenanceBusy) { result.error(AgentMaintenanceBusy.CODE, null, null) }
                 catch (_: Exception) { result.error("login", "请先在本机安装并关闭对应的 Agent 会话", null) }
             }
         }
@@ -71,6 +72,7 @@ internal class CliLoginTerminal(
     }
     private suspend fun operate(window: Window, program: AgentProgram, init: JSONObject) {
         var success = false
+        var blocked: AgentMaintenanceBusy? = null
         try {
             success = withTimeout(900000L) {
                 val session = coroutineContext.job
@@ -109,13 +111,17 @@ internal class CliLoginTerminal(
                     }
                 } finally { watcher.cancel() }
             }
+        } catch (busy: AgentMaintenanceBusy) {
+            blocked = busy
         } catch (_: Exception) {
             // 登录输出可能包含授权链接，禁止回传异常正文。
         } finally {
-            window.stream.completeExceptionally(IllegalStateException())
+            // 调整尺寸和输入可能正等待管道，先到达界面的回包也必须给出同一个固定原因。
+            window.stream.completeExceptionally(blocked ?: IllegalStateException())
             if (active === window) {
                 active = null
-                channel.invokeMethod("exit", mapOf("ticket" to window.ticket, "ok" to success))
+                channel.invokeMethod("exit", mapOf("ticket" to window.ticket, "ok" to success,
+                    "issue" to if (blocked != null) AgentMaintenanceBusy.CODE else null))
             }
         }
     }

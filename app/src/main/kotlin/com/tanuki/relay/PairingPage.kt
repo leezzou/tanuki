@@ -83,6 +83,7 @@ internal fun ComputerEntryCard(
     enabled: Boolean,
     scanner: ComputerScanSession,
     onAddress: () -> Unit,
+    guideFirst: Boolean = true,
     onStart: () -> Unit = {},
     onCode: (ComputerCode) -> Unit
 ) {
@@ -94,8 +95,17 @@ internal fun ComputerEntryCard(
         onStart()
         scanner.open(entry)
     }
+    @Composable
+    fun PreparationRow() {
+        ActionRow("电脑怎么准备？", if (guideFirst) "首次连接，选择 Mac、Windows 或 Linux" else null,
+            enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { open(ComputerEntry.GUIDE) })
+    }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp)) {
+            if (guideFirst) {
+                PreparationRow()
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
             ActionRow("输入电脑地址", "电脑开启 SSH 后，填写地址和用户名", enabled = idle(),
                 glyph = TanukiGlyph.Terminal, onClick = { if (idle()) onAddress() })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -104,8 +114,10 @@ internal fun ComputerEntryCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("粘贴连接信息", "配对链接或 SSH 命令", enabled = idle(),
                 glyph = TanukiGlyph.Paste, onClick = { open(ComputerEntry.PASTE) })
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("电脑怎么准备？", enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { open(ComputerEntry.GUIDE) })
+            if (!guideFirst) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                PreparationRow()
+            }
         }
     }
     val visit = scanner.request ?: return
@@ -135,7 +147,8 @@ internal fun ComputerEntryCard(
 /** 所有电脑码共用一条本地识别路径，只在独立确认页同意后才访问网络。 */
 @Composable
 internal fun ComputerPairing(
-    enabled: Boolean, scanner: ComputerScanSession, onSshRelay: (String) -> Unit, onAddress: (String) -> Unit, onVerified: () -> Unit
+    enabled: Boolean, scanner: ComputerScanSession, onSshRelay: (String) -> Unit, onAddress: (String) -> Unit,
+    hasSshHistory: Boolean = false, onVerified: () -> Unit
 ) {
     val visit = rememberComputerVisit(onVerified)
     val context = LocalContext.current
@@ -195,7 +208,8 @@ internal fun ComputerPairing(
         }
     }
     ComputerEntryCard(
-        enabled = available, scanner = scanner, onAddress = { onAddress("") }, onStart = { failure = null }
+        enabled = available, scanner = scanner, onAddress = { onAddress("") }, onStart = { failure = null },
+        guideFirst = !hasSshHistory && entries.isEmpty()
     ) { target ->
         when (target) {
             is ComputerCode.Desktop -> link = target.link

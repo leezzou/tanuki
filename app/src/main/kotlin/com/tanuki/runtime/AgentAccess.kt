@@ -6,6 +6,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal open class AgentBusy(message: String = "请等待当前操作完成或关闭对应的 Agent 会话") : IllegalStateException(message)
 
+/** 只表示本机维护尚未启动。现有会话和安装事实均不受影响。 */
+internal class AgentMaintenanceBusy : AgentBusy("本机环境正在使用，请先结束本机终端、助手会话和服务") {
+    companion object { const val CODE = "maintenanceBusy" }
+}
+
 /** 只有本机准入层可以产生这类回执。不能根据远端错误文字推断手机环境状态。 */
 internal enum class AgentRuntimeIssue(val notice: String) {
     STOPPED("本机环境已停止，请在「设置 → 运行环境」中启动。"),
@@ -69,7 +74,17 @@ internal class AgentAccess {
         val use = Use(host, program, install)
         acquire(use)
         fun release() = release(use)
-        val pipe = try { create() } catch (e: Throwable) { release(); throw e }
+        val pipe = try { create() } catch (e: Throwable) {
+            release()
+            // 仅在实际申请同一后端的兼容装载器、与在用的特权挂载冲突时提示。
+            // 单凭已授权、存在终端或错误文案不能判断互斥，普通更新仍能与对话并存。
+            if (host == null && install != null && e is RuntimeWriterConflict &&
+                e.active.supervisor.privileged && e.active.id == e.requested.id &&
+                !e.requested.supervisor.privileged && e.requested.compatibilityLoader != null) {
+                throw AgentMaintenanceBusy()
+            }
+            throw e
+        }
         // 本机租约直到子进程退出才释放。远端独立管道关闭后不再共用会话。
         if (pipe is TrackedLocalPipe) {
             pipe.onStopped(::release)

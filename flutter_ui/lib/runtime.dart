@@ -434,7 +434,8 @@ class _RuntimePanelState extends State<_RuntimePanel>
   Future<void> changeEngine() async {
     if (busy) return;
     final engines = records(state['engines']);
-    final choice = await showModalBottomSheet<String>(
+    // 后端标识可能与面板动作同名。只把明确点击的操作当成授权或检测请求。
+    final choice = await showModalBottomSheet<({String action, String? id})>(
       context: context,
       showDragHandle: true,
       useSafeArea: true,
@@ -456,7 +457,7 @@ class _RuntimePanelState extends State<_RuntimePanel>
               _HubRow(
                 Icons.auto_awesome_outlined,
                 '自动选择',
-                () => Navigator.pop(ctx, 'automatic'),
+                () => Navigator.pop(ctx, (action: 'automatic', id: null)),
                 detail: state['rootEnabled'] == true
                     ? '重新检测，优先已授权的 Root 方式'
                     : state['ready'] == true
@@ -477,23 +478,20 @@ class _RuntimePanelState extends State<_RuntimePanel>
                     if (engine['id'] == state['recommended'])
                       state['recommendationVerified'] == false ? '初步推荐' : '推荐',
                   ].join(' · '),
-                  engine['available'] == true
-                      ? () => Navigator.pop(ctx, engine['id'])
+                  engine['available'] == true && engine['id'] is String
+                      ? () => Navigator.pop(ctx, (
+                          action: 'select',
+                          id: engine['id'] as String,
+                        ))
                       : null,
                   detail: engine['available'] != true
                       ? engine['detail'] as String?
                       : [
-                          switch (engine['id']) {
-                            'TAWCROOT' => '直接装载 Linux 程序',
-                            'DIRECT' => '直接运行 Node.js，终端使用 PRoot',
-                            'PROOT' => '兼容运行，不隔离恶意程序',
-                            'DROIDSPACES' => '内置容器，独立进程和挂载空间',
-                            'CHROOT' =>
-                              state['rootPrivateProc'] == true
-                                  ? '独立挂载和进程目录，仅运行可信程序'
-                                  : '独立挂载，进程目录受限，仅运行可信程序',
-                            _ => engine['detail'] ?? '',
-                          },
+                          if (engine['description'] is String)
+                            engine['description']
+                          else if (engine['detail'] is String &&
+                              (engine['detail'] as String).isNotEmpty)
+                            engine['detail'],
                           if (engine['ms'] != null) '自检 ${engine['ms']} ms',
                         ].join(' · '),
                   end: engine['id'] == state['requested'] && !needsChoice
@@ -507,13 +505,13 @@ class _RuntimePanelState extends State<_RuntimePanel>
                 _HubRow(
                   Icons.admin_panel_settings_outlined,
                   '检测 Root 环境',
-                  () => Navigator.pop(ctx, 'root'),
-                  detail: 'DroidSpaces · chroot',
+                  () => Navigator.pop(ctx, (action: 'root', id: null)),
+                  detail: '检查设备是否支持其他运行方式',
                 ),
               _HubRow(
                 Icons.speed_rounded,
                 '重新检测',
-                () => Navigator.pop(ctx, 'inspect'),
+                () => Navigator.pop(ctx, (action: 'inspect', id: null)),
                 detail: state['ready'] == true
                     ? '验证 Node.js、文件读写和子进程'
                     : '安装后可实测运行时间',
@@ -524,16 +522,16 @@ class _RuntimePanelState extends State<_RuntimePanel>
       ),
     );
     if (!mounted || busy || choice == null) return;
-    // 手选方式失效后，点按当前可用的免 Root 方式也算一次明确确认。
-    if (choice == state['requested'] && !needsChoice) return;
-    if (choice == 'automatic') {
+    if (choice.action == 'automatic') {
       await run('automatic', {'enabled': state['rootEnabled'] == true});
-    } else if (choice == 'root') {
+    } else if (choice.action == 'root') {
       await changeRoot();
-    } else if (choice == 'inspect') {
+    } else if (choice.action == 'inspect') {
       await run('inspect');
-    } else {
-      await run('select', {'value': choice});
+    } else if (choice.action == 'select' && choice.id != null) {
+      // 手选方式失效后，点按当前可用的免 Root 方式也算一次明确确认。
+      if (choice.id == state['requested'] && !needsChoice) return;
+      await run('select', {'value': choice.id});
     }
   }
 
@@ -657,6 +655,11 @@ class _RuntimePanelState extends State<_RuntimePanel>
     final unavailable = state.containsKey('active') && state['active'] == null;
     final active = ready && !stopped && !unavailable;
     final engines = records(state['engines']);
+    final rootNames = engines
+        .where((e) => e['privileged'] == true && e['available'] == true)
+        .map((e) => e['label'])
+        .whereType<String>()
+        .join(' · ');
     final recommended = engines
         .where((e) => e['id'] == state['recommended'])
         .firstOrNull?['label'];
@@ -813,11 +816,11 @@ class _RuntimePanelState extends State<_RuntimePanel>
                   : '检测 Root 环境',
               busy ? null : changeRoot,
               detail: state['rootEnabled'] == true
-                  ? (state['rootContainer'] == true
-                        ? '本次已授权 · DroidSpaces 和 chroot'
-                        : '内核支持 chroot，缺少完整容器能力')
+                  ? (rootNames.isEmpty
+                        ? '本次已授权，暂无可用的 Root 方式'
+                        : '本次已授权 · $rootNames')
                   : state['rootStatus'] == 'UNASKED'
-                  ? '可选 · DroidSpaces 或 chroot'
+                  ? '可选 · 检查内核兼容性'
                   : state['root'] as String?,
             ),
           _HubRow(
@@ -923,13 +926,12 @@ class _RuntimePanelState extends State<_RuntimePanel>
                     "${(state['requiredNamespaces'] as List).join(' · ')} · 网络与手机共用",
               ),
             if (state['rootEnabled'] == true &&
-                state['rootPrivateProc'] is bool &&
-                state['active'] == 'CHROOT')
+                state['activePrivateProc'] is bool)
               _HubRow(
                 Icons.folder_special_outlined,
                 '进程目录',
                 null,
-                detail: state['rootPrivateProc'] == true
+                detail: state['activePrivateProc'] == true
                     ? '已验证独立 PID 和私有 /proc'
                     : '进程目录受限，部分 CLI 可能无法打开项目',
               ),

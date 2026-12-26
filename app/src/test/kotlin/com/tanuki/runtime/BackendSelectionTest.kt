@@ -4,6 +4,81 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackendSelectionTest {
+    @Test fun projectorShowsAvailableMetadataButKeepsFailedChecksAndProtocolDetailsSeparate() {
+        val entry = BackendRegistration("NEXT", RuntimeSupervisor.privileged(3), priority = 500)
+        val working = entry.checked(BackendProbe("NEXT", true, 6, privileged = false))
+        val fields = working.runtimeOption("本机后端", "支持隔离挂载")
+        assertEquals(mapOf(
+            "id" to "NEXT", "label" to "本机后端", "ms" to 6L,
+            "available" to true, "privileged" to true, "description" to "支持隔离挂载", "detail" to ""
+        ), fields)
+        val rejected = entry.option("检查失败", working).runtimeOption("本机后端", "支持隔离挂载")
+        assertNull(rejected["description"])
+        assertEquals("检查失败", rejected["detail"])
+        assertNull(rejected["ms"])
+    }
+
+    @Test fun recommendationUsesRegisteredPriorityAndVerifiedProbesAcrossThreePrivilegedBackends() {
+        val complete = NativeRootMode.DROIDSPACES.registration
+        val compatible = NativeRootMode.CHROOT.registration
+        val next = BackendRegistration("NEXT", RuntimeSupervisor.privileged(3), priority = complete.priority + 1)
+        validateRegistrations(listOf(next, compatible, complete))
+        fun checked(entry: BackendRegistration, ms: Long?) =
+            entry.checked(BackendProbe(entry.id, true, ms, privileged = false, priority = Int.MAX_VALUE))
+        val sample = checked(next, 80)
+        assertEquals(next.priority, sample.priority)
+        assertEquals(3, next.leaseOwner(next).supervisor.slot)
+        val choices = listOf(checked(compatible, 4), direct, checked(complete, 15))
+        for (order in listOf(choices, choices.reversed())) {
+            val options = order + sample
+            assertEquals(next.id, automaticBackend(options, true, true))
+            assertEquals(complete.id, recommendBackend(order + checked(next, null), true))
+            assertEquals(complete.id, recommendBackend(order + sample.copy(available = false), true))
+            assertEquals(compatible.id, recommendBackend(order.filterNot { it.id == complete.id }, true))
+            assertEquals(direct.id, recommendBackend(options, false))
+            assertEquals(direct.id, bootBackend(options, next.id))
+            assertEquals(direct.id, decideBackend(options, next.id, false).active)
+            assertEquals(direct.id, decideBackend(options, null, true).active)
+            assertEquals(compatible.id, installationBackend(options, compatible.id, true, manual = true))
+            assertNull(automaticBackend(listOf(checked(next, null)), true, true))
+        }
+        assertFalse(next.visible(false) { fail("拒绝授权后不能执行探测"); null })
+        assertFalse(next.visible(true) { "内核未通过检查" })
+        assertFalse(BackendRegistration("plain", RuntimeSupervisor.APP)
+            .checked(BackendProbe("plain", true, 15, privileged = true, priority = 999)).privileged)
+    }
+
+    @Test fun optionUsesRegistrationEvenForStaleOrMissingMeasurements() {
+        val native = NativeRootMode.DROIDSPACES.registration
+        val old = BackendProbe(native.id, true, 2, privileged = false)
+        for (previous in listOf(null, old)) {
+            val option = native.option(null, previous)
+            assertTrue(option.privileged)
+            assertEquals(native.priority, option.priority)
+            assertEquals(previous?.elapsedMillis, option.elapsedMillis)
+            val failed = native.option("本次不可用", previous)
+            assertFalse(failed.available)
+            assertNull(failed.elapsedMillis)
+            assertEquals("本次不可用", failed.reason)
+        }
+    }
+
+    @Test fun conflictingWritersReportBothOwnersAndLeaveTheCurrentLeaseIntact() {
+        val active = RuntimeWriter("fixture", RuntimeSupervisor.privileged(7))
+        val requested = RuntimeWriter("fixture", RuntimeSupervisor.APP, compatibilityLoader = "PROOT")
+        val leases = FilesystemLeases()
+        for ((first, next) in listOf(active to requested, requested to active)) {
+            leases.acquire("base", first, work = true).use {
+                val error = assertThrows(RuntimeWriterConflict::class.java) { leases.acquire("base", next) }
+                assertEquals(first, error.active)
+                assertEquals(next, error.requested)
+                assertEquals(first, leases.activeWork("base"))
+                assertEquals(1, leases.count("base"))
+            }
+            assertEquals(0, leases.count("base"))
+        }
+    }
+
     @Test fun newBackendsDeclareHandshakeAndWriterGroupWithoutAnEngineEnum() {
         val regular = BackendRegistration("ANOTHER",RuntimeSupervisor.APP)
         val next = BackendRegistration("NEW_HOST",RuntimeSupervisor.privileged(67))

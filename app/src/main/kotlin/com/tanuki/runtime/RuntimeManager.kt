@@ -81,8 +81,9 @@ class RuntimeManager(
             context.getSharedPreferences("remote-host-cookie-scope", Context.MODE_PRIVATE)
         )
     )
+    private val remoteProfiles = androidRemoteHostProfileStore(context)
     val remoteHost = RemoteHostController(
-        storage = androidRemoteHostStorage(context),
+        storage = androidRemoteHostStorage(context, remoteProfiles),
         transport = androidRemoteSshTransport(context),
         scope = scope,
         machine = remoteMachine,
@@ -96,7 +97,7 @@ class RuntimeManager(
             }
         },
         activateScope = { scopeName -> cookieIsolation.switchTo(scopeName) },
-        profileStore = androidRemoteHostProfileStore(context)
+        profileStore = remoteProfiles
     )
     val failurePolicy = RuntimeFailurePolicy()
     private val recoveryState = MutableStateFlow(RuntimeRecoveryState())

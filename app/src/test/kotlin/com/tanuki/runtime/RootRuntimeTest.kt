@@ -5,6 +5,71 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RootRuntimeTest {
+    @Test fun registeredSlotsMatchThePackagedNativeModeTable() {
+        // 以随应用编译的头文件为准。协议新增或调换时必须同时审查宿主注册项。
+        val header = File("src/main/cpp/douya-root/runtime_root.h").readText()
+        val body = requireNotNull(Regex("""enum\s+mode\s*\{([^}]+)}""").find(header)).groupValues[1]
+        val protocols = body.split(',').filter { it.isNotBlank() }.associate {
+            val (name, number) = it.split('=').map(String::trim)
+            name to number.toInt()
+        }
+        assertEquals(0, protocols["PROBE"])
+        assertEquals(protocols - "PROBE", NativeRootMode.entries.associate {
+            it.name to it.registration.supervisor.slot
+        })
+    }
+
+    @Test fun modesTieNativeArgumentsToTheLeaseAndNeverTranslateUnknownProtocols() {
+        val pkg = "com.tanuki.modern.rewrite.workspacecheck"
+        val base = File("/data/user/0/$pkg/files")
+        val layout = GuestLayout("/apk", base, File(base, "runtime/ubuntu"), File(base, "workspaces"),
+            listOf("-b", "$base/runtime/cli-data:/dsh-data", "-b", "$base/workspaces:/workspaces"),
+            emptyList(), listOf("/opt/node/bin/node", "--version"))
+        val complete = RootKernel(16383)
+        val pidOnly = RootKernel(16383 xor 512)
+        val limited = RootKernel(8179)
+        val droid = NativeRootMode.DROIDSPACES
+        val chroot = NativeRootMode.CHROOT
+        val builtins = listOf(droid, chroot)
+        assertEquals(setOf(RootLaunch.CONTAINER, RootLaunch.COMPAT), NativeRootMode.entries.map { it.id }.toSet())
+        validateRegistrations(builtins.map { it.registration })
+        assertEquals(2, droid.registration.supervisor.slot)
+        assertEquals(1, chroot.registration.supervisor.slot)
+        assertTrue(droid.registration.priority > chroot.registration.priority)
+        assertEquals(listOf("mnt", "pid", "ipc", "uts"), droid.namespaces(complete))
+        assertEquals(listOf("mnt", "pid"), chroot.namespaces(pidOnly))
+        assertEquals(listOf("mnt"), chroot.namespaces(limited))
+        assertEquals(emptyList<String>(), droid.namespaces(pidOnly))
+        assertEquals(emptyList<String>(), chroot.namespaces(null))
+        assertTrue(chroot.description(limited).contains("受限"))
+        assertFalse(chroot.description(pidOnly).contains("受限"))
+        for (mode in builtins) {
+            val known = mode.registration
+            assertNull(mode.restriction(complete))
+            assertNotNull(mode.restriction(null))
+            assertNotNull(mode.restriction(RootKernel(1)))
+            val request = RootLaunch.plan(layout, pkg, known, complete).command
+            assertEquals(known.leaseOwner(known).supervisor.slot.toString(), request[3])
+            for (unknown in listOf(
+                known.copy(supervisor = RuntimeSupervisor.privileged(3)),
+                known.copy(supervisor = RuntimeSupervisor.APP),
+                known.copy(id = "FUTURE"),
+                BackendRegistration("FUTURE", RuntimeSupervisor.privileged(3)),
+                known.copy(supervisor = builtins.single { it != mode }.registration.supervisor),
+            )) assertThrows(IllegalArgumentException::class.java) {
+                RootLaunch.plan(layout, pkg, unknown, complete)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                RootLaunch.plan(layout, pkg, known, RootKernel(1))
+            }
+        }
+        for (unsupported in listOf(limited, pidOnly)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                RootLaunch.plan(layout, pkg, droid.registration, unsupported)
+            }
+        }
+    }
+
     @Test fun compatibilityClientAndPrivilegedMountNeverShareWritersInEitherOrder() {
         val compat = BackendRegistration("PROOT", RuntimeSupervisor.APP)
         val direct = BackendRegistration("DIRECT", RuntimeSupervisor.APP)
@@ -107,8 +172,11 @@ class RootRuntimeTest {
     }
 
     @Test fun selectionIsDeterministicAndRequiresAnActualTiming() {
-        fun ok(id:String,ms:Long?) = BackendProbe(id, true, ms,
-            privileged = id in setOf(RootLaunch.CONTAINER, RootLaunch.COMPAT))
+        fun ok(id:String,ms:Long?): BackendProbe {
+            val entry = NativeRootMode.entries.singleOrNull { it.id == id }?.registration
+            val sample = BackendProbe(id, true, ms, privileged = false)
+            return entry?.checked(sample) ?: sample
+        }
         val items=listOf(ok("CHROOT",40L),ok("TAWCROOT",30L),ok("DROIDSPACES",300L))
         assertEquals("DROIDSPACES",recommendBackend(items,true))
         assertEquals("CHROOT",recommendBackend(items.take(2),true))
@@ -175,19 +243,21 @@ class RootRuntimeTest {
         fun layout(vararg extra:String)=GuestLayout("/data/app/example/lib/arm64",base,root,
             File(base,"workspaces"),listOf("-b","/dev","-b","/proc","-b","/sys","-b","$base/runtime/cli-data:/dsh-data",
                 "-b","$base/workspaces:/workspaces")+extra,env,args)
-        fun plan(l:GuestLayout)=RootLaunch.plan(l,"com.tanuki.modern.rewrite.workspacecheck",true,false)
+        fun plan(l:GuestLayout)=RootLaunch.plan(l,"com.tanuki.modern.rewrite.workspacecheck",
+            NativeRootMode.DROIDSPACES.registration, RootKernel(16383))
         val result=plan(layout("-b","$base/workspaces/项目 A:/mnt/project"))
         assertEquals(listOf("/data/app/example/lib/arm64/libsupervisor.so","/data/app/example/lib/arm64/libdouya-runtime.so",
             "com.tanuki.modern.rewrite.workspacecheck","2","0","项目 A","2")+env+args,result.command)
         assertTrue(result.environment.isEmpty())
         val pkg="com.tanuki.modern.rewrite.workspacecheck"
         fun chroot(pid:Boolean,offline:Boolean=false) =
-            RootLaunch.plan(layout(),pkg,container=false,offline=offline,privatePid=pid).command
+            RootLaunch.plan(layout(),pkg,NativeRootMode.CHROOT.registration,
+                RootKernel(if (pid) 16383 else 8179),offline=offline).command
         assertEquals(listOf("1","0"),chroot(false).slice(3..4))
         assertEquals(listOf("1","32"),chroot(true).slice(3..4))
         assertEquals(listOf("1","48"),chroot(true,true).slice(3..4))
         assertThrows(IllegalArgumentException::class.java) {
-            RootLaunch.plan(layout(),pkg,container=true,offline=false,privatePid=false)
+            RootLaunch.plan(layout(),pkg,NativeRootMode.DROIDSPACES.registration,RootKernel(8179))
         }
         for (bad in listOf("/data/adb:/root","/proc:/workspaces","$base/workspaces/../state:/mnt/project",
             "$base/state:/opt/node","$base/shared_prefs:/mnt/project","$base/workspaces/.:/mnt/project",

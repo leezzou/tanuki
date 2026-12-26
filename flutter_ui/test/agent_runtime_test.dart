@@ -219,6 +219,7 @@ void main() {
   testWidgets('SSH 电脑忽略手机停用、手选失败和旧回执', (tester) async {
     await open(tester, {
       'host': '开发机',
+      'agentMaintenanceBlocked': 'CODEX',
       'sshOnly': true,
       'runtimeStopped': true,
       'engineFallback': true,
@@ -226,6 +227,7 @@ void main() {
       'agentRuntimeIssue': 'SELECTION',
     });
     expect(calls, ['agentInventory']);
+    expect(find.textContaining('请先关闭本机终端'), findsNothing);
     expect(find.text('前往运行环境'), findsNothing);
     expect(find.byTooltip('安装 Claude Code'), findsOneWidget);
     await tap(tester, find.text('检查更新'));
@@ -265,6 +267,67 @@ void main() {
     expect(find.byTooltip('安装 Codex'), findsNothing);
     await tap(tester, find.text('用 ChatGPT 登录'));
     expect(calls, ['hubRuntime', 'agentInventory', 'loginCodex']);
+  });
+
+  testWidgets('本机安装因占用未开始，清单和独立账号仍可用', (tester) async {
+    await open(tester, {});
+    await tap(tester, find.byTooltip('安装 Claude Code'));
+    await tap(tester, find.text('确认安装'));
+    chat.apply({'agentMaintenanceBlocked': 'CLAUDE'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsOneWidget);
+    expect(find.byTooltip('安装 Claude Code'), findsOneWidget);
+    expect(find.textContaining('安装目录和权限'), findsNothing);
+    expect(find.text('前往运行环境'), findsNothing);
+    expect(find.text('账号与渠道'), findsOneWidget);
+    chat.apply({'agentMaintenanceBlocked': ''});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsNothing);
+    await tap(tester, find.text('账号与渠道'));
+    expect(find.text('填写 API Key'), findsOneWidget);
+    expect(calls, [
+      'agentInventory',
+      'hubLaunchOptions',
+      'installAgent',
+      'hubProfiles',
+    ]);
+  });
+
+  testWidgets('本机更新遇到占用可手动重试，不关闭会话也不自动重发', (tester) async {
+    await open(tester, {}, update: 'CODEX');
+    await tap(tester, find.byTooltip('更新 Codex'));
+    await tap(tester, find.text('确认更新'));
+    chat.apply({'agentMaintenanceBlocked': 'CODEX'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsOneWidget);
+    expect(find.textContaining('1.0.0 → 1.1.0'), findsOneWidget);
+    expect(find.byTooltip('更新 Codex'), findsOneWidget);
+    expect(calls, ['agentUpdates', 'updateAgent']);
+    await tap(tester, find.byTooltip('更新 Codex'));
+    expect(find.text('确认更新'), findsOneWidget);
+    await tap(tester, find.text('取消'));
+    expect(calls, ['agentUpdates', 'updateAgent']);
+  });
+
+  testWidgets('设备码因维护冲突未获取，不误报授权失败或展示旧码', (tester) async {
+    await open(tester, {'agentMaintenanceBlocked': 'CODEX'}, login: 'CODEX');
+    expect(find.textContaining('更新未开始'), findsNothing);
+    await tap(tester, find.text('用 ChatGPT 登录'));
+    chat.apply({
+      'codexLogin': 'maintenanceBusy',
+      'codexDeviceCode': 'DEMO-1234',
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsOneWidget);
+    expect(find.text('登录未完成'), findsNothing);
+    expect(find.text('DEMO-1234'), findsNothing);
+    expect(calls, ['loginCodex']);
+    await tap(tester, find.text('重试登录'));
+    expect(calls, ['loginCodex', 'loginCodex']);
+    chat.apply({'codexLogin': 'failed'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请先关闭本机终端'), findsNothing);
+    expect(find.text('登录未完成'), findsOneWidget);
   });
 
   testWidgets('已托管的电脑会话不消费本机运行状态', (tester) async {

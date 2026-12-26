@@ -82,6 +82,8 @@ internal data class RuntimeMetrics(
 internal interface RuntimeBackend {
     val id: String
     val title: String
+    val description: String
+    val registration: BackendRegistration get() = BackendRegistration(id, getCapabilities().supervisor)
     /** 每个后端提供稳定的工作区对象，在后台恢复、首次安装前和停止后也能安全浏览。 */
     val workspace: RuntimeWorkspace
     fun restriction(): String? = null
@@ -176,11 +178,13 @@ internal abstract class LinuxBackend(
 }
 
 internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.PROOT) {
+    override val description get() = "兼容运行，不隔离恶意程序"
     override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, title)
     override fun plan(layout: GuestLayout) = EngineLaunchPlan.proot(layout)
 }
 
 internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT) {
+    override val description get() = "直接装载 Linux 程序"
     override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, owner.compatible.title)
     override fun loader(command: GuestCommand) = when (command.kind) {
         // 离线清单只检查本地命令和版本。网络查询、程序安装及登录保持原有兼容装载器。
@@ -194,6 +198,7 @@ internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, 
 }
 
 internal class DirectBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.DIRECT) {
+    override val description get() = "直接运行 Node.js，终端使用 ${owner.compatible.title}"
     override fun getCapabilities() =
         RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, true, owner.compatible.title, owner.compatible.title)
     override fun loader(command: GuestCommand) = when (command.kind) {

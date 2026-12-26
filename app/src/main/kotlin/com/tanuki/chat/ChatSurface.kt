@@ -215,6 +215,7 @@ internal fun ChatSurface(
         "parallelRevision" to agents.rounds.revision, "parallelToken" to agents.rounds.token, "parallelRounds" to agents.rounds.frames,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
         "agentRuntimeIssue" to (if (agents.remote) "" else agents.setup.runtimeIssue?.name.orEmpty()),
+        "agentMaintenanceBlocked" to (if (agents.remote) "" else agents.setup.maintenanceBlocked?.name.orEmpty()),
         "agentScope" to agents.scopeId, "checkingUpdates" to agents.setup.onlineCheck, "checkingAgents" to agents.setup.checking,
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )

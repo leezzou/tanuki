@@ -963,7 +963,7 @@ class _AgentPickerState extends State<_AgentPicker> {
             Text(
               count == 0
                   ? '下载并校验官方发布包。登录和模型设置会保留。'
-                  : '$count 个已打开的对话会在下一条消息使用新版。正在生成的回复不会中断。',
+                  : '更新成功后，$count 个已打开的对话会在下一条消息使用新版。正在生成的回复不会中断。',
             ),
           ],
         ),
@@ -1509,6 +1509,11 @@ class _AgentPickerState extends State<_AgentPicker> {
         !widget.updateOnly &&
         ok &&
         options['managedAntigravity'] != true;
+    // 已装程序的专用登录页只显示本次登录结果，不沿用先前的更新提示。
+    final maintenanceBlocked =
+        !remote &&
+        !(widget.loginOnly && installed) &&
+        chat.text('agentMaintenanceBlocked') == program;
     final unavailable = missingModels && channels.isEmpty;
     final blocked = (unavailable || personalAgy) && _assigned(program);
     final launch =
@@ -1694,7 +1699,18 @@ class _AgentPickerState extends State<_AgentPicker> {
               ? LinearProgressIndicator(value: _fraction(state))
               : null,
         ),
-        if (state['updateError'] case final String code)
+        if (maintenanceBlocked)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                '${installed ? "更新" : "安装"}未开始。$cliMaintenanceNotice',
+                style: TextStyle(color: colors.error),
+              ),
+            ),
+          )
+        else if (state['updateError'] case final String code)
           Align(
             alignment: Alignment.centerLeft,
             child: Padding(
@@ -1743,6 +1759,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                         chat.text('codexDeviceCode').isEmpty
                             ? '正在获取设备码'
                             : '等待授权',
+                      cliMaintenanceBusy => '登录未开始',
                       'failed' => '登录未完成',
                       _ => '账号',
                     },
@@ -1759,11 +1776,20 @@ class _AgentPickerState extends State<_AgentPicker> {
                 else if (auth != 'success')
                   TextButton(
                     onPressed: locked ? null : () => login(),
-                    child: Text(auth == 'failed' ? '重试登录' : '用 ChatGPT 登录'),
+                    child: Text(
+                      auth == 'failed' || auth == cliMaintenanceBusy
+                          ? '重试登录'
+                          : '用 ChatGPT 登录',
+                    ),
                   ),
               ],
             ),
           ),
+          if (auth == cliMaintenanceBusy && !maintenanceBlocked)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Text(cliMaintenanceNotice),
+            ),
           if (waiting && chat.text('codexDeviceCode').isNotEmpty)
             CodexDeviceCode(chat: chat, current: widget.current),
         ],

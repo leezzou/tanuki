@@ -53,8 +53,11 @@ data class RemoteHostConfig(
         host.trim()
     }
 
-    /** 返回中文校验错误；成功返回 null。错误信息只描述字段，不回显字段值。 */
-    fun validationError(): String? {
+    /** 修改普通 SSH 登录只会预填地址、用户名和认证方式。旧的密码或私钥缺失也必须允许重新输入。 */
+    internal fun canCorrectSshLogin(): Boolean =
+        sshOnly && relay == null && !managed && !installLatest && token.isEmpty() && endpointError() == null
+
+    private fun endpointError(): String? {
         if (relay != null) {
             relay.validationError()?.let { return it }
             if (host.length > 128) return "远程主机展示名过长（上限 128 字符）"
@@ -65,6 +68,12 @@ data class RemoteHostConfig(
         if (sshPort !in 1..65535) return "SSH 端口必须在 1-65535 之间"
         if (!user.matches(Regex("[A-Za-z0-9._-]{1,64}"))) return "SSH 用户名格式无效（1-64 位字母、数字、点、下划线或短横线）"
         if (remoteDshPort !in 1..65535) return "远程 DSH 端口必须在 1-65535 之间"
+        return null
+    }
+
+    /** 返回中文校验错误；成功返回 null。错误信息只描述字段，不回显字段值。 */
+    fun validationError(): String? {
+        endpointError()?.let { return it }
         when (auth) {
             RemoteAuthType.PASSWORD -> {
                 if (password.isEmpty()) return "请填写 SSH 密码"

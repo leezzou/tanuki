@@ -36,7 +36,7 @@ internal class RootSession(private val accessChanged: () -> Unit = {}) {
         val previouslyAllowed = allowed
         grant = when {
             result == null -> Grant(Status.DENIED,null)
-            result.chroot -> Grant(Status.AVAILABLE,result)
+            NativeRootMode.entries.any { it.restriction(result) == null } -> Grant(Status.AVAILABLE,result)
             else -> Grant(Status.INCOMPATIBLE,result)
         }
         if (previouslyAllowed || allowed) accessChanged()
@@ -55,6 +55,52 @@ internal class RootSession(private val accessChanged: () -> Unit = {}) {
     }
 }
 
+/**
+ * APK 内置管理组件只理解这两个协议。原生监护者直接按模式号锁定对应字节，
+ * 所以锁位、运行参数和内核要求必须来自同一项，不能按名称猜测兼容协议。
+ */
+internal enum class NativeRootMode(
+    val id: String,
+    val title: String,
+    protocol: Int,
+    priority: Int,
+) {
+    DROIDSPACES(RootLaunch.CONTAINER, "DroidSpaces", protocol = 2, priority = 200),
+    CHROOT(RootLaunch.COMPAT, "chroot", protocol = 1, priority = 100);
+
+    val registration = BackendRegistration(id, RuntimeSupervisor.privileged(protocol), priority)
+
+    fun restriction(kernel: RootKernel?): String? {
+        if (kernel == null) return "需要本次授权"
+        return when (this) {
+            DROIDSPACES -> if (kernel.container) null else "缺少容器所需的命名空间或根目录切换能力"
+            CHROOT -> if (kernel.chroot) null else "内核未通过隔离挂载与降权检查"
+        }
+    }
+
+    fun namespaces(kernel: RootKernel?): List<String> {
+        if (kernel == null || restriction(kernel) != null) return emptyList()
+        return when (this) {
+            DROIDSPACES -> listOf("mnt", "pid", "ipc", "uts")
+            CHROOT -> if (kernel.privateProc) listOf("mnt", "pid") else listOf("mnt")
+        }
+    }
+
+    fun description(kernel: RootKernel?): String = when (this) {
+        DROIDSPACES -> "内置容器，独立进程和挂载空间"
+        CHROOT -> if (kernel?.privateProc == true) "独立挂载和进程目录，仅运行可信程序"
+            else "独立挂载，进程目录受限，仅运行可信程序"
+    }
+
+    fun flags(kernel: RootKernel): Int {
+        require(restriction(kernel) == null) { "内核未通过所选运行方式的检查" }
+        return when (this) {
+            DROIDSPACES -> 0
+            CHROOT -> if (kernel.privateProc) 32 else 0
+        }
+    }
+}
+
 /** 与本机私有管理组件之间只传枚举、单个项目名和独立的客体参数向量。 */
 internal object RootLaunch {
     const val CONTAINER = "DROIDSPACES"
@@ -67,17 +113,20 @@ internal object RootLaunch {
         "/opt/tanuki-phone" to "phone-tools","/opt/tanuki-startup" to "dsh-startup-tools")
 
     fun plan(
-        layout: GuestLayout, packageName: String, container: Boolean, offline: Boolean, privatePid: Boolean = container
+        layout: GuestLayout, packageName: String, registration: BackendRegistration, kernel: RootKernel,
+        offline: Boolean = false,
     ): EngineLaunchPlan = with(layout) {
-        require(!container || privatePid)
+        val mode = requireNotNull(NativeRootMode.entries.singleOrNull { it.registration == registration }) {
+            "未注册的原生监护协议"
+        }
+        var flags = mode.flags(kernel)
+        if (offline) flags = flags or 16
         require(root==File(base,"runtime/ubuntu") && workspace==File(base,"workspaces"))
         require(packageName.matches(Regex("""com\.tanuki\.modern(?:\.rewrite)?(?:\.workspacecheck)?""")))
         require(base.parentFile?.name==packageName && base.name=="files")
         require(argv.firstOrNull() in setOf("/opt/node/bin/node","/usr/bin/python3"))
         require(binds.size%2==0 && binds.size<=64 && environment.size<=512 && argv.size<=512)
         require((environment+argv).all { '\u0000' !in it } && environment.all { it.indexOf('=')>0 })
-        var flags = if (offline) 16 else 0
-        if (!container && privatePid) flags = flags or 32
         val targets = mutableSetOf<String>()
         var project=""
         val store=File(base,"link-store").absolutePath
@@ -112,7 +161,7 @@ internal object RootLaunch {
         require("/dsh-data" in targets && "/workspaces" in targets)
         require(flags and 14 == 0 || flags and 1 != 0)
         val wrapper = listOf("$library/libsupervisor.so","$library/$TOOL",packageName,
-            if (container) "2" else "1",flags.toString(),project,environment.size.toString())
+            mode.registration.supervisor.slot.toString(),flags.toString(),project,environment.size.toString())
         EngineLaunchPlan(wrapper + environment + argv,base)
     }
 }
