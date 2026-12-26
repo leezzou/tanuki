@@ -252,8 +252,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
 
     fun prepare(backend: RuntimeBackend, minimal: Boolean, repair: Boolean = false) {
-        requireCurrent(backend)
-        manager.installBase(minimal, repair)
+        manager.installBase(backend, minimal, repair)
     }
 
     val installation = BaseInstallation()

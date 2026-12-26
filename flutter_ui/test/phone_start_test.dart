@@ -111,6 +111,68 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('冷启动只检测一次本机程序，清单完整后显示快捷入口，不代发消息', (tester) async {
+    chat.apply({
+      ...phone,
+      'agentSetup': [],
+      'engine': 'test',
+      'phoneInventory': true,
+    });
+    await mount(tester);
+    expect(calls.single.$1, 'agentInventory');
+    expect(calls.single.$2, {'id': '', 'scope': 'phone', 'engine': 'test'});
+    for (final loading in [true, false, false]) {
+      chat.apply({'checkingAgents': loading});
+      await tester.pumpAndSettle();
+    }
+    expect(calls, hasLength(1));
+    expect(find.text('选择 Agent'), findsWidgets);
+    chat.apply({'agentSetup': inventory});
+    await tester.pumpAndSettle();
+    expect(find.text('个人账号 · DeepSeek Flash'), findsOneWidget);
+    expect(calls.map((c) => c.$1), ['agentInventory', 'hubLaunchOptions']);
+  });
+
+  testWidgets('切到电脑、手动停止、已有草稿或未授权时不自动读清单', (tester) async {
+    for (final changes in <Wire>[
+      {'remote': true},
+      {'runtimeStopped': true},
+      {'needsGuide': true},
+      {'checkingAgents': true},
+      {'engineFallback': true},
+      {'phoneInventory': false},
+      {'agentScope': ''},
+      {'engine': ''},
+      {
+        'agentSetup': [installed],
+      },
+      {
+        'sessions': [
+          {'id': 'task', 'running': true},
+        ],
+      },
+    ]) {
+      chat.apply({
+        ...phone,
+        'agentSetup': [],
+        'checkingAgents': false,
+        'engine': 'test',
+        'engineFallback': false,
+        'runtimeStopped': false,
+        'phoneInventory': true,
+        'needsGuide': false,
+        'sessions': [],
+        ...changes,
+      });
+      await mount(tester);
+      expect(calls, isEmpty, reason: changes.keys.join(','));
+    }
+    chat.input.text = '草稿';
+    chat.apply({'sessions': []});
+    await mount(tester);
+    expect(calls, isEmpty);
+  });
+
   testWidgets('关闭本机助手后显示默认账号和模型，仅点按后按所见渠道新建', (tester) async {
     chat.apply({
       'id': 'previous',
@@ -323,6 +385,11 @@ void main() {
           'modelAccess': {
             'CODEX': ['pro'],
           },
+        },
+        {
+          'needsChoice': ['CODEX'],
+          'choices': {},
+          'modelAccess': {},
         },
         {
           'choices': {'CODEX': 'gone'},

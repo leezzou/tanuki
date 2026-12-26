@@ -169,6 +169,207 @@ class AccountProfilesTest {
         assertTrue(ChannelAccess.allowed(store.get(id),"CLAUDE"))
     }
 
+    @Test fun 修改另一个助手时不应丢掉已下架模型的授权范围() {
+        val id = "deepseek-" + "e".repeat(32)
+        val catalog = mapOf("one" to "A", "two" to "B", "three" to "C")
+        val codex = AgentProgram.CODEX
+        store.deepSeek(id, catalog)
+        val first = store.changeAccess(id, mapOf("visible" to listOf("CODEX"),
+            "modelAccess" to mapOf("CODEX" to listOf("one", "two"))))
+        val original = AgentModelChoice(id, first.getString("revision"), "one")
+        store.bindChoice(codex, original)
+        store.deepSeek(id, catalog - "one")
+        val projected = store.list().single()
+        val scopes = projected["modelAccess"] as Map<*, *>
+        assertEquals(listOf("two"), scopes["CODEX"])
+        store.changeAccess(id, mapOf("visible" to listOf("CODEX", "CLAUDE"),
+            "modelAccess" to mapOf("CLAUDE" to listOf("three"), "CODEX" to scopes["CODEX"])))
+        store.deepSeek(id, catalog)
+        assertEquals(original, store.freshSelection(codex).pick)
+        assertEquals(listOf("one", "two"), ChannelAccess.filter(store.get(id), "CODEX"))
+        assertEquals(listOf("three"), ChannelAccess.filter(store.get(id), "CLAUDE"))
+    }
+
+    @Test fun 用户重新编辑本助手的限制后不恢复下架期间已移除的范围() {
+        val id = "deepseek-" + "f".repeat(32)
+        val catalog = mapOf("one" to "A", "two" to "B", "three" to "C")
+        store.deepSeek(id, catalog)
+        val row = store.changeAccess(id, mapOf("visible" to listOf("CODEX"),
+            "modelAccess" to mapOf("CODEX" to listOf("one", "two"))))
+        store.bindChoice(AgentProgram.CODEX, AgentModelChoice(id, row.getString("revision"), "one"))
+        store.deepSeek(id, catalog - "one")
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("two")),
+            "editedLimits" to listOf("CODEX")))
+        store.deepSeek(id, catalog)
+        assertEquals(listOf("two"), ChannelAccess.filter(store.get(id), "CODEX"))
+        assertThrows(IllegalStateException::class.java) { store.binding(AgentProgram.CODEX) }
+    }
+
+    @Test fun 手动密钥移除另一个助手指定的模型后只能显式重选() {
+        val values = profile + mapOf("models" to listOf("test/model", "custom"))
+        val id = store.save(values)
+        store.assign(AgentProgram.QWEN, id, "custom")
+        store.save(values + mapOf("id" to id, "models" to listOf("test/model")))
+        assertEquals("test/model", store.freshSelection(AgentProgram.CODEX).pick?.model)
+        assertThrows(IllegalStateException::class.java) { store.freshSelection(AgentProgram.QWEN) }
+        assertEquals(listOf("QWEN"), store.launchOptions().single()["needsChoice"])
+        store.assign(AgentProgram.QWEN, id, "test/model")
+        assertEquals("test/model", store.freshSelection(AgentProgram.QWEN).pick?.model)
+    }
+
+    @Test fun 手动密钥限制已绑定的默认模型时必须重选() {
+        val id = store.save(profile + mapOf("models" to listOf("test/model", "two", "three")))
+        val program = AgentProgram.CODEX
+        val original = AgentModelChoice(id, store.get(id).getString("revision"), "test/model")
+        store.bindChoice(program, original)
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("two", "three"))))
+        assertEquals(listOf("CODEX"), store.list().single()["needsChoice"])
+        assertThrows(IllegalStateException::class.java) { store.freshSelection(program) }
+        assertEquals("test/model", store.freshSelection(AgentProgram.QWEN).pick?.model)
+        store.applySelection(program, CliSelection.launched(original.copy(model = "three")))
+        assertEquals("three", store.freshSelection(program).pick?.model)
+    }
+
+    @Test fun 放宽手动密钥范围不能把正在使用的模型换回渠道默认值() {
+        val models = listOf("test/model", "two", "three")
+        val values = profile + mapOf("models" to models, "modelAccess" to mapOf("CODEX" to listOf("three")))
+        val id = store.save(values)
+        assertEquals("three", store.freshSelection(AgentProgram.CODEX).pick?.model)
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("two", "three"))))
+        assertEquals("three", store.freshSelection(AgentProgram.CODEX).pick?.model)
+        store.changeAccess(id, mapOf("modelAccess" to emptyMap<String, List<String>>()))
+        assertEquals("three", store.freshSelection(AgentProgram.CODEX).pick?.model)
+        assertEquals("test/model", store.freshSelection(AgentProgram.QWEN).pick?.model)
+        store.assign(AgentProgram.CODEX, id, "test/model")
+        assertEquals("test/model", store.freshSelection(AgentProgram.CODEX).pick?.model)
+    }
+
+    @Test fun 只允许一个非默认模型后再缩小范围也不能替换() {
+        val values = profile + mapOf("models" to listOf("test/model", "two", "three"),
+            "modelAccess" to mapOf("CODEX" to listOf("two")))
+        val id = store.save(values)
+        assertEquals("two", store.freshSelection(AgentProgram.CODEX).pick?.model)
+        store.save(values + mapOf("id" to id, "modelAccess" to mapOf("CODEX" to listOf("three"))))
+        assertThrows(IllegalStateException::class.java) { store.freshSelection(AgentProgram.CODEX) }
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("two", "three"))))
+        assertEquals("two", store.freshSelection(AgentProgram.CODEX).pick?.model)
+    }
+
+    @Test fun 限制为暂时唯一的模型后再确认原范围不会开放恢复的其他模型() {
+        val id = "plan-" + "1".repeat(32)
+        val both = mapOf("one" to "A", "two" to "B")
+        store.plan(id, both)
+        store.changeAccess(id, mapOf("visible" to listOf("CODEX"), "modelAccess" to mapOf("CODEX" to listOf("two"))))
+        store.plan(id, both - "one")
+        store.changeAccess(id, mapOf("modelAccess" to store.list().single()["modelAccess"]))
+        store.plan(id, both)
+        assertEquals(listOf("two"), ChannelAccess.filter(store.get(id), "CODEX"))
+    }
+
+    @Test fun 仅限制可用模型不能自动决定替代模型() {
+        val id = "plan-" + "e".repeat(32)
+        val catalog = mapOf("one" to "A", "two" to "B", "three" to "C")
+        val program = AgentProgram.CODEX
+        store.plan(id, catalog)
+        val first = store.changeAccess(id, mapOf("visible" to listOf("CODEX")))
+        val original = AgentModelChoice(id, first.getString("revision"), "one")
+        store.bindChoice(program, original)
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("two", "three"))))
+        assertThrows(IllegalStateException::class.java) { store.freshSelection(program) }
+        assertEquals(listOf("CODEX"), store.list().single()["needsChoice"])
+        store.applySelection(program, CliSelection.launched(original.copy(model = "three")))
+        assertEquals("three", store.freshSelection(program).pick?.model)
+        store.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("two"))))
+        assertThrows(IllegalStateException::class.java) { store.freshSelection(program) }
+    }
+
+    @Test fun 已达到长度限制且带编号的同名渠道仍能递增() {
+        val base = "x".repeat(46)
+        val values = profile + mapOf("name" to "$base 2", "agents" to emptyList<String>(),
+            "models" to listOf("test/model"))
+        store.saveFromEditor(values, false)
+        val second = store.saveFromEditor(values, false)
+        assertEquals("$base 3", store.get(second).getString("name"))
+    }
+
+    @Test fun 已绑定的账号模型消失时等待重选且不影响其他助手() {
+        for (id in listOf("deepseek-" + "a".repeat(32), "plan-" + "b".repeat(32))) {
+            fun refresh(models: Map<String, String>) {
+                if (id.startsWith("plan-")) store.plan(id, models) else store.deepSeek(id, models)
+            }
+            val (codex, claude) = AgentProgram.CODEX to AgentProgram.CLAUDE
+            val models = mapOf("one" to "One", "two" to "Two", "three" to "Three")
+            refresh(models)
+            store.changeAccess(id, mapOf("visible" to listOf(codex.name, claude.name)))
+            val original = AgentModelChoice(id, store.get(id).getString("revision"), "one")
+            val current = store.bindChoice(codex, original)
+            val other = store.bindChoice(claude, original.copy(model = "two"))
+            refresh(models - "one")
+            fun blocked() {
+                assertThrows(IllegalStateException::class.java) { store.freshSelection(codex) }
+                assertThrows(IllegalStateException::class.java) { store.binding(codex) }
+                val row = store.launchOptions().single { it["id"] == id }
+                assertEquals(listOf(codex.name), row["needsChoice"])
+                assertFalse((row["choices"] as Map<*, *>).containsKey(codex.name))
+                assertTrue((row["agents"] as List<*>).contains(codex.name))
+                assertEquals(other, store.binding(claude))
+                other.requireAvailable(store)
+            }
+            blocked()
+            assertEquals("模型不可用", current.issue(store))
+            val next = original.copy(model = "three")
+            assertEquals("three", store.launchBinding(codex, next)?.model)
+            blocked()
+            refresh(models)
+            assertEquals(current, store.binding(codex))
+            store.bindChoice(codex, next)
+            refresh(models - "three")
+            blocked()
+            store.bindChoice(codex, original)
+            assertEquals(current, store.binding(codex))
+            assertEquals(other, store.binding(claude))
+        }
+    }
+
+    @Test fun 暂停中经过空目录再刷新也不能把默认模型替换为返回的第一项() {
+        val id = "deepseek-" + "d".repeat(32)
+        val program = AgentProgram.CODEX
+        store.deepSeek(id, mapOf("first" to "A", "second" to "B"))
+        val row = store.changeAccess(id, mapOf("visible" to listOf(program.name)))
+        store.bindChoice(program, AgentModelChoice(id, row.getString("revision"), "first"))
+        store.changeAccess(id, mapOf("enabled" to false))
+        store.deepSeek(id, emptyMap(), issue = "未取得模型列表")
+        store.deepSeek(id, mapOf("second" to "B"))
+        store.changeAccess(id, mapOf("enabled" to true))
+        assertThrows(IllegalStateException::class.java) { store.freshSelection(program) }
+        store.assign(program, id, "second")
+        assertEquals("second", store.freshSelection(program).pick?.model)
+    }
+
+    @Test fun 手动添加的同名渠道在保存时即可区分且编号不随删除或修改密钥变化() {
+        val values = profile + mapOf("name" to "DeepSeek", "agents" to emptyList<String>(), "models" to listOf("test/model"))
+        val hosted = "deepseek-" + "a".repeat(32)
+        store.deepSeek(hosted, mapOf("test/model" to "Test"))
+        val a = store.saveFromEditor(values, false)
+        val b = store.saveFromEditor(values + ("apiKey" to "alternate-test"), false)
+        fun name(id: String) = store.get(id).getString("name")
+        assertEquals("DeepSeek", name(hosted))
+        assertEquals("DeepSeek 2", name(a))
+        assertEquals("DeepSeek 3", name(b))
+        store.remove(a)
+        store.saveFromEditor(values + mapOf("name" to name(b), "id" to b,
+            "revision" to ChannelAccess.editRevision(store.get(b)), "apiKey" to "replacement-test"), false)
+        assertEquals("DeepSeek 3", name(b))
+        assertEquals("DeepSeek 2", name(store.saveFromEditor(values, false)))
+        val full = "a".repeat(45) + "🌱b"
+        val long = values + ("name" to full)
+        val first = store.saveFromEditor(long, false)
+        val second = store.saveFromEditor(long, false)
+        assertEquals(full, name(first))
+        assertEquals("a".repeat(45) + " 2", name(second))
+        assertFalse(store.list().toString().contains("-test"))
+    }
+
     @Test fun accountBeforeInstallingAnyAgentThenCodexAndClaudeWithoutDsh() {
         val id = "deepseek-" + "a".repeat(32)
         store.deepSeek(id, mapOf("ds-a" to "A", "ds-b" to "B"))

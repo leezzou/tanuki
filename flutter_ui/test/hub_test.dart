@@ -439,6 +439,7 @@ void main() {
       'busy': true,
       'preparingComponents': true,
       'stage': '安装系统组件',
+      'cancelBatch': 17,
       'phasePercent': 34,
     });
     await open(tester, showDouyaWorkspace);
@@ -447,6 +448,7 @@ void main() {
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
     await tap(tester, '取消准备');
     expect(calls.last.$1, 'hubCancel');
+    expect(calls.last.$2, {'id': 'demo', 'batch': 17});
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

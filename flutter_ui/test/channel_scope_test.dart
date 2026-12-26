@@ -387,6 +387,39 @@ void main() {
     expect(find.text('渠道已暂停'), findsNothing);
   });
 
+  testWidgets('账号分配页可直接重选下架的默认模型，选定后才提交', (tester) async {
+    await mount(tester, cli: true);
+    rows
+      ..clear()
+      ..add({
+        'id': 'key',
+        'revision': 'new',
+        'provider': 'openai',
+        'name': '个人渠道',
+        'agents': ['CODEX'],
+        'visible': ['CODEX'],
+        'needsChoice': ['CODEX'],
+        'shared': true,
+        'model': 'local/basic',
+        'models': ['local/basic', 'local/better'],
+      });
+    await tap(tester, '登录 / API Key');
+    await tap(tester, '按 Agent');
+    await tap(tester, '重新选择模型');
+    await tester.tap(find.widgetWithText(ListTile, '个人渠道'));
+    await tester.pumpAndSettle();
+    expect(writes.where((w) => w.$1 == 'hubBindAgent'), isEmpty);
+    await tap(tester, 'local/better');
+    expect(writes.singleWhere((w) => w.$1 == 'hubBindAgent').$2, {
+      'id': 's',
+      'program': 'CODEX',
+      'scope': 'phone',
+      'profileId': 'key',
+      'revision': 'new',
+      'model': 'local/better',
+    });
+  });
+
   testWidgets('账号页内选模直接切回渠道页，不再压入第二个账号页面', (tester) async {
     await mount(tester, emptyCatalog: true);
     rows.removeWhere((row) => row['id'] != 'off');
@@ -699,6 +732,38 @@ void main() {
     expect(writes.single.$2['revision'], 'current-r');
     expect(writes.single.$2['access']['antigravity'], true);
     expect(writes.single.$2['access']['visible'], contains('ANTIGRAVITY'));
+  });
+
+  testWidgets('当前目录只剩授权的模型时原样确认仍保留范围', (tester) async {
+    await mount(tester);
+    rows.first.addAll({
+      'model': 'local/pro',
+      'models': ['local/pro'],
+      'modelAccess': {
+        'CODEX': ['local/pro'],
+      },
+    });
+    await tap(tester, '登录 / API Key');
+    await tap(tester, 'DeepSeek 账号');
+    await tap(tester, 'Codex');
+    await tap(tester, '确定（1）');
+    await tap(tester, '保存');
+    final access = writes.last.$2['access'] as Map;
+    expect(access['modelAccess']['CODEX'], ['local/pro']);
+    expect(access, isNot(contains('editedLimits')));
+  });
+
+  testWidgets('原模型暂时下架后再次开启可见性不自动开放其他模型', (tester) async {
+    await mount(tester);
+    rows.first.addAll({
+      'visible': ['DSH'],
+      'modelAccess': {'CODEX': <String>[]},
+    });
+    await tap(tester, '登录 / API Key');
+    await tap(tester, 'DeepSeek 账号');
+    await tap(tester, '全部助手');
+    await tap(tester, '保存');
+    expect(writes.last.$2['access']['modelAccess']['CODEX'], isEmpty);
   });
 
   testWidgets('总开关不改变模型范围，按助手设置可见范围后持久化', (tester) async {

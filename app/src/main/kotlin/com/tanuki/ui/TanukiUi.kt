@@ -334,7 +334,6 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
         if (tab == 3 && activeFullscreen) browserFullscreen = false else navigate(1)
     }
     BackHandler(tab == 4) { settingsBack() }
-    val hasRuntimeProgress = fileProgressHost(s, false) == FileProgressHost.RUNTIME
     val progressEntry: @Composable (Modifier) -> Unit = { modifier ->
         // 聊天页用标题显示连接状态，底部只保留可以取消的准备任务和文件传输。
         if (tab != 1 || !s.preparingComponents) OperationProgressEntry(snapshot = s, transfers = model.transfers,
@@ -421,7 +420,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
                         }
                     }
                     2 -> pageStates.SaveableStateProvider("files") {
-                        CompositionLocalProvider(LocalFileOperationOverlay provides if (hasRuntimeProgress) progressEntry else null) {
+                        CompositionLocalProvider(LocalFileOperationOverlay provides FileOperationOverlay(s, progressEntry)) {
                             filesPage(pageContentModifier, bottomInset)
                         }
                     }
@@ -589,7 +588,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         onInstall = { c.command("UBUNTU_INSTALL") },
         onReinstall = { c.command("UBUNTU_REINSTALL") },
         onUninstall = { c.command("UBUNTU_UNINSTALL") },
-        onCancel = { c.command("CANCEL") },
+        onCancel = { c.command("CANCEL") }, cancelBatch = s.cancelBatch,
         versionPickerRequest = ubuntuVersionRequest,
         onVersion={ c.selectVersion(RuntimeComponent.UBUNTU,it) },
         onFailureAction = ubuntuFailure?.let { failure ->
@@ -617,7 +616,7 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
         onInstall = { c.command("NODE_INSTALL") },
         onReinstall = { c.command("NODE_REINSTALL") },
         onUninstall = { c.command("NODE_UNINSTALL") },
-        onCancel = { c.command("CANCEL") },
+        onCancel = { c.command("CANCEL") }, cancelBatch = s.cancelBatch,
         versionPickerRequest = nodeVersionRequest,
         onVersion={ c.selectVersion(RuntimeComponent.NODE,it) },
         onFailureAction = nodeFailure?.let { failure ->

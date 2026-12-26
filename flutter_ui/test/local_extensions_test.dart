@@ -16,6 +16,7 @@ void main() {
     bool ready = true,
     bool? httpReady,
     bool selectionRequired = false,
+    bool invalidSelection = false,
     bool projectRequired = false,
     bool maintenance = false,
     bool empty = false,
@@ -62,6 +63,7 @@ void main() {
           return {
             'revision': revision,
             'ready': ready,
+            if (invalidSelection) 'probeIssue': 'selection',
             if (httpReady != null) 'httpReady': httpReady,
             'agents': [
               {'program': 'CLAUDE', 'title': 'Claude Code'},
@@ -286,6 +288,15 @@ void main() {
     expect(calls.where((c) => c.$2['op'] == 'probe'), hasLength(1));
   });
 
+  testWidgets('运行方式待确认时不允许检测，但保留本机扩展管理入口', (tester) async {
+    await open(tester, ready: false, httpReady: false, invalidSelection: true);
+    await menu(tester, 'docs');
+    expect(find.text('检测连接'), findsNothing);
+    expect(find.text('确认运行方式后可检测'), findsOneWidget);
+    expect(find.text('分配助手'), findsOneWidget);
+    expect(calls.single.$1, 'hubExtLocalList');
+  });
+
   testWidgets('环境已停止时 HTTP 也不能检测，保留设置入口', (tester) async {
     await open(tester, ready: false, httpReady: false);
     await menu(tester, 'docs');
@@ -323,6 +334,9 @@ void main() {
     expect(find.textContaining('请在「运行环境」中确认运行方式'), findsOneWidget);
     expect(find.textContaining('检查服务配置'), findsNothing);
     expect(calls.where((entry) => entry.$2['op'] == 'probe'), hasLength(1));
+    await menu(tester, 'shell-tools');
+    expect(find.text('确认运行方式后可检测'), findsOneWidget);
+    expect(find.text('检测连接'), findsNothing);
   });
 
   testWidgets('探测与删除各自确认，切换后即使回到原主机也不可提交', (tester) async {

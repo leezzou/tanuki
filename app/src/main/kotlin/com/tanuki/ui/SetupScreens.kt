@@ -91,7 +91,17 @@ internal fun SetupOverview(model:TanukiUiModel,c:TanukiUiCallbacks,openDsh:()->U
         if(s.setupIdle) {
             if(step==0 && controls.canSelect(RuntimeComponent.UBUNTU, comp) && comp.ubuntuAutomatic && !comp.ubuntuInstalled && model.ubuntuSpeed.measuredAtMillis==0L && !model.ubuntuSpeed.running)c.testSources(RuntimeComponent.UBUNTU)
             if(step==1 && controls.canSelect(RuntimeComponent.NODE, comp) && comp.nodeAutomatic && !comp.nodeInstalled && model.nodeSpeed.measuredAtMillis==0L && !model.nodeSpeed.running)c.testSources(RuntimeComponent.NODE)
-            if(step==3 && model.versions.isEmpty())c.checkUpdates()
+        }
+    }
+    if (step == 3) {
+        // 每次进入只自动查询一次。已有查询也算一次，取消或失败后由用户手动刷新。
+        val checking = s.versionActivity == UpdateState.CHECKING || s.update == UpdateState.CHECKING
+        var requested by rememberSaveable { mutableStateOf(checking || model.versions.isNotEmpty()) }
+        LaunchedEffect(checking, s.setupIdle) {
+            if (!requested && (checking || s.setupIdle)) {
+                requested = true
+                if (!checking && model.versions.isEmpty()) c.checkUpdates()
+            }
         }
     }
     val steps=listOf(

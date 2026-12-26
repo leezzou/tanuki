@@ -220,6 +220,101 @@ class FilesBrowserPresentationTest {
             File(this, ".hidden.txt").writeText("hidden fixture")
         }
     }
+    @Test fun skippedCopiesQueueByBatchAndForgetDetailsWhenWorkspaceChanges() {
+        val activity = launch()
+        val cache = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "files-results-").toFile()
+        try {
+            fun workspace(name: String): Paths {
+                val root = File(cache, name).apply { check(mkdir()) }
+                return Paths(object : ContextWrapper(context) { override fun getFilesDir() = root })
+            }
+            val first = workspace("first")
+            val second = workspace("second")
+            val project = File(first.workspaces, "demo").apply { check(mkdir()) }
+            val inbox = File(project, "inbox").apply { check(mkdir()) }
+            for (file in listOf("one.txt", "two.txt")) {
+                File(project, file).writeText("source")
+                File(inbox, file).writeText("destination")
+            }
+            val next = File(second.workspaces, "demo").apply { check(mkdir()) }
+            File(next, "fresh.txt").writeText("next")
+            val manager = mutableStateOf(WorkspaceFileManager(first))
+            ui {
+                activity.setContent {
+                    TanukiTheme {
+                        WorkspaceFilesPage(manager.value, {}, {}, Modifier.fillMaxSize().safeDrawingPadding())
+                    }
+                }
+            }
+            fun copy(name: String) {
+                click("${name}的操作")
+                click("复制")
+                click("inbox")
+                click("复制到这里")
+                find("查看")
+            }
+            click("demo")
+            // 两次提示文案完全相同，第一批未处理时第二批也已完成。
+            copy("one.txt")
+            copy("two.txt")
+            click("查看")
+            find("· one.txt")
+            assertFalse(nodes().any { matches(it, "· two.txt") })
+            click("关闭")
+            click("查看")
+            find("· two.txt")
+            assertFalse(nodes().any { matches(it, "· one.txt") })
+            click("关闭")
+            // 内容完全相同的操作也能分别查看。第二次查看时切换到同名目录，第三批仍在排队。
+            repeat(3) { copy("one.txt") }
+            click("查看")
+            find("· one.txt")
+            click("关闭")
+            click("查看")
+            find("· one.txt")
+            val replacement = WorkspaceFileManager(second)
+            ui { manager.value = replacement }
+            find("fresh.txt")
+            instrumentation.waitForIdleSync()
+            assertFalse(nodes().any { matches(it, "复制结果") || matches(it, "查看") || matches(it, "· one.txt") })
+            for (file in listOf("one.txt", "two.txt")) assertEquals("destination", File(inbox, file).readText())
+        } finally {
+            ui { activity.finish() }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test fun viewSkippedCopyWhileReadingKeepsReaderAndShowsTheCorrectResultImmediately() {
+        val folder = fixture()
+        val existing = File(folder, "inbox/hello.txt").apply { writeText("synthetic destination") }
+        val activity = launch()
+        try {
+            openFromChatDrawer("文件", ::nodes)
+            click(folder.name)
+            click("hello.txt的操作")
+            click("复制")
+            click("inbox")
+            click("复制到这里")
+            find("查看")
+            click("hello.txt")
+            val actionBar = Rect().also(find("导出此文件")::getBoundsInScreen)
+            val feedback = Rect().also(find("查看")::getBoundsInScreen)
+            assertTrue("结果提示不得挡住阅读器操作栏", feedback.bottom <= actionBar.top)
+            click("查看")
+            find("复制结果")
+            find("同名已存在（1 个）")
+            click("关闭")
+            find("关闭文件")
+            assertEquals("synthetic destination", existing.readText())
+            click("关闭文件")
+            find("hello.txt")
+            assertFalse(nodes().any { matches(it, "复制结果") })
+        } finally {
+            ui { activity.finish() }
+            folder.deleteRecursively()
+        }
+    }
+
     @Test fun fileEditingCopyPickerAndSelectionWorkThroughActualActivity() {
         val folder = fixture()
         val activity = launch()

@@ -2,6 +2,7 @@ package com.tanuki
 
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
+import com.tanuki.agents.LocalExtensions
 import com.tanuki.agents.McpLink
 import com.tanuki.chat.readProgramInventory
 import com.tanuki.chat.readSetup
@@ -106,10 +107,32 @@ class RuntimeBackendDeviceTest {
         check(!owner.rootAccess.allowed)
         val previous = owner.current.id
         try {
+            // 仅内存配置，模拟设置页已打开。未确认时不能执行命令、启动 MCP 或获取授权。
+            val tools = LocalExtensions(manager, object : SecretVault {
+                private var value: String? = null
+                override fun get(name: String) = value
+                override fun put(name: String, value: String) { this.value = value }
+                override fun remove(name: String) { value = null }
+            })
+            val method = "hubExtLocalServer"
+            tools.manage(method, mapOf("op" to "create", "revision" to 0L, "name" to "fixture",
+                "agents" to emptyList<String>(), "http" to false, "command" to "/bin/false", "args" to emptyList<String>()))
+            suspend fun menu() = tools.manage("hubExtLocalList", emptyMap<String,Any>()) as Map<*,*>
+            assertEquals(true, menu()["ready"])
             // 模拟上次手动选择 chroot，本次未获授权。此用例不申请或伪造 Root。
             EngineLaunchPreferences.store(context,RootLaunch.COMPAT,automatic = false)
             val status = owner.rootAccess.status
             assertTrue(owner.picker().fallback)
+            val unavailable = menu()
+            assertEquals(false, unavailable["ready"])
+            assertEquals(false, unavailable["httpReady"])
+            assertEquals("selection", unavailable["probeIssue"])
+            val response = tools.manage(method, mapOf("op" to "probe", "revision" to 1L, "name" to "fixture")) as Map<*,*>
+            assertEquals("selection", response["issue"])
+            assertEquals(false, response["ok"])
+            assertFalse(manager.hasLiveChild)
+            assertEquals(0, manager.localAgentCount)
+            assertEquals(status, owner.rootAccess.status)
             // 仅验证离线盘点，不写入程序、提交账号或发起公网请求。
             val denied = runCatching { manager.openAgentInventory(null).close() }.exceptionOrNull()
             assertTrue(denied is AgentBusy)
@@ -133,6 +156,10 @@ class RuntimeBackendDeviceTest {
             assertEquals(owner.current.id,EngineLaunchPreferences.preferredId(context))
             assertFalse(owner.current.getCapabilities().privileged)
             assertFalse(owner.picker().fallback)
+            val resumed = menu()
+            assertEquals(true, resumed["ready"])
+            assertEquals(true, resumed["httpReady"])
+            assertNull(resumed["probeIssue"])
             assertTrue(owner.current.healthCheck())
         } finally {
             owner.select(previous)

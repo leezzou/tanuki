@@ -49,7 +49,11 @@ bool _canChoose(Wire row, String program) {
   return true;
 }
 
+bool _needsChoice(Wire row, String program) =>
+    (row['needsChoice'] as List?)?.contains(program) == true;
+
 String _choiceFor(Wire row, String program) {
+  if (_needsChoice(row, program)) return '';
   final preferred = (row['choices'] as Map?)?[program];
   final fallback = row['model'] as String? ?? '';
   final ids = _scopeModels(row, program);
@@ -340,6 +344,7 @@ class _ChannelScopeState extends State<_ChannelScope> {
           )
           .toSet();
   late final catalog = _channelModels(widget.row);
+  final editedLimits = <String>{};
   late final limits = <String, List<String>>{
     for (final id in widget.clients)
       if ((widget.row['modelAccess'] as Map?)?[id] is List)
@@ -356,7 +361,14 @@ class _ChannelScopeState extends State<_ChannelScope> {
       channel: widget.row,
     );
     if (result == null || !mounted) return;
+    // 当前目录可能只是账号的一部分。原样确认不改变限制，也不能重新打开已经隐藏的助手。
+    final previous = limits[id] ?? catalog;
+    if (result.length == previous.length &&
+        previous.toSet().containsAll(result)) {
+      return;
+    }
     setState(() {
+      editedLimits.add(id);
       if (result.length == catalog.length) {
         limits.remove(id);
       } else {
@@ -370,10 +382,10 @@ class _ChannelScopeState extends State<_ChannelScope> {
     });
   }
 
+  // 目录暂时缺少原模型时，可见性开关不能自动授予所有其他模型。
   void _enable(String id, bool value) {
     if (value) {
       active.add(id);
-      if (limits[id]?.isEmpty == true) limits.remove(id);
     } else {
       active.remove(id);
     }
@@ -396,6 +408,9 @@ class _ChannelScopeState extends State<_ChannelScope> {
               onPressed: () => Navigator.of(context).pop(<String, dynamic>{
                 'visible': widget.clients.where(active.contains).toList(),
                 'modelAccess': limits,
+                if (editedLimits.isNotEmpty &&
+                    (_isPlan(widget.row) || _isDeepSeek(widget.row)))
+                  'editedLimits': editedLimits.toList(),
                 if (widget.clients.contains('ANTIGRAVITY'))
                   'antigravity': active.contains('ANTIGRAVITY'),
               }),

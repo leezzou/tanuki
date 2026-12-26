@@ -81,8 +81,8 @@ internal fun SetupJourneyContent(
             }
             Text("可在后台继续。", style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant)
-            if (progress.canCancel) TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("停止准备")
+            if (progress.canCancel) key(snapshot.cancelBatch) {
+                TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("停止准备") }
             }
         }
         journey.action?.let { label ->

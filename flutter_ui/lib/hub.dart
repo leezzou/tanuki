@@ -65,6 +65,7 @@ class _HubRow extends StatelessWidget {
     this.icon,
     this.label,
     this.onTap, {
+    super.key,
     this.detail,
     this.end,
     this.singleLine = false,
@@ -366,7 +367,6 @@ class _HubPageState extends State<_HubPage> {
             : null,
       );
       final groups = <String, List<_HubRow>>{
-        if (latest.isNotEmpty) '': [appUpdate],
         '账号与助手': [
           _HubRow(
             Icons.manage_accounts_outlined,
@@ -453,7 +453,8 @@ class _HubPageState extends State<_HubPage> {
             Navigator.popUntil(context, (route) => route.isFirst);
             chat.action('hubGuide');
           }),
-          if (latest.isEmpty) appUpdate,
+          // 常规设置页由标题栏承载更新。搜索时只在所属分组返回一次。
+          if (search.isNotEmpty && !chat.has('relayOnly')) appUpdate,
           _HubRow(
             Icons.info_outline_rounded,
             '关于与诊断',
@@ -515,6 +516,9 @@ class _HubPageState extends State<_HubPage> {
                 slivers: [
                   _HubBar(
                     settings ? '设置' : '工作台',
+                    update: settings && search.isEmpty && !chat.has('relayOnly')
+                        ? appUpdate
+                        : null,
                     settings: settings
                         ? null
                         : () => showDouyaSettings(context, chat),
@@ -580,6 +584,7 @@ class _RuntimePage extends StatelessWidget {
     listenable: chat,
     builder: (context, _) {
       final busy = chat.has('busy');
+      final batch = chat.number('cancelBatch');
       final hasDsh = _dshInstalled(chat);
       final next = hasDsh && chat.has('updateAvailable');
       final checking = chat.has('dshChecking');
@@ -680,11 +685,13 @@ class _RuntimePage extends StatelessWidget {
                   ),
                 if (busy && chat.has('preparingComponents')) ...[
                   _PreparationStatus(chat),
-                  _HubRow(
-                    Icons.cancel_outlined,
-                    '取消准备',
-                    () => chat.action('hubCancel'),
-                  ),
+                  if (batch > 0)
+                    _HubRow(
+                      Icons.cancel_outlined,
+                      '取消准备',
+                      () => chat.action('hubCancel', {'batch': batch}),
+                      key: ValueKey(batch),
+                    ),
                 ] else if (busy && !chat.has('remote'))
                   _HubRow(
                     Icons.timelapse_rounded,

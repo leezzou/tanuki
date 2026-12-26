@@ -133,7 +133,8 @@ class UpdateManager(
     private suspend fun installLatestWhenIdle(
         release: Release, current: String, checkedAt: Long, install: DshInstallTarget,
     ) {
-        manager.state.update { it.copy(update = UpdateState.STAGING, stage = "校验官方 DSH 最新版",
+        val batch = manager.batches.register(currentCoroutineContext().job)
+        manager.state.update { it.copy(updateBatch = batch, update = UpdateState.STAGING, stage = "校验官方 DSH 最新版",
             failedOperation = null, error = "", failure = null, download = null, bytes = 0, total = -1) }
         try {
             // 长时间等待用户停止服务后重新取标签，不把旧检查结果当作最新发布。
@@ -168,7 +169,8 @@ class UpdateManager(
                     snapshot = {
                         manager.state.update { it.copy(update = UpdateState.BACKUP, stage = "保存升级前的数据快照") }
                         val snapshot = DataSnapshots.create(paths)
-                        currentCoroutineContext().ensureActive()
+                        // 写入失败时还会调用同一个 write 回滚，必须在进入写入流程前完成交接。
+                        manager.batches.beginCommit(batch, currentCoroutineContext().job)
                         snapshot.name
                     },
                     write = {
@@ -213,22 +215,31 @@ class UpdateManager(
             manager.versionGate.withLock {
                 val startedAt = System.currentTimeMillis()
                 val retryId = manager.beginOperationRetry(::check)
-                manager.state.update { it.versionStep(UpdateState.CHECKING).copy(stage = "获取官方 DSH 版本列表", error = "", failure = null, download = null, bytes = 0, total = -1, phasePercent = null) }
+                val owner = currentCoroutineContext().job
+                val batch = manager.batches.register(owner)
+                manager.state.update { it.versionStep(UpdateState.CHECKING).copy(updateBatch = batch, stage = "获取官方 DSH 版本列表", error = "", failure = null, download = null, bytes = 0, total = -1, phasePercent = null) }
                 try {
-                    val metadata = fetch()
-                    val versions = metadata.getJSONObject("versions")
-                    val ordered = versions.keys().asSequence().filter { it.matches(DshVersions.VERSION) }
-                        .sortedWith { a,b -> VersionOrder.compare(b,a) }.toList()
-                    val current = DshVersions.reinstallVersion(manager.paths.engines,manager.paths.metadata())
-                    val list = DshVersions.listed(ordered,current,metadata.optJSONObject("dist-tags")?.optString("latest")).map { version ->
-                        val item = versions.getJSONObject(version); val dist = item.getJSONObject("dist")
-                        val source = dist.getString("tarball")
-                        require(URL(source).protocol == "https" && URL(source).host == "registry.npmjs.org")
-                        Release(version, dist.getString("integrity"), source, item.optJSONObject("engines")?.optString("node", "未声明") ?: "未声明",
-                            "官方 npm 发行版；详细变更请查阅官方仓库。${if ('-' in version) "预发布版本。" else ""}", File(manager.paths.engines, "$version/.web-verified").exists())
+                    val (metadata, candidate, list) = try {
+                        val metadata = fetch()
+                        owner.ensureActive()
+                        val candidate = metadata.getJSONObject("dist-tags").getString("latest")
+                        val versions = metadata.getJSONObject("versions")
+                        val ordered = versions.keys().asSequence().filter { it.matches(DshVersions.VERSION) }
+                            .sortedWith { a,b -> VersionOrder.compare(b,a) }.toList()
+                        val current = DshVersions.reinstallVersion(manager.paths.engines,manager.paths.metadata())
+                        val list = DshVersions.listed(ordered, current, candidate).map { version ->
+                            val item = versions.getJSONObject(version); val dist = item.getJSONObject("dist")
+                            val source = dist.getString("tarball")
+                            require(URL(source).protocol == "https" && URL(source).host == "registry.npmjs.org")
+                            Release(version, dist.getString("integrity"), source, item.optJSONObject("engines")?.optString("node", "未声明") ?: "未声明",
+                                "官方 npm 发行版；详细变更请查阅官方仓库。${if ('-' in version) "预发布版本。" else ""}", File(manager.paths.engines, "$version/.web-verified").exists())
+                        }
+                        Triple(metadata, candidate, list)
+                    } finally {
+                        // 同步读取不会随协程取消而中断。发布结果和报告失败前都要与同批取消决出先后。
+                        manager.batches.beginCommit(batch, owner)
                     }
                     releases.value = list
-                    val candidate = metadata.getJSONObject("dist-tags").getString("latest")
                     try { onCheckCompleted(candidate, startedAt) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Throwable) { }
@@ -331,7 +342,8 @@ class UpdateManager(
                     val prepared = JSONObject().put("candidate", release.version).put("phase", "staging").toString()
                     DataSnapshots.commit(manager.paths, "update-transaction", prepared)
                     staging = prepared
-                    manager.state.update { it.copy(update = UpdateState.STAGING,stage="准备 DSH ${release.version}",error="",failure=null,download=null,bytes=0,total=-1) }
+                    val batch = manager.batches.register(coroutineContext.job)
+                    manager.state.update { it.copy(updateBatch = batch, update = UpdateState.STAGING,stage="准备 DSH ${release.version}",error="",failure=null,download=null,bytes=0,total=-1) }
                     install.prepare(release.node, activate = true)
                     // Keep the exact old program available to the data snapshot's restore path.
                     if(hasMetadata && previous!=release.version && !manager.components.state.value.dshInstalled) {
@@ -354,6 +366,7 @@ class UpdateManager(
                             requireFirstInstall()
                             journal.put("firstInstall", true)
                         }
+                        manager.batches.beginCommit(batch, currentCoroutineContext().job)
                         DataSnapshots.commit(manager.paths, "update-transaction", journal.toString())
                         manager.state.update { it.copy(update = UpdateState.SWITCHING, stage = "切换到 DSH ${release.version}", phasePercent = null, download = null, bytes = 0, total = -1) }
                         DataSnapshots.commit(manager.paths, "installed.json", metadata.toString())
@@ -438,7 +451,8 @@ class UpdateManager(
                     val install = installerOrRefuse(retryId) ?: return@launch
                     val replace = mayReplaceProgram(release, repair)
                     val label = if (replace) "修复" else "安装备用"
-                    manager.state.update { it.versionStep(UpdateState.STAGING).copy(
+                    val batch = manager.batches.register(coroutineContext.job)
+                    manager.state.update { it.versionStep(UpdateState.STAGING).copy(updateBatch = batch,
                         stage="$label DSH ${release.version}", error="", failure=null, download=null, bytes=0, total=-1) }
                     install.prepare(release.node, activate = false)
                     manager.installEngine(release.version, release.integrity, replaceExisting = replace) { candidate ->

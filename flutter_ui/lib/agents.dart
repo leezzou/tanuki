@@ -735,7 +735,7 @@ class _AgentPickerState extends State<_AgentPicker> {
       }
       widget.onSelect({...selection, 'scope': scope, 'useDefault': true});
     } else if (channels.isNotEmpty) {
-      final selected = bound == null
+      final selected = bound == null || _needsChoice(bound, program)
           ? await _pickLaunchModel(ctx, label, program, channels)
           : (bound, _choiceFor(bound, program));
       if (selected == null ||
@@ -1570,6 +1570,8 @@ class _AgentPickerState extends State<_AgentPicker> {
                             : ok && channels.isNotEmpty
                             ? selected == null
                                   ? '选择模型 · ${channels.length} 个渠道'
+                                  : _needsChoice(selected, program)
+                                  ? '原模型不可用，重新选择'
                                   : _usesDshLogin(selected)
                                   ? '本机 DSH · ${_channelLabel(selected, model)}'
                                   : "${selected['name']} · ${_channelLabel(selected, model)}"

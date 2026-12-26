@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -95,6 +96,7 @@ fun RuntimeComponentCard(
     onReinstall: () -> Unit,
     onUninstall: () -> Unit,
     onCancel: () -> Unit,
+    cancelBatch: Long,
     onVersion: (String) -> Unit = {},
     versionPickerRequest: Int = 0,
     sourceControls: @Composable () -> Unit = {},
@@ -244,13 +246,12 @@ fun RuntimeComponentCard(
                 val progress = model.progress
                 if (progress != null) {
                     ComponentDownloadProgress(progress)
-                    OutlinedButton(
-                        onClick = onCancel,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                        enabled = true
-                    ) { Text("取消下载") }
+                    key(cancelBatch) {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) { Text("取消下载") }
+                    }
                 } else {
                     val canAct = model.actionsEnabled && model.canInstall
                     val busy = !model.actionsEnabled

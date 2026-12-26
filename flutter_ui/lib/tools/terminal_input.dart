@@ -80,24 +80,34 @@ class _SessionTerminal extends _TerminalScreen {
   // 解析器跨批接续，避免大段普通日志先转成整型列表再逐字判断转义和字符宽度。
   late final _stream = EscapeParser(this);
   bool _inEscape = false;
+  static const _minRun = 512;
 
   @override
   void write(String data) {
     _printedLast = false;
     var offset = 0;
-    if (data.length >= 512 &&
+    _largePlain = false;
+    if (data.length >= _minRun &&
         history != null &&
         !_inEscape &&
         !insertMode &&
         !isUsingAltBuffer) {
-      offset = _plainPrefix(data);
+      offset = _plainPrefix(data, 0);
+      // 含控制符或宽字符的批次即使恢复了整行填充，也不能获得额外的空闲解析额度。
+      _largePlain = offset == data.length && data.length >= 16384;
+      while (data.length - offset > _minRun) {
+        final next = _resumeAt(data, offset);
+        if (next == data.length) break;
+        _parseSpecial(data.substring(offset, next));
+        offset = next;
+        if (_inEscape || insertMode || isUsingAltBuffer) break;
+        final end = _plainPrefix(data, offset);
+        if (end == offset) break;
+        offset = end;
+      }
     }
-    _largePlain = offset == data.length && data.length >= 16384;
     if (offset < data.length) {
-      _inEscape = true;
-      _stream.write(offset == 0 ? data : data.substring(offset));
-      // 未闭合的 CSI、OSC 或字符集指定会回滚至该序列开头，后续批次交还原解析器。
-      _inEscape = _stream.tokenBegin == _stream.tokenEnd;
+      _parseSpecial(offset == 0 ? data : data.substring(offset));
     }
     // ESC 的结束字母本身也是 ASCII。只认可直接填入或被解析器独立消费的末字，宽度由单元数据决定。
     if (data.isNotEmpty &&
@@ -108,16 +118,39 @@ class _SessionTerminal extends _TerminalScreen {
     notifyListeners();
   }
 
-  int _plainPrefix(String data) {
+  void _parseSpecial(String data) {
+    _inEscape = true;
+    _stream.write(data);
+    // 未闭合的 CSI、OSC 或字符集指定会回滚至该序列开头，后续数据交还原解析器。
+    _inEscape = _stream.tokenBegin == _stream.tokenEnd;
+  }
+
+  // 找连续的普通日志，避开 UTF-16 代理对。先让 xterm 解析开头 32 个字符，
+  // 留出常见颜色序列的空间。切点只是候选，能否恢复仍由真实解析状态决定。
+  int _resumeAt(String data, int offset) {
+    var start = offset + 1;
+    while (start + _minRun <= data.length) {
+      // 从候选段末尾往前检查，遇到非普通字符便可跳过它之前的所有位置。
+      var i = start + _minRun - 1;
+      for (; i >= start; i--) {
+        final code = data.codeUnitAt(i);
+        if ((code < 0x20 || code > 0x7e) && code != 13 && code != 10) break;
+      }
+      if (i < start) return start + 32;
+      start = i + 1;
+    }
+    return data.length;
+  }
+
+  int _plainPrefix(String data, int pos) {
     final target = buffer;
     final width = viewWidth;
-    if (width < 3) return 0;
+    if (width < 3) return pos;
     // DEC 线框等字符集会改写码位。只在可打印 ASCII 全部原样映射时整行填充。
     for (var ch = 0x20; ch <= 0x7e; ch++) {
-      if (target.charset.translate(ch) != ch) return 0;
+      if (target.charset.translate(ch) != ch) return pos;
     }
     final style = cursor;
-    var pos = 0;
     while (pos < data.length) {
       var code = data.codeUnitAt(pos);
       if (code == 0x0d || code == 0x0a) {

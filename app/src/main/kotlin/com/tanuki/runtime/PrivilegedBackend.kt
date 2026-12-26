@@ -59,7 +59,7 @@ internal val CommandKind.inPrivilegedGuest: Boolean get() = when (this) {
 
 internal abstract class PrivilegedBackend(
     owner: RuntimeCoordinator, private val native: NativeRootMode
-) : LinuxBackend(owner, native.id, native.title) {
+) : LinuxBackend(owner, native.id, native.title, routes) {
     final override val registration = native.registration
     final override val description get() = native.description(owner.rootAccess.kernel)
 
@@ -78,8 +78,11 @@ internal abstract class PrivilegedBackend(
         )
     }
 
-    final override fun loader(command: GuestCommand): LinuxBackend =
-        if (command.kind.inPrivilegedGuest) this else owner.compatible
+    companion object {
+        val routes = LinuxRoutes { kind ->
+            if (kind.inPrivilegedGuest) GuestRoute.SELF else GuestRoute.COMPATIBLE
+        }
+    }
 
     final override fun plan(launch: GuestLaunch): EngineLaunchPlan {
         val layout = launch.privateMounts()

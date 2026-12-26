@@ -51,7 +51,10 @@ data class Snapshot(
     /** 仅当前操作持有；失败时复制到错误模型，结束后不污染下一次失败。 */
     val operationRetry: FailureRetry? = null,
     /** 版本查询和备用程序准备可与待验收状态共存。 */
-    val versionActivity: UpdateState? = null
+    val versionActivity: UpdateState? = null,
+    /** 仅当前进程有效。两类任务可同时存在，分别关联取消操作。 */
+    val operationBatch: Long = 0L,
+    val updateBatch: Long = 0L,
 )
 class Paths(context: Context) {
     val base = context.filesDir

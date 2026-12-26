@@ -5,6 +5,8 @@ import androidx.activity.ComponentActivity
 import com.tanuki.device.PhoneControlActivity
 import com.tanuki.runtime.AgentProgram
 import com.tanuki.runtime.AgentUpgrade
+import com.tanuki.runtime.usingPhone
+import com.tanuki.runtime.operationActive
 import com.tanuki.ui.*
 import com.tanuki.web.DshAttachmentKind
 import io.flutter.plugin.common.MethodCall
@@ -245,7 +247,16 @@ internal class ChatActions(
             "hangup" -> voice.hangup()
             "mute" -> voice.mute()
             "interrupt" -> voice.interrupt()
-            "agentInventory" -> agents.refreshPrograms()
+            "agentInventory" -> {
+                if (call.hasArgument("scope") || call.hasArgument("engine")) {
+                    val runtime = (activity.application as com.tanuki.TanukiApp).runtime
+                    val current = runtime.state.value
+                    if (agents.remote || !current.remote.usingPhone || current.operationActive ||
+                        agents.scopeId != str("scope") || agents.current != null || agents.setup.frames().isNotEmpty() ||
+                        runtime.backends.stopped || !runtime.backends.picker().canInspectPhone(str("engine"))) return
+                }
+                agents.refreshPrograms()
+            }
             "agentUpdates" -> {
                 require(str("scope") == agents.scopeId)
                 val only = call.argument<String>("program")?.let { AgentProgram.valueOf(it) }

@@ -20,6 +20,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+// 自动清点只读本机免 Root 环境。手动后端降级、停止或正在安装时保留选择器。
+internal fun RuntimePicker.canInspectPhone(engine: String?) =
+    engine != null && engine == decision.active && !fallback && !inUse &&
+        options.any { it.id == engine && it.available && !it.privileged }
+
 /** 运行时收尾期间，下载和启动阶段可能仍保存上一次的就绪文案。 */
 internal fun currentLocalStage(snapshot: Snapshot): String =
     if (snapshot.service == ServiceState.STOPPING) "正在停止本机服务" else snapshot.stage
@@ -462,6 +467,8 @@ internal class WorkspaceHub(
         return mapOf(
             "channelRevision" to channelRevision,
             "localExtensions" to (!agents.remote && s.remote.usingPhone),
+            "phoneInventory" to (!agents.remote && s.remote.usingPhone && !s.operationActive &&
+                !runtime.backends.stopped && picker.canInspectPhone(actual)),
             "localDshExtensions" to (!agents.remote && s.remote.usingPhone && s.service == ServiceState.RUNNING),
             "agentToolsAvailable" to (!agents.remote && s.remote.usingPhone &&
                 agents.current?.let { it.program in com.tanuki.agents.DeviceToolPolicy.supported &&
@@ -482,7 +489,7 @@ internal class WorkspaceHub(
             "ubuntu" to s.ubuntu, "node" to s.node, "dsh" to s.dsh, "candidate" to s.candidate,
             "dshUpdate" to s.update.name,
             "updateAvailable" to (s.update == UpdateState.AVAILABLE && s.candidate.isNotBlank()),
-            "preparingComponents" to s.preparingComponents, "phasePercent" to s.phasePercent,
+            "cancelBatch" to s.cancelBatch, "preparingComponents" to s.preparingComponents, "phasePercent" to s.phasePercent,
             "serviceStarting" to (s.remote.usingPhone && s.service == ServiceState.STARTING),
             "serviceStopping" to (s.remote.usingPhone && s.service == ServiceState.STOPPING),
             "serviceFailed" to (s.remote.usingPhone && s.service in setOf(ServiceState.FAILED, ServiceState.INTERRUPTED)),
@@ -608,7 +615,16 @@ internal class WorkspaceHub(
                 command(call.method)
                 null
             }
-            "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubInstallDsh", "hubCancel", "hubRemote" -> {
+            "hubCancel" -> {
+                val expected = when (val batch = (call.arguments as? Map<*, *>)?.get("batch")) {
+                    is Long -> batch
+                    is Int -> batch.toLong()
+                    else -> return null
+                }
+                runtime.cancelOperation(expected)
+                null
+            }
+            "hubGuide", "hubNext", "hubBack", "hubSkip", "hubDone", "hubPrepare", "hubInstallDsh", "hubRemote" -> {
                 command(call.method)
                 null
             }

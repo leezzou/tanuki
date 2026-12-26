@@ -2,9 +2,10 @@ part of 'main.dart';
 
 /// 顶部标题随滚动收起，始终保留返回操作，不改变内容区的宽度。
 class _HubBar extends StatelessWidget {
-  const _HubBar(this.title, {this.settings});
+  const _HubBar(this.title, {this.settings, this.update});
   final String title;
   final VoidCallback? settings;
+  final _HubRow? update;
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -16,6 +17,8 @@ class _HubBar extends StatelessWidget {
       backgroundColor: colors.surface.withValues(alpha: .86),
       foregroundColor: colors.onSurface,
     );
+    // 预留相同的点击区域，收到更新时只替换版本文案与红点。
+    final updateWidth = math.min(MediaQuery.sizeOf(context).width * .48, 174.0);
     const collapsed = 56.0;
     final open = compact ? collapsed : 108.0;
     return SliverAppBar(
@@ -30,6 +33,15 @@ class _HubBar extends StatelessWidget {
       leadingWidth: 68,
       leading: Center(child: BackButton(style: controls)),
       actions: [
+        if (update case final entry?)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 12),
+            child: SizedBox(
+              width: updateWidth,
+              height: 48,
+              child: _HubUpdateButton(entry),
+            ),
+          ),
         if (settings != null)
           Padding(
             padding: const EdgeInsetsDirectional.only(end: 10),
@@ -49,28 +61,41 @@ class _HubBar extends StatelessWidget {
                   0.0,
                   1.0,
                 );
-          final x = 68 - 46 * fraction;
+          // 收起时先横移避开返回键，再向上对齐。中等大字也不会扫过按键。
+          final slide = const Interval(.6, 1).transform(fraction);
+          final rise = const Interval(0, .6).transform(fraction);
+          final covered =
+              context
+                  .dependOnInheritedWidgetOfExactType<
+                    FlexibleSpaceBarSettings
+                  >()
+                  ?.isScrolledUnder ??
+              true;
           return ColoredBox(
-            color: colors.surface.withValues(
-              alpha: compact ? 0 : .97 * (1 - fraction),
-            ),
+            // 紧凑布局没有展开过程。正文一旦滚入标题下方必须完全遮住。
+            color: covered
+                ? colors.surface
+                : colors.surface.withValues(alpha: compact ? 0 : 1 - fraction),
             child: Padding(
               padding: EdgeInsetsDirectional.only(
-                start: x,
-                end: 64,
-                bottom: 11 + fraction * 2,
+                start: 68 - 46 * slide,
+                end: update == null ? 64 : updateWidth + 22,
+                bottom: slide * 13,
               ),
               child: Align(
-                alignment: AlignmentDirectional.bottomStart,
+                alignment: AlignmentDirectional(-1, rise),
                 child: Semantics(
                   header: true,
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontSize: 20 + 6 * fraction,
-                      fontWeight: FontWeight.w700,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontSize: 20 + 6 * fraction,
+                        height: 1.1,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 ),
@@ -78,6 +103,72 @@ class _HubBar extends StatelessWidget {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+class _HubUpdateButton extends StatelessWidget {
+  const _HubUpdateButton(this.entry);
+  final _HubRow entry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final detail = entry.detail;
+    // 版本号的末位也要显示。两行独立缩放，版本长度变化不影响标题位置。
+    Widget line(String text, TextStyle? style) => Expanded(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: AlignmentDirectional.centerStart,
+        child: Text(text, maxLines: 1, style: style),
+      ),
+    );
+    return Pressable(
+      child: Material(
+        color: colors.primary.withValues(alpha: .08),
+        borderRadius: BorderRadius.circular(18),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: entry.onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            child: Row(
+              children: [
+                _UpdateMark(
+                  Icon(entry.icon, size: 20, color: colors.primary),
+                  entry.updateDot,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      line(
+                        entry.label,
+                        theme.textTheme.labelLarge?.copyWith(
+                          color: colors.onSurface,
+                          fontWeight: FontWeight.w600,
+                          height: 1.15,
+                        ),
+                      ),
+                      if (detail != null)
+                        line(
+                          detail,
+                          theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                            fontSize: 12,
+                            height: 1.15,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

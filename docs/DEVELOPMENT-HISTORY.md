@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-26 电脑连接与模型选择
+
+[0.1.50](https://github.com/leezzou/tanuki/releases/tag/v0.1.50) 由 9a85edb1eb48185c087f73c46c6b20b65e88c778 经 [PR #141](https://github.com/leezzou/tanuki/pull/141) 合至 f1820459ebf7ef9f59495ca35d761643aac27518。加入从连接页进入电脑终端和助手的操作，明确调用发生在手机还是电脑。电脑操作见[连接电脑](REMOTE-HOST.md)，后续登录信息编辑保留主机身份校验。
+
+多账号、撤销授权、合成模型调用、冷启动和终端输出的证据与故障记录见[测试报告](TEST-REPORT.md)、[基准测试](RUNTIME-BENCHMARK.md)和[更新记录](APP-UPDATES.md)。开发签名的应用内覆盖升级与个人设备、真实 DeepSeek 403、跨公网连接和物理 Root 设备分开验收。保留[特权后端](ROOT-RUNTIME.md)的实机检查步骤。
+
 ## 2026-12-26 对话渠道与独立安装
 
 [0.1.49](https://github.com/leezzou/tanuki/releases/tag/v0.1.49) 的提交 e55552964c551eb06e945e4fcf877e6dcfde1dc4 经 [PR #140](https://github.com/leezzou/tanuki/pull/140) 合入 3bcf18eb862a1af1369cdebab6ba5a3329b5a4cd。开发签名包 com.tanuki.modern.workspacecheck，Android ARM64，版本码 54，minSdk 26，targetSdk 28，31,998,448 字节，SHA-256 为 fcf633a3f60f8b9766b9191a2c8cd223c8c56ff5ab25455321175cf8272254e7。

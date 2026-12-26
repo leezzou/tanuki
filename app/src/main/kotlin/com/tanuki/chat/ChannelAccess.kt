@@ -47,8 +47,57 @@ internal object ChannelAccess {
         return before.optBoolean("linked") && offered(before) != offered(after)
     }
 
+    // 托管账号刷新目录时可能换默认值。把即将消失的旧默认记回原助手，避免把新模型当成用户选择。
+    fun keepAssignedModels(row: JSONObject, next: Set<String>) {
+        val agents = row.getJSONArray("agents").strings()
+        if (agents.isEmpty()) return
+        val choices = row.optJSONObject("choices") ?: JSONObject()
+        val primary = row.optString("model")
+        if (primary.isEmpty() || primary in next) return
+        for (agent in agents) {
+            if (agent in clients && !choices.has(agent)) choices.put(agent, primary)
+        }
+        row.put("choices", choices)
+    }
+
+    // 手动渠道可能没有为每个助手写入 choices。保留受限范围内实际选中的模型，
+    // 避免收紧或放宽范围时自动换模。首次绑定、主动修改仍可用的默认值不受影响。
+    fun retainRestrictedChoice(before: JSONObject, after: JSONObject) {
+        if (!before.has("models") || !after.has("models") || before.optBoolean("account")) return
+        val previous = before.getJSONArray("agents").strings().toSet()
+        val choices = after.optJSONObject("choices") ?: JSONObject()
+        val defaults = catalog(before)
+        val updated = catalog(after).toSet()
+        for (agent in after.getJSONArray("agents").strings()) {
+            if (agent !in clients || agent !in previous || choices.has(agent)) continue
+            val scope = before.optJSONObject("modelAccess")?.optJSONArray(agent)?.strings()?.toSet()
+            val primary = before.optString("model")
+            val original = if (scope == null || primary in scope) primary
+                else defaults.firstOrNull { it in scope } ?: continue
+            val next = after.optJSONObject("modelAccess")?.optJSONArray(agent)?.strings()
+            if (original != primary || original !in updated || next != null && original !in next) {
+                choices.put(agent, original)
+            }
+        }
+        after.put("choices", choices)
+    }
+
+    private fun needsChoice(row: JSONObject, models: Collection<String>): List<String> {
+        if (!row.has("models") || row.optBoolean("account") && !row.isHosted()) return emptyList()
+        val choices = row.optJSONObject("choices")
+        val access = row.optJSONObject("modelAccess")
+        val primary = row.optString("model")
+        return row.optJSONArray("agents")?.strings().orEmpty().filter { agent ->
+            val explicit = choices?.optString(agent).orEmpty()
+            val expected = explicit.ifEmpty { primary }
+            agent in clients && (row.isHosted() || explicit.isNotEmpty()) &&
+                (expected !in models || access?.optJSONArray(agent)?.strings()?.contains(expected) == false)
+        }
+    }
+
     fun selected(row: JSONObject, agent: String): String {
         check(allowed(row,agent)) { "渠道已暂停、不可用或未对该助手开放" }
+        check(agent !in needsChoice(row, catalog(row))) { "原模型已不可用，请重新选择" }
         val preferred = row.optJSONObject("choices")?.optString(agent).orEmpty()
         return listOf(preferred, row.optString("model")).firstOrNull { it.isNotEmpty() && allowed(row,agent,it) }
             ?: filter(row,agent).first()
@@ -76,12 +125,18 @@ internal object ChannelAccess {
             val request = values["modelAccess"]
             require(request is Map<*, *> && request.size <= all.size)
             val ids = catalog(row).toSet()
+            val edited = if ("editedLimits" in values) strings(values["editedLimits"], all.size) else emptyList()
+            require(edited.all { it in all })
             JSONObject().apply {
                 for ((name,raw) in request) {
                     require(name is String && name in all)
                     val list = strings(raw, 1000)
                     require(list.all { it in ids })
-                    put(name, JSONArray(list))
+                    // 账号页只收到当前目录内的许可。改其他助手时，不能用投影覆盖暂时下架的授权项。
+                    val oldList = previous.optJSONObject("modelAccess")?.optJSONArray(name)?.strings()
+                    val keep = row.isHosted() && name !in edited && oldList != null &&
+                        oldList.filter { it in ids }.toSet() == list.toSet()
+                    put(name, JSONArray(if (keep) checkNotNull(oldList) else list))
                 }
             }
         } else previous.optJSONObject("modelAccess") ?: JSONObject()
@@ -100,6 +155,7 @@ internal object ChannelAccess {
         val choices = row.optJSONObject("choices") ?: JSONObject()
         val access = row.optJSONObject("modelAccess") ?: JSONObject()
         val models = catalog(row)
+        val pending = needsChoice(row, models)
         return mapOf(
             "id" to row.getString("id"), "revision" to row.getString("revision"), "editRevision" to editRevision(row),
             "name" to row.getString("name"), "provider" to row.getString("provider"),
@@ -107,7 +163,8 @@ internal object ChannelAccess {
             "hasKey" to row.has("apiKey"), "noAuth" to row.optBoolean("noAuth"), "account" to row.optBoolean("account"),
             "awaitingDsh" to row.has("scopeRevision"),
             "linked" to row.optBoolean("linked"), "agents" to row.getJSONArray("agents").strings(),
-            "choices" to choices.keys().asSequence().associateWith { choices.getString(it) },
+            "needsChoice" to pending,
+            "choices" to choices.keys().asSequence().filterNot(pending::contains).associateWith { choices.getString(it) },
             "modelAccess" to access.keys().asSequence().associateWith { access.getJSONArray(it).strings().filter(models::contains) },
             "visible" to visible(row), "enabled" to enabled(row), "available" to available(row),
             "antigravity" to (agy in visible(row)), "canGrantAntigravity" to supportsAgy(row),

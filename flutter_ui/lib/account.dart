@@ -1083,29 +1083,28 @@ class _ProfileEditorState extends State<_ProfileEditor>
       chat.message('此渠道已同步。请同时更新本机 DSH，或先从渠道菜单移除 DSH 配置');
       return;
     }
+    // 官方公开目录允许先查模型。保存受管渠道时必须有密钥，或明确选择无鉴权网关。
+    if (!noAuth && secret.text.trim().isEmpty) {
+      final retained = !clear && widget.profile?['hasKey'] == true;
+      final changed =
+          retained &&
+          (widget.profile?['provider'] != provider ||
+              widget.profile?['baseUrl'] != base.text.trim());
+      if (changed || !retained && (!discover || base.text.trim().isNotEmpty)) {
+        setState(() {
+          _keyIssue = changed
+              ? '更改供应商或地址后，请重新填写 API Key'
+              : base.text.trim().isEmpty
+              ? '请填写 API Key'
+              : '请填写 API Key 或选择无鉴权网关';
+        });
+        secretFocus.requestFocus();
+        return;
+      }
+    }
     if (!discover && model.text.trim().isEmpty) {
       modelFocus.requestFocus();
       chat.message('请填写模型 ID');
-      return;
-    }
-    if ((base.text.trim().isNotEmpty || (!discover && canDsh && useDsh)) &&
-        secret.text.trim().isEmpty &&
-        !noAuth &&
-        (clear || widget.profile?['hasKey'] != true)) {
-      secretFocus.requestFocus();
-      chat.message(
-        base.text.trim().isEmpty ? '请填写 API Key' : '请填写 API Key 或选择无鉴权',
-      );
-      return;
-    }
-    if (!noAuth &&
-        !clear &&
-        secret.text.trim().isEmpty &&
-        widget.profile?['hasKey'] == true &&
-        (widget.profile?['provider'] != provider ||
-            widget.profile?['baseUrl'] != base.text.trim())) {
-      secretFocus.requestFocus();
-      chat.message('更改供应商或地址后，请重新填写 API Key');
       return;
     }
     final limits = _activeLimits;
@@ -1261,6 +1260,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
   }
 
   String? fetchError;
+  String? _keyIssue;
   final modelFocus = FocusNode();
   final secretFocus = FocusNode();
 
@@ -1312,6 +1312,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
       setState(() {
         reveal = clear = false;
         secret.text = value;
+        _keyIssue = null;
         fetchError = null;
       });
     } on PlatformException {
@@ -1331,6 +1332,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
         base.text = 'http://127.0.0.1:3425/v1';
       }
       noAuth = reveal = false;
+      _keyIssue = null;
       fetchError = null;
       assigned.removeWhere(
         (id) => !allowed.contains(id) && id != widget.target,
@@ -1443,6 +1445,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
           // 已输入的密钥不能跟随地址变动，避免误发给其他服务。
           secret.clear();
           _clearList();
+          _keyIssue = null;
           reveal = false;
           fetchError = null;
           if (v.trim().isEmpty) noAuth = false;
@@ -1465,6 +1468,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
           value: noAuth,
           onChanged: (v) => setState(() {
             noAuth = v;
+            _keyIssue = null;
             reveal = false;
             fetchError = null;
             if (v) secret.clear();
@@ -1502,10 +1506,11 @@ class _ProfileEditorState extends State<_ProfileEditor>
                     enableIMEPersonalizedLearning: false,
                     textInputAction: TextInputAction.next,
                     onChanged: (v) {
-                      if (clear || fetchError != null)
+                      if (clear || fetchError != null || _keyIssue != null)
                         setState(() {
                           clear = false;
                           fetchError = null;
+                          _keyIssue = null;
                         });
                     },
                     decoration: _field(
@@ -1521,7 +1526,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
                           size: 21,
                         ),
                       ),
-                    ),
+                    ).copyWith(errorText: _keyIssue, errorMaxLines: 2),
                   ),
                   if (hasKey)
                     CheckboxListTile(
@@ -1530,6 +1535,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
                       value: clear,
                       onChanged: (v) => setState(() {
                         clear = v == true;
+                        _keyIssue = null;
                         if (clear) secret.clear();
                         reveal = false;
                       }),
@@ -2134,8 +2140,29 @@ class _ModelPickerState extends State<_ModelPicker> {
     _load();
   }
 
-  Future<void> _load({bool refreshAccounts = false}) async {
-    if (_changed) return;
+  // 首次登录时还未授予任何助手权限。仅在手机上由账号本人点选重试，不能并入批量刷新。
+  bool _missingCatalog(Wire row, Wire? source) {
+    if (!independent || !(_isDeepSeek(row) || _isPlan(row))) return false;
+    final status = source?[_isDeepSeek(row) ? 'deepSeekState' : 'planState'];
+    if (status is Map && _pendingPlan(Wire.from(status))) return false;
+    return row['signedIn'] == true &&
+        row['enabled'] == true &&
+        row['available'] == false &&
+        row['shared'] == true &&
+        row['visible'] is List &&
+        row['visible'].isEmpty &&
+        row['agents'] is List &&
+        row['agents'].isEmpty &&
+        row['models'] is List &&
+        row['models'].isEmpty &&
+        const ['id', 'name', 'revision'].every(
+          (key) => row[key] is String && (row[key] as String).trim().isNotEmpty,
+        );
+  }
+
+  Future<void> _load({bool refreshAccounts = false, Wire? retry}) async {
+    if (_changed || retry != null && (loading || working || !independent))
+      return;
     final request = ++_request;
     final program = cli ? chat.text('program') : 'DSH';
     bool active() => mounted && request == _request && !_changed;
@@ -2157,9 +2184,10 @@ class _ModelPickerState extends State<_ModelPicker> {
       final selected = widget.profileId;
       String? accountIssue;
       // 打开列表只读缓存。用户点刷新时，空目录也应能重试，不能依赖 DSH 启动。
-      if (refreshAccounts && !remote) {
+      if ((refreshAccounts || retry != null) && !remote) {
         var changed = false;
-        for (final row in records(channels['profiles'])) {
+        final rows = records(channels['profiles']);
+        for (final row in rows) {
           if (program == 'ANTIGRAVITY' &&
               (channels['managedAntigravity'] != true ||
                   row['antigravity'] != true))
@@ -2172,11 +2200,25 @@ class _ModelPickerState extends State<_ModelPicker> {
               selected != null && selected != row['id'])
             continue;
           final visible = row['visible'];
-          if (visible is! List ||
+          if (retry != null) {
+            // 账号、授权范围或当前页面发生变化时，只刷新本机目录。
+            if (!mounted ||
+                !_missingCatalog(row, channels) ||
+                ModalRoute.of(context)?.isCurrent != true ||
+                !const [
+                  'id',
+                  'provider',
+                  'revision',
+                  'editRevision',
+                ].every((key) => retry[key] == row[key]) ||
+                rows.where((p) => p['id'] == retry['id']).length != 1)
+              continue;
+          } else if (visible is! List ||
               (independent
                   ? !visible.any((id) => id != 'DSH')
-                  : !visible.contains(program)))
+                  : !visible.contains(program))) {
             continue;
+          }
           try {
             final result = await chat.query(
               deepSeek ? 'hubDeepSeekRefresh' : 'hubPlanRefresh',
@@ -2689,6 +2731,9 @@ class _ModelPickerState extends State<_ModelPicker> {
                 )
                 .toList()
           : const <Wire>[];
+      final retryable = canAssign
+          ? profiles.where((row) => _missingCatalog(row, data)).toList()
+          : const <Wire>[];
       final offerDsh =
           independent &&
           _dshInstalled(chat) &&
@@ -3002,6 +3047,16 @@ class _ModelPickerState extends State<_ModelPicker> {
                           disabled ? null : () => _choose(row),
                           detail: row['label'] as String,
                           end: check(row),
+                        ),
+                    ]),
+                  if (retryable.isNotEmpty)
+                    _HubGroup('已登录，暂无模型', [
+                      for (final row in retryable)
+                        _HubRow(
+                          Icons.refresh_rounded,
+                          row['name'] as String,
+                          working || loading ? null : () => _load(retry: row),
+                          detail: '重新获取模型',
                         ),
                     ]),
                   if (unassigned.isNotEmpty)

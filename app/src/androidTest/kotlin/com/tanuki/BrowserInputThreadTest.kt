@@ -140,6 +140,14 @@ class BrowserInputThreadTest {
         fun onIme(action: () -> Boolean): Boolean {
             val task = FutureTask(action); assertTrue(ime.post(task)); return task.get(5, TimeUnit.SECONDS)
         }
+        // 冷启动的窗口、键盘和 WebView 可能仍在布局。先等真实帧和主线程空闲，
+        // 再只调用一次输入操作。主线程长期占用的拒绝分支由独立用例覆盖。
+        fun readyForInput() {
+            val rendered = CountDownLatch(1)
+            ui { view.postOnAnimation { view.postOnAnimation { rendered.countDown() } } }
+            assertTrue("窗口没有完成布局", rendered.await(8, TimeUnit.SECONDS))
+            instrumentation.waitForIdleSync()
+        }
         BrowserFixtureServer().use { server ->
             try {
                 ui {
@@ -153,6 +161,7 @@ class BrowserInputThreadTest {
                 ui { view.requestFocus() }
                 js(view, "document.querySelector('#draft').focus();true")
                 await("输入框未获得焦点") { js(view, "document.activeElement.id") == "draft" }
+                readyForInput()
                 lateinit var connection: InputConnection
                 ui { connection = requireNotNull(view.onCreateInputConnection(EditorInfo())) }
                 ui { browser.activateDefaultControl() }
@@ -164,6 +173,7 @@ class BrowserInputThreadTest {
                 assertFalse(onIme { connection.commitText("blocked", 1) })
                 assertEquals("", js(view, "document.querySelector('#draft').value"))
                 ui { browser.resolveTakeover(true) }
+                readyForInput()
                 assertTrue(onIme { connection.setComposingText("syn", 1) })
                 assertTrue(onIme { connection.commitText("synthetic", 1) })
                 await("真实输入连接未写入页面") { js(view, "document.querySelector('#draft').value") == "synthetic" }
@@ -171,6 +181,7 @@ class BrowserInputThreadTest {
                 assertTrue(onIme { connection.deleteSurroundingText(1, 0) })
                 await("退格未生效") { js(view, "document.querySelector('#draft').value") == "syntheti" }
                 ui { browser.takeControl() }
+                readyForInput()
                 assertFalse(browser.library.state.value.aiControlEnabled)
                 assertTrue(onIme { connection.commitText("c", 1) })
                 await("显式撤销后仍应允许用户输入") { js(view, "document.querySelector('#draft').value") == "synthetic" }

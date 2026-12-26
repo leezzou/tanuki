@@ -1,4 +1,5 @@
 import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -41,6 +42,7 @@ void main() {
     bool codex = false,
     Completer<void>? linked,
     bool idle = false,
+    Future<Wire> Function(Wire)? retryDeepSeek,
   }) async {
     tester.view.physicalSize = const Size(320, 620);
     tester.view.devicePixelRatio = 1;
@@ -71,6 +73,9 @@ void main() {
           return state;
         }
         if (method == 'hubDeepSeekState') return state;
+        if (method == 'hubDeepSeekRefresh' && retryDeepSeek != null) {
+          return retryDeepSeek(args);
+        }
         if (method == 'hubAccess') {
           final index = rows.indexWhere(
             (row) => row['id'] == args['profileId'],
@@ -109,6 +114,149 @@ void main() {
     await tap(tester, '打开');
     if (!codex && row != null) await tap(tester, '账号登录');
   }
+
+  testWidgets('未安装助手或 DSH 时可单独重试取模，之后仍需授权和选择默认', (t) async {
+    final gate = Completer<Wire>();
+    await mount(
+      t,
+      idle: true,
+      row: account(ready: false),
+      retryDeepSeek: (_) => gate.future,
+    );
+    chat.apply({'installed': false});
+    rows.add({...account(id: 'second', ready: false), 'name': '另一个账号'});
+    await t.pumpAndSettle();
+    calls.clear();
+    await tap(t, '切换模型');
+    expect(calls.map((c) => c.$1), ['hubProfiles']);
+    await t.tap(find.byTooltip('刷新模型'));
+    await t.pumpAndSettle();
+    expect(calls.map((c) => c.$1), everyElement('hubProfiles'));
+    final retry = find.descendant(
+      of: find.widgetWithText(ListTile, '本机测试账号'),
+      matching: find.text('重新获取模型'),
+    );
+    expect(retry, findsOneWidget);
+    await t.ensureVisible(retry);
+    await t.pumpAndSettle();
+    await t.tap(retry);
+    await t.tap(retry);
+    await t.pump();
+    expect(calls.where((c) => c.$1 == 'hubDeepSeekRefresh').single.$2, {
+      'id': '',
+      'profileId': 'fixture-entry',
+    });
+    rows[0] = account();
+    gate.complete({
+      'stage': 'connected',
+      'profileId': 'fixture-entry',
+      'issue': '',
+    });
+    await t.pumpAndSettle();
+    expect(find.text('选择助手'), findsOneWidget);
+    expect(find.text('example/model'), findsNothing);
+    expect(find.text('重新获取模型'), findsOneWidget);
+    expect(
+      calls.map((c) => c.$1),
+      everyElement(isIn(['hubProfiles', 'hubDeepSeekRefresh'])),
+    );
+    await tap(t, '选择助手');
+    expect(find.text('2 个模型 · 已开放给 0 个助手'), findsOneWidget);
+    expect(calls.where((c) => c.$1 == 'hubAccess'), isEmpty);
+  });
+
+  testWidgets('未授权账号重试只针对当前版本，停用、退出、切换会话后不发请求', (t) async {
+    await mount(t, idle: true, row: account(ready: false));
+    calls.clear();
+    await tap(t, '切换模型');
+    for (final delta in <Wire>[
+      {'revision': 'changed'},
+      {'editRevision': 'updated'},
+      {'enabled': false},
+      {'signedIn': false},
+      {
+        'visible': ['CLAUDE'],
+      },
+    ]) {
+      rows[0] = {...account(ready: false), ...delta};
+      await tap(t, '重新获取模型');
+      expect(calls.map((c) => c.$1), everyElement('hubProfiles'));
+      rows[0] = account(ready: false);
+      await t.tap(find.byTooltip('刷新模型'));
+      await t.pumpAndSettle();
+    }
+    chat.apply({'cli': true, 'program': 'CODEX'});
+    await t.pumpAndSettle();
+    expect(find.text('重新获取模型'), findsNothing);
+    expect(calls.map((c) => c.$1), everyElement('hubProfiles'));
+  });
+
+  testWidgets('登录尚未返回和助手会话均不显示未授权账号的取模入口', (t) async {
+    await mount(t, idle: true, row: account(ready: false));
+    state = {'stage': 'listing'};
+    calls.clear();
+    await tap(t, '切换模型');
+    expect(find.text('重新获取模型'), findsNothing);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    state = {'stage': 'idle'};
+    chat.apply({'cli': true, 'program': 'CODEX', 'agent': 'Codex'});
+    await t.pumpAndSettle();
+    await tap(t, '切换模型');
+    expect(find.text('重新获取模型'), findsNothing);
+    // 登录页可以继续读取本机状态，不能另行触发取模或授权。
+    expect(
+      calls.map((c) => c.$1),
+      everyElement(isIn(['hubProfiles', 'hubDeepSeekState'])),
+    );
+  });
+
+  testWidgets('账号列表同时有 ChatGPT 方案和已授权 DeepSeek，只重试所点的账号', (t) async {
+    await mount(t, idle: true, row: account(assigned: true));
+    rows.add({
+      ...account(id: 'plan-fixture', ready: false),
+      'name': '个人方案',
+      'provider': 'chatgpt',
+    });
+    calls.clear();
+    await tap(t, '切换模型');
+    await tap(t, '重新获取模型');
+    expect(calls.where((c) => c.$1 == 'hubPlanRefresh').single.$2, {
+      'id': '',
+      'profileId': 'plan-fixture',
+    });
+    expect(
+      calls.map((c) => c.$1),
+      everyElement(isIn(['hubProfiles', 'hubPlanRefresh'])),
+    );
+  });
+
+  testWidgets('未授权账号取模失败可以再试，不引导重登或展示未授权模型', (t) async {
+    await mount(
+      t,
+      idle: true,
+      row: account(ready: false),
+      retryDeepSeek: (_) async {
+        throw PlatformException(code: 'unavailable');
+      },
+    );
+    rows.addAll([
+      {...account(id: 'paused', ready: false), 'enabled': false, 'name': '已暂停'},
+      {...account(id: 'out', active: false, ready: false), 'name': '已退出'},
+    ]);
+    calls.clear();
+    await tap(t, '切换模型');
+    expect(find.text('重新获取模型'), findsOneWidget);
+    await tap(t, '重新获取模型');
+    expect(find.textContaining('模型获取失败'), findsOneWidget);
+    expect(find.text('重新获取模型'), findsOneWidget);
+    expect(find.text('example/model'), findsNothing);
+    expect(calls.where((c) => c.$1 == 'hubDeepSeekRefresh'), hasLength(1));
+    expect(
+      calls.map((c) => c.$1),
+      everyElement(isIn(['hubProfiles', 'hubDeepSeekRefresh'])),
+    );
+  });
 
   testWidgets('已有本机账号先显示，DSH 目录迟到或失败不会挡住编辑', (t) async {
     final linked = Completer<void>();

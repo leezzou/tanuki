@@ -90,6 +90,9 @@ private val EMPTY_FILE_TRANSFERS: StateFlow<List<FileTransferProgress>> = Mutabl
 /** 导入完成后由宿主投递的一次性事件；用 id 去重，避免重组或旋转重复提示。 */
 data class WorkspaceImportEvent(val id: String, val projectName: String, val fileCount: Int)
 
+/** 一批对应一个对象。即使两次复制的文件和结果完全相同，也应各有一次查看机会。 */
+private class PendingFileOutcome(val outcome: FileOperationOutcome)
+
 /** 手机存储到工作区的一次批量传输状态；决定冲突期间不会启动复制。 */
 private data class PhoneTransfer(
     val mode: WorkspaceTransferMode,
@@ -151,8 +154,8 @@ internal fun WorkspaceFilesPage(
     var grid by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var feedback by remember { mutableStateOf<String?>(null) }
+    var error by remember(manager) { mutableStateOf<String?>(null) }
+    var feedback by remember(manager) { mutableStateOf<String?>(null) }
     // 阅读页不再依赖 files 对象：配置变更会重建 files，旧的 remember(files) 会把页面退回列表。
     var openedEntry by rememberSaveable(stateSaver = WorkspaceEntrySaver) {
         mutableStateOf<WorkspaceFileManager.Entry?>(null)
@@ -181,14 +184,13 @@ internal fun WorkspaceFilesPage(
     var handledImportId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingOpenProject by rememberSaveable { mutableStateOf<String?>(null) }
     var recentImportName by rememberSaveable { mutableStateOf<String?>(null) }
-    var feedbackTarget by remember { mutableStateOf<String?>(null) }
+    var feedbackTarget by remember(manager) { mutableStateOf<String?>(null) }
     var transferPhase by remember { mutableStateOf<String?>(null) }
     var transferStartedAt by remember { mutableLongStateOf(0L) }
     var phoneTransferActive by remember { mutableStateOf(false) }
-    // 复制/移动结果按原因分类展示；同一结果重复出现时用版本号重新弹出提示。
-    var operationOutcome by remember { mutableStateOf<FileOperationOutcome?>(null) }
-    var outcomeVersion by remember { mutableIntStateOf(0) }
-    var showOperationDetails by remember { mutableStateOf(false) }
+    // 结果只属于当前工作区，不写入保存状态。切换列表和阅读器时仍共享同一份队列。
+    val pendingOutcomes = remember(manager) { mutableStateListOf<PendingFileOutcome>() }
+    var operationDetails by remember(manager) { mutableStateOf<FileOperationOutcome?>(null) }
     // 手机存储发起复制/移动时默认落到用户最近停留的工作区目录。
     var lastWorkspaceDirectory by rememberSaveable { mutableStateOf("") }
     var phoneTransfer by remember { mutableStateOf<PhoneTransfer?>(null) }
@@ -207,12 +209,13 @@ internal fun WorkspaceFilesPage(
         FileAccessPresentation.state(location, runtimeRunning, phoneStorageGranted, phoneWriteAllowed,
             phoneWritingAvailable, environmentBusy, localClients)
     }
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarHostState = remember(manager) { SnackbarHostState() }
+    var showingNotice by remember(manager) { mutableStateOf(false) }
     val searchFocus = remember { FocusRequester() }
     val notice = if (action == null) error ?: feedback else null
-    fun handleOutcomeRecovery(recovery: FileOperationRecovery?) {
+    fun handleOutcomeRecovery(outcome: FileOperationOutcome, recovery: FileOperationRecovery?) {
         when (recovery) {
-            FileOperationRecovery.VIEW -> showOperationDetails = true
+            FileOperationRecovery.VIEW -> operationDetails = outcome
             FileOperationRecovery.FREE_SPACE -> onOpenFreeSpace()
             FileOperationRecovery.GRANT_PERMISSION -> permissionSheet = true
             null -> Unit
@@ -220,18 +223,20 @@ internal fun WorkspaceFilesPage(
     }
     fun publishOutcome(outcome: FileOperationOutcome) {
         feedback = null; error = null; feedbackTarget = null
-        operationOutcome = outcome
-        outcomeVersion++
+        pendingOutcomes.add(PendingFileOutcome(outcome))
     }
-    LaunchedEffect(notice) {
+    LaunchedEffect(snackbarHostState, notice) {
         notice?.let {
             val target = if (error == null) feedbackTarget else null
-            val result = snackbarHostState.showSnackbar(
-                message = it,
-                actionLabel = if (target != null) "打开" else null,
-                withDismissAction = true,
-                duration = if (error != null || target != null) SnackbarDuration.Long else SnackbarDuration.Short,
-            )
+            showingNotice = true
+            val result = try {
+                snackbarHostState.showSnackbar(
+                    message = it,
+                    actionLabel = if (target != null) "打开" else null,
+                    withDismissAction = true,
+                    duration = if (error != null || target != null) SnackbarDuration.Long else SnackbarDuration.Short,
+                )
+            } finally { showingNotice = false }
             if (result == SnackbarResult.ActionPerformed && target != null) {
                 openedEntry = null; onCloseExternal(); onFullscreen(false)
                 searching = false; query = ""; location = FileLocation.WORKSPACE
@@ -240,16 +245,21 @@ internal fun WorkspaceFilesPage(
             if (feedback == it) feedback = null
         }
     }
-    LaunchedEffect(outcomeVersion) {
-        if (outcomeVersion == 0) return@LaunchedEffect
-        val outcome = operationOutcome ?: return@LaunchedEffect
-        val result = snackbarHostState.showSnackbar(
-            message = outcome.message,
-            actionLabel = outcome.actionLabel,
-            withDismissAction = true,
-            duration = SnackbarDuration.Long,
-        )
-        if (result == SnackbarResult.ActionPerformed) handleOutcomeRecovery(outcome.recovery)
+    // 只展示队首。普通提示或文件对话框暂时接管页面时让出提示位，原批次仍在队首。
+    val pending = pendingOutcomes.firstOrNull()
+    if (pending != null && !showingNotice && operationDetails == null && !permissionSheet &&
+        !writePermissionDialog && action == null && phoneTransfer == null) {
+        LaunchedEffect(pending) {
+            val outcome = pending.outcome
+            val result = snackbarHostState.showSnackbar(
+                message = outcome.message,
+                actionLabel = outcome.actionLabel,
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
+            )
+            pendingOutcomes.removeAt(0)
+            if (result == SnackbarResult.ActionPerformed) handleOutcomeRecovery(outcome, outcome.recovery)
+        }
     }
     LaunchedEffect(searching) { if (searching) runCatching { searchFocus.requestFocus() } }
     fun report(e: Exception) {
@@ -907,15 +917,14 @@ internal fun WorkspaceFilesPage(
         }
     }
     }
-    // 保持查看器原来的提前返回语义，不让列表弹窗在阅读页背后出现。
-    if (externalDocument != null || openedEntry != null) return
-    operationOutcome?.takeIf { showOperationDetails }?.let { outcome ->
+    // 列表和阅读页共享结果提示。只打开用户点选的那份结果，不让后来完成的任务替换详情。
+    operationDetails?.let { outcome ->
         FileOperationResultDialog(
             outcome = outcome,
-            onDismiss = { showOperationDetails = false },
+            onDismiss = { operationDetails = null },
             onRecovery = { recovery ->
-                showOperationDetails = false
-                handleOutcomeRecovery(recovery)
+                operationDetails = null
+                handleOutcomeRecovery(outcome, recovery)
             },
         )
     }
@@ -932,6 +941,8 @@ internal fun WorkspaceFilesPage(
         onRevokeWrite = { permissionSheet = false; onRevokePhoneWrite() },
         onStopDsh = { permissionSheet = false; onStop() },
     )
+    // 查看结果和授权说明可在阅读页打开，编辑、选目录和覆盖确认仍只属于文件列表。
+    if (externalDocument != null || openedEntry != null) return
     if (destinationPicker) DirectoryPicker(
         target = files,
         operation = action.orEmpty(),
@@ -1188,14 +1199,17 @@ internal fun FileTransferOverlay(
     viewerActionBarVisible: Boolean = false,
     viewerActionBarHeight: Dp = FileViewerLayout.ActionBarHeight,
 ) {
-    val items by transfers.collectAsState()
+    val items = transfers.collectAsState().value
+    // 按下时只绑定当前任务。进度字节变化不影响点击，新任务加入则必须重新确认。
+    val cancelIds = items.map { it.id }.toSet()
     val summary = FileTransferPresentation.summary(items)
     val runtimeOverlay = LocalFileOperationOverlay.current
-    val hasProgress = runtimeOverlay != null || summary != null
+    val runtimeOwnsTransfers = runtimeOverlay?.ownsTransfers == true
+    val hasProgress = runtimeOverlay?.active == true || summary != null
     val progressBottom = FileViewerLayout.transferPillBottomPadding(bottomInset, viewerActionBarVisible, viewerActionBarHeight)
     var sheet by remember { mutableStateOf(false) }
-    LaunchedEffect(runtimeOverlay != null) {
-        if (runtimeOverlay != null) sheet = false
+    LaunchedEffect(runtimeOwnsTransfers) {
+        if (runtimeOwnsTransfers) sheet = false
     }
     val motion = TanukiDesign.motion
     val shift = with(LocalDensity.current) { 8.dp.roundToPx() }
@@ -1207,18 +1221,22 @@ internal fun FileTransferOverlay(
             lastIdentity = FileTransferPresentation.motionIdentity(items)
         }
     }
-    val pillVisible = runtimeOverlay == null && summary != null
+    val pillVisible = !runtimeOwnsTransfers && summary != null
     Box(Modifier.fillMaxSize().imePadding()) {
         // 一次只放一个入口；运行时抽屉也包含文件任务，保留同一个导入/复制结果提示宿主。
-        if (runtimeOverlay != null) {
-            runtimeOverlay(Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp).padding(bottom = progressBottom))
-        }
+        runtimeOverlay?.render?.invoke(Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp).padding(bottom = progressBottom))
         val pillModifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = progressBottom)
         val pillContent: @Composable () -> Unit = {
-            (summary ?: lastSummary)?.takeIf { runtimeOverlay == null }?.let {
-                TransferPill(summary = it, identity = if (summary != null) FileTransferPresentation.motionIdentity(items) else lastIdentity,
-                    enabled = pillVisible, onOpen = { if (pillVisible) sheet = true },
-                    onCancel = { if (pillVisible) items.forEach { item -> onCancelTransfer(item.id) } })
+            (summary ?: lastSummary)?.takeIf { !runtimeOwnsTransfers }?.let {
+                key(cancelIds) {
+                    TransferPill(summary = it, identity = if (summary != null) FileTransferPresentation.motionIdentity(items) else lastIdentity,
+                        enabled = pillVisible, onOpen = { if (pillVisible) sheet = true },
+                        onCancel = {
+                            if (pillVisible && transfers.value.map { task -> task.id }.toSet() == cancelIds) {
+                                cancelIds.forEach(onCancelTransfer)
+                            }
+                        })
+                }
             }
         }
         if (motion.reducedMotion) {
@@ -1233,12 +1251,11 @@ internal fun FileTransferOverlay(
         ) { pillContent() }
         snackbarHostState?.let { host ->
             SnackbarHost(host, Modifier.align(Alignment.BottomCenter).padding(start = 16.dp, end = 16.dp,
-                bottom = if (hasProgress) progressBottom + FileViewerLayout.TransferPillHeight + FileViewerLayout.FloatingGap
-                    else bottomInset + 16.dp))
+                bottom = FileViewerLayout.snackbarBottomPadding(bottomInset, progressBottom, hasProgress)))
         }
     }
     TransferSheet(
-        visible = sheet && runtimeOverlay == null,
+        visible = sheet && !runtimeOwnsTransfers,
         transfers = items, onDismiss = { sheet = false }, onCancel = onCancelTransfer,
     )
 }
@@ -1299,7 +1316,7 @@ private fun PermissionSheet(
         value = if (visible) PermissionSheetModel(state, location, runtimeRunning,
             phoneStorageGranted, phoneWritingAvailable) else null,
         onDismissRequest = onDismiss,
-    ) { shown ->
+    ) { shown, canAct ->
         val state = shown.state
         val location = shown.location
         val runtimeRunning = shown.runtimeRunning
@@ -1332,20 +1349,20 @@ private fun PermissionSheet(
             when {
                 state.needsStorageGrant -> TanukiPillButton(
                     text = "允许访问文件",
-                    onClick = { if (visible) onRequestStorage() },
+                    onClick = { if (canAct()) onRequestStorage() },
                     tone = TanukiPillButtonTone.Filled,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 state.canGrantPhoneWrite -> TanukiPillButton(
                     text = "允许本次写入",
-                    onClick = { if (visible) onRequestWrite() },
+                    onClick = { if (canAct()) onRequestWrite() },
                     enabled = phoneWritingAvailable,
                     tone = TanukiPillButtonTone.Filled,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 state.canRevokePhoneWrite -> TanukiPillButton(
                     text = "撤销助手写入",
-                    onClick = { if (visible) onRevokeWrite() },
+                    onClick = { if (canAct()) onRevokeWrite() },
                     tone = TanukiPillButtonTone.Tonal,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1368,7 +1385,7 @@ private fun PermissionSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TanukiPillButton(
                     text = "停止 DSH",
-                    onClick = { if (visible) onStopDsh() },
+                    onClick = { if (canAct()) onStopDsh() },
                     tone = TanukiPillButtonTone.Outline,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1454,7 +1471,7 @@ private fun TransferSheet(
     LaunchedEffect(visible, transfers.isEmpty()) { if (visible && transfers.isEmpty()) onDismiss() }
     TanukiModalSheet(
         value = transfers.takeIf { visible && it.isNotEmpty() }, onDismissRequest = onDismiss,
-    ) { shown ->
+    ) { shown, canAct ->
         Column(
             Modifier.fillMaxWidth().heightIn(max = 620.dp).verticalScroll(rememberScrollState())
                 .navigationBarsPadding().padding(horizontal = 16.dp).padding(bottom = 24.dp),
@@ -1462,7 +1479,7 @@ private fun TransferSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("传输进度", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭传输详情") }
+                IconButton(onClick = { if (canAct()) onDismiss() }) { Icon(Icons.Default.Close, "关闭传输详情") }
             }
             FileTransferPresentation.summary(shown)?.let { summary ->
                 Text(
@@ -1475,7 +1492,7 @@ private fun TransferSheet(
             shown.forEach { item ->
                 key(item.id) {
                     TransferRow(item = item, now = now, onCancel = {
-                        if (visible && transfers.any { it.id == item.id }) onCancel(item.id)
+                        if (canAct() && transfers.any { it.id == item.id }) onCancel(item.id)
                     }, enabled = visible && transfers.any { it.id == item.id })
                 }
             }

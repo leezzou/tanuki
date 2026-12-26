@@ -12,6 +12,19 @@ import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
 import 'package:xterm/xterm.dart';
 
+// 以真实缓冲行观察逐字符路径。连续填行时只在首尾移动光标，不用墙钟断言快慢。
+class _MeasuredLine extends BufferLine {
+  _MeasuredLine(this.terminal) : super(terminal.viewWidth);
+  final Terminal terminal;
+  int individual = 0;
+
+  @override
+  void setCell(int index, int char, int width, CursorStyle style) {
+    if (terminal.buffer.cursorX == index) individual++;
+    super.setCell(index, char, width, style);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
@@ -120,6 +133,19 @@ void main() {
     messenger.setMockMethodCallHandler(events, null);
   });
 
+  testWidgets('带控制符、颜色和宽字符的日志仍能批量填入随后长段文字', (tester) async {
+    final term = (await attach(tester, screen: '')).terminal..resize(80, 24);
+    for (final prefix in ['\x1d', '\x1b[1;32m', '中🚀\t', '\x1b]2;日志\x07']) {
+      term.write('\x1b[H');
+      final line = _MeasuredLine(term);
+      term.buffer.lines[6] = line;
+      term.write(prefix + 'p' * 1200);
+      expect(line.getTrimmedLength(80), 80);
+      expect(line.individual, lessThan(8));
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   for (final ssh in [false, true]) {
     testWidgets('连续输出与原版 xterm 逐批逐格一致，跨批控制序列保留语义 ssh=$ssh', (tester) async {
       const screen = 'ready\r\n\x1b[';
@@ -149,6 +175,13 @@ void main() {
       final blocks = [
         // 快照中的半条 CSI 从第一批可打印文本接续。
         '1;34;45m$sample',
+        '\x1d$sample\x1f$sample',
+        '\x1b[1;34m$sample\x1b[0m$sample\x1b[5b',
+        '中🚀\t$sample\x08$sample\r\n$sample',
+        '\x1b(0$sample\x1b(B$sample',
+        '\x1b[4h$sample\x1b[4l$sample',
+        '\x1b[?1049h$sample\x1b[?1049l$sample',
+        '\x1b]2;$title\x07$sample\x1b[6n',
         '$sample!\x1b[7b\x1b[6n',
         '$sample~',
         '\x1b[5b\x1b[0m\r',
@@ -228,8 +261,8 @@ void main() {
           }
         }
       }
-      expect(titles, [title]);
-      expect(replies, hasLength(2));
+      expect(titles, [title, title]);
+      expect(replies, hasLength(3));
       await tester.pumpWidget(const SizedBox());
     });
   }
@@ -351,9 +384,13 @@ void main() {
     final t = widget.terminal;
     final controller = widget.controller!;
     final block = 'x' * 16384;
-    Future<void> pair({String? mixed, void Function()? between}) async {
+    Future<void> pair({
+      String? first,
+      String? mixed,
+      void Function()? between,
+    }) async {
       final start = receipts.length;
-      await output(block);
+      await output(first ?? block);
       await event({'type': 'output', 'data': block, sequenceKey: start + 1});
       int? before;
       Timer(Duration.zero, () async {
@@ -372,6 +409,7 @@ void main() {
       expect(receipts.length, start + 2);
     }
 
+    await pair(first: '\x1b[32m' + block.substring(5));
     await pair(mixed: block.substring(4) + '\x1b[6n');
     expect(writes.single.arguments['typed'], isFalse);
     final drag = await tester.startGesture(tester.getCenter(view));

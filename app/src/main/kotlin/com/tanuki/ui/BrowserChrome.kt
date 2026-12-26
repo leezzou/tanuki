@@ -77,7 +77,7 @@ internal data class BrowserMenuItem(val title: String, val icon: ImageVector, va
 @Composable
 internal fun BrowserMenuSheet(page: String?, loaded: Boolean,
     onChoose: (String) -> Unit, onBack: () -> Unit, onDismiss: () -> Unit) {
-    TanukiModalSheet(value = page?.let { it to loaded }, onDismissRequest = onDismiss) { shown ->
+    TanukiModalSheet(value = page?.let { it to loaded }, onDismissRequest = onDismiss) { shown, canAct ->
         val tools = shown.first == "tools"
         val loaded = shown.second
         val entries = if (tools) listOf(
@@ -93,16 +93,18 @@ internal fun BrowserMenuSheet(page: String?, loaded: Boolean,
             BrowserMenuItem("工具箱", Icons.Default.Construction),
             BrowserMenuItem("浏览器设置", Icons.Default.Settings))
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (tools) IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "返回浏览器菜单") }
+            if (tools) IconButton(onClick = { if (canAct()) onBack() }) { Icon(Icons.Default.ArrowBack, "返回浏览器菜单") }
             Text(if (tools) "工具箱" else "浏览器", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭浏览器菜单") }
+            IconButton(onClick = { if (canAct()) onDismiss() }) { Icon(Icons.Default.Close, "关闭浏览器菜单") }
         }
         val columns = if (LocalDensity.current.fontScale > 1.4f) 2 else 3
         LazyVerticalGrid(columns = GridCells.Fixed(columns), modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(entries, key = { it.title }) { item ->
                 Column(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
-                    .background(MaterialTheme.colorScheme.background).clickable(enabled = item.enabled) { onChoose(item.title) }
+                    .background(MaterialTheme.colorScheme.background).clickable(enabled = item.enabled) {
+                        if (canAct() && item.enabled) onChoose(item.title)
+                    }
                     .heightIn(min = 88.dp).padding(horizontal = 8.dp, vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val color = if (item.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
@@ -112,7 +114,7 @@ internal fun BrowserMenuSheet(page: String?, loaded: Boolean,
             }
         }
         HorizontalDivider()
-        TextButton(onClick = { onChoose("权限与后台") }, Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        TextButton(onClick = { if (canAct()) onChoose("权限与后台") }, Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
             Text("权限与后台")
         }
     }

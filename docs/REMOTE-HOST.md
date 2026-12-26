@@ -57,7 +57,7 @@
 
 **电脑上有 DSH Go** 就用「设备 → 连接手机」。手机点「扫码连接电脑」，只扫描自己电脑上刚显示的二维码，核对名称和局域网地址后选择助手。如果想直接运行 Shell 命令，请走下面的 SSH 方式。
 
-**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.54)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.54/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
+**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.55)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.55/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
 
 ```sh
 node douya-ssh.mjs

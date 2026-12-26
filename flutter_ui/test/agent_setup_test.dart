@@ -202,6 +202,60 @@ void main() {
     });
   });
 
+  testWidgets('原模型下架时必须重选，不能按剩余目录的第一项启动', (tester) async {
+    final channel = <String, dynamic>{
+      'id': 'deepseek-local',
+      'provider': 'deepseek-login',
+      'name': 'DeepSeek',
+      'revision': 'r1',
+      'shared': true,
+      'account': true,
+      'agents': ['CODEX'],
+      'needsChoice': ['CODEX'],
+      'visible': ['CODEX'],
+      'model': 'ds-a',
+      'models': ['ds-a', 'ds-b', 'ds-c'],
+      'modelAccess': {
+        'CODEX': ['ds-a', 'ds-b'],
+      },
+    };
+    launchOptions = {
+      'profiles': [
+        channel,
+        {...channel, 'id': 'paused', 'name': '已暂停渠道', 'enabled': false},
+        {
+          ...channel,
+          'id': 'hidden',
+          'name': '其他用户',
+          'visible': ['CLAUDE'],
+        },
+      ],
+      'compatible': {
+        'deepseek-login': ['CODEX', 'CLAUDE'],
+      },
+    };
+    await open(tester, {
+      'id': '',
+      'host': '本机',
+      'agentReady': true,
+      'agentScope': 'phone',
+      'installed': false,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+    expect(find.text('原模型不可用，重新选择'), findsOneWidget);
+    await tap(tester, find.text('Codex'));
+    expect(calls, isEmpty);
+    expect(find.text('ds-c'), findsNothing);
+    expect(find.text('ds-a'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle), findsNothing);
+    await tap(tester, find.text('ds-b'));
+    expect(calls.single.$1, 'agent');
+    expect(calls.single.$2['profileId'], 'deepseek-local');
+    expect(calls.single.$2['model'], 'ds-b');
+  });
+
   Future<void> legacyBinding(
     WidgetTester t, {
     bool online = false,

@@ -10,6 +10,22 @@ import org.junit.Test
 
 /** 实际取消关闭协程，验证系统动画被中断时的释放与代次隔离。 */
 class TanukiOverlayExitTest {
+    @Test fun callbacksBelongToTheOpenGenerationAndDisplayedTarget() {
+        val first = TanukiOverlayState<String>().update("目标一")
+        val changed = first.update("目标二")
+        val closed = changed.update(null)
+        val reopened = closed.update("目标二")
+        assertTrue(first.accepts(first))
+        assertFalse(changed.accepts(first))
+        assertTrue(changed.accepts(changed))
+        assertEquals("目标二", closed.shown)
+        assertFalse(closed.accepts(changed))
+        assertFalse(closed.accepts(closed))
+        assertFalse(closed.hidden().accepts(changed))
+        assertFalse(reopened.accepts(changed))
+        assertTrue(reopened.accepts(reopened))
+    }
+
     @Test fun canceledHideReleasesTheStillClosedWindow() = runBlocking {
         var state = TanukiOverlayState<String>().update("旧内容").update(null)
         val started = CompletableDeferred<Unit>()
@@ -59,6 +75,17 @@ class TanukiOverlayExitTest {
         assertEquals("新内容", state.shown)
         finishTanukiOverlayExit(state.generation, {}, { state }, { state = it })
         assertNull(state.shown)
+    }
+
+    @Test fun returningToTheOriginalLabelDoesNotReviveItsFirstCallback() {
+        val a = TanukiOverlayState<String>().update("A")
+        val b = a.update("B")
+        val returned = b.update("A")
+        assertFalse(returned.accepts(a))
+        assertFalse(returned.accepts(b))
+        assertTrue(returned.accepts(returned))
+        assertTrue(returned.update("A").accepts(returned))
+        assertEquals(a.generation, returned.generation)
     }
 
     @Test fun contentUpdatesDoNotInvalidateTheCurrentCloseGeneration() = runBlocking {

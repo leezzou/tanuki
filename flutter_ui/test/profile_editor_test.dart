@@ -274,6 +274,68 @@ void main() {
     expect(saved['models'], ['fixture/selected']);
   });
 
+  testWidgets('官方地址手填模型后保存仍要求密钥，补填前不提交', (t) async {
+    await open(t);
+    await t.enterText(input('模型 ID'), 'fixture/model');
+    await tap(t, find.text('保存'));
+    expect(calls, isNot(contains('hubSave')));
+    expect(t.widget<TextField>(input('API Key')).focusNode!.hasFocus, isTrue);
+    expect(find.text('请填写 API Key'), findsOneWidget);
+    await t.enterText(input('API Key'), 'fixture-only');
+    await t.pumpAndSettle();
+    expect(find.text('请填写 API Key'), findsNothing);
+    await tap(t, find.text('保存'));
+    expect(calls.where((m) => m == 'hubSave'), hasLength(1));
+    expect(saved['model'], 'fixture/model');
+    expect(saved['agents'], isEmpty);
+  });
+
+  testWidgets('官方公开目录仍可先获取，保存前补密钥或明确改用无鉴权网关', (t) async {
+    await open(t);
+    await tap(t, find.text('获取模型'));
+    await tap(t, find.text('demo/model-0'));
+    await tap(t, find.text('确定（1）'));
+    expect(calls, contains('hubModels'));
+    await tap(t, find.text('保存'));
+    expect(calls, isNot(contains('hubSave')));
+    await t.enterText(input('自定义 API 地址'), 'http://127.0.0.1:7088/v1');
+    await t.pumpAndSettle();
+    await tap(t, find.text('无鉴权网关'));
+    await t.enterText(input('模型 ID'), 'fixture/local');
+    await tap(t, find.text('保存'));
+    expect(saved['noAuth'], isTrue);
+    expect(saved['apiKey'], isEmpty);
+    expect(saved['model'], 'fixture/local');
+  });
+
+  testWidgets('原渠道留空沿用旧密钥，主动清除时必须有替代授权', (t) async {
+    await open(
+      t,
+      profile: {
+        'id': 'existing',
+        'revision': 'v1',
+        'provider': 'openai',
+        'name': '已有渠道',
+        'hasKey': true,
+        'baseUrl': '',
+        'model': 'demo/kept',
+        'models': ['demo/kept'],
+        'visible': ['CODEX'],
+        'agents': ['CODEX'],
+      },
+    );
+    await tap(t, find.text('清除原密钥'));
+    await tap(t, find.text('保存'));
+    expect(calls, isNot(contains('hubSave')));
+    expect(find.text('请填写 API Key'), findsOneWidget);
+    await tap(t, find.text('清除原密钥'));
+    expect(find.text('请填写 API Key'), findsNothing);
+    await tap(t, find.text('保存'));
+    expect(saved['apiKey'], isEmpty);
+    expect(saved['clearKey'], isFalse);
+    expect(saved['agents'], ['CODEX']);
+  });
+
   testWidgets('不指定助手时只保存渠道，不开放或替换默认渠道', (tester) async {
     await open(tester);
     await tester.enterText(input('API Key'), 'test-only');

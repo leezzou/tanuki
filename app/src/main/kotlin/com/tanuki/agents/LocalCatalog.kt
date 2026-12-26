@@ -118,7 +118,9 @@ internal class LocalEntry private constructor(
 
 /** 仅限设置页手动检测。使用已保存的传输方式，不能影响服务启用、分配或调用授权。 */
 internal enum class LocalProbeAccess {
-    BLOCKED, HTTP_ONLY, READY;
+    BLOCKED, SELECTION, HTTP_ONLY, READY;
+
+    val httpReady get() = this == HTTP_ONLY || this == READY
 
     fun permits(entry: LocalEntry) = !entry.skill && (this == READY || this == HTTP_ONLY && entry.http)
 }
@@ -128,7 +130,8 @@ internal class LocalLibrary(val revision: Long, val rows: List<LocalEntry>) {
     fun visible(program: AgentProgram, skill: Boolean) = rows.filter { it.skill == skill && it.visibleTo(program) }
     fun view(access: LocalProbeAccess) = mapOf(
         "revision" to revision, "ready" to (access == LocalProbeAccess.READY),
-        "httpReady" to (access != LocalProbeAccess.BLOCKED),
+        "httpReady" to access.httpReady,
+        "probeIssue" to "selection".takeIf { access == LocalProbeAccess.SELECTION },
         "agents" to DeviceToolPolicy.supported.map { mapOf("program" to it.name,"title" to it.title) },
         "servers" to rows.filterNot { it.skill }.map { it.summary() },
         "skills" to rows.filter { it.skill }.map { it.summary() },

@@ -231,7 +231,22 @@ class TerminalDisplayDeviceTest {
             check(owner.current.id == mode)
             val intent = Intent(context,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             ActivityScenario.launch<MainActivity>(intent).use { scenario ->
-                check(!runtime.hasLiveChild && !runtime.hasActiveOperation)
+                // 测试入口已确认环境空闲。首帧可能触发只读环境检查或助手清单进程。
+                // 等待启动检查退出，不把它计入终端耗时。安装、后台服务、已有终端或后端变化仍然拒绝。
+                val opened = SystemClock.elapsedRealtime()
+                val inspecting = runtime.hasActiveOperation
+                val probing = runtime.hasLiveChild
+                withTimeout(15_000) {
+                    while (runtime.hasActiveOperation || runtime.hasLiveChild) {
+                        val latest = runtime.state.value
+                        check(!latest.operationActive && latest.service == state.service && latest.remote.usingPhone)
+                        check(owner.current.id == mode && runtime.terminals.list().isEmpty())
+                        delay(30)
+                    }
+                }
+                check(!runtime.hasLiveChild && !runtime.hasActiveOperation && !runtime.state.value.operationActive)
+                check(owner.current.id == mode && runtime.state.value.remote.usingPhone && runtime.terminals.list().isEmpty())
+                Log.i("DOUYA_BENCH", "terminalEntryWaitMs=${SystemClock.elapsedRealtime() - opened} checking=$inspecting child=$probing")
                 lateinit var surface: Surface
                 val keys = if (InstrumentationRegistry.getArguments().getString("terminalInput") == "burst")
                     TerminalInputTimes() else null

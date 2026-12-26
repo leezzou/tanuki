@@ -80,6 +80,7 @@ internal interface BackendMaintenance {
     val controls: ComponentControls get() = ComponentControls()
     val dshInstaller: DshInstaller? get() = null
     val completeTools: (suspend () -> Unit)? get() = null
+    val supportsBaseInstallation: Boolean get() = false
     val supportsFixedHealth: Boolean get() = false
     /** 最近一次清单的展示值，不代替启动前的磁盘复核。 */
     val clientInstalled: Boolean get() = false
