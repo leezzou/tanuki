@@ -1,36 +1,45 @@
 # 豆芽架构
 
-豆芽的主要导航、引导、账号、设置、工作台与对话页使用 Flutter，Android Kotlin 宿主管理连接、运行时、文件、设备权限和审批。高级系统设置、远程主机、文件管理器和浏览器仍使用 Android 宿主界面。Android 源码命名空间为 `com.tanuki`。
+手机端的引导、账号、运行环境、工作台、对话、协作和终端由 Flutter 绘制。Android Kotlin 宿主处理运行、连接、文件、浏览器、系统权限与审批。电脑连接表单、文件管理器、浏览器和部分系统设置使用原生 Android 组件。产品名为豆芽，源码命名空间沿用 `com.tanuki`。
 
 ```mermaid
 flowchart TD
-    UI[Android Compose 宿主] --> FL[Flutter 对话和协作]
-    FL -->|MethodChannel / EventChannel| BR[Kotlin ChatSurface / ToolsBridge]
-    BR --> D[DSH 会话、审批、插件、终端与团队]
-    BR --> A[独立官方 CLI 进程和加密会话归档]
-    BR --> ASR[系统语音识别和分句朗读]
-    BR --> RT[独立实时语音通道]
-    UI --> QR[DSH Remote 原生配对]
-    QR --> SEC[WSS 中继与 Noise IK]
-    SEC --> D
-    BR --> DEV[手机协助和逐次确认]
-    DEV --> ACC[无障碍 / Shizuku rish / ADB]
-    UI --> RM[RuntimeManager]
-    RM --> SV[supervisor]
-    SV --> P[PRoot / tawcroot / Direct]
-    P --> U[Ubuntu ARM64 / Node.js / DSH]
-    D --> U
-    A -->|本机 PRoot| SV
-    D --> SSH[SSH 直连或中继]
-    A --> SSH
-    SSH --> H[电脑已有服务、托管实例或 CLI]
-    UI --> FILE[文件管理器]
-    UI --> BROWSER[独立浏览器和小窗]
+    UI[Flutter 工作台与对话] --> BR[Kotlin 宿主与原生桥接]
+    BR --> ACC[账号、渠道与模型授权]
+    ACC --> G[本机模型网关]
+    BR --> CLI[会话与助手管理]
+    CLI --> LOCAL[本机官方 CLI、自定义 CLI、可选 DSH]
+    LOCAL -->|获授权的模型请求| G
+    CLI --> REMOTE[电脑上的助手与终端]
+    REMOTE --> SSH[SSH 直连、中继或桌面配对]
+    BR --> TOOLS[终端、项目、MCP 与 Skills]
+    TOOLS --> RM[RuntimeManager]
+    LOCAL --> RM
+    RM --> B[RuntimeCoordinator 与 RuntimeBackend]
+    B --> SEC[受限的特权管理组件]
+    B --> NR[tawcroot、Direct、PRoot]
+    SEC --> R[DroidSpaces 或 chroot]
+    NR --> ENV[Ubuntu ARM64 与基础工具]
+    R --> ENV
+    BR --> DEV[普通浏览器、文件、语音及手机协助]
+    DEV --> PERM[无障碍、Shizuku 或 ADB]
 ```
 
-[对话工作台](WORKBENCH.md) · [启动与回退](RUNTIME-LAUNCH.md) · [远程连接](REMOTE-CONNECT.md) · [接口](INTERFACES.md)
+### 各自独立的选择
+
+- 手机账号可以先于 Linux 和助手建立。模型可见范围、授权状态、当前对话与下次默认模型分别检查。SSH 电脑使用电脑自己的凭据。
+- 安装基础环境时准备 Ubuntu ARM64、Node、Python、Git、编译工具和桥接脚本。安装助手是后续可跳过的选择。只有用户选择 DSH 后，DSH 服务的版本、启动和审批才进入对应工作流。
+- 本机操作通过运行后端持有环境使用权。项目和账号不随装载方式迁移。绑定目的地改变、挂载目录失效或授权撤回时停止当前启动，避免在另一环境执行已确认的任务。
+- 三种免 Root 路径共用 Ubuntu。tawcroot 有自己的可执行入口。Direct 的 Node 主进程与需要兼容装载的外部命令分别处理，交互式 PTY 由 PRoot 装载。DroidSpaces 和 chroot 使用随 APK 发布的原生组件，执行时降低权限。PRoot 和普通 chroot 均不提供可靠的恶意代码隔离。
+- 工作台无固定底栏。本机终端不需要 DSH，电脑连接按连接类型提供终端和助手入口。手机工作台的账号、文件和浏览器授权独立于电脑主机。
+
+[对话工作台](WORKBENCH.md) · [运行环境设计和源码对照](RUNTIME-ARCHITECTURE.md) · [启动与回退](RUNTIME-LAUNCH.md) · [手机连接电脑](REMOTE-HOST.md) · [接口](INTERFACES.md)
 
 ## 原生导航与设计
+
+当前工作台从左上角进入文件、浏览器和设置。从会话标题选择助手，在输入框旁选择当前模型，或从新对话进入「登录 / API Key」。电脑入口同时支持填地址、扫码和主动粘贴。指纹、账号及会话的确认各自独立。没有连接时不把读取失败显示为“暂无终端”。
+
+### 参考实现与历史设计
 
 本轮以 [DSH Go 对照版本](https://github.com/ccch1mneyyy/dsh-Go/tree/3ceb5a92500a3d6f7888b100c023e9b7eacccabf/app/lib/ui) 的 `onboarding/runtime_choice.dart`、`onboarding/onboarding_scaffold.dart`、`shell/sessions_drawer.dart`、`settings/settings_widgets.dart` 和 `theme/motion.dart` 为参考。豆芽首启保留主机选择和准备两步，配置入口按任务归组。主界面使用原生对话和会话抽屉，文件、浏览器与设置作为子页面。返回先处理内部导航，退出子页面回到聊天。
 
@@ -74,7 +83,7 @@ Flutter 的 `style.dart` 和 Compose 的 `ui/design` 共用浅深色基准、绿
 
 Android ARM64 最低 SDK 26，编译 SDK 36，当前侧载渠道 targetSdk 28。启动端口由 `--port 0` 分配。DSH 的 `web --no-open` 进程继续提供原生客户端使用的 HTTP 和 WebSocket 服务。应用不创建 DSH 管理 WebView，不在协议失败时打开网页。连接就绪与会话成功分别判断。独立浏览器保留自己的 WebView 和授权，网页内核能力不参与聊天启动判定。
 
-目录（均在应用私有 files 目录）：
+以下目录位于应用私有的 files 目录。
 
 | 路径 | 职责 / 客体映射 |
 |---|---|
@@ -92,13 +101,13 @@ Android ARM64 最低 SDK 26，编译 SDK 36，当前侧载渠道 targetSdk 28。
 | logs | 有上限的脱敏运行日志 |
 | state | AtomicFile 元数据、安装与更新 journal、固定诊断结果 |
 
-概览统一管理 Ubuntu、Node.js 和 DSH。Node、pnpm 使用各自的独立目录。Ubuntu 的 `/opt/node`、`/opt/pnpm` 仅作挂载点，不从中识别或迁移程序。组件重装保留事务日志与原目录，候选成功后提交，中断可恢复。Ubuntu 卸载保留 Node / pnpm / 编译缓存，Node 卸载清理这些工具目录，DSH 卸载只移除所选程序版本。项目、HOME 与 DSH 数据不作为组件删除目标。
+组件管理区分别显示 Ubuntu、Node.js 和可选的 DSH。Node、pnpm 使用各自的独立目录。Ubuntu 的 `/opt/node`、`/opt/pnpm` 仅作挂载点，不从中识别或迁移程序。组件重装保留事务日志与原目录，候选成功后提交，中断可恢复。Ubuntu 卸载保留 Node / pnpm / 编译缓存，Node 卸载清理这些工具目录，DSH 卸载只移除所选程序版本。项目、HOME 与 DSH 数据不作为组件删除目标。
 
 Ubuntu 与 Node 可各自选择已验证的下载源；所有源下载同一固定版本，使用相同 SHA-256 校验。下载状态包含来源、字节进度、速度；未知总大小不显示伪百分比。DSH 版本来自官方 npm 元数据，备用程序安装不切换正式数据，降级需匹配数据快照。
 
 Node 恢复默认四线程 I/O 池，并将 V8 编译缓存放在私有可重建目录；编译缓存不包含会话快照。
 
-宿主 /dev、/proc、/sys 绑定进客体；不启动 systemd、桌面或 VNC。不将 PRoot 当恶意代码沙箱。Flutter 终端由当前 DSH 的 PTY 接口提供。
+设备文件与进程视图按后端和已核实的内核能力准备。默认开发环境不运行 systemd、桌面或 VNC。本机 Shell 通过所选后端的 openPty 启动，SSH 终端使用对应连接的独立通道，DSH 会话终端使用已连接的 DSH 服务。
 
 附加工具：apt 安装保存在 Ubuntu 系统；项目 npm 依赖保存在工作区；插件和 Skills 沿用官方机制。当前项目导出只覆盖工作区文件，不覆盖系统工具、会话和账号。私有数据快照覆盖 userdata 及匹配版本元数据，Ubuntu 与 Node 不在其中，因此不能宣称可跨任意依赖组合回退。卸载 App 会删除所有这些私有目录。
 

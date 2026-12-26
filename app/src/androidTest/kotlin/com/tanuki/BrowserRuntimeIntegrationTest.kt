@@ -21,13 +21,15 @@ class BrowserRuntimeIntegrationTest {
         check(context.packageName.endsWith(".workspacecheck"))
         val foreground = instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
-        val controller = MainActivity::class.java.getDeclaredField("agentBrowser").apply { isAccessible = true }
-            .get(foreground) as AgentBrowserController
         val directory = File(context.cacheDir, "browser-runtime-${System.nanoTime()}").apply { mkdirs() }
         val fixtureContext = object : ContextWrapper(context) {
             override fun getFilesDir() = directory
             override fun getCacheDir() = File(directory, "cache").apply { mkdirs() }
         }
+        // 不读写活动的授权状态。这个客体只连接独立的未授权控制器。
+        val library = com.tanuki.browser.BrowserLibrary(fixtureContext)
+        lateinit var controller: AgentBrowserController
+        instrumentation.runOnMainSync { controller = AgentBrowserController(fixtureContext, library) }
         val manager = RuntimeManager(fixtureContext)
         try {
             for (archive in File(context.filesDir, "downloads").listFiles().orEmpty()) {
@@ -66,8 +68,13 @@ class BrowserRuntimeIntegrationTest {
             android.util.Log.i("TANUKI_PROBE", "GUEST_BROWSER_BRIDGE node=true bind=true skill=true request=true read_allowed_operations_denied=true model=false")
         } finally {
             BrowserIntegration.disconnect(manager.paths, controller.connection)
-            manager.cancel(); manager.scope.cancel(); RuntimeManager.deleteTree(directory)
-            instrumentation.runOnMainSync { foreground.finish() }
+            manager.cancel()
+            manager.scope.cancel()
+            instrumentation.runOnMainSync {
+                controller.close()
+                foreground.finish()
+            }
+            RuntimeManager.deleteTree(directory)
         }
     }
 }

@@ -114,6 +114,7 @@ class BrowserOverlayPresentationTest {
         automation.serviceInfo = automation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
         val oldMode = Regex("SYSTEM_ALERT_WINDOW: (allow|deny|ignore|default)").find(shell("appops get ${context.packageName} SYSTEM_ALERT_WINDOW"))?.groupValues?.get(1) ?: "default"
         val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
+        await { app.browserController?.state?.value?.closed == false }
         val browser = requireNotNull(app.browserController)
         check(browser.state.value.overlayFrame == null) { "Do not disrupt an existing user overlay" }
         val before = browser.state.value; val wasEnabled = browser.library.state.value.aiControlEnabled
@@ -337,11 +338,38 @@ class BrowserOverlayPresentationTest {
         }
     }
 
+    private fun keyboardVisible() =
+        automation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+
+    @Test fun addressKeyboardFollowsTapCollapseAndRevocation() = fixture { _, browser, server ->
+        show(browser, server)
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_HOME)
+        automation.waitForIdle(250, 5_000)
+        await("打开小窗时不抢输入焦点") { !keyboardVisible() }
+        tap("悬浮窗网址输入框")
+        click("收起浏览器悬浮窗")
+        await("收起后释放键盘") { browser.state.value.overlayCollapsed && !keyboardVisible() }
+        click("展开浏览器悬浮窗")
+        await { !browser.state.value.overlayCollapsed }
+        // 超过待显示请求的有效期。仅展开不能重新弹出键盘。
+        SystemClock.sleep(1_100)
+        assertFalse("已收起的请求不能重新生效", keyboardVisible())
+        tap("悬浮窗网址输入框")
+        await("展开后再次点击可输入") { keyboardVisible() }
+        permission(false)
+        await("系统撤销悬浮权限后关闭输入法") {
+            browser.state.value.overlayFrame == null && !keyboardVisible()
+        }
+        assertTrue(browser.state.value.backgroundEnabled)
+    }
+
     @Test fun keyboardTouchTakeoverAndSystemRevocationRemainUsable() = fixture { _, browser, server ->
         show(browser, server)
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_HOME)
         automation.waitForIdle(250, 5_000)
         tap("悬浮窗网址输入框")
+        // 先核对真实输入法，再改文字。无障碍写入或自行提交字符都不能代替首次点按。
+        await("首次点按应直接显示键盘") { keyboardVisible() }
         val field = find("悬浮窗网址输入框")
         assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, server.base + "/#keyboard") }))
         // Exercise the actual focused native editor connection without changing the user's Chinese IME.
@@ -358,7 +386,7 @@ class BrowserOverlayPresentationTest {
             connection.finishComposingText(); assertTrue(connection.commitText("7", 1))
         }
         await { nodes().any { it.contentDescription?.toString() == "悬浮窗网址输入框" && it.text?.toString() == server.base + "/#keyboard7" } }
-        await("Real keyboard must become visible") { automation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+        await("输入后键盘仍然可用") { keyboardVisible() }
         ui { val root = browser.webView.rootView; android.util.Log.i("TANUKI_OVERLAY", "ime=${root.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.ime())?.bottom} root=${root.width}x${root.height} frame=${browser.state.value.overlayFrame}") }
         val ime = requireNotNull(automation.windows.firstOrNull { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD })
         val imeBounds = Rect().also(ime::getBoundsInScreen)
@@ -378,8 +406,20 @@ class BrowserOverlayPresentationTest {
         await("Revoking the OS permission must remove the overlay") { browser.state.value.overlayFrame == null }
         assertTrue(browser.state.value.backgroundEnabled); assertTrue(snapshot(browser).getBoolean("ok"))
         assertFalse(nodes().any { it.contentDescription?.toString() == "浏览器系统悬浮窗" && it.isVisibleToUser })
-        shell("am start -n ${context.packageName}/com.tanuki.MainActivity")
+        // 系统返回应用时可能直接恢复浏览器，先等宿主页面就绪，不能在后台误判需要打开抽屉。
+        val originalPage = browser.webView
+        shell("am start -W -n ${context.packageName}/com.tanuki.MainActivity")
+        await("切回豆芽后应恢复浏览器或显示对话入口") {
+            browser.state.value.visible || nodes().any { node ->
+                node.isVisibleToUser && (node.contentDescription?.toString() == "对话列表" ||
+                    node.text?.toString() == "对话列表" ||
+                    (android.os.Build.VERSION.SDK_INT >= 28 && node.tooltipText?.toString() == "对话列表"))
+            }
+        }
         if (!browser.state.value.visible) openFromChatDrawer("浏览器") { nodes() }
-        find("Browser laboratory")
+        find("网址输入框"); find("返回聊天"); find("Browser laboratory")
+        assertTrue(browser.state.value.visible)
+        assertTrue(browser.state.value.url.endsWith("#keyboard7"))
+        assertSame(originalPage, browser.webView)
     }
 }

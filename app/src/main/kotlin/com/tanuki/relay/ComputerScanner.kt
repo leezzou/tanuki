@@ -24,6 +24,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.DecodeHintType
@@ -108,9 +109,10 @@ private enum class ScanStep { PREPARE, SCAN, HELP }
 
 @Composable
 internal fun ComputerScanner(
-    startGuide: Boolean = false, onCancel: () -> Unit, onAddress: () -> Unit, onCode: (ComputerCode) -> Unit
+    start: ComputerEntry, onCancel: () -> Unit, onAddress: () -> Unit, onCode: (ComputerCode) -> Unit
 ) {
-    var step by remember { mutableStateOf(if (startGuide) ScanStep.PREPARE else ScanStep.SCAN) }
+    var step by remember { mutableStateOf(if (start == ComputerEntry.GUIDE) ScanStep.PREPARE else ScanStep.SCAN) }
+    var manual by remember { mutableStateOf(start == ComputerEntry.PASTE) }
     // 帮助和相机不叠放。离开扫码页即注销识别回调、销毁预览并清空本次输入。
     if (step != ScanStep.SCAN) {
         val source = step
@@ -141,21 +143,37 @@ internal fun ComputerScanner(
     val camera = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
     var permitted by remember { mutableStateOf(context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var reading by remember { mutableStateOf(false) }
-    var manual by remember { mutableStateOf(false) }
-    var pasted by remember { mutableStateOf("") }
+    var pasted by remember(lifecycle, manual) { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    var closed by remember { mutableStateOf(false) }
-    DisposableEffect(Unit) { onDispose { closed = true; pasted = "" } }
+    var closed by remember(lifecycle) { mutableStateOf(false) }
+    val mode = remember(lifecycle, manual) { Any() }
+    val currentMode by rememberUpdatedState(mode)
+    fun active() = !closed && currentMode === mode && step == ScanStep.SCAN
+    fun canType() = active() && manual && !reading && lifecycle.currentState == Lifecycle.State.RESUMED
+    DisposableEffect(lifecycle) { onDispose { closed = true } }
+    DisposableEffect(lifecycle, manual) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) pasted = ""
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer); pasted = "" }
+    }
     fun accept(text: String, typed: Boolean = false) {
-        if (closed || step != ScanStep.SCAN) return
+        if (!active() || typed != manual || (typed && !canType())) return
+        pasted = ""
         try {
-            currentCode(if (typed) readPastedComputerCode(text) else readComputerCode(text))
+            val code = if (typed) readPastedComputerCode(text) else readComputerCode(text)
+            try { currentCode(code) }
+            catch (failure: Exception) {
+                if (code is ComputerCode.Desktop) code.link.close()
+                throw failure
+            }
             closed = true
         } catch (e: PairProblem) { error = e.message }
         catch (_: Exception) { error = "配对码无效，请刷新后重新扫码" }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (closed || step != ScanStep.SCAN) return@rememberLauncherForActivityResult
+        if (closed || manual || step != ScanStep.SCAN) return@rememberLauncherForActivityResult
         permitted = granted
         if (!granted) error = "未获得相机权限，可从图片识别或粘贴链接"
     }
@@ -175,15 +193,21 @@ internal fun ComputerScanner(
             finally { reading = false }
         }
     }
-    SecureComputerSheet("扫码连接电脑", close = { closed = true; onCancel() }) {
+    SecureComputerSheet(if (manual) "粘贴连接信息" else "扫码连接电脑", close = {
+        if (active()) {
+            pasted = ""
+            closed = true
+            onCancel()
+        }
+    }) {
         if (!manual && !reading) {
             Text("DSH Go 电脑版请打开「设备 → 连接手机」。", style = MaterialTheme.typography.bodyMedium)
             TanukiResponsiveActionRow {
                 TextButton(onClick = {
-                    if (!closed && !manual && !reading) step = ScanStep.HELP
+                    if (active() && !manual && !reading) step = ScanStep.HELP
                 }) { Text("二维码在哪？") }
                 TextButton(onClick = {
-                    if (!closed && !reading && step == ScanStep.SCAN) {
+                    if (active() && !manual && !reading) {
                         closed = true
                         onAddress()
                     }
@@ -192,10 +216,11 @@ internal fun ComputerScanner(
         }
         if (manual) {
             OutlinedTextField(pasted, onValueChange = {
+                if (!canType()) return@OutlinedTextField
                 if (it.length <= 8192) { pasted = it; error = null }
                 else { pasted = ""; error = "链接过长，请重新复制" }
             }, modifier = Modifier.fillMaxWidth(), label = { Text("SSH 地址或电脑配对链接") },
-                supportingText = { Text("也可粘贴 ssh 用户名@电脑地址") },
+                supportingText = { Text("仅识别连接信息，不会执行命令或自动连接") },
                 singleLine = true, visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
             Button(onClick = { accept(pasted, typed = true) }, enabled = pasted.isNotBlank() && !reading,
@@ -251,7 +276,7 @@ internal fun ComputerScanner(
             }
         }
         OutlinedButton(onClick = {
-            if (closed || reading || step != ScanStep.SCAN) return@OutlinedButton
+            if (!active() || reading) return@OutlinedButton
             error = null
             manual = false
             pasted = ""
@@ -260,12 +285,12 @@ internal fun ComputerScanner(
             catch (_: Exception) { reading = false; error = "无法打开图片选择器" }
         }, enabled = !reading, modifier = Modifier.fillMaxWidth()) { Text("从图片识别") }
         TextButton(onClick = {
-            if (closed || reading || step != ScanStep.SCAN) return@TextButton
+            if (!active() || reading) return@TextButton
             pasted = ""
             manual = !manual
             error = null
         }, enabled = !reading) {
-            Text(if (manual) "返回扫码" else "粘贴配对链接")
+            Text(if (manual) "改用扫码" else "粘贴配对链接")
         }
     }
 }
@@ -347,7 +372,7 @@ internal fun DesktopConfirm(
             if (different) {
                 Text("与已配对电脑的名称或地址重复，公钥不同。无法更新原配对。请确认这是另一台电脑。",
                     color = MaterialTheme.colorScheme.error)
-            } else if (error == null) Text("请确认配对码来自自己的电脑。仅通过局域网连接，配对信息加密保存在本机。")
+            } else if (error == null) Text("只使用自己电脑提供的配对码，核对名称和局域网地址。配对信息加密保存在本机。")
         }
         Text("电脑公钥指纹", style = MaterialTheme.typography.labelLarge)
         Text(link.fingerprint.chunked(8).joinToString(" "), fontFamily = FontFamily.Monospace,

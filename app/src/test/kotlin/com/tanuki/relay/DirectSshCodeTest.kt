@@ -9,6 +9,32 @@ import org.junit.Test
 class DirectSshCodeTest {
     private fun direct(value: String) = (readComputerCode(value) as ComputerCode.DirectSsh).link
 
+    @Test fun publicAddressFieldAcceptsEachEditOfAnOrdinarySshTarget() {
+        for (value in listOf(
+            "ssh -p 2200 guest@workstation.example", "ssh user@10.0.1.2 -p 1234",
+            "ssh://guest@10.22.33.44:22", "ssh user@[fd00::8] -p 2222",
+            "  ssh mei@My-Mac.example ", "workstation.local", "10.22.33.44:22", "dev_name@mac"
+        )) {
+            for (n in 0..value.length) assertTrue("长度 $n", ComputerTarget.acceptsDraft(value.take(n)))
+            assertNotNull(ComputerTarget.parse(value))
+        }
+    }
+
+    @Test fun clearTextDraftRejectsCredentialsCommandsAndLinksBeforeParsing() {
+        for (value in listOf(
+            "ssh://user:synthetic@host", "ssh user:synthetic@host", "user:synthetic@example.com",
+            "ssh://user:synthetic", "dshgo:synthetic",
+            "ssh://user@host?password=synthetic", "ssh://user@host#secret", "ssh -oProxyCommand=bad user@host",
+            "ssh user@host && date", "ssh user@host date", "ssh user@host\nsecond", "ssh -i keyfile user@host",
+            "SSH://user:synthetic@example.com", "http://external.invalid", "{\"scanSecret\":\"synthetic\"}",
+            "dshgo://pair?v=1&n=desktop&s=synthetic", "tanuki-relay://v1?token=synthetic",
+            "https://synthetic.invalid/pair#v1.synthetic", "x".repeat(385), "user\u202e@host"
+        )) {
+            assertFalse(ComputerTarget.acceptsDraft(value))
+            assertNull(ComputerTarget.parse(value))
+        }
+    }
+
     @Test fun typedCommandOnlyPrefillsAndCannotComeFromQrOrGallery() {
         for ((text, expected) in listOf(
             "  ssh mei@My-Mac.example " to "mei@my-mac.example",

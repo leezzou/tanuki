@@ -947,6 +947,63 @@ test('\u53d7\u7ba1 Codex \u540c\u4e00\u4f1a\u8bdd\u8de8\u4e24\u8f6e\u968f\u7aef\
   assert.equal(calls,2);
 });
 
+test('本机受管 Codex 只为完整纯文字回合给出回执，内置操作不向界面传递命令',{timeout:18000},async t=>{
+  const service=createServer((req,res)=>{
+    req.resume();
+    assert.equal(req.url,'/v1/chat/completions');
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  service.listen(0,'127.0.0.1');
+  t.after(()=>service.close());
+  await once(service,'listening');
+  async function codex() {
+    const text=require('node:fs').readFileSync(0,'utf8').trim();
+    const base=process.argv.find(x=>x.startsWith('model_providers.douya=')).split('base_url="')[1].split('"')[0];
+    const emit=value=>console.log(JSON.stringify(value));
+    emit({type:'thread.started',thread_id:'same-thread'});
+    // 官方 Codex 0.180.0 在不认识外部模型元数据时先发一条 warning，再正常开始回合。
+    const warning={type:'item.completed',item:{id:'item_0',type:'error',severity:'warning',
+      message:'Model metadata for `fixture` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.'}};
+    if(text==='metadata')emit(warning);
+    if(text==='wrongModel')emit({...warning,item:{...warning.item,message:warning.item.message.replace('fixture','other')}});
+    if(text==='wrongLevel')emit({...warning,item:{...warning.item,severity:'error'}});
+    if(text==='otherWarning')emit({...warning,item:{...warning.item,message:'unsupported'}});
+    if(text==='withExtra')emit({...warning,item:{...warning.item,action:'synthetic-private'}});
+    emit({type:'turn.started'});
+    if(text==='late')emit(warning);
+    for(let i=0;i<(text==='twice'?2:1);i++) {
+      const reply=await fetch(base+'/responses',{method:'POST',
+        headers:{authorization:'Bearer '+process.env.DOUYA_GATEWAY_KEY},
+        body:JSON.stringify({model:'fixture',stream:true,input:[{role:'user',content:text}]})});
+      if(!reply.ok || !(await reply.text()).includes('ok'))process.exit(5);
+    }
+    if(text==='tool')emit({type:'item.completed',item:{type:'command_execution',command:'synthetic-private'}});
+    if(text==='future')emit({type:'item.completed',item:{type:'future_action',payload:'synthetic-private'}});
+    if(text==='noise')console.log('synthetic-private');
+    emit({type:'item.completed',item:{type:'agent_message',text:'ok'}});
+    if(text!=='cut')emit({type:'turn.completed',usage:{}});
+  }
+  const {send,read}=harness(t,'CODEX','codex','('+codex.toString()+')().catch(()=>process.exit(2))');
+  send({type:'init',managed:true,waitForModelStart:true,verifyPlainHistory:true,profileRevision:'revision',model:'fixture'});
+  assert.deepEqual(await read(),{type:'ready'});
+  for(const [text,historyKind] of Object.entries({first:'text',tool:'tool',future:'unknown',
+    noise:'unknown',twice:'unknown',cut:'unknown',metadata:'text',wrongModel:'unknown',wrongLevel:'unknown',
+    otherWarning:'unknown',withExtra:'unknown',late:'unknown',again:'text'})) {
+    send({type:'prompt',text});
+    for(let i=0;i<(text==='twice'?2:1);i++) {
+      const frame=await read();
+      assert.equal(frame.type,'channel');
+      send({type:'access',request:frame.request,route:{provider:'openai',
+        baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'}});
+      if(!i)assert.deepEqual(await read(),{type:'modelStarted'});
+    }
+    assert.deepEqual(await read(),{type:'text',text:'ok'});
+    if(text==='first')assert.deepEqual(await read(),{type:'session',id:'same-thread'});
+    assert.deepEqual(await read(),{type:'done',historyKind});
+  }
+});
+
 test('受管 Codex 思考强度只写入单次命令，不改变下次默认值',{timeout:14000},async t=>{
   const {send,read,work}=harness(t,'CODEX','codex',[
     "const args=process.argv.slice(2),flag=args.find(x=>x.startsWith('model_reasoning_effort='));",

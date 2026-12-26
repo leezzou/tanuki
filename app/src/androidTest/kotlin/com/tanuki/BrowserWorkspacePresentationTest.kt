@@ -2,13 +2,16 @@ package com.tanuki
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.webkit.WebView
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.tanuki.browser.*
@@ -39,6 +42,49 @@ class BrowserWorkspacePresentationTest {
         }
         return result
     }
+    private fun AccessibilityNodeInfo.webContent(): Boolean {
+        var ancestor: AccessibilityNodeInfo? = this
+        repeat(30) {
+            val node = ancestor ?: return false
+            if (node.className?.toString()?.contains("WebView") == true) return true
+            ancestor = node.parent
+        }
+        return true
+    }
+    private fun AccessibilityNodeInfo.bounds() = Rect().also(::getBoundsInScreen)
+    // Compose 可能把描述拆成只读叶节点，开关值、禁用状态和操作仍在同一个父开关上。
+    private fun control(browser: AgentBrowserController, expected: String, checked: Boolean,
+                        enabled: Boolean = true): AccessibilityNodeInfo {
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        val suffix = if (checked) listOf("On", "开", "开启", "已开启") else listOf("Off", "关", "关闭", "已关闭")
+        var report = "未找到开关"
+        do {
+            val labels = nodes().filter { it.isVisibleToUser && it.contentDescription?.toString() == "浏览器控制" && !it.webContent() }
+            for (label in labels) {
+                val chain = generateSequence(label) { it.parent }.take(6).toList()
+                val index = chain.indexOfFirst { it.isCheckable }
+                if (index < 0) continue
+                val toggle = chain[index]
+                val selected = AccessibilityNodeInfoCompat.wrap(toggle).isChecked
+                val descriptions = chain.take(index + 1).mapNotNull {
+                    AccessibilityNodeInfoCompat.wrap(it).stateDescription?.toString()?.trim()?.takeIf(String::isNotEmpty)
+                }.distinct()
+                // 仅接受完整中文状态或系统附加的同义开关值，同时校验真实授权和无障碍选中值。
+                fun exact(value: String) = value == expected || suffix.any {
+                    value == "$expected, $it" || value == "$it, $expected" || value == "$expected，$it"
+                }
+                val matches = descriptions.any(::exact) && descriptions.all { exact(it) || it in suffix }
+                val state = browser.state.value
+                val authorized = if (checked) state.authorizedClient == browser.connection.clientId else state.authorizedClient == null
+                if (toggle.isVisibleToUser && toggle.isEnabled == enabled && selected == checked &&
+                    authorized && matches) return toggle
+                report = "状态匹配=$matches 描述长度=${descriptions.map(String::length)} 选中=$selected " +
+                    "启用=${toggle.isEnabled} 授权匹配=$authorized"
+            }
+            SystemClock.sleep(100)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        throw AssertionError("浏览器控制未达到「$expected」，$report")
+    }
     private fun find(label: String): AccessibilityNodeInfo {
         var backwards = false
         var revealed = false
@@ -46,12 +92,18 @@ class BrowserWorkspacePresentationTest {
             val all = nodes()
             val matches = all.filter { it.text?.toString() == label || it.contentDescription?.toString() == label }
             matches.lastOrNull { it.isVisibleToUser }?.let { return it }
+            // 原生页面、弹层与网页之间切换时，无障碍树晚于视觉动画。查找工具栏不能误滚动网页。
+            if (attempt < 4 || label == "浏览器退出全屏" || label == "浏览器进入全屏") {
+                SystemClock.sleep(100)
+                return@repeat
+            }
             // ponytail-lite: 沿用现有UI回归的显露/双向查找，返回网页后目标可能在当前滚动位置上方。
             if (!revealed && matches.lastOrNull()?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id) == true) {
                 revealed = true
             } else {
                 val action = if (backwards) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                val scroller = all.firstOrNull { it.isScrollable && it.actionList.any { a -> a.id == action } }
+                val scroller = all.firstOrNull { it.isScrollable && it.actionList.any { a -> a.id == action } &&
+                    (label == "下载测试文件" || label == "Open second page" || !it.webContent()) }
                 if (scroller?.performAction(action) != true || attempt == 24) backwards = !backwards
             }
             SystemClock.sleep(100)
@@ -66,27 +118,62 @@ class BrowserWorkspacePresentationTest {
         check(node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) { "Cannot click $label" }
         SystemClock.sleep(200)
     }
-    private fun input(value: String, last: Boolean = false, field: String? = null) {
-        fun webContent(node: AccessibilityNodeInfo): Boolean {
-            var parent: AccessibilityNodeInfo? = node
-            repeat(30) { if (parent?.className?.toString()?.contains("WebView") == true) return true; parent = parent?.parent }
-            return false
+    private fun editor(field: String): AccessibilityNodeInfo? {
+        val all = nodes().filter { it.isVisibleToUser && it.isEnabled }
+        val fields = all.filter { it.isEditable && !it.webContent() && !it.bounds().isEmpty &&
+            it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_SET_TEXT } }
+        if (field == "收藏名称" || field == "收藏文件夹") {
+            // 仅在收藏对话框的两个原生输入框同时可用后操作，避免误改背景地址栏。
+            if (fields.size != 2 || all.none { it.text?.toString() == "保存收藏" && !it.webContent() }) return null
+            val row = fields.sortedBy { it.bounds().centerY() }
+            if (row[0].bounds().bottom > row[1].bounds().top) return null
+            return row[if (field == "收藏名称") 0 else 1]
         }
-        val fields = nodes().filter { it.isEditable && it.isVisibleToUser && !webContent(it) }
-        if (fields.isEmpty()) { screenshot("browser-input-missing.png"); error("No native text field is visible") }
-        val node = if (field != null) {
-            val bounds = Rect().also(find(field)::getBoundsInScreen)
-            fields.first { candidate -> val r = Rect().also(candidate::getBoundsInScreen); bounds.contains(r.centerX(), r.centerY()) }
-        } else if (last) fields.last() else fields.first()
-        assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
-        }))
-        SystemClock.sleep(120)
+        // 地址栏用外层容器标记，页内查找直接标在文本框上。坐标必须取自同一帧的节点树。
+        val box = all.singleOrNull { it.contentDescription?.toString() == field && !it.webContent() }?.bounds() ?: return null
+        return fields.singleOrNull { val rect = it.bounds(); box.contains(rect.centerX(), rect.centerY()) }
+    }
+    private fun input(value: String, field: String = "网址输入框") {
+        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        var submitted = false
+        do {
+            val node = editor(field)
+            if (node != null) {
+                if (submitted && node.text?.toString() == value) return
+                if (!submitted) submitted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            SystemClock.sleep(80)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        screenshot("browser-input-missing.png")
+        error("未能确认原生编辑器写入，控件=$field 已提交=$submitted")
     }
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync(); SystemClock.sleep(350)
         val image = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
         File(context.cacheDir, name).outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }; image.recycle()
+    }
+    // JS 返回仅代表脚本执行结束。等 WebView 确认当前文档可绘制，并让下一帧提交到窗口合成器。
+    private fun visualFrame(view: WebView) {
+        val submitted = CountDownLatch(1)
+        ui {
+            check(view.isAttachedToWindow && view.isShown)
+            view.postVisualStateCallback(SystemClock.uptimeMillis(), object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) {
+                    view.postOnAnimation { view.postOnAnimation { submitted.countDown() } }
+                }
+            })
+        }
+        assertTrue("网页未完成绘制", submitted.await(8, TimeUnit.SECONDS))
+    }
+    private fun awaitPixels(details: () -> String, matches: (Bitmap) -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 6_000
+        do {
+            val pixels = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+            try { if (matches(pixels)) return } finally { pixels.recycle() }
+            SystemClock.sleep(150)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        throw AssertionError(details())
     }
     private fun js(browser: AgentBrowserController, script: String): Any? {
         var result: Any? = null; val latch = CountDownLatch(1)
@@ -105,6 +192,7 @@ class BrowserWorkspacePresentationTest {
     private fun fixture(block: (MainActivity, AgentBrowserController, BrowserFixtureServer) -> Unit) {
         check(context.packageName.endsWith(".workspacecheck")); check(!app.runtime.hasLiveChild)
         val activity = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
+        await { app.browserController?.state?.value?.closed == false }
         val browser = requireNotNull(app.browserController)
         // Clean only our prior failed public fixtures, never arbitrary user pages.
         ui { browser.state.value.tabs.filter { it.title in setOf("Browser laboratory", "Browser fixture") && it.url.startsWith("http://127.0.0.1:") }.forEach { browser.closeTab(it.id) } }
@@ -179,11 +267,10 @@ class BrowserWorkspacePresentationTest {
         val originalNotice = browser.state.value.notice
         openPage(browser, server.base + "/")
         ui { browser.grantConnection() }
-        fun description() = androidx.core.view.accessibility.AccessibilityNodeInfoCompat.wrap(find("浏览器控制")).stateDescription?.toString()
         val images = mutableListOf<Bitmap>()
-        fun icon(): Bitmap {
+        fun icon(expected: String, checked: Boolean): Bitmap {
             instrumentation.waitForIdleSync(); SystemClock.sleep(350)
-            val r = Rect().also(find("浏览器控制")::getBoundsInScreen)
+            val r = control(browser, expected, checked).bounds()
             val inset = (8 * context.resources.displayMetrics.density).toInt(); r.inset(inset, inset)
             val full = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
             return Bitmap.createBitmap(full, r.left, r.top, r.width(), r.height()).also { full.recycle(); images.add(it) }
@@ -200,7 +287,7 @@ class BrowserWorkspacePresentationTest {
             return count
         }
         try {
-            await { description() == "AI 可操作浏览器" }; val ai = icon()
+            val ai = icon("AI 可操作浏览器", true)
             val location = IntArray(2); ui { browser.webView.getLocationOnScreen(location) }
             val down = SystemClock.uptimeMillis()
             for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
@@ -210,8 +297,9 @@ class BrowserWorkspacePresentationTest {
                 SystemClock.sleep(60)
             }
             click("临时接管")
-            await { description() == "你在临时操作，空闲30秒后交回 AI" }
-            val human = icon(); assertTrue(changed(ai, human) > ai.width * ai.height / 4)
+            val human = icon("你在临时操作，空闲30秒后交回 AI", false)
+            assertNotNull(browser.state.value.idleReturnSeconds)
+            assertTrue(changed(ai, human) > ai.width * ai.height / 4)
             click("返回聊天"); await { !browser.state.value.visible }
             // 切页后实际等待 30 秒，回到浏览器再核对授权、语义与图标。
             val deadline = SystemClock.elapsedRealtime() + 40_000
@@ -219,9 +307,9 @@ class BrowserWorkspacePresentationTest {
             assertEquals(browser.connection.clientId, browser.state.value.authorizedClient)
             assertEquals("30 秒未操作，浏览器权限已交回 AI", browser.state.value.notice)
             openFromChatDrawer("浏览器", ::nodes); await { browser.state.value.visible }
-            await { description() == "AI 可操作浏览器" }
-            assertTrue("Robot pixels must return without user input", changed(ai, icon()) < ai.width * ai.height / 50)
-            click("浏览器控制"); await { description() == "你在操作，AI 仅可查看" }
+            assertTrue("Robot pixels must return without user input",
+                changed(ai, icon("AI 可操作浏览器", true)) < ai.width * ai.height / 50)
+            click("浏览器控制"); control(browser, "你在操作，AI 仅可查看", false)
             assertNull(browser.state.value.authorizedClient); assertNull(browser.state.value.idleReturnSeconds)
             assertFalse(browser.library.state.value.aiControlEnabled)
             assertTrue("Current UI must not retain an obsolete AI-return notice", nodes().none {
@@ -229,8 +317,7 @@ class BrowserWorkspacePresentationTest {
             })
             SystemClock.sleep(31_000)
             assertNull(browser.state.value.authorizedClient)
-            assertEquals("你在操作，AI 仅可查看", description())
-            assertTrue(changed(human, icon()) < human.width * human.height / 50)
+            assertTrue(changed(human, icon("你在操作，AI 仅可查看", false)) < human.width * human.height / 50)
             ui { browser.notify("合成下载提示"); browser.grantConnection(); browser.takeControl() }
             assertEquals("Other notices survive authority changes", "合成下载提示", browser.state.value.notice)
         } finally {
@@ -244,16 +331,20 @@ class BrowserWorkspacePresentationTest {
             browser.takeControl()
             // 仅标记本轮新建的合成页，不访问真实登录数据。
             val tabs = AgentBrowserController::class.java.getDeclaredField("tabs").apply { isAccessible = true }.get(browser) as List<*>
-            val tab = tabs.last()!!
+            val state = browser.state.value
+            val index = state.tabs.indexOfFirst { it.id == state.activeTab && it.url == server.base + "/" }
+            check(index >= 0)
+            val tab = tabs[index]!!
+            check(tab.javaClass.getDeclaredField("id").apply { isAccessible = true }.get(tab) == state.activeTab)
             tab.javaClass.getDeclaredField("privateLogin").apply { isAccessible = true }.setBoolean(tab, true)
             browser.selectTab(browser.state.value.activeTab)
         }
-        await { !find("浏览器控制").isEnabled }
+        assertTrue(browser.state.value.privatePage)
+        control(browser, "登录授权页，AI 不可查看或操作", false, enabled = false)
         find("登录授权页 · AI 不可查看或操作")
         click("返回聊天"); await { !browser.state.value.visible }
         openFromChatDrawer("浏览器", ::nodes); await { browser.state.value.visible }
-        assertFalse(find("浏览器控制").isEnabled)
-        val point = Rect().also(find("浏览器控制")::getBoundsInScreen)
+        val point = control(browser, "登录授权页，AI 不可查看或操作", false, enabled = false).bounds()
         val down = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, point.exactCenterX(), point.exactCenterY(), 0)
@@ -266,6 +357,8 @@ class BrowserWorkspacePresentationTest {
     @Test fun compactChromeUsesViewportToItsBottomEdge() = fixture { _, browser, server ->
         ui { browser.library.setAvoidBottomControls(false) }
         openPage(browser, server.base + "/")
+        val web = browser.webView
+        visualFrame(web)
         fun bounds(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen)
         val address = bounds(find("网址输入框"))
         val control = bounds(find("浏览器控制"))
@@ -273,7 +366,6 @@ class BrowserWorkspacePresentationTest {
         assertTrue("权限开关不可覆盖输入区", control.left >= address.right)
         val back = bounds(find("后退")); val tabs = bounds(find("页面总览"))
         assertTrue("Navigation tools sit below the address", back.top >= address.bottom && tabs.top >= address.bottom)
-        val web = browser.webView
         val location = IntArray(2)
         ui { web.getLocationOnScreen(location) }
         assertTrue("Tools stay above the page", back.bottom <= location[1] && tabs.bottom <= location[1])
@@ -285,18 +377,29 @@ class BrowserWorkspacePresentationTest {
                 (it.text?.toString() in setOf("聊天", "文件", "工作台") || it.contentDescription?.toString() in setOf("聊天", "文件", "工作台"))
         })
         val origin = js(browser, "performance.timeOrigin")
-        fun paint(color: String): Bitmap {
+        val x = location[0] + web.width / 2
+        val y = webBottom - (2 * context.resources.displayMetrics.density).toInt()
+        fun paint(color: String, red: Boolean): Int {
             js(browser, "document.documentElement.style.background='$color';document.body.style.background='$color'")
-            instrumentation.waitForIdleSync(); SystemClock.sleep(400)
-            return requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+            visualFrame(web)
+            var pixel = 0
+            awaitPixels({ "网页底部未绘制 $color，采样=($x,$y) 底边=$webBottom 实际=${Integer.toHexString(pixel)}" }) { pixels ->
+                pixel = pixels.getPixel(x, y)
+                if (red) Color.red(pixel) - Color.blue(pixel) > 25 else Color.blue(pixel) - Color.red(pixel) > 25
+            }
+            ui {
+                val end = IntArray(2)
+                web.getLocationOnScreen(end)
+                assertEquals(x, end[0] + web.width / 2)
+                assertEquals(webBottom, end[1] + web.height)
+            }
+            return pixel
         }
-        val red = paint("rgb(255,32,32)"); val blue = paint("rgb(32,32,255)")
-        try {
-            // 核验视口底部仍有实际绘制的网页像素。
-            val x = location[0] + web.width / 2; val y = webBottom - (2 * context.resources.displayMetrics.density).toInt()
-            assertTrue("Red web pixels paint at the safe viewport bottom", android.graphics.Color.red(red.getPixel(x, y)) - android.graphics.Color.red(blue.getPixel(x, y)) > 25)
-            assertTrue("Blue web pixels paint at the safe viewport bottom", android.graphics.Color.blue(blue.getPixel(x, y)) - android.graphics.Color.blue(red.getPixel(x, y)) > 25)
-        } finally { red.recycle(); blue.recycle() }
+        // 保持原来的正中、距视口底部 2dp 的同一像素和红蓝两次差值要求。
+        val red = paint("rgb(255,32,32)", true)
+        val blue = paint("rgb(32,32,255)", false)
+        assertTrue("Red web pixels paint at the safe viewport bottom", Color.red(red) - Color.red(blue) > 25)
+        assertTrue("Blue web pixels paint at the safe viewport bottom", Color.blue(blue) - Color.blue(red) > 25)
         screenshot("browser-compact.png")
         click("页面总览"); find("新建页面"); click("返回浏览器")
         click("返回聊天"); openFromChatDrawer("浏览器", ::nodes); find("网址输入框")
@@ -370,18 +473,19 @@ class BrowserWorkspacePresentationTest {
         assertSame(view, browser.webView)
         assertEquals(epoch, js(browser, "performance.timeOrigin"))
         assertEquals("human draft", js(browser, "document.querySelector('#draft').value"))
+        visualFrame(view)
         val page = Rect()
         ui { assertTrue(view.isShown); assertTrue(view.getGlobalVisibleRect(page)) }
         assertTrue(page.width() > 0 && page.height() > 0)
         // 核对真实网页色块，避免仅有可访问性节点而画面空白仍被计为通过。
-        val pixels = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
-        try {
-            var orange = 0
+        var orange = 0
+        awaitPixels({ "撤权后网页应继续绘制，视口=$page 橙色采样=$orange" }) { pixels ->
+            orange = 0
             for (y in page.top.coerceAtLeast(0) until page.bottom.coerceAtMost(pixels.height) step 4)
                 for (x in page.left.coerceAtLeast(0) until page.right.coerceAtMost(pixels.width) step 4)
                     if ((pixels.getPixel(x, y) and 0xffffff) == 0xee7733) orange++
-            assertTrue("撤权后网页应继续绘制", orange > 5)
-        } finally { pixels.recycle() }
+            orange > 5
+        }
         assertNull(browser.state.value.authorizedClient)
         assertFalse(browser.library.state.value.aiControlEnabled)
         assertTrue(rpc(browser, "snapshot").getJSONObject("result").getString("text").contains("Browser laboratory"))
@@ -478,8 +582,9 @@ class BrowserWorkspacePresentationTest {
         click("页面总览"); find("关闭此页"); screenshot("browser-pages-overview.png")
         click(server.base + "/"); await { browser.state.value.activeTab == first }
         assertSame(view, browser.webView); assertEquals("tab one", js(browser, "document.querySelector('#draft').value"))
-        click("浏览器菜单"); click("收藏当前页"); input("Native saved fixture"); input("Research", last = true); click("保存收藏")
-        assertTrue(browser.library.state.value.bookmarks.any { it.title == "Native saved fixture" && it.folder == "Research" })
+        click("浏览器菜单"); click("收藏当前页")
+        input("Native saved fixture", "收藏名称"); input("Research", "收藏文件夹"); click("保存收藏")
+        await { browser.library.state.value.bookmarks.any { it.title == "Native saved fixture" && it.folder == "Research" } }
         click("浏览器菜单"); click("收藏夹"); find("Research"); find("Native saved fixture"); screenshot("browser-bookmarks.png"); click("返回浏览器")
         click("浏览器菜单"); click("历史记录"); find("Browser laboratory"); screenshot("browser-persistent-history.png"); click("返回浏览器")
         ui { browser.selectTab(second) }; await { browser.state.value.activeTab == second }
@@ -590,7 +695,7 @@ class BrowserWorkspacePresentationTest {
         ui { browser.selectTab(mobileTab) }
         assertEquals("MOBILE", browser.state.value.pageMode)
         click("浏览器菜单"); click("工具箱"); click("页内查找"); input("needle", field = "页内查找输入框"); await { browser.state.value.findCount == 3 }
-        click("下一个匹配"); assertTrue(browser.state.value.findIndex > 0); screenshot("browser-find.png"); click("关闭查找")
+        click("下一个匹配"); await { browser.state.value.findIndex > 0 }; screenshot("browser-find.png"); click("关闭查找")
         click("浏览器菜单"); click("工具箱"); click("网页缩放"); click("放大网页"); await { browser.state.value.zoomPercent > 100 }; screenshot("browser-zoom.png"); click("恢复 100%"); click("完成")
         click("浏览器菜单"); click("工具箱"); click("截取网页画面")
         await { browser.library.state.value.downloads.any { it.image && it.status == "已完成" } }

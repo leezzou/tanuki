@@ -18,6 +18,12 @@ class ComponentReinstallTest {
     private class FixtureContext(base:Context,private val directory:File):ContextWrapper(base) {
         override fun getFilesDir()=directory
         override fun getCacheDir()=File(directory,"cache").apply { mkdirs() }
+        private val isolated = setOf("douya-runtime", "tanuki-engine-launch")
+        override fun getSharedPreferences(name: String, mode: Int) =
+            super.getSharedPreferences(if (name in isolated) "${directory.name}-$name" else name, mode)
+        fun clearProbePreferences() {
+            isolated.forEach { baseContext.deleteSharedPreferences("${directory.name}-$it") }
+        }
     }
     private suspend fun awaitIdle(m:RuntimeManager) {
         withTimeout(720000) { while(m.hasActiveOperation)delay(100) }
@@ -27,7 +33,50 @@ class ComponentReinstallTest {
     private suspend fun cleanup(m:RuntimeManager,directory:File) {
         m.cancel()
         withTimeout(30000) { while(m.hasActiveOperation)delay(50) }
-        m.scope.cancel();RuntimeManager.deleteTree(directory)
+        m.scope.cancel()
+        (m.context as FixtureContext).clearProbePreferences()
+        RuntimeManager.deleteTree(directory)
+    }
+
+    /** 只验证临时环境的事务与偏好。未安装任何客体，不下载组件或运行命令。 */
+    @Test fun recoveredComponentReplacementDropsOldResultsButKeepsUserChoice(): Unit = runBlocking(Dispatchers.IO) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "score-journal-").toFile()
+        val fixture = FixtureContext(context, directory)
+        val m = RuntimeManager(fixture)
+        try {
+            check(m.awaitInitialized() && !m.components.baseReady())
+            val owner = m.backends
+            val prefs = fixture.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            EngineLaunchPreferences.select(fixture, EngineLaunchMode.PROOT)
+            val choice = EngineLaunchPreferences.snapshot(fixture)
+            for (component in listOf("node", "ubuntu")) {
+                owner.inspect()
+                val previous = owner.results
+                check(previous.isNotEmpty())
+                check(prefs.edit().putBoolean("stopped", true).putStringSet("probeFailures", setOf("PROOT")).commit())
+                m.mutation.withLock { m.components.replaceEngine("0.0.1") { } }
+                assertEquals(previous, owner.results)
+                assertTrue(prefs.contains("deviceProfile"))
+                assertEquals(setOf("PROOT"), prefs.getStringSet("probeFailures", null))
+
+                val journal = JSONObject().put("component", component).put("phase", "committed")
+                m.paths.atomic("component-transaction", journal.toString())
+                RuntimeCoordinator.reserveWorkspaceWrite(m.paths).use {
+                    // 拿不到独占租约时不能提前使结果失效或消费恢复日志。
+                    assertTrue(runCatching { m.components.recover() }.isFailure)
+                    assertEquals(previous, owner.results)
+                    assertTrue(prefs.contains("deviceProfile"))
+                    assertTrue(m.components.journalPending())
+                }
+                m.mutation.withLock { m.components.recover() }
+                assertTrue(owner.results.isEmpty())
+                assertFalse(m.components.journalPending())
+                for (name in listOf("deviceProfile","probeTimes","probeFailures")) assertFalse(prefs.contains(name))
+                assertTrue(owner.stopped)
+                assertEquals(choice, EngineLaunchPreferences.snapshot(fixture))
+            }
+        } finally { cleanup(m, directory) }
     }
 
     /** Real Ubuntu/Node archives and real PRoot; all installed files belong to a disposable fixture. */
@@ -63,7 +112,39 @@ class ComponentReinstallTest {
             }
             nodeVersion()
             val nodeHash=Downloader.hash(File(m.paths.node,"bin/node"))
+            val owner = m.backends
+            val prefs = m.context.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
+            EngineLaunchPreferences.select(m.context, EngineLaunchMode.PROOT)
+            val selection = EngineLaunchPreferences.snapshot(m.context)
+            // npm 入口仍可执行，但组件内部模块缺失。只操作本次新装的临时副本。
+            m.checkExistingBase(retry = true)
+            assertEquals(BaseStatus.VERIFIED, m.components.verification.status.value)
+            val module = File(m.paths.node, "lib/node_modules/npm/lib/cli.js")
+            val held = File(directory, "held-npm-cli.js")
+            check(module.renameTo(held))
+            try {
+                assertTrue(m.components.baseReady())
+                val result = m.control.handle("inspect", null, null) { true }
+                assertNull(result["error"])
+                assertEquals("FAILED", result["baseStatus"])
+                assertTrue(m.paths.read("base-verification").isNullOrBlank())
+            } finally { check(held.renameTo(module)) }
+            check(owner.results.any { it.available && it.elapsedMillis != null })
+            check(owner.terminalStatus("PROOT") != null)
+            check(prefs.contains("deviceProfile"))
+            m.mutation.withLock { m.components.replaceEngine("0.0.1") { } }
+            assertNotNull(owner.terminalStatus("PROOT"))
+            // 在当前版本留下失败记录，单独重装相同版本的 Node 后不得恢复这条记录。
+            check(prefs.edit().putStringSet("probeFailures", setOf("PROOT")).commit())
             m.mutation.withLock { m.components.ensureNode(true);m.components.refresh() }
+            assertTrue(owner.results.isEmpty())
+            assertNull(owner.terminalStatus("PROOT"))
+            for (name in listOf("deviceProfile","probeTimes","probeFailures")) assertFalse(prefs.contains(name))
+            owner.restoreMeasurements()
+            assertTrue(owner.results.isEmpty())
+            assertEquals(selection, EngineLaunchPreferences.snapshot(m.context))
+            m.checkExistingBase(retry = true)
+            assertEquals(BaseStatus.VERIFIED, m.components.verification.status.value)
             assertEquals(nodeHash,Downloader.hash(File(m.paths.node,"bin/node")))
             nodeVersion();assertData()
             m.components.uninstall(RuntimeComponent.NODE);awaitIdle(m)

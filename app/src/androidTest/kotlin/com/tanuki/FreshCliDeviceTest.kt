@@ -31,7 +31,7 @@ import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-/** 仅供隔离测试盘。每次从两个公开压缩包冷安装，真实 CLI 仅与合成上游对话。 */
+/** 仅供隔离测试盘。基础归档从网络获取或重新校验公开缓存，真实 CLI 仅与合成上游对话。 */
 class FreshCliDeviceTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val started = SystemClock.elapsedRealtime()
@@ -137,8 +137,26 @@ class FreshCliDeviceTest {
                 noDsh(runtime)
                 account
             } else null
-            copyArchives(File(parent, "downloads"), runtime)
+            val source = args.getString("douyaFreshSource") ?: "cache"
+            when (source) {
+                "network" -> {
+                    check(runtime.paths.downloads.list()?.isEmpty() == true)
+                    stage("empty-downloads")
+                }
+                "cache" -> copyArchives(File(parent, "downloads"), runtime)
+                else -> error("请选择 network 或 cache")
+            }
             prepare(runtime)
+            if (source == "network") {
+                // 再次校验本轮空目录里留下的公开归档，不复用或覆盖宿主已有文件。
+                for (component in listOf(RuntimeComponent.UBUNTU, RuntimeComponent.NODE)) {
+                    val artifact = runtime.components.selected(component)
+                    val file = File(runtime.paths.downloads, artifact.cacheName)
+                    check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) &&
+                        file.length() == artifact.size && Downloader.hash(file) == artifact.sha256)
+                    stage("network-verified-${artifact.cacheName}-${artifact.size}")
+                }
+            }
             inventory(runtime, installed = false)
             install(runtime)
             val version = checkNotNull(inventory(runtime, installed = true))
@@ -147,6 +165,9 @@ class FreshCliDeviceTest {
             withTimeout(480_000L) { verifyHomeRestore(runtime) }
             check(inventory(runtime, installed = true) == version)
             verifyBinary(runtime, version)
+            checkManagedTerminal(runtime, mapOf(program to version))
+            noDsh(runtime)
+            stage("restored-terminal")
             if (account != null) {
                 // 安装后重新从同一内存仓库读取授权与选择。只在宿主空闲且持有独占锁时短暂接管账号端口。
                 val profiles = AccountProfiles(account.vault)

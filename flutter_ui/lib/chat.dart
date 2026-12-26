@@ -13,6 +13,38 @@ List<Wire> records(dynamic value) => value is List
 
 const localHubRoute = 'douya/hub';
 
+// 只为同一台电脑上主动发起的 CLI → DSH 切换保留一次终端引导。
+// 不保留其他会话的页面，也不在此处发起任何终端请求。
+class ComputerTerminalSwitch {
+  ComputerTerminalSwitch(this.session, this.scope);
+  final String session;
+  final String scope;
+  bool requested = false;
+
+  bool accepts(ChatModel previous, Wire frame) {
+    if (!requested ||
+        scope.isEmpty ||
+        scope != previous.text('agentScope') ||
+        scope != frame['agentScope'] ||
+        session != previous.id ||
+        previous.text('host') != frame['host'] ||
+        !previous.has('cli') ||
+        !previous.has('remote') ||
+        !previous.has('online') ||
+        previous.has('sshOnly') ||
+        previous.has('relayOnly') ||
+        frame['cli'] != false ||
+        frame['agent'] != 'DSH' ||
+        frame['remote'] != true ||
+        frame['online'] != true ||
+        frame['sshOnly'] != false ||
+        frame['relayOnly'] != false)
+      return false;
+    requested = false;
+    return true;
+  }
+}
+
 /// 重新挂载接收全量快照，日常只接收变化的字段。
 class ChatModel extends ChangeNotifier {
   static const channel = MethodChannel('tanuki/chat');
@@ -330,11 +362,15 @@ class ChatModel extends ChangeNotifier {
                     !records(delta['sessions']).any(
                       (row) => row['id'] == id && row['archived'] != true,
                     )));
-        navigator.currentState?.popUntil(
-          (route) =>
-              route.isFirst ||
-              (keepHub && route.settings.name == localHubRoute),
-        );
+        navigator.currentState?.popUntil((route) {
+          final transfer = route.settings.arguments;
+          return route.isFirst ||
+              (keepHub && route.settings.name == localHubRoute) ||
+              (!changedHost &&
+                  route.isCurrent &&
+                  transfer is ComputerTerminalSwitch &&
+                  transfer.accepts(this, delta));
+        });
       }
       _unconfirmed = null;
       _clearPreview();

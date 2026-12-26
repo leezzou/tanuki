@@ -22,7 +22,7 @@ class ModelChannelTest {
         .put("name", "测试渠道").put("id", "demo").put("model", "model-a")
         .put("apiKey", "fixture-key")
 
-    @Test fun catalogRequestsUseExactlyOneVersionAndOnlyTheProviderHeader() {
+    @Test fun catalogRequestsUseExactlyOneVersionAndOnlyTheProviderHeader() = runBlocking {
         for ((provider, path, expected) in listOf(
             Triple("openai", "/prefix/v1/", "/prefix/v1/models"),
             Triple("magpie", "/prefix/v1", "/prefix/v1/models"),

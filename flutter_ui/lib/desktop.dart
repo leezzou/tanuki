@@ -55,7 +55,7 @@ String _desktopStatus(Wire? row, String id) {
     'BROKEN' => '请在电脑上修复',
     'STALE' => '状态已过期，请重新检测',
     'READY' when row['auth'] == 'MISSING' => '请在电脑上登录或配置渠道',
-    'READY' when row['auth'] == 'DETECTED' => '已配置授权',
+    'READY' when row['auth'] == 'DETECTED' => '已检测到授权',
     'READY' => '未确认电脑授权',
     _ => '未能确认，请检查桌面版',
   };
@@ -165,9 +165,12 @@ class _DesktopPageState extends State<DesktopPage> {
     }
     setState(() {
       // 电脑创建会话的回执可能在打开页失败后才落盘。关闭已经失效的新建表单。
-      if (frame['previous'] is Map && _chosen != 'dsh') _chosen = null;
       _snapshot = frame;
       _session = state is Map ? Wire.from(state) : null;
+      if (_offline ||
+          _session != null ||
+          (_chosen != null && !_selectable(_chosen!)))
+        _chosen = null;
     });
     if (_session != null) _follow();
   }
@@ -497,6 +500,20 @@ class _DesktopPageState extends State<DesktopPage> {
     );
   }
 
+  // 未检测时允许用户主动选择，宿主会在打开前完整核验。已知缺少授权时只能重新检测。
+  bool _selectable(String id) {
+    if (id == 'dsh') return true;
+    if (_snapshot['previous'] is Map) return false;
+    final programs = records(_snapshot['programs']);
+    return programs.isEmpty ||
+        programs.any(
+          (row) =>
+              row['id'] == id &&
+              row['state'] == 'READY' &&
+              row['auth'] == 'DETECTED',
+        );
+  }
+
   Widget _picker() {
     final colors = Theme.of(context).colorScheme;
     final checking =
@@ -510,6 +527,23 @@ class _DesktopPageState extends State<DesktopPage> {
         _waiting.contains('resume') ||
         _waiting.contains('forget');
     final chosen = _chosen;
+    final origin = _snapshot;
+    bool current() =>
+        mounted &&
+        identical(origin, _snapshot) &&
+        !locked &&
+        !_closing &&
+        !_offline &&
+        _session == null &&
+        _waiting.isEmpty;
+    final entries = [
+      if (prior == null)
+        for (final ready in [true, false])
+          ..._desktopPrograms.entries.where(
+            (e) => e.key != 'dsh' && _selectable(e.key) == ready,
+          ),
+      MapEntry('dsh', _desktopPrograms['dsh']!),
+    ];
     final rows = {
       for (final row in records(_snapshot['programs'])) row['id']: row,
     };
@@ -529,7 +563,11 @@ class _DesktopPageState extends State<DesktopPage> {
               ),
             ),
             TextButton.icon(
-              onPressed: locked ? null : () => _call('probe'),
+              onPressed: locked
+                  ? null
+                  : () {
+                      if (current()) _call('probe');
+                    },
               icon: checking
                   ? const SizedBox.square(
                       dimension: 16,
@@ -542,24 +580,23 @@ class _DesktopPageState extends State<DesktopPage> {
         ),
         const SizedBox(height: 4),
         Text(
-          '使用电脑上的程序和账号。手机密钥留在本机。',
+          '使用电脑上的账号和额度',
           style: Theme.of(
             context,
           ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
         ),
         const SizedBox(height: 16),
         if (prior is Map) _previous(Wire.from(prior), locked),
-        for (final entry in _desktopPrograms.entries.where(
-          (e) => prior == null || e.key == 'dsh',
-        ))
+        for (final entry in entries)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
             child: Builder(
               builder: (context) {
                 final selected = entry.key == chosen;
+                final enabled = !locked && _selectable(entry.key);
                 final subtitle = _desktopStatus(rows[entry.key], entry.key);
                 void choose() {
-                  if (!locked)
+                  if (enabled && current())
                     setState(() {
                       _chosen = entry.key;
                       _error = null;
@@ -568,11 +605,11 @@ class _DesktopPageState extends State<DesktopPage> {
 
                 return Semantics(
                   button: true,
-                  enabled: !locked,
+                  enabled: enabled,
                   selected: selected,
                   label: '选择 ${entry.value}',
                   hint: subtitle,
-                  onTap: locked ? null : choose,
+                  onTap: enabled ? choose : null,
                   excludeSemantics: true,
                   child: AnimatedContainer(
                     duration: duration,
@@ -590,7 +627,7 @@ class _DesktopPageState extends State<DesktopPage> {
                     child: Material(
                       color: Colors.transparent,
                       child: InkWell(
-                        onTap: locked ? null : choose,
+                        onTap: enabled ? choose : null,
                         borderRadius: BorderRadius.circular(20),
                         child: Padding(
                           padding: const EdgeInsets.all(14),
@@ -623,7 +660,9 @@ class _DesktopPageState extends State<DesktopPage> {
                               ),
                               const SizedBox(width: 6),
                               Icon(
-                                selected
+                                !enabled && !selected
+                                    ? Icons.info_outline_rounded
+                                    : selected
                                     ? Icons.check_circle_rounded
                                     : Icons.circle_outlined,
                                 color: selected
@@ -667,6 +706,10 @@ class _DesktopPageState extends State<DesktopPage> {
                       onPressed: locked
                           ? null
                           : () {
+                              if (!current() ||
+                                  _chosen != chosen ||
+                                  !_selectable(chosen))
+                                return;
                               FocusManager.instance.primaryFocus?.unfocus();
                               _call('open', {
                                 'agent': chosen,

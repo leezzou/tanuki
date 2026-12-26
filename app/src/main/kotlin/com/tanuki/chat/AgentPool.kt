@@ -190,6 +190,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     }
 
     fun failSend(issue: String, original: String? = null, revision: Int = edit) {
+        if (pending?.dispatched == true) models.loseContext()
         discardPrompt()
         if (channel == null && original != null && draft.isEmpty() && revision == edit) draft = original
         running = false
@@ -242,12 +243,14 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "error" -> if (event["reason"] == "workspaceTrust") commitPrompt() else discardPrompt()
         }
         when (event["type"]) {
+            "authorized" -> if (running) models.authorized()
             "ready" -> { loading = false; live = true }
             "chunk" -> {
                 val text = event["text"] as? String ?: return
                 stream.append(text.take(262144 - stream.length))
             }
             "tool" -> {
+                models.loseContext(CliCarryIssue.TOOLS)
                 val call = event["callId"] as? String ?: return
                 val index = history.indexOfLast { it["call"] == call }
                 val step = mapOf("name" to (event["name"] ?: "工具"), "status" to when (event["status"]) {
@@ -283,7 +286,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                     event["reason"] == "reasoningContext" && effortSupported) marker else ""
                 trustMarker = if (running && event["type"] == "error" && event["reason"] == "workspaceTrust" &&
                     program == AgentProgram.GEMINI && history.lastOrNull()?.get("user") == true) marker else ""
-                models.finishTurn(!interrupted)
+                models.finishTurn(!interrupted, event["historyKind"])
                 if (event["type"] == "error") error = event["message"] as? String ?: "Agent 未完成本轮"
                 if (event["reason"] != "cancelled") response++
             }
@@ -319,7 +322,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
 
     // 手动关闭保留已经可见的回复。先撤销本轮标识，避免迟到的按钮作用于续聊后的进程。
     fun endConnection(keepText: Boolean = false) {
-        if (!keepText) models.loseContext()
+        if (!keepText && models.archiveAccess() == null) models.loseContext()
         models.leave()
         lastUsed = System.currentTimeMillis()
         interruptTurn()
@@ -342,7 +345,8 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     ): Boolean {
         if (job !== owner) return false
         val connected = live
-        models.loseContext()
+        // 显式关闭已经在 endConnection 核过完整性。取消后的异步收尾不能使内存和磁盘结果分叉。
+        if (connected || loading || !owner.isCancelled) models.loseContext()
         models.leave()
         interruptTurn()
         channelIssue = ""
@@ -373,6 +377,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             "usingPlan" to (channel?.plan == true),
             "currentChannelId" to channel?.id.orEmpty(),
             "modelTicket" to models.ticket, "modelSwitch" to models.frame(), "carryRevision" to models.carryRevision,
+            "carryIssue" to models.carryIssue,
             "completedModelTicket" to models.completedTicket,
             "effortAvailable" to (effortSupported && channel != null && live && !models.blocked && channelIssue.isEmpty()),
             "effortMarker" to effortMarker,
@@ -472,6 +477,10 @@ internal class AgentPool(
 
     // 即使从 A 切到 B 再回到 A，也要重新预览，不能带回旧页面的导入票据。
     @Volatile private var customWindow = 0L
+    internal fun browserWindow(): () -> Boolean {
+        val window = customWindow
+        return { window == customWindow && sameHost() }
+    }
     private val custom by lazy { customFactory(runtime, { customWindow }) { !remote && sameHost() } }
 
     suspend fun customScripts(args: Map<*, *>): Frame {
@@ -522,15 +531,32 @@ internal class AgentPool(
     // 对同一账号的所有活动窗口同步提示。授权仍逐次检查，不从界面状态推断权限。
     suspend fun refreshChannels() {
         if (remote || !sameHost()) return
-        val bindings = all.values.mapNotNull { it.channel }.distinct()
-        if (bindings.isEmpty()) return
+        val active = all.values.mapNotNull { thread ->
+            thread.channel?.let { Triple(thread, thread.connection, it) }
+        }
+        if (active.isEmpty()) return
+        val bindings = active.map { it.third }.distinct()
         val issues = withContext(agentStorageIo) {
             bindings.associateWith { binding ->
-                setup.activeChannelIssue(binding.agent, !remote && sameHost()) { binding.issue(accounts) }
+                try {
+                    val row = accounts.find(binding.id)
+                    val issue = setup.activeChannelIssue(binding.agent, !remote && sameHost()) { binding.issue(row) }
+                    issue to CliHistoryAccess.read(binding, row)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { "渠道不可用" to null }
             }
         }
-        for (thread in all.values) {
-            val issue = issues[thread.channel] ?: continue
+        if (!sameHost()) return
+        for ((thread, connection, binding) in active) {
+            // 查账号期间同一路由可能已经重连。旧授权结果只属于发起检查的连接。
+            if (all[thread.id] !== thread || thread.connection != connection || thread.channel != binding) continue
+            val (channelIssue, access) = issues.getValue(binding)
+            val firstUse = thread.models.firstUse
+            val issue = if (firstUse != null && firstUse != access) CliHistoryAccess.CHANGED else channelIssue
+            if (thread.models.checkAccess(access)) {
+                save(thread)
+                changed()
+            }
             if (issue != thread.channelIssue) {
                 thread.channelIssue = issue
                 if (issue.isNotEmpty() && thread.running) {
@@ -773,6 +799,7 @@ internal class AgentPool(
         check(thread === current && thread.live && !thread.running && !thread.models.blocked && setup.active != thread.program)
         check(all.values.count { it.live || it.loading } < 5)
         val child = thread.forkReply(seq)
+        child.models.inheritFirstUse(thread.models)
         all[child.id] = child
         save(child)
         connect(child)
@@ -793,6 +820,7 @@ internal class AgentPool(
         val confirmed = thread.pendingSelection
         val choice = thread.pendingLaunch
         val pinned = thread.models.pinned
+        val firstUse = thread.models.firstUse
         check(pinned == null || !remote && confirmed == null && choice == null)
         val previous = if (confirmed != null || pinned != null && thread.route == "pending") "" else thread.route
         val closing = thread.job
@@ -867,8 +895,13 @@ internal class AgentPool(
                     failure = if (channel.needsLocalDsh) DSH_SIGN_IN_NEEDED else "当前主机已变化，请重新选择助手"
                     return@launch
                 }
-                val effort = channel != null && program == AgentProgram.CODEX && withContext(agentStorageIo) {
-                    channel.canChooseEffort(accounts.find(channel.id))
+                val (effort, access) = if (channel == null) false to null else withContext(agentStorageIo) {
+                    val row = accounts.find(channel.id)
+                    (program == AgentProgram.CODEX && channel.canChooseEffort(row)) to CliHistoryAccess.read(channel, row)
+                }
+                if (firstUse != null && firstUse != access) {
+                    reselect = true
+                    throw CliSession.Failure(CliHistoryAccess.CHANGED)
                 }
                 customProgram?.attach(config)
                 restore(config)
@@ -886,6 +919,7 @@ internal class AgentPool(
                     else if (confirmed != null) thread.models.pinned = confirmed
                     thread.activeModel = config.optString("model")
                     thread.effortSupported = effort
+                    thread.models.connected(access)
                 }
                 (reserved ?: runtime.openProgram(program, connectionId)).use { pipe ->
                     reserved = null
@@ -898,7 +932,7 @@ internal class AgentPool(
                             if (program == AgentProgram.ANTIGRAVITY) recheckAgyIfNeeded()
                             check(sameHost() && owner.isActive)
                             check(program != AgentProgram.ANTIGRAVITY || managedAntigravityReady)
-                            source.authorize(accounts)
+                            source.authorize(accounts, thread.models.firstUse)
                         }
                     }
                     val agy = program == AgentProgram.ANTIGRAVITY
@@ -1003,22 +1037,36 @@ internal class AgentPool(
     // 首次核对给用户及时反馈；正常结束后仍完整重验。迟到的结果不能替换新选择或恢复已撤销的权限。
     private fun validateModel(source: AgentThread, request: CliModelSwitch.Request) {
         val duringTurn = source.running
+        val original = source.channel
         scope.launch {
-            val target = withContext(agentStorageIo) {
-                try { accounts.conversationRoute(source.program, request.selection) }
+            val (sourceValid, target) = withContext(agentStorageIo) {
+                var verified = !request.keep
+                val route = try {
+                    if (request.keep) request.verify(checkNotNull(original), accounts.get(original.id))
+                    verified = true
+                    accounts.conversationRoute(source.program, request.selection)
+                }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
+                verified to route
             }
             val models = source.models
             if (models.pending !== request || source.running != duringTurn) return@launch
-            val original = source.channel
+            if (!sourceValid && source.marker == request.marker && source.channel == original && sameHost()) {
+                // 其他窗口或登录回调可能在确认期间修改来源。即使尚未收到刷新也立即停止携带。
+                models.invalidateAccess(request)
+                save(source)
+                changed()
+                return@launch
+            }
             val reason = when {
                 current !== source || !sameHost() || source.marker != request.marker ||
                     source.loading || setup.active == source.program || rounds.active || projectReview.busy ->
                     "会话已变化，未切换模型"
                 target == null -> "渠道或授权已变更，请重新选择模型"
                 target.binding?.needsLocalDsh == true && !runtime.boundDshState().usable -> DSH_SIGN_IN_NEEDED
-                request.keep && (original == null || target.binding?.copy(model = original.model) != original) ->
+                request.keep && (original == null || source.channel != original ||
+                    target.binding?.copy(model = original.model) != original) ->
                     "当前渠道已变化，请重新选择模型"
                 source.program == AgentProgram.ANTIGRAVITY && request.selection.pick != null && !managedAntigravityReady ->
                     "请先更新 Antigravity，再切换模型"

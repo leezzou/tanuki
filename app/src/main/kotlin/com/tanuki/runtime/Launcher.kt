@@ -61,6 +61,20 @@ class EventLog(private val paths: Paths, scope: CoroutineScope) {
     }.getOrDefault("日志暂时无法读取")
 }
 data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
+
+/** 返回本次读取的字节数。0 表示下轮再查，-1 表示已读完。 */
+internal inline fun readCommandPipe(input: java.io.InputStream, buffer: ByteArray, isAlive: () -> Boolean): Int {
+    var ready = input.available()
+    if (ready == 0) {
+        if (isAlive()) return 0
+        // 空管道检查和进程退出之间可能写入最后一段。确认退出后重新查询，不能直接判定已读完。
+        ready = input.available()
+        if (ready == 0) return -1
+    }
+    // 只读已到达的字节，避免后代持有管道时阻塞取消和进程回收。
+    return input.read(buffer, 0, minOf(buffer.size, ready))
+}
+
 class Child internal constructor(
     val process: java.lang.Process, private val log: EventLog, val label: String,
     val launchMode: EngineLaunchMode? = EngineLaunchMode.PROOT,
@@ -282,7 +296,7 @@ class Launcher(private val manager: RuntimeManager) {
         check(shared == paths.workspaces) { "当前安卓装载器只允许应用内的项目目录" }
         val launchMode = loader.mode
         val supervisor = backends.accessOf(loader).supervisor
-        val agent = kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT, CommandKind.INVENTORY,
+        val agent = kind.isInventory || kind in setOf(CommandKind.BRIDGE, CommandKind.CLIENT,
             CommandKind.PROBE, CommandKind.TERMINAL)
         val lib = context.applicationInfo.nativeLibraryDir
         val node = nodeHome ?: paths.node
@@ -350,7 +364,7 @@ class Launcher(private val manager: RuntimeManager) {
             "HOME=/home/tanuki", "DSH_HOME=/dsh-data", "PATH=${prefix}/opt/pnpm/${RuntimeManager.PNPM}/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$agentBin",
             "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=xterm-256color", "DEBIAN_FRONTEND=noninteractive",
             "DPKG_DEB_THREADS_MAX=1", "XZ_DEFAULTS=-T1", "ZSTD_NBTHREADS=1", "UV_THREADPOOL_SIZE=4",
-            if (kind == CommandKind.PROBE || kind == CommandKind.INVENTORY) "NODE_DISABLE_COMPILE_CACHE=1"
+            if (kind == CommandKind.PROBE || kind.isInventory) "NODE_DISABLE_COMPILE_CACHE=1"
             else "NODE_COMPILE_CACHE=/opt/node-cache",
             "npm_config_fetch_timeout=60000", "npm_config_fetch_retries=2", "npm_config_fetch_retry_mintimeout=2000", "npm_config_fetch_retry_maxtimeout=10000") + phoneEnvironment + startupEnvironment
         if (launchMode != EngineLaunchMode.PROOT) {
@@ -401,14 +415,16 @@ class Launcher(private val manager: RuntimeManager) {
     internal suspend fun probeEngine(mode: EngineLaunchMode, cli: Boolean = false, workload: Boolean = false): Boolean =
         probeBackend(backends.find(mode.name), cli, workload)
 
-    internal suspend fun readOnlyHealth(backend: RuntimeBackend): Boolean {
+    internal suspend fun readOnlyHealth(backend: RuntimeBackend, includeTools: Boolean = false): Boolean {
         if (backend.restriction() != null || !manager.components.baseReady()) return false
         val data = File(paths.runtime, "cli-data")
         check(!java.nio.file.Files.isSymbolicLink(data.toPath()))
-        val program = guestHealthProgram(backend.getCapabilities().processFileProbe(), AgentSetupRequest.bridgeProbe(context))
+        val program = guestHealthProgram(backend.getCapabilities().processFileProbe(),
+            AgentSetupRequest.bridgeProbe(context), includeTools)
         // PROBE 与对话使用同一运行方式。维护命令的兼容装载器不能替代当前客体通过自检。
-        return collectProbe(backend.spawn(GuestCommand(paths.root, listOf("/opt/node/bin/node", "-e", program),
-            paths.home, data, backend.workspace.projectsRoot(), paths.engines, kind = CommandKind.PROBE)))
+        val probe = backend.spawn(GuestCommand(paths.root, listOf("/opt/node/bin/node", "-e", program),
+            paths.home, data, backend.workspace.projectsRoot(), paths.engines, kind = CommandKind.PROBE))
+        return collectProbe(probe, if (includeTools) 60_000 else 12_000)
     }
 
     internal suspend fun probeBackend(backend: RuntimeBackend, cli: Boolean = false, workload: Boolean = false): Boolean {
@@ -488,12 +504,12 @@ class Launcher(private val manager: RuntimeManager) {
             paths.home,data,backend.workspace.projectsRoot(),paths.engines,kind = CommandKind.PROBE)))
     }
 
-    private suspend fun collectProbe(probe: Child): Boolean {
+    private suspend fun collectProbe(probe: Child, deadline: Long = 12_000): Boolean {
         return try {
-            val result = withCommandDeadline(12_000) { collect(probe) }
+            val result = withCommandDeadline(deadline) { collect(probe) }
             result.exitCode == 0 && result.stderr.startsWith("TANUKI_IDENTITY ") && result.stdout.trim() == "TANUKI_ENGINE_OK"
         } catch (timeout: CommandTimeoutException) {
-            // 12 秒自检可能先于原生授权窗口超时。此时取消客户端不会再产生 denied 帧。
+            // 自检可能先于原生授权窗口超时。此时取消客户端不会再产生 denied 帧。
             probe.onProbeTimeout()
             throw timeout
         } finally {
@@ -525,17 +541,14 @@ class Launcher(private val manager: RuntimeManager) {
                     var waitMs = 4L
                     while(true) {
                         currentCoroutineContext().ensureActive()
-                        val ready=input.available()
-                        if (ready == 0) {
-                            if (!child.process.isAlive) break
+                        val count = readCommandPipe(input, buffer) { child.process.isAlive }
+                        if (count < 0) break
+                        if (count == 0) {
                             delay(waitMs)
                             waitMs = minOf(waitMs * 2, 80L)
                             continue
                         }
                         waitMs = 4L
-                        // Read only bytes already present. A descendant retaining a pipe
-                        // cannot block cancellation or the Java process reaper indefinitely.
-                        val count=input.read(buffer,0,minOf(buffer.size,ready));if(count<0)break
                         for(i in 0 until count) {
                             val c=buffer[i].toInt() and 255
                             if(c==10 || c==13){if(line.size()>0 || clipped)emit()}

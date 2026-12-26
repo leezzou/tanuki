@@ -20,6 +20,21 @@ class ComputerCodeTest {
         }
     }
 
+    @Test fun pasteRoutesOnlyRecognizedPairingFormatsAndNeverTreatsThemAsAnAddress() {
+        assertEquals(ssh, (readPastedComputerCode(ssh) as ComputerCode.Ssh).link)
+        assertEquals("https://synthetic.invalid", (readPastedComputerCode(remote) as ComputerCode.Remote).code.origin)
+        (readPastedComputerCode(desktop) as ComputerCode.Desktop).link.use {
+            assertEquals(listOf("192.168.1.9:8245"), it.addresses)
+        }
+        for (text in listOf("file:///tmp/example", "http://external.invalid", "https://example.invalid/login",
+            "https://user:synthetic@example.invalid", desktop.replace("192.168.1.9", "127.0.0.1"),
+            remote + "?unsupported", ssh.dropLast(5), "$desktop\n$remote")) {
+            val failure = runCatching { readPastedComputerCode(text) }.exceptionOrNull()
+            assertTrue(failure is PairProblem)
+            assertFalse(failure?.message.orEmpty().contains(synthetic))
+        }
+    }
+
     @Test fun malformedCodesAndArbitraryUrlsCannotBecomeConnections() {
         for (text in listOf("https://example.invalid", "ssh user@host", ssh.dropLast(4),
                 desktop.replace("192.168.1.9","127.0.0.1"), remote + "#leak", "$remote\n$remote",

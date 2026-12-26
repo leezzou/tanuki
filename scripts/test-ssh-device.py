@@ -104,12 +104,12 @@ def run(serial, ui=False):
         lines = re.findall(r"(?:ComputerConnection|SshTransport)DeviceTest.kt:([0-9]+)", report)
         raise RuntimeError(f"Android SSH 未通过，连接次数 {len(seen)}，测试代码行号 {lines[:6]}")
     if ui:
-        # 地址检查不带用户凭据，登录时重新确认。随后口令拒绝、原样重试取消、重新探测、纠正成功。
-        if (len(seen) != 6 or seen[:2] != [[], []] or seen[3:5] != [[], []] or
+        # 地址检查不带用户凭据，登录时重新确认。随后口令拒绝、原样重试取消、不改草稿再次检查、重新探测、纠正成功。
+        if (len(seen) != 7 or seen[:2] != [[], []] or seen[3:6] != [[], [], []] or
                 seen[2] not in (["none", "denied"], ["denied"]) or
-                seen[5] not in (["none", "accepted"], ["accepted"])):
+                seen[6] not in (["none", "accepted"], ["accepted"])):
             raise RuntimeError(f"未验证确认、错误口令、取消和正确登录的认证边界，连接次数 {len(seen)}")
-        print("OK (1 test) 连接电脑表单，无凭据检查、密码失败、原样重试、取消、纠正、核对指纹、成功返回和断开")
+        print("OK (1 test) 连接电脑表单，无凭据检查、密码失败、原样重试、取消、原样无凭据复查、纠正、核对指纹、成功返回和断开")
         return
     if len(seen) != 3 or seen[:2] != [[], []] or seen[2] not in (["none", "accepted"], ["accepted"]):
         raise RuntimeError("未验证首次发现、指纹拒绝和隔离登录的认证边界")

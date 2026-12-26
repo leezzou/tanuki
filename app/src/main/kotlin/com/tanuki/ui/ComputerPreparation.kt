@@ -47,19 +47,21 @@ internal fun ComputerPreparation(
                             Text("允许你的账户登录，把显示的 ssh 命令粘贴到手机。")
                         }
                         ComputerPlatform.WINDOWS -> {
-                            Text("启用 OpenSSH 服务器，在命令提示符中查看地址和用户名。")
+                            Text("在「可选功能」安装 OpenSSH 服务器。打开「服务」，启动 OpenSSH SSH Server。")
+                            Text("在命令提示符中查看地址和用户名。")
                             SelectionContainer { Text("ipconfig\necho %USERNAME%", fontFamily = FontFamily.Monospace) }
                             Text("填写当前网络的 IPv4 地址，登录请用账户密码。")
                             Text("使用电脑助手时，请连接 WSL 内的 SSH 服务。",
                                 style = MaterialTheme.typography.bodySmall)
                         }
                         ComputerPlatform.LINUX -> {
-                            Text("确认 SSH 服务已启动，在终端查看局域网地址和用户名。")
+                            Text("Ubuntu 需要安装 openssh-server。用 systemctl status ssh 查看服务是否运行。")
+                            Text("在终端查看局域网地址和用户名。")
                             SelectionContainer { Text("hostname -I\nwhoami", fontFamily = FontFamily.Monospace) }
                         }
                         ComputerPlatform.DESKTOP -> {
                             Text("在 DSH Go 电脑版打开「设备 → 连接手机」。")
-                            Text("扫描页面上的二维码，核对电脑名称和指纹。")
+                            Text("只扫自己电脑上当前显示的二维码，核对电脑名称和局域网地址。")
                         }
                     }
                 }

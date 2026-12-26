@@ -41,6 +41,7 @@ void main() {
     bool missingRevision = false,
     List<Wire>? models,
     List<String>? discovered,
+    bool partial = false,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = sizes.first;
@@ -86,6 +87,9 @@ void main() {
           return {'stage': 'connected', 'issue': ''};
         }
         if (method == 'hubSavedModels') modelReads.add(args);
+        if (method == 'hubSavedModels' && partial) {
+          return {'models': discovered, 'complete': false};
+        }
         if (method == 'hubSavedModels')
           return discovered ?? ['local/demo', 'local/second'];
         if (method == 'hubProfiles') {
@@ -531,6 +535,36 @@ void main() {
     expect(calls.last, 'loginCodex');
   });
 
+  testWidgets('已有模型仍能看到登录和密钥，与模型入口分别可点', (tester) async {
+    await mount(tester, {
+      'id': 'a',
+      'online': true,
+      'currentModel': 'sample-model',
+    });
+    await tester.pumpAndSettle();
+    for (final size in [sizes[0], sizes[1], const Size(412, 780)]) {
+      tester.view.physicalSize = size;
+      await tester.pump();
+      final signIn = find.text(account).hitTestable();
+      final model = find.text('sample-model').hitTestable();
+      expect(signIn, findsOneWidget);
+      expect(model, findsOneWidget);
+      expect(
+        tester.getTopRight(signIn).dx,
+        lessThan(tester.getTopLeft(model).dx),
+      );
+      expect(tester.getSize(model).width, greaterThan(55));
+      expect(tester.takeException(), isNull);
+    }
+    await tap(tester, account);
+    expect(find.text('填写 API Key'), findsOneWidget);
+    expect(calls, isNot(contains('hubSelectModel')));
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tap(tester, 'sample-model');
+    expect(calls, contains('hubCatalog'));
+  });
+
   testWidgets('已有会话的模型入口跟随输入框，长名称、提示和键盘缩放不遮住操作', (tester) async {
     await mount(tester, {
       'id': 'a',
@@ -686,6 +720,28 @@ void main() {
       'provider': 'douya-channel-one',
       'model': 'local/demo',
     });
+  });
+
+  testWidgets('从已保存渠道获取部分模型时显示范围，取消后不写入渠道', (tester) async {
+    await mount(
+      tester,
+      {'id': 'a', 'online': true},
+      hasProfiles: true,
+      twoChannels: true,
+      discovered: ['local/partial'],
+      partial: true,
+    );
+    await tap(tester, picker);
+    final target = find.byTooltip('获取另一渠道的更多模型');
+    await tester.ensureVisible(target);
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+    expect(find.text('local/partial'), findsOneWidget);
+    expect(find.textContaining('仅获取部分模型'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(writes, isEmpty);
+    expect(modelReads.single['profileId'], 'channel-two');
   });
 
   testWidgets('同名模型按渠道分组，免密渠道确认不声称同步凭据', (tester) async {
@@ -857,6 +913,37 @@ void main() {
     'carryRevision': 'first-revision',
   };
 
+  testWidgets('旧版归档说明为什么要新建，取消后保持原会话', (tester) async {
+    await mount(tester, {
+      ...runningCodex,
+      'running': false,
+      'carryRevision': '',
+      'carryIssue': '旧版归档无法确认文字记录是否完整。',
+    }, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    expect(find.text('切换并新建对话？'), findsOneWidget);
+    expect(find.textContaining('旧版归档无法确认文字记录是否完整。'), findsOneWidget);
+    expect(find.textContaining('原对话和草稿'), findsOneWidget);
+    await tap(tester, '取消');
+    expect(writes, isEmpty);
+    expect(chat.id, 'cli-live');
+  });
+
+  testWidgets('换渠道提示不会带入对话，不能凭原因字段复用旧授权', (tester) async {
+    await mount(tester, {
+      ...runningCodex,
+      'currentChannelId': 'channel-other',
+      'carryIssue': '旧版归档无法确认文字记录是否完整。',
+    }, hasProfiles: true);
+    await tap(tester, 'local/first');
+    await tap(tester, 'local/demo');
+    expect(find.textContaining('更换渠道时不会带入原对话内容。'), findsOneWidget);
+    expect(find.textContaining('旧版归档'), findsNothing);
+    await tap(tester, '确认切换');
+    expect(writes.single['keepConversation'], isFalse);
+  });
+
   testWidgets('正在回复时仅预约同一渠道的下一轮，不发送提问或改默认', (tester) async {
     await mount(tester, runningCodex, hasProfiles: true);
     await tap(tester, 'local/first');
@@ -955,6 +1042,7 @@ void main() {
     await tap(tester, 'local/first');
     await tap(tester, 'local/demo');
     expect(find.text('本轮结束后新建对话？'), findsOneWidget);
+    expect(find.textContaining('渠道授权已变化'), findsOneWidget);
     expect(find.textContaining('原对话和草稿'), findsOneWidget);
     await tap(tester, '确认切换');
     expect(writes.single['keepConversation'], isFalse);

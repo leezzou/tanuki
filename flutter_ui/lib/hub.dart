@@ -163,7 +163,7 @@ class _HubPageState extends State<_HubPage> {
         : ['按 agent', '逐个', '分配', '共享'].any(search.contains)
         ? _AccountView.agents
         : null;
-    _pushHub(context, _Accounts(chat, initial: tab));
+    _pushHub(context, _accountPage(chat, initial: tab));
   }
 
   String _terms(String label) => switch (label) {
@@ -318,13 +318,13 @@ class _HubPageState extends State<_HubPage> {
           Icons.folder_open_rounded,
           '文件管理器',
           () => chat.action('files'),
-          detail: '浏览与传输',
+          detail: remote ? '手机上的文件' : '浏览与传输',
         ),
         _HubRow(
           Icons.language_rounded,
           '浏览器',
           () => chat.action('openBrowser'),
-          detail: '网页与标签',
+          detail: remote ? '手机上的网页' : '网页与标签',
         ),
         _HubRow(
           Icons.terminal_rounded,
@@ -372,7 +372,9 @@ class _HubPageState extends State<_HubPage> {
             Icons.manage_accounts_outlined,
             '账号与模型',
             _accounts,
-            detail: model.isEmpty
+            detail: remote
+                ? '电脑助手与手机渠道'
+                : model.isEmpty
                 ? '登录、API Key 和模型渠道'
                 : '登录 / API Key · ${_modelLabel(model)}',
           ),

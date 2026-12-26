@@ -192,6 +192,103 @@ void main() {
       'scope': 'window',
     });
   });
+  testWidgets('配对桌面只列电脑能力，优先已授权程序，旧选择在检测后失效', (t) async {
+    await mount(t);
+    expect(find.text('使用电脑上的账号和额度'), findsOneWidget);
+    expect(find.text('打开电脑终端'), findsNothing);
+    expect(find.text('填写 API Key'), findsNothing);
+    await t.tap(find.text('Codex'));
+    await t.pumpAndSettle();
+    final old = t
+        .widget<FilledButton>(
+          find.ancestor(
+            of: find.text('开始对话'),
+            matching: find.byType(FilledButton),
+          ),
+        )
+        .onPressed!;
+    await emit(
+      t,
+      frame({
+        'programs': [
+          {'id': 'codex', 'state': 'READY', 'auth': 'MISSING'},
+          {'id': 'claude', 'state': 'READY', 'auth': 'DETECTED'},
+        ],
+      }),
+    );
+    expect(
+      t.getTopLeft(find.text('Claude Code')).dy,
+      lessThan(t.getTopLeft(find.text('Codex')).dy),
+    );
+    await t.tap(find.text('Codex'));
+    old();
+    await t.pumpAndSettle();
+    expect(find.text('开始对话'), findsNothing);
+    expect(requests.map((e) => e.method), ['attach']);
+    await t.tap(find.text('Claude Code'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('开始对话'));
+    await t.pumpAndSettle();
+    expect(requests.last.arguments, {
+      'scope': 'window',
+      'agent': 'claude',
+      'cwd': '~',
+    });
+  });
+
+  testWidgets('桌面检测缺组件和授权未知时仅提示，更新检测结果后可主动选择', (t) async {
+    await mount(t);
+    await emit(
+      t,
+      frame({
+        'programs': [
+          {'id': 'claude', 'state': 'NEEDS_COMPONENT', 'auth': 'UNKNOWN'},
+          {'id': 'codex', 'state': 'READY', 'auth': 'UNKNOWN'},
+        ],
+      }),
+    );
+    for (final name in ['Codex', 'Claude Code']) {
+      await t.tap(find.text(name));
+      await t.pumpAndSettle();
+      expect(find.text('开始对话'), findsNothing);
+    }
+    await t.tap(find.text('检测程序'));
+    await t.pumpAndSettle();
+    await emit(
+      t,
+      frame({
+        'programs': [
+          {'id': 'claude', 'state': 'READY', 'auth': 'DETECTED'},
+          {'id': 'codex', 'state': 'NOT_INSTALLED', 'auth': 'UNKNOWN'},
+        ],
+      }),
+    );
+    expect(find.text('开始对话'), findsNothing);
+    await t.tap(find.text('Claude Code'));
+    await t.pumpAndSettle();
+    expect(find.text('开始对话'), findsOneWidget);
+    expect(requests.map((e) => e.method), ['attach', 'probe']);
+  });
+
+  testWidgets('配对电脑断线后旧按钮不能再创建会话', (t) async {
+    await mount(t);
+    await t.tap(find.text('Codex'));
+    await t.pumpAndSettle();
+    final start = t
+        .widget<FilledButton>(
+          find.ancestor(
+            of: find.text('开始对话'),
+            matching: find.byType(FilledButton),
+          ),
+        )
+        .onPressed!;
+    await emit(t, frame({'offline': true}));
+    start();
+    await t.pumpAndSettle();
+    expect(requests.map((e) => e.method), ['attach']);
+    expect(find.text('开始对话'), findsNothing);
+  });
+
   testWidgets('按原文发送，未确认不清草稿，不自动重试', (t) async {
     rejected = 'send';
     await mount(t, opened: true);

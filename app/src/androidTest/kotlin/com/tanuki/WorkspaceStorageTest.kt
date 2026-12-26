@@ -210,10 +210,15 @@ class WorkspaceStorageTest {
 
     @Test fun startupWithoutDshDoesNotReportAnUnrelatedFailure(): Unit = runBlocking {
         fixture {
+            paths.atomic("last-error", "Network timeout")
+            paths.atomic("service", "failed")
             val manager = runtime()
             assertTrue(manager.awaitInitialized())
             assertFalse(manager.components.state.value.dshInstalled)
             val before = manager.state.value
+            assertEquals(ServiceState.STOPPED, before.service)
+            assertNull(before.displayFailure())
+            assertEquals("Network timeout", paths.read("last-error"))
             manager.start()
             manager.start(early = true)
             assertEquals(before.service, manager.state.value.service)

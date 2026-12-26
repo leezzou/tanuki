@@ -165,6 +165,72 @@ Future<void> _startDshConversation(ChatModel chat) async {
   }
 }
 
+enum _GuideAccount { channels, personal }
+
+// 账号已在手机上并不代表助手可以使用。引导只提示需要授权，不展示隐藏渠道的名称和模型。
+bool _hasPhoneChannel(Wire options, String program) {
+  final compatible = options['compatible'] as Map?;
+  return records(options['profiles']).any((row) {
+    if (_usesDshLogin(row) ||
+        (row['localCustom'] == true && program != 'CUSTOM')) {
+      return false;
+    }
+    final supported = compatible?[row['provider']];
+    return supported is! List || supported.contains(program);
+  });
+}
+
+Future<_GuideAccount?> _chooseGuideAccount(
+  BuildContext context,
+  String program,
+) {
+  final name = _sourceName(program);
+  return showModalBottomSheet<_GuideAccount>(
+    context: context,
+    useSafeArea: true,
+    showDragHandle: true,
+    isScrollControlled: true,
+    sheetAnimationStyle: panelMotion(context),
+    builder: (ctx) => SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Text(
+                '为 $name 选择账号',
+                style: Theme.of(ctx).textTheme.titleLarge,
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.tune_rounded),
+              title: const Text('设置可用模型'),
+              subtitle: Text('已有渠道，$name 暂无可用模型。请检查可见范围或刷新模型。'),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => Navigator.pop(ctx, _GuideAccount.channels),
+            ),
+            ListTile(
+              leading: const Icon(Icons.account_circle_outlined),
+              title: Text('使用 $name 自带设置'),
+              subtitle: Text(
+                program == 'CUSTOM' ? '使用程序自己的授权和额度' : '使用助手自己的账号和额度，可能需要另行登录',
+              ),
+              onTap: () => Navigator.pop(ctx, _GuideAccount.personal),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 /// 首屏直接选择运行位置，准备期间允许同时配置模型。
 class DouyaSetup extends StatefulWidget {
   const DouyaSetup({super.key, required this.chat});
@@ -180,8 +246,13 @@ class _DouyaSetupState extends State<DouyaSetup> {
   String? program;
   String? customRevision;
   bool opening = false;
+  int _navigation = 0;
+
+  // 用户另开账号页或选择器后，原查询即便在返回后才完成，也不能接着启动旧助手。
+  void _leaveStep() => _navigation++;
 
   void _back(int step) {
+    _leaveStep();
     if (step > 2) {
       setState(() => continuation = step - 1);
     } else {
@@ -193,33 +264,42 @@ class _DouyaSetupState extends State<DouyaSetup> {
     }
   }
 
-  void _pick() => chooseAgent(
-    context,
-    chat,
-    onPrepared: (selected, revision) {
-      if (mounted)
-        setState(() {
-          program = selected;
-          customRevision = revision;
-          continuation = 3;
-        });
-    },
-  );
+  void _pick() {
+    _leaveStep();
+    chooseAgent(
+      context,
+      chat,
+      onPrepared: (selected, revision) {
+        if (mounted)
+          setState(() {
+            program = selected;
+            customRevision = revision;
+            continuation = 3;
+          });
+      },
+    );
+  }
 
   Future<void> _finish() async {
-    if (opening || _localRuntimeIssue(chat) != null) return;
+    final origin = ModalRoute.of(context);
+    if (opening ||
+        _localRuntimeIssue(chat) != null ||
+        origin == null ||
+        !origin.isCurrent)
+      return;
+    final navigation = _navigation;
     final selected = program;
     if (selected == null) {
       // 宿主可能先推送引导已结束的状态，使本组件早于回执销毁。只在原来的会话页打开工作台。
       final source = chat;
       final scope = source.text('agentScope');
-      final origin = ModalRoute.of(context);
       final navigator = Navigator.of(context);
       setState(() => opening = true);
       try {
         if (await source.tryAction('hubDone', const {}) &&
             navigator.mounted &&
-            origin?.isCurrent == true &&
+            navigation == _navigation &&
+            origin.isCurrent &&
             source.text('agentScope') == scope) {
           unawaited(
             navigator.push(_hubRoute(_HubPage(chat: source, settings: false))),
@@ -241,6 +321,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
     bool current() =>
         mounted &&
         !interrupted &&
+        navigation == _navigation &&
         identical(chat, target) &&
         continuation == 4 &&
         program == selected &&
@@ -251,6 +332,8 @@ class _DouyaSetupState extends State<DouyaSetup> {
         _localBasePrepared(target) &&
         _localRuntimeIssue(target) == null &&
         _agentReady(target);
+    // 自己打开的授权或选模页会暂时覆盖引导。只在继续操作时要求原页仍在前台。
+    bool foreground() => current() && origin.isCurrent;
     // 选模弹窗或查询尚未返回时一旦失去启动条件，即便环境稍后恢复，也必须重新点击。
     void observe() {
       if (!current()) interrupted = true;
@@ -267,20 +350,56 @@ class _DouyaSetupState extends State<DouyaSetup> {
         }
         if (selected == 'ANTIGRAVITY') {
           await chat.action('agentInventory');
-          if (!current()) return;
+          if (!foreground()) return;
         }
-        final response = await chat.query('hubLaunchOptions', {'scope': scope});
-        if (!current()) return;
-        if (response is! Map || response['profiles'] is! List) {
-          chat.message('账号读取失败，请重试');
-          return;
+        Future<Wire?> readOptions() async {
+          final response = await target.query('hubLaunchOptions', {
+            'scope': scope,
+          });
+          if (!foreground()) return null;
+          if (response is! Map || response['profiles'] is! List) {
+            target.message('账号读取失败，请重试');
+            return null;
+          }
+          return Wire.from(response);
         }
-        final options = Wire.from(response);
+
         // 引导不启动额外的 DSH 服务。保留已分配记录，不能因过滤而改用 CLI 个人账号。
-        final available = _agentOptions(
+        List<Wire> models(Wire options) => _agentOptions(
           options,
           selected,
         ).where((row) => !_usesDshLogin(row)).toList();
+
+        var options = await readOptions();
+        if (!mounted || options == null || !foreground()) return;
+        var available = models(options);
+        if (available.isEmpty) {
+          if (records(options['profiles']).any(
+            (row) => (row['agents'] as List?)?.contains(selected) == true,
+          )) {
+            target.message('已选渠道不可用，请返回「账号与模型」重新选择');
+            return;
+          }
+          if (_hasPhoneChannel(options, selected)) {
+            final choice = await _chooseGuideAccount(context, selected);
+            if (!mounted || !foreground() || choice == null) return;
+            if (choice == _GuideAccount.channels) {
+              await _pushHub(
+                context,
+                _accountPage(target, initial: _AccountView.channels),
+              );
+              if (!mounted || !foreground()) return;
+              // 返回时渠道可能被停用、删除或换过账号。只允许从新目录选模型。
+              options = await readOptions();
+              if (!mounted || options == null || !foreground()) return;
+              available = models(options);
+              if (available.isEmpty) {
+                target.message('暂时没有可用模型，请检查渠道和助手的可见范围');
+                return;
+              }
+            }
+          }
+        }
         if (selected == 'CUSTOM') {
           final custom = options['customCli'] as Map?;
           if (custom?['enabled'] != true ||
@@ -299,7 +418,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
             selected,
             available,
           );
-          if (pick == null || !current()) return;
+          if (pick == null || !foreground()) return;
           args.addAll({
             'profileId': pick.$1['id'],
             'revision': pick.$1['revision'],
@@ -307,19 +426,13 @@ class _DouyaSetupState extends State<DouyaSetup> {
             'scope': scope,
           });
         } else {
-          if (records(options['profiles']).any(
-            (row) => (row['agents'] as List?)?.contains(selected) == true,
-          )) {
-            chat.message('已选渠道不可用，请返回「账号与模型」重新选择');
-            return;
-          }
           args.addAll({'scope': scope, 'useDefault': true});
         }
       }
-      if (!current()) return;
+      if (!foreground()) return;
       await chat.tryAction('agent', {...args, 'finishGuide': true});
     } on PlatformException catch (error) {
-      if (mounted) chat.reportActionError(error);
+      if (foreground()) target.reportActionError(error);
     } finally {
       target.removeListener(observe);
       if (mounted) setState(() => opening = false);
@@ -345,6 +458,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
     final actions = _ModelActions(
       chat: chat,
       guide: true,
+      onNavigate: _leaveStep,
       height: short ? 42 : 48,
     );
     final mainAction = step == 0 || issue != null ? null : _command(step);
@@ -495,7 +609,10 @@ class _DouyaSetupState extends State<DouyaSetup> {
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 6),
               ),
-              onPressed: () => chat.action('hubSkip'),
+              onPressed: () {
+                _leaveStep();
+                chat.action('hubSkip');
+              },
               child: const FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text('稍后设置'),

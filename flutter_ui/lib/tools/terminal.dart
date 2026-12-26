@@ -282,6 +282,7 @@ class _TerminalPaneState extends State<_TerminalPane>
       terminalStyle = terminalStyle.copyWith(fontSize: value);
   bool connecting = false;
   bool busy = false;
+  bool listed = false;
   String? error;
   (int, int)? remoteSize;
   Object? sizing;
@@ -348,9 +349,11 @@ class _TerminalPaneState extends State<_TerminalPane>
   Future<void> refresh() => request(() async {
     final rows = (await api.call<List>('terminals')).cast<_Row>();
     if (!mounted) return;
+    final next = {for (final row in rows) row['id'] as String: row};
     items
       ..clear()
-      ..addEntries(rows.map((row) => MapEntry(row['id'] as String, row)));
+      ..addAll(next);
+    listed = true;
     recent.removeWhere((id) => items[id]?['state'] != 'running');
     if (!items.containsKey(selected)) clearScreen();
   });
@@ -851,17 +854,18 @@ class _TerminalPaneState extends State<_TerminalPane>
                   : '会话终端',
             ),
       actions: [
-        if (selected == null)
+        if (selected == null && listed)
           IconButton(
             tooltip: '刷新列表',
             icon: const Icon(Icons.refresh_rounded),
             onPressed: disabled ? null : refresh,
           ),
-        IconButton(
-          tooltip: '新建终端',
-          icon: const Icon(Icons.add_rounded),
-          onPressed: disabled ? null : create,
-        ),
+        if (listed)
+          IconButton(
+            tooltip: '新建终端',
+            icon: const Icon(Icons.add_rounded),
+            onPressed: disabled ? null : create,
+          ),
         if (selected != null)
           PopupMenuButton<String>(
             enabled: !disabled,
@@ -984,7 +988,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                             ),
                           ),
                         ),
-                      if (error != null)
+                      if (error != null && listed)
                         _Notice(
                           error!,
                           retry: selected == null
@@ -1034,7 +1038,9 @@ class _TerminalPaneState extends State<_TerminalPane>
               ),
             Expanded(
               key: const ValueKey('terminal-screen'),
-              child: emulator != null
+              child: !listed && widget.sessionId.isNotEmpty
+                  ? _TerminalInitial(error: error, retry: busy ? null : refresh)
+                  : emulator != null
                   ? Stack(
                       fit: StackFit.expand,
                       children: [
@@ -1287,6 +1293,57 @@ class _TerminalPaneState extends State<_TerminalPane>
         key('Ctrl D', () => terminal.keyInput(TerminalKey.keyD, ctrl: true)),
         key('Ctrl L', () => terminal.keyInput(TerminalKey.keyL, ctrl: true)),
       ],
+    );
+  }
+}
+
+// 列表未返回时无法确定有没有会话。只在成功后展示空列表和创建入口。
+class _TerminalInitial extends StatelessWidget {
+  const _TerminalInitial({required this.error, required this.retry});
+
+  final String? error;
+  final VoidCallback? retry;
+
+  @override
+  Widget build(BuildContext context) {
+    if (error == null) return const SizedBox.expand();
+    final theme = Theme.of(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.terminal_rounded,
+                size: 42,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 16),
+              Text('未能读取终端列表', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  error!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                onPressed: retry,
+                icon: const Icon(Icons.refresh_rounded),
+                label: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

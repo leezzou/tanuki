@@ -3,12 +3,15 @@ package com.tanuki
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.agents.McpLink
+import com.tanuki.chat.readProgramInventory
+import com.tanuki.chat.readSetup
 import com.tanuki.runtime.*
 import com.tanuki.tools.LocalTerminal
 import com.tanuki.tools.TerminalFeed
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -183,6 +186,50 @@ class RuntimeBackendDeviceTest {
         }
     }
 
+    /** 在相同主目录与工具集合下轮换顺序，比较完整清单和单个命令的离线检查。 */
+    @Test fun offlineInventoryOnEachLoader() = checked {
+        val original = manager.state.value.service
+        val modes = listOf("PROOT", "TAWCROOT", "DIRECT")
+        var expected: Map<AgentProgram, Map<String, Any?>>? = null
+        // 解析完毕即可得到清单。子进程退出和租约观察仍可能要等一个轮询周期，另记等待时间。
+        suspend fun <T> read(
+            open: suspend () -> AgentPipe, consume: suspend (AgentPipe) -> T
+        ): Triple<T, Long, Long> =
+            withTimeout(30_000L) {
+                val start = System.nanoTime()
+                val pipe = open()
+                val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try { awaitCancellation() } finally { pipe.close() }
+                }
+                val (result, parsed) = try { consume(pipe) to System.nanoTime() } finally { closer.cancelAndJoin() }
+                manager.localAgentCounts.first { it == 0 }
+                Triple(result, (parsed - start) / 1000, (System.nanoTime() - parsed) / 1000)
+            }
+        repeat(modes.size) { round ->
+            for (index in modes.indices) {
+                val id = modes[(round + index) % modes.size]
+                owner.select(id)
+                val (rows, inventoryUs, inventoryCloseUs) = read({ manager.openAgentInventory(null) }) {
+                    readProgramInventory(it.input)
+                }
+                assertEquals(AgentProgram.entries.toSet(), rows.keys)
+                assertTrue(rows.values.all { it["state"] in setOf("INSTALLED", "AVAILABLE", "MISSING", "UNSUPPORTED") })
+                if (expected == null) expected = rows
+                assertEquals(id, expected, rows)
+                val (status, checkUs, checkCloseUs) = read({
+                    manager.openAgentSetup(AgentProgram.CODEX, false, null)
+                }) {
+                    readSetup(it.input) { error("离线检查不能触发安装") }
+                }
+                assertEquals(rows.getValue(AgentProgram.CODEX)["state"], status)
+                assertEquals(id, owner.current.id)
+                assertEquals(original, manager.state.value.service)
+                Log.i("DOUYA_BENCH", "engine=$id round=$round inventoryUs=$inventoryUs checkUs=$checkUs " +
+                    "inventoryCloseUs=$inventoryCloseUs checkCloseUs=$checkCloseUs")
+            }
+        }
+    }
+
     /** 截获 APK 生成的真实请求。对 Root 仅核对装载器选择，不授权、不创建进程。 */
     @Test fun mcpUsesSelectedBridgeAndNoDshBindings() = checked {
         class Recorded(val command: GuestCommand) : RuntimeException()
@@ -198,6 +245,10 @@ class RuntimeBackendDeviceTest {
             assertEquals(id, CommandKind.BRIDGE, request.kind)
             assertSame(id, backend, backend.loader(request))
             assertSame(id, owner.compatible, backend.loader(request.copy(kind = CommandKind.CLIENT)))
+            val local = if (id == "DIRECT") owner.compatible else backend
+            val online = if (backend is PrivilegedBackend) backend else owner.compatible
+            assertSame(id, local, backend.loader(request.copy(kind = CommandKind.INVENTORY)))
+            assertSame(id, online, backend.loader(request.copy(kind = CommandKind.ONLINE_INVENTORY)))
             assertEquals(listOf("/opt/node/bin/node", "-e"), request.args.take(2))
             assertEquals(3, request.args.size)
             assertTrue(asset.contentEquals(request.args.last().toByteArray()))

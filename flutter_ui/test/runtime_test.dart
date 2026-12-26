@@ -55,6 +55,10 @@ void main() {
     bool staleMapping = false,
     bool rejectMapping = false,
     bool replacedOnOpen = false,
+    bool failRestart = false,
+    bool revokeOnRestart = false,
+    bool stoppedElsewhere = false,
+    bool changedPreference = false,
   }) async {
     t.view.physicalSize = const Size(360, 780);
     t.view.devicePixelRatio = 1;
@@ -167,6 +171,28 @@ void main() {
               ? 'AVAILABLE'
               : 'DENIED';
           if (root != 'AVAILABLE') engine = 'TAWCROOT';
+        }
+        if (action == 'restart' && (failRestart || revokeOnRestart)) {
+          stopped = true;
+          if (revokeOnRestart) {
+            root = 'REVOKED';
+            engine = 'TAWCROOT';
+          }
+          return {
+            'error': '重启未完成，环境已停止。请检查运行方式后再启动。',
+            'stopped': stopped,
+            'rootStatus': root,
+          };
+        }
+        if (action == 'sample' && (stoppedElsewhere || changedPreference)) {
+          if (stoppedElsewhere) stopped = true;
+          if (changedPreference) requested = 'PROOT';
+          return {
+            'stopped': true,
+            'active': engine,
+            'rootStatus': root,
+            'requested': requested,
+          };
         }
         if (action == 'stop') stopped = true;
         if (action == 'start') stopped = false;
@@ -649,6 +675,71 @@ void main() {
       await t.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('重启中途失败保留错误并立即允许启动已停止的环境', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t, failRestart: true);
+    await tap(t, '重启');
+    expect(find.text('tawcroot · 已停止'), findsOneWidget);
+    expect(find.text('启动环境'), findsOneWidget);
+    expect(find.text('重启'), findsNothing);
+    expect(find.textContaining('重启未完成'), findsOneWidget);
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(find.textContaining('重启未完成'), findsOneWidget);
+    expect(calls.where((e) => e['action'] == 'read'), hasLength(1));
+    await tap(t, '启动环境');
+    expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+    expect(find.textContaining('重启未完成'), findsNothing);
+    expect(calls.where((e) => e['action'] == 'root'), isEmpty);
+    expect(calls.where((e) => e['action'] == 'restart'), hasLength(1));
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('重启时撤销 Root 同步更新候选，不自动授权或切换', (t) async {
+    await show(t, su: true, allow: true, revokeOnRestart: true);
+    await tap(t, '检测 Root 环境');
+    await tap(t, '继续检测');
+    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, 'chroot');
+    await tap(t, '重启');
+    expect(find.text('tawcroot · 已停止'), findsOneWidget);
+    expect(find.text('自动选择免 Root 方式'), findsOneWidget);
+    expect(find.text('启动环境'), findsNothing);
+    expect(find.text('停用 Root 环境'), findsNothing);
+    expect(find.textContaining('重启未完成'), findsOneWidget);
+    expect(calls.where((e) => e['action'] == 'root'), hasLength(1));
+    expect(calls.where((e) => e['action'] == 'automatic'), isEmpty);
+    expect(calls.where((e) => e['action'] == 'read').last['enabled'], isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('其他页面停止了环境，同一运行方式的定时采样更新启停状态', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t, stoppedElsewhere: true);
+    expect(find.text('tawcroot · 已就绪'), findsOneWidget);
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(find.text('tawcroot · 已停止'), findsOneWidget);
+    expect(find.text('启动环境'), findsOneWidget);
+    expect(find.text('重启'), findsNothing);
+    expect(calls.where((e) => e['action'] == 'stop'), isEmpty);
+    expect(calls.where((e) => e['action'] == 'read'), hasLength(1));
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('当前方式不变但手选失效，重新读取列表并等待用户确认', (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await show(t, changedPreference: true);
+    await t.pump(const Duration(seconds: 4));
+    await t.pumpAndSettle();
+    expect(find.text('tawcroot · 待确认'), findsOneWidget);
+    expect(find.text('自动选择免 Root 方式'), findsOneWidget);
+    expect(find.text('重启'), findsNothing);
+    expect(calls.where((e) => e['action'] == 'read'), hasLength(2));
+    expect(calls.where((e) => e['action'] == 'automatic'), isEmpty);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('不安装 DSH 可以检测、切换、停止和启动，失败保留原选择', (t) async {
     await show(t);

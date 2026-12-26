@@ -29,7 +29,7 @@ import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-/** 仅在专用离线测试盘运行。两个正式 CLI 通过同一渠道调用本进程的回环服务。 */
+/** 仅在专用离线测试盘运行。已安装的正式 CLI 只调用本进程的回环服务。 */
 class SharedChannelDeviceTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext.applicationContext as TanukiApp
@@ -50,7 +50,7 @@ class SharedChannelDeviceTest {
         })
     }
 
-    private suspend fun isolated() {
+    private suspend fun isolated(codexOnly: Boolean) {
         check(runtime.awaitInitialized() && runtime.components.baseReady())
         val state = runtime.state.value
         check(state.remote.usingPhone && !state.remote.connected && state.environment == EnvironmentState.READY)
@@ -69,7 +69,7 @@ class SharedChannelDeviceTest {
             "AGENTS.md", "AGENTS.override.md", ".agents")) {
             check(Files.notExists(File(workspace, name).toPath(), NOFOLLOW_LINKS))
         }
-        for (program in listOf(codex, claude)) {
+        for (program in if (codexOnly) listOf(codex) else listOf(codex, claude)) {
             val root = File(runtime.paths.home, ".local/share/douya-cli/${program.name}")
             check(root.canonicalFile == root)
             val version = Os.readlink(File(root, "current").absolutePath)
@@ -91,7 +91,7 @@ class SharedChannelDeviceTest {
         fun clear() = rows.clear()
     }
 
-    /** 仅使用本次随机渠道派生的三个新 HOME。拒绝已有目录，清理前再次核对文件身份。 */
+    /** 仅使用本次随机渠道派生的新 HOME。拒绝已有目录，清理前再次核对文件身份。 */
     private class Homes(private val runtime: RuntimeManager) {
         private val parent = File(runtime.paths.home, ".local/share/douya-cli/profiles")
         private val owned = linkedMapOf<File, Pair<Long, Long>>()
@@ -188,16 +188,18 @@ class SharedChannelDeviceTest {
     private val b = Turn("deepseek-flash")
     private val follow = Turn(a.model, a)
     private val c = Turn("deepseek-test-next")
+    private val switched = Turn(c.model, a)
     private val turns = listOf(a, b, follow, c)
     private val rejected = "BLOCK" + UUID.randomUUID()
 
     /** 不做代理。仅接收携带同一合成凭据的本地请求，禁止跨对话复用正文和同一轮重发。 */
-    private inner class Loopback : Closeable {
+    private inner class Loopback(private val scheduled: List<Turn>) : Closeable {
         private val local = InetAddress.getByName("127.0.0.1")
         private val listener = ServerSocket(0, 4, local)
         private val clients = ConcurrentHashMap.newKeySet<Socket>()
         val key = UUID.randomUUID().toString()
         val url = "http://127.0.0.1:${listener.localPort}/v1"
+        @Volatile var originalSession = ""
 
         private fun DataInputStream.header(): String = buildString {
             while (length < 4096) {
@@ -232,20 +234,31 @@ class SharedChannelDeviceTest {
             check(size in 1..8 * 1024 * 1024)
             val text = ByteArray(size).also(input::readFully).toString(Charsets.UTF_8)
             check(key !in text && rejected !in text)
+            val session = originalSession
+            check(session.isEmpty() || session !in text)
             val payload = JSONObject(text)
             check(payload.getBoolean("stream") && !payload.has("models"))
             val messages = payload.getJSONArray("messages")
             val last = messages.getJSONObject(messages.length() - 1)
             check(last.getString("role") == "user")
-            val turn = turns.single { it.question in last.toString() }
+            // 新模型收到的最后一问同时含有已确认的历史，之前已经消费的请求不能再次匹配。
+            val currentInput = last.toString()
+            val turn = scheduled.single { !it.claimed.get() && it.question in currentInput }
             check(turn.expected.get() && turn.claimed.compareAndSet(false, true))
             check(payload.getString("model") == turn.model)
             val history = messages.toString()
-            for (known in turns) {
+            for (known in scheduled) {
                 check((known.question in history) == (known === turn || known === turn.prior))
                 check((known.answer in history) == (known === turn.prior))
             }
             check(history.indexOf(turn.question) == history.lastIndexOf(turn.question))
+            if (turn === switched) {
+                check(session.isNotBlank() && calls.get() == 2)
+                check(history.indexOf(a.question) < history.indexOf(a.answer))
+                check(history.indexOf(a.answer) < history.indexOf(turn.question))
+                for (part in listOf(a.question, a.answer))
+                    check(history.indexOf(part) == history.lastIndexOf(part))
+            }
             return turn
         }
 
@@ -417,13 +430,16 @@ class SharedChannelDeviceTest {
         }
     }
 
+    private suspend fun openPool() = withContext(Dispatchers.Main) {
+        check(active == null)
+        active = AgentPool(runtime, null, store = AgentSessionStore(memory, memory::names),
+            device = { _, _ -> null })
+    }
+
     private suspend fun exercise(api: Loopback) {
         val routes = configure(api)
         homes.reserve(routes)
-        withContext(Dispatchers.Main) {
-            active = AgentPool(runtime, null, store = AgentSessionStore(memory, memory::names),
-                device = { _, _ -> null })
-        }
+        openPool()
         stage("connect")
         val first = connect(routes[0])
         val second = connect(routes[1])
@@ -473,7 +489,156 @@ class SharedChannelDeviceTest {
         check(calls.get() == turns.size && turns.all { it.finished.isCompleted })
     }
 
-    private suspend fun closePool() {
+    // 用第一轮的内存归档还原旧格式，并让正式归档器生成一条含工具卡片的合成记录。
+    // 两条负例都用禁止送出的标记，不执行工具、不复用官方 CLI 的原生会话。
+    private suspend fun blockedArchives(api: Loopback, id: String, route: ChannelBinding): Map<String, CliCarryIssue> {
+        val archive = AgentArchive(memory::names, memory, "phone")
+        val (toolId, saveTool) = withContext(Dispatchers.Main) {
+            val tool = AgentThread(codex).apply {
+                this.route = "managed|${route.revision}|${route.model}"
+                activeModel = route.model
+                models.pinned = CliSelection.launched(AgentModelChoice(route.id, route.revision, route.model))
+                loading = false
+                begin(rejected)
+                update(mapOf("type" to "tool", "callId" to "synthetic", "status" to "completed"))
+                update(mapOf("type" to "chunk", "text" to "合成工具回执"))
+                update(mapOf("type" to "done", "historyKind" to "tool"))
+            }
+            tool.id to archive.snapshot(tool)
+        }
+        return withContext(agentStorageIo) {
+            val name = memory.names("threads_").single()
+            val raw = checkNotNull(memory.get(name))
+            check(api.key !in raw)
+            val saved = JSONObject(raw)
+            check(name == saved.getString("scope") + id && saved.getString("id") == id)
+            check(saved.getInt("deliveryVersion") == 2 && saved.getJSONObject("plainHistory").getInt("rows") == 2)
+            check(saved.getString("sessionId") == api.originalSession && saved.getString("draft") == rejected)
+            val oldId = "cli-" + UUID.randomUUID()
+            saved.remove("plainHistory")
+            saved.put("id", oldId).put("deliveryVersion", 1).put("sessionId", "").put("draft", "")
+            saved.getJSONArray("history").getJSONObject(0).put("text", rejected)
+            memory.put(saved.getString("scope") + oldId, saved.toString())
+            saveTool()
+            mapOf(oldId to CliCarryIssue.LEGACY, toolId to CliCarryIssue.TOOLS)
+        }
+    }
+
+    private suspend fun reopenWindow(id: String, route: ChannelBinding): Window = withTimeout(55_000) {
+        withContext(Dispatchers.Main) {
+            val thread = pool.threads.single { it.id == id }
+            check(thread.archived && thread.models.carryRevision.isEmpty())
+            pool.connect(thread)
+            pool.changes.first { !thread.loading }
+            check(pool.current === thread && !thread.running)
+            Window(thread, route).also { it.verify() }
+        }
+    }
+
+    private fun requirePlain(window: Window) {
+        window.verify()
+        val frame = window.thread.frame()
+        if (frame["carryRevision"] != window.route.revision || frame["carryIssue"] != "") {
+            // 诊断仅带固定枚举，不包含正文、会话标识或渠道身份。
+            val reason = CliCarryIssue.entries.firstOrNull { it.text == frame["carryIssue"] }
+            phase += "-" + (reason?.name ?: "UNKNOWN")
+            error("未取得完整文字证明")
+        }
+    }
+
+    private suspend fun exerciseReopen(api: Loopback) {
+        val first = withContext(agentStorageIo) {
+            val form = editor(api, a.model) + mapOf("apiKey" to api.key,
+                "models" to listOf(a.model, switched.model), "agents" to listOf(codex.name))
+            val id = profiles.saveFromEditor(form, false)
+            checkNotNull(profiles.binding(codex)).also { check(it.id == id && it.model == a.model) }
+        }
+        val target = first.copy(model = switched.model)
+        val choice = CliSelection.launched(AgentModelChoice(target.id, target.revision, target.model))
+        homes.reserve(listOf(first, target))
+        stage("reopen-first")
+        openPool()
+        val original = connect(first)
+        begin(original, a)
+        streaming(original, a)
+        a.release.complete(Unit)
+        completed(original, a)
+        val id = withContext(Dispatchers.Main) {
+            requirePlain(original)
+            val thread = original.thread
+            api.originalSession = thread.continuation.also { check(it.isNotBlank()) }
+            thread.edit++
+            thread.draft = rejected
+            pool.archive(thread)
+            check(thread.archived && pool.current == null)
+            thread.id
+        }
+        stage("reopen-archive")
+        withTimeout(35_000) { closePool(clear = false) }
+        val blocked = blockedArchives(api, id, first)
+        openPool()
+        withContext(Dispatchers.Main) {
+            withTimeout(10_000) { pool.changes.first { pool.threads.isNotEmpty() } }
+            check(pool.threads.size == 3 && pool.current == null)
+        }
+        for ((key, issue) in blocked) {
+            stage("reopen-reject-" + issue.name)
+            val denied = reopenWindow(key, first)
+            val closing = withContext(Dispatchers.Main) {
+                val thread = denied.thread
+                val frame = thread.frame()
+                check(frame["carryRevision"] == "" && frame["carryIssue"] == issue.text)
+                check(thread.history.first()["text"] == rejected)
+                if (issue == CliCarryIssue.TOOLS) check(thread.history.any { "steps" in it })
+                val failed = runCatching { pool.chooseModel(key, frame["modelTicket"] as String, choice, keep = true) }
+                check(failed.exceptionOrNull() is IllegalStateException && !thread.models.blocked)
+                check(pool.current === thread && pool.threads.size == 3)
+                denied.verify()
+                pool.archive(thread)
+                checkNotNull(thread.job)
+            }
+            withTimeout(35_000) {
+                closing.join()
+                runtime.localAgentCounts.first { it == 0 }
+            }
+            check(calls.get() == 1)
+        }
+        stage("reopen-restore")
+        val restored = reopenWindow(id, first)
+        val next = withTimeout(65_000) {
+            withContext(Dispatchers.Main) {
+                val thread = restored.thread
+                requirePlain(restored)
+                check(thread !== original.thread && thread.continuation == api.originalSession)
+                check(thread.draft == rejected && thread.history.map { it["text"] } == listOf(a.question, a.answer))
+                val before = thread.connection
+                val ticket = thread.frame()["modelTicket"] as String
+                stage("reopen-choose")
+                pool.chooseModel(id, ticket, choice, keep = true)
+                pool.changes.first { thread.models.pending == null && !thread.loading }
+                check(pool.current === thread && thread.connection != before && !thread.models.blocked)
+                check(thread.continuation.isEmpty() && thread.draft == rejected && thread.models.firstUse != null)
+                check(runCatching { thread.models.checkSend(ticket) }.isFailure)
+                Window(thread, target).also { requirePlain(it) }
+            }
+        }
+        withContext(agentStorageIo) { check(profiles.binding(codex) == first) }
+        check(calls.get() == 1)
+        stage("reopen-second")
+        begin(next, switched)
+        streaming(next, switched)
+        switched.release.complete(Unit)
+        completed(next, switched)
+        withContext(Dispatchers.Main) {
+            requirePlain(next)
+            check(next.thread.models.firstUse == null)
+            check(next.thread.continuation.isNotEmpty() && next.thread.continuation != api.originalSession)
+        }
+        withContext(agentStorageIo) { check(profiles.binding(codex) == first) }
+        check(calls.get() == 2)
+    }
+
+    private suspend fun closePool(clear: Boolean = true) {
         val jobs = withContext(Dispatchers.Main) {
             val previous = active ?: return@withContext emptyList<Job>()
             active = null
@@ -483,10 +648,11 @@ class SharedChannelDeviceTest {
         }
         jobs.joinAll()
         runtime.localAgentCounts.first { it == 0 }
-        withContext(agentStorageIo) { memory.clear() }
+        // 和归档写入串行。重建时只继承本次合成渠道和归档，不复用旧会话或进程。
+        withContext(agentStorageIo) { if (clear) memory.clear() }
     }
 
-    private suspend fun runOffline() = coroutineScope {
+    private suspend fun runOffline(reopen: Boolean) = coroutineScope {
         val network = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
         val owner = coroutineContext.job
         val watch = object : ConnectivityManager.NetworkCallback() {
@@ -496,13 +662,14 @@ class SharedChannelDeviceTest {
         network.registerDefaultNetworkCallback(watch)
         try {
             check(network.activeNetwork == null)
-            isolated()
+            isolated(reopen)
             stage("isolated")
-            val api = Loopback()
+            val scheduled = if (reopen) listOf(a, switched) else turns
+            val api = Loopback(scheduled)
             val listener = api.serve(this)
             var done = false
             try {
-                exercise(api)
+                if (reopen) exerciseReopen(api) else exercise(api)
                 done = true
             } finally {
                 withContext(NonCancellable) {
@@ -518,20 +685,25 @@ class SharedChannelDeviceTest {
                     }
                 }
             }
-            check(network.activeNetwork == null && calls.get() == turns.size)
-            isolated()
+            check(network.activeNetwork == null && calls.get() == scheduled.size)
+            check(scheduled.all { it.finished.isCompleted })
+            isolated(reopen)
             stage("released")
         } finally {
             network.unregisterNetworkCallback(watch)
         }
     }
 
-    @Test fun codexAndClaudeKeepPinnedModels(): Unit = runBlocking(Dispatchers.IO) {
+    @Test fun codexAndClaudeKeepPinnedModels() = verifyOffline("sharedChannel", reopen = false)
+
+    @Test fun codexReopensAndSwitchesWithVerifiedText() = verifyOffline("reopenCodex", reopen = true)
+
+    private fun verifyOffline(flag: String, reopen: Boolean): Unit = runBlocking(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
-        assumeTrue(args.getString("douyaFixture") == "clean-base" && args.getString("sharedChannel") == "yes")
+        assumeTrue(args.getString("douyaFixture") == "clean-base" && args.getString(flag) == "yes")
         try {
             check(instrumentation.targetContext.packageName == "com.tanuki.modern.rewrite.workspacecheck")
-            withTimeout(300_000) { runOffline() }
+            withTimeout(300_000) { runOffline(reopen) }
         } catch (failure: Throwable) {
             // 异常可能含路径或请求内容。仅报告阶段、行号和类型。
             val line = rejectedAt.get().takeIf { it != 0 } ?: sourceLine(failure)

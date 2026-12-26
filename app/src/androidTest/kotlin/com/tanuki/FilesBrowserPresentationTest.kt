@@ -52,6 +52,11 @@ class FilesBrowserPresentationTest {
         return instrumentation.startActivitySync(Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
     }
+    private fun activeBrowser(): AgentBrowserController {
+        val app = context.applicationContext as TanukiApp
+        await { app.browserController?.state?.value?.closed == false }
+        return requireNotNull(app.browserController)
+    }
     private fun nodes(): List<AccessibilityNodeInfo> {
         val root = instrumentation.uiAutomation.rootInActiveWindow ?: return emptyList()
         if (root.packageName?.toString() != context.packageName) return emptyList()
@@ -240,8 +245,7 @@ class FilesBrowserPresentationTest {
     }
     @Test fun canonicalGrantAndTabExitKeepControlUntilExplicitTakeback() {
         val activity = launch()
-        val controller = MainActivity::class.java.getDeclaredField("agentBrowser").apply { isAccessible = true }
-            .get(activity) as AgentBrowserController
+        val controller = activeBrowser()
         val originalTab = controller.state.value.activeTab
         var fixtureTab: String? = null
         ui { fixtureTab = controller.newTab() }
@@ -285,8 +289,7 @@ class FilesBrowserPresentationTest {
     }
     @Test fun addressBarIsActuallyPaintedAndRealTouchCanNavigateBeforeAndAfterPageLoad() {
         val activity = launch()
-        val controller = MainActivity::class.java.getDeclaredField("agentBrowser").apply { isAccessible = true }
-            .get(activity) as AgentBrowserController
+        val controller = activeBrowser()
         val originalTab = controller.state.value.activeTab
         var fixtureTab: String? = null
         try {
@@ -327,8 +330,7 @@ class FilesBrowserPresentationTest {
     }
     @Test fun browserAddressRemainsVisibleAndTouchableInDarkThemeAtTwoHundredPercent() {
         val activity = launch()
-        val controller = MainActivity::class.java.getDeclaredField("agentBrowser").apply { isAccessible = true }
-            .get(activity) as AgentBrowserController
+        val controller = activeBrowser()
         val originalTab = controller.state.value.activeTab
         var fixtureTab: String? = null
         try {

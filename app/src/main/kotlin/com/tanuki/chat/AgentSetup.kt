@@ -2,6 +2,8 @@ package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
 import com.tanuki.runtime.AgentBusy
+import com.tanuki.runtime.AgentRuntimeBlocked
+import com.tanuki.runtime.AgentRuntimeIssue
 import com.tanuki.runtime.AgentUpgrade
 import com.tanuki.runtime.AgentPipe
 import com.tanuki.runtime.AgentProgram
@@ -31,6 +33,9 @@ internal class AgentSetup(
     var checking = false
         private set
     var onlineCheck = false
+        private set
+
+    var runtimeIssue: AgentRuntimeIssue? = null
         private set
 
     private enum class Agy { INVALID, VERIFIED, RECHECK }
@@ -91,6 +96,11 @@ internal class AgentSetup(
                 AgentProgram.entries.associateWith { mapOf("state" to "TIMEOUT") }
             } catch (e: CancellationException) {
                 throw e
+            } catch (blocked: AgentRuntimeBlocked) {
+                // 根本没有拿到管道，保留上一份安装事实。历史版本不可签发新的受管授权。
+                runtimeIssue = blocked.issue
+                if (antigravity == Agy.VERIFIED) antigravity = Agy.RECHECK
+                return
             } catch (_: AgentBusy) {
                 inconclusive = true
                 AgentProgram.entries.associateWith { mapOf("state" to "BUSY") }
@@ -100,6 +110,7 @@ internal class AgentSetup(
                 AgentProgram.entries.associateWith { mapOf("state" to "FAILED") }
             }
             if (!scope.isActive) return
+            runtimeIssue = null
             results.forEach { (program, item) ->
                 // CLI 在检测途中拒绝了版本时，旧清单不得覆盖该判定。
                 if (program == AgentProgram.ANTIGRAVITY && rejections != agyRejections) return@forEach
@@ -129,6 +140,8 @@ internal class AgentSetup(
         check(active == null && !checking && scope.isActive)
         require(!install || program != AgentProgram.CUSTOM)
         val previous = states[program].orEmpty()
+        val previousAgy = antigravity
+        var denied: AgentRuntimeIssue? = null
         active = program
         val start = System.nanoTime()
         var status = "START"
@@ -195,6 +208,8 @@ internal class AgentSetup(
                 throw e
             } catch (_: com.tanuki.runtime.LocalNpmUnavailable) {
                 status = "NO_NPM"
+            } catch (blocked: AgentRuntimeBlocked) {
+                denied = blocked.issue
             } catch (_: AgentBusy) {
                 status = "BUSY"
             } catch (_: Exception) {
@@ -202,7 +217,18 @@ internal class AgentSetup(
             } finally {
                 tick.cancel()
                 active = null
-                if (scope.isActive) update()
+                if (scope.isActive) {
+                    if (denied == null) update() else {
+                        runtimeIssue = denied
+                        // 单项操作已显示临时进度。回退时不得覆盖期间由对话桥报告的版本拒绝。
+                        if (program != AgentProgram.ANTIGRAVITY || rejections == agyRejections) {
+                            if (previous.isEmpty()) states.remove(program) else states[program] = previous
+                            if (program == AgentProgram.ANTIGRAVITY && previousAgy != Agy.INVALID)
+                                antigravity = Agy.RECHECK
+                        }
+                        changed()
+                    }
+                }
             }
             // 安装/单项检测回执没有版本，读回本机清单后才开放模型渠道。
             if (scope.isActive && program == AgentProgram.ANTIGRAVITY && status == "INSTALLED" &&

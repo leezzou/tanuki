@@ -19,13 +19,13 @@ internal data class SelectedLaunch(
         if (generation != current) throw LaunchSelectionRequired()
     }
 
-    /** 登录、安装和清单走后端已有的维护装载器，不能自行换工作区，也不必再运行聊天探针。 */
+    /** 登录、安装和清单由当前后端决定装载器，不能自行换工作区，也不必运行聊天探针。 */
     suspend fun <T> forAgent(
         kind: CommandKind, preferred: T, compatible: T, restriction: String?,
         current: () -> Long, probe: suspend () -> Boolean
     ): T {
         if (kind == CommandKind.BRIDGE) return checked(preferred,compatible,restriction,current,probe)
-        require(kind == CommandKind.CLIENT || kind == CommandKind.INVENTORY)
+        require(kind == CommandKind.CLIENT || kind.isInventory)
         requireCurrent(current())
         if (restriction != null) throw LaunchSelectionRequired()
         return preferred

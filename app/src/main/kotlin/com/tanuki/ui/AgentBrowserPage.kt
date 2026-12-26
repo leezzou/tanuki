@@ -392,7 +392,8 @@ fun AgentBrowserPage(controller: AgentBrowserController, modifier: Modifier = Mo
                         }
                         else -> {
                             val entries = library.downloads.filter { (it.name + it.status).contains(libraryQuery, true) }
-                            if (entries.isEmpty()) item { Text("下载和网页截图保存在这里。卸载应用前请导出需要保留的内容。") }
+                            if (controller.library.temporary) item { Text(BrowserLibrary.TEMPORARY_NOTICE) }
+                            else if (entries.isEmpty()) item { Text("下载和网页截图保存在这里。卸载应用前请导出需要保留的内容。") }
                             items(entries, key = { it.id }) { record -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(record.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge)
                                 Text("${record.status} · ${browserFileSize(record.received)}" + if (record.total > 0) " / ${browserFileSize(record.total)}" else "", style = MaterialTheme.typography.bodySmall)

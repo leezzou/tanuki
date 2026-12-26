@@ -143,10 +143,12 @@ class LocalEnginesTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val runtime get() = (context.applicationContext as TanukiApp).runtime
 
-    private fun requireFixture() {
+    private suspend fun requireFixture() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("douyaFixture") == "isolated")
         check(context.packageName.endsWith(".rewrite.workspacecheck"))
         assertEquals(28, context.applicationInfo.targetSdkVersion)
+        // 直接调用装载器的测试同样需要等待冷启动的恢复事务释放环境锁。
+        check(withTimeout(60_000) { runtime.awaitInitialized() })
     }
 
     private fun probe(mode: EngineLaunchMode): Unit = runBlocking {

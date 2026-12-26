@@ -1,7 +1,150 @@
 part of 'main.dart';
 
 Future<void> showAccounts(BuildContext context, ChatModel chat) =>
-    _pushHub(context, _Accounts(chat));
+    _pushHub(context, _accountPage(chat));
+
+Widget _accountPage(ChatModel chat, {_AccountView? initial}) {
+  final computer = _accountHost(chat);
+  return computer == null
+      ? _Accounts(chat, initial: initial)
+      : _ComputerAccounts(chat, computer);
+}
+
+// 空会话和同名电脑可能共用展示名称。只认进入时的主机与本次连接代次。
+Record? _accountHost(ChatModel chat) => _computerSession(chat)
+    ? (
+        chat.text('agentScope'),
+        chat.text('host'),
+        chat.has('remote'),
+        chat.has('sshOnly'),
+        chat.has('relayOnly'),
+      )
+    : null;
+
+Widget _accountDisconnected() => Scaffold(
+  appBar: AppBar(),
+  body: const Center(child: Text('连接已更改，请重新打开')),
+);
+
+class _ComputerAccounts extends StatelessWidget {
+  const _ComputerAccounts(this.chat, this.origin);
+  final ChatModel chat;
+  final Record origin;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: chat,
+    builder: (context, _) {
+      bool current() =>
+          context.mounted &&
+          origin == _accountHost(chat) &&
+          ModalRoute.of(context)?.isCurrent == true;
+      final ssh = chat.has('sshOnly');
+      final relay = chat.has('relayOnly');
+      final cli = chat.has('cli');
+      final canSwitch = !ssh && !cli && chat.has('online');
+      final terminal = _hasSshTerminal(chat) || _hasComputerDshTerminal(chat);
+      final target = _pickerOrigin(chat);
+      final canChoose =
+          !relay &&
+          chat.text('agentScope').isNotEmpty &&
+          (ssh || chat.has('agentReady') || cli || canSwitch);
+      final detected = chat
+          .rows('agentSetup')
+          .where(
+            (row) => row['state'] == 'AVAILABLE' || row['state'] == 'INSTALLED',
+          )
+          .map((row) => row['program'])
+          .toSet();
+      final names = [
+        for (final (id, name, _, _) in _agentPrograms)
+          if (detected.contains(id)) name,
+      ];
+      final active = cli
+          ? chat.text('agent').trim()
+          : canSwitch
+          ? 'DSH'
+          : '';
+      final host = chat.text('host').trim();
+      return StudioBackdrop(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          appBar: AppBar(
+            title: const Text('账号与模型'),
+            backgroundColor: Colors.transparent,
+            centerTitle: true,
+          ),
+          body: origin != _accountHost(chat)
+              ? const Center(child: Text('连接已更改，请重新打开'))
+              : ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 20),
+                  children: [
+                    _HubGroup('当前电脑', [
+                      _HubRow(
+                        Icons.computer_rounded,
+                        host.isEmpty ? '远程主机' : host,
+                        null,
+                        detail: [
+                          if (active.isNotEmpty) active,
+                          '使用电脑上的账号和额度',
+                        ].join(' · '),
+                      ),
+                      if (canSwitch)
+                        _HubRow(Icons.tune_rounded, '切换模型', () {
+                          if (current() &&
+                              !chat.has('cli') &&
+                              chat.has('online')) {
+                            showModelPicker(context, chat);
+                          }
+                        }, detail: chat.text('currentModel')),
+                      if (canChoose)
+                        _HubRow(
+                          Icons.smart_toy_outlined,
+                          '选择电脑助手',
+                          () {
+                            if (current()) chooseAgent(context, chat);
+                          },
+                          detail: names.isEmpty
+                              ? null
+                              : '已检测到 ${names.join('、')}',
+                        ),
+                      if (terminal)
+                        _HubRow(
+                          Icons.terminal_rounded,
+                          ssh ? '打开电脑终端' : '电脑 DSH 终端',
+                          () {
+                            if (current() && target == _pickerOrigin(chat))
+                              _openComputerTerminal(context, chat);
+                          },
+                          detail: !ssh && cli
+                              ? '切换到 DSH 后登录或配置电脑助手'
+                              : '登录或配置电脑上的模型',
+                        ),
+                      _HubRow(
+                        Icons.dns_outlined,
+                        relay ? '返回我的电脑' : '管理连接',
+                        () {
+                          if (current()) chat.action('hosts');
+                        },
+                      ),
+                    ]),
+                    if (!relay)
+                      _HubGroup('这台手机', [
+                        _HubRow(Icons.phone_android_rounded, '手机账号与渠道', () {
+                          if (current())
+                            _pushHub(
+                              context,
+                              _Accounts(chat, computer: origin),
+                            );
+                        }, detail: '仅供手机上的助手使用'),
+                      ]),
+                  ],
+                ),
+        ),
+      );
+    },
+  );
+}
 
 // 空的本机会话也带有 DSH 占位名称。安装或缓存的版本号不能代替用户选择。
 bool _idleModelSelection(ChatModel chat) =>
@@ -80,7 +223,8 @@ Future<bool> _saveVisibility(
 });
 
 class _Accounts extends StatefulWidget {
-  const _Accounts(this.chat, {this.initial});
+  const _Accounts(this.chat, {this.initial, this.computer});
+  final Record? computer;
   final _AccountView? initial;
   final ChatModel chat;
   @override
@@ -89,6 +233,7 @@ class _Accounts extends StatefulWidget {
 
 class _AccountsState extends State<_Accounts> {
   ChatModel get chat => widget.chat;
+  bool get _changed => widget.computer != _accountHost(chat);
   _AccountView? _view;
   Wire? data;
   Wire _planState = const {};
@@ -112,7 +257,7 @@ class _AccountsState extends State<_Accounts> {
     final revision = chat.number('channelRevision');
     if (revision == _channelRevision) return;
     _channelRevision = revision;
-    if (!working && !chat.has('remote')) _load();
+    if (!working && !_changed && !_computerSession(chat)) _load();
   }
 
   @override
@@ -122,10 +267,11 @@ class _AccountsState extends State<_Accounts> {
   }
 
   Future<void> _load({bool checkLinkedAccount = false}) async {
+    if (_changed) return;
     final request = ++_request;
     try {
       final result = Wire.from(await chat.query('hubProfiles') as Map);
-      if (mounted && request == _request)
+      if (mounted && !_changed && request == _request)
         setState(() {
           data = result;
           // 首个账号授权成功后仍留在登录页，直接展示选择助手的入口。
@@ -147,9 +293,10 @@ class _AccountsState extends State<_Accounts> {
         });
       // 手机渠道先可用。只在进入本页且已连接本机 DSH 时补入它的账号目录。
       if (checkLinkedAccount &&
+          !_changed &&
+          !_computerSession(chat) &&
           mounted &&
           request == _request &&
-          !chat.has('remote') &&
           result['refreshDshAccount'] == true) {
         try {
           final linked = await chat.query('hubAccountState');
@@ -176,10 +323,16 @@ class _AccountsState extends State<_Accounts> {
   }
 
   Future<void> _edit([Wire? profile, String? target]) async {
-    if (data == null || working) return;
+    if (_changed || data == null || working) return;
     final saved = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => _ProfileEditor(chat, data!, profile, target: target),
+        builder: (_) => _ProfileEditor(
+          chat,
+          data!,
+          profile,
+          target: target,
+          computer: widget.computer,
+        ),
       ),
     );
     if (mounted && saved == true) {
@@ -333,6 +486,7 @@ class _AccountsState extends State<_Accounts> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: chat,
     builder: (context, _) {
+      if (_changed) return _accountDisconnected();
       final rows = records(data?['profiles']);
       final remote = _computerSession(chat);
       final online = chat.has('online') && !remote;
@@ -348,8 +502,7 @@ class _AccountsState extends State<_Accounts> {
       final enabled = data != null && !working;
       final theme = Theme.of(context);
       final idle = _idleModelSelection(chat);
-      final ssh = _chooseComputerAgent(chat);
-      final current = idle || ssh ? '' : chat.text('currentModel');
+      final current = idle ? '' : chat.text('currentModel');
       final target = idle
           ? '按 Agent 分配'
           : chat.text('agent').isEmpty
@@ -359,7 +512,7 @@ class _AccountsState extends State<_Accounts> {
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(
-            title: const Text('账号与模型'),
+            title: Text(remote ? '手机账号与渠道' : '账号与模型'),
             backgroundColor: Colors.transparent,
             centerTitle: true,
             actions: [
@@ -416,23 +569,22 @@ class _AccountsState extends State<_Accounts> {
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
                 children: [
                   if (working) const LinearProgressIndicator(),
-                  _HubGroup('', [
-                    _HubRow(
-                      Icons.tune_rounded,
-                      ssh ? '选择电脑助手' : '切换模型',
-                      _chooseModel,
-                      detail: [
-                        if (!ssh) target,
-                        _hostLabel(chat),
-                        if (!idle &&
-                            !ssh &&
-                            chat.text('modelStatus').isNotEmpty)
-                          chat.text('modelStatus')
-                        else if (current.isNotEmpty)
-                          _modelLabel(current),
-                      ].join(' · '),
-                    ),
-                  ]),
+                  if (!remote)
+                    _HubGroup('', [
+                      _HubRow(
+                        Icons.tune_rounded,
+                        '切换模型',
+                        _chooseModel,
+                        detail: [
+                          target,
+                          _hostLabel(chat),
+                          if (!idle && chat.text('modelStatus').isNotEmpty)
+                            chat.text('modelStatus')
+                          else if (current.isNotEmpty)
+                            _modelLabel(current),
+                        ].join(' · '),
+                      ),
+                    ]),
                   FilledButton.icon(
                     onPressed: enabled ? () => _edit() : null,
                     icon: const Icon(Icons.key_rounded, size: 20),
@@ -445,7 +597,7 @@ class _AccountsState extends State<_Accounts> {
                   if (remote)
                     const Padding(
                       padding: EdgeInsets.only(bottom: 16),
-                      child: Text('以下渠道保存在手机上，电脑使用自己的账号和模型。'),
+                      child: Text('仅供手机上的助手使用。'),
                     ),
                   if (error != null)
                     _HubRow(Icons.refresh_rounded, error!, _load)
@@ -701,7 +853,14 @@ class _AccountsState extends State<_Accounts> {
 }
 
 class _ProfileEditor extends StatefulWidget {
-  const _ProfileEditor(this.chat, this.data, this.profile, {this.target});
+  const _ProfileEditor(
+    this.chat,
+    this.data,
+    this.profile, {
+    this.target,
+    this.computer,
+  });
+  final Record? computer;
   final String? target;
   final ChatModel chat;
   final Wire data;
@@ -845,7 +1004,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
           .toList();
   @override
   void dispose() {
+    widget.chat.removeListener(_checkHost);
     WidgetsBinding.instance.removeObserver(this);
+    _cancelLookup();
     modelFocus.dispose();
     secretFocus.dispose();
     for (final c in [name, model, base, secret]) {
@@ -858,6 +1019,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
     if (working) return;
     if (reveal) setState(() => reveal = false);
     final chat = widget.chat;
+    if (_changed) return;
     if (widget.target != null &&
         assigned.contains(widget.target) &&
         !allowed.contains(widget.target)) {
@@ -918,7 +1080,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
       chat.message('可用模型已变化，请重新选择每个助手可用的模型');
       return;
     }
+    final lookup = discover ? (++_nextLookup).toString() : null;
     final data = {
+      if (discover) 'lookup': lookup,
       if (!discover) 'useDsh': canDsh && useDsh,
       'profile': {
         if (widget.profile != null) ...{
@@ -962,33 +1126,43 @@ class _ProfileEditorState extends State<_ProfileEditor>
       reveal = false;
       working = true;
       fetching = discover;
+      _activeLookup = lookup;
       fetchError = null;
     });
     try {
       if (discover) {
-        final models = (await chat.query('hubModels', data) as List)
-            .cast<String>();
-        if (!mounted) return;
-        if (models.isEmpty) {
-          setState(() => fetchError = '渠道没有返回可用模型，可手动填写。');
+        final response = await chat.query('hubModels', data);
+        if (!mounted || _changed || lookup != _activeLookup) return;
+        if (response is Map && response['cancelled'] == true) return;
+        final catalog = _readCatalog(response);
+        if (catalog.models.isEmpty) {
+          setState(
+            () => fetchError = catalog.complete
+                ? '渠道没有返回可用模型，可手动填写。'
+                : '未获取完整列表，可重试或手动填写模型 ID。',
+          );
           return;
         }
         setState(() {
           working = false;
           fetching = false;
+          _activeLookup = null;
         });
         final result = await _pickModels(
           context,
           title: _channelNames[provider]!,
-          catalog: models,
+          catalog: catalog.models,
+          complete: catalog.complete,
           initial: selectedModels,
         );
-        if (mounted && result != null) _useList(result);
+        if (mounted && !_changed && result != null) _useList(result);
       } else {
         if (canDsh && useDsh && chat.has('online') && chat.id.isEmpty) {
           if (!await _openFirstSession(chat) || !mounted) return;
         }
+        if (_changed) return;
         final status = await chat.query('hubSave', data);
+        if (!mounted || _changed) return;
         if (status == 'saved') {
           chat.message('已保存，模型同步失败。请点切换模型重试');
         } else {
@@ -1003,15 +1177,16 @@ class _ProfileEditorState extends State<_ProfileEditor>
         if (mounted) Navigator.pop(context, true);
       }
     } on PlatformException catch (e) {
-      if (!mounted) return;
+      if (!mounted || _changed || lookup != _activeLookup) return;
       if (discover) {
         setState(() => fetchError = '获取失败，请检查地址和密钥，或手动填写模型 ID。');
       } else {
         chat.message(e.message ?? '请检查模型配置');
       }
     } finally {
-      if (mounted && working) {
+      if (mounted && working && lookup == _activeLookup) {
         setState(() {
+          _activeLookup = null;
           working = false;
           fetching = false;
         });
@@ -1020,13 +1195,56 @@ class _ProfileEditorState extends State<_ProfileEditor>
   }
 
   bool reveal = false, fetching = false;
+  static int _nextLookup = 0;
+  String? _activeLookup;
+
+  // 先使迟到的结果失效，再通知宿主断开请求。请求编号在页面之间也不会复用。
+  void _cancelLookup() {
+    final lookup = _activeLookup;
+    if (lookup == null) return;
+    _activeLookup = null;
+    Future<void> cancel() async {
+      try {
+        await widget.chat.query('hubCancelModels', {'lookup': lookup});
+      } on PlatformException {
+        // 切换会话后宿主也可能已经释放旧请求。
+      } on MissingPluginException {
+        // 宿主随页面一同销毁。
+      }
+    }
+
+    unawaited(cancel());
+  }
+
+  void _stopFetching() {
+    _cancelLookup();
+    setState(() {
+      working = false;
+      fetching = false;
+    });
+  }
+
   String? fetchError;
   final modelFocus = FocusNode();
   final secretFocus = FocusNode();
 
+  // 断开 SSH 后会话编号可能仍为空。立即收起旧表单，不让编辑中的渠道改用新主机的规则。
+  bool _stale = false;
+  bool get _changed => _stale || widget.computer != _accountHost(widget.chat);
+  void _checkHost() {
+    if (!_stale && _changed) {
+      if (fetching) _stopFetching();
+      setState(() {
+        reveal = false;
+        _stale = true;
+      });
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    widget.chat.addListener(_checkHost);
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -1043,6 +1261,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
     try {
       final copied = await Clipboard.getData(Clipboard.kTextPlain);
       if (!mounted ||
+          _changed ||
           working ||
           noAuth ||
           source != (provider, base.text, secret.text))
@@ -1491,6 +1710,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
 
   @override
   Widget build(BuildContext context) {
+    if (_changed) return _accountDisconnected();
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final compact = MediaQuery.sizeOf(context).height < 280;
@@ -1570,7 +1790,11 @@ class _ProfileEditorState extends State<_ProfileEditor>
                         borderRadius: BorderRadius.circular(15),
                       ),
                     ),
-                    onPressed: working ? null : () => _submit(),
+                    onPressed: fetching
+                        ? _stopFetching
+                        : working
+                        ? null
+                        : () => _submit(),
                     child: AnimatedSwitcher(
                       duration: duration,
                       child: working && !fetching
@@ -1588,9 +1812,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
                               ],
                             )
                           : FittedBox(
-                              key: ValueKey(_saveLabel),
+                              key: ValueKey(fetching ? '取消获取' : _saveLabel),
                               fit: BoxFit.scaleDown,
-                              child: Text(_saveLabel),
+                              child: Text(fetching ? '取消获取' : _saveLabel),
                             ),
                     ),
                   ),
@@ -1672,8 +1896,9 @@ Future<void> showModelPicker(
     return;
   // 先收起模型面板再跳转。旧连接的回调不能打开新主机的终端。
   if (_computerSession(chat)) {
-    if (destination == _ComputerModelAction.terminal && _hasSshTerminal(chat)) {
-      _computerTerminal(context, chat);
+    if (destination == _ComputerModelAction.terminal &&
+        (_hasSshTerminal(chat) || _hasComputerDshTerminal(chat))) {
+      _openComputerTerminal(context, chat);
     } else if (destination == _ComputerModelAction.agent &&
         !chat.has('relayOnly')) {
       await chooseAgent(context, chat);
@@ -2080,17 +2305,16 @@ class _ModelPickerState extends State<_ModelPicker> {
       return;
     }
     setState(() => working = true);
-    List<String> models;
+    _ModelCatalog result;
     try {
-      models =
-          (await chat.query('hubSavedModels', {
-                    'profileId': row['id'],
-                    'program': cli ? chat.text('program') : 'DSH',
-                    'scope': scope,
-                    'revision': row['revision'],
-                  })
-                  as List)
-              .cast<String>();
+      result = _readCatalog(
+        await chat.query('hubSavedModels', {
+          'profileId': row['id'],
+          'program': cli ? chat.text('program') : 'DSH',
+          'scope': scope,
+          'revision': row['revision'],
+        }),
+      );
     } on PlatformException catch (error) {
       chat.message(error.message ?? '获取模型失败');
       return;
@@ -2098,18 +2322,36 @@ class _ModelPickerState extends State<_ModelPicker> {
       if (mounted) setState(() => working = false);
     }
     if (!current()) return;
-    if (models.isEmpty) {
-      chat.message('此渠道没有返回模型');
+    if (result.models.isEmpty) {
+      chat.message(result.complete ? '此渠道没有返回模型' : '未获取完整列表，请到渠道中手动添加模型');
       return;
     }
     final selected = await _selectSavedModel(
       context,
-      models,
+      result.models,
       row,
       cli ? chat.text('agent') : 'DSH',
+      complete: result.complete,
     );
     if (selected == null || !current()) return;
     await _choose({...row, 'model': selected}, saved: true, model: selected);
+  }
+
+  // 仅说明为什么新建。能否带入历史始终由当前对话、渠道和授权版本共同决定。
+  String _newChatNotice(Wire row, bool saved, String carry) {
+    const kept = '原对话和草稿保留。';
+    final current = chat.text('currentChannelId');
+    if (current.isNotEmpty && (!saved || current != row['id'])) {
+      return '更换渠道时不会带入原对话内容。$kept';
+    }
+    final issue = chat.text('carryIssue');
+    if (saved && current.isNotEmpty && issue.isNotEmpty) {
+      return '$issue$kept';
+    }
+    if (saved && carry.isNotEmpty && carry != row['revision']) {
+      return '渠道授权已变化，无法带入原对话。$kept';
+    }
+    return '使用新配置打开空白对话，$kept';
   }
 
   Future<void> _choose(Wire row, {bool saved = false, String? model}) async {
@@ -2243,7 +2485,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                 cli
                     ? keep
                           ? '仅带入当前对话的可见文字，下一次发送时使用新模型。'
-                          : '使用新配置打开空白对话，原对话和草稿保留。'
+                          : _newChatNotice(row, saved, carry)
                     : '将地址、模型${row['noAuth'] == true ? '' : '和凭据'}同步到本机 DSH。${online ? '当前对话将切换模型。' : '就绪后自动切换。'}',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
@@ -2506,7 +2748,9 @@ class _ModelPickerState extends State<_ModelPicker> {
                 leading: const BackButton(),
                 centerTitle: true,
                 title: Text(
-                  independent
+                  remote && cli
+                      ? _hostLabel(chat)
+                      : independent
                       ? '分配模型'
                       : _forDsh && !online
                       ? '为 DSH 选择模型'
@@ -2773,26 +3017,34 @@ class _ModelPickerState extends State<_ModelPicker> {
                       ),
                     ]),
                   if (remote && (cli || !online))
-                    _HubGroup(cli ? '账号和模型由电脑上的助手管理' : '电脑上的 DSH 尚未连接', [
-                      if (_hasSshTerminal(chat))
+                    _HubGroup(
+                      cli
+                          ? '${chat.text('agent')} · 使用电脑上的账号和额度'
+                          : '电脑上的 DSH 尚未连接',
+                      [
+                        if (_hasSshTerminal(chat) ||
+                            _hasComputerDshTerminal(chat))
+                          _HubRow(
+                            Icons.terminal_rounded,
+                            chat.has('sshOnly') ? '打开电脑终端' : '电脑 DSH 终端',
+                            () => _leaveFor(_ComputerModelAction.terminal),
+                            detail: chat.has('sshOnly')
+                                ? '在电脑上登录或配置模型'
+                                : '切换到 DSH 后登录或配置电脑助手',
+                          ),
+                        if (cli && !chat.has('relayOnly'))
+                          _HubRow(
+                            Icons.swap_horiz_rounded,
+                            '选择电脑助手',
+                            () => _leaveFor(_ComputerModelAction.agent),
+                          ),
                         _HubRow(
-                          Icons.terminal_rounded,
-                          '打开电脑终端',
-                          () => _leaveFor(_ComputerModelAction.terminal),
-                          detail: '在电脑上登录或配置模型',
+                          Icons.dns_outlined,
+                          chat.has('relayOnly') ? '返回我的电脑' : '管理连接',
+                          () => _leaveFor(_ComputerModelAction.hosts),
                         ),
-                      if (cli && !chat.has('relayOnly'))
-                        _HubRow(
-                          Icons.swap_horiz_rounded,
-                          '选择电脑助手',
-                          () => _leaveFor(_ComputerModelAction.agent),
-                        ),
-                      _HubRow(
-                        Icons.dns_outlined,
-                        chat.has('relayOnly') ? '返回我的电脑' : '管理连接',
-                        () => _leaveFor(_ComputerModelAction.hosts),
-                      ),
-                    ]),
+                      ],
+                    ),
                   if (!remote && !cli && !online && !independent)
                     _HubGroup('DSH', [
                       _HubRow(
@@ -2825,8 +3077,9 @@ Future<String?> _selectSavedModel(
   BuildContext context,
   List<String> models,
   Wire row,
-  String agent,
-) {
+  String agent, {
+  bool complete = true,
+}) {
   String filter = '';
   final searchable = models.length > 6;
   return showModalBottomSheet<String>(
@@ -2868,6 +3121,13 @@ Future<String?> _selectSavedModel(
                             style: theme.textTheme.titleMedium,
                           ),
                         ),
+                      ),
+                    if (!complete && bounds.maxHeight > 126)
+                      Text(
+                        '仅获取部分模型，可在渠道中手动添加',
+                        style: theme.textTheme.bodySmall,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     if (searchable)
                       SizedBox(

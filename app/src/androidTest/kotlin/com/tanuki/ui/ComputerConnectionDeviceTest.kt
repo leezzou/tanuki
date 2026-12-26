@@ -23,11 +23,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.tanuki.relay.ComputerCode
+import com.tanuki.relay.ComputerEntry
 import com.tanuki.relay.ComputerEntryCard
+import com.tanuki.relay.encoded
 import com.tanuki.relay.ComputerScanSession
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -76,7 +79,8 @@ class ComputerConnectionDeviceTest {
     )
 
     private class Choices {
-        val scanner = ComputerScanSession()
+        var scanner by mutableStateOf(ComputerScanSession())
+        var desktopReviews = 0
         var enabled by mutableStateOf(true)
         var address by mutableStateOf<String?>(null)
         var launches = 0
@@ -120,15 +124,19 @@ class ComputerConnectionDeviceTest {
                             scanner = fixture.scanner,
                             onAddress = { fixture.address = "" }
                         ) { code ->
-                            check(code is ComputerCode.DirectSsh)
-                            fixture.address = code.link
+                            when (code) {
+                                is ComputerCode.DirectSsh -> fixture.address = code.link
+                                is ComputerCode.Desktop -> code.link.use { fixture.desktopReviews++ }
+                                else -> error("未预期的配对类型")
+                            }
                         }
                     }
                     fixture.address?.let { address ->
                         ComputerDialog(address, RemoteHostUiState().render(), callbacks,
                             onClose = { fixture.address = null },
                             onConnected = { error("不应自动连接") },
-                            onScan = { fixture.address = null; fixture.scanner.open() })
+                            onScan = { fixture.address = null; fixture.scanner.open() },
+                            onPaste = { fixture.address = null; fixture.scanner.open(ComputerEntry.PASTE) })
                     }
                 }
             }
@@ -280,6 +288,125 @@ class ComputerConnectionDeviceTest {
         } finally { releases.forEach { it.complete(Unit) } }
     }
 
+    @Test fun pasteOnFirstPagePrefillsSshOnlyAfterRecognitionWithoutCameraOrLogin() {
+        val fixture = choices()
+        choose("粘贴连接信息")
+        val field = compose.onNodeWithText("SSH 地址或电脑配对链接")
+        field.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        compose.onNodeWithText("打开相机扫码").assertDoesNotExist()
+        compose.onNodeWithText("识别链接").assertIsNotEnabled()
+        field.performTextReplacement("ssh -p 2200 fixture@example.invalid")
+        compose.runOnIdle { assertNull(fixture.address) }
+        choose("识别链接")
+        compose.runOnIdle {
+            assertEquals("fixture@example.invalid:2200", fixture.address)
+            assertNull(fixture.scanner.request)
+            assertEquals(0, fixture.launches)
+        }
+        compose.onNodeWithText("电脑登录密码").assertExists()
+    }
+
+    @Test fun pairingMisplacedInAddressClearsOldTargetAndNeverTransfersOldPassword() {
+        val fixture = choices()
+        val key = ByteArray(32) { it.toByte() }.encoded()
+        val secret = ByteArray(16) { (it + 12).toByte() }.encoded()
+        val link = "dshgo://pair?v=1&n=Lab&k=$key&s=$secret&a=192.168.1.9%3A8245"
+        choose("输入电脑地址")
+        val target = compose.onNodeWithText("电脑地址")
+        target.performTextReplacement("test@example.invalid")
+        val password = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+        password.performScrollTo().performTextReplacement("fixture-only")
+        target.performScrollTo().performTextReplacement(link)
+        for (field in listOf(target, password)) {
+            assertTrue(field.fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        }
+        compose.onNodeWithText(secret, substring = true).assertDoesNotExist()
+        compose.onNodeWithText("检查连接").assertIsNotEnabled()
+        choose("去粘贴连接信息")
+        compose.onNodeWithText("识别链接").assertIsNotEnabled()
+        compose.onNodeWithText("SSH 地址或电脑配对链接").performTextReplacement(link)
+        compose.runOnIdle { assertEquals(0, fixture.desktopReviews) }
+        choose("识别链接")
+        compose.runOnIdle {
+            assertEquals(1, fixture.desktopReviews)
+            assertEquals(0, fixture.launches)
+            assertNull(fixture.scanner.request)
+            assertNull(fixture.address)
+        }
+    }
+
+    @Test fun wrongUserKeepsComputerButDiscardsLoginAndNeverConnects() {
+        val observed = ConcurrentLinkedQueue<RemoteHostConfig>()
+        val form = checkForm(ComputerHandshake { target, _ -> observed.add(target) })
+        val address = compose.onNodeWithText("电脑地址")
+        val user = compose.onNodeWithText("电脑用户名")
+        val password = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password) and hasSetTextAction())
+        address.performTextReplacement("fixture.invalid:2200")
+        for (input in listOf("名字", "test name", "domain\\name", "u".repeat(65))) {
+            user.performScrollTo().performTextReplacement("fixture")
+            password.performScrollTo().performTextReplacement("fixture-only")
+            user.performScrollTo().performTextReplacement(input)
+            compose.onNodeWithText("请填电脑的短用户名", substring = true).performScrollTo().assertIsDisplayed()
+            assertEquals("fixture.invalid:2200", address.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+            for (field in listOf(user, password)) {
+                assertTrue(field.fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+            }
+            assertTrue(observed.isEmpty() && form.submitted.isEmpty())
+        }
+        user.performScrollTo().performTextReplacement("short-name")
+        compose.onNodeWithText("请填电脑的短用户名", substring = true).assertDoesNotExist()
+        user.performTextReplacement("dshgo://pair?v=1&secret=fixture-only")
+        for (field in listOf(address,user,password)) {
+            assertTrue(field.fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+        }
+        compose.onNodeWithText("fixture-only", substring = true).assertDoesNotExist()
+        assertTrue(observed.isEmpty() && form.submitted.isEmpty())
+    }
+
+    @Test fun rejectedPasteCancelAndSwitchInvalidateOldRequestsAndEraseDraft() {
+        val fixture = choices()
+        choose("粘贴连接信息")
+        fun input() = compose.onNodeWithText("SSH 地址或电脑配对链接")
+        for (text in listOf("https://site.invalid/login?token=fixture-only", "ssh user@host && date")) {
+            input().performTextReplacement(text)
+            choose("识别链接")
+            compose.onNodeWithText("识别链接").assertIsNotEnabled()
+            assertTrue(input().fetchSemanticsNode().config[SemanticsProperties.EditableText].isEmpty())
+            compose.onNodeWithText("fixture-only", substring = true).assertDoesNotExist()
+        }
+        input().performTextReplacement("fixture@earlier.example")
+        choose("改用扫码")
+        choose("二维码在哪？")
+        choose("返回扫码")
+        choose("粘贴配对链接")
+        compose.onNodeWithText("识别链接").assertIsNotEnabled()
+        input().performTextReplacement("fixture@old.example")
+        val stale = checkNotNull(compose.onNodeWithText("识别链接")
+            .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        choose("取消")
+        choose("粘贴连接信息")
+        compose.onNodeWithText("识别链接").assertIsNotEnabled()
+        input().performTextReplacement("fixture@new.example")
+        compose.runOnIdle { stale.invoke() }
+        compose.runOnIdle {
+            assertNull(fixture.address)
+            assertNotNull(fixture.scanner.request)
+            fixture.scanner = ComputerScanSession()
+        }
+        compose.waitForIdle()
+        input().assertDoesNotExist()
+        choose("粘贴连接信息")
+        compose.onNodeWithText("识别链接").assertIsNotEnabled()
+        compose.runOnIdle { fixture.enabled = false }
+        compose.waitForIdle()
+        input().assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(0, fixture.launches)
+            assertNull(fixture.address)
+            assertNull(fixture.scanner.request)
+        }
+    }
+
     @Test fun preparationShowsOnePlatformAndEntersAddressWithoutScanning() {
         val fixture = choices()
         choose("电脑怎么准备？")
@@ -292,8 +419,10 @@ class ComputerConnectionDeviceTest {
         compose.onNodeWithText("远程登录", substring = true).assertDoesNotExist()
         compose.onNodeWithText("ipconfig", substring = true).assertExists()
         compose.onNodeWithText("WSL", substring = true).assertExists()
+        compose.onNodeWithText("OpenSSH SSH Server", substring = true).assertExists()
         choose("Linux")
         compose.onNodeWithText("hostname -I", substring = true).assertExists()
+        compose.onNodeWithText("openssh-server", substring = true).assertExists()
         compose.onNodeWithText("ipconfig", substring = true).assertDoesNotExist()
         choose("去填写地址")
         compose.onNodeWithText("电脑地址").assertExists()
@@ -342,6 +471,8 @@ class ComputerConnectionDeviceTest {
         choose("DSH Go 电脑版")
         compose.onNodeWithText("node douya-ssh.mjs").assertDoesNotExist()
         compose.onNodeWithText("设备 → 连接手机", substring = true).assertExists()
+        compose.onNodeWithText("核对电脑名称和局域网地址", substring = true).assertExists()
+        compose.onNodeWithText("指纹", substring = true).assertDoesNotExist()
         choose("返回扫码")
         compose.runOnIdle { assertSame(visit, fixture.scanner.request) }
         choose("粘贴配对链接")
@@ -679,6 +810,15 @@ class ComputerConnectionDeviceTest {
             compose.onNode(hasText("取消") and hasAnyAncestor(hasScrollAction())).performScrollTo().performClick()
             waitFor { !it.busy && it.pendingFingerprint == null && it.attemptConfig == null }
             assertEquals(0, returns.get())
+            // 原样返回即可单独检查，不能把上次登录草稿交给检查或自动信任主机。
+            compose.onNodeWithText("检查连接").assertIsEnabled()
+            compose.onNodeWithText("已取消连接").performScrollTo().assertIsDisplayed()
+            click("检查连接")
+            waitForCheck(ComputerCheckResult.RESPONDED)
+            compose.onNodeWithText("已取消连接").assertDoesNotExist()
+            assertNull(controller.ui.value.attemptConfig)
+            assertNull(storage.load())
+            assertNull(storage.knownFingerprint("127.0.0.1", port))
             password("isolated-test-only")
             click("连接")
             pending()

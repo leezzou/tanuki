@@ -228,7 +228,9 @@ internal class LocalTerminal(
     @Synchronized fun attach(): TerminalFeed {
         operation++
         current?.cancel()
-        val feed = Channel<Map<String,Any?>>(32)
+        // 本机只在等待显示回执的一批之后预读一批。长日志把队列塞满时，
+        // 让 PTY 生产者尽早减速，输入和窗口控制仍走独立通道。SSH 保留原网络缓冲。
+        val feed = Channel<Map<String,Any?>>(if (ssh == null) 2 else 32)
         latest = feed
         check(feed.trySend(mapOf("type" to "snapshot", "info" to info(), "screen" to screen.snapshot(),
             "writable" to (running && !outputEnded))).isSuccess)

@@ -42,6 +42,47 @@ class CliSessionTest {
         override fun close() { writer.close(); input.close() }
     }
 
+    @Test fun 仅本机受管桥能证明本轮只有文字且不透传私有字段() = runBlocking {
+        withTimeout(5_000) {
+            for (managed in listOf(true, false)) {
+                val h = if (managed) Harness(false, AgentProgram.CLAUDE) { JSONObject().put("provider", "openai") } else Harness(true)
+                val worker = launch(Dispatchers.IO) {
+                    h.cli.run(if (managed) JSONObject().put("managed", true) else JSONObject())
+                }
+                try {
+                    assertEquals(managed, h.client.receive().optBoolean("verifyPlainHistory"))
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    for (kind in listOf("text", "tool", "unknown", "synthetic-private", null)) {
+                        h.cli.prompt("普通提问")
+                        h.client.receive()
+                        if (managed) {
+                            h.send("""{"type":"channel","pendingModel":true,"request":"00000000-0000-0000-0000-000000000000"}""")
+                            h.client.receive()
+                            h.send("""{"type":"modelStarted"}""")
+                            assertEquals("authorized", h.events.receive()["type"])
+                        }
+                        h.send(JSONObject().put("type", "done").put("historyKind", kind).toString())
+                        val event = h.events.receive()
+                        assertEquals("done", event["type"])
+                        assertEquals(if (managed) kind?.takeIf { it == "text" || it == "tool" } ?: "unknown" else null,
+                            event["historyKind"])
+                        assertFalse("synthetic-private" in event.toString())
+                    }
+                    if (managed) {
+                        h.cli.prompt("旧桥回合")
+                        h.client.receive()
+                        h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                        h.client.receive()
+                        assertEquals("authorized", h.events.receive()["type"])
+                        h.send("""{"type":"done","historyKind":"text"}""")
+                        assertEquals("unknown", h.events.receive()["historyKind"])
+                    }
+                } finally { worker.cancelAndJoin(); h.cli.close() }
+            }
+        }
+    }
+
     @Test fun localCustomScriptMayAnswerWithoutUsingTheSelectedModel(): Unit = runBlocking {
         withTimeout(5000) {
             for (copy in listOf(true,false)) {

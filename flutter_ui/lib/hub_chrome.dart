@@ -139,10 +139,15 @@ Future<void> _prepareTool(
 ) async {
   final voice = tool == 'voice';
   final name = _toolTitle(tool);
-  (String, bool, bool) host() =>
-      (chat.text('host'), chat.has('remote'), chat.has('sshOnly'));
+  final computerTerminal = tool == 'terminal' && _hasComputerDshTerminal(chat);
+  final transfer = computerTerminal && chat.has('cli')
+      ? ComputerTerminalSwitch(chat.id, chat.text('agentScope'))
+      : null;
+  Record host() => (chat.text('host'), _accountHost(chat));
   (String, bool) session() => (chat.id, chat.has('cli'));
   final origin = host();
+  bool currentHost() =>
+      origin == host() && (!computerTerminal || _hasComputerDshTerminal(chat));
   var target = session();
   var starting = false;
   bool canStart() =>
@@ -166,6 +171,7 @@ Future<void> _prepareTool(
               chat.has('online') && !chat.has('sshOnly') && !chat.has('cli'));
   final action = await showModalBottomSheet<String>(
     context: context,
+    routeSettings: transfer == null ? null : RouteSettings(arguments: transfer),
     showDragHandle: true,
     isScrollControlled: true,
     useSafeArea: true,
@@ -174,7 +180,7 @@ Future<void> _prepareTool(
       builder: (context, refresh) => ListenableBuilder(
         listenable: chat,
         builder: (context, _) {
-          if (host() != origin) {
+          if (!currentHost()) {
             return ListTile(
               title: const Text('主机已切换，请重新打开'),
               onTap: () => Navigator.pop(ctx),
@@ -187,11 +193,41 @@ Future<void> _prepareTool(
           final busy = chat.has('busy') || starting;
           final available = ready();
           final selected = session();
+          bool current() =>
+              ctx.mounted &&
+              ModalRoute.of(ctx)?.isCurrent == true &&
+              currentHost() &&
+              selected == session();
           void choose(String value) {
-            if (selected != session() || origin != host() || !ctx.mounted)
-              return;
+            if (!current()) return;
             target = selected;
             Navigator.pop(ctx, value);
+          }
+
+          // 切换助手的回执不带 DSH 会话编号。留在本页等宿主回传会话，
+          // 用户核对电脑与对话后再打开终端，迟到的切换或新建回执本身不触发连接。
+          Future<void> prepareComputer() async {
+            if (!computerTerminal ||
+                !current() ||
+                starting ||
+                transfer?.requested == true ||
+                chat.has('creating') ||
+                (!selected.$2 && selected.$1.isNotEmpty))
+              return;
+            refresh(() => starting = true);
+            try {
+              if (selected.$2) {
+                if (transfer == null) return;
+                transfer.requested = true;
+                if (!await chat.tryAction('agent', {'program': 'DSH'})) {
+                  transfer.requested = false;
+                }
+              } else {
+                await chat.action('create');
+              }
+            } finally {
+              if (context.mounted) refresh(() => starting = false);
+            }
           }
 
           Future<void> start() async {
@@ -235,21 +271,31 @@ Future<void> _prepareTool(
                       Icons.arrow_forward_rounded,
                       tool == 'team' ? '进入团队' : '打开$name',
                       () => choose('open'),
-                      detail: _hostLabel(chat),
+                      detail: computerTerminal && chat.text('title').isNotEmpty
+                          ? '${_hostLabel(chat)} · ${chat.text('title')}'
+                          : _hostLabel(chat),
                     )
                   else if (online)
                     if (chat.has('cli'))
                       _HubRow(
                         Icons.eco_outlined,
                         '切换到 DSH',
-                        () => choose('dsh'),
+                        computerTerminal
+                            ? (starting || transfer?.requested == true
+                                  ? null
+                                  : prepareComputer)
+                            : () => choose('dsh'),
                         detail: '保留 ${chat.text('agent')} 对话',
                       )
                     else
                       _HubRow(
                         Icons.add_comment_outlined,
                         '新建 DSH 对话',
-                        () => choose('create'),
+                        computerTerminal
+                            ? (starting || chat.has('creating')
+                                  ? null
+                                  : prepareComputer)
+                            : () => choose('create'),
                         detail: _hostLabel(chat),
                       )
                   else if (!remote)
@@ -286,7 +332,7 @@ Future<void> _prepareTool(
   );
   if (!context.mounted ||
       action == null ||
-      origin != host() ||
+      !currentHost() ||
       target != session())
     return;
   switch (action) {
@@ -327,6 +373,25 @@ bool _hasSshTerminal(ChatModel chat) =>
     chat.has('sshOnly') &&
     !chat.has('relayOnly') &&
     chat.text('agentScope').isNotEmpty;
+
+// 远程 DSH 的终端由电脑上的 DSH 会话提供。只有纯 SSH 才能使用独立的 SSH 终端。
+bool _hasComputerDshTerminal(ChatModel chat) =>
+    chat.has('remote') &&
+    !chat.has('sshOnly') &&
+    !chat.has('relayOnly') &&
+    chat.has('online') &&
+    !chat.has('serviceStopping') &&
+    chat.text('agentScope').isNotEmpty;
+
+void _openComputerTerminal(BuildContext context, ChatModel chat) {
+  if (_hasSshTerminal(chat)) return _computerTerminal(context, chat);
+  if (!_hasComputerDshTerminal(chat)) return;
+  if (chat.has('cli') || chat.id.isEmpty) {
+    _prepareTool(context, chat, 'terminal');
+  } else {
+    _openTool(context, chat, 'terminal');
+  }
+}
 
 void _computerTerminal(BuildContext context, ChatModel chat) {
   if (!_hasSshTerminal(chat)) {
@@ -385,6 +450,26 @@ void _openTool(BuildContext context, ChatModel chat, String tool) {
   void select(String id) {
     chat.navigator.currentState?.popUntil((r) => r.isFirst);
     chat.action('select', {'target': id});
+  }
+
+  if (tool == 'terminal' && _computerSession(chat)) {
+    if (!_hasComputerDshTerminal(chat) || chat.has('cli') || chat.id.isEmpty)
+      return;
+    final origin = _pickerOrigin(chat);
+    final session = chat.id;
+    _pushHub(
+      context,
+      ListenableBuilder(
+        listenable: chat,
+        builder: (context, _) {
+          if (origin != _pickerOrigin(chat) || !_hasComputerDshTerminal(chat)) {
+            return _accountDisconnected();
+          }
+          return TerminalPage(sessionId: session, onSession: select);
+        },
+      ),
+    );
+    return;
   }
 
   _pushHub(context, switch (tool) {

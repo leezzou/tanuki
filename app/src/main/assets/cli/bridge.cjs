@@ -197,6 +197,7 @@ function init(frame) {
   const profileRevision = frame.profileRevision ?? '';
   check(typeof profileRevision === 'string' && profileRevision.length <= 256 && !/[\x00-\x1f\x7f]/.test(profileRevision));
   const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision,managed,copy,
+    verifyPlainHistory:managed && program!=='CUSTOM' && frame.verifyPlainHistory===true,
     waitForModelStart:managed && (program==='CODEX' || frame.waitForModelStart===true)};
   if (!managed) environment(result);
   config = result;
@@ -473,14 +474,93 @@ function invocation(text) {
   return {args,input:text+'\n',id};
 }
 
+// 官方 CLI 自带的命令、搜索等不一定生成手机工具卡片。只记录回合类别，不回传内部事件或命令内容。
+// 未识别事件不影响原本的执行、展示和续聊，但不能为跨模型回放提供证明。
+function inspectHistory(turn,e) {
+  const type=e.type;
+  const unknown=()=>{turn.unknownHistory=true;};
+  const tool=()=>{turn.toolHistory=true;};
+  const end=()=>{turn.historyComplete=true;};
+  function part(p) {
+    if (['tool_use','tool_result','toolCall','toolResult','toolRequest','toolResponse','input_json_delta'].includes(p?.type)) return tool();
+    if (p?.type!=='text' || typeof p.text!=='string') unknown();
+  }
+  function blocks(items) {
+    if (!Array.isArray(items)) return unknown();
+    for(const p of items) part(p);
+  }
+  if (['tool_use','tool_result','tool_execution_start','tool_execution_end','tool_execution_update'].includes(type)) return tool();
+  switch (program) {
+    case 'CODEX':
+      if (type==='thread.started') return;
+      if (type==='turn.started') { turn.codexStarted=true; return; }
+      // Codex 0.180.0 在外部模型的第一轮前提示缺少内置元数据。仅识别当前模型的这条提示。
+      // 其他告警、额外字段、回合中的错误和未来事件仍不能证明文字历史完整。
+      if (type==='item.completed' && !turn.codexStarted && !turn.modelStarted &&
+          e.item?.type==='error' && e.item.severity==='warning' &&
+          Object.keys(e).every(key=>['type','item'].includes(key)) &&
+          Object.keys(e.item).every(key=>['id','type','message','severity'].includes(key)) &&
+          e.item.message==='Model metadata for `'+config.model+'` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.') return;
+      if (type==='turn.completed') return end();
+      if (['item.started','item.updated','item.completed'].includes(type)) {
+        const k=e.item?.type;
+        if (['command_execution','file_change','mcp_tool_call','web_search','collab_tool_call'].includes(k)) return tool();
+        if (k==='agent_message' && type==='item.completed' && turn.modelStarted && typeof e.item.text==='string') return;
+        if (k==='reasoning' && typeof e.item.text==='string') return;
+      }
+      break;
+    case 'CLAUDE':
+    case 'QWEN': {
+      if (type==='system' && e.subtype==='init') return;
+      if (type==='result' && e.subtype==='success') return end();
+      if (type==='assistant') return blocks(e.message?.content);
+      if (type==='user') return blocks(e.message?.content);
+      const chunk=type==='stream_event'?e.event:e;
+      if (chunk?.type==='content_block_start') return part(chunk.content_block);
+      if (chunk?.type==='content_block_delta' && chunk.delta?.type==='text_delta') return;
+      if (chunk?.type==='message_delta') {
+        if (chunk.delta?.stop_reason==='tool_use') return tool();
+        if (chunk.delta?.stop_reason==='end_turn') return;
+      }
+      if (['message_start','message_stop','content_block_stop'].includes(chunk?.type)) return;
+      break;
+    }
+    case 'GEMINI':
+      if (type==='init' || type==='message' && ['user','assistant'].includes(e.role) && typeof e.content==='string') return;
+      if (type==='result' && e.status==='success') return end();
+      break;
+    case 'OPENCODE':
+      if (type==='step_start' || type==='text' && typeof e.part?.text==='string') return;
+      if (type==='step_finish' && e.part?.reason==='stop') return end();
+      break;
+    case 'ANTIGRAVITY':
+      if (e.event==='init' || e.event==='step_update' && e.step_update?.step_type==='agent_response') return;
+      if (e.event==='result' && !e.result?.error) return end();
+      break;
+    case 'GOOSE':
+      if (type==='message' && e.message?.role==='assistant') return blocks(e.message.content);
+      if (type==='complete') return end();
+      break;
+    case 'PI':
+      if (['session','agent_start','turn_start','message_start','turn_end'].includes(type)) return;
+      if (type==='message_update' && ['start','text_start','text_delta','text_end','done'].includes(e.assistantMessageEvent?.type)) return;
+      if (type==='message_end') return blocks(e.message?.content);
+      if (type==='agent_end') return end();
+      break;
+  }
+  unknown();
+}
+
 // 各厂商的流事件名和文本字段不同。只消费可展示的助手正文，避免把最终快照重复追加。
 function readEvent(turn,event) {
   if (turn.denied || !event || typeof event !== 'object') return;
+  if (config.verifyPlainHistory) inspectHistory(turn,event);
   function remember(id) {
     if (validSession(id) && !secrets(turn).some(value=>id.includes(value))) turn.id = id;
   }
   function append(value) {
     if (typeof value !== 'string' || !value) return;
+    if (config.verifyPlainHistory && !turn.modelStarted) turn.unknownHistory=true;
     turn.answer += value;
     check(turn.answer.length <= 4 * 1024 * 1024);
     // 留下与密钥前缀重合的尾部，防止一次回显被分散在相邻帧中。
@@ -593,7 +673,10 @@ function consume(turn,chunk,last = false) {
     if (end < 0) end = turn.buffer.length;
     const line = turn.buffer.slice(start,end).trim();
     start = end+1;
-    if (!line.startsWith('{')) continue;
+    if (!line.startsWith('{')) {
+      if (line && config.verifyPlainHistory) turn.unknownHistory=true;
+      continue;
+    }
     readEvent(turn,JSON.parse(line));
   }
   turn.buffer = turn.buffer.slice(start);
@@ -682,7 +765,13 @@ function finish(turn,code) {
     history.push({role:'user',text:turn.text},{role:'assistant',text:answer});
     trimHistory();
   } else history = [];
-  send({type:'done'});
+  const done={type:'done'};
+  if (config.verifyPlainHistory) {
+    const plain=turn.historyComplete && turn.modelRequests===1 && !turn.unknownHistory &&
+      !secrets(turn).some(secret=>turn.answer.includes(secret));
+    done.historyKind=turn.toolHistory || turn.toolCompleted?'tool':plain?'text':'unknown';
+  }
+  send(done);
 }
 
 // 部分 SDK 会将非标准鉴权头跟随 307 转给其他服务。只允许本轮 CLI 请求固定推理路径，
@@ -793,6 +882,7 @@ function prompt(text,approve,tools,reasoningEffort) {
         claudeTools:program==='CLAUDE'?(turn.device?.names??[]):undefined,
         onReasoningUnavailable:reason=>{turn.reasoningError=reason;},
         onModelStart:()=>{
+          if (config.verifyPlainHistory) turn.modelRequests=(turn.modelRequests??0)+1;
           turn.modelStarted=true;
           if (!turn.pendingModel) return;
           turn.pendingModel=false;

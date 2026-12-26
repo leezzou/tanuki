@@ -256,12 +256,18 @@ class _AgentBindings extends StatelessWidget {
         });
         if (!currentHost()) return;
         chat.message('');
-        final models = (result as List).cast<String>();
-        if (models.isEmpty) {
-          chat.message('此渠道没有返回模型');
+        final catalog = _readCatalog(result);
+        if (catalog.models.isEmpty) {
+          chat.message(catalog.complete ? '此渠道没有返回模型' : '未获取完整列表，请到渠道中手动添加模型');
           return;
         }
-        model = await _selectSavedModel(context, models, channel, name);
+        model = await _selectSavedModel(
+          context,
+          catalog.models,
+          channel,
+          name,
+          complete: catalog.complete,
+        );
         if (model == null || !currentHost()) return;
       } on PlatformException catch (e) {
         chat.message(e.message ?? '读取模型失败');

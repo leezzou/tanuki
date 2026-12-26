@@ -11,6 +11,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
 
     private val prefix = "threads_" + MessageDigest.getInstance("SHA-256").digest(identity.toByteArray())
         .joinToString("") { "%02x".format(it) } + "_"
+    private val local = identity == "phone"
 
     fun load(): List<AgentThread> = names(prefix).take(40).mapNotNull { file ->
         runCatching {
@@ -21,6 +22,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
                 lastUsed = obj.optLong("lastUsed")
                 activeModel = obj.optString("model")
                 restoreHistory(this, obj)
+                if (local) restorePlainHistory(this, obj)
             }
         }.getOrNull()
     }
@@ -39,14 +41,24 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
         val model = thread.activeModel
         val pinned = thread.models.pinned
         val modelPending = thread.models.blocked
+        val access = if (local) thread.models.archiveAccess() else null
+        val firstUse = thread.models.firstUse.takeIf { local }
+        val characters = thread.models.archiveLength
+        val issue = thread.models.archiveIssue
         return {
             val rows = transcript(history, 262144, archive = true)
             val value = JSONObject().put("scope", prefix).put("id", id).put("title", name)
                 .put("program", program).put("draft", draft).put("sessionId", session).put("lastUsed", lastUsed)
-                .put("route", route).put("model", model).put("history", rows).put("deliveryVersion", 1)
+                .put("route", route).put("model", model).put("history", rows).put("deliveryVersion", 2)
             if (customIdentity != null) value.put("customIdentity", customIdentity)
             if (pinned != null) value.put("modelPin", CliModelSwitch.encode(pinned))
             if (modelPending) value.put("modelPending", true)
+            if (firstUse != null) value.put("carryEditRevision", firstUse.editRevision)
+            // 清单和原记录一并写入已有的加密文件。只接受未丢弃任何行、字段或字符的快照。
+            if (access != null && customIdentity == null && plainSize(history, rows) == characters) {
+                value.put("plainHistory", JSONObject().put("rows", history.size).put("characters", characters).put("program", program)
+                    .put("id", access.id).put("revision", access.revision).put("editRevision", access.editRevision))
+            } else value.put("carryIssue", issue.name)
             vault.put(prefix + id, value.toString())
             names(prefix).drop(40).forEach(vault::remove)
         }
@@ -55,6 +67,47 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
 
     companion object {
         const val HISTORY_LIMIT = 250
+
+        // 写入前检查原始记录，读取后再检查还原结果。工具、半轮、角色错位、历史裁剪均不能通过。
+        private fun plainSize(history: List<Frame>, rows: JSONArray): Int? {
+            if (history.size !in 2..HISTORY_LIMIT || history.size % 2 != 0 || rows.length() != history.size) return null
+            var size = 0
+            val encoder = Charsets.UTF_8.newEncoder()
+            for ((index, message) in history.withIndex()) {
+                val row = rows.optJSONObject(index) ?: return null
+                val text = message["text"] as? String ?: return null
+                val time = message["time"] as? Long ?: return null
+                val stored = row.opt("time")
+                val user = index % 2 == 0
+                if (message["seq"] != index + 1 || message.size != (if (user) 4 else 3) ||
+                    message["user"] != (if (user) true else null) || time <= 0 ||
+                    text.isBlank() || text.length > CliModelSwitch.MAX_TEXT - size || !encoder.canEncode(text) ||
+                    row.length() != 4 || row.opt("user") != user || row.opt("text") != text ||
+                    row.opt("role") != (if (user) "user" else "assistant") ||
+                    stored != time && (stored !is Int || stored.toLong() != time)) return null
+                size += text.length
+            }
+            return size
+        }
+
+        private fun restorePlainHistory(thread: AgentThread, obj: JSONObject) {
+            if (obj.opt("deliveryVersion") != 2 || obj.has("carryIssue") || obj.has("modelPending") ||
+                obj.has("customIdentity") || thread.program == AgentProgram.CUSTOM ||
+                obj.opt("id") != thread.id || obj.opt("program") != thread.program.name) return
+            val marker = obj.optJSONObject("plainHistory") ?: return
+            val pick = thread.models.pinned?.pick ?: return
+            val edit = marker.opt("editRevision") as? String ?: return
+            val known = CliHistoryAccess(pick.id, pick.revision, edit, thread.program)
+            if (marker.length() != 6 || marker.opt("program") != thread.program.name ||
+                edit.isBlank() || marker.opt("id") != pick.id ||
+                marker.opt("revision") != pick.revision || obj.opt("model") != pick.model ||
+                obj.opt("route") != thread.route || obj.opt("sessionId") != thread.continuation ||
+                !known.matchesRoute(thread.route, thread.continuation, pick, thread.models.firstUse) ||
+                marker.opt("rows") != thread.history.size) return
+            val size = plainSize(thread.history, obj.getJSONArray("history")) ?: return
+            if (marker.opt("characters") != size) return
+            thread.models.restorePlain(known, size)
+        }
 
         // 仅保存宿主定义的固定中文动作。原始工具名、参数、输出和调用标识都不进入步骤摘要。
         private val safeActions = setOf(

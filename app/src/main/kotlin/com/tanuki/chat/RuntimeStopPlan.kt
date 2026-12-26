@@ -83,6 +83,10 @@ internal class StopConfirmations(
         return ++generation.value
     }
 
+    // 前台状态只在主线程取样。失焦、重建或其他操作会作废当次请求，IO 线程不再访问 Activity。
+    fun activeRequest(epoch: Long?, resumed: Boolean): () -> Boolean =
+        { resumed && epoch != null && generation.value == epoch }
+
     fun discard(ticket: String) {
         if (pending?.ticket == ticket) invalidate()
     }
@@ -183,7 +187,8 @@ internal class RuntimeStopPlan(
             return@withContext confirm(ticket)
         }
         val epoch = if (action == "sample") null else confirmations.invalidate()
-        val result = runtime.control.handle(action, args["value"] as? String, args["enabled"] as? Boolean)
+        val result = runtime.control.handle(action, args["value"] as? String, args["enabled"] as? Boolean,
+            confirmations.activeRequest(epoch, foreground()))
         if (action != "stop" || epoch == null || result["error"] == null || result["occupied"] != true ||
             result["blocker"] !in setOf("TERMINAL", "CLIENTS") || runtime.mutation.isLocked || !ready())
             return@withContext result

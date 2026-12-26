@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261226-0434-channel-feedback.md",
-  "recordSha256": "5dd8d434fcd39788840fbfeb0ab7c45f394187edcad4ae209de4a70f36f18e3f",
-  "sourceFingerprint": "7ab629cc503b2a3f4470c983e0106c7151b1ef234d83a9240b8ed303182e5d11",
-  "evidenceFingerprint": "bfe74cf0381de7d924f1e4885117ed7897e6df37fc6c545de2364d2c5b71bfba",
-  "fileCount": 1452
+  "record": "docs/handoffs/20261226-0606-computer-console.md",
+  "recordSha256": "60765d23b70afc504dda5ee26c4015264951f6b49f8a1859c9f46ca0ccb3ca96",
+  "sourceFingerprint": "a86880419efe60e4cfc0e9cb6588455fd73b1f6d009476c82c8f1eadf7b26f4a",
+  "evidenceFingerprint": "ad1deabd81b3d838968bdabc32f29e573cc836711faf33f27275be03ff474a4e",
+  "fileCount": 1466
 }

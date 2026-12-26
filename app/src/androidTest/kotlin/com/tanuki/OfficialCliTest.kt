@@ -132,6 +132,8 @@ class OfficialCliTest {
     @Test fun localGatewayTurn(): Unit = runBlocking(Dispatchers.IO) {
         isolated()
         assumeTrue(args.containsKey("gatewayAgent"))
+        // 为逐项指定装载器，夹具直接打开启动器。先和生产 localPipe 一样等待冷启动恢复释放环境锁。
+        check(withTimeout(60_000) { runtime.awaitInitialized() } && runtime.components.baseReady())
         val agent = AgentProgram.valueOf(requireNotNull(args.getString("gatewayAgent")))
         // 仅在隔离测试显式要求时记录累计耗时，不收集网关地址、请求、响应或命令行。
         val started = android.os.SystemClock.elapsedRealtime()

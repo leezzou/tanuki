@@ -61,7 +61,7 @@ class ProjectMappingDeviceTest {
                     val call = request.copy(kind = kind)
                     when {
                         unset || kind == CommandKind.CLIENT || kind == CommandKind.MAINTENANCE ||
-                            kind == CommandKind.INVENTORY || kind == CommandKind.PROBE ->
+                            kind == CommandKind.INVENTORY || kind == CommandKind.ONLINE_INVENTORY || kind == CommandKind.PROBE ->
                             assertTrue("$id / $kind", owner.bindings(call, view).isEmpty())
                         stale -> {
                             val failure = assertThrows(LaunchSelectionRequired::class.java) { owner.bindings(call, view) }

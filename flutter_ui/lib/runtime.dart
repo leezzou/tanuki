@@ -133,23 +133,27 @@ class _RuntimePanelState extends State<_RuntimePanel>
     return Wire.from(answer as Map);
   }
 
+  bool selectionChanged(Wire row) => const [
+    'rootStatus',
+    'active',
+    'requested',
+  ].any((key) => row.containsKey(key) && row[key] != state[key]);
+
   Future<void> sample() async {
     final version = epoch;
     sampling = true;
     try {
       final result = await query('sample');
       if (mounted && epoch == version && result['error'] == null) {
-        if ((result.containsKey('rootStatus') &&
-                result['rootStatus'] != state['rootStatus']) ||
-            (result.containsKey('active') &&
-                result['active'] != state['active'])) {
+        if (selectionChanged(result)) {
           await run('read');
           return;
         }
         setState(() {
           state.addAll(result);
           if (plan != null &&
-              (result['occupied'] != true ||
+              (result['stopped'] == true ||
+                  result['occupied'] != true ||
                   result['blocker'] != blocker ||
                   (result['terminals'] is int &&
                       result['terminals'] != plan!.terminals)))
@@ -191,11 +195,33 @@ class _RuntimePanelState extends State<_RuntimePanel>
         throw StateError('未收到完整的停止结果');
       }
       final error = result['error'] as String?;
+      Wire? refreshed;
+      if (error != null &&
+          result['occupied'] != true &&
+          selectionChanged(result)) {
+        // 操作中授权可能已失效。仅读取当前选择，不重试操作、不重新申请授权。
+        try {
+          final latest = await query('read');
+          if (latest['error'] == null &&
+              latest['ready'] is bool &&
+              latest['stopped'] is bool)
+            refreshed = latest;
+        } catch (_) {
+          // 保留原操作的结果，下次采样再核对运行方式。
+        }
+        if (!mounted || epoch != version) return;
+      }
       setState(() {
         if (error == null) {
           state = result;
         } else {
           issue = error;
+          final latest = refreshed;
+          if (latest != null) {
+            state = latest;
+          } else if (result['stopped'] is bool) {
+            state['stopped'] = result['stopped'];
+          }
           if (command == 'mount' && result['mappedExists'] is bool) {
             state['mapped'] = result['mapped'];
             state['mappedExists'] = result['mappedExists'];

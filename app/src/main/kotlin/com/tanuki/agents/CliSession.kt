@@ -139,7 +139,7 @@ internal class CliSession(
         val requiresModelStart = !remote && authorize != null && program == AgentProgram.CODEX
         // 自定义程序可以只处理本机输入。输出不代表发生过推理，访问网关仍逐次向宿主请求授权。
         val waitForModelStart = !remote && program != AgentProgram.CUSTOM && authorize != null && config.optBoolean("managed")
-        if (waitForModelStart) config.put("waitForModelStart",true)
+        if (waitForModelStart) config.put("waitForModelStart",true).put("verifyPlainHistory",true)
         canChooseEffort = requiresModelStart &&
             config.optString("model") in setOf("deepseek-flash", "deepseek-v4-pro")
         if (agy) {
@@ -162,6 +162,7 @@ internal class CliSession(
             val stream = pipe.input.buffered()
             var authorized = false
             var pendingModel = false
+            var startedModel = false
             var provider = ""
             while (isActive && !closed.get()) {
                 val line = stream.readLineBounded(1024 * 1024)
@@ -215,6 +216,7 @@ internal class CliSession(
                     "modelStarted" -> {
                         check(pendingModel && !authorized && (requiresModelStart || waitForModelStart))
                         pendingModel = false
+                        startedModel = true
                         authorized = true
                         emit(mapOf("type" to "authorized"))
                     }
@@ -239,8 +241,16 @@ internal class CliSession(
                         val incomplete = if (kind == "error" && !remote && authorize != null && (authorized || invalidHistory) &&
                             frame.optString("reason") == "modelIncomplete")
                             incompleteModel(frame.optString("cause"),provider,navigated) else null
+                        // 只接受本机受管桥的固定回执。远端、脚本和旧桥均不能证明工具历史为空。
+                        val historyKind = if (waitForModelStart && kind == "done" && authorized && !pendingModel &&
+                            !frame.has("reason")) when (frame.opt("historyKind")) {
+                            "text" -> if (startedModel) "text" else "unknown"
+                            "tool" -> "tool"
+                            else -> "unknown"
+                        } else null
                         authorized = false
                         pendingModel = false
+                        startedModel = false
                         provider = ""
                         val browserInterrupted = kind == "error" && navigated
                         navigated = false
@@ -269,7 +279,7 @@ internal class CliSession(
                             browserInterrupted -> interruptedPage(program)
                             else -> "${program.title} 的回复未完成，请查看会话详情"
                         }
-                        emit(mapOf("type" to kind, "reason" to when {
+                        val result = mapOf("type" to kind, "reason" to when {
                             oversized -> "requestTooLarge"
                             failure != null -> "modelRequest"
                             incomplete != null -> "modelIncomplete"
@@ -280,7 +290,8 @@ internal class CliSession(
                             !remote && authorize != null && reason == "channel" -> reason
                             reason == "cancelled" -> reason
                             else -> ""
-                        }, "message" to message))
+                        }, "message" to message)
+                        emit(if (historyKind == null) result else result + ("historyKind" to historyKind))
                     }
                     else -> throw Failure("CLI 消息格式无效")
                 }

@@ -41,6 +41,8 @@ import com.tanuki.storage.WorkspaceFileManager
 import com.tanuki.storage.environmentBlocksFileWrites
 import com.tanuki.browser.AgentBrowserController
 import com.tanuki.browser.BrowserIntegration
+import com.tanuki.browser.BrowserLibrary
+import com.tanuki.browser.awaitBrowserAction
 import com.tanuki.ui.AgentBrowserPage
 import com.tanuki.ui.PageDestination
 import com.tanuki.ui.BrowserControlUiState
@@ -100,7 +102,10 @@ class MainActivity : ComponentActivity() {
     private val dshUpdateChecks get() = (application as TanukiApp).dshUpdateChecks
     private val deviceConditions get() = (application as TanukiApp).deviceConditions
     private val dshWindowMode by lazy { com.tanuki.ui.DshWindowMode(window) }
-    private var agentBrowser: AgentBrowserController? = null
+    private var agentBrowser by mutableStateOf<AgentBrowserController?>(null)
+    private lateinit var browserStartup: Job
+    private var pendingBrowserState: Bundle? = null
+    private var pendingBrowserBackground = false
     private var browserBackgroundHost: android.widget.FrameLayout? = null
     private var browserUnavailable by mutableStateOf<String?>(null)
     private var overlayPermissionPrompt by mutableStateOf(false)
@@ -110,8 +115,12 @@ class MainActivity : ComponentActivity() {
     private var activityResumed = false
     private var dshTabVisible = false
     private val overlayPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (android.provider.Settings.canDrawOverlays(this)) (application as TanukiApp).showBrowserOverlay()
-        else {
+        if (android.provider.Settings.canDrawOverlays(this)) lifecycleScope.launch {
+            browserStartup.join()
+            if (!isDestroyed && !isFinishing && agentBrowser != null && android.provider.Settings.canDrawOverlays(this@MainActivity)) {
+                (application as TanukiApp).showBrowserOverlay()
+            }
+        } else {
             agentBrowser?.notify("尚未允许悬浮窗；完整浏览器仍可正常使用")
             android.widget.Toast.makeText(this, "尚未允许悬浮窗；完整浏览器仍可正常使用", android.widget.Toast.LENGTH_LONG).show()
         }
@@ -313,21 +322,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // 系统栏占位始终交给Compose，避免全屏往返后窗口与页面重复避让。
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (savedInstanceState?.getBoolean("pendingBrowserPage") == true) requestBrowserPage()
         consumeBrowserIntent(intent)
         consumeChatIntent(intent)
         if (savedInstanceState == null) consumeUpdateIntent(intent)
         restoreExternalDocument(savedInstanceState)
         consumeExternalDocumentIntent(intent, restored = savedInstanceState != null)
-        runCatching {
-            (application as TanukiApp).acquireBrowser()
-        }.onSuccess { controller ->
-            agentBrowser = controller
-            savedInstanceState?.getBundle("agentBrowser")?.let(controller::restoreState)
-            lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { BrowserIntegration.publish(this@MainActivity, manager.paths, controller.connection) }
-                    .onFailure { withContext(Dispatchers.Main) { browserUnavailable = "Agent 连接准备失败，普通浏览仍可用；请检查同名 Skill 或重新打开应用。" } }
-            }
-        }.onFailure { browserUnavailable = "内置浏览器未能启动。请更新 Android System WebView 和 Chrome，再重新打开豆芽。" }
+        pendingBrowserState = savedInstanceState?.getBundle("agentBrowser")
+        pendingBrowserBackground = savedInstanceState?.getBoolean("pendingBrowserBackground") == true
+        browserStartup = lifecycleScope.launch { prepareBrowser() }
         setContent {
             TanukiTheme {
                 val s by manager.state.collectAsState()
@@ -641,7 +644,8 @@ class MainActivity : ComponentActivity() {
                         setFullscreen = dshWindowMode::setFullscreen,
                         openBrowser = {
                             (application as TanukiApp).hideBrowserOverlay()
-                            (application as TanukiApp).startBrowserBackground()
+                            if (agentBrowser != null) (application as TanukiApp).startBrowserBackground()
+                            else pendingBrowserBackground = true
                         },
                         checkAppUpdates = appUpdates::check,
                         downloadAppUpdate = appUpdates::download,
@@ -708,6 +712,12 @@ class MainActivity : ComponentActivity() {
                             online = endpointReady, sshOnly = sshOnly,
                             installed = components.dshInstalled && agentReady, busy = s.operationActive, agentReady = agentReady,
                             onNavigate = navigate, onBrowser = ::requestBrowserOverlay,
+                            beforeBrowser = {
+                                val current = agents.browserWindow()
+                                browserStartup.awaitBrowserAction({ nativeController.selectionGeneration }) {
+                                    activityResumed && !isFinishing && !isDestroyed && current()
+                                }
+                            },
                             hub = hub,
                             overview = hub.frame(s, onboardingPresentation.open, onboardingPresentation.device.usableStorageBytes,
                                 checkedPreparation(s, components, tools, baseStatus).name) +
@@ -822,8 +832,8 @@ class MainActivity : ComponentActivity() {
                                 Spacer(Modifier.height(16.dp))
                                 Text("浏览器", style = MaterialTheme.typography.titleLarge)
                                 Spacer(Modifier.height(12.dp))
-                                Text(browserUnavailable ?: "浏览器暂不可用")
-                                TextButton(onClick = ::openWebViewUpdater) { Text("更新浏览器内核") }
+                                Text(browserUnavailable ?: "正在准备浏览器…")
+                                if (browserUnavailable != null) TextButton(onClick = ::openWebViewUpdater) { Text("更新浏览器内核") }
                                 if (onOpenSettings != null) TextButton(onClick = onOpenSettings) { Text("设置") }
                             }
                     }
@@ -1060,6 +1070,38 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$provider")))
             }.onFailure { manager.event("无法打开系统 WebView 设置，请从系统应用管理进入") }
     }
+    private suspend fun prepareBrowser() {
+        val app = application as TanukiApp
+        val controller = try {
+            app.acquireBrowser { !isDestroyed && !isFinishing } ?: return
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            browserUnavailable = "内置浏览器未能启动。请更新 Android System WebView 和 Chrome，再重新打开豆芽。"
+            return
+        }
+        // 新 Activity 可能先于读取完成，旧 Activity 也可能在读取中旋转。只接管一次普通页面状态。
+        val saved = pendingBrowserState
+        pendingBrowserState = null
+        if (saved != null && !saved.isEmpty && !controller.state.value.privatePage) {
+            runCatching { controller.restoreState(saved) }.onFailure { controller.notify("无法恢复上次页面") }
+        }
+        browserBackgroundHost?.let(controller::attachBackgroundHost)
+        agentBrowser = controller
+        if (pendingBrowserBackground) {
+            pendingBrowserBackground = false
+            app.startBrowserBackground()
+        }
+        if (controller.library.temporary) browserUnavailable = BrowserLibrary.TEMPORARY_NOTICE + "本次浏览记录和书签仅临时保存。"
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { BrowserIntegration.publish(this@MainActivity, manager.paths, controller.connection) }
+                .onFailure {
+                    withContext(Dispatchers.Main) {
+                        browserUnavailable = listOfNotNull(browserUnavailable, "Agent 连接准备失败，普通浏览仍可用；请检查同名 Skill 或重新打开应用。").joinToString(" ")
+                    }
+                }
+        }
+    }
     private fun requestBrowserOverlay() {
         if (agentBrowser == null) {
             android.widget.Toast.makeText(this, browserUnavailable ?: "浏览器暂不可用，请先检查 WebView", android.widget.Toast.LENGTH_LONG).show()
@@ -1279,7 +1321,11 @@ class MainActivity : ComponentActivity() {
             outState.putString("workspaceImportProject", event.projectName)
             outState.putInt("workspaceImportCount", event.fileCount)
         }
-        agentBrowser?.let { controller -> val state = Bundle(); controller.saveState(state); outState.putBundle("agentBrowser", state) }
+        val browser = agentBrowser
+        val browserState = if (browser != null) Bundle().also(browser::saveState) else pendingBrowserState
+        if (browserState != null && !browserState.isEmpty) outState.putBundle("agentBrowser", browserState)
+        if (pendingPage == PageDestination.BROWSER) outState.putBoolean("pendingBrowserPage", true)
+        if (pendingBrowserBackground) outState.putBoolean("pendingBrowserBackground", true)
         // 关闭查看器后 descriptor 为空，已消费请求仍必须保存，避免恢复时重放旧 Intent。
         ExternalDocumentSaveState(externalDescriptor, externalConsumedRequest).entries().forEach { (key, value) ->
             when (value) {
@@ -1299,6 +1345,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
     override fun onDestroy() {
+        browserStartup.cancel()
         browserBackgroundHost?.let { agentBrowser?.detachBackgroundHost(it) }
         browserBackgroundHost = null
         // The application and foreground browser service own tabs/RPC, not this Activity.

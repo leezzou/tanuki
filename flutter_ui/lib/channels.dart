@@ -70,12 +70,30 @@ String _channelLabel(Wire? row, String id) {
   return name is String && name.trim().isNotEmpty ? name : _modelLabel(id);
 }
 
+// 已保存的可见范围和完整目录沿用列表。部分目录只能供本次选择，不替换原有模型。
+typedef _ModelCatalog = ({List<String> models, bool complete});
+
+_ModelCatalog _readCatalog(Object? response) {
+  if (response is List)
+    return (models: response.cast<String>(), complete: true);
+  if (response is Map &&
+      response['complete'] == false &&
+      response['models'] is List) {
+    return (
+      models: (response['models'] as List).cast<String>(),
+      complete: false,
+    );
+  }
+  throw PlatformException(code: 'catalog', message: '获取模型失败，请重试');
+}
+
 Future<List<String>?> _pickModels(
   BuildContext context, {
   required String title,
   required List<String> catalog,
   required Iterable<String> initial,
   bool allowEmpty = false,
+  bool complete = true,
   Wire? channel,
 }) => showModalBottomSheet<List<String>>(
   context: context,
@@ -83,7 +101,7 @@ Future<List<String>?> _pickModels(
   useSafeArea: true,
   isScrollControlled: true,
   builder: (context) =>
-      _MultiModelList(title, catalog, initial, allowEmpty, channel),
+      _MultiModelList(title, catalog, initial, allowEmpty, channel, complete),
 );
 
 class _MultiModelList extends StatefulWidget {
@@ -93,11 +111,13 @@ class _MultiModelList extends StatefulWidget {
     this.initial,
     this.allowEmpty,
     this.channel,
+    this.complete,
   );
   final String title;
   final List<String> catalog;
   final Iterable<String> initial;
   final bool allowEmpty;
+  final bool complete;
   final Wire? channel;
   @override
   State<_MultiModelList> createState() => _MultiModelListState();
@@ -152,6 +172,8 @@ class _MultiModelListState extends State<_MultiModelList> {
                         ],
                       ),
                     ),
+                  if (!widget.complete && !compact)
+                    Text('仅获取部分模型，可返回手动添加', style: theme.textTheme.bodySmall),
                   if (box.maxHeight > 126)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
@@ -160,10 +182,12 @@ class _MultiModelListState extends State<_MultiModelList> {
                         textInputAction: TextInputAction.search,
                         onChanged: (value) =>
                             setState(() => query = value.trim().toLowerCase()),
-                        decoration: const InputDecoration(
-                          hintText: '搜索模型',
+                        decoration: InputDecoration(
+                          hintText: !widget.complete && compact
+                              ? '搜索已获取的部分模型'
+                              : '搜索模型',
                           isDense: true,
-                          prefixIcon: Icon(Icons.search_rounded),
+                          prefixIcon: const Icon(Icons.search_rounded),
                         ),
                       ),
                     ),
@@ -244,7 +268,11 @@ class _MultiModelListState extends State<_MultiModelList> {
                                   selected.length > 1000
                               ? null
                               : () => Navigator.pop(context, selected.toList()),
-                          child: Text('确定（${selected.length}）'),
+                          child: Text(
+                            selected.length > 1000
+                                ? '最多 1000 个'
+                                : '确定（${selected.length}）',
+                          ),
                         ),
                       ],
                     ),

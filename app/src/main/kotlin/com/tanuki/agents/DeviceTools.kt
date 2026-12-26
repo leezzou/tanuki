@@ -63,8 +63,8 @@ internal object DeviceToolPolicy {
 internal class DeviceToolRegistry(
     private val runtime: RuntimeManager,
     private val prefs: SharedPreferences = runtime.context.getSharedPreferences("douya-device-tools", 0),
-    private val acquireBrowser: () -> AgentBrowserController? = {
-        (runtime.context.applicationContext as TanukiApp).acquireBrowser()
+    private val acquireBrowser: suspend (valid: () -> Boolean) -> AgentBrowserController? = { valid ->
+        (runtime.context.applicationContext as TanukiApp).acquireBrowser(valid)
     },
 ) {
     private val available by lazy {
@@ -120,7 +120,7 @@ internal class DeviceToolRegistry(
                         else -> {
                             if (!available) return@withContext DeviceToolPolicy.error("webview_update_required")
                             val controller = withContext(Dispatchers.Main.immediate) {
-                                if (valid()) acquireBrowser() else null
+                                if (valid()) acquireBrowser(::valid) else null
                             }
                             if (controller == null || controller.state.value.closed || !valid())
                                 DeviceToolPolicy.error("browser_unavailable")
