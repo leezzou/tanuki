@@ -9,7 +9,7 @@ import org.junit.Test
 
 class RuntimeHealthCheckTest {
     private val components = ComponentInventory(true, true, true, ubuntuVersion = "24.04.5")
-    private val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 synthetic", 1)
+    private val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 ${RuntimeManager.UBUNTU_SHA}", 1)
     private fun running() = Snapshot(environment = EnvironmentState.READY, service = ServiceState.RUNNING,
         health = HealthState.HEALTHY, webHealthy = false)
 

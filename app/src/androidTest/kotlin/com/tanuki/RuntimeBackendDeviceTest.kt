@@ -265,6 +265,33 @@ class RuntimeBackendDeviceTest {
         }
     }
 
+    /** 各方式共享受管目录与工具检查，但工作区票据仍按运行方式区分。全程不申请 Root。 */
+    @Test fun registeredWorkspacesShareStorageButNeverLendTheirTickets() = checked {
+        check(!owner.rootAccess.allowed)
+        val before = owner.rootAccess.status
+        val receipt = manager.components.verification.status.value
+        val loaded = (EngineLaunchMode.entries.map { it.name } + listOf(RootLaunch.COMPAT, RootLaunch.CONTAINER))
+            .map(owner::find)
+        val views = loaded.map { it.workspace }
+        assertEquals(loaded.size, views.toSet().size)
+        for (backend in loaded) {
+            assertSame(owner.workspaceFor(backend), backend.workspace)
+            assertSame(manager.paths.workspaces,backend.workspace.projectsRoot())
+            assertSame(manager.components.maintenance,backend.maintenance)
+            val other = object : RuntimeBackend by backend {}
+            assertThrows(IllegalStateException::class.java) { owner.workspaceFor(other) }
+            assertThrows(IllegalStateException::class.java) { owner.accessOf(other) }
+        }
+        var current = views.first()
+        val ticket = WorkspaceTicket({ current }, WorkspaceUse.PREVIEW)
+        assertTrue(ticket.valid())
+        current = views.last()
+        assertFalse(ticket.valid())
+        assertEquals(receipt,manager.components.verification.status.value)
+        assertEquals(before,owner.rootAccess.status)
+        assertFalse(manager.hasLiveChild)
+    }
+
     /** 截获 APK 生成的真实请求。对 Root 仅核对装载器选择，不授权、不创建进程。 */
     @Test fun mcpUsesSelectedBridgeAndNoDshBindings() = checked {
         class Recorded(val command: GuestCommand) : RuntimeException()

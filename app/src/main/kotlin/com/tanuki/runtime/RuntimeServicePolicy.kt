@@ -31,6 +31,34 @@ internal fun runtimePicker(
     ))
 }
 
+/** 停机确认同时锁定实际工作批次和排空后的选择。排空不能被当成一次新的用户选择。 */
+internal data class RuntimeStopSelection(val active: String, val idle: String, val choice: LaunchChoice) {
+    fun drained(current: RuntimeStopSelection?) = current == copy(active = idle)
+}
+
+internal fun LaunchChoice.stopSelection(
+    options: List<BackendProbe>, rootAllowed: Boolean, work: RuntimeWriter?, compatibleId: String,
+): RuntimeStopSelection? {
+    val selected = picker(options, rootAllowed, work)
+    val idle = picker(options, rootAllowed, null)
+    if (selected.fallback || idle.fallback) return null
+    val active = options.singleOrNull { it.id == selected.decision.active && it.available } ?: return null
+    val next = options.singleOrNull { it.id == idle.decision.active && it.available } ?: return null
+    if (work != null && (work.id != active.id || work.compatibilityLoader != null ||
+            work.supervisor.privileged != active.privileged)) return null
+    // 只有免 Root 自动回退到兼容装载器，才允许最后一份租约归还后恢复原方式。
+    if (active.id != next.id && (!selected.inUse || active.id != compatibleId || active.privileged || next.privileged))
+        return null
+    return RuntimeStopSelection(active.id, next.id, this)
+}
+
+/** 仅缺 npm 的已有客户端仍可单独启停。阻断状态包含 DSH 占用、后台重试和组件恢复。 */
+internal fun BackendMaintenance.clientOnly(state: Snapshot, inventory: ComponentInventory, blocked: Boolean): Boolean =
+    !blocked && !state.operationActive && clientInstalled && npmMissing &&
+        inventory.clientInstalled && inventory.npmMissing &&
+        (state.environment == EnvironmentState.REPAIR || state.environment == EnvironmentState.READY) &&
+        state.permitsLocalClient(inventory, dshClaimed = blocked) && canRunNode()
+
 /** 显式恢复自动选择时使用本轮实测，授权中途失效也不能复用已完成的特权成绩。 */
 internal fun automaticBackend(options: List<BackendProbe>, ready: Boolean, rootAllowed: Boolean): String? =
     recommendBackend(options.filter { !ready || it.elapsedMillis != null }, rootAllowed)

@@ -334,6 +334,24 @@ void main() {
     });
   });
 
+  testWidgets('Ubuntu 恢复后仍需修复的 DSH 只打开组件维护', (tester) async {
+    chat.apply({
+      'id': '',
+      'online': false,
+      'installed': false,
+      'agentReady': true,
+      'dsh': '0.3.0-rc.4',
+      'dshNeedsRepair': true,
+    });
+    await tester.pumpWidget(DouyaApp(chat: chat));
+    await tap(tester, '选择 Agent');
+    expect(find.text('Codex'), findsOneWidget);
+    expect(find.text('修复 DSH'), findsOneWidget);
+    await tap(tester, '修复 DSH');
+    expect(calls.map((e) => e.$1), ['agentInventory', 'maintenance']);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('无 DSH 的工作台新建入口只打开 Agent 选择器', (tester) async {
     chat.apply({
       'id': '',

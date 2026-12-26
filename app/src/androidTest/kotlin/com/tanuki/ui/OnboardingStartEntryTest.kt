@@ -26,8 +26,8 @@ class OnboardingStartEntryTest {
         val conversationReady = mutableStateOf(false)
         val snapshot = mutableStateOf(Snapshot(environment = EnvironmentState.READY,
             service = ServiceState.STOPPED, health = HealthState.HEALTHY))
-        val components = ComponentInventory(true, true, true, ubuntuVersion = "24.04.5")
-        val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 synthetic", 1)
+        val components = ComponentInventory(true, true, true, ubuntuVersion = RuntimeManager.UBUNTU)
+        val tools = RequiredToolsStatus(true, emptyList(), "${RuntimeManager.UBUNTU} ${RuntimeManager.UBUNTU_SHA}", 1)
         val commands = mutableListOf<String>()
         var finished: OnboardingFinish? = null
         var generation = 0L

@@ -135,6 +135,7 @@ class _RuntimePanelState extends State<_RuntimePanel>
 
   bool selectionChanged(Wire row) => const [
     'rootStatus',
+    'ubuntuReinstall',
     'active',
     'requested',
   ].any((key) => row.containsKey(key) && row[key] != state[key]);
@@ -379,6 +380,16 @@ class _RuntimePanelState extends State<_RuntimePanel>
   String bytes(String name) {
     final value = state[name] as int?;
     return value == null ? '—' : _transferSize(value);
+  }
+
+  Future<void> openUbuntuMaintenance() async {
+    if (busy || !here || ModalRoute.of(context)?.isCurrent != true) return;
+    setState(() => action = 'maintenance');
+    try {
+      await chat.action('maintenance');
+    } finally {
+      if (mounted) setState(() => action = '');
+    }
   }
 
   Future<void> confirmRepair() async {
@@ -642,7 +653,8 @@ class _RuntimePanelState extends State<_RuntimePanel>
       );
     }
     final ready = state['ready'] == true;
-    final repairable = state['repairable'] == true;
+    final reinstall = !ready && state['ubuntuReinstall'] == true;
+    final repairable = !reinstall && state['repairable'] == true;
     final repair = _HubRow(
       Icons.build_circle_outlined,
       '检查并修复环境',
@@ -653,7 +665,13 @@ class _RuntimePanelState extends State<_RuntimePanel>
     );
     final stopped = state['stopped'] == true;
     final unavailable = state.containsKey('active') && state['active'] == null;
-    final active = ready && !stopped && !unavailable;
+    final clientOnly =
+        !ready &&
+        !reinstall &&
+        state['clientOnly'] == true &&
+        state['npmMissing'] == true;
+    final canStart = ready || clientOnly;
+    final active = canStart && !stopped && !unavailable;
     final engines = records(state['engines']);
     final rootNames = engines
         .where((e) => e['privileged'] == true && e['available'] == true)
@@ -671,6 +689,10 @@ class _RuntimePanelState extends State<_RuntimePanel>
     final status =
         !ready && widget.busy && widget.chat.has('preparingComponents')
         ? '准备中'
+        : reinstall
+        ? '需重装 Ubuntu'
+        : clientOnly && stopped
+        ? '已停止'
         : !ready && repairable
         ? '待修复'
         : !ready
@@ -743,14 +765,21 @@ class _RuntimePanelState extends State<_RuntimePanel>
               busy ? null : () => run('automatic', {'enabled': false}),
               detail: ready ? '按本次实测选择，保留项目与会话' : '安装后按实测结果选择',
             ),
+          if (reinstall && !widget.busy)
+            _HubRow(
+              Icons.build_circle_outlined,
+              '前往重装 Ubuntu',
+              busy ? null : openUbuntuMaintenance,
+              detail: 'Ubuntu Base 安装记录无效。确认后替换 Ubuntu 内的软件和改动，保留项目。',
+            ),
           if (!ready && repairable && !widget.busy) repair,
-          if (ready && unavailable)
+          if (canStart && unavailable)
             _HubRow(
               Icons.speed_rounded,
               '重新检测',
               busy ? null : () => run('inspect'),
             )
-          else if (ready && (active || !needsChoice))
+          else if (canStart && (active || !needsChoice))
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Wrap(
@@ -764,7 +793,7 @@ class _RuntimePanelState extends State<_RuntimePanel>
                       icon: const Icon(Icons.terminal_rounded),
                       label: const Text('终端'),
                     ),
-                  if (active && !needsChoice)
+                  if (ready && active && !needsChoice)
                     TextButton.icon(
                       onPressed: busy ? null : () => run('restart'),
                       icon: const Icon(Icons.restart_alt_rounded),

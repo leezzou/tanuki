@@ -9,13 +9,21 @@ enum class LocalPreparationAction { BUSY, INITIALIZE, TOOLS, CHOOSE_AGENT, START
 internal val RemoteHostStatus.usingPhone: Boolean
     get() = agentConnectionId == null && (phase == RemotePhase.LOCAL || phase == RemotePhase.FALLBACK)
 
+/** 已签收的工具必须对应整条官方镜像身份，不能只比较版本前缀。只访问已加载的内存状态。 */
+internal fun ComponentInventory.toolsMatch(tools: RequiredToolsStatus) =
+    tools.passed && RuntimeCatalog.ubuntuFromMarker(tools.ubuntuMarker)?.version == ubuntuVersion
+
+internal fun ComponentInventory.verifiedFor(snapshot: Snapshot, tools: RequiredToolsStatus, status: BaseStatus) =
+    snapshot.remote.usingPhone && !snapshot.update.protectsData && status == BaseStatus.VERIFIED &&
+        developmentReady && snapshot.environment == EnvironmentState.READY && toolsMatch(tools)
+
 fun localPreparationAction(snapshot: Snapshot, components: ComponentInventory, tools: RequiredToolsStatus): LocalPreparationAction {
     if (!snapshot.remote.usingPhone || snapshot.operationActive) return LocalPreparationAction.BUSY
     if (snapshot.update == UpdateState.RECOVERY_REQUIRED) return LocalPreparationAction.RECOVERY
     val installed = components.developmentReady &&
         snapshot.environment == EnvironmentState.READY
     if (!installed) return LocalPreparationAction.INITIALIZE
-    if (!tools.passed || !tools.ubuntuMarker.startsWith("${components.ubuntuVersion} ")) return LocalPreparationAction.TOOLS
+    if (!components.toolsMatch(tools)) return LocalPreparationAction.TOOLS
     if (!components.dshInstalled) return LocalPreparationAction.CHOOSE_AGENT
     if (snapshot.service == ServiceState.RUNNING) {
         return if (snapshot.webHealthy) LocalPreparationAction.OPEN_CHAT else LocalPreparationAction.HEALTH

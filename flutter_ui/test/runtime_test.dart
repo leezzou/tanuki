@@ -53,6 +53,11 @@ void main() {
     bool ready = true,
     String? baseStatus = 'VERIFIED',
     bool? repairable,
+    bool ubuntuReinstall = false,
+    bool missingNpm = false,
+    bool clientOnly = false,
+    bool damageBeforeRepair = false,
+    Completer<void>? openingMaintenance,
     bool staleMapping = false,
     bool rejectMapping = false,
     bool replacedOnOpen = false,
@@ -84,6 +89,11 @@ void main() {
     listStatus = 'ok';
     chat = ChatModel(
       dispatch: (method, args) async {
+        if (method == 'maintenance') {
+          calls.add({'action': method});
+          await openingMaintenance?.future;
+          return null;
+        }
         if (method == 'hubStop') {
           serviceStopRequests++;
           return null;
@@ -136,6 +146,11 @@ void main() {
         if (method != 'hubRuntime') throw StateError('非运行环境请求');
         calls.add(args);
         final action = args['action'];
+        if (action == 'repair' && damageBeforeRepair) {
+          ubuntuReinstall = true;
+          repairable = false;
+          return {'error': 'Ubuntu 安装记录已变化', 'ubuntuReinstall': true};
+        }
         if (action == 'discardStop' || action == 'confirmStop') {
           expect(args.keys, unorderedEquals(['id', 'action', 'ticket']));
           expect(args['ticket'], 'single-use');
@@ -266,6 +281,9 @@ void main() {
           'ready': ready,
           if (baseStatus != null) 'baseStatus': baseStatus,
           if (repairable != null) 'repairable': repairable,
+          'ubuntuReinstall': ubuntuReinstall,
+          'npmMissing': missingNpm,
+          'clientOnly': clientOnly,
           'occupied': false,
           'stopped': stopped,
           'title': options.firstWhere((e) => e['id'] == engine)['label'],
@@ -316,8 +334,10 @@ void main() {
     chat.apply({
       'id': '',
       'agent': '',
-      'baseReady': true,
-      'agentReady': true,
+      'baseReady': !ubuntuReinstall && !missingNpm,
+      'agentReady': !ubuntuReinstall,
+      'ubuntuIncomplete': ubuntuReinstall,
+      'npmMissing': missingNpm,
       'runtimeControls': true,
       'engine': 'TAWCROOT',
       'ubuntu': '24.04.5',
@@ -345,11 +365,16 @@ void main() {
       ),
     );
     await tap(t, '进入');
+    if (ubuntuReinstall) expect(find.text('Ubuntu 待修复'), findsOneWidget);
     await tap(t, '运行环境');
     expect(
       find.text(
         !ready
-            ? (repairable == true ? 'tawcroot · 待修复' : 'tawcroot · 未安装')
+            ? (ubuntuReinstall
+                  ? 'tawcroot · 需重装 Ubuntu'
+                  : repairable == true
+                  ? 'tawcroot · 待修复'
+                  : 'tawcroot · 未安装')
             : unavailable
             ? 'tawcroot · 需重新检测'
             : fallback || staleMapping
@@ -687,6 +712,90 @@ void main() {
     expect(calls.any((e) => e['action'] == 'inspect'), isTrue);
   });
 
+  for (final missingNpm in [false, true]) {
+    testWidgets('Ubuntu 安装记录损坏只前往组件维护，等待用户确认 · npm 缺失 $missingNpm', (t) async {
+      await show(
+        t,
+        ready: false,
+        repairable: false,
+        ubuntuReinstall: true,
+        missingNpm: missingNpm,
+      );
+      expect(find.text('检查并修复环境'), findsNothing);
+      expect(find.text('确认修复'), findsNothing);
+      expect(find.text('下载并安装'), findsNothing);
+      expect(find.textContaining('npm 需要修复'), findsNothing);
+      expect(find.textContaining('Ubuntu 内的软件和改动'), findsOneWidget);
+      expect(calls.map((e) => e['action']), ['read']);
+      await tap(t, '前往重装 Ubuntu');
+      expect(calls.map((e) => e['action']), ['read', 'maintenance']);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('等待原生组件页打开时，重复点击只导航一次', (t) async {
+    final opening = Completer<void>();
+    await show(
+      t,
+      ready: false,
+      ubuntuReinstall: true,
+      openingMaintenance: opening,
+    );
+    final entry = find.text('前往重装 Ubuntu');
+    await t.tap(entry);
+    await t.pump();
+    await t.tap(entry);
+    opening.complete();
+    await t.pumpAndSettle();
+    expect(calls.map((e) => e['action']), ['read', 'maintenance']);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('修复确认已过期时重新读取状态，不把旧确认当作重装同意', (t) async {
+    await show(t, ready: false, repairable: true, damageBeforeRepair: true);
+    await tap(t, '检查并修复环境');
+    await tap(t, '确认修复');
+    expect(calls.map((e) => e['action']), ['read', 'repair', 'read']);
+    expect(find.text('检查并修复环境'), findsNothing);
+    expect(find.text('前往重装 Ubuntu'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('仅缺 npm 时可停止和恢复已有客户端，保留待修复并且不启动安装', (t) async {
+    await show(
+      t,
+      ready: false,
+      repairable: true,
+      missingNpm: true,
+      clientOnly: true,
+    );
+    expect(find.text('终端'), findsOneWidget);
+    expect(find.text('重启'), findsNothing);
+    await tap(t, '停止');
+    expect(find.text('tawcroot · 已停止'), findsOneWidget);
+    expect(find.text('终端'), findsNothing);
+    expect(find.text('检查并修复环境'), findsOneWidget);
+    await tap(t, '启动环境');
+    expect(find.text('tawcroot · 待修复'), findsOneWidget);
+    expect(find.text('tawcroot · 已就绪'), findsNothing);
+    expect(find.text('终端'), findsOneWidget);
+    expect(find.text('检查并修复环境'), findsOneWidget);
+    expect(
+      calls.map((e) => e['action']).where((s) => s != 'read' && s != 'sample'),
+      ['stop', 'start'],
+    );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('只有 npm 缺失提示但未核实客户端时保留修复入口', (t) async {
+    await show(t, ready: false, repairable: true, missingNpm: true);
+    expect(find.text('检查并修复环境'), findsOneWidget);
+    expect(find.text('启动环境'), findsNothing);
+    expect(find.text('停止'), findsNothing);
+    expect(find.text('终端'), findsNothing);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('组件不完整时可直接确认修复，不提供启动或停止', (t) async {
     await show(t, ready: false, repairable: true);
     expect(find.text('tawcroot · 待修复'), findsOneWidget);
@@ -706,6 +815,7 @@ void main() {
       await show(t, ready: ready, repairable: false);
       await tap(t, '高级与诊断');
       expect(find.text('检查并修复环境'), findsNothing);
+      expect(find.text('前往重装 Ubuntu'), findsNothing);
       expect(calls.where((e) => e['action'] == 'repair'), isEmpty);
       await t.pumpWidget(const SizedBox.shrink());
     });

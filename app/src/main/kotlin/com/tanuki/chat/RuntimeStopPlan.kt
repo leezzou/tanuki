@@ -4,6 +4,7 @@ import com.tanuki.runtime.RemoteHostStatus
 import com.tanuki.runtime.RootKernel
 import com.tanuki.runtime.RootSession
 import com.tanuki.runtime.RuntimeManager
+import com.tanuki.runtime.RuntimeStopSelection
 import com.tanuki.runtime.usingPhone
 import com.tanuki.tools.TerminalStopSet
 import java.util.UUID
@@ -53,11 +54,11 @@ internal data class StopTargets(
 
 // 远端切回本机、同参数重新授权均会换对象，不能依赖显示名称或结构相等。
 internal class StopScope(
-    val backend: String, val requested: String?, val page: String, val host: RemoteHostStatus,
+    val selection: RuntimeStopSelection, val page: String, val host: RemoteHostStatus,
     val workspace: Long, val service: Long, val requests: Long, val transfers: Long,
     val grant: RootKernel?, val status: RootSession.Status,
 ) {
-    fun matches(other: StopScope) = backend == other.backend && requested == other.requested && page == other.page &&
+    fun matches(other: StopScope) = selection == other.selection && page == other.page &&
         host === other.host && workspace == other.workspace && service == other.service && requests == other.requests &&
         transfers == other.transfers && grant === other.grant && status == other.status
 }
@@ -154,10 +155,9 @@ internal class RuntimeStopPlan(
     }
 
     private suspend fun snapshot(): StopScope? = withContext(Dispatchers.IO) {
-        val picker = owner.picker()
-        val backend = picker.decision.active ?: return@withContext null
-        if (picker.fallback || owner.stopped || !owner.canConfirmStop()) return@withContext null
-        StopScope(backend, picker.requested, agents.scopeId, runtime.state.value.remote,
+        val selection = owner.stopSelection() ?: return@withContext null
+        if (owner.stopped || !owner.canConfirmStop()) return@withContext null
+        StopScope(selection, agents.scopeId, runtime.state.value.remote,
             owner.workspaceGeneration.value, runtime.localServiceGeneration, runtime.localAgentGeneration,
             runtime.fileTransfers.generation, owner.rootAccess.kernel, owner.rootAccess.status).takeIf(::active)
     }
@@ -214,7 +214,7 @@ internal class RuntimeStopPlan(
                 }
             }, pause = { scope, lock, valid ->
                 withContext(Dispatchers.IO) {
-                    owner.pauseConfirmed(owner.find(scope.backend), lock, valid)
+                    owner.pauseConfirmed(scope.selection, lock, valid)
                 }
             })
         return when (outcome) {

@@ -3,14 +3,20 @@ package com.tanuki.chat
 import com.tanuki.agents.CliSession
 import com.tanuki.runtime.AgentPipe
 import com.tanuki.runtime.AgentProgram
+import com.tanuki.runtime.BackendProbe
 import com.tanuki.runtime.FilesystemLeases
 import com.tanuki.runtime.FileTransfers
+import com.tanuki.runtime.LaunchChoice
 import com.tanuki.runtime.LocalAgentLeases
 import com.tanuki.runtime.RemoteHostStatus
 import com.tanuki.runtime.RootKernel
 import com.tanuki.runtime.RootSession
 import com.tanuki.runtime.RuntimeLock
+import com.tanuki.runtime.RuntimeStopSelection
+import com.tanuki.runtime.RuntimeSupervisor
 import com.tanuki.runtime.RuntimeWriter
+import com.tanuki.runtime.launchTarget
+import com.tanuki.runtime.stopSelection
 import com.tanuki.tools.TerminalStopSet
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -41,7 +47,8 @@ class RuntimeStopPlanTest {
         backend: String = "DIRECT", requested: String? = null, page: String = "page",
         phone: RemoteHostStatus = host, workspace: Long = 1, service: Long = 2, requests: Long = 3, transfers: Long = 0,
         permission: RootKernel? = grant, status: RootSession.Status = RootSession.Status.AVAILABLE,
-    ) = StopScope(backend, requested, page, phone, workspace, service, requests, transfers, permission, status)
+        selection: RuntimeStopSelection = RuntimeStopSelection(backend, backend, LaunchChoice(requested, requested == null)),
+    ) = StopScope(selection, page, phone, workspace, service, requests, transfers, permission, status)
     private val targets = StopTargets(TerminalStopSet(5,mapOf("term" to 8L)),
         mapOf("cli" to StopConversation("old:1","selection",true,0,1)), "cli")
 
@@ -176,6 +183,76 @@ class RuntimeStopPlanTest {
             assertFalse(f.mutex.isLocked)
             assertEquals(StopOutcome.CHANGED, f.confirm(ticket))
         }
+    }
+
+    @Test fun automaticFallbackCanPauseAfterBothTheAgentAndTerminalExit() = runBlocking {
+        val options = listOf(BackendProbe("TAWCROOT", true, 33, privileged = false),
+            BackendProbe("DIRECT", true, 44, privileged = false), BackendProbe("PROOT", true, 83, privileged = false))
+        val leases = FilesystemLeases()
+        var choice = LaunchChoice("TAWCROOT", true)
+        fun route() = choice.stopSelection(options, false, leases.activeWork("phone"), "PROOT")
+        // 覆盖最后一份进程租约在交互计数清零之前释放、在独占转换时回收两种顺序。
+        for (scenario in 0..3) {
+            choice = LaunchChoice("TAWCROOT", true)
+            val preferred = choice.picker(options, false, null).launchTarget(1)
+            val fallback = preferred.checked("TAWCROOT", "PROOT", null, { 1 }) { false }
+            val agent = leases.acquire("phone", RuntimeWriter(fallback), work = true)
+            val terminal = leases.acquire("phone", RuntimeWriter(fallback), work = true)
+            val gate = StopConfirmations()
+            val lock = Mutex()
+            val counts = MutableStateFlow(2)
+            val selected = checkNotNull(route())
+            assertEquals("PROOT", selected.active)
+            assertEquals("TAWCROOT", selected.idle)
+            val ticket = gate.offer(gate.invalidate(), scope(selection = selected), targets, 2)!!["ticket"] as String
+            if (scenario == 2) choice = LaunchChoice("DIRECT", true)
+            val outcome = gate.confirm(ticket, lock, counts,
+                current = { scope(selection = checkNotNull(route())) }, active = { true },
+                close = { _, valid ->
+                    assertTrue(valid())
+                    agent.close()
+                    if (scenario == 0) terminal.close()
+                    counts.value = 0
+                    true
+                }, pause = { approved, owner, valid ->
+                    assertTrue(lock.holdsLock(owner))
+                    if (scenario != 0) terminal.close()
+                    if (scenario == 3) choice = LaunchChoice("TAWCROOT", false)
+                    leases.transition("phone") {
+                        check(approved.selection.drained(route()) && valid())
+                    }
+                })
+            if (scenario == 2) {
+                assertEquals(2, leases.count("phone"))
+                agent.close()
+                terminal.close()
+            }
+            assertEquals(when (scenario) {
+                2 -> StopOutcome.CHANGED
+                3 -> StopOutcome.UNCONFIRMED
+                else -> StopOutcome.STOPPED
+            }, outcome)
+            assertEquals(0, leases.count("phone"))
+            assertFalse(lock.isLocked)
+        }
+    }
+
+    @Test fun stoppingCannotTreatPrivilegeOrAChangedSelectionAsAnAutomaticFallback() {
+        val options = listOf(BackendProbe("CHROOT", true, 10, privileged = true),
+            BackendProbe("DIRECT", true, 44, privileged = false), BackendProbe("PROOT", true, 83, privileged = false))
+        val work = RuntimeWriter("PROOT")
+        fun route(choice: LaunchChoice, writer: RuntimeWriter? = work) =
+            choice.stopSelection(options, true, writer, "PROOT")
+        assertNull(route(LaunchChoice("CHROOT", true)))
+        assertNull(route(LaunchChoice("DIRECT", false)))
+        assertNull(route(LaunchChoice("PROOT", true, uncertain = true)))
+        assertNull(route(LaunchChoice("PROOT", true), RuntimeWriter("DIRECT")))
+        assertNull(route(LaunchChoice("PROOT", false), work.copy(compatibilityLoader = "DIRECT")))
+        assertNull(route(LaunchChoice("CHROOT", false), RuntimeWriter("CHROOT")))
+        assertNull(route(LaunchChoice("OLD", false)))
+        assertNotNull(route(LaunchChoice("PROOT", false)))
+        val root = RuntimeWriter("CHROOT", RuntimeSupervisor.privileged(1))
+        assertNotNull(route(LaunchChoice("CHROOT", false), root))
     }
 
     @Test fun physicalLockOrUnverifiedChildBlocksPauseEvenWithZeroClients() = runBlocking {

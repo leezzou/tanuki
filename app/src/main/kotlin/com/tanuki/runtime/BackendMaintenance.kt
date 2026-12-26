@@ -15,7 +15,7 @@ data class ComponentControls(
 
     fun canSelect(component: RuntimeComponent, inventory: ComponentInventory): Boolean {
         val replace = when (component) {
-            RuntimeComponent.UBUNTU -> inventory.ubuntuInstalled
+            RuntimeComponent.UBUNTU -> inventory.ubuntuInstalled || inventory.incompleteUbuntu
             RuntimeComponent.NODE -> inventory.nodeInstalled || inventory.incompleteNode
         }
         return (if (replace) ComponentOperation.REINSTALL else ComponentOperation.INSTALL) in get(component)
@@ -60,6 +60,8 @@ internal data class ComponentChange(
             return "请先停止本机服务并等待当前操作完成"
         if (operation != ComponentOperation.UNINSTALL) {
             if (version == null || RuntimeCatalog.find(component, version) == null) return "请选择清单中的组件版本"
+            if (component == RuntimeComponent.UBUNTU && operation == ComponentOperation.INSTALL && inventory.incompleteUbuntu)
+                return UBUNTU_REPAIR_NOTICE
             if (menu.needsUbuntu(component) && !inventory.ubuntuInstalled) return "请先安装 Ubuntu，再安装 Node.js"
         }
         return null

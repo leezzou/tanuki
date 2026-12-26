@@ -123,6 +123,7 @@ bool _localBasePrepared(ChatModel chat) =>
         chat.text('prepare') == 'CHOOSE_AGENT');
 
 enum _RuntimeIssue {
+  ubuntu('Ubuntu 安装记录无效', '请在运行环境中检查 Ubuntu，原目录已保留。'),
   npm('npm 需要修复', '在运行环境中修复 Node.js，原有项目和账号会保留。'),
   unavailable('重新检测运行方式', '暂时没有可用的运行方式，请重新检测。'),
   manual('已选运行方式不可用', '请重新选择运行方式，或检查授权后继续。'),
@@ -138,8 +139,10 @@ _RuntimeIssue? _localRuntimeIssue(ChatModel chat) {
       !chat.has('sshOnly') &&
       !chat.has('relayOnly') &&
       !chat.has('busy') &&
-      chat.has('npmMissing'))
-    return _RuntimeIssue.npm;
+      chat.text('prepare') != 'RECOVERY') {
+    if (chat.has('ubuntuIncomplete')) return _RuntimeIssue.ubuntu;
+    if (chat.has('npmMissing')) return _RuntimeIssue.npm;
+  }
   if (!_localBasePrepared(chat)) return null;
   if (chat.has('engineUnavailable')) return _RuntimeIssue.unavailable;
   if (chat.has('engineFallback')) return _RuntimeIssue.manual;

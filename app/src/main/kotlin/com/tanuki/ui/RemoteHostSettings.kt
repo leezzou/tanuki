@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
@@ -94,6 +95,7 @@ import com.tanuki.runtime.RemoteWizardAttemptGuard
 import com.tanuki.runtime.RemotePhase
 import com.tanuki.runtime.RemoteStageStatus
 import com.tanuki.runtime.RemoteWizardField
+import com.tanuki.runtime.RemoteWizardState
 import com.tanuki.runtime.RemoteWizardStep
 import com.tanuki.runtime.RemoteWizardValidation
 import java.io.ByteArrayOutputStream
@@ -301,7 +303,7 @@ private fun RemoteHostSettingsContent(
 
     fun openPairingWizard(link: String? = null) {
         if (!canOpenWizard()) return
-        wizard = WizardSession(RemoteHostWizard.newSshRelay(link))
+        wizard = WizardSession.sshRelay(link)
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -862,19 +864,81 @@ internal fun HostKeyConfirmationCard(
 }
 
 /** 一次向导会话；remember 持有状态机，关闭后丢弃。 */
-private class WizardSession(val machine: RemoteHostWizard = RemoteHostWizard()) {
+internal class WizardSession(
+    val machine: RemoteHostWizard = RemoteHostWizard(),
+    private val newRelay: Boolean = false,
+) {
     val attempt = RemoteWizardAttemptGuard()
     var receipt: Long? = null
+
+    companion object {
+        fun sshRelay(link: String? = null) = WizardSession(RemoteHostWizard.newSshRelay(link), newRelay = true)
+    }
+
+    // 仅精简专用的新建入口。编辑、失败恢复和主动选择 DSH 都沿用完整向导。
+    fun relayTitle(state: RemoteWizardState): String? {
+        if (!newRelay || state.isEditing || !state.draft.sshOnly ||
+            state.method != RemoteConnectionMethod.PAIRING_LINK) return null
+        return when (state.step) {
+            RemoteWizardStep.METHOD -> null
+            RemoteWizardStep.HOST_ACCOUNT -> "通过中继连接电脑"
+            RemoteWizardStep.PAIRING_CONFIRM -> "核对电脑身份"
+            RemoteWizardStep.AUTHENTICATION -> "登录电脑"
+            RemoteWizardStep.FINGERPRINT -> "核对 SSH 指纹"
+            RemoteWizardStep.TEST -> "验证电脑登录"
+            RemoteWizardStep.DONE -> "保存电脑"
+        }
+    }
+
+    // 连点上一页的主按钮不能代替下一页的人工确认，换链后旧页面的确认也不能沿用。
+    fun advance(rendered: RemoteWizardState): Boolean {
+        if (machine.state.value !== rendered) return false
+        if (rendered.step == RemoteWizardStep.HOST_ACCOUNT && relayTitle(rendered) != null &&
+            rendered.pendingClipboardLink.isNotBlank()) return false
+        return when (rendered.step) {
+            RemoteWizardStep.PAIRING_CONFIRM -> rendered.canConfirmPairing && machine.confirmPairing()
+            RemoteWizardStep.METHOD, RemoteWizardStep.HOST_ACCOUNT, RemoteWizardStep.AUTHENTICATION -> machine.next()
+            else -> false
+        }
+    }
+
+    fun chooseLink(rendered: RemoteWizardState, replace: Boolean): Boolean {
+        if (machine.state.value !== rendered || rendered.step != RemoteWizardStep.HOST_ACCOUNT ||
+            relayTitle(rendered) == null || rendered.pendingClipboardLink.isBlank()) return false
+        if (replace) {
+            if (!machine.usePendingClipboardLink()) return false
+            clearAttempt()
+        } else {
+            machine.updateRelayLink(rendered.draft.relayUri)
+        }
+        return true
+    }
+
+    fun replaceLink(rendered: RemoteWizardState): Boolean {
+        if (machine.state.value !== rendered || rendered.step != RemoteWizardStep.HOST_ACCOUNT ||
+            relayTitle(rendered) == null || rendered.pairingPreview == null) return false
+        // 先清除旧目标及其关联的认证资料。只有用户再次填写或点粘贴才读取新链接。
+        machine.updateRelayLink("")
+        clearAttempt()
+        return true
+    }
+
+    fun clearAttempt() {
+        receipt = null
+        attempt.clear()
+    }
 }
 
 @Composable
-private fun RemoteWizardDialog(
+internal fun RemoteWizardDialog(
     model: TanukiUiModel,
     c: TanukiUiCallbacks,
     session: WizardSession,
     onDismiss: () -> Unit
 ) {
-    val state by session.machine.state.collectAsState()
+    val state = session.machine.state.collectAsState().value
+    val relayTitle = session.relayTitle(state)
+    val simpleRelay = relayTitle != null
     val currentModel by rememberUpdatedState(model)
     val canStartAttempt = RemoteWizardAttemptGuard.canOpen(model.remoteBusy, model.remotePendingFingerprint)
     val ownsAttempt = session.receipt != null && session.receipt == model.remoteAttemptReceipt &&
@@ -972,7 +1036,7 @@ private fun RemoteWizardDialog(
     }
 
     fun retest() {
-        if (!canBeginTest()) return
+        if (session.machine.state.value !== state || state.busy || !canBeginTest()) return
         session.machine.beginTest()
         testNow()
     }
@@ -982,9 +1046,9 @@ private fun RemoteWizardDialog(
             session.machine.setNotice("正在读取私钥文件，请稍候再继续")
             return
         }
-        val before = session.machine.state.value.step
+        val before = state.step
         if (before == RemoteWizardStep.AUTHENTICATION && !canBeginTest()) return
-        if (!session.machine.next()) return
+        if (!session.advance(state)) return
         val after = session.machine.state.value
         if (before != RemoteWizardStep.TEST && after.step == RemoteWizardStep.TEST && after.busy) {
             testNow()
@@ -992,6 +1056,7 @@ private fun RemoteWizardDialog(
     }
 
     fun goBack() {
+        if (session.machine.state.value !== state) return
         session.machine.cancelPrivateKeyRead()
         keyLoading = false
         if (session.machine.state.value.step == RemoteWizardStep.FINGERPRINT && session.attempt.accepts(currentModel.remoteAttemptConfig)) {
@@ -1018,6 +1083,7 @@ private fun RemoteWizardDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false,
             securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn)
     ) {
+        // 正文单独滚动，底部操作留在包含输入法边距的可用区域。
         Surface(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
             color = MaterialTheme.colorScheme.background
@@ -1029,10 +1095,10 @@ private fun RemoteWizardDialog(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (state.isEditing) "编辑远程连接" else "远程连接向导",
+                            relayTitle ?: if (state.isEditing) "编辑远程连接" else "远程连接向导",
                             style = MaterialTheme.typography.titleLarge
                         )
-                        Text(
+                        if (!simpleRelay) Text(
                             "第 ${state.stepNumber}/${state.stepTotal} 步 · ${state.step.titleFor(state.method)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1042,7 +1108,7 @@ private fun RemoteWizardDialog(
                         Text(if (state.busy && model.remoteCancellableId != null) "取消连接" else "关闭")
                     }
                 }
-                Row(
+                if (!simpleRelay) Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -1072,8 +1138,8 @@ private fun RemoteWizardDialog(
                 ) {
                     when (state.step) {
                         RemoteWizardStep.METHOD -> StepMethod(session, state.method)
-                        RemoteWizardStep.HOST_ACCOUNT -> StepHostAccount(session, state)
-                        RemoteWizardStep.PAIRING_CONFIRM -> StepPairingConfirm(state)
+                        RemoteWizardStep.HOST_ACCOUNT -> StepHostAccount(session, state, simpleRelay)
+                        RemoteWizardStep.PAIRING_CONFIRM -> StepPairingConfirm(state, simpleRelay)
                         RemoteWizardStep.AUTHENTICATION -> StepAuthentication(
                             session = session,
                             state = state,
@@ -1106,24 +1172,26 @@ private fun RemoteWizardDialog(
                             Text("下一步：填写主机与账号")
                         }
                         RemoteWizardStep.HOST_ACCOUNT -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = ::goBack) { Text("上一步") }
-                            Button(onClick = ::startNext, modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (state.method == RemoteConnectionMethod.PAIRING_LINK) {
-                                        "下一步：确认这台电脑"
-                                    } else {
-                                        "下一步：选择认证"
-                                    }
-                                )
+                            TextButton(onClick = ::goBack) { Text(if (simpleRelay) "其他方式" else "上一步") }
+                            Button(
+                                onClick = ::startNext,
+                                enabled = !simpleRelay || state.pendingClipboardLink.isBlank(),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(when {
+                                    simpleRelay -> "核对电脑"
+                                    state.method == RemoteConnectionMethod.PAIRING_LINK -> "下一步：确认这台电脑"
+                                    else -> "下一步：选择认证"
+                                })
                             }
                         }
                         RemoteWizardStep.PAIRING_CONFIRM -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = ::goBack) { Text("返回修改") }
                             Button(
-                                onClick = { session.machine.confirmPairing() },
+                                onClick = { session.advance(state) },
                                 enabled = state.canConfirmPairing,
                                 modifier = Modifier.weight(1f)
-                            ) { Text("这是你的电脑") }
+                            ) { Text(if (simpleRelay) "一致，继续登录" else "这是你的电脑") }
                         }
                         RemoteWizardStep.AUTHENTICATION -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = ::goBack) { Text("上一步") }
@@ -1133,6 +1201,7 @@ private fun RemoteWizardDialog(
                                 modifier = Modifier.weight(1f)
                             ) { Text(when {
                                 keyLoading -> "正在读取私钥…"
+                                simpleRelay -> "验证登录"
                                 state.draft.installLatest -> "检查 SSH 和安装环境"
                                 state.draft.managed -> "启动托管服务并测试"
                                 else -> "开始测试连接"
@@ -1164,8 +1233,7 @@ private fun RemoteWizardDialog(
                                                     session.attempt.accepts(currentModel.remoteAttemptConfig) &&
                                                     currentModel.remoteFailure === failure &&
                                                     session.machine.replaceRelayLink(failure)) {
-                                                    session.receipt = null
-                                                    session.attempt.clear()
+                                                    session.clearAttempt()
                                                 }
                                             },
                                             enabled = canStartAttempt && ownsAttempt && model.remoteFailure === failure,
@@ -1251,11 +1319,108 @@ private fun StepMethod(session: WizardSession, selected: RemoteConnectionMethod?
     }
 }
 
+/** 链接只保存在原草稿中。扫码或显式粘贴后直接填账号，不把链接参数再展示给用户。 */
 @Composable
-private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.RemoteWizardState) {
-    val pairing = state.method == RemoteConnectionMethod.PAIRING_LINK
+private fun RelayAccount(session: WizardSession, state: RemoteWizardState) {
+    val machine = session.machine
+    val context = LocalContext.current
     val preview = state.pairingPreview
-    Text(
+    var typing by remember(session, state.clipboardVisit) { mutableStateOf(false) }
+    fun sameVisit() = machine.state.value.let {
+        it.step == RemoteWizardStep.HOST_ACCOUNT && it.clipboardVisit == state.clipboardVisit &&
+            it.method == RemoteConnectionMethod.PAIRING_LINK && it.draft.sshOnly
+    }
+    if (state.pendingClipboardLink.isNotBlank()) {
+        Text("剪贴板里有另一条中继链接。请选择要核对的链接。")
+        TanukiResponsiveActionRow {
+            TextButton(onClick = { if (session.chooseLink(state, false)) typing = false }) { Text("保留当前链接") }
+            TextButton(onClick = { if (session.chooseLink(state, true)) typing = false }) { Text("改用新链接") }
+        }
+        return
+    }
+    if (preview != null && !typing) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("已识别 SSH 中继链接", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { session.replaceLink(state) }) { Text("更换链接") }
+        }
+    } else {
+        val linkError = state.fieldErrors[RemoteWizardField.RELAY_LINK]?.let {
+            if (state.draft.relayUri.isBlank()) "请粘贴电脑生成的 SSH 中继链接" else it
+        }
+        OutlinedTextField(
+            value = state.draft.relayUri,
+            onValueChange = { value ->
+                if (sameVisit()) {
+                    // 手动编辑时即使前半段已能解析，也不要提前移除输入框，后面可能还有证书指纹。
+                    typing = true
+                    machine.updateRelayLink(value)
+                }
+            },
+            label = { Text("配对链接") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
+            trailingIcon = {
+                TextButton(onClick = {
+                    if (machine.state.value === state &&
+                        machine.applyClipboardPairing(readPairingClipboard(context), state.clipboardVisit)) typing = false
+                }) { Text("粘贴") }
+            },
+            isError = linkError != null,
+            supportingText = {
+                Text(linkError ?: state.clipboardMessage.ifBlank {
+                    if (preview == null) "请粘贴电脑生成的 SSH 中继链接，请勿转发。" else "已识别链接，下一步核对配对码。"
+                })
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+    var invalidUser by remember(session, state.clipboardVisit) { mutableStateOf(false) }
+    val userError = if (invalidUser) "请只填电脑用户名，不要包含电脑名、地址或空格。"
+        else state.fieldErrors[RemoteWizardField.USER]?.let {
+            if (state.draft.user.isBlank()) "请输入电脑的登录用户名" else it
+        }
+    OutlinedTextField(
+        value = state.draft.user,
+        onValueChange = { value ->
+            if (sameVisit()) {
+                val user = value.trim()
+                invalidUser = user.isNotEmpty() && RemoteWizardValidation.user(user) != null
+                machine.updateDraft { it.copy(user = if (invalidUser) "" else user) }
+            }
+        },
+        label = { Text("电脑用户名") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done),
+        isError = userError != null,
+        supportingText = { Text(userError ?: "在电脑终端运行 whoami 查看。若显示 PC\\tanuki，只填 tanuki。") },
+        modifier = Modifier.fillMaxWidth()
+    )
+    // 从完整向导切回仅 SSH 时，用户可能已手动改过校对码。不得静默覆盖错误值。
+    state.fieldErrors[RemoteWizardField.PAIRING_CODE]?.let { message ->
+        Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = { if (machine.state.value === state) machine.fillAutoPairingCode() }) { Text("填入自动码") }
+    }
+}
+
+@Composable
+private fun StepHostAccount(session: WizardSession, state: RemoteWizardState, simpleRelay: Boolean) {
+    val pairing = state.method == RemoteConnectionMethod.PAIRING_LINK
+    if (simpleRelay) {
+        RelayAccount(session, state)
+        if (state.pendingClipboardLink.isNotBlank()) return
+        var expanded by remember(session, state.clipboardVisit) { mutableStateOf(false) }
+        val invalid = RemoteWizardField.HOST in state.fieldErrors || RemoteWizardField.SSH_PORT in state.fieldErrors
+        LaunchedEffect(invalid) { if (invalid) expanded = true }
+        TextButton(onClick = { expanded = !expanded }, enabled = !invalid) {
+            Text(when {
+                invalid -> "请检查下方的端口或展示名"
+                expanded -> "收起高级设置"
+                else -> "高级设置"
+            })
+        }
+        if (!expanded) return
+    } else Text(
         if (pairing) {
             "在电脑上复制一次性配对链接，并核对两端显示的 6 位码。请勿转发链接。"
         } else {
@@ -1263,7 +1428,8 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
         },
         style = MaterialTheme.typography.bodyMedium
     )
-    if (pairing) {
+    if (pairing && !simpleRelay) {
+        val preview = state.pairingPreview
         OutlinedTextField(
             value = state.draft.relayUri,
             onValueChange = session.machine::updateRelayLink,
@@ -1404,7 +1570,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
             supportingText = state.fieldErrors[RemoteWizardField.SSH_PORT]?.let { message -> { Text(message) } },
             modifier = Modifier.weight(1f)
         )
-        OutlinedTextField(
+        if (!simpleRelay) OutlinedTextField(
             value = state.draft.user,
             onValueChange = { value -> session.machine.updateDraft { it.copy(user = value) } },
             label = { Text("电脑用户名") },
@@ -1415,7 +1581,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
             modifier = Modifier.weight(1.4f)
         )
     }
-    Text(
+    if (!simpleRelay) Text(
         "填写电脑的登录用户名，可在电脑终端运行 whoami 查看。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1506,7 +1672,7 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
 }
 
 @Composable
-private fun StepPairingConfirm(state: com.tanuki.runtime.RemoteWizardState) {
+private fun StepPairingConfirm(state: RemoteWizardState, simpleRelay: Boolean) {
     val preview = state.pairingPreview
     if (preview == null) {
         Text(
@@ -1517,7 +1683,20 @@ private fun StepPairingConfirm(state: com.tanuki.runtime.RemoteWizardState) {
         return
     }
     var showFullPin by remember(preview.pin) { mutableStateOf(false) }
-    Text(
+    if (simpleRelay) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("请对照电脑上的 6 位配对码", style = MaterialTheme.typography.bodyMedium)
+                Text(preview.code, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Monospace)
+            }
+        }
+        Text("请同时核对电脑、中继地址和证书。任一项不一致，请返回更换链接。",
+            style = MaterialTheme.typography.bodyMedium)
+    } else Text(
         "链接解析成功。请确认下面这台电脑确实是你自己的，再继续登录。",
         style = MaterialTheme.typography.bodyMedium
     )
@@ -1527,13 +1706,23 @@ private fun StepPairingConfirm(state: com.tanuki.runtime.RemoteWizardState) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("电脑名", style = MaterialTheme.typography.labelMedium)
-            Text(preview.computerName, style = MaterialTheme.typography.bodyMedium)
-            Text(
-                preview.computerNameSource,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (simpleRelay) {
+                Text("电脑标识", style = MaterialTheme.typography.labelMedium)
+                Text("${preview.hostIdShort}…", style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                if (state.draft.host.isNotBlank()) {
+                    Text("本机填写的展示名 · ${preview.computerName}", style = MaterialTheme.typography.bodySmall)
+                }
+                Text("电脑用户名", style = MaterialTheme.typography.labelMedium)
+                Text("${preview.sshUser} · SSH 端口 ${preview.sshPort}", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                Text("电脑名", style = MaterialTheme.typography.labelMedium)
+                Text(preview.computerName, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    preview.computerNameSource,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             Text("中继地址", style = MaterialTheme.typography.labelMedium)
             SelectionContainer {
@@ -1561,32 +1750,39 @@ private fun StepPairingConfirm(state: com.tanuki.runtime.RemoteWizardState) {
                 )
             }
 
-            Text("SSH 目标", style = MaterialTheme.typography.labelMedium)
-            Text(preview.sshHint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
-            Text(
-                "中继只转发 SSH 密文；手机仍会单独核对远程主机的 SSH 密钥指纹。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Text("远程服务", style = MaterialTheme.typography.labelMedium)
-            Text(preview.dshHint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
-
-            Text("6 位配对码", style = MaterialTheme.typography.labelMedium)
-            SelectionContainer {
+            if (simpleRelay) {
+                Text("首次登录还需要核对电脑的 SSH 主机指纹。", style = MaterialTheme.typography.bodySmall)
+                TanukiDetails("SSH 转发详情") {
+                    Text(preview.sshHint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                    Text("中继只转发 SSH 密文。此连接仅用于终端和助手。", style = MaterialTheme.typography.bodySmall)
+                }
+            } else {
+                Text("SSH 目标", style = MaterialTheme.typography.labelMedium)
+                Text(preview.sshHint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                 Text(
-                    preview.code,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontFamily = FontFamily.Monospace
+                    "中继只转发 SSH 密文；手机仍会单独核对远程主机的 SSH 密钥指纹。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text("远程服务", style = MaterialTheme.typography.labelMedium)
+                Text(preview.dshHint, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+
+                Text("6 位配对码", style = MaterialTheme.typography.labelMedium)
+                SelectionContainer {
+                    Text(
+                        preview.code,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Text(
+                    "电脑上应显示同一个 ${preview.code}；手机按链接自动算出，不需要手输。",
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
-            Text(
-                "电脑上应显示同一个 ${preview.code}；手机按链接自动算出，不需要手输。",
-                style = MaterialTheme.typography.bodySmall
-            )
         }
     }
-    Text(
+    if (!simpleRelay) Text(
         "如果电脑名、中继地址或证书指纹与电脑上显示的不一致，请返回修改，不要点“这是你的电脑”。",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.error

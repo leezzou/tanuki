@@ -35,6 +35,19 @@ class MaintenanceLaunchTest {
         backend.id, manual = true, rootAllowed = true, activeWork = leases.activeWork(root)
     ).launchTarget(11)
 
+    @Test fun incompleteDshMustNotBecomeAnAutomaticRestartOrHideAnActualFailure() {
+        val damaged = DshRepairRequired()
+        val feedback = checkNotNull(damaged.localStartupBlock(false, false, 10L))
+        assertEquals(FailureCause.CHECKSUM, feedback.cause)
+        assertEquals(FailureActionKind.VIEW_VERSIONS, feedback.primaryAction.kind)
+        assertEquals("dsh", feedback.componentId)
+        assertTrue(feedback.reason.contains("修复"))
+        assertNull(feedback.retryCommand)
+        assertNull(damaged.localStartupBlock(true, false, 11L))
+        assertNull(damaged.localStartupBlock(false, true, 12L))
+        assertNull(IllegalStateException(damaged.message).localStartupBlock(false, false, 13L))
+    }
+
     @Test fun cliProbePreservesTheActualConflictWithoutAskingToSwitchBackend() = runBlocking {
         leases.acquire(root, maintenance).use {
             val error = runCatching {

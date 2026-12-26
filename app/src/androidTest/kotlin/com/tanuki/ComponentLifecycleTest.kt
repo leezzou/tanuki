@@ -63,7 +63,8 @@ class ComponentLifecycleTest {
             versions.forEach { v ->
                 File(m.paths.engines, "$v/node_modules/@deepseek-ai/dsh/lib/bin.js")
                     .apply { parentFile.mkdirs() }.writeText("fake-dsh-entry-$v")
-                File(m.paths.engines,"$v/.installed").writeText("fixture-lock-marker")
+                val lock = File(m.paths.engines, "$v/package-lock.json").apply { writeText("{}") }
+                File(m.paths.engines, "$v/.installed").writeText(com.tanuki.download.Downloader.hash(lock))
             }
         }
 

@@ -306,6 +306,7 @@ void main() {
     ('runtimeStopped', '本机环境已停止'),
     ('engineUnavailable', '重新检测运行方式'),
     ('npmMissing', 'npm 需要修复'),
+    ('ubuntuIncomplete', 'Ubuntu 安装记录无效'),
   ]) {
     testWidgets('重开引导时从设备页直达运行环境，不发起授权或自动继续 $field', (tester) async {
       await show(tester, {...installed, 'guideStep': 'DEVICE', field: true});

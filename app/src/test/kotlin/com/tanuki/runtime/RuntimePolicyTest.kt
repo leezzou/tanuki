@@ -40,6 +40,17 @@ class RuntimePolicyTest {
         assertFalse(canRepairBase(empty.copy(incompleteNode = true), false, false, true))
     }
 
+    @Test fun damagedUbuntuRequiresExplicitReinstallUnlessAComponentTransactionNeedsRecovery() {
+        val damaged = ComponentInventory(incompleteUbuntu = true)
+        for (inventory in listOf(damaged, damaged.copy(nodeInstalled = true, npmMissing = true),
+            damaged.copy(incompleteNode = true))) {
+            assertFalse(canRepairBase(inventory, false, false, false))
+            assertFalse(canRepairBase(inventory, true, false, false))
+            assertTrue(canRepairBase(inventory, false, true, false))
+            assertFalse(canRepairBase(inventory, false, true, true))
+        }
+    }
+
     @Test fun incompleteNodeRequiresExplicitReplacementAndDoesNotFollowLinks() {
         val dir = Files.createTempDirectory("partialNode").toFile()
         try {

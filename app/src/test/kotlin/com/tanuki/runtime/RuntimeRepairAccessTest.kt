@@ -165,16 +165,91 @@ class RuntimeRepairAccessTest {
         }
     }
 
+    @Test fun launcherLossAndReturnOnlyChangeNpmOnAnExistingBase() {
+        val node = directory.newFolder("node")
+        val cli = File(node, "lib/node_modules/npm/bin/npm-cli.js").apply {
+            parentFile!!.mkdirs()
+            writeText("synthetic")
+            check(setExecutable(true))
+        }
+        val npm = File(node, "bin/npm").apply { parentFile!!.mkdirs() }.toPath()
+        Files.createSymbolicLink(npm, npm.parent.relativize(cli.toPath()))
+        val saved = npm.resolveSibling("held-npm")
+        val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true, dshInstalled = true,
+            ubuntuVersion = "fixture", nodeVersion = "fixture", installedDshVersions = setOf("1.0.0"),
+            nodeSource = "selected", nodeAutomatic = false)
+        val ready = Snapshot(environment = EnvironmentState.READY)
+        assertNull(installed.recheckNpm(ready, node))
+        Files.move(npm, saved)
+        val unavailable = checkNotNull(installed.recheckNpm(ready, node))
+        assertEquals(installed.copy(npmMissing = true), unavailable)
+        assertTrue(unavailable.clientInstalled)
+        assertFalse(unavailable.developmentReady)
+        val repair = ready.copy(environment = unavailable.baseEnvironment(false))
+        assertEquals(EnvironmentState.REPAIR, repair.environment)
+        assertTrue(repair.permitsLocalClient(unavailable, false))
+        assertNull(unavailable.recheckNpm(repair, node))
+        // 安装器已记录缺少 npm 时，完整读取仍须同步环境状态。
+        assertEquals(unavailable, unavailable.recheckNpm(ready, node))
+        assertNull(installed.recheckNpm(repair, node))
+        Files.move(saved, npm)
+        assertEquals(installed, unavailable.recheckNpm(repair, node))
+        assertEquals(installed, unavailable.recheckNpm(ready, node))
+        for (other in listOf(ready.copy(operation = "component-node"),
+            ready.copy(environment = EnvironmentState.FAILED),
+            ready.copy(environment = EnvironmentState.ABSENT),
+            repair.copy(update = UpdateState.RECOVERY_REQUIRED),
+            repair.copy(update = UpdateState.RESTORED_PENDING_CHECK))) {
+            assertNull(unavailable.recheckNpm(other, node))
+        }
+        for (other in listOf(unavailable.copy(incompleteUbuntu = true), unavailable.copy(incompleteNode = true),
+            unavailable.copy(ubuntuInstalled = false), unavailable.copy(nodeInstalled = false))) {
+            assertNull(other.recheckNpm(repair, node))
+        }
+    }
+
+    @Test fun onlyAnIntactExistingClientMayResumeWithoutNpm() {
+        val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true, npmMissing = true)
+        val snapshot = Snapshot(environment = EnvironmentState.REPAIR)
+        var intact = true
+        val backend = object : BackendMaintenance {
+            override val clientInstalled = true
+            override val npmMissing = true
+            override fun canRunNode() = intact
+        }
+        fun eligible(state: Snapshot = snapshot, inventory: ComponentInventory = installed,
+                     blocked: Boolean = false) = backend.clientOnly(state, inventory, blocked)
+        assertTrue(eligible())
+        assertTrue(eligible(snapshot.copy(environment = EnvironmentState.READY)))
+        assertFalse(backend.baseReady())
+        assertFalse(BackendMaintenance.Unsupported.clientOnly(snapshot, installed, false))
+        assertFalse(eligible(blocked = true))
+        assertFalse(eligible(snapshot.copy(environment = EnvironmentState.ABSENT)))
+        assertFalse(eligible(snapshot.copy(update = UpdateState.RECOVERY_REQUIRED)))
+        assertFalse(eligible(snapshot.copy(operation = "initialize", environment = EnvironmentState.READY)))
+        for (mode in RecoveryMode.entries) {
+            val history = snapshot.copy(recovery = RuntimeRecoveryState(mode = mode))
+            assertTrue(eligible(history))
+            assertFalse(eligible(history, blocked = true))
+            assertEquals(mode, history.recovery.mode)
+        }
+        assertFalse(eligible(inventory = installed.copy(npmMissing = false)))
+        assertFalse(eligible(inventory = installed.copy(incompleteNode = true)))
+        assertFalse(eligible(inventory = installed.copy(incompleteUbuntu = true)))
+        intact = false
+        assertFalse(eligible())
+    }
+
     @Test fun missingNpmKeepsTheTerminalSeparateFromSetupAndDsh() {
-        val inventory = ComponentInventory(ubuntuInstalled=true,nodeInstalled=true,ubuntuVersion="24",npmMissing=true)
+        val inventory = ComponentInventory(ubuntuInstalled=true,nodeInstalled=true,ubuntuVersion=RuntimeManager.UBUNTU,npmMissing=true)
         val snapshot = Snapshot(environment = EnvironmentState.READY)
         assertTrue(snapshot.copy(environment=EnvironmentState.REPAIR).permitsLocalClient(inventory,false))
         assertFalse(snapshot.copy(environment=EnvironmentState.REPAIR).permitsLocalClient(inventory.copy(npmMissing=false),false))
         assertFalse(inventory.developmentReady)
-        val action = localPreparationAction(snapshot,inventory,RequiredToolsStatus(true, emptyList(), "24 test", 1))
+        val action = localPreparationAction(snapshot,inventory,RequiredToolsStatus(true, emptyList(), "${RuntimeManager.UBUNTU} ${RuntimeManager.UBUNTU_SHA}", 1))
         assertNotEquals(LocalPreparationAction.CHOOSE_AGENT,action)
         assertNotEquals(LocalPreparationAction.START,action)
         assertEquals(LocalPreparationAction.CHOOSE_AGENT,localPreparationAction(snapshot,
-            inventory.copy(npmMissing=false),RequiredToolsStatus(true,emptyList(),"24 test",1)))
+            inventory.copy(npmMissing=false),RequiredToolsStatus(true,emptyList(),"${RuntimeManager.UBUNTU} ${RuntimeManager.UBUNTU_SHA}",1)))
     }
 }
