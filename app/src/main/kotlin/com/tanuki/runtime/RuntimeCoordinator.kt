@@ -8,7 +8,9 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,6 +31,14 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     ).let { entries ->
         entries.associateBy { it.id }.also { check(it.size == entries.size) { "运行方式标识重复" } }
     }
+    // 所有装载器共用同一套宿主目录。每个已注册实例单独持有文件视图，切换后旧票据无法继续使用。
+    private val workspaces by lazy { registry.mapValues { paths.appWorkspace(manager::workspaceActivity) } }
+
+    internal fun workspaceFor(backend: RuntimeBackend): RuntimeWorkspace {
+        check(registry[backend.id] === backend) { "未注册的运行方式" }
+        return workspaces.getValue(backend.id)
+    }
+
     private val access by lazy {
         registry.mapValues { (id, backend) ->
             backend.registration.also {
@@ -39,7 +49,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         }.also { validateRegistrations(it.values) }
     }
     internal fun accessOf(backend: RuntimeBackend): BackendRegistration {
-        check(registry[backend.id] === backend) { "未注册的运行方式" }
+        check(workspaceFor(backend) === backend.workspace) { "运行方式未使用已分配的工作区" }
         return access.getValue(backend.id)
     }
     private fun visible(backend: RuntimeBackend) =
@@ -64,13 +74,18 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     private fun pickerFor(options: List<BackendProbe>) =
         EngineLaunchPreferences.snapshot(context).picker(options,rootAccess.allowed,leases.activeWork(root))
 
-    fun picker(): RuntimePicker {
+    private fun pickerOptions(): List<BackendProbe> {
         val arm64 = "arm64-v8a" in android.os.Build.SUPPORTED_64_BIT_ABIS
-        val probes = options().map { probe ->
+        return options().map { probe ->
             if (arm64) probe else probe.copy(available = false, elapsedMillis = null, reason = "需要 ARM64")
         }
-        return pickerFor(probes)
     }
+
+    fun picker(): RuntimePicker = pickerFor(pickerOptions())
+
+    internal fun stopSelection() = EngineLaunchPreferences.snapshot(context).stopSelection(
+        pickerOptions(), rootAccess.allowed, leases.activeWork(root), compatible.id,
+    )
 
     // 无可用方式时仍保留安装和修复入口，普通任务在 launch 中拒绝。
     val current: RuntimeBackend get() = decision().active?.let(::find) ?: compatible
@@ -274,9 +289,28 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
 
     internal fun canConfirmStop() = leases.inspectLive(root, RuntimeLock::stoppable)
 
+    internal fun clientOnly(backend: RuntimeBackend) = backend.maintenance.npmMissing &&
+        backend.maintenance.clientOnly(manager.state.value, manager.components.state.value,
+            manager.localStopBusy || manager.components.journalPending())
+
     suspend fun activate(backend: RuntimeBackend, restart: Boolean = false) = exclusive {
         requireCurrent(backend)
-        check(backend.maintenance.baseReady()) { "请先安装基础环境" }
+        manager.components.reconcileNpmLocked()
+        if (!backend.maintenance.baseReady()) {
+            check(!restart && stopped && clientOnly(backend)) { "请先安装基础环境" }
+            // 只检测原方式，不借用兼容装载器，不改自动选择、工具回执或 DSH 安全状态。
+            val grant = rootAccess.kernel
+            val selected = picker().launchTarget(workspaceGeneration.value)
+            check(selected.id == backend.id && visible(backend) && backend.checkClient()) { "客户端自检未通过" }
+            currentCoroutineContext().ensureActive()
+            transition {
+                check(stopped && grant === rootAccess.kernel && visible(backend) &&
+                    selected == picker().launchTarget(workspaceGeneration.value) && clientOnly(backend))
+                saveStopped(false)
+            }
+            manager.event("${backend.title} 客户端检查通过，npm 仍需修复")
+            return@exclusive
+        }
         if (restart) transition(invalidateWorkspace = true) { saveStopped(true) }
         val probe = checkedProbe(backend)
         check(probe.available && probe.elapsedMillis != null) { probe.reason.ifBlank { "环境自检未通过" } }
@@ -287,17 +321,18 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     suspend fun pause(backend: RuntimeBackend) = exclusive { commitPause(backend) { true } }
 
     // 批量确认在关闭指定会话前就持有 mutation。回收完成后仍须取得独占物理租约，不能凭计数清零提交。
-    internal fun pauseConfirmed(backend: RuntimeBackend, owner: Any, valid: () -> Boolean) {
+    internal fun pauseConfirmed(selection: RuntimeStopSelection, owner: Any, valid: () -> Boolean) {
         check(manager.mutation.holdsLock(owner) && !manager.hasLiveChild && !manager.localStopBusy)
         // 与单独停机共用 transition 的独占检查。项目写入另有更严格的完整追踪要求。
-        commitPause(backend) {
-            manager.mutation.holdsLock(owner) && !manager.hasLiveChild && !manager.localStopBusy && valid()
+        commitPause(find(selection.idle)) {
+            manager.mutation.holdsLock(owner) && !manager.hasLiveChild && !manager.localStopBusy &&
+                valid() && selection.drained(stopSelection())
         }
     }
 
     private fun commitPause(backend: RuntimeBackend, valid: () -> Boolean) {
-        requireCurrent(backend)
         transition(invalidateWorkspace = true) {
+            requireCurrent(backend)
             check(valid())
             saveStopped(true)
         }
@@ -400,6 +435,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
 
     suspend fun inspect() = exclusive {
+        manager.components.reconcileNpmLocked()
         terminalChecks = null
         val measured = benchmark()
         remember(measured)

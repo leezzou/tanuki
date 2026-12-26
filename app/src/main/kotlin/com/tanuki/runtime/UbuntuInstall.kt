@@ -7,15 +7,27 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 
-private fun ubuntuIdentity(marker: File): RuntimeArtifact? {
+private fun readUbuntuMarker(marker: File): String? {
     if (!Files.isRegularFile(marker.toPath(), NOFOLLOW_LINKS) || marker.length() !in 1..256) return null
-    return RuntimeCatalog.ubuntuFromMarker(marker.readText())
+    return try { marker.readText() } catch (_: java.io.IOException) { null }
 }
+
+private fun ubuntuIdentity(marker: File) = RuntimeCatalog.ubuntuFromMarker(readUbuntuMarker(marker))
+
+/** 客体目录和安装标记都必须在本次受管目录内。保留原始文本用于比对旧工具和准备回执。 */
+internal fun installedUbuntuMarker(root: File): String? {
+    if (!Files.isDirectory(root.parentFile.toPath(), NOFOLLOW_LINKS) ||
+        !Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) return null
+    return readUbuntuMarker(File(root, ".base-verified"))?.takeIf { RuntimeCatalog.ubuntuFromMarker(it) != null }
+}
+
+internal fun pendingUbuntu(root: File) = ubuntuIdentity(File(root, ".base-uncommitted"))
 
 /** 已完成整包校验、解压和启动探针的目录只需补完提交，不再预留第二套解压空间。 */
 internal suspend fun resumeUbuntuBase(root: File, free: Long, finishLinks: suspend () -> Unit): Boolean {
     val verified = File(root, ".base-verified")
-    check(Files.notExists(root.toPath(), NOFOLLOW_LINKS) || Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) {
+    check(Files.isDirectory(root.parentFile.toPath(), NOFOLLOW_LINKS) &&
+        (Files.notExists(root.toPath(), NOFOLLOW_LINKS) || Files.isDirectory(root.toPath(), NOFOLLOW_LINKS))) {
         "Ubuntu 环境目录无效，已保留原文件"
     }
     if (Files.exists(verified.toPath(), NOFOLLOW_LINKS)) {

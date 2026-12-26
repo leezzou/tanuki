@@ -14,7 +14,7 @@ class BaseVerificationTest {
     @get:Rule val temporary = TemporaryFolder()
     private var identity: String? = "fixture"
     private var proof: String? = null
-    private val tools = RequiredToolsStatus(true, emptyList(), "ubuntu digest", 1L)
+    private val tools = RequiredToolsStatus(true, emptyList(), "${RuntimeManager.UBUNTU} ${RuntimeManager.UBUNTU_SHA}", 1L)
 
     private fun verification() = BaseVerification({ identity }, { proof }, { proof = it })
 
@@ -207,7 +207,7 @@ class BaseVerificationTest {
     }
 
     @Test fun pendingVerificationDoesNotOverrideRecoveryOrAnActiveService() {
-        val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true, ubuntuVersion = "ubuntu")
+        val installed = ComponentInventory(ubuntuInstalled = true, nodeInstalled = true, ubuntuVersion = RuntimeManager.UBUNTU)
         val local = Snapshot(environment = EnvironmentState.READY)
         fun prepare(s: Snapshot, verified: Boolean = false, dsh: Boolean = false) =
             checkedPreparation(s, installed.copy(dshInstalled = dsh), tools,

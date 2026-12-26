@@ -34,7 +34,7 @@ class LocalPreparationTest {
         }
     }
     private val components = ComponentInventory(true, true, true, ubuntuVersion = "24.04.5")
-    private val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 synthetic-hash", 123)
+    private val tools = RequiredToolsStatus(true, emptyList(), "24.04.5 ${RuntimeManager.UBUNTU_SHA}", 123)
     private val ready = Snapshot(environment = EnvironmentState.READY)
 
     @Test fun baseInstallCanFinishWithNoAgentAndNoDshMetadata() {
@@ -61,6 +61,13 @@ class LocalPreparationTest {
     @Test fun ubuntuReadyAloneCannotStartOrOpenChat() {
         assertEquals(LocalPreparationAction.INITIALIZE,
             localPreparationAction(ready, ComponentInventory(ubuntuInstalled = true), tools))
+    }
+
+    @Test fun toolsFromAnotherImageWithTheSameVersionDoNotAuthorizePreparation() {
+        for (entry in listOf(components, components.copy(dshInstalled = false))) {
+            val other = tools.copy(ubuntuMarker = "24.04.5 " + "0".repeat(64))
+            assertEquals(LocalPreparationAction.TOOLS, localPreparationAction(ready, entry, other))
+        }
     }
 
     @Test fun completeProgramsWithoutMatchingToolsRequireToolPreparation() {

@@ -354,7 +354,21 @@ class WorkspaceStorageTest {
         fixture {
             val manager = runtime()
             assertTrue(manager.awaitInitialized())
-            // 仅在合成清单标记已选择 DSH。未安装时直接忽略启动，另有用例验证。
+            // 容量判断前会重新核对基础组件。为这个独立目录准备可核验的安装布局，不执行任何夹具文件。
+            val image = RuntimeCatalog.ubuntu.first()
+            paths.root.mkdirs()
+            File(paths.root, ".base-verified").writeText("${image.version} ${image.sha256}")
+            val cli = File(paths.node, "lib/node_modules/npm/bin/npm-cli.js")
+            checkNotNull(cli.parentFile).mkdirs()
+            cli.writeText("fixture")
+            assertTrue(cli.setExecutable(true))
+            File(paths.node, "bin").mkdirs()
+            File(paths.node, "bin/node").writeText("fixture")
+            File(paths.node, ".component-version").writeText(RuntimeManager.NODE)
+            Files.createSymbolicLink(File(paths.node, "bin/npm").toPath(), File("../lib/node_modules/npm/bin/npm-cli.js").toPath())
+            manager.components.refresh()
+            assertTrue(manager.components.baseReady())
+            // 只在合成清单标记选中了 DSH，预算检查必须在读取或执行助手前阻止启动。
             manager.components.state.update { it.copy(dshInstalled = true) }
             manager.workspaceStorage.configure(WorkspaceCapacity.MIN_LIMIT)
             allocate(File(paths.workspaces, "grew.bin"), WorkspaceCapacity.MIN_LIMIT + 1024 * 1024)

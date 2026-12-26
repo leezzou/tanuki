@@ -189,13 +189,8 @@ class RuntimeManager(
         val meta = paths.metadata()
         val metadataExists=File(paths.state,"installed.json").exists()
         val selectedVersion=meta.optString("dsh")
-        val selectedEngine=if(selectedVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))File(paths.engines,selectedVersion) else null
-        val installed = components.installedUbuntuVersion()!=null && components.installedNodeVersion()!=null &&
-            File(paths.root, ".base-verified").isFile && File(paths.node, "bin/node").isFile
-        val missingNpm = installed && !npmLauncherReady(paths.node)
-        val dshInstalled = installed && meta.optBoolean("ready") && meta.has("dsh") && meta.has("node") && meta.has("ubuntu") && File(paths.root, ".base-verified").isFile &&
-            selectedEngine!=null &&
-            File(selectedEngine,".installed").isFile && File(selectedEngine,"node_modules/@deepseek-ai/dsh/lib/bin.js").isFile
+        val base = components.readBase(meta)
+        val dshInstalled = base.clientInstalled && verifiedDshForUse(paths.engines, meta) != null
         val previous = paths.read("service")
         // 进程重启后恢复安全模式/试用状态；试用运行中进程消失视为试用失败，回到安全模式。
         val persistedRecovery = failurePolicy.decode(paths.read("failure-state"))
@@ -203,12 +198,8 @@ class RuntimeManager(
         recoveryState.value = restoredRecovery
         if (restoredRecovery != persistedRecovery) runCatching { paths.atomic("failure-state", failurePolicy.encode(restoredRecovery)) }
         val processLossNote = restoredRecovery.mode == RecoveryMode.SAFE && persistedRecovery.mode == RecoveryMode.PROBATION
-        val initialEnvironment = when {
-            missingNpm -> EnvironmentState.REPAIR
-            installed -> EnvironmentState.READY
-            metadataExists || paths.stage.exists() || paths.read("transaction") != null -> EnvironmentState.REPAIR
-            else -> EnvironmentState.ABSENT
-        }
+        val initialEnvironment = base.baseEnvironment(backends.changes.recoveryPending,
+            unfinished = metadataExists || paths.stage.exists() || paths.read("transaction") != null)
         val initialService = if (!dshInstalled) ServiceState.STOPPED else when (previous) {
             "running", "starting", "interrupted" -> ServiceState.INTERRUPTED
             "failed" -> ServiceState.FAILED
@@ -218,8 +209,14 @@ class RuntimeManager(
             service = initialService,
             error = restoredRuntimeError(initialEnvironment, initialService, dshInstalled && processLossNote) { paths.read("last-error") },
             confinement = runCatching { Confinement.valueOf(paths.read("confinement") ?: "UNKNOWN") }.getOrDefault(Confinement.UNKNOWN),
-            stage = if (missingNpm) "npm 需要修复" else if (installed) "基础环境已安装" else "准备 Ubuntu、Node.js 和开发工具",
-            ubuntu = components.installedUbuntuVersion() ?: meta.optString("ubuntu", "未安装"), node = components.installedNodeVersion() ?: meta.optString("node", "未安装"), dsh = if (dshInstalled) selectedVersion else "未安装",
+            stage = when {
+                base.incompleteUbuntu -> UBUNTU_REPAIR_NOTICE
+                base.incompleteNode -> "Node.js 需要修复"
+                base.npmMissing -> "npm 需要修复"
+                base.clientInstalled -> "基础环境已安装"
+                else -> "准备 Ubuntu、Node.js 和开发工具"
+            },
+            ubuntu = base.ubuntuVersion, node = base.nodeVersion, dsh = if (dshInstalled) selectedVersion else "未安装",
             recovery = restoredRecovery)
         // 本地磁盘恢复不能覆盖期间已建立的远程连接或其渲染失败状态。
         state.update { current -> restoredSnapshot.copy(remote = current.remote, web = current.web, events = current.events) }
@@ -243,11 +240,11 @@ class RuntimeManager(
         (restoreRecovery.exceptionOrNull() ?: firstSwitch.exceptionOrNull())?.let { error -> state.update { it.copy(update=UpdateState.RECOVERY_REQUIRED,error=Redact.text(error.message ?: "数据恢复中断")) } }
         if(paths.read("transaction")=="background-probe")state.update { it.copy(stage="上次后台自检未完整结束，未自动重放") }
         componentRecovery.exceptionOrNull()?.let { error -> state.update { it.copy(environment=EnvironmentState.REPAIR,error=Redact.text(error.message ?: "组件恢复未完成")) } }
-        components.refresh(false)
+        components.publishInventory(base, meta, updateEnvironment = false)
         // 在首次终端、对话或后台自检之前恢复测量，打开设置不能改变当前运行方式。
         runCatching { backends.restoreMeasurements() }
         runCatching {
-            val marker = File(paths.root,".base-verified").takeIf { it.isFile }?.readText().orEmpty()
+            val marker = components.ubuntuMarker()
             val saved = JSONObject(paths.read("required-tools.json") ?: "{}")
             if (marker.isNotEmpty() && saved.optInt("schema") == RuntimeRequirements.PROFILE && saved.optString("ubuntuMarker") == marker) {
                 val missing = saved.getJSONArray("missing")
@@ -622,6 +619,9 @@ class RuntimeManager(
             if (backends.current !== backend) throw LaunchSelectionRequired()
             if (!backend.maintenance.supportsBaseInstallation)
                 throw MaintenanceUnavailable("当前运行方式不支持安装或修复基础环境")
+            if (!backends.changes.recoveryPending && !components.journalPending() &&
+                components.readBase(paths.metadata()).incompleteUbuntu)
+                throw MaintenanceUnavailable(UBUNTU_REPAIR_NOTICE)
         }
     ) {
         check(state.value.update != UpdateState.RECOVERY_REQUIRED) { "请先在运行状态与恢复中完成数据恢复" }
@@ -688,7 +688,7 @@ class RuntimeManager(
         start()
     }
     internal fun publishRequiredTools(missing: List<String>) {
-        val marker = File(paths.root,".base-verified").takeIf { it.isFile }?.readText().orEmpty()
+        val marker = components.ubuntuMarker()
         val checked = RequiredToolsStatus(true, missing, marker, System.currentTimeMillis())
         paths.atomic("required-tools.json", JSONObject().put("schema",RuntimeRequirements.PROFILE).put("ubuntuMarker",marker)
             .put("checkedAt",checked.checkedAt).put("missing",org.json.JSONArray(missing)).toString())
@@ -740,6 +740,7 @@ class RuntimeManager(
         if (!awaitInitialized()) return@withContext
         try {
             components.verification.inspectExisting(mutation, retry, wait = rootReview == null, force = force) {
+                components.reconcileNpmLocked()
                 val current = state.value
                 if (!current.remote.usingPhone || current.environment != EnvironmentState.READY ||
                     current.update == UpdateState.RECOVERY_REQUIRED || busyForSwitch() || hasLiveChild ||
@@ -1184,6 +1185,9 @@ class RuntimeManager(
         """.trimIndent()
         val engine = if (baseOnly) "" else engineVersion ?: paths.metadata().optString("dsh", DSH)
         require(baseOnly || engine.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?")))
+        check(baseOnly || DshVersions.isLockVerified(paths.engines, engine)) {
+            "DSH 依赖锁无法核实，请在组件维护中重新安装 DSH"
+        }
         val isolated=File(paths.runtime,"diagnostics-data")
         val result = runRuntimeDiagnostics(
             local = {
@@ -1481,7 +1485,15 @@ class RuntimeManager(
                         selection = dshLaunch(safe, state.value.update == UpdateState.RESTORED_PENDING_CHECK,
                             automatic, early) { backends.picker().launchTarget(workspaceGeneration) }
                         selection?.requireCurrent(backends.workspaceGeneration.value)
+                        val selected = selection?.let { backends.find(it.id) } ?: backends.compatible
+                        check(selected.maintenance.baseReady()) { "运行环境已变化，请重新检查基础组件" }
                         workspaceStorage.requireCanStart()
+                        // 排队期间程序记录可能失效。启动计数和安全模式保持原状，不为坏锁准备插件或排队重启。
+                        fun currentDsh(): String = verifiedDshForUse(paths.engines, paths.metadata()) ?: run {
+                            components.refresh()
+                            throw DshRepairRequired()
+                        }
+                        val v = currentDsh()
                         // 排队期间设备授权可能已变。复核选择和工作区后才提交本次试用或重启计数。
                         synchronized(this@RuntimeManager) {
                             if (stopping || runtimeGeneration != attemptId) throw CancellationException("启动请求已失效")
@@ -1500,7 +1512,11 @@ class RuntimeManager(
                         attempt.trace.phase(StartupStage.WORKSPACE)
                         ensureWorkspaceSupport()
                         clearLocalEndpoint()
-                        val v = paths.metadata().getString("dsh")
+                        // 准备工作可能耗时，不能在等待后执行已变更的程序。
+                        if (currentDsh() != v) {
+                            components.refresh()
+                            throw DshRepairRequired()
+                        }
                         if (!safe && state.value.update == UpdateState.RESTORED_PENDING_CHECK) {
                             DataSnapshots.requireRestoredDsh(paths, v)
                         }
@@ -1518,7 +1534,6 @@ class RuntimeManager(
                         // 正常模式只给客体受控客户端；安全模式不加载用户插件/配置，也不挂载手机写入工具。
                         if (!safe) phoneFiles.start()
                         attempt.trace.phase(StartupStage.PROCESS)
-                        val selected = selection?.let { backends.find(it.id) } ?: backends.compatible
                         fun isCurrent() = runtimeGeneration == attemptId && !stopping
                         var sessionToolsChecked = false
                         var fallback = ""

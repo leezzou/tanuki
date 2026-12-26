@@ -268,6 +268,8 @@ class _HubPageState extends State<_HubPage> {
           ? '正在停止'
           : chat.has('busy')
           ? '准备中'
+          : !remote && chat.has('ubuntuIncomplete')
+          ? 'Ubuntu 待修复'
           : !remote && chat.has('npmMissing')
           ? 'npm 待修复'
           : !remote && chat.has('online')

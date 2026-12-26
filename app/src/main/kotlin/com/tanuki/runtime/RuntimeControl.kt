@@ -32,9 +32,10 @@ internal fun runtimeBlocker(
     else -> null
 }
 
-// 下载中断的空目录仍走普通安装。已有组件或未结束的组件事务可发起修复，用户数据恢复优先。
+// 数据恢复优先，未完成的组件事务仍可修复。损坏的 Ubuntu 只能经组件卡单独确认重装。
 internal fun canRepairBase(inventory: ComponentInventory, ready: Boolean, journal: Boolean, restore: Boolean): Boolean =
-    !restore && (ready || journal || inventory.incompleteNode || inventory.nodeInstalled || inventory.ubuntuInstalled)
+    !restore && (journal || !inventory.incompleteUbuntu &&
+        (ready || inventory.incompleteNode || inventory.nodeInstalled || inventory.ubuntuInstalled))
 
 // 重启先持久化停止，再检查客体。失败不表示回到了操作前，回传实际启停和授权状态。
 // 只允许已知的保存错误提供固定文案，不传递诊断输出、进程参数或路径。
@@ -119,6 +120,12 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         context.startForegroundService(Intent(context, RuntimeService::class.java).setAction(action))
     }
 
+    // 这里只指向既有组件卡。版本、占用与权限由用户确认后走原组件入口复核。
+    private fun canOfferUbuntuReinstall(maintenance: BackendMaintenance) =
+        runtime.components.state.value.incompleteUbuntu && !runtime.state.value.update.protectsData &&
+            ComponentOperation.REINSTALL in maintenance.controls.ubuntu &&
+            !owner.changes.recoveryPending && !runtime.components.journalPending()
+
     private fun blocker(terminals: Int) = runtimeBlocker(
         runtime.state.value.service, terminals, runtime.localAgentCount,
         runtime.fileTransfers.state.value.isNotEmpty(),
@@ -135,7 +142,8 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             val target = if (action == "select") owner.find(requireNotNull(value)) else current
             val review = RootBaseReview.forAction(action, owner.accessOf(target), owner.rootAccess, activeRequest)
             when (action) {
-                "read", "sample", "usage" -> Unit
+                "read", "usage" -> runtime.components.reconcileNpmIfIdle()
+                "sample" -> Unit
                 "inspect" -> owner.inspect()
                 "automatic" -> owner.selectAutomatic(includeRoot = enabled == true)
                 "root" -> owner.authorizeRoot(requireNotNull(enabled))
@@ -146,6 +154,8 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 "repair" -> {
                     if (runtime.state.value.update == UpdateState.RECOVERY_REQUIRED)
                         return@withContext mapOf("error" to "请先在运行状态与恢复中完成数据恢复。")
+                    if (canOfferUbuntuReinstall(current.maintenance))
+                        return@withContext mapOf("error" to UBUNTU_REPAIR_NOTICE, "ubuntuReinstall" to true)
                     check(current.maintenance.canRepair(current.maintenance.baseReady()))
                     check(!runtime.hasLiveChild && !runtime.busyForSwitch() && runtime.fileTransfers.state.value.isEmpty())
                     service("RUNTIME_REPAIR")
@@ -166,7 +176,9 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             val blocker = blocker(runtime.terminals.list().count { it["state"] == "running" })
             val mapping = if (action == "mount") owner.projectStatus(current) else emptyMap()
             return@withContext mapping + runtimeActionFailure(action, failure, blocker, owner.stopped,
-                owner.rootAccess.status, current.maintenance::baseReady)
+                owner.rootAccess.status) {
+                current.maintenance.baseReady() || (action == "start" && owner.clientOnly(current))
+            }
         }
         // 从停止或手动选择失效恢复时，页面仍在前台也应有一次离线复核机会。
         if (rootReview != null || action == "inspect") {
@@ -174,7 +186,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             // 特权复核仅在原请求内执行，首次申请授权不追加检查。
             runtime.checkExistingBase(retry = true, rootReview = rootReview, force = action == "inspect")
         } else if (action in setOf("start", "restart", "select", "automatic") ||
-            (action == "read" && enabled == true)) {
+            (action == "read" && enabled == true && !current.maintenance.npmMissing)) {
             runtime.scope.launch { runtime.checkExistingBase() }
         }
         val picker = owner.picker()
@@ -210,7 +222,10 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val caps = selected.getCapabilities()
         val ready = selected.maintenance.baseReady()
         stats + mapping + mapOf(
-            "ready" to ready, "repairable" to selected.maintenance.canRepair(ready), "npmMissing" to selected.maintenance.npmMissing, "active" to decision.active,
+            "ready" to ready, "repairable" to selected.maintenance.canRepair(ready),
+            "clientOnly" to (!ready && decision.active != null && !picker.fallback && owner.clientOnly(selected)),
+            "ubuntuReinstall" to canOfferUbuntuReinstall(selected.maintenance),
+            "npmMissing" to selected.maintenance.npmMissing, "active" to decision.active,
             "title" to (if (decision.active != null) selected.title else "无可用方式"),
             "engines" to options, "recommended" to decision.recommended,
             "verified" to decision.activeVerified,

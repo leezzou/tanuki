@@ -92,7 +92,7 @@ internal fun requireWorkspaceSegment(name: String) {
     }
 }
 
-/** 普通应用目录是当前四种运行方式共用的持久层。只把明确声明的目录映射到文件管理器。 */
+/** 普通应用目录是各运行方式共用的持久层。只把明确声明的目录映射到文件管理器。 */
 internal class AndroidWorkspace(
     base: File,
     private val projects: File,

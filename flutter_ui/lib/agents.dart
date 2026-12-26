@@ -77,9 +77,10 @@ String? _agentRuntimeIssue(ChatModel chat, {bool receipt = true}) {
 }
 
 bool _dshInstalled(ChatModel chat) =>
-    chat.has('installed') ||
     chat.has('online') ||
-    RegExp(r'^\d+\.\d+\.\d+').hasMatch(chat.text('dsh'));
+    (chat.has('remote') || !chat.has('dshNeedsRepair')) &&
+        (chat.has('installed') ||
+            RegExp(r'^\d+\.\d+\.\d+').hasMatch(chat.text('dsh')));
 bool _chooseAgentFirst(ChatModel chat) =>
     !chat.has('cli') &&
     !chat.has('remote') &&
@@ -291,6 +292,13 @@ Future<void> chooseAgent(
         !chat.has('sshOnly')) {
       _pushHub(context, _RuntimePage(chat));
       if (!chat.has('busy')) await chat.action('hubCheck');
+    } else if (result == 'repairDsh') {
+      if (!chat.has('remote') &&
+          !chat.has('sshOnly') &&
+          !chat.has('busy') &&
+          chat.has('dshNeedsRepair')) {
+        await chat.action('maintenance');
+      }
     } else if (result == 'installDsh') {
       if (!chat.has('remote') && chat.has('agentReady') && !chat.has('busy')) {
         await chat.action('hubInstallDsh');
@@ -1099,6 +1107,8 @@ class _AgentPickerState extends State<_AgentPicker> {
       final ready = _agentReady(chat) && issue == null;
       final ssh = chat.has('sshOnly');
       final installDsh = ready && !remote && !_dshInstalled(chat);
+      final repairDsh = installDsh && !ssh && chat.has('dshNeedsRepair');
+      final dshAction = repairDsh ? 'repairDsh' : 'installDsh';
       final colors = Theme.of(ctx).colorScheme;
       final inventory = chat.rows('agentSetup');
       final problem =
@@ -1377,7 +1387,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                 leading: const _Sprout(size: 26),
                 title: Text(ready ? 'DSH' : '准备本机环境'),
                 subtitle: installDsh
-                    ? const Text('DeepSeek Harness')
+                    ? Text(repairDsh ? '前往组件维护' : 'DeepSeek Harness')
                     : ready
                     ? Text(chat.has('online') ? '返回已有对话' : '启动本机服务')
                     : null,
@@ -1385,8 +1395,8 @@ class _AgentPickerState extends State<_AgentPicker> {
                     ? TextButton(
                         onPressed: locked
                             ? null
-                            : () => Navigator.pop(ctx, 'installDsh'),
-                        child: const Text('安装'),
+                            : () => Navigator.pop(ctx, dshAction),
+                        child: Text(repairDsh ? '修复 DSH' : '安装'),
                       )
                     : ready && !remote && chat.text('dsh').isNotEmpty
                     ? TextButton(
@@ -1401,7 +1411,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                     : () => Navigator.pop(
                         ctx,
                         installDsh
-                            ? 'installDsh'
+                            ? dshAction
                             : ready
                             ? 'DSH'
                             : 'start',

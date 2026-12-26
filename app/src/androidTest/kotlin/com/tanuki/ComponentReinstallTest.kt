@@ -38,6 +38,59 @@ class ComponentReinstallTest {
         RuntimeManager.deleteTree(directory)
     }
 
+    /** 损坏的原镜像不授予安装或启动资格，也不能触发替换、下载、改写回执或删除现有数据。 */
+    @Test fun damagedImageCannotUseAnOlderInstallationReceipt(): Unit = runBlocking(Dispatchers.IO) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("douyaFixture") == "isolated")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName.endsWith(".rewrite.workspacecheck"))
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "invalid-base-").toFile()
+        val fixture = FixtureContext(context, directory)
+        val paths = Paths(fixture)
+        val old = File(paths.root, ".base-verified")
+        val wrong = RuntimeManager.UBUNTU + " " + "0".repeat(64)
+        marker(old, wrong)
+        marker(File(paths.node, ".component-version"), RuntimeManager.NODE)
+        marker(File(paths.node, "bin/node"), "node-fixture")
+        val project = File(paths.workspaces, "keep/project.txt")
+        marker(project, "project-fixture")
+        paths.atomic("base-verification","old-receipt")
+        paths.atomic("required-tools.json", JSONObject().put("schema",RuntimeRequirements.PROFILE)
+            .put("ubuntuMarker",wrong).put("missing",org.json.JSONArray()).put("checkedAt",1L).toString())
+        val manager = RuntimeManager(fixture)
+        try {
+            check(manager.awaitInitialized())
+            repeat(2) {
+                assertEquals(EnvironmentState.REPAIR, manager.state.value.environment)
+                val inventory = manager.components.state.value
+                assertTrue(inventory.incompleteUbuntu)
+                assertFalse(inventory.ubuntuInstalled || inventory.developmentReady)
+                val backend = manager.backends.current
+                assertFalse(backend.maintenance.clientInstalled || backend.maintenance.canRunNode())
+                assertFalse(backend.maintenance.canRepair(false))
+                val panel = manager.control.handle("read", null, null)
+                assertEquals(false, panel["repairable"])
+                assertEquals(true, panel["ubuntuReinstall"])
+                val reinstall = ComponentChange(RuntimeComponent.UBUNTU, ComponentOperation.REINSTALL).bind(backend, inventory)
+                assertNull(reinstall.refusal(backend, manager.state.value, inventory))
+                assertEquals(UBUNTU_REPAIR_NOTICE, manager.control.handle("repair", null, null)["error"])
+                assertFalse(manager.hasActiveOperation)
+                assertFalse(manager.requiredTools.value.passed)
+                assertNotEquals(BaseStatus.VERIFIED, manager.components.verification.status.value)
+                for (component in RuntimeComponent.entries) {
+                    val request = ComponentChange(component, ComponentOperation.INSTALL).bind(backend, inventory)
+                    assertNotNull(request.refusal(backend,manager.state.value,inventory))
+                }
+                manager.components.refresh()
+            }
+            assertEquals(wrong, old.readText())
+            assertEquals("node-fixture", File(paths.node,"bin/node").readText())
+            assertEquals("project-fixture", project.readText())
+            assertEquals("old-receipt", paths.read("base-verification"))
+            assertNull(paths.read("transaction"))
+            assertFalse(manager.hasLiveChild || manager.backends.rootAccess.allowed)
+        } finally { cleanup(manager,directory) }
+    }
+
     /** 合成组件标记只用于进入准入检查，不安装或执行客体，不改设备的运行方式。 */
     @Test fun refusedBackgroundCheckPreservesHealthAndReport(): Unit = runBlocking(Dispatchers.IO) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -293,6 +346,73 @@ class ComponentReinstallTest {
         } finally { cleanup(m, directory) }
     }
 
+    /** 只用临时组件标记和入口文件。缺失时的主动检测不得启动客体、改写安装记录或解除停机。 */
+    @Test fun npmLauncherLossIsVisibleToInspectionAndRestorationToRead(): Unit = runBlocking(Dispatchers.IO) {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("douyaFixture") == "isolated")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName.endsWith(".rewrite.workspacecheck"))
+        assumeTrue("本机可用后端需要 ARM64", "arm64-v8a" in android.os.Build.SUPPORTED_64_BIT_ABIS)
+        val directory = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "npm-entry-").toFile()
+        val fixture = FixtureContext(context, directory)
+        val paths = Paths(fixture)
+        marker(File(paths.root, ".base-verified"), RuntimeManager.UBUNTU + " " + RuntimeManager.UBUNTU_SHA)
+        marker(File(paths.node, ".component-version"), RuntimeManager.NODE)
+        marker(File(paths.node, "bin/node"), "fixture")
+        val cli = File(paths.node, "lib/node_modules/npm/bin/npm-cli.js")
+        marker(cli, "fixture")
+        check(cli.setExecutable(true, true))
+        val npm = File(paths.node, "bin/npm").toPath()
+        android.system.Os.symlink("../lib/node_modules/npm/bin/npm-cli.js", npm.toString())
+        val saved = npm.resolveSibling("held-npm")
+        EngineLaunchPreferences.select(fixture, EngineLaunchMode.PROOT)
+        check(fixture.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE).edit().putBoolean("stopped", true).commit())
+        val m = RuntimeManager(fixture)
+        try {
+            check(m.awaitInitialized() && m.backends.stopped)
+            val initial = m.components.state.value
+            assertTrue(initial.developmentReady)
+            val metadata = paths.read("installed.json")
+            val selection = EngineLaunchPreferences.snapshot(fixture)
+            assertEquals(true, m.control.handle("read", null, null)["ready"])
+            m.mutation.withLock {
+                java.nio.file.Files.move(npm, saved)
+                // 组件更换中不能把瞬间缺失发布为一次损坏，也不能等待当前维护者。
+                val blocked = withTimeout(5_000) { m.control.handle("read", null, null) }
+                assertEquals(false, blocked["ready"])
+                assertEquals(false, blocked["clientOnly"])
+                assertEquals(initial, m.components.state.value)
+            }
+            val inspected = m.control.handle("inspect", null, null)
+            assertEquals(true, inspected["stopped"])
+            assertEquals(true, inspected["clientOnly"])
+            assertEquals(true, inspected["npmMissing"])
+            assertEquals(false, inspected["ready"])
+            assertEquals(EnvironmentState.REPAIR, m.state.value.environment)
+            assertEquals(initial.copy(npmMissing = true), m.components.state.value)
+            java.nio.file.Files.move(saved, npm)
+            val restored = m.control.handle("read", null, null)
+            assertEquals(false, restored["clientOnly"])
+            assertEquals(false, restored["npmMissing"])
+            assertEquals(true, restored["ready"])
+            assertEquals(initial, m.components.state.value)
+            assertEquals(EnvironmentState.READY, m.state.value.environment)
+            // 直接复核也要在就绪准入前同步入口。停机期间不执行合成客体。
+            java.nio.file.Files.move(npm, saved)
+            m.checkExistingBase(force = true)
+            assertEquals(initial.copy(npmMissing = true), m.components.state.value)
+            assertEquals(EnvironmentState.REPAIR, m.state.value.environment)
+            java.nio.file.Files.move(saved, npm)
+            m.checkExistingBase(force = true)
+            assertEquals(initial, m.components.state.value)
+            assertEquals(EnvironmentState.READY, m.state.value.environment)
+            assertNotEquals(BaseStatus.VERIFIED, m.components.verification.status.value)
+            assertEquals(metadata, paths.read("installed.json"))
+            assertEquals(selection, EngineLaunchPreferences.snapshot(fixture))
+            assertTrue(m.backends.stopped)
+            assertFalse(m.hasLiveChild || m.backends.rootAccess.allowed)
+        } finally { cleanup(m, directory) }
+    }
+
     /** 只验证临时环境的事务与偏好。未安装任何客体，不下载组件或运行命令。 */
     @Test fun recoveredComponentReplacementDropsOldResultsButKeepsUserChoice(): Unit = runBlocking(Dispatchers.IO) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -426,6 +546,74 @@ class ComponentReinstallTest {
             assertFalse(File(m.paths.pnpm, "${RuntimeManager.PNPM}/.verified").exists())
             val (pluginArchive, pluginHash) = archives.last()
             assertFalse(m.paths.downloads.list().orEmpty().any { it.startsWith(pluginArchive) })
+            // 在无 DSH 的真实临时环境里只移走 npm 入口，不修改 Node.js 或工具回执。
+            val npm = File(m.paths.node, "bin/npm").toPath()
+            val saved = npm.resolveSibling("npm.fixture")
+            java.nio.file.Files.move(npm, saved)
+            try {
+                assertFalse(m.components.state.value.npmMissing)
+                suspend fun assertClientOnly(stopped: Boolean, enabled: Boolean? = null) {
+                    val result = m.control.handle("read", null, enabled)
+                    assertEquals(true, result["clientOnly"])
+                    assertEquals(stopped, result["stopped"])
+                    assertEquals(false, result["ready"])
+                    assertEquals(true, result["npmMissing"])
+                    assertEquals(EnvironmentState.REPAIR, m.state.value.environment)
+                    assertNotEquals(BaseStatus.VERIFIED, m.components.verification.status.value)
+                    assertFalse(m.components.state.value.dshInstalled)
+                    assertFalse(m.hasLiveChild)
+                    assertEquals(selection, EngineLaunchPreferences.snapshot(m.context))
+                }
+                assertClientOnly(false, enabled = true)
+                owner.current.stop()
+                assertClientOnly(true)
+                assertTrue(runCatching { owner.current.restart() }.isFailure)
+                assertTrue(owner.stopped)
+                assertFalse(m.components.journalPending())
+                m.paths.atomic("component-transaction", "fixture")
+                try {
+                    assertEquals(false, m.control.handle("read", null, null)["clientOnly"])
+                    assertTrue(runCatching { owner.current.start() }.isFailure)
+                    assertTrue(owner.stopped)
+                    assertEquals("fixture", m.paths.read("component-transaction"))
+                } finally {
+                    m.paths.deleteState("component-transaction")
+                }
+                owner.current.start()
+                assertClientOnly(false)
+                nodeVersion()
+                assertData()
+            } finally {
+                java.nio.file.Files.move(saved, npm)
+            }
+            suspend fun assertRestored() {
+                val result = m.control.handle("read", null, null)
+                assertEquals(true, result["ready"])
+                assertEquals(false, result["npmMissing"])
+                assertEquals(false, result["clientOnly"])
+                assertEquals(EnvironmentState.READY, m.state.value.environment)
+                assertFalse(m.components.state.value.npmMissing)
+                assertEquals(selection, EngineLaunchPreferences.snapshot(m.context))
+            }
+            assertRestored()
+            // 停机之后才丢失 npm。直接启动原后端，不得依赖先打开设置或手工刷新。
+            owner.current.stop()
+            java.nio.file.Files.move(npm, saved)
+            try {
+                assertTrue(owner.stopped)
+                assertFalse(m.components.state.value.npmMissing)
+                owner.current.start()
+                assertFalse(owner.stopped)
+                assertTrue(m.components.state.value.npmMissing)
+                assertEquals(EnvironmentState.REPAIR, m.state.value.environment)
+                assertFalse(owner.current.maintenance.baseReady())
+                assertFalse(m.hasLiveChild)
+                nodeVersion()
+                assertData()
+            } finally {
+                java.nio.file.Files.move(saved, npm)
+            }
+            assertRestored()
             repairNpmWithoutStartingDsh(m)
             assertEquals(nodeHash, Downloader.hash(File(m.paths.node, "bin/node")))
             nodeVersion(); assertData()
@@ -450,10 +638,81 @@ class ComponentReinstallTest {
             assertEquals(RuntimeManager.PNPM,pnpm.stdout.trim())
             assertEquals(nodeHash,Downloader.hash(File(m.paths.node,"bin/node")))
             assertFalse(File(m.paths.state,"component-transaction").exists())
+            recoverBrokenUbuntuAndDsh(m)
+            assertData()
+            assertEquals(nodeHash, Downloader.hash(File(m.paths.node, "bin/node")))
+            nodeVersion()
             android.util.Log.i("TANUKI_PROBE","REAL_COMPONENT_REINSTALL ubuntu=${RuntimeManager.UBUNTU} node=${RuntimeManager.NODE} pnpm=${RuntimeManager.PNPM} data_preserved=true")
         } finally {
             try { cleanup(m,directory) } finally { InstrumentationRegistry.getInstrumentation().runOnMainSync { foreground.finish() } }
         }
+    }
+
+    /** 两个组件同时损坏时，重装系统不执行有问题的助手，保留它的文件供后续独立修复。 */
+    private suspend fun recoverBrokenUbuntuAndDsh(m: RuntimeManager) {
+        val version = "0.3.0-rc.2"
+        val engine = File(m.paths.engines, version)
+        val bin = File(engine, "node_modules/@deepseek-ai/dsh/lib/bin.js")
+        val js = "require('fs').writeFileSync(__dirname + '/started', 'unexpected')"
+        assertFalse(engine.exists())
+        assertNull(m.paths.read("installed.json"))
+        marker(bin, js)
+        marker(File(engine, ".installed"), "0".repeat(64))
+        val image = File(m.paths.root, ".base-verified")
+        assertTrue(image.isFile)
+        image.writeText(RuntimeManager.UBUNTU + " " + "0".repeat(64))
+        val meta = JSONObject().put("ready", true).put("dsh", version)
+            .put("ubuntu", RuntimeManager.UBUNTU).put("node", RuntimeManager.NODE)
+        m.paths.atomic("installed.json", meta.toString())
+        m.components.refresh()
+        check(m.components.state.value.incompleteUbuntu)
+        check(!m.components.state.value.dshInstalled)
+        m.backends.current.stop()
+        m.components.install(RuntimeComponent.UBUNTU, force = true)
+        awaitIdle(m)
+        val state = m.components.state.value
+        assertTrue(state.ubuntuInstalled && !state.incompleteUbuntu && state.nodeInstalled)
+        assertFalse(state.dshInstalled)
+        assertEquals(version, state.repairableDsh)
+        assertEquals(version, m.paths.metadata().getString("dsh"))
+        assertEquals(js, bin.readText())
+        assertFalse(File(bin.parentFile, "started").exists())
+        assertFalse(File(engine, "package-lock.json").exists())
+        assertEquals("0".repeat(64), File(engine, ".installed").readText())
+        assertNull(m.paths.read("component-transaction"))
+        assertTrue(m.backends.stopped)
+        m.backends.current.start()
+        assertFalse(m.backends.stopped)
+        assertFalse(m.hasLiveChild)
+        assertTrue(m.components.state.value.needsDshRepair)
+
+        // 恢复一个有效的合成锁，读取清单后再移走锁，复现点击和真正启动之间的状态变化。
+        m.backends.selectAutomatic(includeRoot = false)
+        val lock = File(engine, "package-lock.json").apply { writeText("{}") }
+        File(engine, ".installed").writeText(Downloader.hash(lock))
+        m.components.refresh()
+        assertTrue(m.components.state.value.dshInstalled)
+        assertFalse(m.components.state.value.needsDshRepair)
+        val recovery = m.state.value.recovery
+        val stored = m.paths.read("failure-state")
+        val previous = m.state.value.failureRevision
+        check(lock.delete())
+        m.start()
+        withTimeout(30_000) {
+            while (m.state.value.failureRevision == previous) delay(25)
+        }
+        assertFalse(m.hasLiveChild || m.hasPendingAutoRestart)
+        assertEquals(FailureCause.CHECKSUM, m.state.value.failure?.cause)
+        assertEquals(FailureActionKind.VIEW_VERSIONS, m.state.value.failure?.primaryAction?.kind)
+        assertEquals(recovery, m.state.value.recovery)
+        assertEquals(stored, m.paths.read("failure-state"))
+        assertTrue(m.components.state.value.needsDshRepair)
+        assertEquals("未安装", m.state.value.dsh)
+        assertFalse(File(bin.parentFile, "started").exists())
+        InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+            putString("componentRepair", "ubuntu-restored dsh-retained inactive")
+            putString("componentStart", "invalid-lock no-retry")
+        })
     }
 
     /** 只删除本用例刚安装的 npm 入口。用户已选另一版时，修复仍应使用原有官方版本。 */

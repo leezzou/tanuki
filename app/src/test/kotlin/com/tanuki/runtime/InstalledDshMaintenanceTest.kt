@@ -132,6 +132,31 @@ class InstalledDshMaintenanceTest {
         } finally { engines.deleteRecursively() }
     }
 
+    @Test fun damagedDshLockDoesNotBlockRestoringAnUnusableUbuntuOrBecomeRunnable() =
+        withInstalledDsh { engines, meta, lock ->
+            meta.put("ubuntu", RuntimeManager.UBUNTU).put("node", RuntimeManager.NODE)
+            val warnings = mutableListOf<String>()
+            fun candidate() = protectedDshForUbuntuRepair(engines, meta) { warnings.add(it) }
+            assertEquals(old, candidate())
+            assertEquals(old, verifiedDshForUse(engines, meta))
+            assertTrue(warnings.isEmpty())
+            check(lock.delete())
+            assertNull(candidate())
+            assertNull(verifiedDshForUse(engines, meta))
+            assertEquals(old, DshVersions.reinstallVersion(engines, meta))
+            assertTrue(warnings.single().contains("重新安装"))
+            lock.writeText("changed")
+            assertNull(candidate())
+            assertNull(verifiedDshForUse(engines, meta))
+            assertEquals("changed", lock.readText())
+            lock.writeText("{}")
+            assertEquals(old, verifiedDshForUse(engines, meta))
+            assertEquals(old, candidate())
+            assertNull(verifiedDshForUse(engines, meta.put("ready", false)))
+            assertNull(candidate())
+            assertEquals(2, warnings.size)
+        }
+
     @Test fun missingOrSameNodeNeverRunsTheOptionalAgentEvenWhenItsLockIsBroken() =
         withInstalledDsh { engines, meta, lock ->
             lock.delete()

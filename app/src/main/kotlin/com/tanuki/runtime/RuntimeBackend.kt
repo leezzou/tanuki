@@ -124,7 +124,7 @@ internal abstract class LinuxBackend(
     private val launcher get() = manager.launcher
     protected open val componentSupport get() = manager.components.maintenance
     final override val maintenance by lazy { routing.maintenance(componentSupport) }
-    override val workspace: RuntimeWorkspace by lazy { paths.appWorkspace(manager::workspaceActivity) }
+    final override val workspace: RuntimeWorkspace by lazy { owner.workspaceFor(this) }
 
     override fun restriction(): String? = owner.tracking.restriction ?:
         mode?.let { EngineLaunchPreferences.restriction(manager.context, it) }

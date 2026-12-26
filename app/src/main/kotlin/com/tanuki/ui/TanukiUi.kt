@@ -203,7 +203,7 @@ internal val Snapshot.tanukiIdle: Boolean get() = !tanukiBusy &&
 internal enum class TanukiGlyph { Home, Terminal, Layers, Settings, Folder, File, Browser, Back, Refresh, Stop, Chevron, Download, Expand, Contract, Desktop, Scan, Paste, Photo }
 
 /** 宿主只保留最近一次尚未处理的请求，避免退出引导时重新跳到旧页面。 */
-enum class PageDestination { WORKSPACE, CHAT, FILES, BROWSER, REMOTE, APP_UPDATE }
+enum class PageDestination { WORKSPACE, CHAT, FILES, BROWSER, REMOTE, APP_UPDATE, MAINTENANCE }
 
 /** 同一设置页只入栈一次。子页面相互跳转时回到已存在的那一层。 */
 internal fun nextSettingsPath(path: List<String>, section: String): ArrayList<String> {
@@ -295,6 +295,7 @@ fun TanukiUi(model: TanukiUiModel, callbacks: TanukiUiCallbacks,
             PageDestination.BROWSER -> navigate(3)
             PageDestination.REMOTE -> openSection("远程主机")
             PageDestination.APP_UPDATE -> openSection("应用更新")
+            PageDestination.MAINTENANCE -> openSection("组件维护与诊断")
         }
         onPageOpened(destination)
     }
@@ -583,7 +584,9 @@ internal fun EnvironmentSection(model: TanukiUiModel, c: TanukiUiCallbacks, guid
             dependencyHint = "官方 ARM64 精简基础镜像，不含桌面；Node、DSH、项目和配置独立保留",
             progress = ubuntuProgress, operations = controls.ubuntu,
             versions=RuntimeCatalog.ubuntu.map { ComponentVersionOption(it.version,"Ubuntu Base ${it.version} LTS","ARM64 · ${it.size/(1024*1024)} MB · 精简基础镜像") },
-            selectedVersion=comps.selectedUbuntuVersion,guided=guided,failure=ubuntuFailure),
+            selectedVersion=comps.selectedUbuntuVersion,guided=guided,failure=ubuntuFailure,
+            incomplete = comps.incompleteUbuntu,
+            selectionNotice = if (comps.incompleteUbuntu) UBUNTU_REPAIR_NOTICE else ""),
         onSource = { id -> c.selectSource(RuntimeComponent.UBUNTU, id) },
         onInstall = { c.command("UBUNTU_INSTALL") },
         onReinstall = { c.command("UBUNTU_REINSTALL") },

@@ -11,12 +11,11 @@ internal const val START_REQUEST_GENERATION = "runtime-start-generation"
 internal fun Snapshot.permitsLocalClient(inventory: ComponentInventory, dshClaimed: Boolean): Boolean {
     if (!remote.usingPhone || update.protectsData) return false
     // npm 仅用于部分安装任务。DSH 的历史恢复记录不能把可运行的独立客户端挡在修复页。
-    val npmRepair = environment == EnvironmentState.REPAIR && inventory.npmMissing && inventory.ubuntuInstalled &&
-        inventory.nodeInstalled && !inventory.incompleteNode && !operationActive
+    val npmRepair = environment == EnvironmentState.REPAIR && inventory.npmMissing && inventory.clientInstalled && !operationActive
     if (recovery.mode == RecoveryMode.NORMAL)
         return environment in setOf(EnvironmentState.READY, EnvironmentState.ABSENT) || npmRepair
     return !dshClaimed && service in setOf(ServiceState.STOPPED, ServiceState.FAILED, ServiceState.INTERRUPTED) &&
-        (environment == EnvironmentState.READY || npmRepair) && inventory.ubuntuInstalled && inventory.nodeInstalled &&
+        (environment == EnvironmentState.READY || npmRepair) && inventory.clientInstalled &&
         !operationActive && update in setOf(UpdateState.UNCHECKED, UpdateState.CHECK_FAILED,
             UpdateState.AVAILABLE, UpdateState.CURRENT, UpdateState.SUCCESS, UpdateState.FAILED)
 }
@@ -40,8 +39,7 @@ internal fun Snapshot.afterMaintenance(
     hadNode: Boolean, hasNode: Boolean, installed: ComponentInventory, recoveryPending: Boolean
 ): Snapshot {
     if (environment != EnvironmentState.CANCELLED && environment != EnvironmentState.FAILED) return this
-    if (!hadNode || !hasNode || recoveryPending || !installed.ubuntuInstalled ||
-        !installed.nodeInstalled || installed.incompleteNode) return this
+    if (!hadNode || !hasNode || recoveryPending || !installed.clientInstalled) return this
     // 错误、取消标记和重试动作由原来的操作回执保留。基础开发工具仍由其独立清单检查。
     return copy(environment = if (installed.npmMissing) EnvironmentState.REPAIR else EnvironmentState.READY,
         ubuntu = installed.ubuntuVersion, node = installed.nodeVersion)

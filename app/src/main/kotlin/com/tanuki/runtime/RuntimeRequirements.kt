@@ -47,11 +47,6 @@ internal class RuntimeRequirements(private val manager: RuntimeManager) {
         internal val packages = listOf("ca-certificates", "curl", "git", "python3", "python3-venv", "python3-pip", "build-essential", "xz-utils",
             "xdg-user-dirs", "libatomic1", "libstdc++6", "openssh-client", "openssl", "ripgrep", "jq", "zip", "unzip",
             "rsync", "file", "less", "patch", "make", "pkg-config")
-        internal fun aptProgress(line: String): Pair<String,Int>? {
-            val match=Regex("^(dlstatus|pmstatus):[^:]*:([0-9]+(?:\\.[0-9]+)?):.*$").matchEntire(line) ?: return null
-            val percent=match.groupValues[2].toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..100.0 } ?: return null
-            return (if(match.groupValues[1]=="dlstatus")"下载系统组件" else "安装系统组件") to percent.toInt()
-        }
     }
 
     suspend fun inspect(tools: Boolean = true): List<String> = withContext(Dispatchers.IO) {
@@ -64,38 +59,42 @@ internal class RuntimeRequirements(private val manager: RuntimeManager) {
         missing
     }
 
+    private suspend fun apt(step: AptStep, args: List<String>, timeout: Long): CommandResult {
+        manager.phase(step.label, EnvironmentState.INSTALLING)
+        val progress = AptProgress(step) { phase, value ->
+            manager.state.update { it.copy(stage = phase.label, phasePercent = value) }
+        }
+        return try {
+            manager.launcher.run(manager.paths.root,
+                listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2") + args, timeout, onLine = progress::line)
+        } finally {
+            progress.finish()
+        }
+    }
+
     suspend fun ensure(tools: Boolean = true) {
-        manager.phase("检测必要组件", EnvironmentState.VERIFYING)
+        manager.phase(AptStep.CHECK.label, EnvironmentState.VERIFYING)
         var missing = inspect(tools)
         if (missing.isEmpty()) { manager.event("必要组件检测通过"); return }
         manager.event("缺少必要组件：" + missing.joinToString("、"))
         manager.configureMinimalUbuntu()
-        manager.phase("补齐必要组件：" + missing.joinToString("、"), EnvironmentState.INSTALLING)
+        manager.phase(AptStep.CONFIGURE.label, EnvironmentState.INSTALLING)
         val configure = manager.launcher.run(manager.paths.root, listOf("/usr/bin/dpkg", "--configure", "-a"), 600000)
-        fun report(line: String, stage: String? = null) {
-            aptProgress(line)?.let { (label, value) ->
-                manager.state.update { it.copy(stage = stage ?: label, phasePercent = value, download = null) }
-            }
-        }
-        val onStatus: (String) -> Unit = { report(it) }
         if (configure.exitCode != 0) {
-            val repair=manager.launcher.run(manager.paths.root, listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2", "install", "--fix-broken", "-y"), 600000,onLine=onStatus)
-            check(repair.exitCode==0) { "依赖配置修复失败："+Redact.text(repair.stderr).takeLast(1200) }
-            val retried=manager.launcher.run(manager.paths.root, listOf("/usr/bin/dpkg", "--configure", "-a"), 600000)
+            val repair = apt(AptStep.REPAIR, listOf("install", "--fix-broken", "-y"), 600000)
+            check(repair.exitCode == 0) { "依赖配置修复失败：" + Redact.text(repair.stderr).takeLast(1200) }
+            manager.phase(AptStep.CONFIGURE.label, EnvironmentState.INSTALLING)
+            val retried = manager.launcher.run(manager.paths.root, listOf("/usr/bin/dpkg", "--configure", "-a"), 600000)
             check(retried.exitCode == 0) { "dpkg 配置修复失败：" + Redact.text(retried.stderr).takeLast(1200) }
         }
-        check(manager.launcher.run(manager.paths.root, listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2", "update"), 900000,
-            onLine = { report(it, "更新软件包目录") }).exitCode == 0) { "apt update 失败，已保留原环境" }
+        check(apt(AptStep.INDEX, listOf("update"), 900000).exitCode == 0) { "apt update 失败，已保留原环境" }
         val pkgs = missing.joinToString(" ")
-        val install = manager.launcher.run(
-            manager.paths.root,
-            listOf("/usr/bin/apt-get", "-o", "APT::Status-Fd=2", "install", "-y", "--no-install-recommends", "--reinstall", "--") + missing,
-            900000,onLine=onStatus
-        )
+        val install = apt(AptStep.PREPARE,
+            listOf("install", "-y", "--no-install-recommends", "--reinstall", "--") + missing, 900000)
         check(install.exitCode == 0) { "必要组件安装失败 exit=${install.exitCode}：" + Redact.text(install.stderr + "\n" + install.stdout.takeLast(1500)).takeLast(2500) }
+        manager.phase(AptStep.RECHECK.label, EnvironmentState.VERIFYING)
         missing = inspect(tools)
         check(missing.isEmpty()) { "补齐后仍缺少：" + missing.joinToString("、") }
-        manager.state.update { it.copy(phasePercent=null) }
         manager.event("补齐完成：$pkgs")
     }
 }

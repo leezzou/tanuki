@@ -17,9 +17,17 @@ internal val Throwable.localLaunchNotice: String? get() = when {
     else -> null
 }
 
+internal class DshRepairRequired :
+    IllegalStateException("DSH 安装记录或依赖锁无效，请在组件维护中修复 DSH。其他助手仍可使用。")
+
 /** 只有进程尚未启动且已清理时，维护冲突才是暂时的等待。重试仅发起启动，不停止当前工作。 */
 internal fun Throwable.localStartupBlock(launched: Boolean, cleanupFailed: Boolean, nowMillis: Long): AppFailure? {
     if (cleanupFailed) return null
+    if (!launched && this is DshRepairRequired) {
+        val notice = checkNotNull(message)
+        return AppFailure(FailureDomain.RUNTIME, FailureCause.CHECKSUM, "DSH 需要修复", notice, notice,
+            FailureAction(FailureActionKind.VIEW_VERSIONS, "修复 DSH"), componentId = "dsh", occurredAtMillis = nowMillis)
+    }
     val message = localLaunchNotice ?: return null
     if (this is LaunchSelectionRequired) {
         return AppFailure(FailureDomain.RUNTIME, FailureCause.COMPATIBILITY,

@@ -775,10 +775,10 @@ class MainActivity : ComponentActivity() {
                             hub = hub,
                             overview = hub.frame(s, onboardingPresentation.open, onboardingPresentation.device.usableStorageBytes,
                                 checkedPreparation(s, components, tools, baseStatus).name) +
+                                ("dshNeedsRepair" to (connectionId == null && components.needsDshRepair)) +
+                                ("ubuntuIncomplete" to (connectionId == null && components.incompleteUbuntu)) +
                                 ("npmMissing" to (connectionId == null && components.npmMissing)) +
-                                ("baseReady" to (s.remote.usingPhone && baseStatus == BaseStatus.VERIFIED &&
-                                    !s.update.protectsData && components.developmentReady &&
-                                    s.environment == EnvironmentState.READY && tools.passed && tools.ubuntuMarker.startsWith("${components.ubuntuVersion} "))) +
+                                ("baseReady" to components.verifiedFor(s, tools, baseStatus)) +
                                 ("deviceAbi" to onboardingPresentation.device.primaryAbi) +
                                 ("deviceMemory" to onboardingPresentation.device.totalMemoryBytes) +
                                 ("deviceSdk" to onboardingPresentation.device.sdkInt) +
@@ -796,7 +796,8 @@ class MainActivity : ComponentActivity() {
                                     "hubRemote" -> pendingPage = PageDestination.REMOTE
                                     "hubPrepare" -> prepareLocal()
                                     "hubInstallDsh" -> if (agentReady && !s.operationActive && s.remote.usingPhone) {
-                                        confirmation = "DSH_INSTALL"
+                                        if (components.needsDshRepair) navigate("maintenance")
+                                        else if (!components.dshInstalled) confirmation = "DSH_INSTALL"
                                     }
                                     "hubCheck" -> updates.onForeground()
                                     "hubStop" -> confirmation = "STOP"
@@ -813,6 +814,7 @@ class MainActivity : ComponentActivity() {
                             onStart = {
                                 if (!s.operationActive && !sshOnly && !s.remote.connected) {
                                     if (!agentReady) confirmation = "INIT"
+                                    else if (components.needsDshRepair) navigate("maintenance")
                                     else if (components.dshInstalled) action("START")
                                     else confirmation = "DSH_INSTALL"
                                 }
@@ -964,6 +966,15 @@ class MainActivity : ComponentActivity() {
                         confirmButton = { TextButton(onClick = { notices = null }) { Text("关闭") } })
                 }
                 confirmation?.let { command ->
+                    // 重试或旧的安装确认也要看当前清单。仅打开维护页，不能把安装确认当作替换授权。
+                    if (command == "DSH_INSTALL" && components.needsDshRepair) {
+                        LaunchedEffect(command, connectionId) {
+                            pendingFailureRetry = null
+                            confirmation = null
+                            if (s.remote.usingPhone) pendingPage = PageDestination.MAINTENANCE
+                        }
+                        return@let
+                    }
                     // 对话框打开时就绑定这一次运行，等待确认期间的新会话不受旧请求影响。
                     val stopRequest = remember(command) { if (command == "STOP") manager.stopServiceIntent() else null }
                     val retry = pendingFailureRetry?.takeIf { it.command == command }
@@ -1074,7 +1085,7 @@ class MainActivity : ComponentActivity() {
 
     private fun confirmationMessage(command: String, release: Release?, targetVersion: String? = null): String = when (command) {
         "STOP" -> "将中断本次 DSH 任务，操作不会自动重放。其他 Agent、终端和下载可继续运行。"
-        "DSH_INSTALL" -> "从 npm 获取官方 DSH 最新版，校验后安装并启动。已有的 DSH 会话按原版本修复。"
+        "DSH_INSTALL" -> "从 npm 获取官方 DSH 最新版，校验后安装并启动。"
         "INIT", "BASE" -> "下载所选 Ubuntu Base ${manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64 精简镜像，不含桌面。${if(command=="INIT") "随后安装 Node.js、npm、Python、Git 和编译工具。Agent 可在下一步选装。" else "本次只验证 App 内 Linux 启动。"}\n\nUbuntu 下载源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}；Node.js 下载源：${manager.components.sourceFor(RuntimeComponent.NODE).title}。每个版本使用对应官方 SHA-256 校验。建议预留 4 GB 空间；模型上下文会发送至你选择的服务商。"
         "UBUNTU_INSTALL", "UBUNTU_REINSTALL" -> "下载 Ubuntu Base ${targetVersion ?: manager.components.selected(RuntimeComponent.UBUNTU).version} ARM64，来源：${manager.components.sourceFor(RuntimeComponent.UBUNTU).title}。验证该镜像对应的官方 SHA-256 后安装基础工具。${if(command=="UBUNTU_REINSTALL") "Ubuntu 内自行安装的软件与系统修改会被替换。" else ""}\n\n独立 Node.js、DSH 引擎、配置、会话与项目保留；失败时恢复原 Ubuntu。请先停止 DSH。"
         "UBUNTU_UNINSTALL" -> "移除 Ubuntu 镜像及其中安装的软件。Node.js 将迁移并保留在独立目录；DSH 程序、配置、会话、快照和项目保留。重新安装 Ubuntu 后才能再次运行 DSH。请先停止服务。"

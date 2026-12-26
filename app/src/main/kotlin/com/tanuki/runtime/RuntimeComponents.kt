@@ -25,6 +25,21 @@ internal fun installedDshForMaintenance(engines: File, metadata: JSONObject): St
     metadata.optString("dsh").takeIf { metadata.opt("ready") == true && DshVersions.isInstalled(engines, it) }
 
 private const val DSH_REPAIR = "请在“组件维护与诊断 → DSH”获取官方版本后重新安装"
+
+/** 结构完整只能用于定位修复对象。自动启动与运行清单都要求当前依赖锁匹配。 */
+internal fun verifiedDshForUse(engines: File, metadata: JSONObject): String? =
+    DshVersions.reinstallVersion(engines, metadata)?.takeIf { DshVersions.isLockVerified(engines, it) }
+
+/** 原 Ubuntu 已无法启动时，不执行缺失锁文件的助手，也不能让它阻止基础系统的恢复。 */
+internal fun protectedDshForUbuntuRepair(
+    engines: File, metadata: JSONObject, warning: (String) -> Unit
+): String? {
+    val version = installedDshForMaintenance(engines, metadata) ?: return null
+    if (DshVersions.isLockVerified(engines, version)) return version
+    warning("已保留 DSH $version 的文件。依赖锁无法核实，修复 Ubuntu 后请单独修复 DSH。$DSH_REPAIR")
+    return null
+}
+
 private const val NODE_REPAIR = "请在“组件维护与诊断 → Node.js”确认版本后重新安装"
 
 // 只用于判断已有目录是否需要显示明确的替换入口，不把重定向目录视为可覆盖的组件。
@@ -143,8 +158,20 @@ data class ComponentInventory(val ubuntuInstalled: Boolean = false, val nodeInst
     val selectedUbuntuVersion:String=RuntimeManager.UBUNTU,val selectedNodeVersion:String=RuntimeManager.NODE,
     val ubuntuAutomatic:Boolean=true,val nodeAutomatic:Boolean=true,
     val repairableDsh:String? = null, val incompleteNode:Boolean = false,
-    val npmMissing: Boolean = false) {
-    val developmentReady get() = ubuntuInstalled && nodeInstalled && !incompleteNode && !npmMissing
+    val npmMissing: Boolean = false, val incompleteUbuntu: Boolean = false) {
+    val clientInstalled get() = ubuntuInstalled && nodeInstalled && !incompleteUbuntu && !incompleteNode
+    val developmentReady get() = clientInstalled && !npmMissing
+    val needsDshRepair get() = !dshInstalled && repairableDsh != null
+}
+
+/** 只复核已知客户端的 npm 入口。不把其他原因的修复状态改成仅缺 npm 或安装完成。 */
+internal fun ComponentInventory.recheckNpm(snapshot: Snapshot, node: File): ComponentInventory? {
+    if (!clientInstalled || !snapshot.remote.usingPhone || snapshot.operationActive || snapshot.update.protectsData) return null
+    if (snapshot.environment != EnvironmentState.READY &&
+        !(snapshot.environment == EnvironmentState.REPAIR && npmMissing)) return null
+    val missing = !npmLauncherReady(node)
+    if (missing == npmMissing && snapshot.environment == baseEnvironment(false)) return null
+    return copy(npmMissing = missing)
 }
 
 /** 手动指定的是长期偏好。下载重试和测速只能在仍处于自动模式时记住来源。 */
@@ -185,7 +212,7 @@ internal class RuntimeSourceChoices(private val read: () -> String?, private val
 class RuntimeComponents(private val manager: RuntimeManager) {
     private val paths get() = manager.paths
     val state = MutableStateFlow(ComponentInventory())
-    private fun ubuntuMarker() = File(paths.root, ".base-verified").takeIf { it.isFile }?.readText().orEmpty()
+    internal fun ubuntuMarker() = installedUbuntuMarker(paths.root).orEmpty()
     internal fun toolsMatch() = manager.requiredTools.value.passedFor(ubuntuMarker())
     internal val verification = BaseVerification(
         identity = {
@@ -255,20 +282,15 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     private fun bumpEpoch(component:RuntimeComponent):Long=epochs.getValue(component).incrementAndGet()
     private fun sameArtifact(expected:RuntimeArtifact,actual:RuntimeArtifact)=expected.version==actual.version &&
         expected.sha256==actual.sha256 && expected.filename==actual.filename
-    fun installedUbuntuVersion():String?=RuntimeCatalog.ubuntuFromMarker(File(paths.root,".base-verified").takeIf { it.isFile }?.readText())?.version
-    fun installedNodeVersion():String? {
-        val root = paths.node
-        if (!Files.isDirectory(root.toPath(), NOFOLLOW_LINKS) ||
-            !Files.isDirectory(File(root, "bin").toPath(), NOFOLLOW_LINKS) ||
-            !Files.isRegularFile(File(root, "bin/node").toPath(), NOFOLLOW_LINKS)) return null
-        val marker = File(root, ".component-version")
-        val version = when {
-            Files.notExists(marker.toPath(), NOFOLLOW_LINKS) -> paths.metadata().optString("node", RuntimeManager.NODE)
-            Files.isRegularFile(marker.toPath(), NOFOLLOW_LINKS) && marker.length() in 1..64 -> marker.readText().trim()
-            else -> return null
-        }
-        return version.takeIf { it.matches(VERSION) }
+    fun installedUbuntuVersion(): String? = RuntimeCatalog.ubuntuFromMarker(ubuntuMarker())?.version
+    fun installedNodeVersion(): String? = installedNodeIdentity(paths.node) {
+        paths.metadata().optString("node", RuntimeManager.NODE)
     }
+
+    internal fun readBase(metadata: JSONObject) = installedBaseInventory(paths.root, paths.node) {
+        metadata.optString("node", RuntimeManager.NODE)
+    }
+
     fun sources(component: RuntimeComponent): List<RuntimeSource> = sources(component,selected(component))
     internal fun sources(component: RuntimeComponent, version: String): List<RuntimeSource> =
         sources(component, requireNotNull(RuntimeCatalog.find(component, version)))
@@ -409,44 +431,74 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         return (head+successful+options).distinctBy { it.id }
     }
     private val changes get() = manager.backends.changes
-    fun canRunNode(): Boolean = !changes.recoveryPending && state.value.ubuntuInstalled && state.value.nodeInstalled &&
-        installedUbuntuVersion()!=null && installedNodeVersion()!=null
+    fun canRunNode(): Boolean {
+        val installed = state.value
+        return !changes.recoveryPending && installed.clientInstalled &&
+            installedUbuntuVersion() == installed.ubuntuVersion && installedNodeVersion() == installed.nodeVersion
+    }
 
     /** 保留旧环境的终端、CLI、维护与账号入口。首次引导另看完整检查结果。 */
     fun baseReady(): Boolean = state.value.developmentReady && canRunNode() && npmLauncherReady(paths.node)
+
+    /** 设置读取不排队等待维护，也不在组件替换的中间态发布入口缺失。 */
+    internal fun reconcileNpmIfIdle() {
+        if (!manager.mutation.tryLock()) return
+        try { reconcileNpmLocked() } finally { manager.mutation.unlock() }
+    }
+
+    /** 调用方在 IO 线程持有组件锁。只核对版本标记和入口属性，不遍历依赖、不执行脚本、不写入安装记录。 */
+    internal fun reconcileNpmLocked() {
+        check(manager.mutation.isLocked)
+        val previous = state.value
+        val snapshot = manager.state.value
+        if (!previous.clientInstalled || changes.recoveryPending || journalPending() ||
+            verification.status.value == BaseStatus.CHECKING || !canRunNode()) return
+        val checked = previous.recheckNpm(snapshot, paths.node) ?: return
+        // 恢复入口并不等于完成工具自检。完整回执仍由原来的离线验证流程签收。
+        verification.invalidate()
+        if (!state.compareAndSet(previous, checked)) return
+        manager.state.update { current ->
+            if (current.environment != snapshot.environment || current.operationActive ||
+                current.update.protectsData || !current.remote.usingPhone) current
+            else current.copy(environment = checked.baseEnvironment(false))
+        }
+    }
+
     /** 完整已安装清单（含体积/时间/校验）；会遍历 node_modules，调用方应在 IO 线程执行。 */
     fun installedDshDetails(): InstalledDshInventory = DshVersions.scan(paths.engines,paths.metadata().optString("dsh"))
     fun refresh(updateEnvironment: Boolean = true) {
-        val meta=paths.metadata()
-        val version=meta.optString("dsh")
-        val engine=if(version.matches(VERSION)) File(paths.engines,version) else null
-        val installedDshVersions=DshVersions.installedVersions(paths.engines)
-        val inventory=ComponentInventory(
-            File(paths.root,".base-verified").isFile,
-            File(paths.node,"bin/node").isFile,
-            meta.optBoolean("ready") && engine!=null && version in installedDshVersions,
-            sourceFor(RuntimeComponent.UBUNTU).id,sourceFor(RuntimeComponent.NODE).id,
-            installedDshVersions,installedUbuntuVersion() ?: "未知镜像",installedNodeVersion() ?: "未安装",
-            selected(RuntimeComponent.UBUNTU).version,selected(RuntimeComponent.NODE).version,
-            choice(RuntimeComponent.UBUNTU).mode==AUTO,choice(RuntimeComponent.NODE).mode==AUTO,
-            DshVersions.reinstallVersion(paths.engines,meta),
-            installedNodeVersion() == null && hasComponentFiles(paths.node),
-            installedNodeVersion() != null && !npmLauncherReady(paths.node))
-        if(!changes.recoveryPending && !manager.state.value.update.protectsData && meta.optBoolean("ready") && inventory.ubuntuInstalled && inventory.nodeInstalled && installedUbuntuVersion()!=null && installedNodeVersion()!=null &&
-            (meta.optString("ubuntu")!=inventory.ubuntuVersion || meta.optString("node")!=inventory.nodeVersion)) {
+        val meta = paths.metadata()
+        publishInventory(readBase(meta), meta, updateEnvironment)
+    }
+
+    /** 恢复时先核实转移日志，再同步元数据，避免恢复未完成时改写 installed.json。 */
+    internal fun publishInventory(base: ComponentInventory, meta: JSONObject, updateEnvironment: Boolean) {
+        val version = meta.optString("dsh")
+        val versions = DshVersions.installedVersions(paths.engines)
+        val inventory = base.copy(
+            dshInstalled = version in versions && verifiedDshForUse(paths.engines, meta) == version,
+            ubuntuSource = sourceFor(RuntimeComponent.UBUNTU).id, nodeSource = sourceFor(RuntimeComponent.NODE).id,
+            installedDshVersions = versions,
+            selectedUbuntuVersion = selected(RuntimeComponent.UBUNTU).version,
+            selectedNodeVersion = selected(RuntimeComponent.NODE).version,
+            ubuntuAutomatic = choice(RuntimeComponent.UBUNTU).mode == AUTO,
+            nodeAutomatic = choice(RuntimeComponent.NODE).mode == AUTO,
+            repairableDsh = DshVersions.reinstallVersion(paths.engines,meta),
+        )
+        if (!changes.recoveryPending && !manager.state.value.update.protectsData &&
+            meta.optBoolean("ready") && inventory.clientInstalled &&
+            (meta.optString("ubuntu") != inventory.ubuntuVersion || meta.optString("node") != inventory.nodeVersion)) {
             paths.atomic("installed.json",meta.put("ubuntu",inventory.ubuntuVersion).put("node",inventory.nodeVersion).toString())
         }
-        if (!inventory.developmentReady || changes.recoveryPending) verification.invalidate()
-        state.value=inventory
-        if(updateEnvironment) manager.state.update { it.copy(
-            environment=when {
-                changes.recoveryPending || inventory.npmMissing || inventory.incompleteNode -> EnvironmentState.REPAIR
-                baseReady() -> EnvironmentState.READY
-                else -> EnvironmentState.ABSENT
-            },
-            ubuntu=if(inventory.ubuntuInstalled) inventory.ubuntuVersion else "未安装",
-            node=if(inventory.nodeInstalled) inventory.nodeVersion else "未安装",
-            dsh=if(inventory.dshInstalled) version else "未安装") }
+        val previous = state.value
+        if (!inventory.developmentReady || changes.recoveryPending ||
+            previous.ubuntuVersion != inventory.ubuntuVersion || previous.nodeVersion != inventory.nodeVersion)
+            verification.invalidate()
+        state.value = inventory
+        if (updateEnvironment) manager.state.update { it.copy(
+            environment = inventory.baseEnvironment(changes.recoveryPending),
+            ubuntu = inventory.ubuntuVersion, node = inventory.nodeVersion,
+            dsh = if (inventory.dshInstalled) version else "未安装") }
     }
     /** Reject redirected component roots before rename or recursive deletion. */
     private fun owned(file: File) {
@@ -461,6 +513,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     private fun remove(file: File) { owned(file); RuntimeManager.deleteTree(file) }
     private fun checkToolPaths() {
         check(!manager.hasLiveChild) { "请先停止正在运行的服务" }
+        owned(paths.root)
         owned(paths.node)
         owned(paths.pnpm)
     }
@@ -614,8 +667,13 @@ class RuntimeComponents(private val manager: RuntimeManager) {
 
     private suspend fun dshBeforeChange(targetNode: String? = null): String? {
         val meta = paths.metadata()
-        if (installedDshForMaintenance(paths.engines, meta) == null || !File(paths.root, ".base-verified").isFile)
-            return null
+        if (installedUbuntuVersion() == null) {
+            // 安装记录已损坏时不得在原目录执行命令。已有组件仍需在替换提交前核实兼容性。
+            if (installedNodeVersion() == null || Files.notExists(File(paths.root,".base-verified").toPath(), NOFOLLOW_LINKS))
+                return null
+            return protectedDshForUbuntuRepair(paths.engines, meta, manager::event)
+        }
+        if (installedDshForMaintenance(paths.engines, meta) == null) return null
         val current = runningNode()
         if (current == null && targetNode != null && File(paths.node, "bin/node").isFile)
             check(targetNode == installedNodeVersion()) { "原 Node.js 无法启动，已保留当前组件。请先修复运行环境，再更换版本" }
@@ -624,6 +682,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
 
     private suspend fun protectDsh(version: String?, nodeHome: File? = null) {
         if (version == null) return
+        check(DshVersions.isLockVerified(paths.engines, version)) { "DSH 依赖锁已变化。$DSH_REPAIR" }
         checkDshNodeCompatibility(version, nodeHome)
         check(probeDsh(version, nodeHome).exitCode == 0) {
             "DSH $version 与候选组件不兼容，当前组件保留。请选择其他版本，或在“组件维护与诊断 → DSH”检查更新"
@@ -681,7 +740,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
     ) {
         checkToolPaths()
         // 只有一键准备在持有同一 mutation 时传入刚完成的检查，Ubuntu 更换后标记不匹配则重检。
-        val reuseTools = preparedTools?.passedFor(File(paths.root, ".base-verified").takeIf { it.isFile }?.readText().orEmpty()) == true
+        val reuseTools = preparedTools?.passedFor(ubuntuMarker()) == true
         if (!force && File(paths.node, "bin/node").isFile) {
             check(installedNodeVersion() != null && npmLauncherReady(paths.node)) {
                 "Node.js 或 npm 不完整，请先修复运行环境。$NODE_REPAIR"
@@ -768,13 +827,13 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         }
 
         override val clientInstalled get() = state.value.let {
-            it.ubuntuInstalled && it.nodeInstalled && !it.incompleteNode && !changes.recoveryPending &&
+            it.clientInstalled && !changes.recoveryPending &&
                 RuntimeCatalog.find(RuntimeComponent.UBUNTU, it.ubuntuVersion) != null && it.nodeVersion.matches(VERSION)
         }
         override fun baseReady() = this@RuntimeComponents.baseReady()
         override fun canRunNode() = this@RuntimeComponents.canRunNode()
         override val npmMissing get() = state.value.npmMissing
-        override fun canRepair(ready: Boolean) = canRepairBase(state.value, ready, changes.recoveryPending,
+        override fun canRepair(ready: Boolean) = canRepairBase(state.value, ready, changes.recoveryPending || journalPending(),
             manager.state.value.update == UpdateState.RECOVERY_REQUIRED)
 
         override suspend fun execute(change: ComponentChange) {
@@ -804,7 +863,13 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                     ensureNode(force)
                 }
                 RuntimeComponent.UBUNTU -> {
-                    if(force || !File(paths.root,".base-verified").isFile) {
+                    val base = readBase(paths.metadata())
+                    check(force || !base.incompleteUbuntu) { UBUNTU_REPAIR_NOTICE }
+                    // 部分提交的镜像由原初始化入口续接。单组件安装不能移动它或自行改换版本。
+                    check(force || base.ubuntuInstalled || pendingUbuntu(paths.root) == null) {
+                        "Ubuntu 安装尚未提交，请先继续准备基础环境"
+                    }
+                    if(force || !base.ubuntuInstalled) {
                         val artifact=selected(component)
                         val protected = dshBeforeChange()
                         manager.phase("下载 Ubuntu ${artifact.version}",EnvironmentState.DOWNLOADING)

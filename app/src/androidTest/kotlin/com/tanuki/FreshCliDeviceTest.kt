@@ -283,12 +283,20 @@ class FreshCliDeviceTest {
         runtime.initialize()
         withTimeout(2_400_000L) {
             var last = ""
+            var since = 0L
             var next = 0L
             while (runtime.hasActiveOperation || runtime.state.value.operationActive) {
-                val phase = runtime.state.value.environment.name
+                val snapshot = runtime.state.value
+                // 只传枚举名与真实测量，不能直接传阶段原文。时间从首次采到该阶段起算。
+                val step = AptStep.entries.firstOrNull { it.label == snapshot.stage }
+                val phase = snapshot.environment.name + (step?.let { "-${it.name}" } ?: "")
                 val now = SystemClock.elapsedRealtime()
                 if (phase != last || now >= next) {
-                    stage("base-$phase")
+                    val previous = if (last.isNotEmpty() && phase != last) " prev=$last prevMs=${now - since}" else ""
+                    if (phase != last) since = now
+                    val percent = snapshot.phasePercent?.takeIf { step != null && it in 0..100 }
+                    val progress = percent?.let { " percent=$it" }.orEmpty()
+                    stage("base-$phase observedMs=${now - since}$progress$previous")
                     next = now + 20_000
                     last = phase
                 }
