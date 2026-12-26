@@ -198,9 +198,20 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         recoveryState.value = restoredRecovery
         if (restoredRecovery != persistedRecovery) runCatching { paths.atomic("failure-state", failurePolicy.encode(restoredRecovery)) }
         val processLossNote = restoredRecovery.mode == RecoveryMode.SAFE && persistedRecovery.mode == RecoveryMode.PROBATION
-        val restoredSnapshot = Snapshot(environment = if (missingNpm) EnvironmentState.REPAIR else if (installed) EnvironmentState.READY else if (metadataExists || paths.stage.exists() || paths.read("transaction") != null) EnvironmentState.REPAIR else EnvironmentState.ABSENT,
-            service = if (!dshInstalled) ServiceState.STOPPED else when(previous){"running","starting","interrupted"->ServiceState.INTERRUPTED;"failed"->ServiceState.FAILED;else->ServiceState.STOPPED},
-            error = if (processLossNote) "上次正常模式试用期间进程中断，已回到安全模式" else paths.read("last-error") ?: "",
+        val initialEnvironment = when {
+            missingNpm -> EnvironmentState.REPAIR
+            installed -> EnvironmentState.READY
+            metadataExists || paths.stage.exists() || paths.read("transaction") != null -> EnvironmentState.REPAIR
+            else -> EnvironmentState.ABSENT
+        }
+        val initialService = if (!dshInstalled) ServiceState.STOPPED else when (previous) {
+            "running", "starting", "interrupted" -> ServiceState.INTERRUPTED
+            "failed" -> ServiceState.FAILED
+            else -> ServiceState.STOPPED
+        }
+        val restoredSnapshot = Snapshot(environment = initialEnvironment,
+            service = initialService,
+            error = restoredRuntimeError(initialEnvironment, initialService, dshInstalled && processLossNote) { paths.read("last-error") },
             confinement = runCatching { Confinement.valueOf(paths.read("confinement") ?: "UNKNOWN") }.getOrDefault(Confinement.UNKNOWN),
             stage = if (missingNpm) "npm 需要修复" else if (installed) "基础环境已安装" else "准备 Ubuntu、Node.js 和开发工具",
             ubuntu = components.installedUbuntuVersion() ?: meta.optString("ubuntu", "未安装"), node = components.installedNodeVersion() ?: meta.optString("node", "未安装"), dsh = if (dshInstalled) selectedVersion else "未安装",
@@ -391,6 +402,8 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         val args = AgentProcess.checked(program)
         return try {
             localPipe(setup?.chatBridge == true) {
+                // 持有本机租约时复查。停止与程序缺失分开回传，避免把恢复操作误引到安装器。
+                if (backends.stopped) throw AgentRuntimeBlocked(AgentRuntimeIssue.STOPPED)
                 // 宿主可能在选择器打开后才损坏。检查前已持有本机安装租约，绝不跟随被改写的入口。
                 if (setup?.needsNpm == true && !npmLauncherReady(paths.node)) {
                     components.state.update { it.copy(npmMissing = true) }
@@ -400,7 +413,7 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
             }
         } catch (selection: LaunchSelectionRequired) {
             // AgentPool 只向对话展示固定的本机准入提示，不把后端不可用误报为未登录。
-            throw AgentBusy(selection.notice)
+            throw AgentRuntimeBlocked(if (selection.project) AgentRuntimeIssue.PROJECT else AgentRuntimeIssue.SELECTION)
         }
     }
 
@@ -635,18 +648,30 @@ class RuntimeManager(val context: Context, backgroundRecovery: Boolean = false) 
         }
     }
 
-    /** 首次展示本机环境时复核旧安装。只用现有普通后端，不访问软件源、不改选项。 */
-    internal suspend fun checkExistingBase(retry: Boolean = false) = withContext(Dispatchers.IO) {
+    /** 页面与冷启动只复核普通环境。特权复核必须由本次明确操作传入，忙时不排队。 */
+    internal suspend fun checkExistingBase(
+        retry: Boolean = false, rootReview: RootBaseReview? = null, force: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
         if (!awaitInitialized()) return@withContext
         try {
-            components.verification.inspectExisting(mutation, retry) {
+            components.verification.inspectExisting(mutation, retry, wait = rootReview == null, force = force) {
                 val current = state.value
                 if (!current.remote.usingPhone || current.environment != EnvironmentState.READY ||
                     current.update == UpdateState.RECOVERY_REQUIRED || busyForSwitch() || hasLiveChild ||
-                    backends.stopped || !components.baseReady()) return@inspectExisting null
+                    (force && fileTransfers.state.value.isNotEmpty()) ||
+                    !components.baseReady()) return@inspectExisting null
                 val picker = backends.picker()
                 val backend = picker.decision.active?.let(backends::find) ?: return@inspectExisting null
-                if (picker.fallback || backend.getCapabilities().privileged) return@inspectExisting null
+                if (picker.fallback) return@inspectExisting null
+                if (rootReview != null) {
+                    return@inspectExisting rootReview.admit(backends.accessOf(backend), backends.stopped, backend::attach,
+                        publish = {
+                            publishRequiredTools(emptyList())
+                            check(components.toolsMatch())
+                        },
+                        inspect = backend::checkInstalledBase)
+                }
+                if (backends.stopped || backend.getCapabilities().privileged) return@inspectExisting null
                 BaseReview(backend.attach()) {
                     RuntimeRequirements(this@RuntimeManager).inspect().isEmpty() &&
                         components.npmWorks() && backend.healthCheck() && components.toolsMatch()

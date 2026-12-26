@@ -126,6 +126,19 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
         }
     }
 
+    /** 同版本重装也会替换实际文件。在组件事务的独占锁内清理检测结果，保留选择与启停偏好。 */
+    @Synchronized internal fun discardComponentChecks() {
+        val previous = decision().active
+        // 旧失败记录须先落盘失效，避免在目录替换后进程退出又恢复原记录。
+        check(prefs.edit().remove("deviceProfile").remove("probeTimes").remove("probeFailures").commit()) {
+            "无法清除旧的运行方式检测记录，请检查存储空间后重试"
+        }
+        measurements = null
+        terminalChecks = null
+        metrics.invalidate()
+        if (decision().active != previous) changes.invalidateWorkspace()
+    }
+
     internal companion object {
         private val leases = FilesystemLeases(RuntimeLock::acquire)
 
@@ -244,10 +257,7 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     fun beforeInstall() {
         check(manager.mutation.holdsLock(installation))
         tracking.requireAvailable()
-        transition {
-            remember(emptyList())
-            metrics.invalidate()
-        }
+        transition { discardComponentChecks() }
     }
 
     fun uninstall(backend: RuntimeBackend) {

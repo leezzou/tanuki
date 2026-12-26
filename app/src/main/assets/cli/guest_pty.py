@@ -7,6 +7,7 @@ import os
 import re
 import select
 import signal
+import stat
 import struct
 import sys
 import termios
@@ -21,6 +22,185 @@ PROGRAMS = {
     "PI": ("pi",),
     "ANTIGRAVITY": ("agy", "login"),
 }
+
+
+# 对应 setup.cjs 的本机 Ubuntu ARM64 入口。终端不用登录参数，也不把整个依赖目录放进 PATH。
+SHELL_ENTRIES = {
+    "CODEX": ("codex", "@openai/codex", "vendor/aarch64-unknown-linux-musl/bin/codex"),
+    "CLAUDE": ("claude", "@anthropic-ai/claude-code-linux-arm64", "claude"),
+    "GEMINI": ("gemini", "@google/gemini-cli", "bundle/gemini.js"),
+    "OPENCODE": ("opencode", "opencode-linux-arm64", "bin/opencode"),
+    "QWEN": ("qwen", "@qwen-code/qwen-code", "cli-entry.js"),
+    "ANTIGRAVITY": ("agy", "", "antigravity"),
+    "GOOSE": ("goose", "", "goose"),
+    "PI": ("pi", "", "pi/pi"),
+}
+
+
+def checked_file(path):
+    info = os.lstat(path)
+    if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size and os.path.realpath(path) == path):
+        raise ValueError
+    return info
+
+
+def shell_entry(root, program, name, package, entry):
+    directory = os.path.join(root, program)
+    if not stat.S_ISDIR(os.lstat(directory).st_mode):
+        raise ValueError
+    # 仅取一次 current。已打开的终端使用核验时的版本，新终端才采用之后的安装或升级。
+    version = os.readlink(os.path.join(directory, "current"))
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}", version):
+        raise ValueError
+    modules = os.path.join(directory, version, "node_modules")
+    folder = os.path.join(modules, ".bin")
+    if os.path.realpath(folder) != folder:
+        raise ValueError
+    target = os.readlink(os.path.join(folder, name))
+    # 安装器在客体也装有 musl 加载器时会选择相应的官方包。
+    if program in ("CLAUDE", "OPENCODE") and target == os.path.join("..", package + "-musl", entry):
+        package += "-musl"
+    binary = os.path.join(modules, package, entry)
+    if target != os.path.join("..", package, entry):
+        raise ValueError
+    info = checked_file(binary)
+    if not os.access(binary, os.X_OK):
+        raise ValueError
+    if package:
+        meta = os.path.join(modules, package, "package.json")
+        if checked_file(meta).st_size >= 1024 * 1024:
+            raise ValueError
+        with os.fdopen(os.open(meta, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            raw = stream.read(1024 * 1024)
+            if len(raw) >= 1024 * 1024:
+                raise ValueError
+            row = json.loads(raw.decode("utf-8"))
+        release = version + ("-linux-arm64" if program == "CODEX" else "")
+        if not isinstance(row, dict) or row.get("name") != package or row.get("version") != release:
+            raise ValueError
+    return program, binary, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+# 只有受管入口切换配置，不改变 Bash 和 PATH 上优先的自装程序。使用客体的绝对解释器，
+# 保留参数、工作目录、终端和退出状态。-I 忽略 Python 用户启动设置，-S 避免加载 site。
+SHELL_RUNNER = r"""
+import os
+import stat
+import sys
+
+
+def profile():
+    base = os.environ["HOME"]
+    if not os.path.isabs(base) or os.path.realpath(base) != base or base == "/":
+        raise ValueError
+    # 并发窗口可为同一工具首次创建目录。只用独立目录，不迁移或探测聊天登录内容。
+    for part in (".local", "share", "douya-terminal", program):
+        base = os.path.join(base, part)
+        try:
+            os.mkdir(base, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(base)
+        if not stat.S_ISDIR(info.st_mode) or os.path.realpath(base) != base:
+            raise ValueError
+        if part in ("douya-terminal", program) and info.st_mode & 0o077:
+            raise ValueError
+    # 专用目录被重定向时直接拒绝，不能回退到交互 Shell 原来的配置或登录。
+    for child in (".local", ".local/share", ".local/state", ".config", ".cache", ".codex",
+                  ".claude", ".claude.json", ".gemini", ".qwen", ".pi", ".pi/agent",
+                  ".local/share/opencode", ".config/opencode", ".config/goose"):
+        if os.path.islink(os.path.join(base, child)):
+            raise ValueError
+    return base
+
+
+try:
+    info = os.lstat(binary)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(binary) != binary or
+            expected != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)):
+        raise ValueError
+    home = profile()
+    # 仅继承终端与基础运行变量。登录路径、旧渠道、服务地址和凭据不能随外层配置带入。
+    keep = ("PATH", "PWD", "LANG", "TERM", "SHELL", "TMPDIR", "TZ", "LC_ALL", "LC_CTYPE",
+            "COLORTERM", "COLUMNS", "LINES", "NO_COLOR", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.update(HOME=home, XDG_CONFIG_HOME=home+"/.config", XDG_DATA_HOME=home+"/.local/share",
+               XDG_STATE_HOME=home+"/.local/state", XDG_CACHE_HOME=home+"/.cache")
+    # 版本切换由豆芽安装器完成，避免 CLI 运行时自行替换已验证的入口。
+    if program == "CLAUDE":
+        env["DISABLE_AUTOUPDATER"] = env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    if program == "ANTIGRAVITY":
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    if program == "OPENCODE":
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+    os.execve(binary, [binary, *sys.argv[1:]], env)
+except (KeyError, ValueError, OSError):
+    print("无法启动受管 CLI，请检查安装和终端配置目录。", file=sys.stderr)
+    sys.exit(126)
+"""
+
+
+def shell_bins(home):
+    root = os.path.join(home, ".local/share/douya-cli")
+    if not os.path.isdir(root) or os.path.realpath(root) != root:
+        return None
+    entries = {}
+    for program, (name, package, entry) in SHELL_ENTRIES.items():
+        try:
+            entries[name] = shell_entry(root, program, name, package, entry)
+        except (OSError, ValueError, RecursionError):
+            # 未安装或损坏的程序不应阻断用户自己的 shell 和其他可用命令。
+            continue
+    if not entries:
+        return None
+    tmp = os.environ.get("TMPDIR", "/tmp")
+    if not os.path.isabs(tmp) or os.pathsep in tmp:
+        return None
+    try:
+        directory = os.path.join(tmp, "douya-pty-" + os.urandom(16).hex())
+        os.mkdir(directory, 0o700)
+        identity = os.lstat(directory)
+    except OSError:
+        return None
+    runners = {}
+    try:
+        for name, entry in entries.items():
+            path = os.path.join(directory, name)
+            # 仅嵌入已验证的固定目标和文件身份，绝不把用户命令、登录参数或环境写入文件。
+            data = "#!/usr/bin/python3 -IS\nprogram, binary, expected = " + ascii(entry) + SHELL_RUNNER
+            flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
+            with os.fdopen(os.open(path, flags, 0o500), "wb", buffering=0) as stream:
+                try:
+                    block = data.encode("utf-8")
+                    if stream.write(block) != len(block):
+                        raise OSError
+                finally:
+                    runners[path] = os.fstat(stream.fileno())
+        return directory, identity, runners
+    except OSError:
+        release_bins((directory, identity, runners))
+        return None
+
+
+def release_bins(bins):
+    if bins is None:
+        return
+    directory, identity, runners = bins
+    try:
+        if not os.path.samestat(os.lstat(directory), identity):
+            return
+        # 不递归、不跟随链接，不删除可能被用户替换的文件。
+        for path, original in runners.items():
+            try:
+                current = os.lstat(path)
+                if (os.path.samestat(current, original) and current.st_size == original.st_size and
+                        current.st_mtime_ns == original.st_mtime_ns):
+                    os.unlink(path)
+            except OSError:
+                pass
+        os.rmdir(directory)
+    except OSError:
+        pass
 
 
 def command(program, home):
@@ -71,7 +251,7 @@ def send(**event):
         view = view[count:]
 
 
-def launch(fd, slave, program, home, work, argv):
+def launch(fd, slave, program, home, work, argv, bins):
     # 子进程独占一个会话和控制终端，不能向 Android 宿主进程组发送信号。
     pid = os.fork()
     if pid:
@@ -88,6 +268,8 @@ def launch(fd, slave, program, home, work, argv):
         os.chdir(work)
         env = dict(HOME=home, PATH=os.environ["PATH"], LANG="C.UTF-8", TERM="xterm-256color", TMPDIR="/tmp")
         if program == "SHELL":
+            if bins:
+                env["PATH"] += os.pathsep + bins[0]
             env["SHELL"] = "/bin/bash"
             env["PS1"] = r"\[\033[32m\]豆芽\[\033[0m\] \w $ "
             env["HISTFILE"] = "/dev/null"
@@ -154,6 +336,7 @@ def session():
     previous = signal.set_wakeup_fd(notify, warn_on_full_buffer=False)
     signal.signal(signal.SIGCHLD, lambda *_: None)
     eof = False
+    bins = None
     try:
         os.set_blocking(fd, False)
         while not stopping:
@@ -175,7 +358,11 @@ def session():
                     kind = req["type"]
                     if kind == "open" and not pid:
                         resize(slave, req)
-                        pid = launch(fd, slave, program, home, work, argv)
+                        if program == "SHELL":
+                            bins = shell_bins(home)
+                            if bins:
+                                send(data="豆芽安装的 CLI 与聊天分开登录，本机终端间共用。\r\n")
+                        pid = launch(fd, slave, program, home, work, argv, bins)
                         os.close(slave)
                         slave = None
                     elif kind == "resize" and pid:
@@ -212,8 +399,11 @@ def session():
         os.close(fd)
         if slave is not None:
             os.close(slave)
-        if pid:
-            stop(pid)
+        try:
+            if pid:
+                stop(pid)
+        finally:
+            release_bins(bins)
 
 
 stopping = False

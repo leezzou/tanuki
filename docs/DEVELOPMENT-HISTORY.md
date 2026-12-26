@@ -1,5 +1,11 @@
 # 研发与发布历史事实
 
+## 2026-12-25 账号、助手与工作区
+
+[0.1.45](https://github.com/leezzou/tanuki/releases/tag/v0.1.45) 对应 6344cf945d1c94630f46c6b1ca7224bd37ea8d70，由 [PR #136](https://github.com/leezzou/tanuki/pull/136) 合入。开发签名 ARM64 包版本码 50，29,173,488 字节，SHA-256 为 `f4b7764a6e59c479764b5bad7acfa17e432c7d436c697301c51a75478ed70e2a`。该版拆开了助手可见范围、账号授权和默认模型，验证八款官方 CLI。旧账号不自动扩大权限，个人 CLI 登录不会变成其他助手的通用授权。
+
+[后续测试](TEST-REPORT.md)逐版记录网页导航成功后模型服务拒绝、三种图像协议回传、终端显示恢复和项目差异确认。真实 DeepSeek 账号的原始 403 仍未复现。普通 chroot 没有私有 proc 时的助手支持、真机特权、跨公网、长期耗电、开机和语音回声仍需逐项验证。远端和自定义命令的手机工具限制及当前项目权限以[工作台](WORKBENCH.md)和[运行架构](RUNTIME-ARCHITECTURE.md)为准。
+
 ## 2026-12-25 本机扩展和项目
 
 [0.1.44](https://github.com/leezzou/tanuki/releases/tag/v0.1.44) 对应 bf0525da7ee0bbc56a3070abd8ac9063e3dbb241，由 [PR #135](https://github.com/leezzou/tanuki/pull/135) 合入。开发签名 ARM64 包版本码 49，29113788 字节，SHA-256 为 dbc83cd2080f93328da2ea2109552e6a895c0966dd026c82f7839ef0b055f9ed。模拟器覆盖七种官方 CLI 操作受控浏览器，Codex 和 Claude Code 的本机 MCP、技能和项目操作，结果与旧构建差别见[测试报告](TEST-REPORT.md)。

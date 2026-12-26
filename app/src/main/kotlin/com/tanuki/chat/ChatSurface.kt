@@ -31,6 +31,20 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.platform.PlatformPlugin
 import kotlinx.coroutines.*
 
+// 账号页可能先完成本机写入，再因目录或 DSH 同步失败返回。模型列表也补查异步登录和其他窗口的写入。
+private val channelActions = setOf(
+    "hubBindAgent", "hubAccess", "hubSave", "hubDelete", "hubApplyDsh", "hubRemoveDsh",
+    "hubProfiles", "hubLaunchOptions", "hubCatalog", "hubSavedModels", "hubSelectModel",
+)
+
+internal suspend fun <T> withChannelRefresh(
+    method: String, refresh: suspend () -> Unit, action: suspend () -> T
+): T {
+    if (method !in channelActions && !method.startsWith("hubDeepSeek") &&
+        !method.startsWith("hubPlan") && !method.startsWith("hubAccount")) return action()
+    return try { action() } finally { refresh() }
+}
+
 /** Flutter 仅挂在对话页。主机变化时销毁旧通道，附件与录音不能跨越该边界。 */
 @Composable
 internal fun ChatSurface(
@@ -41,6 +55,7 @@ internal fun ChatSurface(
     onStart: () -> Unit, onNavigate: (String) -> Unit = {},
     hub: WorkspaceHub? = null, overview: Frame = emptyMap(), forwardIme: Boolean = false,
     retained: WorkbenchEngine? = null,
+    beforeBrowser: suspend () -> Unit = {},
     onHubCommand: (String) -> Unit = {}
 ) = WorkbenchViewport(activity, agents, transport, retained, modifier) { holder ->
     val engine = holder.engine
@@ -140,6 +155,7 @@ internal fun ChatSurface(
         onBrowser, onLink, onHosts, onStart, onNavigate
     ))
 
+    val awaitBrowser by rememberUpdatedState(beforeBrowser)
     val hubCommand by rememberUpdatedState(onHubCommand)
     val delta = remember { ChatDeltas() }
     val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
@@ -198,6 +214,7 @@ internal fun ChatSurface(
         "codexInUse" to agents.codexInUse,
         "parallelRevision" to agents.rounds.revision, "parallelToken" to agents.rounds.token, "parallelRounds" to agents.rounds.frames,
         "agentReady" to agentReady, "agentBusy" to (busy && !agents.remote), "agentSetup" to agents.setup.frames(),
+        "agentRuntimeIssue" to (if (agents.remote) "" else agents.setup.runtimeIssue?.name.orEmpty()),
         "agentScope" to agents.scopeId, "checkingUpdates" to agents.setup.onlineCheck, "checkingAgents" to agents.setup.checking,
         "online" to online, "sshOnly" to sshOnly, "installed" to installed, "busy" to busy
     )
@@ -272,18 +289,20 @@ internal fun ChatSurface(
                     } else if (call.method.startsWith("hub")) {
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
-                        val response = checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession()) {
-                            val active = controller.state.value
-                            connected && agents.current == null && active.selectedId == selected &&
-                                !active.running && !active.sending && !active.stopping && !active.loading
+                        val response = withChannelRefresh(call.method, agents::refreshChannels) {
+                            checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession()) {
+                                val active = controller.state.value
+                                connected && agents.current == null && active.selectedId == selected &&
+                                    !active.running && !active.sending && !active.stopping && !active.loading
+                            }
                         }
-                        if (call.method.startsWith("hubDeepSeek") || call.method in setOf("hubAccess", "hubSave", "hubDelete", "hubAccountState",
-                                "hubAccountCancel")) agents.refreshChannels()
                         result.success(response)
                     } else {
                         if (call.method == "call") reader.stop()
                         val finishGuide = call.method == "agent" && call.argument<Boolean>("finishGuide") == true
                         if (finishGuide) require(!agents.remote && (activity.application as com.tanuki.TanukiApp).runtime.state.value.remote.usingPhone)
+                        // 冷启动只等待准备，不暂存或重放链接。会话和地址仍由分发器在等待后验证。
+                        if (call.method == "link" || call.method == "browser") awaitBrowser()
                         actions.dispatch(call)
                         // 会话在此处已切换，新编号下一帧才抵达 Flutter。只在创建成功后原子退出引导。
                         if (finishGuide) hubCommand("hubDone")

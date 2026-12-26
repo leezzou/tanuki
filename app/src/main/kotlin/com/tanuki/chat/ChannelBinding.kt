@@ -44,9 +44,13 @@ internal data class ChannelBinding(
     }
 
     // 仅把这一条请求需要的连接交给内置桥。子进程只收到回环地址和当轮临时令牌。
-    suspend fun authorize(store: AccountProfiles): JSONObject = withContext(agentStorageIo) {
+    suspend fun authorize(store: AccountProfiles): JSONObject = authorize(store, null)
+
+    suspend fun authorize(store: AccountProfiles, firstUse: CliHistoryAccess?): JSONObject = withContext(agentStorageIo) {
         check(!direct)
         val row = requireAvailable(store)
+        // 换模后的首个实际请求与账号写入串行。确认后再撤回或重签，即使目标仍可选也不发原文。
+        if (firstUse != null) check(CliHistoryAccess.read(this@ChannelBinding, row) == firstUse)
         val provider = row.getString("provider")
         if (hosted) { check(row.isHosted()); PlanPort.grant(this@ChannelBinding,ChannelHost.address) }
         else if (account) ChannelHost.grant(provider,model)

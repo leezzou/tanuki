@@ -570,8 +570,8 @@ class _WorkbenchState extends State<Workbench> {
         context,
         MaterialPageRoute<void>(builder: (_) => PeerPage(chat: chat)),
       );
-    } else if (method == 'terminal' && chat.has('sshOnly')) {
-      _computerTerminal(context, chat);
+    } else if (method == 'terminal' && _computerSession(chat)) {
+      _openComputerTerminal(context, chat);
     } else if (method == 'terminal' && _useLocalTerminal(chat)) {
       _localTerminal(context, chat);
     } else if (method == 'terminal' || method == 'team' || method == 'voice') {
@@ -598,6 +598,7 @@ class _WorkbenchState extends State<Workbench> {
   Future<void> _menu() async {
     FocusManager.instance.primaryFocus?.unfocus();
     final source = chat.id;
+    final origin = _accountHost(chat);
     final available = source.isNotEmpty;
     final nativeDsh = chat.has('online') && !chat.has('cli');
     final relay = chat.has('relayOnly');
@@ -611,6 +612,7 @@ class _WorkbenchState extends State<Workbench> {
         _browser,
         if ((available && nativeDsh) ||
             _hasSshTerminal(chat) ||
+            _hasComputerDshTerminal(chat) ||
             _useLocalTerminal(chat))
           ('terminal', Icons.terminal_rounded, '终端'),
       ],
@@ -730,7 +732,11 @@ class _WorkbenchState extends State<Workbench> {
         );
       },
     );
-    if (mounted && result != null && chat.id == source) _open(result);
+    if (mounted &&
+        result != null &&
+        chat.id == source &&
+        origin == _accountHost(chat))
+      _open(result);
   }
 
   @override

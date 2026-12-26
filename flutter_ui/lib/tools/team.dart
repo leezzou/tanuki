@@ -494,6 +494,36 @@ class _PromptDialogState extends State<_PromptDialog> {
   bool steer = false;
   bool busy = false;
   String? error;
+  bool copying = false;
+  bool copied = false;
+  bool copyFailed = false;
+
+  // 只在用户主动点按时写入剪贴板。输入变化后不再显示上一次复制的结果。
+  Future<void> copyDraft() async {
+    if (busy || copying || text.text.isEmpty) return;
+    final draft = text.text;
+    setState(() {
+      copying = true;
+      copyFailed = copied = false;
+    });
+    var success = false;
+    try {
+      await Clipboard.setData(ClipboardData(text: draft));
+      success = true;
+    } catch (_) {
+      // 无权使用系统剪贴板时，原文和计费提示仍保留在输入框内。
+    } finally {
+      if (mounted) {
+        setState(() {
+          copying = false;
+          if (text.text == draft) {
+            copied = success;
+            copyFailed = !success;
+          }
+        });
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -542,6 +572,9 @@ class _PromptDialogState extends State<_PromptDialog> {
             maxLength: 16000,
             enabled: !busy,
             autofocus: true,
+            onChanged: (_) {
+              if (error != null) setState(() => copyFailed = copied = false);
+            },
             decoration: const InputDecoration(
               hintText: '说明目标与要求',
               border: OutlineInputBorder(),
@@ -554,10 +587,22 @@ class _PromptDialogState extends State<_PromptDialog> {
             value: steer,
             onChanged: busy ? null : (v) => setState(() => steer = v),
           ),
-          if (error != null) _Notice(error!),
+          if (error != null) ...[
+            _Notice(error!),
+            if (copyFailed)
+              Text(
+                '无法复制，请长按文字手动复制',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+          ],
         ],
       ),
       actions: [
+        if (error != null && text.text.isNotEmpty)
+          TextButton(
+            onPressed: busy || copying ? null : copyDraft,
+            child: Text(copied ? '已复制' : '复制草稿'),
+          ),
         TextButton(
           onPressed: busy ? null : () => Navigator.pop(context),
           child: const Text('取消'),

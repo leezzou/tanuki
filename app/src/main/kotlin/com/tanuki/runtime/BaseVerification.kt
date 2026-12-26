@@ -16,7 +16,9 @@ import kotlinx.coroutines.sync.Mutex
 
 internal enum class BaseStatus { PENDING, CHECKING, VERIFIED, FAILED }
 
-internal class BaseReview(val lease: Closeable, val inspect: suspend () -> Boolean)
+internal class BaseReview(
+    val lease: Closeable, val commit: (() -> Unit) -> Unit = { it() }, val inspect: suspend () -> Boolean,
+)
 
 /** 组件可启动与首次准备完成分开。只在 IO 线程恢复和签收，界面只观察结果。 */
 internal class BaseVerification(
@@ -43,10 +45,20 @@ internal class BaseVerification(
     }
 
     /** 准入与切换共用环境锁。开始复核后由后端租约保护目录，CLI 和终端仍可用同一后端。 */
-    suspend fun inspectExisting(mutation: Mutex, retry: Boolean = false, admit: () -> BaseReview?) {
-        fun needed() = status.value == BaseStatus.PENDING || (retry && status.value == BaseStatus.FAILED)
+    suspend fun inspectExisting(
+        mutation: Mutex, retry: Boolean = false, wait: Boolean = true, force: Boolean = false,
+        admit: () -> BaseReview?,
+    ) {
+        // 只有主动检测需要核对已有回执。失败重试和新进程的普通读取沿用有效回执。
+        fun needed() = when (status.value) {
+            BaseStatus.PENDING -> true
+            BaseStatus.FAILED -> retry || force
+            BaseStatus.VERIFIED -> force
+            BaseStatus.CHECKING -> false
+        }
         if (!needed()) return
-        mutation.lock()
+        // 主动操作不排队到其他维护任务之后。拿到原后端的租约前不清除旧回执。
+        if (wait && !force) mutation.lock() else if (!mutation.tryLock()) return
         var locked = true
         try {
             if (!needed()) return
@@ -55,14 +67,16 @@ internal class BaseVerification(
                 verify(onChecking = {
                     mutation.unlock()
                     locked = false
-                }, inspect = review.inspect)
+                }, commit = review.commit, inspect = review.inspect)
             }
         } finally {
             if (locked) mutation.unlock()
         }
     }
 
-    suspend fun verify(onChecking: () -> Unit = {}, inspect: suspend () -> Boolean) {
+    suspend fun verify(
+        onChecking: () -> Unit = {}, commit: (() -> Unit) -> Unit = { it() }, inspect: suspend () -> Boolean,
+    ) {
         check(mutable.value != BaseStatus.CHECKING) { "正在检查基础环境" }
         mutable.value = BaseStatus.CHECKING
         try {
@@ -73,9 +87,11 @@ internal class BaseVerification(
             check(inspect()) { "本机基础环境检查未通过" }
             currentCoroutineContext().ensureActive()
             check(mutable.value == BaseStatus.CHECKING && before == identity()) { "基础组件已变化，请重新检查" }
-            write(before)
-            check(read() == before) { "本机检查结果未能保存" }
-            mutable.value = BaseStatus.VERIFIED
+            commit {
+                write(before)
+                check(read() == before) { "本机检查结果未能保存" }
+                mutable.value = BaseStatus.VERIFIED
+            }
         } catch (cancelled: CancellationException) {
             invalidate()
             throw cancelled

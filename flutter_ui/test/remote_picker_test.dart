@@ -18,7 +18,27 @@ void main() {
     'agent': 'DSH',
     'online': false,
   };
-  Future<void> mount(WidgetTester t, Wire initial) async {
+  final tunnelDsh = <String, dynamic>{
+    ...ssh,
+    'sshOnly': false,
+    'relayOnly': false,
+    'online': true,
+    'agentReady': true,
+    'cli': false,
+  };
+  final tunnelCli = <String, dynamic>{
+    ...tunnelDsh,
+    'id': 'external-one',
+    'agent': 'Codex',
+    'program': 'CODEX',
+    'cli': true,
+    'live': true,
+  };
+  Future<void> mount(
+    WidgetTester t,
+    Wire initial, {
+    bool rejectFirst = false,
+  }) async {
     calls = [];
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(340, 690);
@@ -26,6 +46,11 @@ void main() {
     chat = ChatModel(
       dispatch: (name, values) async {
         calls.add(name);
+        if (name == 'agent') {
+          saved = values;
+          if (rejectFirst && calls.length == 1)
+            throw PlatformException(code: 'agent', message: '电脑暂时繁忙');
+        }
         if (name == 'hubSave') {
           saved = values;
           return 'ok';
@@ -84,6 +109,30 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  VoidCallback previousTap(WidgetTester t, String text) => t
+      .widget<ListTile>(
+        find.ancestor(of: find.text(text), matching: find.byType(ListTile)),
+      )
+      .onTap!;
+
+  List<MethodCall> listenToTerminals() {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const methods = MethodChannel('tanuki/tools');
+    const events = MethodChannel('tanuki/tools/events');
+    final requests = <MethodCall>[];
+    messenger.setMockMethodCallHandler(events, (call) async => null);
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      requests.add(call);
+      return call.method == 'terminals' ? [] : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(events, null);
+      messenger.setMockMethodCallHandler(methods, null);
+    });
+    return requests;
+  }
+
   void checkRemote() {
     expect(find.text('准备本机环境'), findsNothing);
     expect(find.text('启动 DSH'), findsNothing);
@@ -121,9 +170,92 @@ void main() {
     });
   }
 
+  testWidgets('空 SSH 电脑页优先显示电脑名、计费主体与实测可用的助手', (t) async {
+    await mount(t, {
+      ...ssh,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'AVAILABLE'},
+        {'program': 'CLAUDE', 'state': 'INSTALLED'},
+        {'program': 'PI', 'state': 'MISSING'},
+        {'program': 'UNKNOWN', 'state': 'AVAILABLE'},
+      ],
+    });
+    await tap(t, '当前电脑');
+    expect(find.text('开发电脑'), findsOneWidget);
+    expect(find.text('使用电脑上的账号和额度'), findsOneWidget);
+    expect(find.text('已检测到 Codex、Claude Code'), findsOneWidget);
+    expect(find.text('打开电脑终端'), findsOneWidget);
+    expect(find.text('切换模型'), findsNothing);
+    expect(find.text('填写 API Key'), findsNothing);
+    expect(calls, isEmpty);
+    await tap(t, '选择电脑助手');
+    expect(find.text('手机 API Key'), findsNothing);
+    expect(find.text('电脑终端'), findsOneWidget);
+    expect(calls, ['agentInventory']);
+    checkRemote();
+  });
+
+  testWidgets('更多功能中的账号与模型直达同一电脑，断开和切换后旧控制不可再用', (t) async {
+    await mount(t, {
+      ...ssh,
+      'id': 'one',
+      'agent': 'Codex',
+      'program': 'CODEX',
+      'cli': true,
+      'live': true,
+    });
+    await t.tap(find.byTooltip('更多功能'));
+    await t.pumpAndSettle();
+    await tap(t, '账号与模型');
+    expect(find.text('Codex · 使用电脑上的账号和额度'), findsOneWidget);
+    final old = t
+        .widget<ListTile>(
+          find.ancestor(
+            of: find.text('选择电脑助手'),
+            matching: find.byType(ListTile),
+          ),
+        )
+        .onTap!;
+    chat.apply({'agentScope': 'computer-two'});
+    old();
+    await t.pumpAndSettle();
+    expect(find.text('连接已更改，请重新打开'), findsOneWidget);
+    expect(find.text('手机账号与渠道'), findsNothing);
+    expect(calls, isEmpty);
+    chat.apply({'remote': false, 'sshOnly': false, 'agentScope': 'local'});
+    await t.pumpAndSettle();
+    expect(find.text('登录 / API Key'), findsNothing);
+    expect(calls, isEmpty);
+    checkRemote();
+  });
+
+  testWidgets('电脑 DSH 只在已连接时允许选择主机模型，无 SSH 终端', (t) async {
+    await mount(t, {...ssh, 'sshOnly': false, 'online': true});
+    await tap(t, '当前电脑');
+    expect(find.text('打开电脑终端'), findsNothing);
+    await tap(t, '切换模型');
+    expect(find.text('远程模型'), findsOneWidget);
+    expect(calls, ['hubCatalog']);
+    checkRemote();
+  });
+
+  testWidgets('SSH 缺失连接代次时不显示终端或发起助手检测', (t) async {
+    await mount(t, {...ssh, 'agentScope': ''});
+    await tap(t, '当前电脑');
+    expect(find.text('打开电脑终端'), findsNothing);
+    expect(find.text('选择电脑助手'), findsNothing);
+    expect(calls, isEmpty);
+    await tap(t, '管理连接');
+    expect(calls, ['hosts']);
+  });
+
   testWidgets('远程连接只展示手机渠道的有效操作，手机密钥无需切换或启动环境', (t) async {
     await mount(t, ssh);
-    await tap(t, '手机 API Key');
+    await tap(t, '当前电脑');
+    expect(find.text('填写 API Key'), findsNothing);
+    expect(find.text('手机渠道 A'), findsNothing);
+    expect(calls, isEmpty);
+    await tap(t, '手机账号与渠道');
     expect(find.text('手机渠道 A'), findsOneWidget);
     expect(find.text('手机账号 B'), findsOneWidget);
     expect(find.byTooltip('渠道关联图'), findsNothing);
@@ -152,7 +284,11 @@ void main() {
       'online': true,
       'sshOnly': false,
     });
-    await tap(t, '手机 API Key');
+    await tap(t, '当前电脑');
+    expect(find.text('填写 API Key'), findsNothing);
+    expect(find.text('手机渠道 A'), findsNothing);
+    expect(calls, isEmpty);
+    await tap(t, '手机账号与渠道');
     await tap(t, '填写 API Key');
     Finder input(String label) => find.byWidgetPredicate(
       (w) => w is TextField && w.decoration?.labelText == label,
@@ -213,21 +349,67 @@ void main() {
     checkRemote();
   });
 
+  for (final viaSettings in [true, false]) {
+    testWidgets('电脑终端始终在同一 SSH 上打开（设置入口 $viaSettings）', (t) async {
+      final requests = listenToTerminals();
+      await mount(t, ssh);
+      if (viaSettings) {
+        await t.tap(find.byTooltip('更多功能'));
+        await t.pumpAndSettle();
+        await tap(t, '设置');
+        await tap(t, '账号与模型');
+        expect(find.text('使用电脑上的账号和额度'), findsOneWidget);
+        await tap(t, '打开电脑终端');
+      } else {
+        await tap(t, '电脑助手');
+        await tap(t, '电脑终端');
+      }
+      expect(find.text('电脑终端'), findsOneWidget);
+      expect(requests.single.method, 'terminals');
+      expect(requests.single.arguments['session'], 'ssh');
+      expect(requests.single.arguments['sshScope'], 'computer-one');
+      expect(calls, viaSettings ? isEmpty : ['agentInventory']);
+      chat.apply({'agentScope': 'computer-two'});
+      await t.pumpAndSettle();
+      expect(find.text('连接已更改，请重新打开终端'), findsOneWidget);
+      expect(requests.where((r) => r.method == 'terminals'), hasLength(1));
+      checkRemote();
+    });
+  }
+
+  testWidgets('切换同名主机后，旧菜单不能打开新电脑的设置', (t) async {
+    await mount(t, ssh);
+    await t.tap(find.byTooltip('更多功能'));
+    await t.pumpAndSettle();
+    chat.apply({'agentScope': 'computer-two'});
+    await t.pumpAndSettle();
+    await tap(t, '账号与模型');
+    expect(find.text('选择电脑助手'), findsNothing);
+    expect(find.text('手机账号与渠道'), findsNothing);
+    expect(calls, isEmpty);
+  });
+
+  testWidgets('断连撤回手机渠道编辑页，保留空会话也不能沿用旧的保存动作', (t) async {
+    await mount(t, ssh);
+    await tap(t, '当前电脑');
+    await tap(t, '手机账号与渠道');
+    await tap(t, '填写 API Key');
+    Finder input(String label) => find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.labelText == label,
+    );
+    await t.enterText(input('API Key'), 'synthetic-only');
+    await t.enterText(input('模型 ID'), 'mock/test');
+    chat.apply({'sshOnly': false, 'remote': false, 'agentScope': 'phone'});
+    await t.pumpAndSettle();
+    expect(find.text('连接已更改，请重新打开'), findsOneWidget);
+    expect(input('API Key'), findsNothing);
+    expect(find.text('保存'), findsNothing);
+    expect(calls, ['hubProfiles']);
+    checkRemote();
+  });
+
   testWidgets('远程 CLI 模型页可进入同一电脑终端，不读取手机渠道', (t) async {
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    const methods = MethodChannel('tanuki/tools');
-    const events = MethodChannel('tanuki/tools/events');
-    final requests = <MethodCall>[];
-    messenger.setMockMethodCallHandler(events, (call) async => null);
-    messenger.setMockMethodCallHandler(methods, (call) async {
-      requests.add(call);
-      return call.method == 'terminals' ? [] : null;
-    });
-    addTearDown(() {
-      messenger.setMockMethodCallHandler(events, null);
-      messenger.setMockMethodCallHandler(methods, null);
-    });
+    final requests = listenToTerminals();
     await mount(t, {
       ...ssh,
       'id': 'one',
@@ -236,7 +418,7 @@ void main() {
       'cli': true,
       'live': true,
     });
-    await tap(t, '切换模型');
+    await tap(t, '电脑助手');
     expect(find.text('选择电脑助手'), findsOneWidget);
     expect(find.byTooltip('刷新模型'), findsNothing);
     await tap(t, '打开电脑终端');
@@ -245,6 +427,148 @@ void main() {
     expect(requests.single.arguments['session'], 'ssh');
     expect(calls, isNot(contains('hubProfiles')));
     expect(calls, isNot(contains('hubCatalog')));
+    checkRemote();
+  });
+
+  for (final source in ['当前电脑', '电脑助手', '更多功能']) {
+    testWidgets('电脑 DSH 连接里的 CLI 从$source 切换后只打开确认的 DSH 会话终端', (t) async {
+      final requests = listenToTerminals();
+      await mount(t, tunnelCli);
+      if (source == '更多功能') {
+        await t.tap(find.byTooltip(source));
+        await t.pumpAndSettle();
+        await tap(t, '终端');
+      } else {
+        await tap(t, source);
+        expect(find.text('打开电脑终端'), findsNothing);
+        await tap(t, '电脑 DSH 终端');
+      }
+      expect(calls, isEmpty);
+      expect(requests, isEmpty);
+      expect(find.text('保留 Codex 对话'), findsOneWidget);
+      await tap(t, '切换到 DSH');
+      expect(calls, ['agent']);
+      expect(saved['program'], 'DSH');
+      expect(saved['id'], 'external-one');
+      chat.apply({...tunnelDsh, 'id': 'dsh-one', 'title': '电脑项目'});
+      await t.pumpAndSettle();
+      expect(requests, isEmpty);
+      expect(find.textContaining('电脑项目'), findsWidgets);
+      await tap(t, '打开交互式终端');
+      expect(requests.single.method, 'terminals');
+      expect(requests.single.arguments['session'], 'dsh-one');
+      expect(requests.single.arguments['sshScope'], isNull);
+      expect(requests.single.arguments['local'], isNull);
+      expect(calls, ['agent']);
+      chat.apply({'agentScope': 'computer-two'});
+      await t.pumpAndSettle();
+      expect(requests.map((e) => e.method), ['terminals', 'dispose']);
+      expect(find.textContaining('连接已更改'), findsOneWidget);
+      checkRemote();
+    });
+  }
+
+  testWidgets('电脑终端引导只在主动新建后显示新会话，取消不自动打开', (t) async {
+    final requests = listenToTerminals();
+    await mount(t, tunnelCli);
+    await tap(t, '当前电脑');
+    await tap(t, '电脑 DSH 终端');
+    await tap(t, '切换到 DSH');
+    chat.apply(tunnelDsh);
+    await t.pumpAndSettle();
+    expect(calls, ['agent']);
+    await tap(t, '新建 DSH 对话');
+    expect(calls, ['agent', 'create']);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    chat.apply({...tunnelDsh, 'id': 'late-session'});
+    await t.pumpAndSettle();
+    expect(find.text('打开交互式终端'), findsNothing);
+    expect(requests, isEmpty);
+    checkRemote();
+  });
+
+  testWidgets('取消或同名电脑重连时，过期的 DSH 终端按钮不切换助手或投递请求', (t) async {
+    final requests = listenToTerminals();
+    await mount(t, tunnelCli);
+    await tap(t, '当前电脑');
+    await tap(t, '电脑 DSH 终端');
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(calls, isEmpty);
+    await tap(t, '电脑 DSH 终端');
+    final previous = previousTap(t, '切换到 DSH');
+    chat.apply({'agentScope': 'computer-two'});
+    previous();
+    await t.pumpAndSettle();
+    expect(find.text('主机已切换，请重新打开'), findsOneWidget);
+    expect(calls, isEmpty);
+    expect(requests, isEmpty);
+  });
+
+  testWidgets('电脑切换失败可重试，确认后等待会话期间拒绝重复切换', (t) async {
+    final requests = listenToTerminals();
+    await mount(t, tunnelCli, rejectFirst: true);
+    await tap(t, '电脑助手');
+    await tap(t, '电脑 DSH 终端');
+    await tap(t, '切换到 DSH');
+    expect(calls, ['agent']);
+    final previous = previousTap(t, '切换到 DSH');
+    await tap(t, '切换到 DSH');
+    previous();
+    await t.pumpAndSettle();
+    expect(calls, ['agent', 'agent']);
+    chat.apply({...tunnelDsh, 'id': 'dsh-one'});
+    await t.pumpAndSettle();
+    expect(find.text('打开交互式终端'), findsOneWidget);
+    expect(requests, isEmpty);
+    checkRemote();
+  });
+
+  for (final change in ['尚未确认', '中途取消', '重连', '断线', '中继']) {
+    testWidgets('电脑终端引导在${change}时不保留，也不自动连接', (t) async {
+      final requests = listenToTerminals();
+      await mount(t, tunnelCli);
+      await tap(t, '当前电脑');
+      await tap(t, '电脑 DSH 终端');
+      if (change != '尚未确认') await tap(t, '切换到 DSH');
+      if (change == '中途取消') {
+        await t.binding.handlePopRoute();
+        await t.pumpAndSettle();
+      }
+      chat.apply({
+        ...tunnelDsh,
+        'id': 'dsh-one',
+        if (change == '重连') 'agentScope': 'computer-two',
+        if (change == '断线') 'online': false,
+        if (change == '中继') 'relayOnly': true,
+      });
+      await t.pumpAndSettle();
+      expect(find.text('打开交互式终端'), findsNothing);
+      expect(find.text('切换到 DSH'), findsNothing);
+      expect(find.text('新建 DSH 对话'), findsNothing);
+      expect(chat.navigator.currentState!.canPop(), isFalse);
+      expect(calls, [if (change != '尚未确认') 'agent']);
+      expect(requests, isEmpty);
+      checkRemote();
+    });
+  }
+
+  testWidgets('确认后的旧终端按钮在新会话或电脑变化后失效', (t) async {
+    final requests = listenToTerminals();
+    await mount(t, tunnelCli);
+    await tap(t, '当前电脑');
+    await tap(t, '电脑 DSH 终端');
+    await tap(t, '切换到 DSH');
+    chat.apply({...tunnelDsh, 'id': 'dsh-one'});
+    await t.pumpAndSettle();
+    final previous = previousTap(t, '打开交互式终端');
+    chat.apply({...tunnelDsh, 'id': 'dsh-two'});
+    previous();
+    await t.pumpAndSettle();
+    expect(calls, ['agent']);
+    expect(requests, isEmpty);
+    expect(chat.navigator.currentState!.canPop(), isFalse);
     checkRemote();
   });
 
@@ -289,7 +613,7 @@ void main() {
       'cli': true,
       'live': true,
     });
-    await tap(t, '切换模型');
+    await tap(t, '电脑助手');
     expect(find.text('打开电脑终端'), findsOneWidget);
     final stale = t
         .widget<ListTile>(

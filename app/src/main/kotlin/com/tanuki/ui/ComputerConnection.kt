@@ -125,20 +125,22 @@ internal fun ComputerDialog(
     onClose: () -> Unit,
     onConnected: () -> Unit,
     onScan: (() -> Unit)? = null,
+    onPaste: (() -> Unit)? = null,
     handshake: ComputerHandshake = directHandshake
 ) {
     // 更换地址卡要清空输入，但在前一次拨号退出前仍需阻止二次检查。
     val scope = rememberCoroutineScope()
     val checker = remember(scope, handshake) { ComputerConnectionCheck(scope, handshake) }
-    key(initialAddress) {
-        ComputerForm(initialAddress, model, c, onClose, onConnected, onScan, checker)
+    val safe = initialAddress.takeIf(ComputerTarget::acceptsDraft).orEmpty()
+    key(safe, safe == initialAddress) {
+        ComputerForm(safe, model, c, onClose, onConnected, onScan, onPaste, checker)
     }
 }
 
 @Composable
 private fun ComputerForm(
     initialAddress: String, model: TanukiUiModel, c: TanukiUiCallbacks, onClose: () -> Unit,
-    onConnected: () -> Unit, onScan: (() -> Unit)?, checker: ComputerConnectionCheck
+    onConnected: () -> Unit, onScan: (() -> Unit)?, onPaste: (() -> Unit)?, checker: ComputerConnectionCheck
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -150,9 +152,12 @@ private fun ComputerForm(
     var pass by remember { mutableStateOf("") }
     var useKey by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf("") }
+    var rejected by remember { mutableStateOf(false) }
+    var invalidUser by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
     var submitted by remember { mutableStateOf<RemoteHostConfig?>(null, referentialEqualityPolicy()) }
+    var cancelledId by remember { mutableStateOf<Long?>(null) }
     val parsed = remember(target) { ComputerTarget.parse(target) }
     // 使用本次提交的对象身份，不能由历史同名连接的迟到结果确认成功。
     val mine = submitted != null && submitted === model.remoteAttemptConfig
@@ -174,7 +179,15 @@ private fun ComputerForm(
     // 身份确认和连接优先，旧页面回调不能把正在确认的连接改成扫码。
     LaunchedEffect(canGuide) { if (!canGuide) help = false }
     DisposableEffect(Unit) { onDispose { help = false } }
-    fun edit() { submitted = null; problem = "" }
+    fun edit() { submitted = null; cancelledId = null; problem = ""; rejected = false }
+    fun rejectDraft() {
+        // 不转送或暂存误贴的链接，也不能让用户用上一个地址和密码误连。
+        checker.clear()
+        edit()
+        target = ""; account = ""; password = ""; key = null; pass = ""
+        invalidUser = false
+        rejected = true
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null || !useKey) {
             reading = false
@@ -223,6 +236,7 @@ private fun ComputerForm(
             return
         }
         problem = ""
+        cancelledId = null
         submitted = config
         c.connectRemoteHost(config,null)
     }
@@ -261,7 +275,14 @@ private fun ComputerForm(
                         HostKeyConfirmationCard(
                             pending, model.remotePendingHost, cancelId, c,
                             addressCard = initialAddress.startsWith("ssh://") &&
-                                target == initialAddress && submitted?.sshPort == 22
+                                target == initialAddress && submitted?.sshPort == 22,
+                            onCancelled = { id ->
+                                // 仅清除控制器刚撤销的那次提交。保留当前表单，禁止旧卡片解锁后续请求。
+                                if (submitted === model.remoteAttemptConfig && id == model.remoteAttemptReceipt) {
+                                    submitted = null
+                                    cancelledId = id
+                                }
+                            }
                         )
                     } else if (showingGuide) {
                         ComputerPreparation(
@@ -296,6 +317,10 @@ private fun ComputerForm(
                                 }
                             ) { Text(if (checking) "取消检查" else "检查连接") }
                         }
+                        if (cancelledId != null && cancelledId == model.remoteAttemptReceipt &&
+                            model.remoteAttemptConfig == null && model.remoteMessage.isNotBlank()) {
+                            Text(model.remoteMessage, style = MaterialTheme.typography.bodyMedium)
+                        }
                         if (initialAddress.isNotEmpty() && initialAddress == target) {
                             Text(
                                 if (initialAddress.startsWith("ssh://")) "请核对电脑地址和用户名，确认手机与电脑在同一局域网"
@@ -304,12 +329,13 @@ private fun ComputerForm(
                             )
                         }
                         OutlinedTextField(value = target, onValueChange = {
-                            if (it.length <= 384) {
+                            if (!ComputerTarget.acceptsDraft(it)) rejectDraft() else {
                                 if (target != it) {
                                     checker.clear()
                                     password = ""; key = null; pass = ""
                                 }
                                 target = it
+                                invalidUser = false
                                 edit()
                             }
                         },modifier = Modifier.fillMaxWidth(),enabled = !busy,singleLine = true,
@@ -317,6 +343,15 @@ private fun ComputerForm(
                             supportingText = { Text(if (parsed == null) "也可粘贴 ssh 用户名@地址，支持指定端口"
                                 else "${parsed.host} · SSH ${parsed.port}") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                        if (rejected) {
+                            Text("这里只能填写 SSH 地址和用户名，未识别的内容已清空。",
+                                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            if (onPaste != null) {
+                                TextButton(enabled = canGuide, onClick = {
+                                    if (rejected && currentGuide && visit === currentVisit) onPaste()
+                                }) { Text("去粘贴连接信息") }
+                            }
+                        }
                         if (canCheck && checkState.busy && outcome == null) {
                             Text("正在结束上次检查…", style = MaterialTheme.typography.bodySmall)
                         }
@@ -332,13 +367,25 @@ private fun ComputerForm(
                         }
                         OutlinedTextField(value = parsed?.user ?: account,
                             onValueChange = {
-                                if (it.length <= 64) {
+                                if (it.length > 64 || !it.trim().matches(Regex("[A-Za-z0-9._-]*"))) {
+                                    // 非短用户名丢弃本次登录内容，但不用重填地址。链接或混合凭据仍清空整张表。
+                                    if (it.any { ch -> !ch.isLetterOrDigit() && ch !in " ._-\\" }) rejectDraft()
+                                    else {
+                                        account = ""; password = ""; key = null; pass = ""
+                                        invalidUser = true
+                                        edit()
+                                    }
+                                } else {
                                     if (it != account) { password = ""; key = null; pass = "" }
+                                    invalidUser = false
                                     account = it
                                     edit()
                                 }
                             },
-                            label = { Text("电脑用户名") }, singleLine = true,
+                            label = { Text("电脑用户名") }, singleLine = true, isError = invalidUser,
+                            supportingText = if (!invalidUser) null else {
+                                { Text("请填电脑的短用户名，可用 1–64 位英文字母、数字、点、下划线或短横线。") }
+                            },
                             readOnly = parsed?.user != null, enabled = !busy,
                             trailingIcon = parsed?.user?.let { current ->
                                 @Composable {

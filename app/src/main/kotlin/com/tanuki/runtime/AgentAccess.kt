@@ -4,7 +4,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal class AgentBusy(message: String = "请等待当前操作完成或关闭对应的 Agent 会话") : IllegalStateException(message)
+internal open class AgentBusy(message: String = "请等待当前操作完成或关闭对应的 Agent 会话") : IllegalStateException(message)
+
+/** 只有本机准入层可以产生这类回执。不能根据远端错误文字推断手机环境状态。 */
+internal enum class AgentRuntimeIssue(val notice: String) {
+    STOPPED("本机环境已停止，请在「设置 → 运行环境」中启动。"),
+    SELECTION(LAUNCH_SELECTION_REQUIRED),
+    PROJECT(PROJECT_SELECTION_REQUIRED)
+}
+
+internal class AgentRuntimeBlocked(val issue: AgentRuntimeIssue) : AgentBusy(issue.notice)
 
 /** 同一个应用进程的所有窗口共用。首次安装和登录独占对应程序，已校验的分版本更新可与对话共存。 */
 internal class AgentAccess {

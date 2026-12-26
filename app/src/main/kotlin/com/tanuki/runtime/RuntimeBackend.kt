@@ -21,7 +21,8 @@ internal data class GuestCommand(
 )
 
 internal enum class CommandKind {
-    MAINTENANCE, SESSION, BRIDGE, CLIENT, INVENTORY, TERMINAL, PROBE;
+    MAINTENANCE, SESSION, BRIDGE, CLIENT, INVENTORY, ONLINE_INVENTORY, TERMINAL, PROBE;
+    val isInventory get() = this == INVENTORY || this == ONLINE_INVENTORY
     val mapsProject get() = this == SESSION || this == BRIDGE || this == TERMINAL
 }
 
@@ -84,6 +85,8 @@ internal interface RuntimeBackend {
     suspend fun openPty(): AgentPipe
     fun attach(): Closeable
     suspend fun healthCheck(): Boolean
+    /** 同一客体中额外核对完整工具清单和离线 npm。不能借用维护装载器。 */
+    suspend fun checkInstalledBase(): Boolean
     suspend fun mount(mapping: RuntimeMount)
     fun getCapabilities(): RuntimeCapabilities
     suspend fun getMetrics(refreshStorage: Boolean = false): RuntimeMetrics
@@ -131,6 +134,7 @@ internal abstract class LinuxBackend(
     override suspend fun restart() = owner.activate(this, restart = true)
     override fun attach(): Closeable = owner.attach(this)
     override suspend fun healthCheck() = launcher.readOnlyHealth(this)
+    override suspend fun checkInstalledBase() = launcher.readOnlyHealth(this, includeTools = true)
     override suspend fun checkClient() = launcher.probeBackend(this, cli = true)
     override suspend fun checkSession() = launcher.probeBackend(this)
     override suspend fun mount(mapping: RuntimeMount) = owner.setMount(this, mapping)
@@ -163,7 +167,8 @@ internal class PRootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, Eng
 internal class TawcrootBackend(owner: RuntimeCoordinator) : LinuxBackend(owner, EngineLaunchMode.TAWCROOT) {
     override fun getCapabilities() = RuntimeCapabilities(owner.terminalStatus(id), RuntimeSupervisor.APP, false, title, owner.compatible.title)
     override fun loader(command: GuestCommand) = when (command.kind) {
-        CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.INVENTORY -> owner.compatible
+        // 离线清单只检查本地命令和版本。网络查询、程序安装及登录保持原有兼容装载器。
+        CommandKind.MAINTENANCE, CommandKind.CLIENT, CommandKind.ONLINE_INVENTORY -> owner.compatible
         else -> this
     }
     override fun plan(layout: GuestLayout): EngineLaunchPlan {

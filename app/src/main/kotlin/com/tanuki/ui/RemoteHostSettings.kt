@@ -75,6 +75,7 @@ import com.tanuki.lan.LanDiscoveryPermission
 import com.tanuki.lan.LanDiscoveryPermission.Decision as DiscoveryAccess
 import com.tanuki.lan.LanDiscoveryPreferences
 import com.tanuki.lan.LanDiscoveryState
+import com.tanuki.relay.ComputerEntry
 import com.tanuki.runtime.PairingClipboardStatus
 import com.tanuki.runtime.RemoteAuthType
 import com.tanuki.runtime.RemoteConnectionMethod
@@ -216,7 +217,10 @@ private fun RemoteHostSettingsContent(
     }
     var pendingDelete by remember { mutableStateOf<RemoteHostProfile?>(null) }
     var quickAddress by remember { mutableStateOf<String?>(null) }
-    val scanner = remember(model.remote.agentConnectionId) { com.tanuki.relay.ComputerScanSession() }
+    val scanner = remember(model.remote.agentConnectionId, model.remote.agentScope, model.remoteAttemptReceipt) {
+        com.tanuki.relay.ComputerScanSession()
+    }
+    val currentScanner by rememberUpdatedState(scanner)
     var scanNotice by remember { mutableStateOf("") }
     val currentModel by rememberUpdatedState(model)
     val currentHosts by rememberUpdatedState(discovery.hosts)
@@ -377,15 +381,17 @@ private fun RemoteHostSettingsContent(
     }
 
     quickAddress?.let { address ->
+        fun openEntry(entry: ComputerEntry) {
+            if (currentScanner === scanner && scanner.request == null && quickAddress == address &&
+                wizard == null && canOpenWizard()) {
+                quickAddress = null
+                scanner.open(entry)
+            }
+        }
         ComputerDialog(address, model, c, onClose = { quickAddress = null }, onConnected = {
             quickAddress = null
             onConnected()
-        }, onScan = {
-            if (quickAddress == address && wizard == null && canOpenWizard()) {
-                quickAddress = null
-                scanner.open()
-            }
-        })
+        }, onScan = { openEntry(ComputerEntry.SCAN) }, onPaste = { openEntry(ComputerEntry.PASTE) })
     }
 
     wizard?.let { session ->
@@ -764,7 +770,8 @@ private fun SavedProfilesCard(
 
 @Composable
 internal fun HostKeyConfirmationCard(
-    fingerprint: String, host: String, attemptId: Long?, c: TanukiUiCallbacks, addressCard: Boolean = false
+    fingerprint: String, host: String, attemptId: Long?, c: TanukiUiCallbacks, addressCard: Boolean = false,
+    onCancelled: (Long) -> Unit = {}
 ) {
     var acknowledged by remember(attemptId, host, fingerprint) { mutableStateOf(false) }
     Surface(
@@ -787,7 +794,9 @@ internal fun HostKeyConfirmationCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { attemptId?.let(c.confirmRemoteAttempt) },
                     enabled = acknowledged && attemptId != null) { Text("信任并连接") }
-                TextButton(onClick = { attemptId?.let(c.cancelRemoteAttempt) }) { Text("取消") }
+                TextButton(onClick = {
+                    if (attemptId != null && c.cancelRemoteAttempt(attemptId)) onCancelled(attemptId)
+                }, enabled = attemptId != null) { Text("取消") }
             }
         }
     }
@@ -1190,6 +1199,8 @@ private fun StepHostAccount(session: WizardSession, state: com.tanuki.runtime.Re
             value = state.draft.relayUri,
             onValueChange = session.machine::updateRelayLink,
             label = { Text("配对链接") },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             placeholder = { Text("tanuki-relay://v1?relay=…&room=…&token=…&host=…") },
             minLines = 2,
             maxLines = 3,

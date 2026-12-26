@@ -15,6 +15,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -60,15 +61,24 @@ internal class BrowserOverlayWindow(
     private var lastNotice = controller.state.value.notice
     private var layoutDensity = density()
     private var imeTop: Int? = null
-    private var pendingAddressIme = false
+    private var addressImeUntil = 0L
+    private val addressImeRequest = Runnable { showPendingAddressIme() }
     private val fonts = java.util.IdentityHashMap<TextView, Float>()
     private val buttons = mutableListOf<Button>()
     private val root = object : FrameLayout(context) {
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) { releaseFocus(); return false }
             controller.noteHumanInteraction()
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) focusWindow(true)
-            return super.dispatchTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                cancelAddressIme()
+                focusWindow(true)
+            }
+            // 编辑器首次抬手可只获取焦点，没有点击回调。让原生控件先处理选区和长按，
+            // 只补发这次抬手实际取得编辑焦点的请求，避免把拖动窗口当成输入。
+            val finishing = event.actionMasked == MotionEvent.ACTION_UP && !address.hasFocus()
+            val handled = super.dispatchTouchEvent(event)
+            if (finishing && handled && address.hasFocus() && !address.hasSelection()) requestAddressIme()
+            return handled
         }
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             controller.noteHumanInteraction()
@@ -83,7 +93,8 @@ internal class BrowserOverlayWindow(
         }
         override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
             super.onWindowFocusChanged(hasWindowFocus)
-            if (hasWindowFocus) post { showPendingAddressIme() }
+            if (!hasWindowFocus) cancelAddressIme()
+            else if (addressImeUntil != 0L) queueAddressIme()
         }
         override fun onConfigurationChanged(newConfig: Configuration) {
             super.onConfigurationChanged(newConfig)
@@ -108,7 +119,7 @@ internal class BrowserOverlayWindow(
     }
     private val collapseButton = button("收起", "收起浏览器悬浮窗", ::toggleCollapsed)
     private val addressRow = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(4), dp(4), dp(4)) }
-    private val address = EditText(context).apply {
+    private val address: EditText = EditText(context).apply {
         fonts[this] = 14f; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setSingleLine()
         hint = "搜索或输入网址"; contentDescription = "悬浮窗网址输入框"
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -243,7 +254,7 @@ internal class BrowserOverlayWindow(
     }
     fun close() {
         if (closed) return
-        closed = true; persistGeometry(); scope.cancel()
+        closed = true; cancelAddressIme(); persistGeometry(); scope.cancel()
         buttons.forEach { it.animate().cancel() }
         runCatching { appOps.stopWatchingMode(permissionListener) }
         if (shown) runCatching { windows.removeViewImmediate(root) }
@@ -399,18 +410,31 @@ internal class BrowserOverlayWindow(
     }
     private fun requestAddressIme() {
         if (!shown || closed || collapsed) return
-        pendingAddressIme = true
-        focusWindow(true); address.requestFocus()
-        address.post { showPendingAddressIme() }
+        focusWindow(true)
+        if (!address.hasFocus() && !address.requestFocus()) return
+        // 悬浮窗先从不可聚焦切换为可聚焦。系统输入法可能比编辑器焦点晚几帧才就绪。
+        addressImeUntil = SystemClock.uptimeMillis() + 1_000
+        queueAddressIme()
+    }
+    private fun queueAddressIme() {
+        address.removeCallbacks(addressImeRequest)
+        address.postOnAnimation(addressImeRequest)
+    }
+    private fun cancelAddressIme() {
+        addressImeUntil = 0L
+        address.removeCallbacks(addressImeRequest)
     }
     private fun showPendingAddressIme() {
-        // FLAG_NOT_FOCUSABLE changes are asynchronous. A tap must not lose its IME request
-        // just because the window has not received focus yet; never request it for a drag.
-        if (!pendingAddressIme || closed || collapsed || !address.hasFocus() || !address.hasWindowFocus()) return
-        if (context.getSystemService(InputMethodManager::class.java).showSoftInput(address, InputMethodManager.SHOW_IMPLICIT)) pendingAddressIme = false
+        if (closed || collapsed || !shown || !address.isShown || !address.hasFocus() ||
+            SystemClock.uptimeMillis() >= addressImeUntil) return cancelAddressIme()
+        val input = context.getSystemService(InputMethodManager::class.java)
+        if (!address.hasWindowFocus() || !input.isActive(address)) return queueAddressIme()
+        // 系统接受本次请求后立即结束。用户自行收起键盘时不能再次弹出。
+        if (input.showSoftInput(address, InputMethodManager.SHOW_IMPLICIT)) cancelAddressIme()
+        else queueAddressIme()
     }
     private fun releaseFocus() {
-        pendingAddressIme = false
+        cancelAddressIme()
         context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
         root.findFocus()?.clearFocus(); focusWindow(false)
     }

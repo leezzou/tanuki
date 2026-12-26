@@ -9,37 +9,53 @@ import kotlinx.coroutines.flow.update
 internal class RuntimeRequirements(private val manager: RuntimeManager) {
     private val ids = packages
 
+    companion object {
+        /** 全量重检与安装共用检查清单。只执行固定客体命令，不能拼入页面参数。 */
+        internal fun checks(tools: Boolean): String {
+            val libChecks = """
+                [ -r /usr/lib/aarch64-linux-gnu/libatomic.so.1 ] || echo libatomic1
+                [ -r /usr/lib/aarch64-linux-gnu/libstdc++.so.6 ] || echo libstdc++6
+            """.trimIndent()
+            val toolChecks = """
+                /usr/bin/git --version >/dev/null 2>&1 || echo git
+                /usr/bin/curl -q --version >/dev/null 2>&1 || echo curl
+                /usr/bin/python3 -I -B -c 'import ssl; import sys' >/dev/null 2>&1 || echo python3
+                /usr/bin/python3 -I -B -c 'import venv, ensurepip; ensurepip.version()' >/dev/null 2>&1 || echo python3-venv
+                /usr/bin/python3 -I -B -m pip --version >/dev/null 2>&1 || echo python3-pip
+                /usr/bin/gcc --version >/dev/null 2>&1 && /usr/bin/g++ --version >/dev/null 2>&1 &&
+                  [ -e /usr/include/stdio.h ] || echo build-essential
+                /usr/bin/ssh -V >/dev/null 2>&1 || echo openssh-client
+                /usr/bin/openssl version >/dev/null 2>&1 || echo openssl
+                /usr/bin/rg --version >/dev/null 2>&1 || echo ripgrep
+                /usr/bin/jq --version >/dev/null 2>&1 || echo jq
+                /usr/bin/zip -v >/dev/null 2>&1 || echo zip
+                /usr/bin/unzip -v >/dev/null 2>&1 || echo unzip
+                /usr/bin/rsync --version >/dev/null 2>&1 || echo rsync
+                /usr/bin/file --version >/dev/null 2>&1 || echo file
+                /usr/bin/less --version >/dev/null 2>&1 || echo less
+                /usr/bin/patch --version >/dev/null 2>&1 || echo patch
+                /usr/bin/make --version >/dev/null 2>&1 || echo make
+                /usr/bin/pkg-config --version >/dev/null 2>&1 || echo pkg-config
+                /usr/bin/xz --version >/dev/null 2>&1 || echo xz-utils
+                [ -x /usr/bin/xdg-user-dir ] || echo xdg-user-dirs
+                [ -s /etc/ssl/certs/ca-certificates.crt ] || echo ca-certificates
+            """.trimIndent()
+            return (if (tools) toolChecks + "\n" else "") + libChecks
+        }
+
+        const val PROFILE = 3
+        internal val packages = listOf("ca-certificates", "curl", "git", "python3", "python3-venv", "python3-pip", "build-essential", "xz-utils",
+            "xdg-user-dirs", "libatomic1", "libstdc++6", "openssh-client", "openssl", "ripgrep", "jq", "zip", "unzip",
+            "rsync", "file", "less", "patch", "make", "pkg-config")
+        internal fun aptProgress(line: String): Pair<String,Int>? {
+            val match=Regex("^(dlstatus|pmstatus):[^:]*:([0-9]+(?:\\.[0-9]+)?):.*$").matchEntire(line) ?: return null
+            val percent=match.groupValues[2].toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..100.0 } ?: return null
+            return (if(match.groupValues[1]=="dlstatus")"下载系统组件" else "安装系统组件") to percent.toInt()
+        }
+    }
+
     suspend fun inspect(tools: Boolean = true): List<String> = withContext(Dispatchers.IO) {
-        val libChecks = """
-            [ -r /usr/lib/aarch64-linux-gnu/libatomic.so.1 ] || echo libatomic1
-            [ -r /usr/lib/aarch64-linux-gnu/libstdc++.so.6 ] || echo libstdc++6
-        """.trimIndent()
-        val toolChecks = """
-            /usr/bin/git --version >/dev/null 2>&1 || echo git
-            /usr/bin/curl -q --version >/dev/null 2>&1 || echo curl
-            /usr/bin/python3 -I -c 'import ssl; import sys' >/dev/null 2>&1 || echo python3
-            /usr/bin/python3 -I -c 'import venv, ensurepip; ensurepip.version()' >/dev/null 2>&1 || echo python3-venv
-            /usr/bin/python3 -I -m pip --version >/dev/null 2>&1 || echo python3-pip
-            /usr/bin/gcc --version >/dev/null 2>&1 && /usr/bin/g++ --version >/dev/null 2>&1 &&
-              [ -e /usr/include/stdio.h ] || echo build-essential
-            /usr/bin/ssh -V >/dev/null 2>&1 || echo openssh-client
-            /usr/bin/openssl version >/dev/null 2>&1 || echo openssl
-            /usr/bin/rg --version >/dev/null 2>&1 || echo ripgrep
-            /usr/bin/jq --version >/dev/null 2>&1 || echo jq
-            /usr/bin/zip -v >/dev/null 2>&1 || echo zip
-            /usr/bin/unzip -v >/dev/null 2>&1 || echo unzip
-            /usr/bin/rsync --version >/dev/null 2>&1 || echo rsync
-            /usr/bin/file --version >/dev/null 2>&1 || echo file
-            /usr/bin/less --version >/dev/null 2>&1 || echo less
-            /usr/bin/patch --version >/dev/null 2>&1 || echo patch
-            /usr/bin/make --version >/dev/null 2>&1 || echo make
-            /usr/bin/pkg-config --version >/dev/null 2>&1 || echo pkg-config
-            /usr/bin/xz --version >/dev/null 2>&1 || echo xz-utils
-            [ -x /usr/bin/xdg-user-dir ] || echo xdg-user-dirs
-            [ -s /etc/ssl/certs/ca-certificates.crt ] || echo ca-certificates
-        """.trimIndent()
-        // These are Linux guest paths. Host /data/user/... paths do not name files inside PRoot.
-        val script = (if (tools) toolChecks + "\n" else "") + libChecks
+        val script = checks(tools)
         if (tools) manager.requiredTools.update { it.copy(checked=false) }
         val result = manager.launcher.run(manager.paths.root, listOf("/bin/sh", "-c", script), 60000)
         check(result.exitCode == 0) { "必要组件自检失败：" + Redact.text(result.stderr.ifBlank { "exit=${result.exitCode}" }).takeLast(1200) }
@@ -81,16 +97,5 @@ internal class RuntimeRequirements(private val manager: RuntimeManager) {
         check(missing.isEmpty()) { "补齐后仍缺少：" + missing.joinToString("、") }
         manager.state.update { it.copy(phasePercent=null) }
         manager.event("补齐完成：$pkgs")
-    }
-    companion object {
-        const val PROFILE = 3
-        internal val packages = listOf("ca-certificates", "curl", "git", "python3", "python3-venv", "python3-pip", "build-essential", "xz-utils",
-            "xdg-user-dirs", "libatomic1", "libstdc++6", "openssh-client", "openssl", "ripgrep", "jq", "zip", "unzip",
-            "rsync", "file", "less", "patch", "make", "pkg-config")
-        internal fun aptProgress(line: String): Pair<String,Int>? {
-            val match=Regex("^(dlstatus|pmstatus):[^:]*:([0-9]+(?:\\.[0-9]+)?):.*$").matchEntire(line) ?: return null
-            val percent=match.groupValues[2].toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..100.0 } ?: return null
-            return (if(match.groupValues[1]=="dlstatus")"下载系统组件" else "安装系统组件") to percent.toInt()
-        }
     }
 }

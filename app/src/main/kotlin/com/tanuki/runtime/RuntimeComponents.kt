@@ -432,6 +432,12 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         owned(paths.node)
         owned(paths.pnpm)
     }
+    // 与替换、卸载及恢复共用独占目录锁。单独的 DSH 事务不改变 Ubuntu 或 Node 的运行条件。
+    private fun beginComponentChange(name: String) {
+        if (name == "dsh") return
+        manager.backends.discardComponentChecks()
+        verification.beginMaintenance()
+    }
     /** 恢复与移除始终在运行目录独占锁内；旧实例还在退出时，保留原目录和日志待重试。 */
     fun recover() = changes.recover(::journalPending) {
         val raw = checkNotNull(paths.read("component-transaction")) { "组件恢复日志无法读取，已保留原目录" }
@@ -446,6 +452,8 @@ class RuntimeComponents(private val manager: RuntimeManager) {
         val journal=JSONObject(raw)
         val name=journal.getString("component")
         require(name in setOf("ubuntu","node","dsh"))
+        // 旧版留下的已提交事务也可能替换了同版本目录，不能在稍后的冷启动恢复旧成绩。
+        beginComponentChange(name)
         if(journal.optString("action")=="uninstall") {
             if(name=="dsh") {
                 // 只处理版本程序目录与隔离目录；用户数据、项目、快照和共享缓存不在事务删除范围内。
@@ -463,7 +471,6 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                     "ubuntu"->listOf(paths.root,paths.stage)
                     else->listOf(paths.node,paths.pnpm,paths.nodeCache)
                 }
-                verification.beginMaintenance()
                 targets.forEach(::remove)
             }
         } else {
@@ -508,7 +515,7 @@ class RuntimeComponents(private val manager: RuntimeManager) {
                     owned(previous)
                     check(!journalPending() && !previous.exists()) { "存在待恢复的组件，请先修复运行环境" }
                     beforeRetain()
-                    if (name != "dsh") verification.beginMaintenance()
+                    beginComponentChange(name)
                     val hadPrevious = destination.exists()
                     paths.atomic("component-transaction", journal.put("hadPrevious", hadPrevious).toString())
                     journalWritten = true

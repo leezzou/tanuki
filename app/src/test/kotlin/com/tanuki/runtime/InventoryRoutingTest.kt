@@ -8,7 +8,8 @@ class InventoryRoutingTest {
     @Test fun onlyReadOnlyChecksCanShareTheSelectedGuest() {
         for (action in listOf("INVENTORY", "UPDATES", "CHECK")) {
             val kind = agentCommandKind(action, localOnly = false)
-            assertEquals(CommandKind.INVENTORY, kind)
+            assertEquals(if (action == "UPDATES") CommandKind.ONLINE_INVENTORY else CommandKind.INVENTORY, kind)
+            assertTrue(kind.isInventory)
             assertTrue(kind.inPrivilegedGuest)
             assertFalse(kind.mapsProject)
             assertEquals(CommandKind.CLIENT, agentCommandKind(action, localOnly = true))
@@ -16,6 +17,7 @@ class InventoryRoutingTest {
         for (action in listOf("UPDATE", "INSTALL", "PTY", "UNKNOWN", "INVENTORY ")) {
             for (local in listOf(true, false)) {
                 assertEquals(CommandKind.CLIENT, agentCommandKind(action, local))
+                assertFalse(agentCommandKind(action, local).isInventory)
             }
         }
         assertEquals(CommandKind.CLIENT, agentCommandKind("", localOnly = true))

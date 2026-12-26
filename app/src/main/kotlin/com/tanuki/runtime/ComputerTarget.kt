@@ -19,6 +19,23 @@ internal class ComputerTarget private constructor(val host: String, val port: In
     companion object {
         private val username = Regex("[a-zA-Z0-9._][a-zA-Z0-9._-]{0,63}")
         private val portNumber = Regex("[0-9]{1,5}")
+        // 明文输入只接收地址、用户名和端口的编辑中间态。配对链接、URI 密码及命令参数不进入草稿。
+        // 这里不是连接校验，提交时仍必须通过 parse。
+        private val addressDraft = Regex(
+            """(?:ssh +(?:-p +[0-9]{1,5} +)?|ssh://)?(?:[a-zA-Z0-9._-]+@)?[a-zA-Z0-9.:\[\]_-]*(?: +-p?(?: +[0-9]{1,5})?)?"""
+        )
+
+        internal fun acceptsDraft(value: String): Boolean {
+            if (value.length > 384) return false
+            val raw = value.trim(' ', '\r', '\n')
+            if (raw == "ssh:/") return true
+            if (!addressDraft.matches(raw)) return false
+            // 端口以外的冒号只用于 IPv6，避免保存还没输入 @ 的 URI 密码片段。
+            val endpoint = raw.removePrefix("ssh://").substringAfterLast(' ').substringAfter('@')
+            return ':' !in endpoint || endpoint.substringAfterLast(':').all { it in '0'..'9' } ||
+                endpoint.all { it in "0123456789abcdefABCDEF:.[]" }
+        }
+
         fun parse(source: String): ComputerTarget? {
             if (source.length > 384) return null
             var endpoint = source.trim(' ', '\r', '\n')

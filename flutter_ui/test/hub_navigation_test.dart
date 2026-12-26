@@ -50,15 +50,21 @@ void main() {
     expect(find.textContaining('DSH demo'), findsOneWidget);
     expect(find.text('账号与模型'), findsNothing);
     expect(find.text('文件管理器').hitTestable(), findsOneWidget);
+    expect(find.text('浏览与传输'), findsOneWidget);
+    expect(find.text('网页与标签'), findsOneWidget);
     chat.apply({
       'remote': true,
       'sshOnly': true,
       'online': false,
+      'agentScope': 'computer-a',
       'host': '开发机',
     });
     await t.pumpAndSettle();
     expect(find.textContaining('开发机'), findsOneWidget);
     expect(find.textContaining('DSH demo'), findsNothing);
+    expect(find.text('手机上的文件'), findsOneWidget);
+    expect(find.text('手机上的网页'), findsOneWidget);
+    expect(find.text('电脑 SSH 终端'), findsOneWidget);
     await t.tap(find.text('远程主机'));
     expect(actions, ['hosts']);
   });

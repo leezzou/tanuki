@@ -1,6 +1,9 @@
 package com.tanuki
 
 import android.app.Application
+import com.tanuki.browser.AgentBrowserController
+import com.tanuki.browser.BrowserLibrary
+import com.tanuki.browser.BrowserStartup
 import com.tanuki.power.DeviceConditionMonitor
 import com.tanuki.runtime.RuntimeManager
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -30,16 +33,21 @@ class TanukiApp : Application() {
     }
     /** 聊天页与会话管理器共享的会话列表失效广播；只传变更信号，不复制会话数据。 */
     val dshSessions by lazy { com.tanuki.ui.DshSessionSync() }
-    var browserController: com.tanuki.browser.AgentBrowserController? = null
-        private set
-    fun acquireBrowser(): com.tanuki.browser.AgentBrowserController {
+    private val browserStartup = BrowserStartup<BrowserLibrary, AgentBrowserController>(
+        load = { BrowserLibrary(this, runtime.fileTransfers) },
+        create = { library ->
+            AgentBrowserController(this, library) { setOfNotNull(runtime.origin) }.also {
+                it.onBackgroundNeeded = { startBrowserBackground() }
+            }
+        },
+        closed = { it.state.value.closed },
+    )
+    val browserController get() = browserStartup.current
+
+    suspend fun acquireBrowser(valid: () -> Boolean): AgentBrowserController? {
         check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
-        return browserController?.takeUnless { it.state.value.closed } ?: com.tanuki.browser.AgentBrowserController(
-            this, com.tanuki.browser.BrowserLibrary(this, runtime.fileTransfers)) { setOfNotNull(runtime.origin) }.also { controller ->
-            browserController = controller
-            controller.onBackgroundNeeded = { startBrowserBackground() }
-            controller.activateDefaultControl()
-        }
+        // 先发布控制器再按库中授权开后台。控制器仅首次应用默认策略，撤销后不自动恢复。
+        return browserStartup.acquire(valid)?.also { it.activateDefaultControl() }
     }
     fun showBrowserOverlay() {
         runCatching {

@@ -110,6 +110,58 @@ class BaseVerificationTest {
         assertEquals(BaseStatus.VERIFIED, check.status.value)
     }
 
+    @Test fun onlyExplicitInspectionRechecksVerifiedToolsAndRemovesAStaleReceipt() = runBlocking {
+        val mutation = Mutex()
+        val check = verification()
+        check.verify { true }
+        check.inspectExisting(mutation, retry = true) { error("启动和切换不能强制重查已通过项") }
+        check.inspectExisting(mutation, force = true) { null }
+        assertEquals(identity, proof)
+        assertEquals(BaseStatus.VERIFIED, check.status.value)
+        var closed = false
+        val failed = runCatching {
+            check.inspectExisting(mutation, force = true) {
+                BaseReview(Closeable { closed = true }) {
+                    assertFalse(mutation.isLocked)
+                    assertEquals("", proof)
+                    false
+                }
+            }
+        }
+        assertTrue(failed.exceptionOrNull() is IllegalStateException)
+        assertTrue(closed)
+        assertEquals(BaseStatus.FAILED, check.status.value)
+        verification().also { it.restore(true); assertEquals(BaseStatus.PENDING, it.status.value) }
+        check.inspectExisting(mutation) { error("失败后不能循环检测") }
+        check.inspectExisting(mutation, force = true) { BaseReview(Closeable {}) { true } }
+        assertEquals(identity, proof)
+        assertEquals(BaseStatus.VERIFIED, check.status.value)
+    }
+
+    @Test fun explicitInspectionNeverQueuesOrDuplicatesAnActiveCheck() = runBlocking {
+        val mutation = Mutex()
+        val check = verification()
+        check.verify { true }
+        mutation.lock()
+        try {
+            withTimeout(1_500) { check.inspectExisting(mutation, force = true) { error("忙时不排队") } }
+        } finally { mutation.unlock() }
+        assertEquals(identity, proof)
+        val started = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val first = launch {
+            check.inspectExisting(mutation, force = true) {
+                BaseReview(Closeable {}) { started.complete(Unit); finish.await(); true }
+            }
+        }
+        withTimeout(1_500) { started.await() }
+        check.inspectExisting(mutation, force = true) { error("重复复核") }
+        assertEquals(BaseStatus.CHECKING, check.status.value)
+        finish.complete(Unit)
+        first.join()
+        assertEquals(BaseStatus.VERIFIED, check.status.value)
+    }
+
     @Test fun unsuccessfulOrStaleProbeNeverCreatesReceipt() = runBlocking {
         val check = verification()
         assertTrue(runCatching { check.verify { false } }.isFailure)

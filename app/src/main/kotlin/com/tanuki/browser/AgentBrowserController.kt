@@ -18,6 +18,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
@@ -103,7 +104,8 @@ class AgentBrowserController private constructor(private val context: Context, v
         this(context,BrowserLibrary(context),{ emptySet() },isolatedProfile.toString())
 
     private val main = Handler(Looper.getMainLooper())
-    private val oauthScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var captureNotice: Job? = null
     private val gate = BrowserPermissionGate()
     private val mutableState = MutableStateFlow(BrowserState(history = library.state.value.history))
     val state: StateFlow<BrowserState> = mutableState.asStateFlow()
@@ -230,7 +232,8 @@ class AgentBrowserController private constructor(private val context: Context, v
         for (name in listOf("searchBoxJavaBridge_", "accessibility", "accessibilityTraversal")) view.removeJavascriptInterface(name)
         view.addJavascriptInterface(ActionBridge(), gateName)
         view.setDownloadListener { url, _, disposition, mime, size ->
-            if (allowed(url)) update { copy(downloadRequest = BrowserDownloadRequest(url, attachmentName(disposition) ?: URLUtil.guessFileName(url, disposition, mime), mime.orEmpty(), size)) }
+            if (library.temporary) update { copy(notice = BrowserLibrary.TEMPORARY_NOTICE) }
+            else if (allowed(url)) update { copy(downloadRequest = BrowserDownloadRequest(url, attachmentName(disposition) ?: URLUtil.guessFileName(url, disposition, mime), mime.orEmpty(), size)) }
             else update { copy(notice = "仅支持 HTTP/HTTPS 文件下载；此类链接请使用站点的普通下载入口") }
         }
         view.setOnTouchListener { _, event ->
@@ -424,7 +427,7 @@ class AgentBrowserController private constructor(private val context: Context, v
         }
         tab.loading = true; tab.error = null
         update { copy(notice = "正在将授权回调交给 DSH 验证，请稍候") }; publishTabs()
-        tab.oauthJob = oauthScope.launch {
+        tab.oauthJob = controllerScope.launch {
             val completion = try { withContext(Dispatchers.IO) { DshOAuthCallback().exchange(url, attempt.origin) } }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { null }
@@ -614,22 +617,40 @@ class AgentBrowserController private constructor(private val context: Context, v
     fun acceptDownload(request: BrowserDownloadRequest? = state.value.downloadRequest) {
         uiThread(); if (request == null) return
         dismissDownload()
+        if (library.temporary) return update { copy(notice = BrowserLibrary.TEMPORARY_NOTICE) }
         try {
             val cookies = WebViewCompat.getProfile(webView).cookieManager
             library.download(request, ::allowed) { cookies.getCookie(it) }; onBackgroundNeeded()
-            update { copy(notice = "下载已开始，可在「下载与截图」中查看进度") }
+            update { copy(notice = "已加入下载队列，可在「下载与截图」中查看结果") }
         } catch (_: Exception) { update { copy(notice = "无法开始下载，请检查大小、下载记录数量和地址（单文件最多 256 MiB）") } }
     }
     fun capturePage() = manual {
+        if (library.temporary) return@manual update { copy(notice = BrowserLibrary.TEMPORARY_NOTICE) }
         val image = screenshot()
-        library.saveScreenshot(android.util.Base64.decode(image.getString("base64"), android.util.Base64.DEFAULT))
-        update { copy(notice = "完整网页截图已保存到「下载与截图」；不受小窗范围影响") }
+        val id = library.saveScreenshot(android.util.Base64.decode(image.getString("base64"), android.util.Base64.DEFAULT))
+        val pending = "正在保存完整网页截图"
+        update { copy(notice = pending) }
+        captureNotice?.cancel()
+        captureNotice = controllerScope.launch {
+            val result = library.state.first { state ->
+                state.downloads.none { it.id == id && it.status in setOf("等待中", "下载中") }
+            }
+            // 只更新当前截图自己的进度提示，不覆盖较新的通知或已关闭的提示。
+            if (state.value.notice != pending) return@launch
+            val row = result.downloads.firstOrNull { it.id == id }
+            update { copy(notice = when (row?.status) {
+                null -> null
+                "已完成" -> "完整网页截图已保存到「下载与截图」"
+                "已取消" -> "已取消保存截图"
+                else -> row.error ?: "截图未保存，请重试"
+            }) }
+        }
     }
     fun close() {
         uiThread(); if (!stopped.compareAndSet(false, true)) return
         cancelIdleReturn(); gate.close(); requestGeneration++; permit.set(null); main.removeCallbacksAndMessages(null); invalidateDocument(); server.close()
         synchronized(sockets) { sockets.forEach { runCatching { it.close() } }; sockets.clear() }
-        workers.shutdownNow(); deadline.shutdownNow(); oauthScope.cancel(); saveTabs()
+        workers.shutdownNow(); deadline.shutdownNow(); controllerScope.cancel(); saveTabs()
         tabs.forEach { tab -> tab.rendered?.let { view ->
             (view.parent as? ViewGroup)?.removeView(view)
             if (!tab.gone) { view.stopLoading(); view.destroy() }

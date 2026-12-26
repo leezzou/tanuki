@@ -93,17 +93,20 @@ class TerminalPressureTest {
         try {
             val first = tab.attach()
             first.receive()
-            // 队列容纳 32 包，另外 64 KiB 在测试管道内。确认生产者已经慢下来。
+            // 本机显示最多提前排两包。计入待交付的一包、测试管道和字符读取缓冲，
+            // 未消费时，生产者也不应把整段 256 KiB 文字挤到按键前面。
             val ready = CompletableDeferred<Unit>()
+            val pipelined = CompletableDeferred<Unit>()
             val producer = launch(Dispatchers.IO) {
                 repeat(64) {
                     pipe.send("a".repeat(16384))
-                    if (it == 34) ready.complete(Unit)
+                    if (it == 4) ready.complete(Unit)
+                    if (it == 15) pipelined.complete(Unit)
                 }
                 pipe.send("完成🌱")
             }
             withTimeout(5000) { ready.await() }
-            delay(50)
+            assertNull(withTimeoutOrNull(250) { pipelined.await() })
             assertTrue(producer.isActive)
             val text = "🌱".repeat(1024)
             tab.write(first,text)
@@ -196,7 +199,7 @@ class TerminalPressureTest {
             val producer = launch(Dispatchers.IO) {
                 parts.forEachIndexed { i, text ->
                     pipe.send(text)
-                    if (i == 34) full.complete(Unit)
+                    if (i == 4) full.complete(Unit)
                 }
                 pipe.end()
             }
@@ -238,9 +241,12 @@ class TerminalPressureTest {
                 repeat(32) { pipe.send("a".repeat(16384)) }
                 pipe.end()
             }
-            withTimeout(5000) { while(tab.info()["state"]=="running") delay(10) }
             val events = mutableListOf<String>()
             withTimeout(5000) {
+                // 保留末两包填满显示队列，退出后再继续取。终态不能抢在文字前面。
+                repeat(30) { events += feed.receive()["type"].toString() }
+                while(tab.info()["state"]=="running") delay(10)
+                assertThrows(IllegalStateException::class.java) { tab.write(feed, "晚到的按键") }
                 for(frame in feed) events += frame["type"].toString()
                 producer.join()
             }

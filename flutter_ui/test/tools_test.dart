@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // Markdown 和终端依赖 SDK 版 Material 的主题与本地化类型。
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -50,6 +52,18 @@ void main() {
 
   testWidgets('团队投递未获模型授权时保留原草稿且不自动重试', (tester) async {
     var prompts = 0;
+    var blockCopy = true;
+    final copies = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        if (blockCopy) throw PlatformException(code: 'denied');
+        copies.add(call.arguments['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
     const reason = '无法确认计费渠道，请回到主对话重新选择模型。';
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'team') {
@@ -75,6 +89,21 @@ void main() {
     expect(find.text(reason), findsOneWidget);
     expect(find.text('这条任务保留在原处'), findsOneWidget);
     expect(find.text('发送'), findsOneWidget);
+    expect(copies, isEmpty);
+    await tester.tap(find.text('复制草稿'));
+    await tester.pumpAndSettle();
+    expect(find.text('无法复制，请长按文字手动复制'), findsOneWidget);
+    expect(copies, isEmpty);
+    blockCopy = false;
+    await tester.enterText(find.byType(TextField), '我刚修改的任务');
+    await tester.tap(find.text('复制草稿'));
+    await tester.pumpAndSettle();
+    expect(copies, ['我刚修改的任务']);
+    expect(find.text('已复制'), findsOneWidget);
+    expect(find.text(reason), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '继续修改');
+    await tester.pumpAndSettle();
+    expect(find.text('复制草稿'), findsOneWidget);
     expect(prompts, 1);
   });
 
@@ -133,6 +162,40 @@ void main() {
     ]);
     expect(find.text('未能确认团队状态'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('列表未返回时不会显示空终端，失败后可重试且不会擅自创建', (tester) async {
+    final first = Completer<List<Object?>>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'terminals') {
+        if (!first.isCompleted) return first.future;
+        return [];
+      }
+      return null;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(sessionId: 'p', onSession: (_) {}),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('当前会话没有打开的终端'), findsNothing);
+    expect(find.byTooltip('新建终端'), findsNothing);
+    first.completeError(PlatformException(code: 'offline', message: '服务已断开'));
+    await tester.pumpAndSettle();
+    expect(find.text('服务已断开'), findsOneWidget);
+    expect(find.text('当前会话没有打开的终端'), findsNothing);
+    expect(find.text('新建终端'), findsNothing);
+    expect(find.byTooltip('新建终端'), findsNothing);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(find.text('服务已断开'), findsNothing);
+    expect(find.text('当前会话没有打开的终端'), findsOneWidget);
+    expect(find.text('新建终端'), findsOneWidget);
+    expect(calls, ['terminals', 'terminals']);
   });
 
   testWidgets('终端手选连接，忽略过期连接数据并在离开时只分离', (tester) async {

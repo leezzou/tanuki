@@ -8,6 +8,23 @@ import org.junit.Test
 
 /** 错误恢复评审回归；调用展示兜底和实际按钮分发，不执行设备或真实安装。 */
 class FailureRecoveryFollowupTest {
+    @Test fun restoredStartupErrorRequiresCurrentEvidence() {
+        val previous = "Network timeout"
+        for (environment in listOf(EnvironmentState.ABSENT, EnvironmentState.READY)) {
+            var loaded = false
+            assertEquals("", restoredRuntimeError(environment, ServiceState.STOPPED, false) {
+                loaded = true
+                previous
+            })
+            assertFalse(loaded)
+        }
+        for (service in listOf(ServiceState.FAILED, ServiceState.INTERRUPTED)) {
+            assertEquals(previous, restoredRuntimeError(EnvironmentState.READY, service, false) { previous })
+        }
+        assertEquals(previous, restoredRuntimeError(EnvironmentState.REPAIR, ServiceState.STOPPED, false) { previous })
+        assertTrue(restoredRuntimeError(EnvironmentState.READY, ServiceState.INTERRUPTED, true) { previous }.contains("安全模式"))
+    }
+
     @Test fun restoredAndDirectErrorsAlwaysHaveAChinesePresentation() {
         val snapshots = listOf(
             Snapshot(environment = EnvironmentState.REPAIR, stage = "Ubuntu 环境已安装，健康状态待检查", error = "AccessDeniedException: component recovery failed"),

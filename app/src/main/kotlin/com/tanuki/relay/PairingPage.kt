@@ -61,14 +61,16 @@ internal fun rememberComputerVisit(onVerified: () -> Unit): (String) -> Unit {
 }
 
 
+internal enum class ComputerEntry { SCAN, PASTE, GUIDE }
+
 /** 请求只存在于本次连接页。返回按钮、图片识别及旧相机回调不能关闭下一次扫码。 */
 internal class ComputerScanSession {
-    class Request(val guide: Boolean)
+    class Request(val entry: ComputerEntry)
     var request by mutableStateOf<Request?>(null)
         private set
 
-    fun open(guide: Boolean = false) {
-        if (request == null) request = Request(guide)
+    fun open(entry: ComputerEntry = ComputerEntry.SCAN) {
+        if (request == null) request = Request(entry)
     }
 
     fun close(owner: Request) {
@@ -87,20 +89,23 @@ internal fun ComputerEntryCard(
     val allowed by rememberUpdatedState(enabled)
     val current by rememberUpdatedState(scanner)
     fun idle() = allowed && current === scanner && scanner.request == null
-    fun scan(guide: Boolean) {
+    fun open(entry: ComputerEntry) {
         if (!idle()) return
         onStart()
-        scanner.open(guide)
+        scanner.open(entry)
     }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp)) {
-            ActionRow("输入电脑地址", "电脑开启 SSH 后，粘贴命令或填写地址", enabled = idle(),
+            ActionRow("输入电脑地址", "电脑开启 SSH 后，填写地址和用户名", enabled = idle(),
                 glyph = TanukiGlyph.Terminal, onClick = { if (idle()) onAddress() })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("扫码连接电脑", "局域网 SSH、DSH Go 电脑版或远程配对码", enabled = idle(),
-                glyph = TanukiGlyph.Scan, onClick = { scan(false) })
+                glyph = TanukiGlyph.Scan, onClick = { open(ComputerEntry.SCAN) })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("电脑怎么准备？", enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { scan(true) })
+            ActionRow("粘贴连接信息", "配对链接或 SSH 命令", enabled = idle(),
+                glyph = TanukiGlyph.Paste, onClick = { open(ComputerEntry.PASTE) })
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            ActionRow("电脑怎么准备？", enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { open(ComputerEntry.GUIDE) })
         }
     }
     val visit = scanner.request ?: return
@@ -111,7 +116,7 @@ internal fun ComputerEntryCard(
     key(visit) {
         fun active() = allowed && current === scanner && scanner.request === visit
         ComputerScanner(
-            startGuide = visit.guide,
+            start = visit.entry,
             onCancel = { scanner.close(visit) },
             onAddress = {
                 if (active()) {
@@ -140,15 +145,17 @@ internal fun ComputerPairing(
     var entries by remember { mutableStateOf<List<PairedComputer>>(emptyList()) }
     var failure by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
-    var flow by remember { mutableStateOf<PairFlow?>(null) }
+    var flow by remember(scanner) { mutableStateOf<PairFlow?>(null) }
     var pending by remember { mutableStateOf<PairedComputer?>(null) }
     var deleting by remember { mutableStateOf(false) }
-    var link by remember { mutableStateOf<DesktopLink?>(null) }
+    var link by remember(scanner) { mutableStateOf<DesktopLink?>(null) }
+    val currentScanner by rememberUpdatedState(scanner)
     val accept by rememberUpdatedState(enabled)
     val available = enabled && flow == null && link == null && pending == null && !deleting
     val idle = available && scanner.request == null
 
     fun connect(id: String) {
+        if (currentScanner !== scanner) return
         if (!accept) { failure = "请先完成当前连接"; return }
         try {
             visit(id)

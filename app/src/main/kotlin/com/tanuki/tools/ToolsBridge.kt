@@ -353,7 +353,7 @@ class ToolsBridge private constructor(
 
     private fun message(error: Exception) = when (error) {
         is TeamPromptDenied -> if (error.child)
-            "无法确认团队计费渠道，请回到主对话重新选择模型，再由主助手委派。"
+            "未发送。请回主对话确认模型。若成员渠道不同，请改用「委派任务」。"
             else "无法确认计费渠道，请回到主对话重新选择模型。"
         is LocalFailure -> error.reason
         is SshTerminalUnavailable -> "SSH 连接已断开或电脑已切换，请重新打开终端。"

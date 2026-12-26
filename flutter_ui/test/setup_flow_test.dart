@@ -9,6 +9,9 @@ import 'package:tanuki_ui/main.dart';
 void main() {
   late ChatModel chat;
   final calls = <String>[];
+  final launches = <Wire>[];
+  final accessChanges = <Wire>[];
+  Wire? settings;
   final runtime = <String>[];
   Completer<Wire>? loading;
   const installed = <String, dynamic>{
@@ -41,11 +44,15 @@ void main() {
     tester.view.physicalSize = const Size(360, 720);
     addTearDown(tester.view.reset);
     calls.clear();
+    launches.clear();
+    settings = null;
+    accessChanges.clear();
     runtime.clear();
     loading = null;
     chat = ChatModel(
       dispatch: (method, args) async {
         calls.add(method);
+        if (method == 'agent') launches.add(Wire.from(args));
         if (method == 'hubLaunchOptions') {
           if (loading != null) return loading!.future;
           return {'profiles': []};
@@ -72,6 +79,22 @@ void main() {
             'root': '授权失效',
           };
         }
+        if (method == 'hubProfiles' && settings != null) return settings;
+        if (method == 'hubAccess' && settings != null) {
+          accessChanges.add(Wire.from(args));
+          final row = Wire.from((settings!['profiles'] as List).single);
+          final changed = {
+            ...row,
+            ...Wire.from(args['access'] as Map),
+            'revision': 'after-grant',
+          };
+          settings = {
+            ...settings!,
+            'profiles': [changed],
+          };
+          loading = Completer<Wire>()..complete(settings!);
+          return true;
+        }
         if (method == 'hubProfiles')
           return {'profiles': [], 'defaults': {}, 'compatible': {}};
         return null;
@@ -79,6 +102,200 @@ void main() {
     );
     chat.apply({'needsGuide': true, ...state});
     await tester.pumpWidget(DouyaApp(chat: chat));
+  }
+
+  Wire phoneAccount({
+    List<String> visible = const [],
+    List<String> models = const ['flash-phone'],
+    bool enabled = true,
+  }) => {
+    'profiles': [
+      {
+        'id': 'deepseek-fixture',
+        'provider': 'deepseek-login',
+        'name': '合成账号',
+        'revision': 'phone-revision',
+        'shared': true,
+        'enabled': enabled,
+        'available': models.isNotEmpty,
+        'signedIn': true,
+        'account': true,
+        'agents': <String>[],
+        'visible': visible,
+        'model': models.firstOrNull ?? '',
+        'models': models,
+      },
+    ],
+    'compatible': {
+      'deepseek-login': ['CODEX', 'CLAUDE'],
+    },
+  };
+
+  Future<void> startWithPhoneAccount(WidgetTester tester, Wire options) async {
+    await show(tester, installed);
+    await tap(tester, '安装或选择 Agent');
+    await tap(tester, '选用');
+    await tap(tester, '下一步');
+    expect(launches, isEmpty);
+    // 选择安装项时会先读取一次列表。这里只计最后一步的读取与授权后复核。
+    calls.clear();
+    loading = Completer<Wire>()..complete(options);
+    await tap(tester, '开始对话');
+  }
+
+  for (final (label, options) in [
+    ('首次独立登录', phoneAccount()),
+    ('仅允许其他助手', phoneAccount(visible: ['CLAUDE'])),
+    ('渠道停用', phoneAccount(enabled: false, visible: ['CODEX'])),
+    ('已登录但未取得模型', phoneAccount(visible: ['CODEX'], models: [])),
+  ]) {
+    testWidgets('引导遇到$label不会直接改用 Codex 自带账号', (tester) async {
+      await startWithPhoneAccount(tester, options);
+      expect(launches, isEmpty);
+      expect(find.text('为 Codex 选择账号'), findsOneWidget);
+      expect(find.text('设置可用模型'), findsOneWidget);
+      expect(find.text('使用 Codex 自带设置'), findsOneWidget);
+      expect(find.textContaining('合成账号'), findsNothing);
+      await tap(tester, '取消');
+      expect(find.text('开始对话'), findsOneWidget);
+      expect(launches, isEmpty);
+      expect(calls, isNot(contains('hubAccess')));
+    });
+  }
+
+  testWidgets('引导只有明确点自带设置才发出个人账号选择', (tester) async {
+    await startWithPhoneAccount(tester, phoneAccount());
+    expect(launches, isEmpty);
+    await tap(tester, '使用 Codex 自带设置');
+    expect(launches.single['useDefault'], true);
+    expect(launches.single['scope'], 'phone');
+    expect(launches.single['finishGuide'], true);
+    expect(launches.single.containsKey('profileId'), false);
+    expect(calls, isNot(contains('hubAccess')));
+  });
+
+  testWidgets('引导返回账号页后重新检查可见范围，用户选定模型才启动', (tester) async {
+    await startWithPhoneAccount(tester, phoneAccount());
+    expect(launches, isEmpty);
+    settings = {
+      ...phoneAccount(),
+      'accessClients': ['DSH', 'CODEX', 'CLAUDE'],
+    };
+    await tap(tester, '设置可用模型');
+    expect(find.text('按渠道'), findsOneWidget);
+    expect(find.text('合成账号'), findsOneWidget);
+    await tap(tester, '合成账号');
+    expect(accessChanges, isEmpty);
+    final toggle = find.descendant(
+      of: find.widgetWithText(ListTile, 'Codex'),
+      matching: find.byType(Switch),
+    );
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await tap(tester, '保存');
+    expect(accessChanges.single['access']['visible'], ['CODEX']);
+    expect(accessChanges.single['profileId'], 'deepseek-fixture');
+    expect(accessChanges.single['revision'], 'phone-revision');
+    expect(accessChanges.single['scope'], 'phone');
+    expect(launches, isEmpty);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c == 'hubLaunchOptions'), hasLength(2));
+    expect(launches, isEmpty);
+    await tap(tester, 'flash-phone');
+    final start = launches.single;
+    expect(start['profileId'], 'deepseek-fixture');
+    expect(start['revision'], 'after-grant');
+    expect(start['model'], 'flash-phone');
+    expect(start['program'], 'CODEX');
+    expect(start['scope'], 'phone');
+    expect(start.containsKey('useDefault'), false);
+    expect(calls, isNot(contains('start')));
+  });
+
+  testWidgets('配置返回时渠道已删除，不能回落到自带账号', (tester) async {
+    await startWithPhoneAccount(tester, phoneAccount());
+    await tap(tester, '设置可用模型');
+    loading = null;
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(launches, isEmpty);
+    expect(find.text('开始对话'), findsOneWidget);
+    expect(calls, isNot(contains('hubAccess')));
+  });
+
+  testWidgets('选择自带账号时环境停止或切换主机后再返回，原确认作废', (tester) async {
+    await startWithPhoneAccount(tester, phoneAccount());
+    chat.apply({'runtimeStopped': true});
+    chat.apply({'runtimeStopped': false});
+    await tap(tester, '使用 Codex 自带设置');
+    expect(launches, isEmpty);
+  });
+
+  for (final visible in [false, true]) {
+    for (final closeFirst in [false, true]) {
+      testWidgets('读取渠道时另开账号页使旧操作失效，模型可见 $visible，先返回 $closeFirst', (
+        tester,
+      ) async {
+        await show(tester, installed);
+        await tap(tester, '安装或选择 Agent');
+        await tap(tester, '选用');
+        await tap(tester, '下一步');
+        loading = Completer<Wire>();
+        await tap(tester, '开始对话');
+        expect(calls.last, 'hubLaunchOptions');
+        await tap(tester, '登录 / API Key');
+        expect(find.text('按渠道'), findsOneWidget);
+        if (closeFirst) {
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+        }
+        loading!.complete(
+          visible ? phoneAccount(visible: ['CODEX']) : {'profiles': []},
+        );
+        await tester.pumpAndSettle();
+        expect(launches, isEmpty);
+        expect(find.text('Codex · 选择模型'), findsNothing);
+        expect(find.text('flash-phone'), findsNothing);
+        expect(find.text(closeFirst ? '准备就绪' : '按渠道'), findsOneWidget);
+      });
+    }
+  }
+
+  testWidgets('读取渠道期间返回再重新开始，只有新一次能发出启动操作', (tester) async {
+    await show(tester, installed);
+    await tap(tester, '安装或选择 Agent');
+    await tap(tester, '选用');
+    await tap(tester, '下一步');
+    loading = Completer<Wire>();
+    await tap(tester, '开始对话');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    loading!.complete({'profiles': []});
+    await tester.pumpAndSettle();
+    expect(launches, isEmpty);
+    await tap(tester, '下一步');
+    await tap(tester, '开始对话');
+    expect(launches, hasLength(1));
+  });
+
+  for (final action in ['切换模型', '重新选择', '稍后设置']) {
+    testWidgets('点$action后不接受较晚返回的开始对话请求', (tester) async {
+      await show(tester, installed);
+      await tap(tester, '安装或选择 Agent');
+      await tap(tester, '选用');
+      await tap(tester, '下一步');
+      loading = Completer<Wire>();
+      await tap(tester, '开始对话');
+      expect(calls.last, 'hubLaunchOptions');
+      final pending = loading!;
+      loading = null;
+      await tap(tester, action);
+      pending.complete({'profiles': []});
+      await tester.pumpAndSettle();
+      expect(launches, isEmpty);
+    });
   }
 
   for (final (field, message) in [

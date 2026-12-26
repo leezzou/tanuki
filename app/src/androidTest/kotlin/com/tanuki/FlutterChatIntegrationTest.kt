@@ -22,8 +22,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tanuki.chat.AgentPool
+import com.tanuki.chat.AgentSessionStore
+import com.tanuki.chat.WorkspaceHub
 import com.tanuki.chat.ChatSurface
 import com.tanuki.chat.WorkbenchEngine
+import com.tanuki.runtime.SecretVault
 import com.tanuki.runtime.ServiceState
 import com.tanuki.runtime.operationActive
 import com.tanuki.ui.DshApprovalController
@@ -79,6 +82,14 @@ class FlutterChatIntegrationTest {
         const val ANSWER = "建议沿湖骑行"
     }
 
+    // 即使设备已有测试账号，也只向工作台注入空内存里的合成账号和归档索引。
+    private class Memory : SecretVault {
+        val data = java.util.concurrent.ConcurrentHashMap<String, String>()
+        override fun get(name: String) = data[name]
+        override fun put(name: String, value: String) { data[name] = value }
+        override fun remove(name: String) { data.remove(name) }
+    }
+
     private class Sample : DshChatSource, DshTransport {
         val unexpected = AtomicBoolean()
         override val connection = MutableStateFlow(DshConnectionState.CONNECTED)
@@ -103,7 +114,9 @@ class FlutterChatIntegrationTest {
         }
         override suspend fun call(method: String, args: JSONObject): Any = when (method) {
             "commands/list", "terminal/list" -> JSONArray()
-            "session/projections" -> JSONObject()
+            "session/projections" -> JSONObject().put("kind", "sequenced").put("asOfSeq", 2)
+                .put("sessionId", SESSION).put("values", JSONObject().put("modelSelection",
+                    JSONObject().put("next", JSONObject().put("model", "sample-model").put("provider", "sample"))))
             else -> forbidden()
         }
         override suspend fun send(sessionId: String, text: String): Result<Unit> = forbidden()
@@ -115,16 +128,32 @@ class FlutterChatIntegrationTest {
         }
     }
 
-    private fun mount(activity: MainActivity, sample: Sample, connection: State<DshTransport>, engine:State<WorkbenchEngine>) {
+    private fun mount(
+        activity: MainActivity, sample: Sample, connection: State<DshTransport>, engine: State<WorkbenchEngine>,
+        online: State<Boolean>
+    ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val controller = DshNativeController(sample, scope)
         val composer = DshComposerController(DshComposerClient(DshNativeComposerRemote(sample)), MemoryDshDraftStore(), scope)
         val approval = DshApprovalController({ null }, scope)
-        val agents = AgentPool((activity.application as TanukiApp).runtime, null)
+        val runtime = (activity.application as TanukiApp).runtime
+        val memory = Memory()
+        val agents = AgentPool(runtime, null, store = AgentSessionStore(memory) { prefix ->
+            memory.data.keys.filter { it.startsWith(prefix) }
+        }, device = { _, _ -> null })
+        agents.accounts.save(mapOf(
+            "name" to "合成渠道", "provider" to "openai", "noAuth" to true,
+            "baseUrl" to "http://127.0.0.1:1/v1", "model" to "test-code", "models" to listOf("test-code", "test-next"),
+            "visible" to listOf("CODEX"), "agents" to listOf("CODEX")
+        ))
         composer.setSession(SESSION)
         controller.refresh()
         activity.setContent {
-            val retained=engine.value
+            val retained = engine.value
+            val hub = androidx.compose.runtime.remember(connection.value) {
+                WorkspaceHub(runtime, agents, connection.value, activity)
+            }
+            DisposableEffect(hub) { onDispose { hub.dismissRecovery() } }
             DisposableEffect(retained) { onDispose { retained.close() } }
             DisposableEffect(Unit) {
                 onDispose {
@@ -138,7 +167,7 @@ class FlutterChatIntegrationTest {
             TanukiDesignTheme(dark = false) {
                 ChatSurface(
                     activity, connection.value, controller, composer, approval, agents,
-                    Modifier.fillMaxSize().systemBarsPadding(), host = "本机", online = true,
+                    Modifier.fillMaxSize().systemBarsPadding(), host = "本机", online = online.value, hub = hub,
                     sshOnly = false, installed = true, busy = false, agentReady = true,
                     onBrowser = { sample.forbidden() }, onLink = { sample.forbidden() },
                     onHosts = { sample.forbidden() },
@@ -160,7 +189,9 @@ class FlutterChatIntegrationTest {
             if (item.isVisibleToUser && item.packageName?.toString() == context.packageName) {
                 val tooltip = if (Build.VERSION.SDK_INT >= 28) item.tooltipText else null
                 if (listOf(item.text, item.contentDescription, tooltip).any { value ->
-                        if (action) value?.toString()?.trim() == label else value?.contains(label) == true
+                        // 模型名、操作名及副标题可能合并在同一个按钮。可点击目标须精确匹配一整行。
+                        if (action) value?.toString()?.lineSequence()?.any { it.trim() == label } == true
+                        else value?.contains(label) == true
                     }) {
                     if (!action) return item
                     var button = item
@@ -252,7 +283,13 @@ class FlutterChatIntegrationTest {
                 !state.remote.connected && state.remote.agentConnectionId == null) { "请勿干扰正在运行的环境或连接" }
         }
         requireIdle()
+        val args = InstrumentationRegistry.getArguments()
+        val prepared = args.getString("douyaUi") == "prepared"
+        if (prepared) check(benchmarkDevice(args.getString("douyaFixture"), context.packageName,
+            context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0,
+            Build.TYPE, Build.HARDWARE, Build.SUPPORTED_ABIS.firstOrNull()))
         val sample = Sample()
+        val online = mutableStateOf(true)
         // 显式 Intent 不含 MAIN 和 LAUNCHER，防止触发冷启动自动运行。
         val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
@@ -260,11 +297,12 @@ class FlutterChatIntegrationTest {
             lateinit var engine:androidx.compose.runtime.MutableState<WorkbenchEngine>
             scenario.onActivity {
                 engine=mutableStateOf(WorkbenchEngine(it))
-                mount(it, sample, connection,engine)
+                mount(it, sample, connection, engine, online)
             }
             await(TITLE)
             await(QUESTION)
             await("登录 / API Key", action = true)
+            await("sample-model")
             await("切换模型", action = true)
             capture(scenario, "chat", ANSWER)
             // 模拟同一主机服务重启。通道需要换新，但不能把正在显示的绘制表面一起拆掉。
@@ -291,16 +329,64 @@ class FlutterChatIntegrationTest {
             scenario.onActivity {
                 assertTrue(original!==flutterSurface(it.window.decorView))
             }
+            if (prepared) {
+                // 在真实工作台中点开独立渠道。只改内存里 Codex 的下次默认选项，
+                // 关闭并再次打开设置检查选择，没有给当前 DSH 会话发请求。
+                tap("登录 / API Key")
+                capture(scenario, "accounts", "账号与模型")
+                tap("按 Agent")
+                capture(scenario, "bindings", "test-code")
+                tap("test-code")
+                tap("选模型")
+                capture(scenario, "choices", "test-next")
+                tap("test-next")
+                await("test-next", action = true)
+                scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+                await(QUESTION)
+                await("sample-model")
+                tap("登录 / API Key")
+                await("账号与模型")
+                tap("按 Agent")
+                await("test-next", action = true)
+                capture(scenario, "default", "test-next")
+                scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+                await(QUESTION)
+                await("sample-model")
+            }
             tap("切换 Agent")
             await("Claude Code")
+            if (prepared) await("合成渠道")
             capture(scenario, "agents", "Codex")
+            assertTrue(find("账号读取失败", false) == null)
+            if (prepared) {
+                assertTrue(find("部分渠道暂无可用模型", false) == null)
+                assertTrue(find("刷新模型", true) == null)
+            }
             scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             await(QUESTION)
             // 精简模式和窄屏把终端收在对话工具里。
             if (find("终端", action = true) == null) tap("更多功能")
             tap("终端")
-            await("新建终端")
-            capture(scenario, "terminal", "会话终端")
+            // 合成 DSH 只有对话投影，没有真实服务。不能假装读到了空列表。
+            await("未能读取终端列表")
+            capture(scenario, "unavailable", "会话终端")
+            assertTrue(find("新建终端", false) == null)
+            assertTrue(find("没有打开的终端", false) == null)
+            if (prepared) {
+                scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+                await(QUESTION)
+                scenario.onActivity { online.value = false }
+                instrumentation.waitForIdleSync()
+                if (find("终端", action = true) == null) tap("更多功能")
+                tap("终端")
+                await("打开一个本机终端")
+                capture(scenario, "terminal", "本机终端")
+                assertTrue(find("未能读取终端列表", false) == null)
+                tap("新建终端")
+                await("新建终端？")
+                tap("取消")
+                await("打开一个本机终端")
+            }
             assertFalse("出现非预期调用", sample.unexpected.get() || replacement.unexpected.get())
             requireIdle()
         }

@@ -36,6 +36,26 @@ internal fun runtimeBlocker(
 internal fun canRepairBase(inventory: ComponentInventory, ready: Boolean, journal: Boolean, restore: Boolean): Boolean =
     !restore && (ready || journal || inventory.incompleteNode || inventory.nodeInstalled || inventory.ubuntuInstalled)
 
+// 重启先持久化停止，再检查客体。失败不表示回到了操作前，回传实际启停和授权状态。
+// 只允许已知的保存错误提供固定文案，不传递诊断输出、进程参数或路径。
+internal fun runtimeActionFailure(
+    action: String, failure: Exception, blocker: RuntimeBlocker?, stopped: Boolean,
+    rootStatus: RootSession.Status, ready: () -> Boolean,
+): Map<String, Any?> {
+    val error = blocker?.text ?: when {
+        failure is LaunchSaveFailed -> checkNotNull(failure.message)
+        action == "restart" && stopped -> "重启未完成，环境已停止。请检查运行方式后再启动。"
+        action == "root" -> "Root 环境未通过检查，仍可使用免 Root 模式。"
+        action == "mount" -> "项目已变化，请重新选择。"
+        action == "select" -> "此运行方式未通过检查，已保留当前选择。"
+        action == "automatic" -> "未能自动选择运行方式，已保留原设置。请检查环境诊断。"
+        !ready() -> "请先安装基础环境。"
+        else -> "运行检查未通过，可在诊断中查看环境状态。"
+    }
+    return mapOf("error" to error, "occupied" to (blocker != null), "blocker" to blocker?.name,
+        "stopped" to stopped, "rootStatus" to rootStatus.name)
+}
+
 /** 仅传递显示所需的设备信息和已校验的项目名。错误不向页面返回 URL、宿主路径或命令。 */
 internal class RuntimeControl(private val runtime: RuntimeManager) {
     private val owner get() = runtime.backends
@@ -103,11 +123,15 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         runtime.state.value.update == UpdateState.RECOVERY_REQUIRED,
     )
 
-    suspend fun handle(action: String, value: String?, enabled: Boolean?): Map<String,Any?> = withContext(Dispatchers.IO) {
+    suspend fun handle(
+        action: String, value: String?, enabled: Boolean?, activeRequest: () -> Boolean = { false },
+    ): Map<String,Any?> = withContext(Dispatchers.IO) {
         check(runtime.state.value.remote.usingPhone)
         check(runtime.awaitInitialized())
         val current = owner.current
-        try {
+        val rootReview = try {
+            val target = if (action == "select") owner.find(requireNotNull(value)) else current
+            val review = RootBaseReview.forAction(action, owner.accessOf(target), owner.rootAccess, activeRequest)
             when (action) {
                 "read", "sample", "usage" -> Unit
                 "inspect" -> owner.inspect()
@@ -134,25 +158,22 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 }
                 else -> throw IllegalArgumentException()
             }
+            review
         } catch (e: CancellationException) { throw e }
         catch (failure: Exception) {
             val blocker = blocker(runtime.terminals.list().count { it["state"] == "running" })
-            val error = blocker?.text ?: when {
-                failure is LaunchSaveFailed -> checkNotNull(failure.message)
-                action == "root" -> "Root 环境未通过检查，仍可使用免 Root 模式。"
-                action == "mount" -> "项目已变化，请重新选择。"
-                action == "select" -> "此运行方式未通过检查，已保留当前选择。"
-                action == "automatic" -> "未能自动选择运行方式，已保留原设置。请检查环境诊断。"
-                !runtime.components.baseReady() -> "请先安装基础环境。"
-                else -> "运行检查未通过，可在诊断中查看环境状态。"
-            }
             val mapping = if (action == "mount") owner.projectStatus(current) else emptyMap()
-            return@withContext mapping + mapOf("error" to error,"occupied" to (blocker != null), "blocker" to blocker?.name)
+            return@withContext mapping + runtimeActionFailure(action, failure, blocker, owner.stopped,
+                owner.rootAccess.status, runtime.components::baseReady)
         }
         // 从停止或手动选择失效恢复时，页面仍在前台也应有一次离线复核机会。
-        if (action in setOf("start", "restart", "select", "automatic", "inspect") ||
+        if (rootReview != null || action == "inspect") {
+            // 主动检测等待真实工具复核完成再返回。启动和切换只补查缺失或未通过的回执。
+            // 特权复核仅在原请求内执行，首次申请授权不追加检查。
+            runtime.checkExistingBase(retry = true, rootReview = rootReview, force = action == "inspect")
+        } else if (action in setOf("start", "restart", "select", "automatic") ||
             (action == "read" && enabled == true)) {
-            runtime.scope.launch { runtime.checkExistingBase(retry = action == "inspect") }
+            runtime.scope.launch { runtime.checkExistingBase() }
         }
         val picker = owner.picker()
         val checks = picker.options
@@ -162,6 +183,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val terminals = runtime.terminals.list().count { it["state"] == "running" }
         val blocker = blocker(terminals)
         val stats = mapOf("baseStatus" to runtime.components.verification.status.value.name,
+            "stopped" to owner.stopped, "requested" to picker.requested,
             "bootResult" to bootSummary(), "cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
             "memory" to metrics.memoryBytes, "occupied" to (blocker != null), "terminals" to terminals,
@@ -184,13 +206,12 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 "available" to probe.available, "detail" to probe.reason)
         }
         val caps = selected.getCapabilities()
-        val requested = picker.requested
         val ready = runtime.components.baseReady()
         stats + mapping + mapOf(
-            "ready" to ready, "repairable" to repairable(ready), "npmMissing" to runtime.components.state.value.npmMissing, "stopped" to owner.stopped, "active" to decision.active,
+            "ready" to ready, "repairable" to repairable(ready), "npmMissing" to runtime.components.state.value.npmMissing, "active" to decision.active,
             "title" to (if (decision.active != null) selected.title else "无可用方式"),
             "engines" to options, "recommended" to decision.recommended,
-            "requested" to requested, "verified" to decision.activeVerified,
+            "verified" to decision.activeVerified,
             "recommendationVerified" to decision.recommendationVerified,
             "hasChecks" to owner.results.any { it.elapsedMillis != null || !it.available },
             "pty" to caps.terminalEngine, "ptyChecked" to caps.interactive.takeIf { decision.active != null },

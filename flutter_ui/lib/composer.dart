@@ -3,7 +3,7 @@ part of 'main.dart';
 String _accountLabel(ChatModel chat) => chat.has('relayOnly')
     ? '我的电脑'
     : _computerSession(chat)
-    ? '手机 API Key'
+    ? '当前电脑'
     : '登录 / API Key';
 
 /// 登录与切换模型是两个独立操作。已选会话显示实际模型，首次配置保留操作名。
@@ -12,24 +12,31 @@ class _ModelActions extends StatelessWidget {
     required this.chat,
     this.height = 44,
     this.guide = false,
+    this.onNavigate,
   });
   final ChatModel chat;
   final double height;
   final bool guide;
+  final VoidCallback? onNavigate;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final agent = _chooseComputerAgent(chat);
+    final origin = _accountHost(chat);
     final model = guide || agent ? '' : chat.text('currentModel').trim();
-    final label = agent ? '电脑助手' : '切换模型';
+    final label = agent || (_computerSession(chat) && chat.has('cli'))
+        ? '电脑助手'
+        : '切换模型';
     final issue = guide ? '' : chat.text('modelIssue').trim();
     final style = theme.textTheme.labelLarge?.copyWith(
       fontSize: 14,
       fontWeight: FontWeight.w600,
     );
     void account() {
+      if (!context.mounted || _accountHost(chat) != origin) return;
+      onNavigate?.call();
       FocusManager.instance.primaryFocus?.unfocus();
       if (chat.has('relayOnly')) {
         chat.action('hosts');
@@ -39,6 +46,8 @@ class _ModelActions extends StatelessWidget {
     }
 
     void choose() {
+      if (!context.mounted || _accountHost(chat) != origin) return;
+      onNavigate?.call();
       FocusManager.instance.primaryFocus?.unfocus();
       showModelPicker(context, chat);
     }
@@ -100,7 +109,7 @@ class _ModelActions extends StatelessWidget {
                           children: [
                             if (!compact) ...[
                               Icon(
-                                chat.has('relayOnly')
+                                _computerSession(chat)
                                     ? Icons.computer_rounded
                                     : Icons.key_rounded,
                                 size: 18,
@@ -147,7 +156,7 @@ class _ModelActions extends StatelessWidget {
   }
 }
 
-/// 新会话直显登录入口，选定模型后把同一入口收进输入框的钥匙按钮。
+/// 已选择模型的对话仍显示账号入口，窄屏与发送中优先留出模型和停止操作的空间。
 class _ComposerModels extends StatelessWidget {
   const _ComposerModels(this.chat, this.open);
   final ChatModel chat;
@@ -157,19 +166,27 @@ class _ComposerModels extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final model = chat.text('currentModel').trim();
     final blocked = chat.has('cli') && chat.needsModel;
+    final entry = _computerSession(chat) && chat.has('cli') ? '电脑助手' : '切换模型';
     final modelLabel = blocked
         ? chat.text('modelStatus')
         : model.isEmpty
-        ? '切换模型'
+        ? entry
         : _modelLabel(model);
     final host = chat.has('relayOnly');
+    final origin = _accountHost(chat);
+    void navigate(String route) {
+      if (context.mounted && origin == _accountHost(chat)) open(route);
+    }
+
     final label = _accountLabel(chat);
     return LayoutBuilder(
       builder: (context, box) {
         final named =
-            box.maxWidth >= 96 &&
-            !blocked &&
-            (model.isEmpty || chat.text('modelIssue').isNotEmpty);
+            box.maxWidth >= 180 ||
+            (box.maxWidth >= 96 &&
+                !blocked &&
+                (model.isEmpty || chat.text('modelIssue').isNotEmpty));
+        final compact = !named && box.maxWidth >= 110;
         final button = TextButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 7),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -183,9 +200,10 @@ class _ComposerModels extends StatelessWidget {
             if (box.maxWidth > 60)
               Tooltip(
                 message: label,
+                excludeFromSemantics: true,
                 child: TextButton(
                   style: button,
-                  onPressed: () => open(host ? 'hosts' : 'accounts'),
+                  onPressed: () => navigate(host ? 'hosts' : 'accounts'),
                   child: named
                       ? SizedBox(
                           width: math.min(100.0, box.maxWidth * .43),
@@ -194,29 +212,43 @@ class _ComposerModels extends StatelessWidget {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  host
-                                      ? Icons.computer_rounded
-                                      : Icons.key_rounded,
-                                  size: 16,
-                                ),
-                                const SizedBox(width: 4),
+                                if (box.maxWidth >= 220) ...[
+                                  Icon(
+                                    _computerSession(chat)
+                                        ? Icons.computer_rounded
+                                        : Icons.key_rounded,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
                                 Text(label),
                               ],
                             ),
                           ),
                         )
+                      : compact
+                      ? FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            _computerSession(chat) ? '电脑' : '账号',
+                            semanticsLabel: label,
+                          ),
+                        )
                       : Icon(
-                          host ? Icons.computer_rounded : Icons.key_rounded,
+                          _computerSession(chat)
+                              ? Icons.computer_rounded
+                              : Icons.key_rounded,
                           size: 19,
+                          semanticLabel: label,
                         ),
                 ),
               ),
             Flexible(
               child: Tooltip(
-                message: '切换模型',
+                message: entry,
+                excludeFromSemantics: true,
                 child: TextButton(
-                  onPressed: () => open('model'),
+                  onPressed: () => navigate('model'),
                   style: button.copyWith(
                     backgroundColor: WidgetStatePropertyAll(
                       colors.surfaceContainerHigh.withValues(alpha: .75),
@@ -229,9 +261,9 @@ class _ComposerModels extends StatelessWidget {
                         child: Text(
                           modelLabel,
                           maxLines: 1,
-                          semanticsLabel: blocked || model.isEmpty
-                              ? modelLabel
-                              : model,
+                          semanticsLabel: modelLabel == entry
+                              ? entry
+                              : '$entry\n${blocked || model.isEmpty ? modelLabel : model}',
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),

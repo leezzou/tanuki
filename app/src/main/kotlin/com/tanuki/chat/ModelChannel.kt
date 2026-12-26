@@ -4,10 +4,7 @@ import com.tanuki.web.DshTransport
 import com.tanuki.web.DshModelSelection
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -31,46 +28,10 @@ internal object ModelChannel {
         return if (URI(base).rawPath.endsWith(version)) base.removeSuffix(version) else base
     }
 
-    fun models(profile: JSONObject): List<String> {
-        val provider = profile.getString("provider")
-        val catalog = serviceRoot(profile) + versions[provider].orEmpty() + "/models"
-        val connection = URL(catalog).openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 8000
-            connection.readTimeout = 12000
-            connection.useCaches = false
-            connection.setRequestProperty("Accept", "application/json")
-            val key = profile.optString("apiKey")
-            if (key.isNotBlank()) when (provider) {
-                "google" -> connection.setRequestProperty("x-goog-api-key", key)
-                "anthropic" -> {
-                    connection.setRequestProperty("x-api-key", key)
-                    connection.setRequestProperty("anthropic-version", "2023-06-01")
-                }
-                else -> connection.setRequestProperty("Authorization", "Bearer $key")
-            }
-            check(connection.responseCode == 200)
-            val buffer = ByteArrayOutputStream()
-            connection.inputStream.use { stream ->
-                val block = ByteArray(8192)
-                while (true) {
-                    val size = stream.read(block)
-                    if (size == -1) break
-                    require(buffer.size() + size <= 2 * 1024 * 1024)
-                    buffer.write(block, 0, size)
-                }
-            }
-            val text = buffer.toString("UTF-8")
-            checkDepth(text)
-            val root = JSONObject(text)
-            val rows = root.optJSONArray("data") ?: root.getJSONArray("models")
-            return rows.objects().map { it.optString("id").ifEmpty { it.optString("name").removePrefix("models/") } }
-                .filter(ChannelAccess::valid)
-                // 自定义服务返回的标识会展示在界面并可另存，不接受凭据回显。
-                .filterNot { it == key || key.length >= 8 && it.contains(key) }.distinct().take(1000)
-        } finally { connection.disconnect() }
-    }
+    fun catalogUrl(profile: JSONObject): String =
+        serviceRoot(profile) + versions[profile.getString("provider")].orEmpty() + "/models"
+
+    suspend fun models(profile: JSONObject): List<String> = ModelCatalog().read(profile).models
 
     internal fun checkDepth(text: String) {
         var escaped = false

@@ -101,6 +101,7 @@ internal class WorkspaceHub(
 
     private var scannedGeneration: Long? = null
     private val accountUpdates = Mutex()
+    private val modelCatalog = ModelCatalog()
 
     // 登录状态、模型目录分别来自 DSH。凭据已保存并不表示远端已返回可用模型。
     private suspend fun synchronizeAccount(
@@ -745,19 +746,34 @@ internal class WorkspaceHub(
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id = arg("profileId")
                 val program = call.argument<String>("program") ?: agents.current?.program?.name ?: ChannelAccess.DSH
-                val profile = withContext(agentStorageIo) { profiles.get(id) }
-                if (call.argument<String>("scope") != agents.scopeId ||
-                    !profile.matchesChannelRevision(id, call.argument("revision"))) throw DshSelectionChanged()
-                require(program != ChannelAccess.agy || agents.managedAntigravityReady)
-                require(ChannelAccess.allowed(profile, program))
+                suspend fun checkedProfile(): JSONObject {
+                    val current = withContext(agentStorageIo) { profiles.get(id) }
+                    if (agents.remote || !runtime.state.value.remote.usingPhone ||
+                        call.argument<String>("scope") != agents.scopeId ||
+                        !current.matchesChannelRevision(id, call.argument("revision"))) throw DshSelectionChanged()
+                    require(program != ChannelAccess.agy || agents.managedAntigravityReady)
+                    require(ChannelAccess.allowed(current, program))
+                    return current
+                }
+                val profile = checkedProfile()
                 if (profile.has("models") || profile.optJSONObject("modelAccess")?.has(program) == true)
                     ChannelAccess.filter(profile, program)
-                else withContext(Dispatchers.IO) { ModelChannel.models(profile) }
+                else withContext(Dispatchers.IO) {
+                    modelCatalog.read(profile) {
+                        // 旧版渠道在翻页期间可能已变为限选，不能再交付供应商的全部结果。
+                        val current = checkedProfile()
+                        if (current.has("models") || current.optJSONObject("modelAccess")?.has(program) == true)
+                            throw DshSelectionChanged()
+                    }.wire()
+                }
             }
             "hubModels" -> {
                 val data = requireNotNull(call.argument<Map<String, Any?>>("profile"))
-                val profile = withContext(agentStorageIo) { profiles.preview(data) }
-                withContext(Dispatchers.IO) { ModelChannel.models(profile) }
+                modelCatalog.preview(arg("lookup")) { withContext(agentStorageIo) { profiles.preview(data) } }
+            }
+            "hubCancelModels" -> {
+                modelCatalog.cancel(arg("lookup"))
+                null
             }
             "hubApplyDsh", "hubRemoveDsh", "hubDelete" -> mutations.withLock {
                 val id = arg("profileId")

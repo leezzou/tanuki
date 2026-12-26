@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,7 +21,11 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> open(WidgetTester tester, {bool offline = false}) async {
+  Future<void> open(
+    WidgetTester tester, {
+    bool offline = false,
+    Object? Function(String, Wire)? catalog,
+  }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(350, 690);
     addTearDown(tester.view.reset);
@@ -39,6 +45,10 @@ void main() {
           };
         if (method == 'hubModels' && offline)
           throw PlatformException(code: 'offline');
+        if (catalog != null &&
+            (method == 'hubModels' || method == 'hubCancelModels')) {
+          return catalog(method, args);
+        }
         if (method == 'hubModels')
           return List.generate(9, (i) => 'demo/model-$i');
         return null;
@@ -49,6 +59,87 @@ void main() {
     await tap(tester, find.text('登录 / API Key'));
     await tap(tester, find.text('填写 API Key'));
   }
+
+  testWidgets('部分目录默认保留原选择，取消后可再次确认并追加手填模型', (tester) async {
+    await open(
+      tester,
+      catalog: (_, _) => {
+        'complete': false,
+        'models': ['fixture/found'],
+      },
+    );
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tester.enterText(input('模型 ID'), 'fixture/selected');
+    await tap(tester, find.text('获取模型'));
+    expect(find.textContaining('仅获取部分模型'), findsOneWidget);
+    await tap(tester, find.text('fixture/found'));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(input('模型 ID')).controller!.text,
+      'fixture/selected',
+    );
+    expect(find.text('fixture/found'), findsNothing);
+    await tap(tester, find.text('获取模型'));
+    await tap(tester, find.text('fixture/found'));
+    await tap(tester, find.text('确定（2）'));
+    await tap(tester, find.byTooltip('添加其他模型'));
+    await tester.enterText(input('新模型 ID'), 'fixture/manual');
+    await tap(tester, find.text('添加'));
+    await tap(tester, find.text('保存'));
+    expect(saved['models'], [
+      'fixture/selected',
+      'fixture/found',
+      'fixture/manual',
+    ]);
+    expect(saved['model'], 'fixture/selected');
+  });
+
+  testWidgets('取消请求后原响应迟到不能覆盖下一次获取或手填内容', (tester) async {
+    final pending = [Completer<Object>(), Completer<Object>()];
+    final ids = <String>[];
+    String? cancelled;
+    await open(
+      tester,
+      catalog: (method, args) {
+        if (method == 'hubCancelModels') {
+          cancelled = args['lookup'] as String;
+          return null;
+        }
+        ids.add(args['lookup'] as String);
+        return pending[ids.length - 1].future;
+      },
+    );
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tester.enterText(input('模型 ID'), 'fixture/selected');
+    Future<void> start() async {
+      await tester.ensureVisible(find.text('获取模型'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('获取模型'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    await start();
+    await tester.tap(find.text('取消获取'));
+    await tester.pumpAndSettle();
+    expect(cancelled, ids.single);
+    await start();
+    expect(ids.toSet().length, 2);
+    pending.first.complete(['fixture/late']);
+    await tester.pump();
+    expect(find.text('取消获取'), findsOneWidget);
+    expect(find.text('fixture/late'), findsNothing);
+    pending.last.complete(['fixture/actual']);
+    await tester.pumpAndSettle();
+    expect(find.text('fixture/actual'), findsOneWidget);
+    expect(find.text('fixture/selected'), findsWidgets);
+    expect(find.textContaining('仅获取部分模型'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('保存'));
+    expect(saved['models'], ['fixture/selected']);
+  });
 
   testWidgets('不指定助手时只保存渠道，不开放或替换默认渠道', (tester) async {
     await open(tester);

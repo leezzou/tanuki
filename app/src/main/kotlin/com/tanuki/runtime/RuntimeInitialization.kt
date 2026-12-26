@@ -9,6 +9,19 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** 上次操作失败不代表本次启动失败。保留磁盘记录，只为仍需处理的故障恢复提示。 */
+internal fun restoredRuntimeError(
+    environment: EnvironmentState,
+    service: ServiceState,
+    processLossNote: Boolean,
+    previous: () -> String?,
+): String = when {
+    processLossNote -> "上次正常模式试用期间进程中断，已回到安全模式"
+    environment == EnvironmentState.REPAIR || service == ServiceState.FAILED ||
+        service == ServiceState.INTERRUPTED -> previous().orEmpty()
+    else -> ""
+}
+
 /** 先占环境锁再调度恢复；完成信号只在释放锁后发布，所有入口等待同一结果。 */
 internal class RuntimeInitialization(
     scope: CoroutineScope,

@@ -22,6 +22,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimeStopPlanTest {
+    @Test fun backgroundOrReplacedActionCannotStartAnAdditionalGuestCheck() {
+        val gate = StopConfirmations()
+        val click = gate.invalidate()
+        assertFalse(gate.activeRequest(null, true)())
+        assertFalse(gate.activeRequest(click, false)())
+        val active = gate.activeRequest(click, true)
+        assertTrue(active())
+        val resumed = gate.invalidate()
+        assertFalse(active())
+        assertFalse(gate.activeRequest(click, true)())
+        assertTrue(gate.activeRequest(resumed, true)())
+    }
+
     private val host = RemoteHostStatus()
     private val grant = RootKernel(16383)
     private fun scope(

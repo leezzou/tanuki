@@ -63,7 +63,8 @@ internal class BundledCliScripts(private val read: (String) -> ByteArray) {
 internal fun agentCommandKind(action: String, localOnly: Boolean): CommandKind = when {
     localOnly -> CommandKind.CLIENT
     action.isEmpty() -> CommandKind.BRIDGE
-    action == "INVENTORY" || action == "UPDATES" || action == "CHECK" -> CommandKind.INVENTORY
+    action == "INVENTORY" || action == "CHECK" -> CommandKind.INVENTORY
+    action == "UPDATES" -> CommandKind.ONLINE_INVENTORY
     else -> CommandKind.CLIENT
 }
 

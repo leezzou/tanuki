@@ -9,6 +9,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RuntimePolicyTest {
+    @Test fun failedRestartReportsCommittedStopWithoutPublishingProcessErrors() {
+        val failure = IllegalStateException("synthetic-private-path")
+        for (root in listOf(RootSession.Status.AVAILABLE, RootSession.Status.REVOKED, RootSession.Status.UNASKED)) {
+            val result = runtimeActionFailure("restart", failure, null, true, root) { error("无需检查组件") }
+            assertEquals(true, result["stopped"])
+            assertEquals(root.name, result["rootStatus"])
+            assertTrue(result["error"].toString().contains("环境已停止"))
+            assertFalse(result.toString().contains("synthetic-private-path"))
+        }
+        val occupied = runtimeActionFailure("restart", failure, RuntimeBlocker.TERMINAL,
+            false, RootSession.Status.AVAILABLE) { error("占用时不读组件") }
+        assertEquals(RuntimeBlocker.TERMINAL.text, occupied["error"])
+        assertEquals(false, occupied["stopped"])
+        assertEquals(true, occupied["occupied"])
+        val unchanged = runtimeActionFailure("restart", failure, null, false, RootSession.Status.UNASKED) { true }
+        assertEquals(false, unchanged["stopped"])
+        assertFalse(unchanged["error"].toString().contains("环境已停止"))
+        assertFalse(unchanged.toString().contains("synthetic-private-path"))
+    }
+
     @Test fun repairIsOnlyForAnExistingEnvironmentAndNeverOverridesPendingDataRestore() {
         val empty = ComponentInventory()
         assertFalse(canRepairBase(empty, false, false, false))

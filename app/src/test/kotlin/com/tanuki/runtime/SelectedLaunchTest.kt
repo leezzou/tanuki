@@ -48,7 +48,7 @@ class SelectedLaunchTest {
     }
 
     @Test fun clientAndInventoryMustKeepTheirSelectionFromBeforeLoadingTheInstaller() = runBlocking {
-        for (kind in listOf(CommandKind.CLIENT,CommandKind.INVENTORY)) {
+        for (kind in listOf(CommandKind.CLIENT, CommandKind.INVENTORY, CommandKind.ONLINE_INVENTORY)) {
             val active = selected("DIRECT",false)
             val value = active.forAgent(kind,"DIRECT","PROOT",null,{9}) { fail("维护不应执行会话探测"); false }
             assertEquals("DIRECT",value)
