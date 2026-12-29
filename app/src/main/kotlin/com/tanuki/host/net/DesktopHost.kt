@@ -40,6 +40,9 @@ internal class DesktopHost(
     private var poll = 0L
     private var nonce = randomId()
     val ticket get() = nonce
+    // 只在新的有效连接上换代，选择另一个会话不影响后台结果补读。
+    internal var teamReadConnection = ""
+        private set
     private var refreshing = false
     private var memory = 0L
     private var uptime = 0L
@@ -61,7 +64,7 @@ internal class DesktopHost(
     private val care = DesktopCare(scope,device,::request,{ agents },{ agents = it },{
         directory.values.filter { row ->
             !row.active && row.approval == null && (row.status != "idle" || row.closed) &&
-                row.id !in jobs && row.id !in uncertain && drafts[row.id].isNullOrEmpty()
+                row.id !in jobs && row.id !in uncertain && drafts[row.id].isNullOrEmpty() && !teamBusy(row)
         }
     }, ::committedMove, ::reload, changed)
 
@@ -173,7 +176,10 @@ internal class DesktopHost(
                     val connectedBefore = connected()
                     phase = "online"
                     problem = ""
-                    if (!connectedBefore) identity()
+                    if (!connectedBefore) {
+                        teamReadConnection = randomId()
+                        identity()
+                    }
                     care.prepare(info)
                     apply(first)
                     wait = 1_500L
@@ -377,16 +383,126 @@ internal class DesktopHost(
         }
     }
 
-    private fun submit(call: HostCall, session: DesktopSession?) {
+    // 记录各会话最近一次协作投递。重连后核对原任务号，不自动重发。
+    private class TeamAttempt(val turn: String, val checkpoint: Long) {
+        var failed = false
+        var cancelFailed = false
+        var reviewed = false
+        var cancelling = false
+        var sending: Job? = null
+    }
+    private val collaboration = mutableMapOf<String,TeamAttempt>()
+    var teamBusy: (DesktopSession) -> Boolean = { false }
+
+    fun freeForTeam(row: DesktopSession) =
+        connected() && directory[row.id] == row && !row.active && !row.ended && !row.closed &&
+            row.id !in jobs && row.id !in uncertain && drafts[row.id].isNullOrEmpty() &&
+            !care.writing(row.id) && agents.any { it.id == row.agent && it.available }
+
+    fun reserved(row: DesktopSession) = row.active || row.id in jobs || row.id in uncertain || care.writing(row.id)
+    fun currentTurn(row: DesktopSession) = uncertain[row.id] ?: row.task.ifEmpty { "idle-" + row.seq }
+
+    fun teamSend(row: DesktopSession, turn: String, text: String) {
+        check(freeForTeam(row) && turn != row.task)
+        require(text.isNotBlank() && text.length <= 64000 && text.toByteArray().size <= 65536)
+        val data = JSONObject().put("text",text).put("expectedSeq",row.seq)
+        val call = HostCall("task.send",data,row.agent,row.id,turn)
+        val attempt = TeamAttempt(turn,row.seq)
+        collaboration[row.id] = attempt
+        attempt.sending = submit(call,row,team = true)
+    }
+
+    fun teamStatus(id: String, turn: String): String {
+        val attempt = collaboration[id]?.takeIf { it.turn == turn } ?: return "unconfirmed"
+        val row = directory[id]
+        if (row?.task == turn) {
+            if ((row.active || row.status == "completed") && !connected()) return "unconfirmed"
+            if (row.active && row.status != "cancelling" && attempt.cancelFailed) return "cancelFailed"
+            return row.status
+        }
+        if (attempt.failed) return "failed"
+        if (id in jobs && uncertain[id] == turn && connected()) return "running"
+        return "unconfirmed"
+    }
+
+    /** 仅当用户在原会话核对了未确认的投递，且没有新任务时，才允许另行确认解除占用。 */
+    fun reviewedTeamTurn(row: DesktopSession): String {
+        val attempt = collaboration[row.id] ?: return ""
+        return if (attempt.reviewed && row.seq == attempt.checkpoint && row.task != attempt.turn &&
+            freeForTeam(row)) attempt.turn else ""
+    }
+
+    suspend fun teamCancel(id: String, turn: String) {
+        val attempt = checkNotNull(collaboration[id])
+        check(connected() && attempt.turn == turn)
+        if (attempt.cancelling) return
+        attempt.cancelling = true
+        try {
+            // 退出成员时发送请求可能还在路上。等待原请求结束，再核对电脑确认的任务号；
+            // 不重发原消息，也不能把取消发给上一个回合或后来顶替它的任务。
+            attempt.sending?.join()
+            val row = checkNotNull(directory[id])
+            check(connected() && collaboration[id] === attempt && row.task == turn)
+            if (!row.active || row.status == "cancelling") return
+            check(id !in jobs)
+            attempt.cancelFailed = false
+            submit(HostCall("task.cancel",agentId=row.agent,sessionId=id,taskId=turn),row,team = true).join()
+        } finally {
+            attempt.cancelling = false
+        }
+    }
+
+    /** 从投递前的真实序号开始读取。保持界面、已读游标和用户草稿不变。 */
+    suspend fun teamAnswer(id: String, turn: String): String? {
+        val row = checkNotNull(directory[id])
+        val attempt = checkNotNull(collaboration[id])
+        check(row.task == turn && row.status == "completed" && attempt.turn == turn)
+        if (!connected()) throw java.io.IOException()
+        if (attempt.checkpoint < row.floor) return null
+        val epoch = generation
+        val connection = teamReadConnection
+        var offset = attempt.checkpoint
+        val answer = TeamAnswer(turn)
+        while (offset < row.seq) {
+            val position = offset
+            val result = try {
+                request(HostCall("session.events",JSONObject().put("limit",256),
+                    row.agent,row.id,seq=position))
+            } catch (error: HostFailure) {
+                if (epoch != generation || connection != teamReadConnection || !connected() ||
+                    error.code in setOf("offline","unavailable","busy","capacity","internal","cancelled"))
+                    throw java.io.IOException()
+                throw error
+            }
+            if (epoch != generation || connection != teamReadConnection || !connected()) throw java.io.IOException()
+            val batch = withContext(Dispatchers.Default) { device.batch(row,position,result) }
+            if (epoch != generation || connection != teamReadConnection || !connected()) throw java.io.IOException()
+            check(directory[id]?.task == turn &&
+                collaboration[id] === attempt && batch.events.isNotEmpty())
+            for (event in batch.events) {
+                if (event.seq > row.seq) break
+                answer.accept(event)
+                offset = event.seq
+            }
+            check(offset > position && offset - attempt.checkpoint <= 4096)
+        }
+        return answer.text()
+    }
+
+    private fun submit(call: HostCall, session: DesktopSession?, team: Boolean = false): Job {
         val owner = call.sessionId
-        check(owner !in jobs && scope.isActive && selected() && connected())
+        check(owner !in jobs && scope.isActive && connected())
+        if (team) {
+            check(session != null && directory[owner] == session &&
+                call.method in setOf("task.send","task.cancel") && collaboration[owner]?.turn == call.taskId)
+        } else check(selected())
         val captured = capture
         val epoch = generation
         jobs += owner
         errors.remove(owner)
         if (call.method == "task.send") uncertain[owner] = call.taskId
         changed()
-        scope.launch {
+        return scope.launch {
             try {
                 val row = device.session(request(call))
                 validHost(call.agentId == row.agent && (session == null || session.id == row.id))
@@ -408,6 +524,10 @@ internal class DesktopHost(
             } catch (e: Exception) {
                 val code = (e as? HostFailure)?.code ?: "protocol"
                 val unknown = code in setOf("offline", "cancelled", "internal", "protocol", "unavailable")
+                if (team) collaboration[owner]?.takeIf { it.turn == call.taskId }?.let {
+                    if (call.method == "task.cancel") it.cancelFailed = true
+                    else if (!unknown) it.failed = true
+                }
                 if (unknown && call.method == "task.send") {
                     if (uncertain[owner] == call.taskId) errors[owner] = "unconfirmed"
                 } else {
@@ -481,12 +601,14 @@ internal class DesktopHost(
             "acknowledge" -> {
                 check(row.id !in jobs && errors[row.id] == "unconfirmed")
                 errors.remove(row.id)
-                uncertain.remove(row.id)
+                val missing = uncertain.remove(row.id)
+                collaboration[row.id]?.takeIf { it.turn == missing }?.reviewed = true
                 identity()
                 changed()
             }
             "send" -> {
                 target(args)
+                check(!teamBusy(row)) { "协作正在使用这个工作区" }
                 val text = args["text"] as String
                 require(text.isNotBlank() && text.length <= 65536 && text.toByteArray().size <= 65536)
                 check(!row.active && !row.ended && row.id !in uncertain && row.id !in jobs &&
@@ -509,7 +631,7 @@ internal class DesktopHost(
             }
             "close" -> {
                 target(args)
-                check(!row.closed && !row.active && row.id !in uncertain)
+                check(!row.closed && !row.active && row.id !in uncertain && !teamBusy(row))
                 submit(HostCall("session.close", agentId = row.agent, sessionId = row.id), row)
             }
             else -> error("无效的电脑操作")

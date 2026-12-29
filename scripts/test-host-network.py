@@ -27,7 +27,9 @@ CLI = r"""#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
 const side = path.basename(process.env.HOME);
 if (!['A','B'].includes(side) || Object.keys(process.env).some(k=>/KEY|TOKEN|PASSWORD|AUTH|COOKIE/.test(k))) process.exit(2);
-if (fs.readFileSync(0,'utf8').trimEnd() !== 'only-'+side) process.exit(3);
+const question=fs.readFileSync(0,'utf8').trimEnd();
+if (question !== 'only-'+side &&
+    !(question.endsWith('only-'+side) && /^Q[0-9a-f-]{36}\n\n你的子任务\nonly-[AB]$/.test(question))) process.exit(3);
 const folder = path.dirname(process.env.HOME);
 fs.writeFileSync(path.join(folder, side+'.entered'),'',{flag:'wx'});
 const wait = new Int32Array(new SharedArrayBuffer(4));
@@ -62,7 +64,7 @@ class Host(BASE["Endpoint"]):
             (self.root.parent / (self.side + ".closed")).touch(exist_ok=False)
 
     def bridge(self, channel, program):
-        # 不执行客户端传来的命令。仅将固定的握手、单条测试问题转给自有 Bridge。
+        # 不执行客户端传来的命令。仅将固定的握手、单条固定格式测试问题转给自有 Bridge。
         with subprocess.Popen([self.node, "-e", BASE["BRIDGE"], "--", program], env=self.env, cwd=self.root,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             timer = threading.Timer(65, proc.kill)
@@ -72,7 +74,11 @@ class Host(BASE["Endpoint"]):
                 source = channel.makefile("rb")
                 for row in ({"type": "init", "hostDetails": True}, {"type": "prompt", "text": "only-" + self.side}):
                     msg, data = read(source, "input")
-                    check(msg == row, "input-route")
+                    if args.team and row["type"] == "prompt":
+                        check(set(msg)=={"type","text"} and msg["type"]=="prompt" and
+                              re.fullmatch(r"Q[0-9a-f-]{36}\n\n你的子任务\nonly-"+self.side,msg["text"]), "team-route")
+                    else:
+                        check(msg == row, "input-route")
                     proc.stdin.write(data)
                     proc.stdin.flush()
                     if row["type"] == "init":
@@ -148,7 +154,8 @@ def self_test(hosts):
             src = channel.makefile("rb")
             channel.sendall(frame({"type": "init", "hostDetails": True}))
             check(Path(read(src, "init")[0]["cwd"]).name == side, "dir")
-            channel.sendall(frame({"type": "prompt", "text": "only-" + side}))
+            prefix = "Q00000000-0000-0000-0000-000000000000\n\n你的子任务\n" if args.team else ""
+            channel.sendall(frame({"type": "prompt", "text": prefix + "only-" + side}))
             connections[side] = client, channel, src
         for side, (client, channel, src) in connections.items():
             results = [read(src, "reply")[0] for _ in range(2)]
@@ -166,11 +173,12 @@ def android(hosts, serial):
         return result.stdout
 
     check(re.fullmatch(r"emulator-[0-9]+", serial), "emulator")
-    check(adb("emu", "avd", "name").splitlines()[0] == b"Pixel_7_API_34_arm64", "avd")
+    check(adb("emu", "avd", "name").splitlines()[:1] == [b"Pixel_7_API_34_arm64"], "avd")
     check(not adb("reverse", "--list").strip(), "reverse-occupied")
     check(b"ActiveInstrumentation" not in adb("shell", "dumpsys", "activity"), "busy")
     with contextlib.ExitStack() as stack:
         params = ["-e", "douyaFixture", "clean-base", "-e", "twoSshDevices", "yes"]
+        if args.team: params += ["-e","teamExercise","yes"]
         for side, (port, key, password, pin) in hosts.items():
             address = "tcp:" + str(port)
             adb("reverse", "--no-rebind", address, address)
@@ -182,6 +190,9 @@ def android(hosts, serial):
         check(b"phone-plus-two-ssh" in result and re.search(rb"(?m)^OK \(1 test\)\s*$", result)
               and b"INSTRUMENTATION_STATUS_CODE: -" not in result, "instrumentation" +
               "".join(":" + n.decode("ascii") for n in lines[:6]))
+        if args.team:
+            check(b"three-claimed" in result and b"team-replies-isolated" in result,"team")
+            print("协作派发和三份独立结果核验通过")
     check(not adb("reverse", "--list").strip(), "cleanup")
 
 
@@ -190,6 +201,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--clean-base-emulator")
+    parser.add_argument("--team", action="store_true", help="通过协作预览向三个工作区投递")
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="douya-two-") as tmp, contextlib.ExitStack() as stack:

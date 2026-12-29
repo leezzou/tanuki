@@ -810,6 +810,7 @@ class SharedChannelDeviceTest {
             check(controller.confirmHostKeyNow() is RemoteAttemptResult.Success)
             return withContext(Dispatchers.Main) { network.bind(runtime.state.value.remote) }
         }
+        val teamMode = args.getString("teamExercise") == "yes"
         suspend fun dispatch(view: HostView, text: String): AgentThread = withContext(Dispatchers.Main) {
             val pool = view.agents
             check(view.current() && pool.remote && pool.threads.isEmpty())
@@ -817,8 +818,24 @@ class SharedChannelDeviceTest {
             val target = checkNotNull(pool.current)
             withTimeout(25_000) { pool.changes.first { !target.loading } }
             check(target.live && target.workspace.isNotBlank() && target.error.isEmpty() && target.channel == null)
-            pool.send(target, text).join()
+            if (!teamMode) pool.send(target, text).join()
             target
+        }
+        suspend fun verified(view: HostView, expected: Map<AgentThread,String>) {
+            view.teamAction(mapOf("op" to "openPanel"))
+            withTimeout(15_000) {
+                view.revision.first {
+                    val frame = view.teamFrame()
+                    val stage = (frame["phases"] as List<*>).single() as Map<*,*>
+                    val members = (stage["entries"] as List<*>).map { it as Map<*,*> }
+                    check(members.size == 3 && api.key !in frame.toString())
+                    expected.all { (thread,reply) ->
+                        val row = members.single { it["session"] == thread.id }
+                        row["state"] == "done" && row["answer"] == reply
+                    }
+                }
+            }
+            view.teamAction(mapOf("op" to "closePanel"))
         }
         fun token(view: HostView, dest: HostView): String = view.rows()
             .single { it["id"] == dest.page.key.id }.getValue("token") as String
@@ -832,14 +849,45 @@ class SharedChannelDeviceTest {
             stage("phone-in-flight")
             val local = withContext(Dispatchers.Main) { network.bind(original).also { active = it.agents } }
             val phone = connect(route)
-            begin(phone, a)
-            streaming(phone, a)
+            if (!teamMode) {
+                begin(phone,a)
+                streaming(phone,a)
+            }
             stage("join-a")
             val first = attach("A")
             val one = dispatch(first, "only-A")
             stage("join-b")
             val second = attach("B")
             val two = dispatch(second, "only-B")
+            if (teamMode) {
+                withContext(Dispatchers.Main) {
+                    check(a.expected.compareAndSet(false,true))
+                    second.teamAction(mapOf("op" to "openPanel"))
+                    val board = second.teamFrame()
+                    val roster = (board["peers"] as List<*>).map { it as Map<*,*> }
+                    check(roster.size == 3 && roster.all { it["ready"] == true })
+                    fun member(thread: AgentThread, task: String) = mapOf(
+                        "id" to roster.single { it["session"] == thread.id }["id"],
+                        "assignment" to task,
+                    )
+                    val picks = listOf(member(phone.thread,""),member(one,"only-A"),member(two,"only-B"))
+                    second.teamAction(mapOf("op" to "preview","revision" to board["revision"],
+                        "picks" to picks,"goal" to a.question,"phase" to "work"))
+                    val preview = second.teamFrame()["preview"] as Map<*,*>
+                    check((preview["conflicts"] as List<*>).isEmpty())
+                    check((preview["unknown"] as List<*>).size == 3)
+                    val receipt = mapOf("op" to "confirm","token" to preview["token"],
+                        "independent" to preview["unknown"])
+                    second.teamAction(receipt)
+                    check(runCatching { second.teamAction(receipt) }.isFailure)
+                    check(phone.thread.running && two.running)
+                    check(api.key !in second.teamFrame().toString())
+                    second.teamAction(mapOf("op" to "closePanel"))
+                    check("phases" !in second.teamFrame())
+                }
+                streaming(phone,a)
+                stage("three-claimed")
+            }
             withContext(Dispatchers.Main) {
                 check(controller.activeHosts.value.size == 2 && second.rows().size == 3)
                 check(threeDistinct(local, first, second))
@@ -868,6 +916,7 @@ class SharedChannelDeviceTest {
                 withTimeout(25_000) { first.agents.changes.first { !one.running } }
                 check(one.latest == "confirmed-A" && one.live && one.error.isEmpty())
                 completed(phone, a)
+                if (teamMode) verified(review,mapOf(phone.thread to a.answer,one to "confirmed-A"))
                 stage("drop-a")
                 check(!review.dispatch(true, token(review, review), null, false))
                 val returned = network.bind(runtime.state.value.remote)
@@ -882,6 +931,10 @@ class SharedChannelDeviceTest {
                 withTimeout(25_000) { second.agents.changes.first { !two.running } }
                 check(two.latest == "confirmed-B" && two.live && two.error.isEmpty())
                 check("only-A" !in two.history.toString() && "only-B" !in one.history.toString())
+                if (teamMode) {
+                    verified(again,mapOf(phone.thread to a.answer,one to "confirmed-A",two to "confirmed-B"))
+                    stage("team-replies-isolated")
+                }
                 check(!again.dispatch(true, token(again, again), null, false))
                 check(controller.activeHosts.value.isEmpty() && runtime.state.value.remote.usingPhone)
                 check(network.bind(runtime.state.value.remote).agents === local.agents)

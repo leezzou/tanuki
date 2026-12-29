@@ -205,7 +205,7 @@ class OfficialCliTest {
             withTimeout(150000L) {
                 val mode = args.getString("bridgeMode")?.let(EngineLaunchMode::valueOf) ?: EngineLaunchMode.PROOT
                 var selected = EngineLaunchMode.PROOT
-                leases.open({}, { runtime.launcher.spawnSelectedAgent(agent.argv, request, mode) { selected = it } }).use { pipe ->
+                leases.open({}, spawn = { runtime.launcher.spawnSelectedAgent(agent.argv, request, mode) { selected = it } }).use { pipe ->
                     assertEquals(mode, selected)
                     measure("launch")
                     var text = ""

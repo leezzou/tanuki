@@ -46,6 +46,7 @@ internal fun runtimeActionFailure(
     val error = blocker?.text ?: when {
         failure is LaunchSaveFailed -> checkNotNull(failure.message)
         action == "restart" && stopped -> "重启未完成，环境已停止。请检查运行方式后再启动。"
+        action == "boot" || action == "bootStart" -> "未能保存开机设置，请重试。"
         action == "root" -> "Root 环境未通过检查，仍可使用免 Root 模式。"
         action == "mount" -> "项目已变化，请重新选择。"
         action == "select" -> "此运行方式未通过检查，已保留当前选择。"
@@ -70,14 +71,35 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
     private val context get() = runtime.context
     private val prefs get() = context.getSharedPreferences("douya-runtime", Context.MODE_PRIVATE)
     val boot get() = prefs.getBoolean("boot", false)
+    private val bootTarget get() = prefs.getString("bootTarget", null).takeIf { boot }
     internal val bootGeneration get() = prefs.getLong("bootGeneration", 0L)
     internal fun bootAllowed(generation: Long) = mayRunBootCheck(boot, owner.stopped, generation, bootGeneration)
 
-    @Synchronized private fun configureBoot(enabled: Boolean) {
-        if (boot == enabled) return
-        prefs.edit().putBoolean("boot", enabled).putLong("bootGeneration", bootGeneration + 1)
-            .remove("bootStatus").remove("bootBackend").apply()
-        if (!enabled) runCatching { WorkManager.getInstance(context).cancelUniqueWork(BOOT_CHECK) }
+    @Synchronized internal fun accepts(ticket: BootActivation) =
+        ticket.current(bootTarget, bootGeneration, owner.bootCount, owner.stopped)
+
+    /** 只在已打开开机检查时允许升级为启动。关闭父开关要一并撤回启动授权。 */
+    @Synchronized private fun configureBoot(enabled: Boolean, target: String? = null) {
+        if (target != null) check(boot && enabled && !owner.stopped)
+        if (boot == enabled && bootTarget == target) return
+        val old = boot
+        val oldTarget = bootTarget
+        val serial = bootGeneration
+        if (!prefs.edit().putBoolean("boot", enabled).putString("bootTarget", target)
+                .putLong("bootGeneration", serial + 1).remove("bootStatus").remove("bootBackend").commit()) {
+            prefs.edit().putBoolean("boot", old).putString("bootTarget", oldTarget)
+                .putLong("bootGeneration", serial).commit()
+            error("开机设置保存失败")
+        }
+        // 即使系统未来得及取消，旧任务也无法再通过代次检查。
+        runCatching { WorkManager.getInstance(context).cancelUniqueWork(BOOT_CHECK) }
+    }
+
+    /** 先写入本次开机编号，进程意外退出或广播重送都不重复启动。 */
+    @Synchronized private fun claim(ticket: BootActivation): Boolean {
+        if (!accepts(ticket) || prefs.getInt("bootClaim", -1) == ticket.boot) return false
+        return prefs.edit().putInt("bootClaim", ticket.boot)
+            .putString("bootStatus", BootStatus.INTERRUPTED.name).remove("bootBackend").commit()
     }
 
     @Synchronized internal fun recordBoot(generation: Long, result: BootResult) {
@@ -93,16 +115,30 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         return if (label == null) status.label else "$label ${status.label}"
     }
 
-    internal suspend fun runBootCheck(generation: Long) {
-        val allowed = { bootAllowed(generation) }
+    internal suspend fun runBootCheck(generation: Long, bootNumber: Int) {
+        val ticket = bootTarget?.let { BootActivation(it, generation, bootNumber) }
+        if (!bootAllowed(generation)) return
+        if (ticket != null) {
+            if (bootNumber < 0 || owner.bootCount < 0) {
+                recordBoot(generation, BootResult(BootStatus.NO_BOOT_ID))
+                return
+            }
+            if (!claim(ticket)) return
+        }
+        val allowed = { bootAllowed(generation) && (ticket == null || accepts(ticket)) }
         performBootCheck(allowed, runtime::awaitInitialized, inspect = {
+            val state = runtime.state.value
             when {
+                state.update.protectsData || owner.changes.recoveryPending || runtime.components.journalPending() ->
+                    BootResult(BootStatus.RECOVERING)
+                !state.remote.usingPhone || runtime.busyForSwitch() || runtime.hasLiveChild ||
+                    runtime.mutation.isLocked || runtime.fileTransfers.state.value.isNotEmpty() ->
+                    BootResult(BootStatus.BUSY)
                 !owner.current.maintenance.baseReady() -> BootResult(BootStatus.NOT_READY)
-                runtime.busyForSwitch() || runtime.hasLiveChild || runtime.mutation.isLocked ||
-                    runtime.fileTransfers.state.value.isNotEmpty() -> BootResult(BootStatus.BUSY)
+                ticket != null -> owner.activateAtBoot(ticket)
                 else -> owner.inspectAtBoot(allowed)
             }
-        })?.let { recordBoot(generation, it) }
+        }, deadlineMs = if (ticket == null) 18_000L else 90_000L)?.let { recordBoot(generation, it) }
     }
 
     val background get() = backgroundState.value
@@ -162,7 +198,22 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
                 }
                 "mount" -> current.mount(RuntimeMount(null, choice = requireNotNull(value)))
                 "projects" -> return@withContext owner.projectChoices(current)
-                "boot" -> configureBoot(requireNotNull(enabled))
+                "boot" -> {
+                    // 打开普通检查不会沿用过去的启动授权。
+                    if (enabled != boot) configureBoot(requireNotNull(enabled))
+                }
+                "bootStart" -> {
+                    val target = if (requireNotNull(enabled)) {
+                        val candidate = owner.picker().bootCandidate()
+                        if (candidate == null || candidate != value || !boot || !activeRequest() ||
+                            owner.stopped || owner.bootCount < 0 || !current.maintenance.baseReady() ||
+                            current.id != candidate || runtime.state.value.update.protectsData ||
+                            owner.changes.recoveryPending || runtime.components.journalPending())
+                            return@withContext mapOf("error" to "请确认已就绪的免 Root 方式，再开启开机启动。")
+                        candidate
+                    } else null
+                    if (boot) configureBoot(true, target)
+                }
                 "background" -> {
                     prefs.edit().putBoolean(action, requireNotNull(enabled)).apply()
                     backgroundState.value = enabled
@@ -198,6 +249,7 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
         val blocker = blocker(terminals)
         val stats = mapOf("baseStatus" to runtime.components.verification.status.value.name,
             "stopped" to owner.stopped, "requested" to picker.requested,
+            "boot" to boot, "bootStart" to (bootTarget != null), "bootTarget" to bootTarget,
             "bootResult" to bootSummary(), "cpu" to metrics.cpu, "rss" to metrics.residentBytes, "count" to metrics.processes,
             "storage" to metrics.storageBytes, "online" to metrics.online, "free" to metrics.freeBytes,
             "memory" to metrics.memoryBytes, "occupied" to (blocker != null), "terminals" to terminals,
@@ -234,7 +286,10 @@ internal class RuntimeControl(private val runtime: RuntimeManager) {
             "pty" to caps.terminalEngine, "ptyChecked" to caps.interactive.takeIf { decision.active != null },
             "requiredNamespaces" to caps.requiredNamespaces.takeIf { decision.active != null },
             "tools" to caps.maintenanceEngine, "mounts" to caps.mounts,
-            "boot" to boot, "background" to background, "clients" to runtime.localAgentCount,
+            "canBootStart" to (ready && owner.bootCount >= 0 && !owner.stopped &&
+                picker.bootCandidate() == selected.id && !runtime.state.value.update.protectsData &&
+                !owner.changes.recoveryPending && !runtime.components.journalPending()),
+            "background" to background, "clients" to runtime.localAgentCount,
             "android" to device.android, "abi" to device.abi, "kernel" to device.kernel,
             "selinux" to device.selinux, "ns" to device.namespaces.filterValues { it }.keys.toList(),
             "cgroups" to (if (root?.cgroupV2 == true) "v2" else device.cgroups), "overlay" to device.overlay,

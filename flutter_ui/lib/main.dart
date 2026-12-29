@@ -21,6 +21,7 @@ import 'tools/tools.dart';
 part 'desktop.dart';
 part 'host_drawer.dart';
 part 'task_inbox.dart';
+part 'team_board.dart';
 part 'desktop_care.dart';
 part 'network_chat.dart';
 part 'conversation.dart';
@@ -455,6 +456,30 @@ class _WorkbenchState extends State<Workbench> {
   MaterialPageRoute<void>? _inbox;
   String _handledNotice = '';
 
+  bool _teamOpen = false;
+  Future<void> _showTeam() async {
+    if (_teamOpen || !mounted) return;
+    _teamOpen = true;
+    final owner = chat;
+    FocusManager.instance.primaryFocus?.unfocus();
+    _scaffold.currentState?.closeDrawer();
+    var subscribed = false;
+    try {
+      subscribed = await owner.tryAction('team', {'op': 'openPanel'});
+      if (!subscribed) return;
+      if (!mounted || !identical(owner, chat)) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(builder: (_) => TeamBoard(chat: owner)),
+      );
+    } finally {
+      // 面板可能在第一帧成员清单返回之前退出。
+      if (subscribed && mounted && identical(owner, chat)) {
+        await owner.tryAction('team', {'op': 'closePanel'});
+      }
+      _teamOpen = false;
+    }
+  }
+
   void _showInbox() {
     if (_inbox?.isActive == true || !mounted) return;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -593,6 +618,10 @@ class _WorkbenchState extends State<Workbench> {
   }
 
   void _open(String method) {
+    if (method == 'teamBoard') {
+      unawaited(_showTeam());
+      return;
+    }
     if (method == 'tasks') {
       _showInbox();
       return;
@@ -1574,6 +1603,29 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
+              ],
+              if (chat.teamBoard.isNotEmpty) ...[
+                Tooltip(
+                  message: '跨设备协作',
+                  child: TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    onPressed: localBusy
+                        ? null
+                        : () => widget.onOpen('teamBoard'),
+                    child: Badge(
+                      isLabelVisible: chat.teamBoard['active'] == true,
+                      child: const Text(
+                        '协作',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
               ],
               IconButton.filled(
                 tooltip: '新对话',

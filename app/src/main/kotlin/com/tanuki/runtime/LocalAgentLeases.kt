@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.first
 
 /** 先将原始进程交给运行时，再等身份握手。握手失败仍由同一个所有者负责回收。 */
 internal class LocalAgentChild(
@@ -43,12 +44,53 @@ internal class LocalAgentLeases(
         check(count == 0) { "请先关闭本机 Agent 会话，等待进程退出后再修改环境" }
     }
 
-    suspend fun open(admit: suspend () -> Unit, spawn: suspend () -> LocalAgentChild): AgentPipe {
+    // 服务准备会写入基础依赖，此时仍独占环境。进入只读健康检查后，
+    // 允许同一运行方式的独立对话登记租约。安装、修复和切换继续等原环境锁。
+    private enum class Preparation { IDLE, EXCLUSIVE, HEALTH_CHECK }
+    private val preparation = MutableStateFlow(Preparation.IDLE)
+    private val registration = Mutex()
+
+    suspend fun <T> prepareService(work: suspend () -> T): T = mutation.withLock(this) {
+        preparation.value = Preparation.EXCLUSIVE
+        try {
+            work()
+        } finally {
+            preparation.value = Preparation.IDLE
+        }
+    }
+
+    suspend fun <T> awaitServiceHealth(checkHealth: suspend () -> T): T {
+        check(mutation.holdsLock(this) && preparation.value == Preparation.EXCLUSIVE)
+        preparation.value = Preparation.HEALTH_CHECK
+        try {
+            return checkHealth()
+        } finally {
+            // 先关闭入口，再等在途登记完成，最后由服务决定是否可以切换后端。
+            preparation.value = Preparation.EXCLUSIVE
+            withContext(NonCancellable) { registration.withLock {} }
+        }
+    }
+
+    private suspend fun register(independent: Boolean, work: suspend () -> Unit) {
+        if (independent && preparation.first { it != Preparation.EXCLUSIVE } == Preparation.HEALTH_CHECK) {
+            registration.withLock {
+                if (preparation.value == Preparation.HEALTH_CHECK && mutation.holdsLock(this)) {
+                    work()
+                    return
+                }
+            }
+        }
+        mutation.withLock { work() }
+    }
+
+    suspend fun open(
+        admit: suspend () -> Unit, independent: Boolean = false, spawn: suspend () -> LocalAgentChild
+    ): AgentPipe {
         requests.incrementAndGet()
         var pending: Pipe? = null
         try {
             return withContext(Dispatchers.IO) {
-                mutation.withLock {
+                register(independent) {
                     scope.ensureActive()
                     admit()
                     ensureActive()

@@ -95,7 +95,7 @@ class ManagedTerminalCliDeviceTest {
                 check(!backend.getCapabilities().privileged && backend.restriction() == null)
                 val leases = LocalAgentLeases(Mutex(), runtime.scope) {}
                 val terminals = LocalTerminals(runtime.scope) {
-                    leases.open({}, { runtime.launcher.terminal(backend) })
+                    leases.open({}, spawn = { runtime.launcher.terminal(backend) })
                 }
                 try {
                     checkManagedTerminal(runtime, versions, terminals, leases.counts)

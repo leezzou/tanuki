@@ -66,7 +66,9 @@ internal fun automaticBackend(options: List<BackendProbe>, ready: Boolean, rootA
 internal enum class BootStatus(val label: String) {
     PASSED("检查通过"), FAILED("检查未通过"), TIMED_OUT("检查超时"),
     BUSY("环境正在使用，已跳过"), NOT_READY("等待安装基础环境"), UNAVAILABLE("暂无可用的免 Root 方式"),
-    SCHEDULE_FAILED("未能安排检查"), INTERRUPTED("检查已中断")
+    SCHEDULE_FAILED("系统未能安排任务"), INTERRUPTED("任务已中断"),
+    ACTIVATED("已启动，按需运行"), CHANGED("启动方式已变化，请重新选择"),
+    RECOVERING("等待组件或数据恢复"), NO_BOOT_ID("无法核对本次开机，已跳过")
 }
 internal data class BootResult(val status: BootStatus, val backend: String? = null)
 

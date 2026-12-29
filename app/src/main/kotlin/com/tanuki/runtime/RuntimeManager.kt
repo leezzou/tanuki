@@ -18,8 +18,6 @@ import com.tanuki.storage.WorkspaceCapacity
 import com.tanuki.update.OfficialDsh
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -38,19 +36,6 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.FileVisitResult
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
-
-/** 冷启动恢复聊天时只等当前手机上的这一次启动。停止、换主机、换轮次和取消都不能在稍后创建进程。 */
-internal suspend fun awaitAgentLaunch(state: StateFlow<Snapshot>, limitMillis: Long = 120_000L): Boolean {
-    val current = state.value
-    if (!current.remote.usingPhone || current.service == ServiceState.STOPPING) return false
-    // 独立 CLI 可以在 DSH 关闭时使用。后续准入仍须持锁检查安装与维护状态。
-    if (current.service != ServiceState.STARTING) return true
-    val attempt = current.startup?.attemptId
-    val result = withTimeoutOrNull(limitMillis) {
-        state.first { !it.remote.usingPhone || it.startup?.attemptId != attempt || it.service != ServiceState.STARTING }
-    } ?: return false
-    return result.remote.usingPhone && result.startup?.attemptId == attempt && result.service == ServiceState.RUNNING
-}
 
 /** 缺少已校验的基础镜像时才预留整套解包空间。已装环境仍须保留工作区的磁盘余量。 */
 internal fun requireUbuntuSpace(free: Long, verified: Boolean) {
@@ -127,6 +112,7 @@ class RuntimeManager(
     @Volatile private var externalBusy: () -> Boolean = { false }
     @Volatile private var stopping = false
     @Volatile private var runtimeGeneration = 0L
+    @Volatile private var stoppedGeneration = 0L
     private val foreground = ForegroundGeneration()
     @Volatile private var child: Child? = null
     val workspaceStorage = WorkspaceStorage(paths) { backends.current.workspace }
@@ -431,14 +417,12 @@ class RuntimeManager(
     }
 
     private suspend fun localPipe(bridge: Boolean, spawn: suspend () -> LocalAgentChild): AgentPipe {
+        val admittedBeforeStop = stoppedGeneration
         check(awaitInitialized()) { "运行环境恢复未完成" }
-        // 等待不占环境锁和进程租约，安装器及登录请求仍按原有互斥规则处理。
-        if (bridge && !awaitAgentLaunch(state)) {
-            throw AgentBusy("本机启动已停止或未完成，请重试")
-        }
         fun checkReady() {
             val current = state.value
-            if (stopping || current.operationActive || externalBusyActive()) throw AgentBusy()
+            if (stopping || stoppedGeneration != admittedBeforeStop || current.operationActive ||
+                externalBusyActive()) throw AgentBusy()
             check(current.permitsLocalClient(components.state.value, dshClaimed = hasDshService())) {
                 "本机运行环境暂不可用"
             }
@@ -450,7 +434,10 @@ class RuntimeManager(
             checkReady()
             // 仅外部 Agent 不需要安装 DSH。在环境锁内核对基础组件的磁盘标记。
             check(backends.current.maintenance.canRunNode()) { "请先准备本机运行环境" }
-        }, spawn = spawn).also { control.watchClients() }
+        }, independent = bridge, spawn = {
+            checkReady()
+            spawn()
+        }).also { control.watchClients() }
     }
 
     /** 变更环境的调用方在 mutation 内检查，禁止锁外检查后再异步替换组件。 */
@@ -1457,11 +1444,11 @@ class RuntimeManager(
                     update = if (verifyUpdate && it.update == UpdateState.RECOVERY_REQUIRED) UpdateState.TESTING else it.update)
             }
             serverJob = scope.launch {
-                mutation.withLock {
+                localAgents.prepareService {
                     val (beforeStart, prepared) = synchronized(this@RuntimeManager) {
                         if (stopping || runtimeGeneration != attemptId) {
                             trace.finish(StartupOutcome.CANCELLED)
-                            return@withLock
+                            return@prepareService
                         }
                         val previous = recoveryState.value
                         val prepared = request.prepare(failurePolicy, previous, backends.stopped, System.currentTimeMillis())
@@ -1469,7 +1456,7 @@ class RuntimeManager(
                             trace.finish(StartupOutcome.CANCELLED)
                             state.update { it.copy(service = ServiceState.STOPPED, stage = DSH_ENVIRONMENT_STOPPED) }
                             if (request != DshStartKind.AUTOMATIC) event(DSH_ENVIRONMENT_STOPPED)
-                            return@withLock
+                            return@prepareService
                         }
                         previous to prepared
                     }
@@ -1602,11 +1589,17 @@ class RuntimeManager(
                                 }
                             }
                             completion = comp
-                            awaitStartupReady(comp, alive = { c.process.isAlive },
+                            suspend fun waitForEndpoint() = awaitStartupReady(comp, alive = { c.process.isAlive },
                                 endpointPublished = { attempt.readyAtMillis != 0L },
                                 httpReady = { httpReady(remoteMachine.localOrigin) },
                                 onHttpWait = { attempt.trace.phase(StartupStage.HTTP) },
                                 checkEndpoint = { check(!cookieIsolationFailed) { "主机 Cookie 隔离失败，已停止加载；请重启应用" } })
+                            // 只在准备工作完成且使用当前后端时放行。恢复、救援、兼容回退和
+                            // 特权后端的启动继续独占环境，避免同一工作区出现两个不同的写入者。
+                            if (!safe && selection?.privileged == false && selection?.id == mode.id &&
+                                state.value.recovery.mode == RecoveryMode.NORMAL) {
+                                localAgents.awaitServiceHealth { waitForEndpoint() }
+                            } else waitForEndpoint()
                             return c to comp
                         }
                         val (c, comp) = try {
@@ -1616,7 +1609,7 @@ class RuntimeManager(
                             // 必须在首次端点发布前，且用户没有停止。清理和旧输出完成后再检查一次，
                             // 绝不对已经可见的会话或已失效的启动代次重放启动。
                             fun canRetry() = permitEngineRetry(selected !== backends.compatible &&
-                                selection?.mayFallback == true,
+                                selection?.mayFallback == true && localAgentCount == 0,
                                 attempt.trace.snapshot().stage >= StartupStage.ENDPOINT, isCurrent(),
                                 error is CancellationException && error !is TimeoutCancellationException)
                             if (error is EngineProbeCleanupFailure || error.localLaunchNotice != null ||
@@ -1874,6 +1867,7 @@ class RuntimeManager(
             if (missingOwner != null && !foreground.lost(missingOwner)) return@withLock
             val previous = UserStopState(state.value)
             stopping = true
+            stoppedGeneration++
             // 停止入口优先于自动重启/试用计时，避免用户停止后又被后台拉起。
             runtimeGeneration++
             autoRestartJob?.cancel(); autoRestartJob = null

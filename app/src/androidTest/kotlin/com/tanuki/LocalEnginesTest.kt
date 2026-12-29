@@ -24,7 +24,7 @@ class LocalEnginesTest {
         val request = AgentSetupRequest.load(context, AgentProgram.CODEX, false)
         val leases = LocalAgentLeases(kotlinx.coroutines.sync.Mutex(), this) {}
         withTimeout(20_000) {
-            leases.open({}, { runtime.launcher.spawnAgent(request.program.argv, request) }).use { pipe ->
+            leases.open({}, spawn = { runtime.launcher.spawnAgent(request.program.argv, request) }).use { pipe ->
                 val result = com.tanuki.chat.readSetup(pipe.input) { fail() }
                 assertTrue(result in listOf("INSTALLED", "MISSING", "AVAILABLE"))
             }
@@ -77,11 +77,11 @@ class LocalEnginesTest {
         for (program in programs) {
             withTimeout(60_000) {
                 val request = AgentSetupRequest.load(context, program, false)
-                leases.open({}, { runtime.launcher.spawnAgent(program.argv, request) }).use { pipe ->
+                leases.open({}, spawn = { runtime.launcher.spawnAgent(program.argv, request) }).use { pipe ->
                     assertEquals(program.name, "INSTALLED", com.tanuki.chat.readSetup(pipe.input) { fail() })
                 }
                 var selected = EngineLaunchMode.PROOT
-                leases.open({}, {
+                leases.open({}, spawn = {
                     val bridge = AgentSetupRequest.launch(context, program)
                     runtime.launcher.spawnSelectedAgent(program.argv, bridge, mode ?: EngineLaunchMode.PROOT) { selected = it }
                 }).use { pipe ->
@@ -109,7 +109,7 @@ class LocalEnginesTest {
         assertTrue(runCatching { request.remoteCommand() }.isFailure)
         var requested = false
         withTimeout(45_000) {
-            leases.open({}, { runtime.launcher.spawnAgent(request.program.argv, request) }).use { pipe ->
+            leases.open({}, spawn = { runtime.launcher.spawnAgent(request.program.argv, request) }).use { pipe ->
                 val timeout = launch(Dispatchers.IO) { delay(35_000); pipe.close() }
                 try {
                     val stop = IllegalStateException("已拦截系统浏览器")

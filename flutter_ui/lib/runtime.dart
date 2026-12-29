@@ -138,6 +138,8 @@ class _RuntimePanelState extends State<_RuntimePanel>
     'ubuntuReinstall',
     'active',
     'requested',
+    'boot',
+    'bootTarget',
   ].any((key) => row.containsKey(key) && row[key] != state[key]);
 
   Future<void> sample() async {
@@ -628,15 +630,24 @@ class _RuntimePanelState extends State<_RuntimePanel>
     await run('mount', {'value': project});
   }
 
-  Widget toggle(IconData icon, String label, String field, {String? detail}) {
+  Widget toggle(
+    IconData icon,
+    String label,
+    String field, {
+    String? detail,
+    String? target,
+    bool available = true,
+  }) {
     final value = state[field] == true;
-    void change(bool v) => run(field, {'enabled': v});
+    final disabled = busy || !available;
+    void change(bool v) =>
+        run(field, {'enabled': v, if (v && target != null) 'value': target});
     return _HubRow(
       icon,
       label,
-      busy ? null : () => change(!value),
+      disabled ? null : () => change(!value),
       detail: detail,
-      end: Switch.adaptive(value: value, onChanged: busy ? null : change),
+      end: Switch.adaptive(value: value, onChanged: disabled ? null : change),
     );
   }
 
@@ -719,6 +730,32 @@ class _RuntimePanelState extends State<_RuntimePanel>
       _ => '未知',
     };
     final bootResult = state['bootResult'] as String?;
+    final startsAtBoot = state['bootStart'] == true;
+    final bootTarget = state['active'] as String?;
+    final bootName = engines
+        .where(
+          (e) =>
+              e['id'] == bootTarget &&
+              e['available'] == true &&
+              e['privileged'] != true,
+        )
+        .firstOrNull?['label'];
+    final canStartAtBoot =
+        state['canBootStart'] == true &&
+        !needsChoice &&
+        active &&
+        ready &&
+        bootTarget != null &&
+        bootName is String;
+    final bootDetail = startsAtBoot && state['bootTarget'] != bootTarget
+        ? '启动方式已变化，关闭后可重新选择'
+        : stopped
+        ? '已手动停止，开机将跳过启动'
+        : !canStartAtBoot
+        ? '请先选择已就绪的免 Root 方式'
+        : startsAtBoot && bootResult != null
+        ? '上次启动 · $bootResult'
+        : '启动 $bootName 并检查开发工具，空闲时不驻留，不启动助手';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -879,10 +916,24 @@ class _RuntimePanelState extends State<_RuntimePanel>
                 Icons.power_settings_new_rounded,
                 '开机检查环境',
                 'boot',
-                detail: state['boot'] == true && bootResult != null
+                detail: startsAtBoot
+                    ? '关闭后也会取消开机启动'
+                    : state['boot'] == true && bootResult != null
                     ? '上次检查 · $bootResult'
                     : '仅检查免 Root 基础环境，不启动 Agent',
               ),
+              if (state.containsKey('bootStart'))
+                toggle(
+                  Icons.play_circle_outline_rounded,
+                  '开机启动环境',
+                  'bootStart',
+                  target: bootTarget,
+                  available:
+                      startsAtBoot || state['boot'] == true && canStartAtBoot,
+                  detail: state['boot'] == true
+                      ? bootDetail
+                      : '开启开机检查后，可启动指定的免 Root 环境',
+                ),
             ],
             _HubRow(
               Icons.fact_check_outlined,

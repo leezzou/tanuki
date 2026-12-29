@@ -50,7 +50,7 @@ class TerminalBackpressureTest {
             // 与受管 CLI 测试共用相同的生产终端路径。夹具持有宿主互斥锁，独立计数，绝不改启动偏好。
             val leases = LocalAgentLeases(Mutex(), runtime.scope) {}
             val terminals = LocalTerminals(runtime.scope) {
-                leases.open({}, { runtime.launcher.terminal(backend) })
+                leases.open({}, spawn = { runtime.launcher.terminal(backend) })
             }
             val tmp = runtime.paths.guestTmp
             check(tmp.canonicalFile == tmp && Files.isDirectory(tmp.toPath(), NOFOLLOW_LINKS))

@@ -74,6 +74,28 @@ internal class BaseVerification(
         }
     }
 
+    /** 开机复核不能抢占前台维护。授权仍有效且组件未变时才签收，工具损坏会清除旧回执。 */
+    suspend fun verifyForBoot(
+        inspect: suspend () -> Boolean, commit: (Boolean, () -> Unit) -> Boolean,
+    ): Boolean {
+        if (status.value == BaseStatus.CHECKING) return false
+        val before = identity() ?: return false
+        val passed = inspect()
+        currentCoroutineContext().ensureActive()
+        val accepted = commit(passed) {
+            check(mutable.value != BaseStatus.CHECKING && identity() == before) { "组件已变化，请重新检查" }
+            if (!passed) {
+                mutable.value = BaseStatus.FAILED
+                if (!read().isNullOrEmpty()) write("")
+            } else {
+                if (read() != before) write(before)
+                check(read() == before) { "开机启动结果未能保存" }
+                mutable.value = BaseStatus.VERIFIED
+            }
+        }
+        return accepted && passed
+    }
+
     suspend fun verify(
         onChecking: () -> Unit = {}, commit: (() -> Unit) -> Unit = { it() }, inspect: suspend () -> Boolean,
     ) {
