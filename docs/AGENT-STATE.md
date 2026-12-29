@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.67 逐模型详情与输出上限](handoffs/20261229-2004-model-specs.md)。起点为合并 0.1.66 的 642a3b2324c332613c32229c5e3815a2cf913c9d。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 72。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
+当前交接为 [0.1.67 逐模型详情与输出上限](handoffs/20261229-2004-model-specs.md)。起点为合并 0.1.66 的 642a3b2324c332613c32229c5e3815a2cf913c9d。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 74。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 

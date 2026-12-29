@@ -14,6 +14,7 @@ import org.json.JSONObject
  * Cookie 或认证处理器、不跟随重定向。双方消息长度均有上限。
  */
 internal class ProjectEditHttp : Closeable {
+    class Status(val code: Int) : IllegalStateException("测试上游拒绝请求")
     private val local = InetAddress.getByName("127.0.0.1")
     private val listener = ServerSocket(0, 2, local)
     private val host = "127.0.0.1:${listener.localPort}"
@@ -41,7 +42,12 @@ internal class ProjectEditHttp : Closeable {
     private fun DataInputStream.body(request: Boolean): JSONObject {
         val first = line()
         if (request) check(first == "POST $path HTTP/1.1")
-        else check(first.startsWith("HTTP/1.1 200 ") || first.startsWith("HTTP/1.0 200 "))
+        else {
+            check(first.startsWith("HTTP/1.1 ") || first.startsWith("HTTP/1.0 "))
+            val status = first.substring(9,12)
+            check(status.matches(Regex("[1-5][0-9]{2}")) && first.getOrNull(12) == ' ')
+            if (status != "200") throw Status(status.toInt())
+        }
         val fields = mutableMapOf<String, String>()
         var count = 0
         while (++count <= 96) {

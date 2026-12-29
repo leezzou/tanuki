@@ -144,7 +144,7 @@ internal class SpecOwner(row: JSONObject) {
     val provider = row.getString("provider")
     val deepSeek = row.isDeepSeek()
     val name = specStorageKey(id)
-    val identity = specHash("$name|$revision|$provider")
+    val identity = specHash("$name|${row.settingsRevision()}|$provider")
 }
 
 internal data class SpecEntry(

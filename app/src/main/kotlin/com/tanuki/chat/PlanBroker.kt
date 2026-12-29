@@ -287,9 +287,11 @@ internal class PlanBroker(
         data: ByteArray,
         started: () -> Unit,
         output: OutputStream,
+        budget: RebuiltBudget? = null,
     ) =
         withContext(Dispatchers.IO) {
-            if (validDeepSeekId(choice.id)) return@withContext deepSeek.stream(choice,data,started,output)
+            if (validDeepSeekId(choice.id)) return@withContext deepSeek.stream(choice,data,started,output,budget)
+            require(budget == null)
             val checked = planRequest(choice.model, data)
             val session =
                 lock(choice.id).withLock {

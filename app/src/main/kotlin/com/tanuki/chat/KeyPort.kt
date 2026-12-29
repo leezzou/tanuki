@@ -107,13 +107,14 @@ internal object KeyPort {
         var failure = "403L"
         try {
             val fields = header.split(' ')
-            require(fields.size == 5 && fields[0] == "key")
+            require(fields.size in 5..6 && fields[0] == "key")
             val grant = checkNotNull(passes.redeem(fields[1]))
             val protocol = fields[2]
             failure = "422L"
             require(protocol in MagpieCodec.protocols)
             val stream = fields[3].toBooleanStrict()
-            val size = fields[4].toInt()
+            val budget = RebuiltBudget.read(fields, 5)
+            val size = fields.last().toInt()
             require(size in 1..MagpieCodec.MAX)
             val payload = ByteArray(size)
             var offset = 0
@@ -132,6 +133,7 @@ internal object KeyPort {
                     ActiveModelRequests.run(grant.choice) {
                         failure = "403L"
                         val cap = grant.outputCap()
+                        budget?.checkLimit(cap)
                         failure = "422L"
                         val wire = MagpieCodec.prepare(grant.mode, grant.binding.model, protocol, stream, payload, cap)
                         failure = "403L"

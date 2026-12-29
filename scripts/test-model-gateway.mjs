@@ -1894,14 +1894,17 @@ async function keyFixture(t, route, answer) {
       bytes=Buffer.concat([bytes,part]);
       const i=bytes.indexOf(10);
       if(i<0)return;
-      const [verb,ticket,from,stream,length]=bytes.subarray(0,i).toString().split(' ');
+      const fields=bytes.subarray(0,i).toString().split(' ');
+      const length=fields.pop();
+      const [verb,ticket,from,stream,aux]=fields;
+      assert.ok(fields.length===4 || fields.length===5);
       if(bytes.length-i-1<Number(length))return;
       assert.equal(verb,'key');
       assert.equal(bytes.length-i-1,Number(length));
       assert.ok(tickets.delete(ticket));
       const body=JSON.parse(bytes.subarray(i+1));
       assert.equal(body.model,model);
-      requests.push({from,stream,body});
+      requests.push({from,stream,body,...(aux===undefined?{}:{aux})});
       answer(socket,requests.length);
     });
   });
@@ -2186,4 +2189,66 @@ for(const [label,opts,calls,allowed] of [
     assert.doesNotMatch(wire,/tool_calls|weather|other|杭州|晴天|\[DONE\]/);
   }
   assert.equal(f.grants(),1);
+});
+
+test('受保护的 Gemini 转 Chat 只通过宿主请求头校验辅助预算，保留小上限',async t=>{
+  const fixture=await keyFixture(t,{provider:'deepseek',mode:'deepseek'},socket=>socket.end('422C\n'));
+  for(const [config,aux] of [
+    [{maxOutputTokens:4096,thinkingConfig:{thinkingBudget:1024}},'think=1024'],
+    [{max_output_tokens:4096,thinking_config:{thinking_budget:17}},'think=17'],
+    [{maxOutputTokens:4096,thinkingConfig:{thinkingBudget:-1}},undefined],
+    [{maxOutputTokens:4096,thinkingConfig:{thinkingBudget:0}},undefined],
+    [{maxOutputTokens:4096,thinkingConfig:{thinkingBudget:4096}},'think=invalid'],
+    [{maxOutputTokens:4096,thinkingConfig:{thinkingBudget:'2'}},'think=invalid'],
+    [{maxOutputTokens:4096,thinkingConfig:{thinkingBudget:1024,thinking_budget:4}},'think=invalid']
+  ]) {
+    const response=await fixture.send('gemini',{generationConfig:config});
+    assert.equal(response.status,422);
+    const req=fixture.requests.at(-1);
+    assert.equal(req.from,'chat');
+    assert.equal(req.body.max_tokens,4096);
+    assert.equal(req.aux,aux);
+    assert.doesNotMatch(JSON.stringify(req.body),/think=|thinkingBudget|thinking_budget/);
+  }
+  assert.ok(fixture.events.every((item,i)=>item===(i%2===0?'outputCap':422)));
+});
+
+test('深度求索账号重组 Messages 后仍携带原请求的辅助预算，不向上游插入自定义属性',async t=>{
+  const net=(await import('node:net')).default;
+  const address='douya-host-'+randomUUID(),token=randomUUID(),events=[],records=[];
+  const server=net.createServer(socket=>{
+    let received=Buffer.alloc(0);
+    socket.on('data',part=>{
+      received=Buffer.concat([received,part]);
+      const end=received.indexOf(10);
+      if(end<0)return;
+      const fields=received.subarray(0,end).toString().split(' ');
+      const length=Number(fields.pop());
+      if(received.length-end-1<length)return;
+      assert.equal(received.length-end-1,length);
+      assert.deepEqual(fields.slice(0,2),['plan','cli2']);
+      records.push({aux:fields[3],body:JSON.parse(received.subarray(end+1))});
+      socket.end('422C\n');
+    });
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>server.close());
+  const original=net.createConnection;
+  t.mock.method(net,'createConnection',function(options,...rest){
+    if(options?.path==='\0'+address)
+      return original({host:'127.0.0.1',port:server.address().port,signal:options.signal});
+    return original(options,...rest);
+  });
+  const local=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>true,
+    authorize:async()=>({provider:'deepseek-login',address,ticket:randomUUID(),statusOrigin:true}),
+    onModelIncomplete:c=>events.push(c),onDenied:()=>assert.fail()}));
+  const response=await fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},
+    body:JSON.stringify({...sample('messages'),max_tokens:4096,thinking:{type:'enabled',budget_tokens:1024}})});
+  assert.equal(response.status,422);
+  assert.deepEqual(events,['outputCap']);
+  assert.equal(records.length,1);
+  assert.equal(records[0].aux,'think=1024');
+  assert.equal(records[0].body.max_tokens,4096);
+  assert.doesNotMatch(JSON.stringify(records[0].body),/think=|budget_tokens/);
 });

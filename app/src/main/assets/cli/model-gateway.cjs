@@ -402,7 +402,33 @@ const managedGateway = (() => {
   }
 
   // 账号调用只发给本机抽象套接字。参数里没有可替换的 HTTP 上游、凭据或额外请求头。
-  async function planStream(route,body,signal,onStart,wire) {
+  // 受保护请求必须用本轮获准的工具重新组包。原协议独有的思考预算只进入手机本地控制行，
+  // 让宿主按实时模型设置校验。不注入目标请求体，也不把它误当成目标协议的思考等级。
+  function rebuiltBudget(protocol,original,outgoing) {
+    const entries=[];
+    if (protocol==='messages' && original.thinking && Object.hasOwn(original.thinking,'budget_tokens')) {
+      entries.push(original.thinking.budget_tokens);
+    } else if (protocol==='gemini') {
+      for (const gen of [original.generationConfig,original.generation_config]) {
+        if (!gen) continue;
+        for (const cfg of [gen.thinkingConfig,gen.thinking_config]) {
+          if (!cfg) continue;
+          for (const key of ['thinkingBudget','thinking_budget']) if (Object.hasOwn(cfg,key)) entries.push(cfg[key]);
+        }
+      }
+    }
+    if (!entries.length) return;
+    if (entries.length!==1) return 'invalid';
+    const value=entries[0];
+    // Gemini 的自动预算与关闭思考没有固定的最小输出要求。
+    if (protocol==='gemini' && (value===-1 || value===0)) return;
+    const limit=outgoing.max_tokens ?? outgoing.max_output_tokens ?? outgoing.generationConfig?.maxOutputTokens;
+    if (!Number.isSafeInteger(value) || value<1 || value>2147483647 || (limit!=null && value>=limit))
+      return 'invalid';
+    return String(value);
+  }
+
+  async function planStream(route,body,signal,onStart,wire,budget) {
     const {createConnection}=require('node:net');
     const {PassThrough}=require('node:stream');
     const uuid=/^[a-f0-9-]{36}$/;
@@ -421,6 +447,11 @@ const managedGateway = (() => {
       const tag=route.sessionTag;
       ensure(tag===undefined || typeof tag==='string' && /^[a-f0-9]{64}$/.test(tag));
       request=['plan',tag?'dsh2':'dsh',route.host,route.id,route.revision,...(tag?[tag]:[])].join(' ');
+    }
+    if (budget!==undefined) {
+      ensure((wire || origin && route.provider==='deepseek-login') &&
+        typeof budget==='string' && /^(?:invalid|[1-9][0-9]{0,9})$/.test(budget));
+      request+=' think='+budget;
     }
     const payload=Buffer.from(JSON.stringify(body));
     ensure(!signal?.aborted);
@@ -1732,7 +1763,8 @@ const managedGateway = (() => {
           source==='gemini' && normalized?.messages.some(m=>m.role==='tool');
         const raw=!pass && !protectedTurn;
         response=await planStream(route,raw?body:value,controller.signal,start,
-          {from:raw?protocol:source,stream:raw || pass?stream:true});
+          {from:raw?protocol:source,stream:raw || pass?stream:true},
+          !raw && !pass ? rebuiltBudget(protocol,body,value) : undefined);
         // 收到成功状态后即使实际协议与预判不同，后续解析失败也不能被当作可重试网络异常。
         if (response.statusCode===200) checkedStream=true;
         if (response.statusCode===200 && response.source!==source) {
@@ -1742,7 +1774,8 @@ const managedGateway = (() => {
           chatMessages=source==='chat' && protocol==='messages';
         }
       } else if (hosted) {
-        response=await planStream(route,value,controller.signal,start);
+        response=await planStream(route,value,controller.signal,start,undefined,
+          login && route.statusOrigin===true ? rebuiltBudget(protocol,body,value) : undefined);
       } else {
         const target=destination(route,source,model,!pass || stream);
         const headers=headersFor(route,source);

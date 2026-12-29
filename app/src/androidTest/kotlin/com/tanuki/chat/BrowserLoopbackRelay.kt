@@ -149,7 +149,23 @@ internal class BrowserLoopbackRelay(
     fun accountExchange(input: JSONObject, refuseAfterRead: Boolean, outputLimit: Int): JSONObject {
         check(!synthetic && agent in setOf(AgentProgram.CLAUDE,AgentProgram.CODEX))
         check(outputLimit in 1..768)
-        return exchange(input, refuseAfterRead, outputLimit)
+        return try {
+            exchange(input, refuseAfterRead, outputLimit)
+        } catch (error: PlanApiFailure) {
+            throw error
+        } catch (error: Exception) {
+            // 只记录预设步骤、状态码和测试断言行，不回显请求、工具结果或服务端错误文本。
+            val kind = when (error) {
+                is ProjectEditHttp.Status -> "http-" + error.code
+                is java.net.SocketTimeoutException -> "timeout"
+                is java.io.IOException -> "connection"
+                else -> "rule-" + error.stackTrace.firstOrNull {
+                    it.fileName in setOf("BrowserLoopbackRelay.kt", "ProjectEditHttp.kt")
+                }?.lineNumber
+            }
+            stage("account-rejected-$phase-$kind")
+            throw error
+        }
     }
 
     private fun exchange(input: JSONObject, refuseAfterRead: Boolean = false, outputLimit: Int? = null): JSONObject {

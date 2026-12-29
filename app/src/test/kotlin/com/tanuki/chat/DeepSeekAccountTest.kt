@@ -665,4 +665,44 @@ class DeepSeekAccountTest {
         assertTrue(runCatching { send(request()) }.isFailure)
         assertEquals(1,received.size)
     }
+
+    @Test fun 预算冲突不可触发账号推理且不会扩大可用范围() = runBlocking {
+        val id = broker.connect(grant)
+        profiles.changeAccess(id, mapOf("visible" to listOf("CLAUDE")))
+        profiles.assign(AgentProgram.CLAUDE, id, model)
+        val row = profiles.get(id)
+        val route = PlanSelection(id, row.getString("revision"), model, "CLAUDE")
+        val read = profiles.specs.read(row, model, "test")
+        profiles.specs.set(row, model, "test", ChannelAccess.editRevision(row),
+            read.getValue("specRevision") as String, mapOf("outputCap" to 256))
+        val sent = ByteArrayOutputStream()
+        fun parse(value: String) = RebuiltBudget.read("plan cli2 one think=$value 100".split(' '), 4)
+        for (value in listOf("1024", "256", "invalid")) {
+            val error = runCatching { broker.stream(route, body, {}, sent, parse(value)) }.exceptionOrNull()
+            assertTrue(error is MagpieCodec.OutputCapConflict)
+            assertEquals("422C", hostedStatus(error as Exception, verified = true, negotiated = true))
+            assertEquals(0, service.requests)
+        }
+        broker.stream(route, body, {}, sent, parse("255"))
+        assertEquals(1, service.requests)
+        assertEquals("ok", sent.toString("UTF-8"))
+        assertFalse(checkNotNull(service.received).has("think"))
+        profiles.changeAccess(id, mapOf("enabled" to false))
+        assertTrue(runCatching { broker.stream(route, body, {}, sent, parse("1")) }.isFailure)
+        assertEquals(1, service.requests)
+    }
+
+    @Test fun 旧版控制行可用且预算字段不可重复或夹带其他配置() {
+        assertNull(RebuiltBudget.read("key once chat true 20".split(' '), 5))
+        assertNull(RebuiltBudget.read("plan cli2 once 20".split(' '), 4))
+        val present = checkNotNull(RebuiltBudget.read("key once chat true think=5 20".split(' '), 5))
+        present.checkLimit(null)
+        present.checkLimit(6)
+        assertThrows(MagpieCodec.OutputCapConflict::class.java) { present.checkLimit(5) }
+        for (text in listOf("other=1", "think=1 think=2", "think=00", "think=-1", "think=+5", "think=2147483648")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                RebuiltBudget.read("key once chat true $text 20".split(' '), 5)
+            }
+        }
+    }
 }

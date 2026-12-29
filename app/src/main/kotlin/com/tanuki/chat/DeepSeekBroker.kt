@@ -245,7 +245,10 @@ internal class DeepSeekBroker(
         }
     }
 
-    suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) {
+    suspend fun stream(
+        choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream,
+        budget: RebuiltBudget? = null
+    ) {
         var usedToken: String? = null
         try {
             ActiveModelRequests.run(choice) {
@@ -258,6 +261,7 @@ internal class DeepSeekBroker(
                     check(ChannelAccess.allowed(row,choice.agent,choice.model))
                     credential(choice.id) to profiles.specs.outputCap(row, choice.model)
                 }
+                budget?.checkLimit(cap)
                 usedToken = token
                 profiles.streamMeasuredHosted(choice, "messages", started, output) { ready, body ->
                     api.stream(token, checked.withLimit(cap), ready, body)

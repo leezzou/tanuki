@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261229-2004-model-specs.md",
-  "recordSha256": "dc12284b914f5694dc6483882d7853c6a3222d15e1409d66eeccf7642ca3ca29",
-  "sourceFingerprint": "cbde4d2a40eb926e8ee6c7338f039549b9bba60872c0c412e5e1d89e951cb9ec",
-  "evidenceFingerprint": "a46311f9041bcc7f113f98ba38851c93d605ac718e820f991dce5cf748b14659",
-  "fileCount": 1715
+  "recordSha256": "d7e686500981444977963493efe0d23d417f1d91a4d994624461f1f0c11eec9b",
+  "sourceFingerprint": "c2dd35943af169275bf93c0a01cb10e568819d6a99c3c47d1ff8c10a3ecb694d",
+  "evidenceFingerprint": "8afc13cfd54eb9bafe2ec1e1e9f33edf1b829af5c1557e08f9756863f313e58e",
+  "fileCount": 1717
 }

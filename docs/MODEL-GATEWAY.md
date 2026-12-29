@@ -37,6 +37,8 @@ Claude 使用[官方 CLI 的隔离启动参数](https://code.claude.com/docs/en/
 - 适用于本机受管的 DeepSeek 账号和兼容密钥渠道。可在没有安装任何助手前配置。一个渠道的两个模型能各自保存上限，同一个模型在不同渠道也互不影响。
 - 在「每次最多输出」填入正整数，点「保存上限」。下次受管请求开始生效。上限会结合已知目录限制，保留助手原本更低的值。未设置时跟随原请求，点「恢复默认」可撤销。不会延长上下文，也不能保证实际输出字数。
 - 设置和目录信息按渠道身份、连接版本和完整模型 ID 隔离加密。临时目录结果最多保留 10 分钟，保存时核对来源、地址与授权。更换密钥或地址后需要重新确认。已启用的设置若损坏，暂停相关请求，避免静默丢失限制。
+- 同一个 DeepSeek 登录期间，若刷新时目录暂空，旧的请求授权失效。模型重新出现后，保留原设置与本机用量。重新登录或更换凭据时分开记录，需重新确认输出上限。
+- 对需要重组协议的受管请求，Gemini 和 Messages 明确指定的思考预算仅在手机内用于核对上限。预算达到或超过已设置的输出上限时，本次请求在本机结束。不会将本机校验字段发给模型服务。
 - 转译前检查限制冲突，转译后核对目标协议的字段。请求与思考预算等约束冲突时提示调整，不会换渠道、关闭思考、增加预算或重复调用。原生订阅与远程电脑上的独立进程不受手机端限制。
 
 协议字段对照 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Claude Messages](https://platform.claude.com/docs/en/api/messages/create)、[Gemini GenerateContent](https://ai.google.dev/api/generate-content) 和 [DeepSeek Chat](https://api-docs.deepseek.com/api/create-chat-completion)。模型上限只约束一次请求，不代表计费额度。

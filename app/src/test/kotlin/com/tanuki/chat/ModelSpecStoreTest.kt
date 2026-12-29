@@ -338,4 +338,37 @@ class ModelSpecStoreTest {
         profiles.deepSeek(hosted, mapOf(first to "A"), renewed = true)
         assertNull(store.outputCap(profiles.get(hosted), first))
     }
+
+    @Test fun whenTheDirectoryDisappearsKeepTheCapButNeverReviveAnOldGrant() {
+        val profiles = AccountProfiles(vault)
+        val id = "deepseek-" + "b".repeat(32)
+        val catalog = mapOf(first to "A")
+        fun sync(models: Map<String, String>) {
+            profiles.deepSeek(id, models, if (models.isEmpty()) "暂无可用模型" else "")
+            store.refresh(profiles.get(id), ModelSpecCatalog(DEEPSEEK_PROVIDER), complete = true)
+        }
+        sync(catalog)
+        val before = profiles.get(id)
+        val stale = apply(before, 37)
+        repeat(2) {
+            sync(emptyMap())
+            val empty = profiles.get(id)
+            assertFalse(ChannelAccess.available(empty))
+            assertNotEquals(before.getString("revision"), empty.getString("revision"))
+            sync(catalog)
+            val current = profiles.get(id)
+            assertNotEquals(empty.getString("revision"), current.getString("revision"))
+            assertNotEquals(before.getString("revision"), current.getString("revision"))
+            assertEquals(37, store.outputCap(current, first))
+            assertThrows(IllegalStateException::class.java) { apply(current, 80, stale) }
+        }
+        sync(emptyMap())
+        profiles.deepSeek(id, null, signedIn = false)
+        sync(catalog)
+        assertNull(store.outputCap(profiles.get(id), first))
+        apply(profiles.get(id), 19)
+        profiles.deepSeek(id, null, "正在刷新", renewed = true)
+        sync(catalog)
+        assertNull(store.outputCap(profiles.get(id), first))
+    }
 }

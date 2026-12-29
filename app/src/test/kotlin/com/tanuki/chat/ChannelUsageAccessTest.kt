@@ -65,4 +65,25 @@ class ChannelUsageAccessTest {
         files.putString(key,saved)
         assertEquals(1L,profiles.usageSummary(id,rev,edit,7)["requests"])
     }
+
+    @Test fun temporaryEmptyCatalogRetainsUsageButRejectsStaleResults(): Unit = runBlocking {
+        val id = "deepseek-" + "c".repeat(32)
+        val catalog = mapOf("lab/A" to "A")
+        fun report(): Long {
+            val row = profiles.get(id)
+            return profiles.usageSummary(id, row.getString("revision"), ChannelAccess.editRevision(row), 1)["requests"] as Long
+        }
+        profiles.deepSeek(id, catalog)
+        val old = profiles.get(id).getString("revision")
+        profiles.recordUsage(id, old, "lab/A", "CODEX", result)
+        assertEquals(1L, report())
+        profiles.deepSeek(id, emptyMap(), "暂无可用模型")
+        profiles.deepSeek(id, catalog)
+        profiles.recordUsage(id, old, "lab/A", "CODEX", result)
+        assertEquals(1L, report())
+        profiles.recordUsage(id, profiles.get(id).getString("revision"), "lab/A", "CODEX", result)
+        assertEquals(2L, report())
+        profiles.deepSeek(id, catalog, renewed = true)
+        assertEquals(0L, report())
+    }
 }

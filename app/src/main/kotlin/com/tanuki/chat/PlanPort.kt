@@ -172,7 +172,8 @@ internal object PlanPort {
             val remote = peer.get()
             val access =
                 when {
-                    fields.size == 4 && (fields[1] == "cli" || fields[1] == "cli2") -> {
+                    (fields.size == 4 && fields[1] == "cli") ||
+                        (fields.size in 4..5 && fields[1] == "cli2") -> {
                         negotiated = fields[1] == "cli2"
                         checkNotNull(passes.redeem(fields[2])).also { grant = it }.choice
                     }
@@ -225,6 +226,8 @@ internal object PlanPort {
                         )
                     }
             check(allowed())
+            val budget = if (negotiated) RebuiltBudget.read(fields, 4) else null
+            require(budget == null || validDeepSeekId(selection.id))
             verified = true
             // 请求体已收完，之后不能用握手超时误杀等待首字的长推理。
             socket.soTimeout = 0
@@ -232,7 +235,7 @@ internal object PlanPort {
                 ActiveModelRequests.watchPeer(input, {
                     runCatching { socket.shutdownInput() }.onFailure { socket.close() }
                 }) {
-                    service.stream(selection, payload, { status("200") }, socket.outputStream)
+                    service.stream(selection, payload, { status("200") }, socket.outputStream, budget)
                 }
             }
         } catch (failure: Exception) {
