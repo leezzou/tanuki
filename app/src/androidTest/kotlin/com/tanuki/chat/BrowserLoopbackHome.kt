@@ -22,14 +22,19 @@ internal class BrowserLoopbackHome(private val runtime: RuntimeManager) {
 
     suspend fun create(route: ChannelBinding) = runtime.mutation.withLock {
         runtime.backends.changes.commit {
-            check(owned == null && route.agent in setOf(AgentProgram.CLAUDE, AgentProgram.CODEX) && !route.account && !route.hosted)
+            check(owned == null && !route.account && !route.hosted && !route.direct)
             val parent = File(runtime.paths.home,".local/share/douya-cli/profiles")
             check(parent.canonicalFile == parent && (parent.isDirectory || parent.mkdir()))
             val config = route.config()
             val revision = config.getString("profileRevision")
             val model = config.getString("model")
             check(revision == route.revision + "|" + model && !config.has("sessionId") && !config.has("history"))
-            val provider = if (route.agent == AgentProgram.CODEX) "openai" else "anthropic"
+            val provider = when (route.agent) {
+                AgentProgram.CLAUDE -> "anthropic"
+                AgentProgram.GEMINI -> "google"
+                AgentProgram.CODEX, AgentProgram.OPENCODE -> "openai"
+                else -> error("未授权该助手")
+            }
             val input = """["${route.agent.name}","$provider","managed","$revision","$model"]"""
             val hash = MessageDigest.getInstance("SHA-256").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
             val dir = File(parent,hash)

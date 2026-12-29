@@ -46,7 +46,7 @@ class CodexWorkDeviceTest {
         })
     }
 
-    private suspend fun guard() {
+    private suspend fun guard(required: Set<AgentProgram>) {
         check(instrumentation.targetContext.packageName == "com.tanuki.modern.rewrite.workspacecheck")
         check(Build.VERSION.SDK_INT == 34 && Build.SUPPORTED_ABIS.first() == "arm64-v8a")
         check(Build.HARDWARE in setOf("ranchu", "goldfish"))
@@ -63,66 +63,105 @@ class CodexWorkDeviceTest {
         withContext(Dispatchers.Main.immediate) { check(app.browserController == null) }
         val project = runtime.backends.current.workspace.projectsRoot()
         check(project == runtime.paths.workspaces && project.canonicalFile == project)
-        for (name in listOf(".codex", ".agents", ".mcp.json", ".git", "AGENTS.md", "AGENTS.override.md")) {
+        for (name in listOf(".codex", ".agents", ".mcp.json", ".git", "AGENTS.md", "AGENTS.override.md",
+                ".claude", ".claude.json", "CLAUDE.md", "CLAUDE.local.md", ".gemini", ".env", "GEMINI.md",
+                ".opencode", "opencode.json", "opencode.jsonc")) {
             check(Files.notExists(File(project, name).toPath(), NOFOLLOW_LINKS))
         }
-        val root = File(runtime.paths.home, ".local/share/douya-cli/CODEX")
-        check(root.canonicalFile == root)
-        val version = Os.readlink(File(root, "current").absolutePath)
-        check(AgentUpgrade.valid(version))
-        val modules = File(root, "$version/node_modules")
-        val entry = File(modules, ".bin/codex").canonicalFile
-        check(modules == modules.canonicalFile && entry.isFile &&
-            entry == File(modules, "@openai/codex/vendor/aarch64-unknown-linux-musl/bin/codex"))
+        if (AgentProgram.GEMINI in required) {
+            // Gemini 的目录信任清单独立于模型 HOME，不读取或覆盖既有授权。
+            val original = File(runtime.paths.home,".gemini")
+            check(original.canonicalFile == original && Files.notExists(File(original,"trustedFolders.json").toPath(),NOFOLLOW_LINKS))
+        }
+        for (program in required) {
+            val root = File(runtime.paths.home, ".local/share/douya-cli/" + program.name)
+            check(root.canonicalFile == root)
+            val version = Os.readlink(File(root, "current").absolutePath)
+            check(AgentUpgrade.valid(version))
+            val modules = File(root, "$version/node_modules")
+            val bin = File(modules, ".bin")
+            val target = Os.readlink(File(bin, program.argv.single()).absolutePath)
+            val official = when (program) {
+                AgentProgram.CODEX -> listOf("@openai/codex/vendor/aarch64-unknown-linux-musl/bin/codex")
+                AgentProgram.CLAUDE -> listOf("", "-musl").map { "@anthropic-ai/claude-code-linux-arm64$it/claude" }
+                AgentProgram.GEMINI -> listOf("@google/gemini-cli/bundle/gemini.js")
+                AgentProgram.OPENCODE -> listOf("", "-musl").map { "opencode-linux-arm64$it/bin/opencode" }
+                else -> error("未授权该助手")
+            }
+            val entry = File(modules, official.single { target == "../$it" })
+            check(bin == bin.canonicalFile && entry.isFile && entry == entry.canonicalFile)
+        }
     }
 
-    private fun verify(cleanup: String? = null, test: suspend CoroutineScope.() -> Unit): Unit = runBlocking(Dispatchers.IO) {
+    private fun verify(
+        cleanup: String? = null, scenario: String? = null, synthetic: Boolean = false, test: suspend CoroutineScope.() -> Unit
+    ): Unit = runBlocking(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("douyaFixture") == "clean-base")
-        assumeTrue(if (cleanup == null) args.getString("codexWork") == "127.0.0.1:3425"
-            else args.getString("codexCleanup") == cleanup)
+        assumeTrue(when {
+            synthetic -> scenario in setOf("gemini-browser","opencode-browser") &&
+                args.getString("browserContract") == scenario && !args.containsKey("realMore")
+            cleanup != null -> args.getString("codexCleanup") == cleanup
+            scenario != null -> args.getString("realMore") == "127.0.0.1:3425" && args.getString("agentCase") == scenario
+            else -> args.getString("codexWork") == "127.0.0.1:3425"
+        })
+        val required = when (scenario) {
+            "claude-edit" -> setOf(AgentProgram.CLAUDE)
+            "gemini-browser" -> setOf(AgentProgram.GEMINI)
+            "opencode-browser" -> setOf(AgentProgram.OPENCODE)
+            "mcp-scope" -> setOf(codex, AgentProgram.CLAUDE)
+            null -> if (cleanup == null) setOf(codex) else emptySet()
+            else -> error("未授权该场景")
+        }
         try {
             withTimeout(390_000) {
-                guard()
+                guard(required)
                 stage("isolated")
                 test()
-                guard()
+                guard(required)
                 stage("released")
             }
         } catch (error: Throwable) {
             // 异常可能带请求内容或路径，只回报固定阶段和行号。
             val line = error.stackTrace.firstOrNull { frame ->
-                listOf("CodexWork","ProjectEdit","BrowserLoopback").any { frame.fileName?.startsWith(it) == true }
+                listOf("CodexWork","ProjectEdit","BrowserLoopback","ApprovedRead","GeminiWork").any { frame.fileName?.startsWith(it) == true }
             }
-            throw AssertionError("Codex 验收失败 $phase ${line?.fileName}:${line?.lineNumber} ${error.javaClass.simpleName}")
+            throw AssertionError("CLI 验收失败 $phase ${line?.fileName}:${line?.lineNumber} ${error.javaClass.simpleName}")
         } finally {
             memory.clear()
         }
     }
 
-    private suspend fun route(endpoint: String, capability: String, models: List<String>): ChannelBinding =
-        withContext(agentStorageIo) {
-            val id = profiles.save(mapOf(
-                "name" to "临时受限回环", "provider" to "openai", "baseUrl" to endpoint,
-                "apiKey" to capability, "model" to models.first(), "models" to models,
-                "agents" to emptyList<String>(), "visible" to emptyList<String>()
-            ))
-            val row = profiles.get(id)
-            check(ChannelAccess.visible(row).isEmpty())
-            val scope = UUID.randomUUID().toString()
-            profiles.grantModel(CliModelGrant.read(mapOf(
-                "id" to "", "scope" to scope, "program" to codex.name, "profileId" to id,
-                "revision" to row.getString("revision"), "editRevision" to ChannelAccess.editRevision(row),
-                "model" to models.first(), "confirmed" to true, "previousId" to "", "previousEditRevision" to ""
-            ))) { scope }
-            val saved = profiles.get(id)
-            check(ChannelAccess.visible(saved) == listOf(codex.name))
-            check(ChannelAccess.filter(saved,codex.name) == listOf(models.first()))
-            val binding = checkNotNull(profiles.binding(codex))
-            check(binding.id == id && binding.model == models.first() && !binding.account && !binding.direct)
-            check(!binding.config().has("apiKey") && binding.ensureEngine(runtime))
-            binding
-        }
+    private suspend fun route(
+        endpoint: String, capability: String, models: List<String>, program: AgentProgram = codex
+    ): ChannelBinding = withContext(agentStorageIo) {
+        val id = profiles.save(mapOf(
+            "name" to "临时受限回环", "provider" to "openai", "baseUrl" to endpoint,
+            "apiKey" to capability, "model" to models.first(), "models" to models,
+            "agents" to emptyList<String>(), "visible" to emptyList<String>()
+        ))
+        check(ChannelAccess.visible(profiles.get(id)).isEmpty())
+        grant(id, models.first(), program)
+    }
+
+    private suspend fun grant(id: String, model: String, program: AgentProgram): ChannelBinding {
+        val row = profiles.get(id)
+        val before = ChannelAccess.visible(row)
+        check(program.name !in before && !ChannelAccess.allowed(row, program.name, model))
+        val scope = UUID.randomUUID().toString()
+        profiles.grantModel(CliModelGrant.read(mapOf(
+            "id" to "", "scope" to scope, "program" to program.name, "profileId" to id,
+            "revision" to row.getString("revision"), "editRevision" to ChannelAccess.editRevision(row),
+            "model" to model, "confirmed" to true, "previousId" to "", "previousEditRevision" to ""
+        ))) { scope }
+        val saved = profiles.get(id)
+        check(ChannelAccess.visible(saved) == before + program.name)
+        check(ChannelAccess.filter(saved,program.name) == listOf(model))
+        val binding = checkNotNull(profiles.binding(program))
+        check(binding.id == id && binding.model == model && !binding.account && !binding.direct)
+        check(!binding.config().has("apiKey") && binding.ensureEngine(runtime))
+        return binding
+    }
 
     private suspend fun drain() = withTimeout(30_000) {
         while (runtime.hasLiveChild || runtime.localAgentCount != 0) delay(50)
@@ -140,18 +179,39 @@ class CodexWorkDeviceTest {
         }
     }
 
+    private suspend fun pipe(program: AgentProgram, run: suspend (AgentPipe, () -> Unit) -> Unit) {
+        if (program == AgentProgram.GEMINI) runtime.geminiWorkPipe(run)
+        else runtime.openProgram(program,null).use { run(it) { error("该助手不允许目录信任") } }
+    }
+
     private suspend fun talk(
-        route: ChannelBinding, tools: DeviceTools, prompts: List<String>, answers: List<String>, expectedRequests: Int,
+        route: ChannelBinding, tools: DeviceTools?, prompts: List<String>, answers: List<String>, expectedRequests: Int,
+        revoke: (suspend () -> Unit)? = null,
     ): Unit = coroutineScope {
-        runtime.openProgram(codex, null).use { pipe ->
+        pipe(route.agent) { pipe, checkEmpty ->
             val done = CompletableDeferred<Boolean>()
             val text = StringBuilder()
             var turn = 0
             var authorized = 0
             var grants = 0
             var session: String? = null
+            var trustConfirmed = false
+            var revoked = false
+            var denials = 0
+            var revokedAttempts = 0
             lateinit var cli: CliSession
-            cli = CliSession(codex, pipe, false, {
+            cli = CliSession(route.agent, pipe, false, {
+                if (revoked) {
+                    // 必须由正式签发器拒绝。若意外签发，丢弃票据且判本轮验收失败。
+                    check(++revokedAttempts == 1)
+                    try { route.authorize(profiles) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (denied: IllegalStateException) {
+                        denials++
+                        throw denied
+                    }
+                    error("撤权后签发了票据")
+                }
                 check(++grants <= expectedRequests)
                 route.authorize(profiles).also {
                     check(it.getString("ticket").isNotBlank() && !it.has("apiKey") && !it.has("baseUrl"))
@@ -173,13 +233,37 @@ class CodexWorkDeviceTest {
                         check(session != null && text.toString().trim() == answers[turn])
                         text.clear()
                         stage("turn-${++turn}-confirmed")
-                        if (turn == prompts.size) done.complete(true) else cli.prompt(prompts[turn])
+                        when {
+                            turn < prompts.size -> cli.prompt(prompts[turn])
+                            revoke == null -> done.complete(true)
+                            else -> {
+                                revoke()
+                                revoked = true
+                                cli.prompt("Denied-" + UUID.randomUUID())
+                            }
+                        }
                     }
                     "error" -> {
                         val reason = event["reason"] as? String
-                        stage(if (reason in setOf("channel", "modelRequest", "modelIncomplete", "workspaceProc"))
-                            "failed-$reason" else "failed-cli")
-                        done.complete(false)
+                        when {
+                            reason == "workspaceTrust" && route.agent == AgentProgram.GEMINI && !trustConfirmed -> {
+                                check(InstrumentationRegistry.getArguments().getString("trustTestWorkspace") == "true")
+                                check(turn == 0 && text.isEmpty() && grants == 0 && authorized == 0)
+                                checkEmpty()
+                                trustConfirmed = true
+                                stage("trust-confirmed")
+                                cli.prompt(prompts.first(), trustWorkspace = true)
+                            }
+                            reason == "channel" && revoked && denials == 1 && text.isEmpty() -> {
+                                stage("revoked-denied")
+                                done.complete(true)
+                            }
+                            else -> {
+                                stage(if (reason in setOf("channel", "modelRequest", "modelIncomplete", "workspaceProc"))
+                                    "failed-$reason" else "failed-cli")
+                                done.complete(false)
+                            }
+                        }
                     }
                 }
             }
@@ -188,23 +272,28 @@ class CodexWorkDeviceTest {
             }
             try {
                 check(done.await() && authorized == prompts.size && grants == expectedRequests)
+                check(turn == prompts.size && revokedAttempts == denials && denials == if (revoke == null) 0 else 1)
             } finally {
                 withContext(NonCancellable) { cli.close(); reader.cancelAndJoin() }
             }
         }
     }
 
-    @Test fun readResumeProposeAndCheck() = verify {
-        val fixture = ProjectEditFixture(runtime, memory, codex, ::stage, readTwice = true)
+    @Test fun readResumeProposeAndCheck() = verify { projectFlow(codex) }
+
+    @Test fun claudeEditsProject() = verify(scenario = "claude-edit") { projectFlow(AgentProgram.CLAUDE) }
+
+    private suspend fun CoroutineScope.projectFlow(program: AgentProgram) {
+        val fixture = ProjectEditFixture(runtime, memory, program, ::stage, readTwice = true)
         val relay = CodexWorkRelay(::stage, fixture)
         val listener = launch(Dispatchers.IO) { relay.serve() }
         try {
-            val route = route(relay.endpoint, relay.capability, relay.models.take(1))
+            val route = route(relay.endpoint, relay.capability, relay.models, program)
             useHome(route) {
                 talk(route, fixture.setup(this), relay.prompts, relay.answers, 5)
                 drain()
                 relay.verify(5)
-                guard()
+                guard(setOf(program))
                 fixture.review("apply")
                 fixture.verifyAppliedFile()
             }
@@ -217,17 +306,31 @@ class CodexWorkDeviceTest {
         }
     }
 
-    @Test fun readBrowserMarker() = verify {
-        val relay = BrowserLoopbackRelay(::stage, codex)
+    @Test fun readBrowserMarker() = verify { browserFlow(codex) }
+
+    @Test fun geminiReadsPage() = verify(scenario = "gemini-browser") { browserFlow(AgentProgram.GEMINI) }
+
+    @Test fun opencodeReadsPage() = verify(scenario = "opencode-browser") { browserFlow(AgentProgram.OPENCODE) }
+
+    @Test fun geminiContract() = verify(scenario = "gemini-browser", synthetic = true) {
+        browserFlow(AgentProgram.GEMINI, synthetic = true)
+    }
+
+    @Test fun opencodeContract() = verify(scenario = "opencode-browser", synthetic = true) {
+        browserFlow(AgentProgram.OPENCODE, synthetic = true)
+    }
+
+    private suspend fun CoroutineScope.browserFlow(program: AgentProgram, synthetic: Boolean = false) {
+        val relay = BrowserLoopbackRelay(::stage, program, synthetic)
         val page = BrowserLoopbackPage(runtime, relay, ::stage)
         val listener = launch(Dispatchers.IO) { relay.serve() }
         try {
-            val route = route(relay.endpoint, relay.capability, listOf(relay.model))
+            val route = route(relay.endpoint, relay.capability, listOf(relay.model), program)
             useHome(route) {
-                talk(route, page.open(codex), listOf(relay.task), listOf(relay.marker), 3)
+                talk(route, page.open(program), listOf(relay.task), listOf(relay.marker), 3)
                 relay.verify()
                 page.verify()
-                stage("marker-confirmed")
+                stage(if (synthetic) "contract-confirmed" else "marker-confirmed")
             }
         } finally {
             withContext(NonCancellable) {
@@ -244,6 +347,43 @@ class CodexWorkDeviceTest {
     @Test fun verifyBrowserProfile() = verify("verify") {
         withContext(Dispatchers.Main.immediate) { BrowserLoopbackPage.verifyRelease(instrumentation.targetContext) }
         stage("profile-gone")
+    }
+
+    @Test fun approvedCommandAndScopedRevocation() = verify(scenario = "mcp-scope") {
+        val proof = ApprovedReadWork(runtime, memory, ::stage)
+        val relay = CodexWorkRelay(::stage, command = proof)
+        val listener = launch(Dispatchers.IO) { relay.serve() }
+        try {
+            val first = route(relay.endpoint, relay.capability, relay.models)
+            val peer = withContext(agentStorageIo) {
+                grant(first.id, first.model, AgentProgram.CLAUDE).also {
+                    check(it.revision == first.revision && it.id == first.id && profiles.binding(codex) == first)
+                }
+            }
+            useHome(first) {
+                talk(first, proof.setup(this), relay.prompts.take(1), relay.answers.take(1), 2) {
+                    proof.verify()
+                    relay.verify(2)
+                    withContext(agentStorageIo) {
+                        val row = profiles.changeAccess(first.id, mapOf("visible" to listOf(peer.agent.name)),
+                            ChannelAccess.editRevision(profiles.get(first.id)))
+                        check(ChannelAccess.visible(row) == listOf(peer.agent.name))
+                        check(first.issue(row).isNotEmpty() && peer.issue(row).isEmpty())
+                        check(profiles.binding(peer.agent) == peer)
+                    }
+                }
+            }
+            relay.verify(2)
+            stage("scoped-no-requests")
+            useHome(peer) {
+                talk(peer, null, relay.prompts.takeLast(1), relay.answers.takeLast(1), 1)
+            }
+            relay.verify(3)
+            proof.verify()
+            stage("peer-confirmed")
+        } finally {
+            withContext(NonCancellable) { relay.close(); listener.cancelAndJoin(); proof.cleanup() }
+        }
     }
 
     @Test fun switchThenRevoke() = verify {

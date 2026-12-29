@@ -32,6 +32,12 @@ Magpie 只实际使用已授权的本机服务和测试模型，未查看个人�
 | 动效、键盘和主题 | theme/motion.dart 区分按下 90、快速 160、常规 240、收展 280、强调 340、浮层进入 380 和退出 260 毫秒。chat_list_follow 独立处理滚动跟随。源码值不代表实测帧率 | 统一使用现有主题和动效入口。收展保持锚点，键盘变化不重复放大或触发入场。复核减少动态、深色、高字号和小屏，真机帧耗时单列 |
 | 设置及更新 | update/update_launch_check、update_sheet。另看本机 DeepChat 的 src/services/updateWatcher.ts、updateSafety.ts。手动打开先展示当前版本，后台维护更新状态 | 启动不等待网络，控制前台刷新频率，红点来自已核实的版本缓存。继续验证网络抖动、断点续传、剩余量、签名和保留数据升级 |
 
+## 工具回包与客户端对照
+
+在同一台独立 Android 14 测试模拟器上，用 DSH Go 的 Codex 走过检查文件、申请写入、再次读取、展开差异和停止。豆芽把已返回的实际差异放在步骤旁。单份差异点文件名即可核对，多份保留顺序。CLI 修改提议仍按已有工作区权限单独审批。输入区点助手或设备看当前执行位置，点模型名直接看来源。没有把现有进程移动到另一台机器或另一个目录。
+
+对照 [OpenCode 1.19.6 的执行循环](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/session/prompt.ts)、[命令行入口](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/run.ts)及本机该版本官方 CLI。收到同一次请求的普通 JSON 和 SSE 时，旧网关的结果不同。Mac 和 Android 两组对照指向相同的响应格式问题。另对照模拟器中 Gemini CLI 0.74.1 的 transformTextBlock、wrapUntrusted 和 convertToFunctionResponse。它给 MCP 文本标注不可信边界。豆芽仅在受控验收中识别该边界，正式会话原样保留。未复制两个 CLI 的实现或素材。
+
 ## 账号、协议和跨设备
 
 | 比对来源 | 重点代码 | 对豆芽的影响 |

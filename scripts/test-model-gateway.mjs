@@ -2093,3 +2093,64 @@ test('Chat Key 转换到 Codex 时若只读到正文没有完成原因，同轮�
   await retry.text();
   assert.equal(f.grants(),1);
 });
+
+const closedChatCall={id:'one',type:'function',function:{name:'weather',arguments:'{"city":"杭州"}'},
+  extra_content:{vendor:{signature:'source'}}};
+const chatPacket=(message,reason)=>({id:'chatcmpl-fixture',created:51,model:'fixture/second',object:'chat.completion',
+  choices:[{index:0,message:{role:'assistant',...message},finish_reason:reason}],
+  usage:{prompt_tokens:32,completion_tokens:18,total_tokens:50,completion_tokens_details:{reasoning_tokens:4}}});
+
+test('Chat 整包回给流式 CLI 时保留工具身份、推理、签名与实际用量，第二轮正常回复',async t=>{
+  const call=chatPacket({reasoning_content:'先查一下',content:null,tool_calls:[closedChatCall]},'tool_calls');
+  const done=chatPacket({content:'晴天'},'stop');
+  const f=await keyFixture(t,{provider:'custom',mode:'chat'},(socket,n)=>{
+    const bytes=Buffer.from(JSON.stringify(n===1?call:done));
+    const at=bytes.indexOf(Buffer.from(n===1?'杭州':'晴天'))+1;
+    socket.write('+200 chat json\n');
+    socket.write(bytes.subarray(0,at));
+    socket.end(bytes.subarray(at));
+  });
+  const read=async opts=>{
+    const result=await f.send('chat',{stream:true,...opts});
+    assert.match(result.headers.get('content-type'),/^text\/event-stream/);
+    const events=(await result.text()).trim().split('\n\n');
+    assert.equal(events.pop(),'data: [DONE]');
+    return events.map(e=>JSON.parse(e.slice(6)));
+  };
+  const first=await read({});
+  assert.equal(first[0].object,'chat.completion.chunk');
+  assert.equal(first[0].choices[0].delta.role,'assistant');
+  assert.equal(first[0].choices[0].delta.reasoning_content,'先查一下');
+  assert.equal(first[0].choices[0].delta.content,null);
+  assert.deepEqual(first[0].choices[0].delta.tool_calls,[{...closedChatCall,index:0}]);
+  assert.deepEqual(first.map(e=>e.choices[0].finish_reason),[null,'tool_calls']);
+  assert.equal(first[0].usage,undefined);
+  assert.deepEqual(first[1].usage,call.usage);
+  const messages=[...sample('chat').messages,call.choices[0].message,{role:'tool',tool_call_id:'one',content:'晴'}];
+  const second=await read({messages});
+  assert.equal(second[0].choices[0].delta.content,'晴天');
+  assert.equal(second[1].choices[0].finish_reason,'stop');
+  assert.equal(f.grants(),2);
+  assert.deepEqual(f.requests[1].body.messages,messages);
+  assert.deepEqual(f.events,['started',200,'started',200]);
+  const raw=await f.send('chat');
+  assert.match(raw.headers.get('content-type'),/^application\/json/);
+  assert.deepEqual(await raw.json(),done);
+});
+
+for (const [reason,calls,options] of [
+  [null,[closedChatCall]],['length',[closedChatCall]],['stop',[closedChatCall]],['tool_calls',[]],
+  ['tool_calls',[closedChatCall,closedChatCall]],['tool_calls',[closedChatCall],{tool_choice:'none'}],
+  ['tool_calls',[{...closedChatCall,function:{name:'other',arguments:'{}'}}]],
+  ['tool_calls',[{...closedChatCall,function:{name:'weather',arguments:'{'}}]]
+]) test('Chat 整包校验不完整或未获准的工具 '+String(reason)+' '+JSON.stringify(options??calls),async t=>{
+  const packet=chatPacket({content:null,tool_calls:calls},reason);
+  const f=await keyFixture(t,{provider:'custom',mode:'chat'},
+    socket=>socket.end('+200 chat json\n'+JSON.stringify(packet)));
+  const response=await f.send('chat',{stream:true,...options});
+  const wire=await response.text();
+  assert.match(wire,/incomplete_response/);
+  assert.doesNotMatch(wire,/tool_calls|weather|other|杭州|\[DONE\]/);
+  assert.equal(response.headers.get('x-should-retry'),'false');
+  assert.equal(f.grants(),1);
+});

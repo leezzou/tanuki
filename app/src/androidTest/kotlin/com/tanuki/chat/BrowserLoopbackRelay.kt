@@ -15,6 +15,7 @@ import org.json.JSONTokener
  */
 internal class BrowserLoopbackRelay(
     private val stage: (String) -> Unit, private val agent: AgentProgram = AgentProgram.CLAUDE,
+    private val synthetic: Boolean = false,
 ) : Closeable {
     private val http = ProjectEditHttp()
     val endpoint get() = http.url
@@ -37,7 +38,16 @@ internal class BrowserLoopbackRelay(
     private val rejected = AtomicBoolean()
     @Volatile private var phase = "request"
 
-    fun serve() = http.serve(::exchange) {
+    fun serve() = http.serve({ input ->
+        try {
+            exchange(input)
+        } catch (e: Exception) {
+            // 只公开失败位置和固定分类。原始正文、参数、地址和登录状态不写日志。
+            val frame = e.stackTrace.firstOrNull { it.fileName in setOf("ProjectEditFixture.kt", "BrowserLoopbackRelay.kt") }
+            stage("rule-" + frame?.lineNumber)
+            throw e
+        }
+    }) {
         rejected.set(true)
         stage("rejected-$phase")
     }
@@ -107,7 +117,8 @@ internal class BrowserLoopbackRelay(
             val name = it.optJSONObject("function")?.optString("name").orEmpty()
             it.opt("type") == "function" && when (agent) {
                 AgentProgram.CLAUDE -> name == "mcp__douya__" + names[index]
-                AgentProgram.CODEX -> name.endsWith(names[index]) && name.matches(Regex("[a-zA-Z0-9_-]{1,64}"))
+                AgentProgram.CODEX, AgentProgram.GEMINI, AgentProgram.OPENCODE ->
+                    name.endsWith(names[index]) && name.matches(Regex("[a-zA-Z0-9_-]{1,64}"))
                 else -> false
             }
         }.getJSONObject("function")
@@ -121,7 +132,7 @@ internal class BrowserLoopbackRelay(
         val fields = JSONObject().put("action",JSONObject().put("type","string").put("enum",JSONArray().put(action)))
         val required = JSONArray().put("action")
         if (index == 0) {
-            check(offered.getJSONObject("url").opt("type") == "string")
+            check(offered.getJSONObject("url").optString("type").equals("string", ignoreCase = true))
             fields.put("url",JSONObject().put("type","string"))
             required.put("url")
         }
@@ -136,23 +147,56 @@ internal class BrowserLoopbackRelay(
         val step = calls.getAndIncrement()
         phase = "request"
         check(step in 0..2 && input.opt("model") == model && input.opt("stream") == true)
-        advance(step * 4)
         val messages = input.getJSONArray("messages").objects()
+        if (step > 0 && sequence.get() != step * 4) {
+            val value = messages.lastOrNull { it.opt("role") == "tool" }?.optString("content")
+            val reason = when {
+                value == null -> {
+                    val original = messages.any { it.opt("role") == "user" && task in it.optString("content") }
+                    val count = input.optJSONArray("tools")?.length() ?: 0
+                    val calls = messages.count { it.has("tool_calls") }
+                    "absent-$original-$count-$calls"
+                }
+                "permission" in value.lowercase() -> "permission"
+                "denied" in value.lowercase() -> "denied"
+                "schema" in value.lowercase() || "invalid" in value.lowercase() -> "schema"
+                "not found" in value.lowercase() || "unknown tool" in value.lowercase() -> "missing"
+                "timeout" in value.lowercase() -> "timeout"
+                "connect" in value.lowercase() -> "connection"
+                else -> "other"
+            }
+            phase = "order-" + sequence.get() + "-" + reason
+        }
+        advance(step * 4)
         check(messages.any { it.opt("role") == "user" && task in it.optString("content") })
         if (step < 2) check(marker !in input.toString())
         val safe = JSONArray().put(JSONObject().put("role","user").put("content",task))
         val chain = messages.filter { it.opt("role") == "tool" || it.has("tool_calls") }
         check(chain.size == step * 2)
+        val paired = mutableSetOf<String>()
         for (i in 0 until step) {
             phase = "receipt-" + methods[i]
             val prior = chain[i * 2]
             val receipt = chain[i * 2 + 1]
             check(prior.opt("role") == "assistant" && receipt.opt("role") == "tool")
             val tool = toolCall(i,prior)
-            check(tool.opt("id") == ids[i] && receipt.opt("tool_call_id") == ids[i])
+            // Gemini 原生函数回包允许省略 ID。网关按本次请求配对，转发仍用模型最初签发的 ID。
+            val actual = tool.getString("id")
+            check(paired.add(actual) && receipt.opt("tool_call_id") == actual)
+            check(agent == AgentProgram.GEMINI || actual == ids[i])
+            tool.put("id",ids[i])
             val raw = receipt.getString("content")
-            val result = validateResult(i, if (agent == AgentProgram.CODEX)
-                toolReceipt(raw, if (i == 0) "accepted" else "scope") else parse(raw))
+            val wrapper = runCatching { JSONObject(raw) }.getOrNull()
+            phase = when {
+                wrapper == null -> "text"
+                wrapper.has("output") -> "output"
+                wrapper.has("result") -> "result"
+                wrapper.has("content") -> "content"
+                wrapper.has("accepted") || wrapper.has("scope") -> "plain"
+                else -> "other"
+            }
+            val result = validateResult(i, if (agent == AgentProgram.CLAUDE) parse(raw)
+                else toolReceipt(raw, if (i == 0) "accepted" else "scope", gemini = agent == AgentProgram.GEMINI))
             safe.put(JSONObject().put("role","assistant").put("content",JSONObject.NULL)
                 .put("tool_calls",JSONArray().put(tool)))
             safe.put(JSONObject().put("role","tool").put("tool_call_id",ids[i]).put("content",result.toString()))
@@ -163,8 +207,8 @@ internal class BrowserLoopbackRelay(
         if (step < 2) safeRequest.put("tools",JSONArray().put(definition(step,tools)))
         check((marker in safeRequest.toString()) == (step == 2))
         phase = "model"
-        stage("request-" + (step + 1))
-        val result = http.ask(safeRequest)
+        stage((if (synthetic) "fixture-" else "request-") + (step + 1))
+        val result = if (synthetic) fixture(step) else http.ask(safeRequest)
         phase = "reply"
         val choice = result.getJSONArray("choices").objects().single()
         check(!choice.has("delta") && !result.has("error"))
@@ -183,6 +227,24 @@ internal class BrowserLoopbackRelay(
         advance(step * 4 + 1)
         stage("reply-" + (step + 1))
         return result
+    }
+
+    // 契约测试只在模拟器内产生固定的三轮响应。不存在真实请求失败后回退到合成响应的路径。
+    private fun fixture(step: Int): JSONObject {
+        val message = JSONObject().put("role", "assistant")
+        if (step == 2) {
+            message.put("content", marker)
+        } else {
+            val args = JSONObject().put("action", methods[step])
+            if (step == 0) args.put("url", url)
+            val fn = JSONObject().put("name", aliases[step]).put("arguments", args.toString())
+            val tool = JSONObject().put("id", "call_" + UUID.randomUUID()).put("type", "function").put("function", fn)
+            message.put("content", JSONObject.NULL).put("tool_calls", JSONArray().put(tool))
+        }
+        val choice = JSONObject().put("index", 0).put("message", message)
+            .put("finish_reason", if (step == 2) "stop" else "tool_calls")
+        return JSONObject().put("id","test_$step").put("object", "chat.completion")
+            .put("created", 1).put("model", model).put("choices", JSONArray().put(choice))
     }
 
     fun verify() {

@@ -1,7 +1,7 @@
 part of 'main.dart';
 
 /// 同一次回答使用同一棵排版树。渲染器只推进收到的内容，结束时追上余下的文字。
-class _ReplyBody extends StatelessWidget {
+class _ReplyBody extends StatefulWidget {
   const _ReplyBody({
     required this.text,
     required this.chat,
@@ -14,7 +14,9 @@ class _ReplyBody extends StatelessWidget {
   final bool reveal;
 
   @override
-  Widget build(BuildContext context) {
+  State<_ReplyBody> createState() => _ReplyBodyState();
+
+  Widget _document(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final motion = reveal && !MediaQuery.disableAnimationsOf(context);
@@ -34,7 +36,7 @@ class _ReplyBody extends StatelessWidget {
             ? md.GptMarkdownAnimation.fade
             : md.GptMarkdownAnimation.none,
         charactersPerSecond: 120,
-        revealFadeSeconds: .24,
+        revealFadeSeconds: .16,
         // 消息不触发网络图片或 HTML 资源加载，链接交给宿主检查。
         html: false,
         autolinkSchemes: const {'https', 'http'},
@@ -78,13 +80,82 @@ class _ReplyBody extends StatelessWidget {
               chat: chat,
               text: source,
               language: name.trim().split(RegExp(r'\s+')).first,
-              closed: closed || !streaming,
+              closed: closed,
             ),
           );
         },
       ),
     );
   }
+}
+
+// 保留解析器的分段缓存。只合并连续追加的展示快照，首段、纠正、落盘都立即渲染。
+class _ReplyBodyState extends State<_ReplyBody> {
+  static const _interval = Duration(milliseconds: 32);
+  Widget? _document;
+  late _ReplyBody _shown;
+  late Duration _drawnAt;
+  Timer? _trailing;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _document = null;
+  }
+
+  @override
+  void dispose() {
+    _trailing?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = WidgetsBinding.instance.currentFrameTimeStamp;
+    final document = _document;
+    if (document != null &&
+        _shown.chat == widget.chat &&
+        _shown.streaming == widget.streaming &&
+        _shown.reveal == widget.reveal) {
+      if (widget.text == _shown.text) {
+        _trailing?.cancel();
+        _trailing = null;
+        return document;
+      }
+      final remaining = _interval - (now - _drawnAt);
+      if (widget.streaming &&
+          !MediaQuery.disableAnimationsOf(context) &&
+          remaining > Duration.zero &&
+          widget.text.startsWith(_shown.text)) {
+        // 以首帧为准，后续增量不重置截止时间。绘制时再取最新内容。
+        _trailing ??= Timer(remaining, () {
+          _trailing = null;
+          setState(() {});
+        });
+        return document;
+      }
+    }
+    _trailing?.cancel();
+    _trailing = null;
+    _shown = widget;
+    _drawnAt = now;
+    return _document = _ReplyPhase(
+      streaming: widget.streaming,
+      child: widget._document(context),
+    );
+  }
+}
+
+// 解析器会复用原封不动的代码段，尤其是末尾没写结束围栏的段落。
+// 让未闭合的代码卡单独接收完成状态，无需重建或重播整篇回答。
+class _ReplyPhase extends InheritedWidget {
+  const _ReplyPhase({required this.streaming, required super.child});
+
+  final bool streaming;
+
+  @override
+  bool updateShouldNotify(_ReplyPhase oldWidget) =>
+      oldWidget.streaming != streaming;
 }
 
 class _SourceListing extends StatelessWidget {
@@ -194,7 +265,8 @@ class _AnswerSpace extends StatelessWidget {
   }
 }
 
-const _replyEntrance = Duration(milliseconds: 215);
+const _replyEntrance = Duration(milliseconds: 240);
+const _arrivalEase = Cubic(.23, 1, .32, 1);
 const _replyGrowth = Interval(0, .85, curve: Curves.easeOutCubic);
 
 /// 只有到达时就在视口内的行才有入场效果。滚回历史和重复投递不再次播放。
@@ -202,11 +274,13 @@ class _Arrival extends StatefulWidget {
   const _Arrival({
     super.key,
     this.receipts,
+    this.replacesWait = false,
     required this.animate,
     required this.outgoing,
     required this.child,
   });
   final List<_AnswerReceipt>? receipts;
+  final bool replacesWait;
   final bool animate;
   final bool outgoing;
   final Widget child;
@@ -217,16 +291,22 @@ class _Arrival extends StatefulWidget {
 class _ArrivalState extends State<_Arrival>
     with SingleTickerProviderStateMixin {
   AnimationController? entrance;
+  bool firstFrame = true;
+  late final bool replacesWait = widget.replacesWait;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // 低动态也要消耗首次展示机会，切换偏好不能把已读消息收回再展开。
+    final arriving = firstFrame && widget.animate;
+    firstFrame = false;
     if (MediaQuery.disableAnimationsOf(context)) {
       entrance?.value = 1;
-    } else if (entrance == null && widget.animate) {
+    } else if (arriving) {
       entrance = AnimationController(
         vsync: this,
         duration: widget.outgoing
-            ? const Duration(milliseconds: 245)
+            ? const Duration(milliseconds: 280)
             : _replyEntrance,
       )..forward();
     }
@@ -259,14 +339,14 @@ class _ArrivalState extends State<_Arrival>
         animation: animation,
         child: body,
         builder: (context, child) {
-          final t = Curves.easeOutCubic.transform(animation.value);
+          final t = Easing.emphasizedDecelerate.transform(animation.value);
           return Opacity(
             opacity: .88 + .12 * t,
             child: Transform.translate(
-              offset: Offset(0, 6 * (1 - t)),
+              offset: Offset(0, 8 * (1 - t)),
               child: Transform.scale(
-                alignment: Alignment.topRight,
-                scale: .985 + .015 * t,
+                alignment: Alignment.bottomRight,
+                scale: .98 + .02 * t,
                 child: child,
               ),
             ),
@@ -274,30 +354,34 @@ class _ArrivalState extends State<_Arrival>
         },
       );
     }
-    // 助手回复按已展开的高度推移列表，首帧先挂载富文本。
-    return SizeTransition(
+    // 等待提示退场时，将原地的一行高度交给正文，剩余部分再渐进展开。
+    final incoming = SizeTransition(
       alignment: Alignment.topCenter,
       sizeFactor: animation
           .drive(CurveTween(curve: _replyGrowth))
-          .drive(Tween<double>(begin: .024, end: 1)),
+          .drive(Tween<double>(begin: replacesWait ? 0 : .024, end: 1)),
       child: AnimatedBuilder(
         animation: animation,
         child: body,
         builder: (context, child) {
-          final progress = animation.value;
-          final fade = Curves.easeOutCubic.transform(
-            (progress * 1.55).clamp(0.0, 1.0),
-          );
-          final t = Curves.easeOutCubic.transform(progress);
+          final t = _arrivalEase.transform((animation.value * 1.5).clamp(0, 1));
           return Opacity(
-            opacity: fade,
+            opacity: replacesWait ? .82 + .18 * t : t,
             child: Transform.translate(
-              offset: Offset(0, 7 * (1 - t)),
+              offset: Offset(0, 3 * (1 - t)),
               child: child,
             ),
           );
         },
       ),
+    );
+    if (!replacesWait) return incoming;
+    final height = MediaQuery.textScalerOf(context).scale(14) * 1.3;
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: 12 + math.max(24.0, height.ceilToDouble()),
+      ),
+      child: incoming,
     );
   }
 }
@@ -307,6 +391,7 @@ class _ConversationList extends ListView {
   _ConversationList({
     required this.heldOffset,
     required this.onMetrics,
+    required this.onTouch,
     required super.controller,
     required super.findChildIndexCallback,
     required super.padding,
@@ -320,42 +405,64 @@ class _ConversationList extends ListView {
 
   final double? Function() heldOffset;
   final VoidCallback onMetrics;
+  final void Function(int pointer, bool down) onTouch;
 
   // 布局修正不会触发控制器监听。内容变短或视口变大后也要同步回到底部的状态。
   @override
-  Widget build(BuildContext context) =>
-      NotificationListener<ScrollMetricsNotification>(
-        onNotification: (event) {
-          if (event.depth == 0) onMetrics();
-          return false;
-        },
-        child: super.build(context),
-      );
+  Widget build(BuildContext context) => Listener(
+    onPointerDown: (event) => onTouch(event.pointer, true),
+    onPointerUp: (event) => onTouch(event.pointer, false),
+    onPointerCancel: (event) => onTouch(event.pointer, false),
+    child: NotificationListener<ScrollMetricsNotification>(
+      onNotification: (event) {
+        if (event.depth == 0) onMetrics();
+        return false;
+      },
+      child: super.build(context),
+    ),
+  );
 
   @override
-  Widget buildChildLayout(BuildContext context) =>
-      _HistorySliver(delegate: childrenDelegate, heldOffset: heldOffset);
+  Widget buildChildLayout(BuildContext context) => _HistorySliver(
+    delegate: childrenDelegate,
+    heldOffset: heldOffset,
+    inset: padding?.vertical ?? 0,
+  );
 }
 
 class _HistorySliver extends SliverList {
-  const _HistorySliver({required super.delegate, required this.heldOffset});
+  const _HistorySliver({
+    required super.delegate,
+    required this.heldOffset,
+    required this.inset,
+  });
   final double? Function() heldOffset;
+  final double inset;
 
   @override
   _HistoryLayout createRenderObject(BuildContext context) => _HistoryLayout(
     childManager: context as SliverMultiBoxAdaptorElement,
     heldOffset: heldOffset,
+    inset: inset,
   );
 
   @override
   void updateRenderObject(BuildContext context, _HistoryLayout renderObject) {
-    renderObject.heldOffset = heldOffset;
+    renderObject
+      ..heldOffset = heldOffset
+      ..inset = inset;
   }
 }
 
 class _HistoryLayout extends RenderSliverList {
-  _HistoryLayout({required super.childManager, required this.heldOffset});
+  _HistoryLayout({
+    required super.childManager,
+    required this.heldOffset,
+    required this.inset,
+  });
   double? Function() heldOffset;
+  double inset;
+  double _occupied = 0;
   final _edges = <RenderBox, double>{};
   int _count = 0;
   Size? _viewport;
@@ -391,6 +498,13 @@ class _HistoryLayout extends RenderSliverList {
     );
     final offset = _viewport == viewport ? heldOffset() : null;
     _viewport = viewport;
+    // 短会话贴顶。列表本身能长高的部分无需再滚动，只有超过视口的增量需要补偿。
+    final occupied = math.min(
+      viewport.height,
+      geometry!.maxPaintExtent + inset,
+    );
+    final growth = occupied - _occupied;
+    _occupied = occupied;
     final count = childManager.childCount;
     double shift = 0;
     if (offset != null) {
@@ -407,7 +521,7 @@ class _HistoryLayout extends RenderSliverList {
             : row;
         shift = math.max(
           -offset,
-          childScrollOffset(edge)! + edge.size.height - old,
+          childScrollOffset(edge)! + edge.size.height - old - growth,
         );
         break;
       }
@@ -434,14 +548,18 @@ class _ReplyActivity extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.only(top: 8, bottom: 10),
+      padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(
         children: [
           _ActionMark(
-            icon: thinking ? Icons.hub_outlined : Icons.auto_awesome_outlined,
+            icon: sending
+                ? Icons.send_outlined
+                : thinking
+                ? Icons.hub_outlined
+                : Icons.more_horiz_rounded,
             running: true,
           ),
-          const SizedBox(width: 9),
+          const SizedBox(width: 8),
           Text(
             sending
                 ? '正在发送'
@@ -449,6 +567,7 @@ class _ReplyActivity extends StatelessWidget {
                 ? '正在思考'
                 : '等待回复',
             style: theme.textTheme.bodyMedium?.copyWith(
+              height: 1.3,
               color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
@@ -475,23 +594,23 @@ class _ActionMark extends StatelessWidget {
         : running
         ? colors.primary
         : colors.onSurfaceVariant;
-    return Container(
-      width: 24,
-      height: 24,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(8),
-        color: tint.withValues(alpha: .09),
-      ),
-      child: Icon(icon, size: 16, color: tint),
+    return SizedBox.square(
+      dimension: 24,
+      child: Icon(icon, size: 19, color: tint),
     );
   }
 }
 
-/// 过程里展示最近几步。命令仅显示安全的程序名和已知只读参数，完整输出仍由用户点开。
+/// 同组工具共用一行，优先展示仍在执行的动作。只显示已知程序名和安全参数。
 class _LiveSteps extends StatelessWidget {
-  const _LiveSteps({required this.steps});
+  const _LiveSteps({
+    required this.steps,
+    required this.summary,
+    required this.failed,
+  });
   final List<Wire> steps;
+  final String summary;
+  final bool failed;
 
   (IconData, String) _summary(Wire step) {
     final name = (step['name'] as String? ?? '').toLowerCase();
@@ -549,71 +668,71 @@ class _LiveSteps extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final first = math.max(0, steps.length - 3);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisAlignment: MainAxisAlignment.center,
+    final step = steps.lastWhere(
+      (item) => item['status'] == 'RUNNING',
+      orElse: () => steps.last,
+    );
+    final (icon, label) = _summary(step);
+    final running = step['status'] == 'RUNNING';
+    final (mark, status) = switch (step['status']) {
+      'FAILED' => (Icons.error_outline, '失败'),
+      'DENIED' => (Icons.block_rounded, '未授权'),
+      'CANCELLED' => (Icons.stop_circle_outlined, '已中断'),
+      'SUCCESS' || 'DONE' => (Icons.done_rounded, '完成'),
+      'RUNNING' => (Icons.schedule_rounded, '执行中'),
+      _ => (Icons.pending_outlined, '等待结果'),
+    };
+    return Row(
       children: [
-        if (first > 0)
-          Padding(
-            padding: const EdgeInsets.only(left: 2, bottom: 5),
-            child: Text('还有 $first 个步骤', style: theme.textTheme.labelMedium),
-          ),
-        for (int i = first; i < steps.length; i++)
-          Builder(
-            key: ValueKey(i),
-            builder: (context) {
-              final step = steps[i];
-              final (icon, label) = _summary(step);
-              final running = step['status'] == 'RUNNING';
-              final error = step['status'] == 'FAILED';
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 5),
-                child: Row(
-                  children: [
-                    _ActionMark(icon: icon, running: running, failed: error),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: error ? colors.error : colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    if (running && !MediaQuery.disableAnimationsOf(context))
-                      const SizedBox.square(
-                        dimension: 13,
-                        child: CircularProgressIndicator(strokeWidth: 1.5),
-                      )
-                    else
-                      Icon(
-                        running
-                            ? Icons.schedule_rounded
-                            : error
-                            ? Icons.error_outline
-                            : step['status'] == 'DENIED'
-                            ? Icons.block_rounded
-                            : step['status'] == 'CANCELLED'
-                            ? Icons.stop_circle_outlined
-                            : Icons.done_rounded,
-                        size: 16,
-                        color: error ? colors.error : colors.onSurfaceVariant,
-                      ),
-                    const SizedBox(width: 5),
-                    Icon(
-                      Icons.expand_more_rounded,
-                      size: 16,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ],
+        _ActionMark(icon: icon, running: running, failed: !running && failed),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  height: 1.3,
+                  color: colors.onSurfaceVariant,
                 ),
-              );
-            },
+              ),
+              if (steps.length > 1 || failed)
+                Text(
+                  summary,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    height: 1.35,
+                    color: failed ? colors.error : colors.onSurfaceVariant,
+                  ),
+                ),
+            ],
           ),
+        ),
+        const SizedBox(width: 8),
+        SizedBox.square(
+          dimension: 18,
+          child: running && !MediaQuery.disableAnimationsOf(context)
+              ? const RepaintBoundary(
+                  child: Padding(
+                    padding: EdgeInsets.all(2),
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.5,
+                      semanticsLabel: '执行中',
+                    ),
+                  ),
+                )
+              : Icon(
+                  mark,
+                  semanticLabel: status,
+                  size: 16,
+                  color: step['status'] == 'FAILED'
+                      ? colors.error
+                      : colors.onSurfaceVariant,
+                ),
+        ),
       ],
     );
   }

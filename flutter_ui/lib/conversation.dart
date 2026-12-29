@@ -11,6 +11,7 @@ class Conversation extends StatefulWidget {
 class _ConversationState extends State<Conversation> {
   ChatModel get chat => widget.chat;
   final _scroll = ScrollController();
+  final _pointers = <int>{};
   bool _reading = false;
   bool _away = false;
   int _attempt = 0;
@@ -113,7 +114,8 @@ class _ConversationState extends State<Conversation> {
       return;
     }
     final initial = _revision < 0;
-    final shouldAnimate = !initial && !chat.has('loading') && !_reading;
+    final shouldAnimate =
+        !initial && !chat.has('loading') && !_reading && _pointers.isEmpty;
     final previousPrompt = _shownPrompt;
     final submitted = chat.preview;
     if (changed && previousPrompt != null && submitted == null) {
@@ -180,6 +182,13 @@ class _ConversationState extends State<Conversation> {
       maxSeq = math.max(maxSeq, seq);
     }
     _tail = maxSeq;
+    if (_arriving.isNotEmpty || _newStream) {
+      // 同一批里未来得及进入视口的行，日后回看也不应再入场。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _arriving.clear();
+        _newStream = false;
+      });
+    }
     _adopted.removeWhere((_, key) => !_indices.containsKey(key));
     _adoptAnswers(rows);
     _answered.removeWhere((key, _) => !_indices.containsKey(key));
@@ -190,16 +199,31 @@ class _ConversationState extends State<Conversation> {
     _anchoring = DateTime.now().add(const Duration(milliseconds: 360));
   }
 
+  // 开始拖动前手指下的文字也应停在原处。多个触点全部离开后再判定跟随状态。
+  void _touch(int pointer, bool down) {
+    if (down) {
+      _pointers.add(pointer);
+    } else if (_pointers.remove(pointer) &&
+        _pointers.isEmpty &&
+        _scroll.hasClients &&
+        _scroll.offset > 2) {
+      _reading = true;
+      _syncViewport();
+    }
+  }
+
   // 列表内侧的偏移不包含底部留白。收起步骤时按完整滚动距离限制回退量。
   double? _heldOffset() {
     if (!_scroll.hasClients) return null;
-    if (!_reading && !(_anchoring?.isAfter(DateTime.now()) ?? false))
+    if (!_reading &&
+        _pointers.isEmpty &&
+        !(_anchoring?.isAfter(DateTime.now()) ?? false))
       return null;
     return math.max(0, _scroll.offset);
   }
 
   // 只复用最近构建的行，不随输入和流式增量重复排版较早的消息。
-  Widget _historyRow(int index, Wire row) {
+  Widget _historyRow(int index, Wire row, {required bool replacesWait}) {
     final cached = _rendered[index];
     if (cached != null) return cached;
     if (_rendered.length >= 64) _rendered.remove(_rendered.keys.first);
@@ -215,7 +239,8 @@ class _ConversationState extends State<Conversation> {
             _AnswerReceipt(title, answer),
       for (final pending in _answered[key] ?? const []) pending.view,
     ];
-    return _rendered[index] = _Arrival(
+    final item = _Arrival(
+      replacesWait: replacesWait,
       receipts: receipts.isEmpty ? null : receipts,
       key: key,
       animate: animate,
@@ -234,13 +259,17 @@ class _ConversationState extends State<Conversation> {
               seq: row['seq'] as int?,
             ),
     );
+    // 首帧的入场标记只交给当前元素，离屏回收后直接恢复静态行。
+    if (!animate) _rendered[index] = item;
+    return item;
   }
 
-  Widget _liveRow(String stream) {
+  Widget _liveRow(String stream, {required bool replacesWait}) {
     final animate = _newStream;
     _newStream = false;
     return _Arrival(
       key: _live!,
+      replacesWait: replacesWait,
       outgoing: false,
       animate: animate,
       child: _Message(
@@ -289,8 +318,11 @@ class _ConversationState extends State<Conversation> {
     final next = chat.number('attempt');
     if (_attempt != next) {
       _attempt = next;
+      // 宿主补发轮次状态时保留阅读位置。主动发送仍会回到新消息。
+      final sending =
+          chat.has('sending') || chat.preview != null || _shownPrompt != null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _latest();
+        if (mounted && _pointers.isEmpty && (sending || !_reading)) _latest();
       });
     }
   }
@@ -366,6 +398,13 @@ class _ConversationState extends State<Conversation> {
     final stream = chat.text('stream');
     final busy = chat.has('running') || chat.has('sending');
     _indexHistory(rows, stream, busy);
+    final replacesWait =
+        _waiting &&
+        (stream.isNotEmpty
+            ? _newStream
+            : _arriving.contains(anchor) &&
+                  rows.last['user'] != true &&
+                  rows.last['text'] is String);
     final extra = stream.isEmpty ? 0 : 1;
     final starting =
         chat.has('serviceStarting') &&
@@ -757,6 +796,7 @@ class _ConversationState extends State<Conversation> {
             controller: _scroll,
             heldOffset: _heldOffset,
             onMetrics: _syncViewport,
+            onTouch: _touch,
             findChildIndexCallback: (key) => _indices[key],
             padding: EdgeInsets.fromLTRB(16, problem.isEmpty ? 8 : 72, 16, 12),
             itemCount: rows.length + 2 + extra,
@@ -819,8 +859,10 @@ class _ConversationState extends State<Conversation> {
                               },
                             ),
                     ),
-                    // 提示文字立即退场，原高度随回答展开同步收起，避免上一条消息先下坠再上移。
-                    if (_reading || MediaQuery.disableAnimationsOf(context))
+                    // 正文已接手首行高度时，不再为等待提示重复留白。
+                    if (replacesWait ||
+                        _reading ||
+                        MediaQuery.disableAnimationsOf(context))
                       activity
                     else
                       AnimatedSize(
@@ -832,11 +874,14 @@ class _ConversationState extends State<Conversation> {
                   ],
                 );
               }
-              if (extra > 0 && i == 1) return _liveRow(stream);
+              if (extra > 0 && i == 1) {
+                return _liveRow(stream, replacesWait: replacesWait);
+              }
               final historyIndex = i - extra;
               return _historyRow(
                 historyIndex,
                 rows[rows.length - historyIndex],
+                replacesWait: i == 1 && replacesWait,
               );
             },
           ),
@@ -1264,6 +1309,10 @@ class _CodeCardState extends State<_CodeCard> {
     final theme = Theme.of(context);
     final lines = '\n'.allMatches(widget.text).length + 1;
     final long = lines > 10 || widget.text.length > 500;
+    final ready =
+        widget.closed ||
+        context.dependOnInheritedWidgetOfExactType<_ReplyPhase>()?.streaming ==
+            false;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -1298,7 +1347,7 @@ class _CodeCardState extends State<_CodeCard> {
               IconButton(
                 tooltip: '插入草稿',
                 icon: const Icon(Icons.edit_note_rounded, size: 20),
-                onPressed: !widget.closed
+                onPressed: !ready
                     ? null
                     : () {
                         widget.chat.insert(widget.text);
@@ -1308,7 +1357,7 @@ class _CodeCardState extends State<_CodeCard> {
               IconButton(
                 tooltip: '复制代码',
                 icon: const Icon(Icons.copy_rounded, size: 17),
-                onPressed: !widget.closed
+                onPressed: !ready
                     ? null
                     : () async {
                         await Clipboard.setData(
@@ -1335,7 +1384,7 @@ class _CodeCardState extends State<_CodeCard> {
               child: _SourceListing(
                 text: widget.text,
                 language: widget.language,
-                ready: widget.closed,
+                ready: ready,
                 wrap: wrap,
               ),
             ),
@@ -1377,13 +1426,21 @@ class _StepsState extends State<_Steps> {
     final colors = Theme.of(context).colorScheme;
     final steps = widget.steps;
     final busy = steps.any((item) => item['status'] == 'RUNNING');
-    final current = widget.live && !expanded;
+    final current = widget.live && !expanded && steps.isNotEmpty;
     final errors = steps.where((item) => item['status'] == 'FAILED').length;
     final stopped = steps.any((item) => item['status'] == 'CANCELLED');
     final denied = steps.where((item) => item['status'] == 'DENIED').length;
     final reason = !busy && errors == steps.length && steps.isNotEmpty
         ? _sandboxNotice(steps.last)
         : null;
+    final summary =
+        reason ??
+        [
+          '${steps.length} 个步骤',
+          if (busy) '执行中' else if (stopped) '已中断',
+          if (denied > 0) '$denied 项未授权',
+          if (errors > 0) '$errors 项失败',
+        ].join(' · ');
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 160);
@@ -1398,79 +1455,87 @@ class _StepsState extends State<_Steps> {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Material(
-        color: current
-            ? Colors.transparent
-            : colors.surface.withValues(alpha: .68),
+        color: expanded
+            ? colors.surface.withValues(alpha: .68)
+            : Colors.transparent,
         shape: RoundedRectangleBorder(
-          side: current
-              ? BorderSide.none
-              : BorderSide(color: colors.outlineVariant.withValues(alpha: .7)),
+          side: expanded
+              ? BorderSide(color: colors.outlineVariant.withValues(alpha: .7))
+              : BorderSide.none,
           borderRadius: BorderRadius.circular(16),
         ),
-        clipBehavior: Clip.antiAlias,
+        clipBehavior: expanded ? Clip.antiAlias : Clip.none,
         child: resize(
           Padding(
-            padding: EdgeInsets.symmetric(horizontal: current ? 0 : 12),
+            padding: EdgeInsets.symmetric(horizontal: expanded ? 12 : 0),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                InkWell(
-                  onTap: () {
-                    widget.onExpand?.call();
-                    setState(() => expanded = !expanded);
-                  },
-                  borderRadius: BorderRadius.circular(12),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 48),
-                    child: current
-                        ? _LiveSteps(steps: steps)
-                        : Row(
-                            children: [
-                              Icon(
-                                busy
-                                    ? Icons.pending_outlined
-                                    : errors > 0
-                                    ? Icons.error_outline
-                                    : stopped
-                                    ? Icons.stop_circle_outlined
-                                    : denied > 0
-                                    ? Icons.block_rounded
-                                    : Icons.done_all_rounded,
-                                size: 19,
-                                color: errors > 0
-                                    ? colors.error
-                                    : colors.onSurfaceVariant,
+                Semantics(
+                  expanded: expanded,
+                  button: true,
+                  child: InkWell(
+                    onTap: () {
+                      widget.onExpand?.call();
+                      setState(() => expanded = !expanded);
+                    },
+                    borderRadius: BorderRadius.circular(12),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: Row(
+                        children: [
+                          if (current)
+                            Expanded(
+                              child: _LiveSteps(
+                                steps: steps,
+                                summary: summary,
+                                failed: errors > 0,
                               ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  reason ??
-                                      '${steps.length} 个步骤${busy
-                                          ? ' · 执行中'
-                                          : stopped
-                                          ? ' · 已中断'
-                                          : ''}${denied > 0 ? ' · $denied 项未授权' : ''}${errors > 0 ? ' · $errors 项失败' : ''}',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    color: errors > 0
-                                        ? colors.error
-                                        : colors.onSurfaceVariant,
-                                  ),
-                                ),
+                            )
+                          else ...[
+                            _ActionMark(
+                              icon: busy
+                                  ? Icons.pending_outlined
+                                  : errors > 0
+                                  ? Icons.error_outline
+                                  : stopped
+                                  ? Icons.stop_circle_outlined
+                                  : denied > 0
+                                  ? Icons.block_rounded
+                                  : Icons.done_all_rounded,
+                              running: busy,
+                              failed: errors > 0,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                summary,
+                                style: Theme.of(context).textTheme.bodyMedium
+                                    ?.copyWith(
+                                      color: errors > 0
+                                          ? colors.error
+                                          : colors.onSurfaceVariant,
+                                    ),
                               ),
-                              AnimatedRotation(
-                                turns: expanded ? .5 : 0,
-                                duration: motion,
-                                child: Icon(
-                                  Icons.expand_more,
-                                  size: 19,
-                                  color: colors.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
+                            ),
+                          ],
+                          const SizedBox(width: 8),
+                          AnimatedRotation(
+                            turns: expanded ? .5 : 0,
+                            duration: motion,
+                            curve: Curves.easeInOutCubic,
+                            child: Icon(
+                              Icons.expand_more_rounded,
+                              size: 19,
+                              color: colors.onSurfaceVariant,
+                            ),
                           ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
+                if (!expanded) _ToolChanges(steps, widget.onExpand),
                 if (expanded)
                   for (final step in steps)
                     Padding(
@@ -1483,10 +1548,11 @@ class _StepsState extends State<_Steps> {
                               step['name'],
                               switch (step['status']) {
                                 'FAILED' => '失败',
-                                'SUCCESS' => '完成',
+                                'SUCCESS' || 'DONE' => '完成',
                                 'CANCELLED' => '已中断',
                                 'DENIED' => '未授权',
-                                _ => '进行中',
+                                'RUNNING' => '进行中',
+                                _ => '等待结果',
                               },
                               if (step['ms'] != null) '${step['ms']} ms',
                             ].join(' · '),
@@ -1531,8 +1597,8 @@ class _StepsState extends State<_Steps> {
                                 ),
                               ),
                             ),
-                          for (final diff in records(step['diffs']))
-                            _ChangeTile(diff),
+                          for (final diff in _validChanges(step))
+                            _ChangeTile(diff, onExpand: widget.onExpand),
                         ],
                       ),
                     ),
@@ -1545,37 +1611,195 @@ class _StepsState extends State<_Steps> {
   }
 }
 
-class _ChangeTile extends StatelessWidget {
-  const _ChangeTile(this.diff);
-  final Wire diff;
+// 只展示工具实际附带的文本片段。按命令、路径或聊天正文猜测改动会误报。
+Iterable<Wire> _validChanges(Wire step) sync* {
+  for (final diff in records(step['diffs'])) {
+    if (diff['path'] is String &&
+        (diff['path'] as String).trim().isNotEmpty &&
+        diff['new'] is String &&
+        (diff['old'] == null || diff['old'] is String))
+      yield diff;
+  }
+}
+
+class _ToolChanges extends StatelessWidget {
+  const _ToolChanges(this.steps, this.onExpand);
+  final List<Wire> steps;
+  final VoidCallback? onExpand;
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final changes = [
+      for (final step in steps)
+        if (step['status'] == 'SUCCESS' || step['status'] == 'DONE')
+          ..._validChanges(step),
+    ];
+    if (changes.isEmpty) return const SizedBox.shrink();
+    if (changes.length == 1)
+      return _ChangeTile(changes.single, onExpand: onExpand);
+    final files = changes.map((d) => d['path']).toSet().length;
+    return _FileDisclosure(
+      label: '$files 个文件 · ${changes.length} 份差异',
+      onExpand: onExpand,
+      child: Column(
+        children: [
+          for (final diff in changes) _ChangeTile(diff, onExpand: onExpand),
+        ],
+      ),
+    );
+  }
+}
+
+class _FileDisclosure extends StatelessWidget {
+  const _FileDisclosure({
+    required this.label,
+    required this.child,
+    this.onExpand,
+  });
+  final String label;
+  final Widget child;
+  final VoidCallback? onExpand;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final neutral = theme.colorScheme.onSurfaceVariant;
+    const shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(Radius.circular(12)),
+    );
     return ExpansionTile(
-      title: Text(diff['path'], style: const TextStyle(fontSize: 13)),
-      children: [
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 300),
-          child: SingleChildScrollView(
-            child: SelectableText.rich(
-              TextSpan(
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-                children: [
-                  if (diff['old'] != null)
-                    TextSpan(
-                      text: '- ${diff['old'].replaceAll('\n', '\n- ')}\n',
-                      style: TextStyle(color: colors.error),
-                    ),
-                  TextSpan(
-                    text: '+ ${diff['new'].replaceAll('\n', '\n+ ')}',
-                    style: TextStyle(color: colors.primary),
-                  ),
-                ],
-              ),
+      onExpansionChanged: (_) => onExpand?.call(),
+      tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+      expandedAlignment: Alignment.centerLeft,
+      shape: shape,
+      collapsedShape: shape,
+      minTileHeight: 48,
+      expansionAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : const AnimationStyle(
+              duration: Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+            ),
+      title: Row(
+        children: [
+          Icon(Icons.difference_outlined, color: neutral, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodyMedium,
             ),
           ),
+        ],
+      ),
+      children: [child],
+    );
+  }
+}
+
+class _ChangeTile extends StatelessWidget {
+  const _ChangeTile(this.diff, {this.onExpand});
+  final Wire diff;
+  final VoidCallback? onExpand;
+  @override
+  Widget build(BuildContext context) {
+    if (diff['old'] != null && diff['old'] is! String)
+      return const SizedBox.shrink();
+    final path = _reviewPlain(
+      diff['path'] as String,
+    ).replaceAll('\r', '␍').replaceAll('\n', '␊');
+    return _FileDisclosure(
+      label: path,
+      onExpand: onExpand,
+      child: _ToolFileText(path, diff['old'], diff['new']),
+    );
+  }
+}
+
+// 展开后才构造差异。宿主回传的正文可能只有片段，不能冒充完整文件或已写入的回执。
+class _ToolFileText extends StatelessWidget {
+  const _ToolFileText(this.path, this.before, this.after);
+  final String path;
+  final String? before;
+  final String after;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final spans = <TextSpan>[];
+    const limit = 8000;
+    final old = before;
+    final clipped = after.length > limit || (old?.length ?? 0) > limit;
+    String limited(String s) =>
+        s.length <= limit ? s : '${s.substring(0, limit)}…';
+    String plain(String s) => _reviewPlain(s).replaceAll('\r', '␍');
+    void note(String text) => spans.add(
+      TextSpan(
+        text: '$text\n',
+        style: TextStyle(color: colors.onSurfaceVariant),
+      ),
+    );
+    if (path.length > 24) note(path);
+    if (clipped) note('内容已截断');
+    if (old == null) {
+      note('仅有新内容');
+      spans.add(TextSpan(text: plain(limited(after))));
+    } else if (old == after) {
+      note(clipped ? '当前片段相同' : '内容相同');
+    } else {
+      final code = _ReviewCode(limited(old), limited(after));
+      // 相邻同类行共用一段样式，避免为大量短行重复创建元素。
+      String? sign;
+      final section = StringBuffer();
+      void flush() {
+        if (section.isEmpty) return;
+        spans.add(
+          TextSpan(
+            text: plain(section.toString()),
+            style: TextStyle(
+              color: switch (sign) {
+                '+' => colors.primary,
+                '−' => colors.error,
+                _ => colors.onSurfaceVariant,
+              },
+            ),
+          ),
+        );
+        section.clear();
+      }
+
+      for (final line in code.changes) {
+        if (line.sign != sign) flush();
+        sign = line.sign;
+        section.writeln('${line.sign} ${line.text}');
+      }
+      flush();
+      final ending = code.ending(0);
+      if (!clipped && ending != null) note(ending);
+    }
+    return Container(
+      width: double.infinity,
+      constraints: const BoxConstraints(maxHeight: 300),
+      margin: const EdgeInsets.only(bottom: 6),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      padding: const EdgeInsets.all(12),
+      child: SingleChildScrollView(
+        primary: false,
+        child: SelectableText.rich(
+          TextSpan(
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 13,
+              height: 1.5,
+            ),
+            children: spans,
+          ),
+          textDirection: TextDirection.ltr,
         ),
-      ],
+      ),
     );
   }
 }

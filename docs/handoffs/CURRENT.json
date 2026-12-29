@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1756-model-assignment.md",
-  "recordSha256": "6d6020d9107fb2ce0e6247db540a807b0da6b7011b1e9f1fff3faff5120e000a",
-  "sourceFingerprint": "9a10da4c21e1cb9393ebdd101b0de0a6ff9b1316aa9fbf007c7027acd3206700",
-  "evidenceFingerprint": "80b8f1f7b8858e60da2fdbfea2892f180e847038c65f97ea678a9fc17131cd6c",
-  "fileCount": 1668
+  "record": "docs/handoffs/20261229-1823-chat-controls.md",
+  "recordSha256": "3099d644962553a20938c6e966d93f07c13c46250fb86c55b44ccffdbff9515d",
+  "sourceFingerprint": "0519444ed1abc07b561220a5ac1fd5816e890f03d046017141b774547289eaf7",
+  "evidenceFingerprint": "29e7e34227126e449957848d03af05e501cfce1b2db727d8506788ee33bbc63d",
+  "fileCount": 1674
 }
