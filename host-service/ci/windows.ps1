@@ -12,6 +12,8 @@ $account = $null
 $secret = $null
 $created = $null
 $child = $null
+$pty = $env:DOUYA_SUITE -eq 'terminal'
+if ($env:DOUYA_SUITE -and $env:DOUYA_SUITE -notin @('terminal','codex')) { throw 'Unknown suite' }
 $stage = 'bootstrap'
 $status = 1
 try {
@@ -65,9 +67,16 @@ try {
         if ($dir) { New-Item -ItemType Directory -Path (Join-Path $created $dir) | Out-Null }
     }
     $files = @('adapters.cjs', 'sessions.cjs', 'session-store.cjs', 'identity.cjs', 'protocol.cjs',
-        'access.cjs', 'service.cjs', 'host.cjs', 'maintenance.cjs', 'maintenance-ui.cjs', 'ci\platform.cjs', 'test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
-        'test\sessions.test.cjs', 'test\service.test.cjs')
-    if (Test-Path -LiteralPath (Join-Path $source 'files.cjs')) { $files += 'files.cjs' }
+        'native-assistants.cjs', 'opencode-assistant.cjs', 'gemini-assistant.cjs', 'key-store.cjs', 'key-menu.cjs', 'qwen-approval.json',
+        'access.cjs', 'service.cjs', 'ci\platform.cjs', 'files.cjs', 'maintenance.cjs',
+        'terminal.cjs', 'terminal-runtime.cjs', 'host.cjs', 'startup-profile.cjs', 'terminal-ui.cjs', 'terminal-install.cjs', 'maintenance-ui.cjs')
+    if ($pty) {
+        $files += @('ci\pty.cjs',
+            'test\terminal.test.cjs', 'test\terminal-wire.test.cjs', 'test\terminal-install.test.cjs')
+    } else {
+        $files += @('test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
+            'test\sessions.test.cjs', 'test\service.test.cjs')
+    }
     foreach ($file in $files) {
         $src = Get-Item -LiteralPath (Join-Path $source $file)
         if ($src.PSIsContainer -or ($src.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'file' }
@@ -79,6 +88,7 @@ try {
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $node
     $info.ArgumentList.Add((Join-Path $created 'ci\platform.cjs'))
+    if ($pty) { $info.ArgumentList.Add('--pty') }
     $info.WorkingDirectory = $created
     $info.UserName = $account.Name
     $info.Domain = [Environment]::MachineName
@@ -111,7 +121,8 @@ try {
         'session tests', 'host service tests', 'cleanup', 'native turns', 'native permissions',
         'native interrupt', 'native discovery', 'engine resume', 'npm timeout',
         'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout', 'service display name',
-        'Windows identity generation', 'TLS context', 'HTTPS peer verification')
+        'Windows identity generation', 'TLS context', 'HTTPS peer verification',
+        'PTY test installation', 'native PTY', 'PTY HTTPS approval', 'PTY installer tests')
     $code = $child.ExitCode
     if ($code -eq 0) {
         $status = 0
@@ -142,4 +153,8 @@ if ($status -ne 0) {
     Write-Host "Host platform failed at $stage"
     exit 1
 }
-Write-Host 'Codex discovery, native loopback, sessions and host service passed as a standard user.'
+if ($pty) {
+    Write-Host 'Native ConPTY and HTTPS approval passed as a standard user.'
+} else {
+    Write-Host 'Codex discovery, native loopback, sessions and host service passed as a standard user.'
+}

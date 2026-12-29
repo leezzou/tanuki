@@ -1,5 +1,7 @@
 # Agent 上手指南
 
+用户原始目标、功能差距、每批验收和下一步见[长期功能清单](PRODUCT-ROADMAP.md)。
+
 目标：只拿到源码 ZIP、不访问此前聊天或 `.build`，也能定位代码、构建、选择正确的测试入口，并继续维护交接。
 
 当前工作方式见根目录 [AGENTS.md](../AGENTS.md) 开头的说明。先核对[当前状态](AGENT-STATE.md)和[交接机制](HANDOFFS.md)，再查需要的历史验证及发布流程。
@@ -84,7 +86,7 @@ bash scripts/verify-workspace.sh
 "$FLUTTER_ROOT/bin/flutter" test --no-pub
 ```
 
-CI 的 Android 构建作业使用固定 SHA-256 的 [Linux x64 官方 SDK](https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json)，复用上述脚本，随后构建 APK、检查 JVM 和 lint。Linux 作业仍跳过依赖 macOS 的 `buildNativeRuntime`，无法据此验收 Ubuntu 启动和实际通话。不要同时从同一目录手动运行 Flutter 和 Gradle 的聊天模块构建。
+CI 的两个作业通过 [同一安装脚本](../scripts/ci-flutter-sdk.sh) 获取固定 SHA-256 的 [Linux x64 官方 SDK](https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json)，脚本检查作业同时负责主机版 Magpie 合成测试和 Flutter 验证。另一台执行器独立构建 Android 版 Magpie 和 Flutter 资源，编译 APK 并检查 JVM 和 lint。两边验证都须通过。Linux 作业仍跳过依赖 macOS 的 `buildNativeRuntime`，无法据此验收 Ubuntu 启动和实际通话。不要同时从同一目录手动运行 Flutter 和 Gradle 的聊天模块构建。
 
 对应的 Android 构建命令如下。
 

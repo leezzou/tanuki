@@ -391,6 +391,7 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     try {
       if (!slot.adapter) {
         const adapter = await launch({ sessionId, agentId, cwd: auth.cwd, workspaceId: auth.workspaceId,
+          ...(agentId === 'GEMINI' ? { deviceId: auth.deviceId } : {}),
           permissions: auth.permissions, resumeId: resumeId ?? undefined,
           emit: async event => !!slot.adapter && emit(slot, event) });
         if (!live(slot, taskId)) {
@@ -596,6 +597,29 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     }
   }
 
+  // 仅供电脑端本地切换专用授权。失效任务先落盘并通知原设备，不能影响另一款助手。
+  async function resetAgent(agentId) {
+    if (closing) return;
+    try {
+      const targets = [...slots.values()].filter(slot => slot.agentId === agentId);
+      db.write(() => {
+        for (const slot of targets) {
+          const row = db.get(slot.sessionId);
+          if (row && ACTIVE.has(row.state)) interrupt(row);
+        }
+      });
+      const stopping = targets.map(slot => {
+        const pending = retire(slot);
+        wake(slot.sessionId);
+        return pending;
+      });
+      await Promise.all(stopping);
+    } catch {
+      void close().catch(() => {});
+      reject('unavailable');
+    }
+  }
+
   async function revoke(device) {
     if (!uuid(device)) reject('invalid_request');
     const deviceId = device.toLowerCase();
@@ -657,7 +681,7 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     }
   }
 
-  return { dispatch, revoke, close, stats };
+  return { dispatch, revoke, resetAgent, close, stats };
 }
 
 module.exports = { createSessions };

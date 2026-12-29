@@ -151,7 +151,9 @@ class SharedChannelDeviceTest {
         }
     }
 
-    private class Turn(val model: String, val prior: Turn? = null) {
+    private class Turn(
+        val model: String, val prior: Turn? = null, private val mediaType: String = "text/event-stream",
+    ) {
         val question = "Q" + UUID.randomUUID()
         val start = "A" + UUID.randomUUID() + "_"
         val end = UUID.randomUUID().toString() + "。"
@@ -176,7 +178,7 @@ class SharedChannelDeviceTest {
             val first = chunk(JSONObject().put("role", "assistant").put("content", start)).toByteArray()
             val last = (chunk(JSONObject().put("content", end)) + chunk(JSONObject(), true) + "data: [DONE]\n\n").toByteArray()
             val out = socket.getOutputStream()
-            out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n" +
+            out.write(("HTTP/1.1 200 OK\r\nContent-Type: $mediaType\r\nConnection: close\r\n" +
                 "Content-Length: ${first.size + last.size}\r\n\r\n").toByteArray())
             out.write(first)
             out.flush()
@@ -189,7 +191,8 @@ class SharedChannelDeviceTest {
     }
 
     private val a = Turn("deepseek-test-code")
-    private val b = Turn("deepseek-flash")
+    // 同一密钥的第二个模型故意把流标为纯文本。验证 Claude 能收到分段返回的完整答复。
+    private val b = Turn("deepseek-flash", mediaType = "text/plain")
     private val follow = Turn(a.model, a)
     private val c = Turn("deepseek-test-next")
     private val switched = Turn(c.model, a)

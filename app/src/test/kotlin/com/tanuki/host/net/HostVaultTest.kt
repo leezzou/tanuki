@@ -146,6 +146,28 @@ class HostVaultTest {
         assertEquals(replacement.deviceId, open().read().single().deviceId)
     }
 
+    @Test fun verifiedMoveOnlyChangesTheExpectedEndpointAndRejectsStaleMoves() = runBlocking {
+        val vault = open()
+        vault.write(listOf(original, other))
+        val stale = open()
+        stale.read()
+        val destination = DesktopAddress.parse("192.0.2.27:3030")
+        val moved = original.atAddress(destination)
+        failure("conflict") { vault.write(listOf(moved, other)) }
+        vault.replaceAddress(original, destination)
+        val loaded = open().read()
+        assertTrue(loaded.first().sameBinding(moved))
+        assertTrue(loaded.last().sameBinding(other))
+        val saved = file().readBytes()
+        val next = DesktopAddress.parse("192.0.2.27:4040")
+        failure("stale") { vault.replaceAddress(original, next) }
+        failure("stale") { stale.write(listOf(other)) }
+        failure("stale") { open().replaceAddress(credential(agents = listOf("PI")).atAddress(destination), next) }
+        assertArrayEquals(saved, file().readBytes())
+        vault.replaceAddress(loaded.first(), next)
+        assertTrue(open().read().first().sameBinding(original.atAddress(next)))
+    }
+
     @Test fun staleReadersCannotDropAComputerAddedByAnotherInstance() = runBlocking {
         val first = open()
         val second = open()

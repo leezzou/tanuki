@@ -73,6 +73,7 @@ void main() {
           return state;
         }
         if (method == 'hubDeepSeekState') return state;
+        if (method == 'hubTestModel') return {'ok': true, 'message': '测试成功'};
         if (method == 'hubDeepSeekRefresh' && retryDeepSeek != null) {
           return retryDeepSeek(args);
         }
@@ -328,6 +329,90 @@ void main() {
     expect(calls.last.$2['scope'], 'phone');
     expect(calls.last.$2.containsKey('profileId'), false);
   });
+
+  testWidgets('先测试 DeepSeek 再只给 Codex 分配模型，空会话内仅确认后发送一次', (t) async {
+    await mount(t, idle: true);
+    chat.apply({'installed': false});
+    await tap(t, '登录 DeepSeek');
+    rows = [account()];
+    state = {'stage': 'connected', 'profileId': 'fixture-entry'};
+    await t.pump(const Duration(milliseconds: 900));
+    await t.pumpAndSettle();
+    await tap(t, '测试');
+    expect(find.textContaining('可能消耗额度'), findsOneWidget);
+    expect(find.textContaining('不更改助手授权'), findsOneWidget);
+    await tap(t, 'example/model');
+    await tap(t, 'example/another');
+    expect(calls.where((item) => item.$1 == 'hubTestModel'), isEmpty);
+    await tap(t, '发送测试');
+    expect(find.text('测试成功'), findsOneWidget);
+    final args = calls.singleWhere((item) => item.$1 == 'hubTestModel').$2;
+    expect(args['confirmed'], true);
+    expect(args['id'], '');
+    expect(args['agent'], '');
+    expect(args['scope'], 'phone');
+    expect(args['profileId'], 'fixture-entry');
+    expect(args['model'], 'example/another');
+    expect(args['revision'], 'checked-version');
+    await tap(t, '关闭');
+    expect(rows.single['visible'], isEmpty);
+    expect(rows.single['agents'], isEmpty);
+    expect(
+      calls.map((item) => item.$1),
+      everyElement(
+        isIn([
+          'hubProfiles',
+          'hubDeepSeekStart',
+          'hubDeepSeekState',
+          'hubTestModel',
+        ]),
+      ),
+    );
+    // 模拟之后只安装 Codex。账号仍需独立开放、选模和确认助手。
+    chat.apply({
+      'agentReady': true,
+      'agentSetup': [
+        {'program': 'CODEX', 'state': 'INSTALLED'},
+      ],
+    });
+    await t.pumpAndSettle();
+    await tap(t, '本机测试账号');
+    await t.tap(
+      find.descendant(
+        of: find.widgetWithText(ListTile, 'Codex'),
+        matching: find.byType(Switch),
+      ),
+    );
+    await t.pumpAndSettle();
+    await tap(t, '保存');
+    expect(
+      calls.singleWhere((e) => e.$1 == 'hubAccess').$2['access']['visible'],
+      ['CODEX'],
+    );
+    await tap(t, '本机测试账号');
+    await tap(t, 'example/another');
+    expect(calls.where((e) => e.$1 == 'hubBindAgent'), isEmpty);
+    await tap(t, 'Codex');
+    final choice = calls.singleWhere((e) => e.$1 == 'hubBindAgent').$2;
+    expect(choice['program'], 'CODEX');
+    expect(choice['profileId'], args['profileId']);
+    expect(choice['model'], args['model']);
+    expect(calls.where((e) => e.$1 == 'hubTestModel'), hasLength(1));
+    expect(
+      calls.where((e) => {'start', 'loginCodex', 'hubApplyDsh'}.contains(e.$1)),
+      isEmpty,
+    );
+    expect(t.takeException(), isNull);
+  });
+
+  for (final state in ['登录', '取到模型', '启用']) {
+    testWidgets('DeepSeek 未$state时隐藏测试', (t) async {
+      final row = account(active: state != '登录', ready: state != '取到模型');
+      if (state == '启用') row['enabled'] = false;
+      await mount(t, row: row);
+      expect(find.text('测试'), findsNothing);
+    });
+  }
 
   testWidgets('首次登录后未授权任何助手，手动选择 Codex 可见不会绑定或启动', (t) async {
     await mount(t);

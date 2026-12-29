@@ -85,9 +85,6 @@ class TanukiApp : Application() {
     }
     override fun onCreate() {
         super.onCreate()
-        // Must precede EVERY WebView, including DSH. Otherwise capturePicture can have
-        // full document dimensions but blank pixels outside the human window's viewport.
-        android.webkit.WebView.enableSlowWholeDocumentDraw()
         cacheDir.listFiles()?.filter { it.isFile && it.name.startsWith("tanuki-blob-") }?.forEach { it.delete() }
         // 恢复可能递归清理中断组件；后台持独占锁完成，首帧不等待磁盘树遍历。
         runtime = RuntimeManager(this, backgroundRecovery = true, prepareSessionTools = ::publishSessionBrowser)

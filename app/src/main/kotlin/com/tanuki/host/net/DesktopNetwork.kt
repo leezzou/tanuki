@@ -77,8 +77,7 @@ internal class DesktopNetwork(
         if (!scope.isActive) return
         val items = devices.values.map { host ->
             val d = host.device
-            val endpoint = if (':' in d.address) "[${d.address}]:${d.port}" else "${d.address}:${d.port}"
-            PairedDesktop(host.anchor, host.name, d.platform, host.phase, host.problem, d.cwd, endpoint, d.fingerprint,
+            PairedDesktop(host.anchor, host.name, d.platform, host.phase, host.problem, d.cwd, d.endpoint, d.fingerprint,
                 d.agents, host.sessions.count { it.active }, host.sessions.count { it.approval != null }, d.permissions)
         }
         mutableLinks.value = DesktopLinks(!ready, editing, issue, items)
@@ -153,6 +152,15 @@ internal class DesktopNetwork(
     }
 
     fun byAnchor(anchor: String): DesktopHost = checkNotNull(devices.values.singleOrNull { it.anchor == anchor })
+
+    fun relocate(snapshot: PairedDesktop, address: DesktopAddress): Job = edit {
+        val host = devices.values.singleOrNull { it.anchor == snapshot.anchor } ?: throw HostFailure("stale")
+        val device = host.device
+        hostCheck(device.endpoint == snapshot.endpoint && device.fingerprint == snapshot.fingerprint,"stale")
+        host.relocate(address,{ observing && !preferences.paused(device.deviceId) }) {
+            vault.replaceAddress(device, address)
+        }
+    }
 
     fun pause(anchor: String) {
         val host = byAnchor(anchor)

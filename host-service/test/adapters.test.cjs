@@ -199,10 +199,10 @@ test('只探测授权的固定程序，未适配的客户端不可启动', async
     { id: 'CODEX', name: 'Codex', version: '0.180.0', available: true, inheritsExtensions: true },
     { id: 'CLAUDE', name: 'Claude Code · 需电脑 API Key', version: '', available: false, inheritsExtensions: false },
     { id: 'PI', name: 'Pi', version: '', available: false },
-    { id: 'GEMINI', name: 'Gemini CLI', version: '', available: false },
+    { id: 'GEMINI', name: 'Gemini CLI · 需电脑 API Key 和模型', version: '', available: false, inheritsExtensions: false },
   ]);
   await assert.rejects(f.start('CUSTOM'), { code: 'unsupported' });
-  await assert.rejects(f.start('GEMINI'), { code: 'unsupported' });
+  await assert.rejects(f.start('GEMINI'), { code: 'unavailable' });
   await assert.rejects(f.start('DSH'), { code: 'unsupported' });
   await assert.rejects(f.start('CLAUDE'), { code: 'unavailable' });
   await assert.rejects(f.start('CODEX', { permissions: [] }), { code: 'forbidden' });
@@ -954,11 +954,12 @@ if (process.env.DOUYA_TEST_CLAUDE_BIN && process.env.DOUYA_TEST_CLAUDE_LOOPBACK 
     fs.mkdirSync(personal, { mode: 0o700 });
     fs.writeFileSync(path.join(personal, 'settings.json'), preference, { mode: 0o600 });
     const observed = [];
+    process.env.DOUYA_ANTHROPIC_MODEL = 'claude-sonnet-4-6';
     await syntheticClaude(t, (req, res, data) => {
       const h = req.headers;
       if (!/^\/fixed\/v1\/messages(?:\?beta=true)?$/.test(req.url) ||
           h['x-api-key'] !== 'synthetic-claude-service-key' || h.authorization || h.cookie ||
-          h['anthropic-version'] !== '2023-06-01' || !data.stream) return res.writeHead(403).end();
+          h['anthropic-version'] !== '2023-06-01' || data.model !== 'claude-sonnet-4-6' || !data.stream) return res.writeHead(403).end();
       const previous = JSON.stringify(data.messages).includes('answer-1');
       const prompt = JSON.stringify(data.messages).includes('question-' + (observed.length + 1));
       observed.push({ previous, prompt, tools: data.tools?.length || 0 });
@@ -1000,3 +1001,32 @@ if (process.env.DOUYA_TEST_CLAUDE_BIN && process.env.DOUYA_TEST_CLAUDE_LOOPBACK 
     }
   });
 }
+
+test('Claude 指定模型不匹配时不发上游请求，删除授权立即停止新旧请求', async t => {
+  const f = fixture(t);
+  f.install('claude', mockClaudeGateway);
+  let requests = 0, disconnected = false;
+  await syntheticClaude(t, (_, res) => {
+    requests++;
+    res.once('close', () => { disconnected = true; });
+  });
+  const wallet = require('../key-store.cjs').store(process.env, 'CLAUDE');
+  await wallet.edit('claude-sonnet-4-6');
+  const client = await f.start('CLAUDE');
+  await client.send({ taskId: 'mismatch', text: 'mismatch' });
+  await f.event('mismatch', 'error');
+  assert.equal(requests, 0);
+  await wallet.edit('');
+  await assert.rejects(client.send({ taskId: 'old', text: 'old' }), { code: 'unavailable' });
+  const active = await f.start('CLAUDE');
+  await active.send({ taskId: 'hold', text: 'hold' });
+  const deadline = Date.now() + 8000;
+  while (!requests && Date.now() < deadline) await delay(10);
+  assert.equal(requests, 1);
+  await wallet.remove(1);
+  await f.event('hold', 'error');
+  while (!disconnected && Date.now() < deadline) await delay(10);
+  assert(disconnected);
+  await assert.rejects(active.send({ taskId: 'again', text: 'again' }), { code: 'unavailable' });
+  assert.equal(requests, 1);
+});

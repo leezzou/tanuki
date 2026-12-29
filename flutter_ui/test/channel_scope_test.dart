@@ -193,11 +193,31 @@ void main() {
     expect(find.text('迟到的结果'), findsNothing);
   });
 
-  testWidgets('本机账号测试只展示已授权的具体助手和模型，变更主机后不能继续', (tester) async {
+  testWidgets('未装助手也能测试已登录 DeepSeek 的模型，变更主机后不能继续', (tester) async {
     await mount(tester);
     rows = [
       rows.first..addAll({
         'provider': 'deepseek-login',
+        'signedIn': true,
+        'agents': [],
+        'visible': [],
+      }),
+    ];
+    await openTest(tester);
+    await tap(tester, '测试模型');
+    expect(find.textContaining('已有的渠道授权'), findsNothing);
+    expect(find.text('发送测试'), findsOneWidget);
+    chat.apply({'agentScope': 'new'});
+    await tester.pumpAndSettle();
+    expect(find.text('发送测试'), findsNothing);
+    expect(writes.where((w) => w.$1 == 'hubTestModel'), isEmpty);
+  });
+
+  testWidgets('本机账号测试中 ChatGPT 只展示已分配的助手和模型，变更主机后不能继续', (tester) async {
+    await mount(tester);
+    rows = [
+      rows.first..addAll({
+        'provider': 'chatgpt',
         'signedIn': true,
         'agents': ['CODEX'],
       }),

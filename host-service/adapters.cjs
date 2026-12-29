@@ -13,16 +13,21 @@ const { setTimeout: delay } = require('node:timers/promises');
 const programs = new Map([
   ['CODEX', { name: 'Codex', inheritsExtensions: true, command: 'codex', packages: [['@openai/codex', 'bin/codex.js']] }],
   ['CLAUDE', { name: 'Claude Code', inheritsExtensions: false, command: 'claude', packages: [['@anthropic-ai/claude-code', 'cli.js', 'bin/claude.exe']] }],
+  ['GEMINI', { name: 'Gemini CLI', inheritsExtensions: false, command: 'gemini',
+    version: '0.74.1', packages: [['@google/gemini-cli', 'bundle/gemini.js']] }],
   ['PI', { name: 'Pi', command: 'pi', packages: [
     ['@earendil-works/pi-coding-agent', 'dist/cli.js', 'dist/bundle/cli.js'], ['@mariozechner/pi-coding-agent', 'dist/cli.js'],
   ] }],
+  // 原生确认帧和工具注册表会随版本变化。新版本通过真实回环后再加入。
+  ['QWEN', { name: 'Qwen Code', command: 'qwen', inheritsExtensions: true,
+    version: '0.32.0', packages: [['@qwen-code/qwen-code', 'cli-entry.js']] }],
+  ['OPENCODE', { name: 'OpenCode', command: 'opencode', inheritsExtensions: true,
+    version: '2.6.7', packages: [['@opencode/cli', 'bin/opencode.exe']] }],
   // 尚未核实其原生工具与审批边界，不以普通 shell 对话代替。
-  ['GEMINI', { name: 'Gemini CLI' }],
-  ['OPENCODE', { name: 'OpenCode' }],
   ['ANTIGRAVITY', { name: 'Antigravity' }],
-  ['QWEN', { name: 'Qwen Code' }],
   ['GOOSE', { name: 'Goose' }],
 ]);
+const gemini = require('./gemini-assistant.cjs');
 const windows = process.platform === 'win32';
 const MAX_LINE = 2 * 1024 * 1024;
 const safeId = value => typeof value === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(value);
@@ -101,7 +106,7 @@ function metadata(file, cwd, maximum = 256 * 1024) {
   return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
 }
 
-// 新版 Claude npm 的 bin/claude.exe 在所有平台都叫这个名字。未装完整时同名文件
+// 新版 Claude 和 OpenCode 的 npm 原生入口在所有平台都以 .exe 结尾。未装完整时同名文件
 // 只是给用户看的脚本文字，不能用 Node 或系统 shell 执行它来判断是否可用。
 function nativeImage(file) {
   const fd = fs.openSync(file, 'r');
@@ -169,16 +174,18 @@ function packaged(modules, program, cwd, { target, version, managedEnv } = {}) {
       if (pkg.name !== name || typeof bin !== 'string' || (version && pkg.version !== version)) continue;
       const relative = bin.replace(/^\.\//, '');
       if (!entries.includes(relative)) continue;
+      if (program.version && program.version !== pkg.version) continue;
       const entry = path.join(base, relative);
       if (target && path.relative(entry, target)) continue;
       regular(entry, cwd);
       if (relative === 'bin/claude.exe') return executable(entry, cwd);
+      if (relative === 'bin/opencode.exe') return { ...executable(entry, cwd), version: pkg.version };
       if (program.command === 'pi') {
         const mode = pkg.version === undefined ? 'current' : piMode(pkg.version);
         if (!mode || (mode === 'classic' && name !== '@earendil-works/pi-coding-agent')) continue;
         return { file: piRuntime(pkg, cwd, managedEnv), args: [entry], piMode: mode };
       }
-      return { file: process.execPath, args: [entry] };
+      return { file: process.execPath, args: [entry], ...(program.version ? { version: pkg.version } : {}) };
     } catch { /* 跳过缺失、错配或链接到包外的入口。 */ }
   }
 }
@@ -216,6 +223,11 @@ function installed(dir, program, cwd, managedOnly, env) {
       const modules = path.sep + 'node_modules' + path.sep;
       const at = file.lastIndexOf(modules);
       if (at !== -1) return packaged(file.slice(0, at + modules.length), program, cwd, { target: file });
+      if (command === 'opencode') {
+        const bin = executable(file, cwd);
+        if (windows || nativeImage(bin.file)) return { ...bin, version: program.version };
+      }
+      if (program.version) return;
       return executable(file, cwd);
     } catch { /* Windows 同目录可能还有 npm 的正式入口。 */ }
     if (!windows) return;
@@ -240,6 +252,7 @@ function locate(program, cwd, env) {
   }
   const home = windows ? env.USERPROFILE : env.HOME;
   if (home) add(path.join(home, '.local', 'bin'));
+  if (home && program.command === 'opencode') add(path.join(home, '.opencode', 'bin'));
   if (windows && env.LOCALAPPDATA) {
     if (program.command === 'codex') add(path.join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin'));
     add(path.join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'));
@@ -264,9 +277,14 @@ function commandIdentity(bin, cwd) {
 
 // root 仅由电脑服务在进程内传入。已启用的私有副本一旦损坏，禁止换到其他位置或配置。
 function selectBin(id, program, cwd, env, root) {
+  if (id === 'QWEN') require('./native-assistants.cjs').qwenPolicy(cwd, regular);
+  // 不忽略操作者另选的账号库或配置后默默改用默认账号。
+  if (id === 'OPENCODE') requireValue(!['OPENCODE_DB', 'OPENCODE_CONFIG_CONTENT',
+    'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR'].some(key => process.env[key]), 'unavailable');
   if (root === undefined) return locate(program, cwd, env);
   const bin = require('./maintenance.cjs').managedBin(root, id);
   if (bin === null) return locate(program, cwd, env);
+  requireValue(!program.version || bin.version === program.version, 'unavailable');
   if (bin.args.length) {
     requireValue(bin.file === process.execPath && bin.args.length === 1 &&
       bin.args[0].endsWith('.js'), 'unavailable');
@@ -280,6 +298,7 @@ function selectBin(id, program, cwd, env, root) {
 }
 
 function openChild(spec, args) {
+  requireValue(!spec.permit?.signal.aborted, 'unavailable');
   const { bin, cwd, env } = spec;
   let child;
   try {
@@ -312,7 +331,12 @@ function openChild(spec, args) {
   let stopping;
   async function stop() {
     if (exited || !child.pid) return;
-    child.stdin.end();
+    // Qwen 将等待确认时的 EOF 当成拒绝，随后可能继续请求模型。先发原生中断，
+    // 保持输入管道直到进程退出或被回收。撤销配对、关页和异常也经过同一路径。
+    if (spec.agentId === 'QWEN' && child.stdin.writable) {
+      child.stdin.write(JSON.stringify({ type: 'control_request', request_id: randomUUID(),
+        request: { subtype: 'interrupt' } }) + '\n');
+    } else child.stdin.end();
     await Promise.race([exit, delay(180, null, { ref: false })]);
     if (exited) return;
     if (windows && env.SystemRoot) {
@@ -337,48 +361,70 @@ function openChild(spec, args) {
   return { child, exit, closed, stop: () => stopping ??= stop() };
 }
 
+async function readVersion(id, bin, cwd, env, root) {
+  if (id === 'GEMINI') return gemini.version(bin, cwd, root, openChild);
+  if (id === 'CLAUDE') return claudeVersion(bin, cwd, env);
+  const proc = openChild({ bin, cwd, env }, ['--version']);
+  try {
+    let output = '';
+    proc.child.stdin.end();
+    proc.child.stdout.on('error', () => {}).setEncoding('utf8').on('data', chunk => {
+      if (output.length < 512) output += chunk.slice(0, 512 - output.length);
+    });
+    // 新装 Codex 的官方启动器和平台程序首次运行明显慢于再次查询。
+    const timeout = id === 'CODEX' ? 12_000 : 3500;
+    const code = await Promise.race([proc.closed, delay(timeout, null, { ref: false })]);
+    if (code !== 0) return '';
+    // 仅按已验收版本的完整版本行匹配，不接受碰巧具有相同数字前缀的预览版或诊断信息。
+    if (id === 'QWEN' || id === 'OPENCODE')
+      return output.trim() === (id === 'OPENCODE' ? 'opencode v' : '') + bin.version ? bin.version : '';
+    const version = output.match(/\b[vV]?(\d{1,4}\.\d{1,5}\.\d{1,5})\b/)?.[1] || '';
+    if (bin.version && version !== bin.version) return '';
+    if (id === 'PI' && piMode(version) !== (bin.piMode || 'current')) return '';
+    return version;
+  } finally { await proc.stop(); }
+}
+
+// 所有清单请求、重新检测与会话启动共用三个版本探测名额。一个慢程序只占自己的名额。
+// 交接名额时直接唤醒队首，避免同时进来的请求插队。
+const pendingVersions = [];
+let activeVersions = 0;
+async function versionSlot(run) {
+  if (activeVersions < 3) activeVersions++;
+  else await new Promise(resolve => pendingVersions.push(resolve));
+  try { return await run(); }
+  finally {
+    if (pendingVersions.length) pendingVersions.shift()();
+    else activeVersions--;
+  }
+}
+
 async function discover({ cwd, agents }, root) {
   requireValue(Array.isArray(agents));
   const dir = workspace(cwd);
   const env = childEnvironment(dir);
-  const result = [];
-  for (const id of new Set(agents)) {
+  const ids = [...new Set(agents)].filter(id => programs.has(id));
+  // 保留用户给出的顺序。缺少密钥、缺少程序或单个版本查询失败都只影响对应助手。
+  return Promise.all(ids.map(async id => {
     const program = programs.get(id);
-    if (!program) continue;
+    if (id === 'GEMINI' && !gemini.configured()) {
+      return { id, name: 'Gemini CLI · 需电脑 API Key 和模型', available: false, version: '', inheritsExtensions: false };
+    }
     if (id === 'CLAUDE' && !claudeConfigured()) {
-      result.push({ id, name: 'Claude Code · 需电脑 API Key', available: false, version: '', inheritsExtensions: false });
-      continue;
+      return { id, name: 'Claude Code · 需电脑 API Key', available: false, version: '', inheritsExtensions: false };
     }
     let version = '';
     if (program.command) {
-      let proc;
       try {
-        const bin = selectBin(id, program, dir, env, root);
-        if (id === 'CLAUDE') {
-          version = await claudeVersion(bin, dir, env);
-          if (bin.version && bin.version !== version) version = '';
-          result.push({ id, name: program.name, version, available: Boolean(version), inheritsExtensions: false });
-          continue;
-        }
-        proc = openChild({ bin, cwd: dir, env }, ['--version']);
-        let output = '';
-        proc.child.stdin.end();
-        proc.child.stdout.on('error', () => {}).setEncoding('utf8').on('data', chunk => {
-          if (output.length < 512) output += chunk.slice(0, 512 - output.length);
+        version = await versionSlot(() => {
+          const bin = selectBin(id, program, dir, env, root);
+          return readVersion(id, bin, dir, env, root);
         });
-        // 新装 Codex 的官方启动器和平台程序首次运行明显慢于再次查询。
-        const timeout = id === 'CODEX' ? 12_000 : 3500;
-        const code = await Promise.race([proc.closed, delay(timeout, null, { ref: false })]);
-        if (code === 0) version = output.match(/\b[vV]?(\d{1,4}\.\d{1,5}\.\d{1,5})\b/)?.[1] || '';
-        if (bin.version && version !== bin.version) version = '';
-        if (id === 'PI' && piMode(version) !== (bin.piMode || 'current')) version = '';
       } catch { /* 获取不到版本不算可用。 */ }
-      finally { await proc?.stop(); }
     }
-    result.push({ id, name: program.name, version, available: Boolean(version),
-      ...(program.inheritsExtensions ? { inheritsExtensions: true } : {}) });
-  }
-  return result;
+    return { id, name: program.name, version, available: Boolean(version),
+      ...(typeof program.inheritsExtensions === 'boolean' ? { inheritsExtensions: program.inheritsExtensions } : {}) };
+  }));
 }
 
 // 固定分帧上限，按顺序等待落盘，不能把任意诊断行当作助手回复。
@@ -479,34 +525,9 @@ function filePermission(spec, params) {
 }
 
 // 只接收本次电脑端进程专用的配置。启动时即从可继承环境移除，不回退到通用变量或系统登录。
-// 仅导出可用性，真实密钥只用于本进程发送已选地址的 API 请求。
-const claudeSettings = new WeakMap();
+const { store: keyStore, supported: keyAgent } = require('./key-store.cjs');
 function claudeApi() {
-  const env = process.env;
-  if (claudeSettings.has(env)) return claudeSettings.get(env);
-  const key = env.DOUYA_ANTHROPIC_API_KEY;
-  const raw = env.DOUYA_ANTHROPIC_BASE_URL || 'https://api.anthropic.com';
-  delete env.DOUYA_ANTHROPIC_API_KEY;
-  delete env.DOUYA_ANTHROPIC_BASE_URL;
-  claudeSettings.set(env, null);
-  if (!key || !/^[!-~]{1,4096}$/.test(key) || /^(?:sk-ant-(?:oat|ort|sid|admin)|bearer\b)/i.test(key) ||
-      env.NODE_DEBUG || env.NODE_DEBUG_NATIVE || raw.length > 2048 ||
-      !/^https?:\/\/[a-zA-Z0-9.[\]:-]+(?:\/[a-zA-Z0-9._/-]*)?$/.test(raw) ||
-      /\/\.{1,2}(?:\/|$)/.test(raw)) return null;
-  try {
-    const url = new URL(raw);
-    if (!url.hostname || url.username || url.password || url.port === '0') return null;
-    if (url.protocol === 'http:') {
-      if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
-      if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
-    }
-    // 保留用户明确指定的路径前缀；只补全一次 /v1/messages。
-    const base = url.origin + url.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
-    if (base.endsWith('/v1/messages')) return null;
-    const setting = { key, base };
-    claudeSettings.set(env, setting);
-    return setting;
-  } catch { return null; }
+  return keyStore(process.env, 'CLAUDE').current();
 }
 function claudeConfigured() {
   return Boolean(claudeApi());
@@ -514,10 +535,9 @@ function claudeConfigured() {
 
 // 配置和会话只写入电脑服务的私有目录。探测、不同项目、会话和计费来源各自隔离。
 // 旧个人会话没有这个私有目录，不能让 --resume 去检索个人登录或借别人的会话续接。
-function claudeEnvironment(env, cwd, session) {
+function claudeEnvironment(env, cwd, session, api = claudeApi()) {
   try {
-    const api = claudeApi();
-    requireValue(api);
+    requireValue(api && !api.signal.aborted);
     const parent = canonical(windows ? env.LOCALAPPDATA : env.HOME, cwd);
     const root = path.join(parent, windows ? 'DouyaHost' : '.douya-host');
     external(root, cwd);
@@ -536,7 +556,7 @@ function claudeEnvironment(env, cwd, session) {
     }
     const dir = child(storage, 'claude-api');
     const id = session ? require('node:crypto').createHmac('sha256', api.key)
-      .update(JSON.stringify([api.base, cwd, session.workspaceId, session.sessionId])).digest('hex') : 'probe';
+      .update(JSON.stringify([api.base, cwd, session.workspaceId, session.sessionId, ...(api.model ? [api.model] : [])])).digest('hex') : 'probe';
     const home = child(dir, id, Boolean(session?.resumeId));
     const config = child(home, 'config', Boolean(session?.resumeId));
     const tmp = child(home, 'tmp');
@@ -600,9 +620,8 @@ function withoutSecret(secret) {
 
 // 官方 --bare 支持 ANTHROPIC_BASE_URL。CLI 只获得本轮回环票据，不接触真实密钥。
 // 仅允许一次 Messages 请求和必要的计数；禁重定向、代理环境和自动重投，任何异常均关闭。
-async function claudeBridge(turn) {
-  const api = claudeApi();
-  requireValue(api, 'unavailable');
+async function claudeBridge(turn, api) {
+  requireValue(api && !api.signal.aborted, 'unavailable');
   const http = require('node:http');
   const { pipeline } = require('node:stream/promises');
   const controller = new AbortController();
@@ -618,13 +637,13 @@ async function claudeBridge(turn) {
     res.on('error', () => {});
     const h = req.headers;
     const path = /^\/v1\/messages(\/count_tokens)?(?:\?beta=true)?$/.exec(req.url);
-    if (!path || !address || controller.signal.aborted || req.method !== 'POST' || h.host !== address ||
+    if (!path || !address || api.signal.aborted || controller.signal.aborted || req.method !== 'POST' || h.host !== address ||
         h.origin || h.authorization || h['x-api-key'] !== ticket || h['content-encoding'] ||
         !/^application\/json(?:;|$)/i.test(h['content-type'] || '') || sent || (path[1] && counted)) return reject();
     if (path[1]) counted = true;
     else sent = true;
     const local = new AbortController();
-    const signal = AbortSignal.any([controller.signal, local.signal]);
+    const signal = AbortSignal.any([controller.signal, local.signal, api.signal]);
     res.once('close', () => { if (!res.writableFinished) local.abort(); });
     let status = 502;
     try {
@@ -636,6 +655,9 @@ async function claudeBridge(turn) {
         chunks.push(chunk);
       }
       requireValue(size > 0 && !signal.aborted);
+      const body = Buffer.concat(chunks, size);
+      // 指定模型时，只有原生 CLI 实际请求的模型与授权一致，才能发送到计费端。
+      if (api.model) requireValue(JSON.parse(body.toString('utf8')).model === api.model, 'forbidden');
       const headers = { 'content-type': 'application/json', 'content-length': size, 'x-api-key': api.key,
         'anthropic-version': '2023-06-01', 'accept-encoding': 'identity' };
       if (h['anthropic-beta'] && /^[a-zA-Z0-9,_. -]{1,8192}$/.test(h['anthropic-beta'])) {
@@ -647,7 +669,7 @@ async function claudeBridge(turn) {
           rejectUnauthorized: true, signal, timeout: 300_000 }, resolve);
         out.once('error', rejectRequest);
         out.once('timeout', () => out.destroy(fail('unavailable')));
-        out.end(Buffer.concat(chunks, size));
+        out.end(body);
       });
       const type = upstream.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
       if (upstream.statusCode !== 200 || !['application/json', 'text/event-stream'].includes(type) ||
@@ -708,25 +730,30 @@ class Adapter {
     this.native = spec.resumeId;
     this.counter = 0;
     this.closed = false;
+    const helpers = { regular, projectFile, workspaceIdentity, fileIdentity };
+    if (spec.agentId === 'GEMINI') this.driver = gemini.driver(this, helpers);
+    if (spec.agentId === 'QWEN') this.driver = require('./native-assistants.cjs').qwen(this, helpers);
+    if (spec.agentId === 'OPENCODE') this.driver = require('./opencode-assistant.cjs').opencode(this, helpers);
   }
 
   async send({ taskId, text }) {
     requireValue(safeId(taskId) && typeof text === 'string' && text.trim() &&
       Buffer.byteLength(text) <= 65536 && !text.includes('\0'));
-    requireValue(!this.closed, 'unavailable');
+    requireValue(!this.closed && !this.spec.permit?.signal.aborted, 'unavailable');
     requireValue(!this.turn, 'busy');
     requireValue(workspaceIdentity(this.spec.cwd) === this.spec.identity, 'stale');
     const turn = this.turn = {
       taskId, text, patches: new Map(), content: new Map(), bytes: 0, early: [], earlySize: 0,
     };
     try {
+      if (this.driver) { await this.driver.start(turn); return; }
       if (this.spec.agentId === 'CLAUDE') {
-        turn.opening = claudeBridge(turn);
+        turn.opening = claudeBridge(turn, this.spec.permit);
         const bridge = await turn.opening;
         if (this.closed || turn.finishing || this.turn !== turn) return bridge.close();
         turn.bridge = bridge;
         requireValue(workspaceIdentity(this.spec.cwd) === this.spec.identity, 'stale');
-        turn.claude = claudeEnvironment(this.spec.env, this.spec.cwd, this.spec.claude);
+        turn.claude = claudeEnvironment(this.spec.env, this.spec.cwd, this.spec.claude, this.spec.permit);
       }
       if (this.spec.agentId !== 'CODEX') return this.print(turn);
       if (this.proc) return this.startTurn(turn);
@@ -741,9 +768,9 @@ class Adapter {
     }
   }
 
-  start(args) {
+  start(args, isolated) {
     const turn = this.turn;
-    const proc = this.proc = openChild(turn?.bridge ?
+    const proc = this.proc = openChild(isolated ? { ...this.spec, ...isolated } : turn?.bridge ?
       { ...this.spec, env: { ...turn.claude, ...turn.bridge.env } } : this.spec, args);
     this.read(proc).catch(() => this.close());
   }
@@ -755,6 +782,7 @@ class Adapter {
         const turn = this.turn;
         if (!turn || turn.finishing) continue;
         if (this.spec.agentId === 'CODEX') await this.codex(turn, frame);
+        else if (this.driver && !turn.cancelling) await this.driver.frame(turn, frame);
         else if (!turn.cancelling) await this.printEvent(turn, frame);
       }
       if (this.proc !== proc || this.closed) return;
@@ -762,8 +790,12 @@ class Adapter {
       if (this.proc !== proc || this.closed) return;
       const turn = this.turn;
       if (code === 0 && turn?.complete && !turn.failed) {
+        if (this.driver?.commit) {
+          await this.driver.commit(turn);
+          if (this.closed || this.proc !== proc || this.turn !== turn) return;
+        }
         this.proc = undefined;
-        await this.finish(turn, 'complete');
+        await this.finish(turn, turn.interrupted ? 'cancelled' : 'complete');
       } else if (turn) {
         await this.finish(turn, 'error', { code: 'unavailable' });
       } else {
@@ -802,20 +834,34 @@ class Adapter {
     if (turn.cancelling) { type = 'cancelled'; data = {}; }
     if (type !== 'complete') {
       const proc = this.proc;
+      await this.driver?.shutdown?.(turn);
       await proc?.stop();
       if (this.proc === proc) this.proc = undefined;
     }
+    this.driver?.cleanup?.(turn);
     this.turn = undefined;
     if (!this.closed) await this.spec.emit({ taskId: turn.taskId, type, data });
   }
 
-  async close() {
+  close() {
+    return this.closing ??= this.disconnect();
+  }
+
+  async disconnect() {
     this.closed = true;
-    if (this.turn?.opening) await stopBridge(this.turn);
-    clearTimeout(this.turn?.timer);
+    const turn = this.turn;
+    if (turn?.opening) await stopBridge(turn);
+    // 中断流会唤醒读循环并清空 this.proc。先保留句柄，所有关闭者都等同一次回收结束。
+    const proc = this.proc;
+    clearTimeout(turn?.timer);
     this.turn = undefined;
-    await this.proc?.stop();
-    this.proc = undefined;
+    try {
+      if (turn) await this.driver?.shutdown?.(turn);
+    } finally {
+      await proc?.stop();
+      if (this.proc === proc) this.proc = undefined;
+      this.driver?.cleanup?.(turn);
+    }
   }
 
   async cancel(taskId) {
@@ -863,6 +909,7 @@ class Adapter {
     if (typeof text !== 'string' || !text) return;
     const prior = turn.content.get(key) || '';
     if (snapshot && prior) {
+      if (this.driver) requireValue(text.startsWith(prior), 'stale');
       if (!text.startsWith(prior)) return;
       text = text.slice(prior.length);
     }
@@ -1024,6 +1071,7 @@ class Adapter {
     requireValue(request && !turn.finishing && !turn.cancelling && turn.taskId === taskId &&
       request.approvalId === approvalId, 'stale');
     requireValue(decision === 'allow' || decision === 'deny');
+    if (this.driver) return this.driver.answer(turn, request, decision);
     const sameProject = decision === 'allow' && workspaceIdentity(this.spec.cwd) === this.spec.identity;
     if (request.file) {
       const { access, absolute, identity } = request.file;
@@ -1056,6 +1104,7 @@ class Adapter {
     const args = claude ? [
       '--print', '--bare', '--verbose', '--output-format', 'stream-json', '--include-partial-messages',
       '--tools', '', '--permission-mode', 'dontAsk', '--disable-slash-commands', '--setting-sources', '',
+      ...(this.spec.permit.model ? ['--model', this.spec.permit.model] : []),
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       ...(this.native ? ['--resume', this.native] : []),
     ] : [
@@ -1136,24 +1185,35 @@ class Adapter {
   }
 }
 
-async function launch({ agentId, cwd, emit, sessionId, workspaceId, resumeId, permissions = ['chat'] }, root) {
+async function launch({ agentId, cwd, emit, sessionId, workspaceId, deviceId, resumeId, permissions = ['chat'] }, root) {
   const program = programs.get(agentId);
   requireValue(program?.command, 'unsupported');
   requireValue(typeof emit === 'function' && safeId(sessionId) &&
     typeof workspaceId === 'string' && workspaceId.length > 0);
   requireValue(!resumeId || nativeId(resumeId));
   requireValue(Array.isArray(permissions) && permissions.includes('chat'), 'forbidden');
-  if (agentId === 'CLAUDE') requireValue(claudeConfigured(), 'unavailable');
+  // 发现、启动和后续每轮都绑定同一授权。切换过程中不能拾取另一渠道。
+  const permit = keyAgent(agentId) ? keyStore(process.env, agentId).current() : undefined;
+  requireValue(permit !== null, 'unavailable');
   const dir = workspace(cwd);
+  const identity = workspaceIdentity(dir);
   const env = childEnvironment(dir);
   const bin = selectBin(agentId, program, dir, env, root);
-  const adapter = new Adapter({ agentId, cwd: dir, identity: workspaceIdentity(dir),
-    bin, env, emit, resumeId, permissions: new Set(permissions) });
+  // 单独调用 launch 时也要检查实际原生程序版本，不能信任上次发现的缓存或安装目录标签。
+  if (program.version) {
+    const version = await versionSlot(() => readVersion(agentId, bin, dir, env, root));
+    requireValue(version === program.version, 'unavailable');
+    requireValue(workspaceIdentity(dir) === identity && commandIdentity(bin, dir) === bin.identity, 'stale');
+  }
+  requireValue(!permit?.signal.aborted, 'unavailable');
+  const adapter = new Adapter({ agentId, permit, sessionId, workspaceId, cwd: dir, identity,
+    bin, env, emit, resumeId, root, deviceId, permissions: new Set(permissions) });
   if (agentId === 'CLAUDE') {
-    requireValue(await claudeVersion(bin, dir, env), 'unavailable');
+    requireValue(await versionSlot(() => claudeVersion(bin, dir, env)), 'unavailable');
     requireValue(workspaceIdentity(dir) === adapter.spec.identity && commandIdentity(bin, dir) === bin.identity, 'stale');
     adapter.spec.claude = { sessionId, workspaceId, resumeId };
-    claudeEnvironment(env, dir, adapter.spec.claude);
+    requireValue(!permit.signal.aborted, 'unavailable');
+    claudeEnvironment(env, dir, adapter.spec.claude, permit);
   }
   return {
     send: event => adapter.send(event), cancel: taskId => adapter.cancel(taskId),
@@ -1161,4 +1221,4 @@ async function launch({ agentId, cwd, emit, sessionId, workspaceId, resumeId, pe
   };
 }
 
-module.exports = { launch, discover, claudeConfigured };
+module.exports = { launch, discover, claudeConfigured, geminiConfigured: gemini.configured };

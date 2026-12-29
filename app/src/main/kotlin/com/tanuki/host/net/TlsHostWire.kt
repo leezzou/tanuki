@@ -36,9 +36,9 @@ internal class TlsHostWire : HostWire {
 internal suspend fun redeemHostInvitation(target: HostInvitation, call: HostCall): HostCredential =
     HostCredential.fromPair(target, hostExchange(target, call))
 
-// 电脑端首次逐个核实 CLI 版本时，允许 Codex、Claude 和 Pi 共用长轮询的读取预算。
+// 电脑端逐个核验各 CLI 版本。已有多款助手时，清单请求沿用长轮询的读取预算。
 internal fun HostCall.readTimeoutMs(): Int = when (method) {
-    "host.agents", "sessions.list", "session.events" -> 35_000
+    "host.agents", "sessions.list", "session.events", "terminal.read" -> 35_000
     else -> 15_000
 }
 

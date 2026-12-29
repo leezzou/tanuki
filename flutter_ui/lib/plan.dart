@@ -76,8 +76,10 @@ class _AccountControls extends StatefulWidget {
     this.reload,
     this.scope, {
     this.deepSeek = false,
+    this.testModel,
   });
   final bool deepSeek;
+  final Future<void> Function(Wire row)? testModel;
   final ChatModel chat;
   final List<Wire> rows;
   final Wire initial;
@@ -465,6 +467,22 @@ class _AccountControlsState extends State<_AccountControls>
   Widget _account(Wire row, bool disabled) {
     final active = row['signedIn'] == true;
     final count = _channelModels(row).length;
+    final menu = PopupMenuButton<String>(
+      enabled: !disabled,
+      tooltip: '管理 $provider 账号',
+      onSelected: (key) => _menu(key, row),
+      itemBuilder: (_) => [
+        if (active) const PopupMenuItem(value: 'refresh', child: Text('刷新模型')),
+        const PopupMenuItem(value: 'scope', child: Text('可见范围')),
+        const PopupMenuItem(value: 'rename', child: Text('修改名称')),
+        if (!widget.deepSeek)
+          const PopupMenuItem(value: 'login', child: Text('重新登录')),
+        if (widget.deepSeek && !active)
+          const PopupMenuItem(value: 'remove', child: Text('移除账号')),
+        if (active) const PopupMenuItem(value: 'logout', child: Text('退出登录')),
+      ],
+    );
+    final test = widget.testModel;
     return _HubRow(
       Icons.account_circle_outlined,
       row['name'] as String,
@@ -482,22 +500,21 @@ class _AccountControlsState extends State<_AccountControls>
           : _idleModelSelection(chat)
           ? '$count 个模型 · 分配给助手'
           : '$count 个模型 · 切换模型',
-      end: PopupMenuButton<String>(
-        enabled: !disabled,
-        tooltip: '管理 $provider 账号',
-        onSelected: (key) => _menu(key, row),
-        itemBuilder: (_) => [
-          if (active)
-            const PopupMenuItem(value: 'refresh', child: Text('刷新模型')),
-          const PopupMenuItem(value: 'scope', child: Text('可见范围')),
-          const PopupMenuItem(value: 'rename', child: Text('修改名称')),
-          if (!widget.deepSeek)
-            const PopupMenuItem(value: 'login', child: Text('重新登录')),
-          if (widget.deepSeek && !active)
-            const PopupMenuItem(value: 'remove', child: Text('移除账号')),
-          if (active) const PopupMenuItem(value: 'logout', child: Text('退出登录')),
-        ],
-      ),
+      end:
+          test != null &&
+              chat.text('agentScope').isNotEmpty &&
+              _probeTargets(row).isNotEmpty
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed: disabled ? null : () => test(row),
+                  child: const Text('测试'),
+                ),
+                menu,
+              ],
+            )
+          : menu,
     );
   }
 
@@ -568,7 +585,7 @@ class _AccountControlsState extends State<_AccountControls>
                   ? status
                   : !forAccount && problem == null && issue.isNotEmpty
                   ? issue
-                  : '登录后选择可使用此账号的助手',
+                  : '登录后可先测试模型，再选择助手',
               end: pending && (frame['canCancel'] == true || problem != null)
                   ? TextButton(
                       onPressed: working

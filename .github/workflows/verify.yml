@@ -32,7 +32,10 @@ jobs:
   host-scripts:
     name: Host scripts and handoff checks
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+      DART_SUPPRESS_ANALYTICS: 'true'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,6 +123,19 @@ jobs:
             echo "无法确定基线提交；改为校验最新交接记录结构（PR 模式）。"
             python3 scripts/check-handoff.py --pr
           fi
+      # 手机端有独立的交叉编译和界面构建。把本机协议与界面测试移到短作业，两个作业并行。
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Test Magpie protocol gateway
+        run: |
+          python3 -B runtime/magpie/build.py --host .build/mobile-core
+          python3 -B scripts/test-magpie-core.py .build/mobile-core/gateway-test
+      - name: Install Flutter 3.50.4 and Dart 3.14.4
+        run: bash scripts/ci-flutter-sdk.sh
+      - name: Verify Flutter SDK, dependencies, formatting, analysis and tests
+        run: bash scripts/verify-flutter.sh
 
   android-build:
     name: Android build, JVM tests and lint
@@ -140,19 +156,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Flutter 3.50.4 and Dart 3.14.4
-        # 固定官方 Linux x64 归档，先校验再解包。整个作业只使用该 SDK。
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
-            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.4-stable.tar.xz \
-            -o flutter.tar.xz
-          echo '42e2c5ae1fb14b1653570b17d5f7b30d11cc3fb412d03e695ef8150bb8abf468  flutter.tar.xz' | sha256sum -c -
-          tar -xJf flutter.tar.xz
-          rm flutter.tar.xz
-          echo "FLUTTER_ROOT=$RUNNER_TEMP/flutter" >> "$GITHUB_ENV"
-      - name: Verify Flutter SDK, dependencies, formatting, analysis and tests
-        run: bash scripts/verify-flutter.sh
+        run: bash scripts/ci-flutter-sdk.sh
       - name: Cache Android SDK
         uses: actions/cache@v4
         with:
@@ -164,10 +168,6 @@ jobs:
         with:
           go-version: '1.27.5'
           cache: false
-      - name: Test Magpie protocol gateway
-        run: |
-          python3 -B runtime/magpie/build.py --host .build/mobile-core
-          python3 -B scripts/test-magpie-core.py .build/mobile-core/gateway-test
       - name: Install Android SDK platform 36 and build-tools 35
         run: |
           set -eu

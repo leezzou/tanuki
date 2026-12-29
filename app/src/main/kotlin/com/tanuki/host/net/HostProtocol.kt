@@ -37,7 +37,8 @@ internal object HostProtocol {
     fun request(target: HostEndpoint, call: HostCall): Outbound {
         valid(hostFieldPattern.matches(call.id) && call.seq in 0..MAX_SEQ &&
             listOf(call.agentId, call.sessionId, call.taskId).all { it.isEmpty() || hostFieldPattern.matches(it) })
-        valid(call.params.length() <= 5 && call.method.length in 1..64)
+        val fieldLimit = if (call.method == "terminal.resize") 6 else 5
+        valid(call.params.length() <= fieldLimit && call.method.length in 1..64)
         val params = JSONObject()
         // 复制后才核对字段和编码，避免上层同时改写可变的 JSONObject 改变已验证的请求。
         for (key in call.params.keys()) {
@@ -67,6 +68,10 @@ internal object HostProtocol {
             return
         }
         val device = target as HostCredential
+        if (method.startsWith("terminal.")) {
+            valid(noTarget)
+            return PtyProtocol.validate(device,method,p,call.ptyPermit)
+        }
         if (call.agentId.isNotEmpty()) hostCheck(call.agentId in device.agents, "forbidden")
         val hasSession = call.agentId.isNotEmpty() && call.sessionId.isNotEmpty()
         val hasTask = hasSession && call.taskId.isNotEmpty()
@@ -154,6 +159,11 @@ internal object HostProtocol {
         }
         hostCheck(!result.has("secret") && !result.has("invite"))
         val device = target as HostCredential
+        if (call.method.startsWith("terminal.")) {
+            hostCheck(seq == 0L)
+            PtyProtocol.decode(call,result)
+            return result
+        }
         when (call.method) {
             "session.events" -> verifyEvents(device, call, seq, result)
             "agents.request","agents.status","agents.cancel" -> {

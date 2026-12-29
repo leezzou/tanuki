@@ -67,10 +67,28 @@ class ChatNotifier(private val context: Context) {
         val title = ChatNotificationCopy.title(event.type)
         val text = ChatNotificationCopy.text(event.type)
         val target = ChatNotificationRouting.child(event.sessionId, event.hostId)
-        manager.notify(target.tag, target.id, childNotification(target, event.sessionId, title, text))
+        val waiting = event.type == ChatEventType.PERMISSION_REQUEST || event.type == ChatEventType.WAITING_CONFIRMATION
+        manager.notify(target.tag, target.id, childNotification(target, event.sessionId, title, text, waiting))
         // 摘要静默跟随；子通知独立发声，重复事件由策略层拦截。
         val summary = ChatNotificationRouting.summary()
         manager.notify(summary.tag, summary.id, summaryNotification(summary))
+    }
+
+    /** 仅清理同设备、同会话、明确标为待确认的原生通知。其他会话仍在时保留静默摘要。 */
+    internal fun clearWaiting(session: String, host: String) {
+        runCatching {
+            val target = ChatNotificationRouting.child(session, host)
+            val children = manager.activeNotifications.filter {
+                it.id == target.id && it.notification.group == GROUP_KEY && it.notification.channelId == CHANNEL_ID
+            }
+            val waiting = children.singleOrNull { it.tag == target.tag } ?: return
+            if (!waiting.notification.extras.getBoolean(EXTRA_WAITING)) return
+            manager.cancel(target.tag, target.id)
+            if (children.size == 1) {
+                val summary = ChatNotificationRouting.summary()
+                manager.cancel(summary.tag, summary.id)
+            }
+        }
     }
 
     private fun childNotification(
@@ -78,8 +96,10 @@ class ChatNotifier(private val context: Context) {
         sessionId: String,
         title: String,
         text: String,
+        waiting: Boolean,
     ): Notification {
         val builder = Notification.Builder(context, CHANNEL_ID)
+            .addExtras(android.os.Bundle().apply { putBoolean(EXTRA_WAITING, waiting) })
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(title)
             .setContentText(text)
@@ -151,6 +171,7 @@ class ChatNotifier(private val context: Context) {
             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
 
     companion object {
+        private const val EXTRA_WAITING = "com.tanuki.extra.DSH_WAITING"
         const val CHANNEL_ID = "dsh-chat"
         const val GROUP_KEY = "com.tanuki.DSH_CHAT"
         const val EXTRA_SESSION_ID = "com.tanuki.extra.DSH_CHAT_SESSION"

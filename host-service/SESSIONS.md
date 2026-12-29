@@ -61,6 +61,8 @@ const response = await sessions.dispatch(deviceId, request, grant, signal)
 
 `launch({agentId,sessionId,cwd,workspaceId,permissions,resumeId,emit})` 返回支持 `send({taskId,text})`、`cancel(taskId)`、`close()` 的适配器。需要审批时还须提供 `answer({taskId,approvalId,decision})`。`send` 返回只表示已投递。适配器按顺序调用 `await emit({taskId,type,data})`，每条绑定发起该工作的任务号。迟到、错代或格式不符的事件不生效。
 
+Gemini CLI 还收到会话引擎从当前配对授权中取得的 `deviceId`，手机协议不增加参数。电脑端按配对、工作区、服务会话、原生会话、模型及计费来源核验历史。仅在官方 CLI 成功退出且模型返回完整文字后确认本轮。取消后续接上一次已确认的轮次。首轮被取消且没有可恢复记录时，需要新建对话。拒绝工具、重定向或截断的输出，不转向其他模型或账号。
+
 | 事件 | 数据约束 |
 | --- | --- |
 | `user`、`approval.result` | 引擎写入 `{text}` 或 `{approvalId,decision}`，不接受适配器伪造 |

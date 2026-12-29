@@ -200,31 +200,27 @@ test('在电脑菜单等待输入时，Ctrl+C、进程信号和输入关闭都�
   const {EventEmitter}=require('node:events');
   const {compileFunction}=require('node:vm');
   const src=fs.readFileSync(path.join(__dirname,'../host.cjs'),'utf8').replace(/^#!.*\n/,'');
-  const entry=compileFunction(src+'\nconfigure=async()=>({}); return main;', ['module','require','process']);
+  const entry=compileFunction(src+'\nopenHost=async(flags,ui)=>({server:await ui.start({}),config:{agents:[]},memory:{}}); return main;', ['module','require','process']);
   for(const mode of ['SIGTERM','interrupt','eof','starting']) {
     const input=new PassThrough(),output=new PassThrough();
     input.isTTY=output.isTTY=true;
+    input.setRawMode=on=>{input.isRaw=on;};
     const proc=Object.assign(new EventEmitter(),{versions:process.versions});
-    let dialog,closed=false,started=false,prompt=false,timer;
+    let closed=false,started=false,prompt=false,timer;
+    output.on('data',chunk=>{
+      if(prompt || !chunk.toString().includes('操作（? 帮助）')) return;
+      prompt=true;
+      setImmediate(()=>{
+        if(mode==='eof') input.end();
+        else if(mode==='interrupt') input.write('\x03');
+        else proc.emit('SIGTERM');
+      });
+    });
     const server={address:'127.0.0.1',port:4444,terminal:{available:false},
       devices:()=>[{id:randomUUID()}],
       async close(){await delay(1);closed=true;}};
     const main=entry({exports:{}},k=>{
       if(k==='node:process') return {stdin:input,stdout:output};
-      if(k==='node:readline/promises') return {createInterface(opts){
-        dialog=require(k).createInterface(opts);
-        const ask=dialog.question.bind(dialog);
-        dialog.question=(...args)=>{
-          prompt=true;
-          setImmediate(()=>{
-            if(mode==='eof') input.end();
-            else if(mode==='interrupt') dialog.emit('SIGINT');
-            else proc.emit('SIGTERM');
-          });
-          return ask(...args);
-        };
-        return dialog;
-      }};
       if(k==='./identity.cjs') return {standardUser(){},privateDir:()=>'.',storageRoot:()=>'.'};
       if(k==='./service.cjs') return {async startHost(){
         started=true;
@@ -242,7 +238,8 @@ test('在电脑菜单等待输入时，Ctrl+C、进程信号和输入关闭都�
       for(const name of ['SIGTERM','SIGINT','SIGHUP']) assert.equal(proc.listenerCount(name),0);
     } finally {
       clearTimeout(timer);
-      dialog?.close();input.destroy();output.destroy();
+      assert.ok(!input.isRaw);
+      input.destroy();output.destroy();
     }
   }
 });
@@ -270,4 +267,52 @@ test('过长的系统主机名可配对，用户指定的非法名称仍会被�
   assert.equal(second.hostId,first.hostId);
   assert.equal(second.fingerprint,first.fingerprint);
   assert.equal((await b.rpc(b.frame('host.info'),auth)).result.name,'我的电脑');
+});
+
+test('两台手机刷新并同时发送时共享探测，目标助手无需等待慢助手', async t => {
+  const release = {CODEX:Promise.withResolvers(),PI:Promise.withResolvers()};
+  const calls = [];
+  let hold=false, launched=0;
+  const lab = setup(t,{agents:['PI','CODEX'],adapters:{
+    async discover({agents}) {
+      if (hold) {
+        calls.push(...agents);
+        await Promise.all(agents.map(id => release[id].promise));
+      }
+      return agents.map(id => ({id,name:id,version:'1.0',available:true}));
+    },
+    async launch({agentId}) {
+      assert.equal(agentId,'CODEX');
+      launched++;
+      return {async send(){},async cancel(){},async close(){}};
+    },
+  }});
+  await lab.start();
+  const {rpc,frame,pair,create} = client(lab);
+  const phones = [await pair(),await pair()];
+  const sessions = await Promise.all(phones.map(create));
+  hold=true;
+  const listings = phones.map(auth => rpc(frame('host.agents'),auth));
+  try {
+    await until(()=>calls.length>=2);
+    const tasks = await Promise.all(phones.map((auth,i) =>
+      rpc(frame('task.send',{text:'合成任务'},{...sessions[i],taskId:randomUUID()}),auth)));
+    assert.ok(tasks.every(r=>r.status===200));
+    release.CODEX.resolve();
+    await until(()=>launched===2);
+    assert.deepEqual(calls,['PI','CODEX']);
+  } finally {
+    release.CODEX.resolve();
+    release.PI.resolve();
+    await Promise.allSettled(listings);
+  }
+  for (const reply of await Promise.all(listings)) {
+    assert.equal(reply.status,200);
+    assert.deepEqual(reply.result.agents.map(r=>r.id),['PI','CODEX']);
+  }
+  const next = await create(phones[0]);
+  const result = await rpc(frame('task.send',{text:'单助手'},{...next,taskId:randomUUID()}),phones[0]);
+  assert.equal(result.status,200);
+  await until(()=>launched===3);
+  assert.deepEqual(calls,['PI','CODEX','CODEX']);
 });

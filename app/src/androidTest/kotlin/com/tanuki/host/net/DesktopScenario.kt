@@ -21,6 +21,9 @@ internal suspend fun exerciseDesktops(
     val memory = object : HostVault {
         var rows = emptyList<HostCredential>()
         override suspend fun read() = rows
+        override suspend fun replaceAddress(expected: HostCredential, address: DesktopAddress) {
+            write(rows.withVerifiedAddress(expected, address))
+        }
         override suspend fun write(all: List<HostCredential>) { rows = all.toList() }
     }
     fun vault(): HostVault = createVault?.invoke() ?: memory
@@ -112,6 +115,13 @@ internal suspend fun exerciseDesktops(
         check(a.device.cwd != b.device.cwd && a.device.hostId != b.device.hostId)
         check(a.device.deviceId != b.device.deviceId && a.anchor != b.anchor)
         check(a.fileLimits?.maxChunk == 65536 && b.fileLimits == null)
+        stage("reject-wrong-address")
+        val routeB = owner.links.value.paired.single { it.anchor == b.anchor }
+        val ticketBefore = b.ticket
+        owner.relocate(routeB,DesktopAddress.parse(a.device.endpoint)).join()
+        check(owner.links.value.problem == desktopProblem("identity"))
+        check(b.connected() && b.ticket == ticketBefore && b.device.endpoint == routeB.endpoint)
+        check(a.connected() && a.device.deviceId != b.device.deviceId)
         val inspect = HostCall("files.list", JSONObject().put("workspaceId", a.device.workspaceId).put("path",""))
         val files = a.fileCall(inspect).getJSONArray("entries")
         val names = (0 until files.length()).map { files.getJSONObject(it).getString("name") }
@@ -120,6 +130,32 @@ internal suspend fun exerciseDesktops(
         check(runCatching { wire.request(b.device, inspect) }.exceptionOrNull().let { it is HostFailure && it.code == "forbidden" })
         stage("two-files")
         create(a)
+        check(a.panel()["terminal"] == true && b.panel()["terminal"] == false)
+        check(runCatching { b.openTerminal(b.ticket) }.isFailure)
+        val api = a.openTerminal(a.ticket)
+        check(api.list().isEmpty())
+        val row = api.create(80,24)
+        check(row.state == "pending")
+        check(control("allow-echo").getString("data") == "echo")
+        check(runCatching { api.close(row) }.exceptionOrNull().let { it is HostFailure && it.code == "stale" })
+        val ready = api.list().single()
+        check(ready.same(row) && ready.state == "running")
+        val attached = api.attach(ready)
+        val resized = api.resize(attached,91,31)
+        val firstInput = PtyProtocol.inputs("一").single()
+        val written = api.write(resized,firstInput)
+        check(written.ack == 2L)
+        val firstOutput = api.read(written,0)
+        check(firstOutput.text == "已收一" && !firstOutput.lost && !firstOutput.more)
+        val another = api.attach(written)
+        check(runCatching { api.write(written,firstInput) }.exceptionOrNull().let {
+            it is HostFailure && it.code == "stale"
+        })
+        val tail = api.read(another,0)
+        check(tail.text == firstOutput.text && tail.next == firstOutput.next)
+        api.close(another)
+        check(control("echo-done").getString("data") == "closed")
+        stage("terminal-epoch")
         val one = checkNotNull(a.current).id
         val openFiles = a.op("files")
         val project = a.openFiles(openFiles)
@@ -191,6 +227,14 @@ internal suspend fun exerciseDesktops(
         check(control("release").getString("data") == "released")
         until("finish-a") { a.current?.status == "completed" && a.panel()["loaded"] == true }
         check(a.text() == "alpha-reply-1")
+        stage("restart-address")
+        val newPort = control("restart-b").getInt("data")
+        val originalIdentity = b.device
+        owner.relocate(routeB,DesktopAddress.parse("127.0.0.1:$newPort")).join()
+        check(owner.links.value.problem.isEmpty() && b.device.port == newPort)
+        check(b.device.atAddress(DesktopAddress.parse(routeB.endpoint)).sameBinding(originalIdentity))
+        check(!b.connected() && prefs.paused(b.device.deviceId) && a.connected())
+        check(b.sessions.single().id == two && b.current?.task != null)
         val latest = allTasks()
         check(latest.pick(pending.key) == null && latest.rows.single { it.lane.scope.host == a.key.id }.state == "completed")
         check(!latest.rows.single { it.lane.scope.host == b.key.id }.lane.online)
@@ -265,6 +309,7 @@ internal suspend fun exerciseDesktops(
         owner = DesktopNetwork(this, wire, vault(), prefs) {}
         owner.awaitReady()
         val next = owner.all.single { it.name == "Lab B" }
+        check(next.device.port == newPort && next.device.sameBinding(b.device))
         until("restore-b") { next.connected() && next.sessions.singleOrNull()?.id == two }
         owner.show(next.anchor,two)
         check(runCatching { owner.action(previous) }.isFailure)

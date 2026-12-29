@@ -1,5 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:tanuki_ui/tools/tools.dart' show TerminalPage;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tanuki_ui/chat.dart';
 import 'package:tanuki_ui/main.dart';
@@ -125,6 +127,75 @@ void main() {
     expect(sent('create').single, containsPair('agent', ''));
     expect(calls.any((e) => e.$1 == 'agent' || e.$1 == 'model'), isFalse);
   });
+  testWidgets('电脑 Gemini 只用该机 API Key，配对文件权限不改变对话范围', (t) async {
+    final page = _panel(session: '')
+      ..['permissions'] = ['chat', 'files.read', 'files.write']
+      ..['tools'] = [
+        {
+          'id': 'GEMINI',
+          'name': 'Gemini CLI',
+          'version': '0.74.1',
+          'available': true,
+        },
+      ];
+    await show(t, page);
+    expect(find.text('0.74.1 · 仅对话 · 电脑 API Key'), findsOneWidget);
+    await t.tap(find.text('Gemini CLI'));
+    expect(sent('create').single, containsPair('program', 'GEMINI'));
+    expect(sent('create').single, containsPair('id', 'oak'));
+    expect(calls.any((e) => e.$1 == 'agent' || e.$1 == 'model'), isFalse);
+  });
+
+  testWidgets('电脑上的 Qwen 与 OpenCode 只使用这次配对的文件权限', (t) async {
+    final page = _panel(session: '')
+      ..['tools'] = [
+        {
+          'id': 'QWEN',
+          'name': 'Qwen Code',
+          'version': '0.32.0',
+          'available': true,
+        },
+        {
+          'id': 'OPENCODE',
+          'name': 'OpenCode',
+          'version': '2.6.7',
+          'available': true,
+        },
+      ];
+    await show(t, page);
+    expect(find.text('0.32.0 · 仅对话'), findsOneWidget);
+    expect(find.text('2.6.7 · 仅对话'), findsOneWidget);
+    chat.apply({
+      'desktop': {
+        ...page,
+        'permissions': ['chat', 'files.read'],
+      },
+    });
+    await t.pump();
+    expect(find.text('0.32.0 · 读取文件需确认'), findsOneWidget);
+    expect(find.text('2.6.7 · 读取文件需确认'), findsOneWidget);
+    await t.tap(find.text('OpenCode'));
+    expect(sent('create').single, containsPair('program', 'OPENCODE'));
+    expect(sent('create').single, containsPair('id', 'oak'));
+  });
+
+  testWidgets('Qwen 文件引用先在手机提醒并保留草稿，普通 @ 可转义发送', (t) async {
+    await show(t, _panel()..['agent'] = 'QWEN');
+    for (final text in [' @demo.txt', '  /help', '!ls']) {
+      await t.enterText(find.byType(TextField), text);
+      await t.pump();
+      await t.tap(find.byTooltip('发送消息'));
+      await t.pump();
+      expect(sent('send'), isEmpty);
+      expect(find.text(text), findsOneWidget);
+    }
+    await t.enterText(find.byType(TextField), r'问候 \@demo');
+    await t.pump();
+    await t.tap(find.byTooltip('发送消息'));
+    expect(sent('send').single, containsPair('text', r'问候 \@demo'));
+    expect(sent('send').single, containsPair('agent', 'QWEN'));
+  });
+
   testWidgets('发送只使用原电脑和序号，双击、切换及迟到的事件不能重投', (t) async {
     final page = _panel();
     await show(t, page);
@@ -332,6 +403,141 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 400));
   }
+
+  Wire permissionFrame({
+    String ticket = 'first',
+    bool terminal = false,
+    bool temporary = false,
+  }) => {
+    ..._panel(ticket: ticket),
+    'terminalCode': '0ab983de',
+    'terminal': terminal,
+    'terminalTemporary': temporary,
+  };
+
+  testWidgets('原配对仅对话，按本机编号临时授权，重连后可申请，停用后收回入口', (t) async {
+    await show(t, permissionFrame(), size: const Size(320, 536));
+    await tap(t, find.byTooltip('对话操作'));
+    expect(find.text('电脑终端'), findsNothing);
+    await tap(t, find.text('连接与权限'));
+    expect(find.text('0ab983de'), findsOneWidget);
+    expect(find.text('打开电脑终端'), findsNothing);
+    await tap(t, find.text('刷新电脑能力'));
+    expect(sent('refresh').single['ticket'], 'first');
+    expect(sent('refresh').single['id'], 'oak');
+    await next(t, _panel(phase: 'connecting', ticket: 'connecting'));
+    expect(find.text('正在刷新电脑能力…'), findsOneWidget);
+    expect(find.text('0ab983de'), findsNothing);
+    final approved = permissionFrame(
+      ticket: 'verified',
+      temporary: true,
+      terminal: true,
+    );
+    await next(t, approved);
+    expect(find.text('临时允许申请终端'), findsOneWidget);
+    expect(find.text('打开电脑终端'), findsOneWidget);
+    await tap(t, find.text('刷新电脑能力'));
+    expect(sent('refresh').last['ticket'], 'verified');
+    await next(t, permissionFrame(ticket: 'after'));
+    expect(find.text('终端许可已失效'), findsOneWidget);
+    expect(find.text('打开电脑终端'), findsNothing);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, find.byTooltip('对话操作'));
+    expect(find.text('电脑终端'), findsNothing);
+  });
+
+  testWidgets('当前连接具备临时或原配对许可时显示终端，只有单个标志时不显示', (t) async {
+    await show(t, permissionFrame(terminal: true, temporary: true));
+    for (final (frame, allowed) in [
+      (permissionFrame(terminal: true, temporary: true), true),
+      (permissionFrame(terminal: true), false),
+      (permissionFrame(temporary: true), false),
+      (
+        {
+          ...permissionFrame(terminal: true),
+          'permissions': ['chat', 'terminal'],
+        },
+        true,
+      ),
+      (
+        {
+          ...permissionFrame(),
+          'permissions': ['chat', 'terminal'],
+        },
+        false,
+      ),
+    ]) {
+      await next(t, frame);
+      await tap(t, find.byTooltip('对话操作'));
+      expect(find.text('电脑终端'), allowed ? findsOneWidget : findsNothing);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+    }
+  });
+
+  testWidgets('刷新重连后直接打开电脑终端仅使用新票据', (t) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const tools = MethodChannel('tanuki/tools');
+    const events = MethodChannel('tanuki/tools/events');
+    final ops = <String>[];
+    messenger.setMockMethodCallHandler(tools, (call) async {
+      ops.add(call.method);
+      return [];
+    });
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(tools, null);
+      messenger.setMockMethodCallHandler(events, null);
+    });
+    await show(t, permissionFrame());
+    await tap(t, find.byTooltip('对话操作'));
+    await tap(t, find.text('连接与权限'));
+    await tap(t, find.text('刷新电脑能力'));
+    await next(t, _panel(phase: 'connecting', ticket: 'waiting'));
+    await next(
+      t,
+      permissionFrame(ticket: 'new-ticket', terminal: true, temporary: true),
+    );
+    await tap(t, find.text('打开电脑终端'));
+    await t.pumpAndSettle();
+    expect(
+      t.widget<TerminalPage>(find.byType(TerminalPage)).desktopScope,
+      'new-ticket',
+    );
+    expect(ops, ['terminals']);
+    await next(
+      t,
+      permissionFrame(ticket: 'renewed', terminal: true, temporary: true),
+    );
+    expect(find.text('电脑连接已失效'), findsOneWidget);
+    expect(ops.where((op) => op == 'terminals'), hasLength(1));
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+  });
+
+  testWidgets('切换电脑后隐藏编号且不转发先前的刷新操作', (t) async {
+    await show(t, permissionFrame());
+    await tap(t, find.byTooltip('对话操作'));
+    await tap(t, find.text('连接与权限'));
+    final stale = t
+        .widget<FilledButton>(find.widgetWithText(FilledButton, '刷新电脑能力'))
+        .onPressed!;
+    await next(t, {
+      ...permissionFrame(terminal: true, temporary: true),
+      'id': 'pine',
+      'ticket': 'other',
+      'terminalCode': 'ffeedd00',
+    });
+    expect(find.text('0ab983de'), findsNothing);
+    expect(find.text('ffeedd00'), findsNothing);
+    expect(find.text('刷新电脑能力'), findsNothing);
+    expect(find.text('打开电脑终端'), findsNothing);
+    stale();
+    await t.pump();
+    expect(sent('refresh'), isEmpty);
+  });
 
   testWidgets('查看较早记录时不能发送、结束或标已读，显式回最新后保留原草稿', (t) async {
     final latest = _panel(

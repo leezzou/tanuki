@@ -27,7 +27,7 @@ function write(file, content = 'synthetic') {
   return fs.realpathSync.native(file);
 }
 
-function fixture(t, platform = 'win32', nodeVersion = process.versions.node) {
+function fixture(t, platform = 'win32', nodeVersion = process.versions.node, finish = setImmediate) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dy-cli-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const dir = (...parts) => {
@@ -46,7 +46,7 @@ function fixture(t, platform = 'win32', nodeVersion = process.versions.node) {
     starts.push({ file, args: Array.from(args), options });
     const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
     proc.stdin.resume();
-    setImmediate(() => {
+    finish(() => {
       const text = args.includes('--version') ?
         (options.env.CLAUDE_CONFIG_DIR ? '2.1.358 (Claude Code)\n' : '1.12.0\n') : '';
       proc.stdout.end(text);
@@ -344,3 +344,30 @@ if (process.platform !== 'win32') {
     assert.equal(f.starts.length, 0);
   });
 }
+
+test('并发检测共用三个名额，乱序结束保持选择顺序且单个异常不拖累其他助手', async t => {
+  const pending = [];
+  const f = fixture(t, 'win32', process.versions.node, done => pending.push(done));
+  f.npm('codex', 'bin/codex.js');
+  f.npm('pi', 'dist/bundle/cli.js');
+  f.npm('claude', 'bin/claude.exe', packages.claude, f.bin, native);
+  const first = f.show('CLAUDE', 'PI', 'CODEX', 'PI', '未知');
+  const second = f.show('CODEX', 'QWEN', 'PI');
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  assert.equal(pending.length, 3);
+  assert.equal(f.starts.length, 3);
+  // 第一个检查一直未完成时，其他检查仍能按队列补位。
+  for (const expected of [4, 5]) {
+    pending.pop()();
+    await tick();
+    assert.equal(f.starts.length, expected);
+    assert.equal(pending.length, 3);
+  }
+  while (pending.length) pending.pop()();
+  assert.deepEqual((await first).map(row => row.id), ['CLAUDE', 'PI', 'CODEX']);
+  assert.deepEqual((await second).map(row => [row.id, row.available]), [
+    ['CODEX', true], ['QWEN', false], ['PI', true],
+  ]);
+  assert.equal(f.starts.length, 5);
+});

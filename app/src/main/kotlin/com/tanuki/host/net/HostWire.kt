@@ -42,6 +42,8 @@ internal class HostCall(
     val taskId: String = "",
     val seq: Long = 0L,
     val id: String = UUID.randomUUID().toString(),
+    // 仅用于请求出站前的本地校验，不能写入 JSON。
+    val ptyPermit: PtyPermit? = null,
 ) {
     override fun toString() = "HostCall"
 }
@@ -159,6 +161,12 @@ internal class HostCredential(
         hostCheck("chat" in this.permissions && this.permissions.all { it in permissionsV1 } &&
             this.permissions.distinct().size == this.permissions.size)
     }
+
+    // 已配对电脑换网时仅允许改 IP 和端口。主机和手机身份、证书和授权保持原值。
+    internal fun atAddress(target: DesktopAddress) = HostCredential(
+        deviceId, hostId, target.address, target.port, fingerprint, label, platform, workspaceId, cwd,
+        revision, agents, permissions, secret,
+    )
 
     internal fun sameBinding(other: HostCredential): Boolean =
         hostId == other.hostId && deviceId == other.deviceId && fingerprint == other.fingerprint &&

@@ -3,6 +3,7 @@ package com.tanuki.chat
 
 import com.tanuki.host.net.DesktopHost
 import com.tanuki.tasks.AlertScope
+import com.tanuki.tasks.dshAlertScope
 import com.tanuki.tasks.TaskLane
 import com.tanuki.tasks.TaskPulse
 import com.tanuki.ui.DshApprovalController
@@ -87,7 +88,8 @@ internal class DshTasks(
                 val id = prompt?.let { p -> "message:${p.seq}" } ?: "observed:$lease"
                 TaskPulse(id,state,row.updatedAt.coerceAtLeast(0),waiting.orEmpty())
             }
-            TaskLane(AlertScope(view.page.key.id,"DSH",row.id),lease,name,"DSH",row.displayTitle,true,true,
+            // DSH 仅由原生事件通道按同一任务范围投递，目录快照和会话切换不再另发一份。
+            TaskLane(dshAlertScope(view.page.key.id,row.id),lease,name,"DSH",row.displayTitle,true,true,
                 false,pulse,when (row.id) {
                     in approvals -> "请求审批"
                     in questions -> "等待回复"

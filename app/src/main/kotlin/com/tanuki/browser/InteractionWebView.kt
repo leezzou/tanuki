@@ -13,8 +13,24 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-/** 软键盘常不产生 KeyEvent；在原生输入连接上记录真实输入，不能靠网页脚本延长授权计时。 */
-internal class InteractionWebView(context: Context, private val input: () -> Boolean) : WebView(context) {
+/** 全页绘制是进程级开关。所有调用都在主线程，只有初始化成功才记住结果。 */
+internal class WholeDocumentDrawing(private val onMain: () -> Boolean, enable: () -> Unit) {
+    private val enabled = lazy(LazyThreadSafetyMode.NONE, enable)
+
+    fun prepare() {
+        check(onMain()) { "请在主线程准备浏览器" }
+        enabled.value
+    }
+}
+
+internal val browserDrawing = WholeDocumentDrawing({ Looper.myLooper() === Looper.getMainLooper() }) {
+    WebView.enableSlowWholeDocumentDraw()
+}
+
+/** 在父类构造前启用全页绘制，否则长截图可能只有视口内的像素。 */
+internal class InteractionWebView(context: Context, private val input: () -> Boolean) :
+    WebView(context.also { browserDrawing.prepare() }) {
+    // 软键盘常不产生 KeyEvent，在原生输入连接上记录真实输入，不能靠网页脚本延长授权计时。
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val delegate = super.onCreateInputConnection(outAttrs) ?: return null
         return InteractionInputConnection(delegate, input)

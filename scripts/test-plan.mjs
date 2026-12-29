@@ -314,6 +314,37 @@ async function assertNoActions(protocol,rows){
   assert.deepEqual(seen,[]);
 }
 
+test('Chat 和 Gemini 的错误事件支持跨包换行，尾帧中断也不会下发工具',async()=>{
+  const calls={
+    chat:{choices:[{index:0,delta:{tool_calls:[{index:0,id:'a',type:'function',
+      function:{name:'weather',arguments:'{}'}}]},finish_reason:'tool_calls'}]},
+    gemini:{candidates:[{content:{parts:[{functionCall:{name:'weather',args:{}}}]},finishReason:'STOP'}]}
+  };
+  function wire(text) {
+    const result=Readable.from([...text].map(ch=>Buffer.from(ch)));
+    result.headers={'content-type':'text/event-stream'};
+    return result;
+  }
+  for (const [protocol,action] of Object.entries(calls)) {
+    for (const line of ['\r\n','\r','\n']) {
+      const body='data: '+JSON.stringify(action)+line+line;
+      const done='data: [DONE]'+line+line;
+      const success=await collect(gateway.translated(wire(body+done),protocol));
+      assert.equal(success.filter(e=>e.call).length,1);
+      const denied='event: error'+line+'data: {"code":"permission_denied"}';
+      for (const ending of [denied+line+line+done,denied+line,denied,'event: error'+line,'event: error']) {
+        const actions=[];
+        await assert.rejects(async()=>{
+          for await (const e of gateway.translated(wire(body+ending),protocol)) {
+            if (e.call || e.finish) actions.push(e);
+          }
+        });
+        assert.deepEqual(actions,[]);
+      }
+    }
+  }
+});
+
 test('Chat 的拒绝、不同编号、截断或结束后补发的动作不能交给 CLI',async()=>{
   const action={index:0,id:'abc',type:'function',function:{name:'weather',arguments:'{}'}};
   const frame=(finish,delta={tool_calls:[action]})=>({choices:[{index:0,delta,finish_reason:finish}]});

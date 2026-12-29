@@ -12,12 +12,15 @@ import org.json.JSONObject
 /** 一个配对身份拥有自己的会话表和连接。所有状态提交都在调用方的串行作用域内完成。 */
 internal class DesktopHost(
     parent: CoroutineScope,
-    val device: HostCredential,
+    device: HostCredential,
     private val wire: HostWire,
     private val isCurrent: (DesktopHost) -> Boolean,
     private val changed: () -> Unit,
     private val observer: DesktopObserver = DesktopObserver.None,
 ) : Host, Closeable {
+    @Volatile var device = device
+        private set
+    private var relocating = false
     override val key = HostKey.desktop(device.hostId, device.deviceId)
     override val kind = "desktop"
     override val name get() = device.label
@@ -43,6 +46,20 @@ internal class DesktopHost(
     // 只在新的有效连接上换代，选择另一个会话不影响后台结果补读。
     internal var teamReadConnection = ""
         private set
+    private var terminalPermit: PtyPermit? = null
+
+    fun openTerminal(ticket: String): DesktopPty {
+        val epoch = generation
+        val endpoint = device
+        val permit = terminalPermit ?: throw HostFailure("stale")
+        fun current() = scope.isActive && connected() && selected() && generation == epoch &&
+            permit === terminalPermit && ticket == nonce && endpoint === device && permit.belongsTo(endpoint)
+        hostCheck(current(),"stale")
+        return DesktopPty(endpoint.cwd,endpoint.workspaceId,::current) { operation ->
+            hostCheck(current(),"stale")
+            wire.request(endpoint,permit.bind(operation)).also { coroutineContext.ensureActive() }
+        }
+    }
     private var refreshing = false
     private var memory = 0L
     private var uptime = 0L
@@ -116,15 +133,16 @@ internal class DesktopHost(
 
     /** 文件窗口不持有凭据。操作必须命中打开窗口时的配对和当前工作区。 */
     suspend fun fileCall(call: HostCall): JSONObject {
-        val epoch = withContext(scope.coroutineContext.minusKey(Job)) {
+        val (epoch, endpoint) = withContext(scope.coroutineContext.minusKey(Job)) {
             require(call.method.startsWith("files.") && call.params.opt("workspaceId") == device.workspaceId &&
                 call.agentId.isEmpty() && call.taskId.isEmpty() && call.sessionId.isEmpty())
             val permission = if (call.method.startsWith("files.upload.")) "files.write" else "files.read"
             if (permission !in device.permissions) throw HostFailure("forbidden")
             if (!scope.isActive || !connected()) throw HostFailure("offline")
-            generation
+            generation to device
         }
-        val result = request(call)
+        val result = wire.request(endpoint,call)
+        coroutineContext.ensureActive()
         withContext(scope.coroutineContext.minusKey(Job)) {
             if (generation != epoch || !scope.isActive || !connected()) throw HostFailure("stale")
         }
@@ -141,8 +159,41 @@ internal class DesktopHost(
         return DesktopFileSelection(this)
     }
 
+    /** 先在新路由完成原证书和原工作区校验，再以单次写入切换。任务和草稿仍属于同一台电脑。 */
+    suspend fun relocate(
+        address: DesktopAddress,
+        reconnectAfter: () -> Boolean,
+        persist: suspend () -> Unit,
+    ) {
+        val previous = device
+        val candidate = previous.atAddress(address)
+        hostCheck(!relocating && previous.endpoint != address.text,"stale")
+        hostCheck(jobs.isEmpty() && !care.pendingAction,"busy")
+        val info = wire.request(candidate,HostCall("host.info"))
+        candidate.checkInfo(info)
+        coroutineContext.ensureActive()
+        hostCheck(scope.isActive && !relocating && device === previous,"stale")
+        // 探测期间仍可使用旧连接，提交前再次检查，不能丢掉发送、审批或归档的回执。
+        hostCheck(jobs.isEmpty() && !care.pendingAction,"busy")
+        relocating = true
+        try {
+            if (phase == "paused") {
+                generation++
+                identity()
+            } else pause()
+            // 加密快照和内存中的地址必须同时提交。写入后即使页面已关闭也不回滚授权。
+            withContext(NonCancellable) {
+                persist()
+                device = candidate
+            }
+        } finally {
+            relocating = false
+            if (scope.isActive && reconnectAfter()) resume()
+        }
+    }
+
     fun resume() {
-        if (!scope.isActive || transport?.isActive == true && connected()) return
+        if (relocating || !scope.isActive || transport?.isActive == true && connected()) return
         reconnect()
     }
 
@@ -170,6 +221,7 @@ internal class DesktopHost(
                         DesktopFileLimits(limits.number("maxFile"), limits.number("maxChunk", 262144).toInt(),
                             limits.number("maxPage", 4096).toInt(), limits.flag("sameVolume"))
                     } else null
+                    terminalPermit = PtyPermit.from(device,info)
                     memory = info.number("memoryBytes")
                     uptime = info.number("uptimeSeconds")
                     agents = tools
@@ -549,7 +601,7 @@ internal class DesktopHost(
     }
 
     fun act(args: Map<*, *>) {
-        check(scope.isActive && selected() && args["ticket"] == nonce)
+        check(!relocating && scope.isActive && selected() && args["ticket"] == nonce)
         val op = args["op"]
         if (op == "resume") {
             resume()
@@ -657,6 +709,9 @@ internal class DesktopHost(
         val error = errors[foreground]
         return mapOf(
             "id" to key.id, "ticket" to nonce, "name" to name, "platform" to device.platform, "cwd" to device.cwd,
+            "terminal" to (terminalPermit != null && connected()),
+            "terminalCode" to if (connected()) device.deviceId.take(8) else "",
+            "terminalTemporary" to (terminalPermit?.temporary == true && connected()),
             "phase" to phase, "problem" to problem, "tools" to agents.map { it.frame() },
             "care" to care.panel(), "memory" to memory, "uptime" to uptime, "permissions" to device.permissions,
             "busy" to (foreground in jobs), "error" to error?.let(::desktopProblem).orEmpty(),

@@ -51,12 +51,14 @@ class DshCookieJar {
  * 必须在 IO 线程调用（removeAllCookies 回调需要主线程）。
  */
 class DshCookieIsolation(
-    private val cookieManager: CookieManager = CookieManager.getInstance(),
+    cookieManager: CookieManager? = null,
     private val scopeStore: KeyValueStore? = null,
     private val guardProvider: () -> DshCookieSwitchGuard? = { null }
 ) {
     private val jar = DshCookieJar()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    // 开机检查和同一主机的恢复只需作用域。首次实际交换时才获取系统 Cookie 管理器。
+    private val cookieManager by lazy { cookieManager ?: CookieManager.getInstance() }
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     // 写入用独立串行锁；UI 读取只读 volatile，不能等待主线程删除回调。
     private val switchGate = Any()
     @Volatile private var activeScope: String = scopeStore?.getString(KEY_SCOPE) ?: LOCAL_SCOPE

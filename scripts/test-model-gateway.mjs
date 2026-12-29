@@ -455,7 +455,7 @@ test('Responses 账号转接仅给同一模型续接加密项，不回放原始�
 });
 
 // 以回环套接字模拟宿主。每个请求使用不同的一次性票据，测试只记录合成内容。
-async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelStart,onModelIncomplete,claudeTools,selectedModel}={}) {
+async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelStart,onModelIncomplete,claudeTools,selectedModel,streamReply}={}) {
   const net=(await import('node:net')).default;
   const address='douya-host-'+randomUUID(),seen=[],tickets=[];
   let revision=randomUUID(),token=randomUUID(),unavailable=0;
@@ -471,6 +471,7 @@ async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelSta
       assert.deepEqual(header.slice(0,2),['plan','cli']);
       tickets.push(header[2]);
       seen.push(JSON.parse(raw.slice(i+1)));
+      if (streamReply!=null) return socket.end('200\n'+streamReply);
       const index=seen.length;
       const events=[{type:'message_start',message:{role:'assistant',content:[]}}];
       const start=(index,content_block)=>events.push({type:'content_block_start',index,content_block});
@@ -518,6 +519,26 @@ async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelSta
   return {invoke,seen,body,tickets,rotate:()=>{revision=randomUUID();},newTurn:()=>{token=randomUUID();},
     unavailable:()=>unavailable};
 }
+
+test('DeepSeek 账号收到 Claude 浏览器回执后，错误事件的权限类别不被误报为断流',async t=>{
+  const causes=[];
+  const {invoke,seen,tickets}=await deepSeekAccount(t,{
+    claudeTools:['browser_action'],onModelIncomplete:c=>causes.push(c),
+    streamReply:'event: error\ndata: {"error":{"type":"permission_error","message":"private-403"}}\n\n'
+  });
+  // 仅合成已经打开页面的工具回执，不访问浏览器或外部网站。
+  const name='mcp__douya__browser_action';
+  const request={...sample('messages'),model:'deepseek-flash',
+    tools:[{name,input_schema:{type:'object',properties:{url:{type:'string'}}}}]};
+  request.messages.push({role:'assistant',content:[
+    {type:'tool_use',id:'navigate1',name,input:{url:'https://example.invalid/'}}]},
+    {role:'user',content:[{type:'tool_result',tool_use_id:'navigate1',content:'已打开页面'}]});
+  const response=await invoke(request);
+  assert.equal(tickets.length,1);
+  assert.equal(seen[0].messages.at(-1).content[0].tool_use_id,'navigate1');
+  assert.deepEqual(causes,['permission_error']);
+  assert.doesNotMatch(response.text,/private-403|message_stop|tool_use/);
+});
 
 test('DeepSeek 账号默认模式下只接收完整的相邻工具回执，不启动不完整的请求',async t=>{
   const causes=[];
@@ -1929,6 +1950,33 @@ test('仅携带单次票据的 Codex 请求交给 Go 转换，Chat 的回答仍�
   assert.equal(fixture.requests[0].from,'responses');
   assert.ok(Array.isArray(fixture.requests[0].body.input));
 });
+
+for (const [client,source,error,cause,flat] of [
+  ['messages','chat',{code:'rate_limit_exceeded'},'rate_limit_error',true],
+  ['chat','chat',{code:'permission_denied'},'permission_error',true],
+  ['messages','messages',{code:'invalid_api_key'},'authentication_error',true],
+  ['messages','chat',{code:'permission_denied'},'permission_error'],
+  ['messages','responses',{type:'permission_error'},'permission_error'],
+  ['messages','gemini',{status:'PERMISSION_DENIED'},'permission_error'],
+  ['responses','responses',{code:'insufficient_quota'},'rate_limit_error'],
+  ['chat','chat',{type:'authentication_error'},'authentication_error'],
+  ['gemini','gemini',{status:'RESOURCE_EXHAUSTED'},'rate_limit_error'],
+  ['messages','chat',{type:'unknown'},'stream']
+]) {
+  test('结构化服务错误 '+client+' 经 '+source+' 保留 '+cause+'，不回显正文或猜 HTTP 状态', async t=>{
+    const detail={...error,message:'private-403 permission_error'};
+    const packet=flat?detail:source==='responses'
+      ? {type:'response.failed',response:{status:'failed',error:detail}}
+      : {type:'error',error:detail};
+    const fixture=await keyFixture(t,{provider:'custom',mode:source},socket=>{
+      socket.end('+200 '+source+' sse\nevent: '+(packet.type??'error')+'\ndata: '+JSON.stringify(packet)+'\n\n');
+    });
+    const res=await fixture.send(client,{stream:true});
+    assert.doesNotMatch(await res.text(),/private-403/);
+    assert.deepEqual(fixture.events,['started',200,cause]);
+    assert.equal(fixture.grants(),1);
+  });
+}
 
 test('官方 DeepSeek Key 的 Codex 与 Claude 分别保留 Responses 与 Messages，403 不串到本地授权',async t=>{
   const fixture=await keyFixture(t,{provider:'deepseek',mode:'deepseek'},

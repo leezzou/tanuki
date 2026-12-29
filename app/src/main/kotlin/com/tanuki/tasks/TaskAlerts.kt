@@ -78,6 +78,8 @@ internal class TaskAlerts(private val device: TaskAlertDevice, private val lifet
         alert(scope, task, state, mark, foreground, silent, this@TaskAlerts::enabled) || withdrawn
     }
 
+    fun reconcileWaiting(lanes: List<TaskLane>) = edit { reconcileWaiting(lanes) }
+
     fun clear(scope: AlertScope, task: String) = edit { clear(scope, task) }
     fun forget(host: String) = edit { forget(host) }
 

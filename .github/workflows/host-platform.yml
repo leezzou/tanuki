@@ -56,3 +56,63 @@ jobs:
           DOUYA_RUNNER: ${{ runner.environment }}
           DOUYA_IMAGE: ${{ matrix.os }}
         run: ./host-service/ci/windows.ps1
+
+  native-pty:
+    name: Native PTY (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: 仅使用 GitHub 托管环境
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: exit 1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: host-service
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: runner.os != 'Linux'
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 使用独立校验过的 Linux Node 和同版开发头文件
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # 共享缓存的头文件可能允许组写。取官方原包，保留电脑端对编译输入的权限检查。
+          test "$(uname -m)" = x86_64
+          dir="$(mktemp -d "$RUNNER_TEMP/douya-node.XXXXXXXX")"
+          file=node-v22.23.5-linux-x64.tar.xz
+          digest=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --max-time 180 \
+            --silent --show-error --output "$dir/$file" "https://nodejs.org/dist/v22.23.5/$file"
+          (
+            cd "$dir"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check
+            tar -xJf "$file" --no-same-owner --no-same-permissions --strip-components=1 \
+              node-v22.23.5-linux-x64/bin/node node-v22.23.5-linux-x64/include/node
+            test "$(bin/node --version)" = v22.23.5
+          )
+          echo "$dir/bin" >> "$GITHUB_PATH"
+      - name: 验证原生 PTY 和已配对的 HTTPS 回环
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          env -i PATH=/usr/bin:/bin TMPDIR="$RUNNER_TEMP" LANG=en_US.UTF-8 \
+            "$(command -v node)" host-service/ci/platform.cjs --pty
+      - name: 以临时标准用户验证系统 ConPTY 和已配对的 HTTPS 回环
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DOUYA_RUNNER: ${{ runner.environment }}
+          DOUYA_SUITE: terminal
+          DOUYA_IMAGE: ${{ matrix.os }}
+        run: ./host-service/ci/windows.ps1

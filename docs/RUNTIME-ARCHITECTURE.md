@@ -1,5 +1,9 @@
 # 运行环境、程序与模型
 
+## 0.1.62 远程交互式终端
+
+手机的 RuntimeBackend 负责 Android 上的本地命令。电脑终端使用 DesktopHost 的既有配对和独立的终端授权，在目标设备上由受控的普通用户原生进程执行。连接到另一台电脑不会复用旧设备的终端号或输入缓冲区。
+
 ## 0.1.61 协作
 
 [TeamPlan](../app/src/main/kotlin/com/tanuki/chat/TeamPlan.kt)管理分工和用户核准的共享范围。[TeamPorts](../app/src/main/kotlin/com/tanuki/chat/TeamPorts.kt)分别连接每台设备的 AgentPool 和电脑端会话。成员的执行、认证与取消都由原设备处理，RuntimeBackend 不承担跨设备通信。

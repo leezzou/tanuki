@@ -29,6 +29,7 @@ internal class DesktopCare(
     private val moving = mutableMapOf<String,DesktopSession>()
     private var target: String? = null
 
+    val pendingAction get() = busy
     fun writing(id: String) = id == target
 
     fun acceptsRemoval(row: DesktopSession): Boolean {

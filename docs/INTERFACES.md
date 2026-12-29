@@ -1,5 +1,9 @@
 # 豆芽接口契约
 
+## 0.1.62 电脑终端
+
+[终端协议](../host-service/TERMINAL.md)复用电脑端配对、TLS 与版本化消息。申请、附加和输入分别使用终端标识、附加代数和递增输入序号。[DesktopPtyPage](../app/src/main/kotlin/com/tanuki/tools/DesktopPtyPage.kt)核验所在主机、页面和当前附加。读取使用独立的输出游标。后台、换主机、离页会清掉输入并停止读写。撤回待批申请时若已获批，旧的撤回不会替用户结束新进程。
+
 ## 0.1.61 逐会话协作
 
 - team 授权绑定当前 HostView。openPanel 和 closePanel 只控制详情订阅。preview、followup、confirm、discard 以修订号和单次预览令牌控制发送，模型或连接变化时重新核验。未知目录关系需要逐对确认。不能代替操作系统级的隔离。

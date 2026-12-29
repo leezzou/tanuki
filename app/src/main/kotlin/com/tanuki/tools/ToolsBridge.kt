@@ -87,11 +87,19 @@ class ToolsBridge private constructor(
         }
     }
 
+    // 电脑端使用与本机终端相同的渲染通道，控制凭据和窗口生命周期各自维护。
+    internal var desktopTarget: () -> com.tanuki.host.net.DesktopHost? = { null }
+    private var desktopPage: DesktopPtyPage? = null
+    private val desktopLifecycle = object : androidx.lifecycle.DefaultLifecycleObserver {
+        override fun onPause(owner: LifecycleOwner) { desktopPage?.suspendDisplay() }
+    }
+
     init {
+        lifecycle?.addObserver(desktopLifecycle)
         scope.launch { (dedicatedSsh?.ui ?: runtime.state).collect { sshPages.prune() } }
         events.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events }
-            override fun onCancel(arguments: Any?) { sink = null; detach() }
+            override fun onCancel(arguments: Any?) { sink = null; desktopPage?.suspendDisplay(); detach() }
         })
         methods.setMethodCallHandler { call, result ->
             scope.launch {
@@ -114,6 +122,30 @@ class ToolsBridge private constructor(
         return DshEndpoint(runtime.origin ?: return null, runtime.authenticatedUrl ?: return null)
     }
 
+    private suspend fun desktop(
+        page: String, ticket: String, call: MethodCall, args: Map<*,*>,
+    ): Any? {
+        if (call.method == "dispose") {
+            desktopPage?.takeIf { it.id == page && it.ticket == ticket }?.let {
+                it.close()
+                desktopPage = null
+            }
+            return null
+        }
+        val old = desktopPage
+        if (call.method == "terminals" && old?.id != page) {
+            check(ticket.length in 1..96 && page !in pages && page !in localPages)
+            val host = desktopTarget() ?: throw Unavailable()
+            val endpoint = host.openTerminal(ticket)
+            old?.close()
+            desktopPage = DesktopPtyPage(scope,page,ticket,endpoint,{
+                desktopTarget() === host && lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+            }) { frame -> sink?.success(frame) }
+        }
+        val active = desktopPage?.takeIf { it.id == page && it.ticket == ticket } ?: throw Unavailable()
+        return active.handle(call.method,args)
+    }
+
     private suspend fun handle(call: MethodCall): Any? {
         fun str(name: String) = requireNotNull(call.argument<String>(name))
         fun size(name: String) = requireNotNull(call.argument<Int>(name))
@@ -121,6 +153,15 @@ class ToolsBridge private constructor(
         require(page.length in 1..96)
         val session = str("session")
         val phone = call.argument<Boolean>("local") == true
+        val desktopScope = call.argument<String>("desktopScope")
+        if (session == "desktop" || desktopScope != null || desktopPage?.id == page) {
+            if (session != "desktop" || desktopScope.isNullOrBlank() || phone || dedicatedSsh != null ||
+                call.argument<String>("sshScope") != null) throw Unavailable()
+            return try { desktop(page,desktopScope,call,call.arguments as Map<*,*>) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { throw LocalFailure(desktopPtyError(e)) }
+        }
+        if (call.method != "dispose" && desktopTarget() != null) throw Unavailable()
         val sshScope = sshPages.requestScope(page, session, call.argument("sshScope"), phone,
             page in localPages || page in pages)
         if (sshScope != null) {
@@ -337,6 +378,10 @@ class ToolsBridge private constructor(
     }
 
     fun close() {
+        lifecycle?.removeObserver(desktopLifecycle)
+        desktopPage?.close()
+        desktopPage = null
+        desktopTarget = { null }
         detach()
         pages.clear()
         localPages.clear()

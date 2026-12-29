@@ -44,7 +44,10 @@ internal class ModelProbePick private constructor(
         // 手动密钥由本人直接测试，不分配助手、不开通权限，也不把模型回文交给任何助手。
         if (!row.optBoolean("account")) return agent.isEmpty() &&
             (row.optBoolean("noAuth") || row.optString("apiKey").isNotBlank())
-        // 账号只复用此前用户已明确分配的同一个助手和模型，不借用 DSH 或推断新的消费方。
+        // 本机 DeepSeek 的目录由账号自己授权。空助手只允许下面的固定测试，不能成为桥的通用消费方。
+        if (agent.isEmpty()) return row.isDeepSeek() && row.optBoolean("signedIn") &&
+            row.optJSONArray("models") != null
+        // 指名助手的测试始终复用已分配的同一个助手和模型。
         return row.isHosted() && agent in ChannelAccess.clients && agent != ChannelAccess.agy &&
             agent in row.getJSONArray("agents").strings() && ChannelAccess.allowed(row, agent, model) &&
             runCatching { ChannelAccess.selected(row, agent) }.getOrNull() == model
@@ -69,6 +72,18 @@ internal class ModelProbes(
         private const val TIMEOUT = "测试超时，未自动重试。"
         private const val NOT_MODEL = "收到网页或非模型响应，请核对 API 地址和协议。"
 
+        // 本人测试独立登记，不造助手身份或对话票据。401 导致账号失效前应先退出登记。
+        suspend fun <T> asOwner(pick: ModelProbePick, block: suspend () -> T): T {
+            require(pick.agent.isEmpty())
+            val job = currentCoroutineContext().job
+            check(running.putIfAbsent(job, pick) == null)
+            return try {
+                block()
+            } finally {
+                running.remove(job)
+            }
+        }
+
         // 与账号写入串行。换密钥、撤权、暂停和删除都要中止已发出的网络请求。
         fun changed(rows: List<JSONObject>, removed: JSONObject?) {
             for ((job, pick) in running) {
@@ -91,7 +106,7 @@ internal class ModelProbes(
             else -> "模型服务返回异常状态（$code）。"
         })
 
-        private fun prompt(model: String, responses: Boolean): ByteArray {
+        fun prompt(model: String, responses: Boolean): ByteArray {
             val message = JSONObject().put("role", "user").put("content", "Reply with OK only.")
             val body = JSONObject().put("model", model).put("stream", true)
             if (responses) body.put("store", false).put("instructions", "Answer briefly.")
@@ -137,16 +152,18 @@ internal class ModelProbes(
         var status = 0
         var sse = false
         try {
-            // 登录账号由原有 Broker 在途登记和撤权。重复登记会把它自己处理的 401 误报为外部取消。
-            if (pick.agent.isEmpty()) running[job] = pick
             val row = checked()
-            val protocol: String
-            if (row.isHosted()) {
-                protocol = if (row.isPlan()) "responses" else "messages"
-                val selection = PlanSelection(pick.id, pick.revision, pick.model, pick.agent)
+            val protocol = if (row.isHosted()) {
                 failure = "账号服务未能完成请求，请检查授权或模型权限。"
-                accounts().stream(selection, prompt(pick.model, row.isPlan()), { status = 200; sse = true }, output)
-            } else {
+                val started = { status = 200; sse = true }
+                if (pick.agent.isEmpty()) {
+                    accounts().deepSeek.probe(pick, owner, started, output)
+                } else {
+                    val selection = PlanSelection(pick.id, pick.revision, pick.model, pick.agent)
+                    accounts().stream(selection, prompt(pick.model, row.isPlan()), started, output)
+                }
+                if (row.isPlan()) "responses" else "messages"
+            } else asOwner(pick) {
                 failure = "本机渠道配置不可用，请核对地址和协议。"
                 val mode = keyMode(row)
                 failure = CODEC
@@ -154,13 +171,13 @@ internal class ModelProbes(
                 val responses = mode == "openai" || mode == "responses"
                 val wire = prepare(mode, pick.model, if (responses) "responses" else "chat", true,
                     prompt(pick.model, responses))
-                protocol = wire.protocol
                 failure = CHANGED
                 val current = checked()
                 job.ensureActive()
                 failure = "本机渠道未通过请求校验，请核对模型、协议和地址。"
-                KeyTransport.stream(current, pick.model, protocol, wire.stream, wire.bytes,
+                KeyTransport.stream(current, pick.model, wire.protocol, wire.stream, wire.bytes,
                     { code, events -> status = code; sse = events }, output)
+                wire.protocol
             }
             failure = CHANGED
             checked()
@@ -171,6 +188,11 @@ internal class ModelProbes(
                 ProbeReply.State.OK -> result("测试成功，模型已返回文字。", true)
                 ProbeReply.State.EMPTY -> result("模型没有返回可用文字，请核对模型能力。")
                 ProbeReply.State.ERROR -> result("模型服务返回错误或回复中断。")
+                ProbeReply.State.DENIED -> result("模型服务拒绝请求，请检查此渠道的模型调用权限。")
+                ProbeReply.State.AUTH -> result("模型服务拒绝认证，请核对账号或密钥。")
+                ProbeReply.State.LIMIT -> result("模型服务额度不足或请求频率受限。")
+                ProbeReply.State.BUSY -> result("模型服务暂时不可用，请稍后重试。")
+                ProbeReply.State.FORMAT -> result("模型服务不接受该请求，请核对协议和模型。")
                 ProbeReply.State.INVALID -> result(NOT_MODEL)
             }
         } catch (e: TimeoutCancellationException) {
@@ -194,7 +216,6 @@ internal class ModelProbes(
         } catch (_: Exception) {
             return result(failure)
         } finally {
-            running.remove(job)
             output.clear()
         }
     }
@@ -202,7 +223,23 @@ internal class ModelProbes(
 
 /** 只核验完整的助手文字回复，不采信状态码、推理内容、工具参数或错误页。 */
 internal class ProbeReply : ByteArrayOutputStream() {
-    enum class State { OK, EMPTY, ERROR, INVALID }
+    enum class State { OK, EMPTY, ERROR, INVALID, DENIED, AUTH, LIMIT, BUSY, FORMAT }
+
+    // 与对话桥一致，错误的自由文本可能含凭据和误导性的数字。只看服务定义的分类字段。
+    private fun reason(detail: JSONObject): State {
+        for (key in listOf("code", "status", "type")) {
+            val value = detail.opt(key) as? String ?: continue
+            if (value.length > 64) continue
+            when (value.lowercase()) {
+                "permission_denied", "permission_error" -> return State.DENIED
+                "invalid_api_key", "unauthenticated", "authentication_error" -> return State.AUTH
+                "insufficient_quota", "resource_exhausted", "rate_limit_exceeded", "rate_limit_error" -> return State.LIMIT
+                "overloaded_error", "api_error" -> return State.BUSY
+                "invalid_request_error" -> return State.FORMAT
+            }
+        }
+        return State.ERROR
+    }
     var exceeded = false
         private set
 
@@ -218,7 +255,8 @@ internal class ProbeReply : ByteArrayOutputStream() {
     fun clear() { buf.fill(0); reset() }
 
     fun check(protocol: String, events: Boolean): State {
-        val body = toString("UTF-8").trim()
+        val raw = toString("UTF-8")
+        val body = raw.trim()
         if (body.isEmpty()) return State.EMPTY
         // 部分兼容网关用 text/plain 发送 SSE。完成条件要与实际推理所用的协议一致。
         val stream = events || body.startsWith("data:") || body.startsWith("event:") || body.startsWith(":")
@@ -227,9 +265,10 @@ internal class ProbeReply : ByteArrayOutputStream() {
         var text = false
         var done = false
         var error = false
+        var failure: State? = null
         fun string(item: Any?) = item is String && item.isNotBlank()
         fun objectList(root: JSONObject, name: String) = root.optJSONArray(name)?.objects().orEmpty()
-        fun read(json: String) {
+        fun read(json: String, errorEvent: Boolean = false) {
             if (ended) { error = true; return }
             // [DONE] 只表示传输停止。模型仍须按自身协议结束，不能用后续帧补齐截断的回复。
             if (json == "[DONE]") {
@@ -240,7 +279,12 @@ internal class ProbeReply : ByteArrayOutputStream() {
             ModelChannel.checkDepth(json)
             val item = JSONObject(json)
             val type = item.optString("type")
-            if (!item.isNull("error") || type in setOf("error", "response.failed", "response.incomplete")) error = true
+            val nested = item.optJSONObject("response")
+            if (errorEvent || !item.isNull("error") || nested?.isNull("error") == false ||
+                type in setOf("error", "response.failed")) {
+                failure = failure ?: reason(item.optJSONObject("error") ?: nested?.optJSONObject("error") ?: item)
+            }
+            if (type == "response.incomplete") error = true
             when (protocol) {
                 "chat" -> for (choice in objectList(item, "choices")) {
                     val message = choice.optJSONObject("delta") ?: choice.optJSONObject("message")
@@ -279,7 +323,7 @@ internal class ProbeReply : ByteArrayOutputStream() {
                         recognized = true
                         if (string(item.opt("delta"))) text = true
                     }
-                    val response = item.optJSONObject("response") ?: item
+                    val response = nested ?: item
                     if (type == "response.completed") done = true
                     if (response.optString("status") in setOf("failed", "incomplete", "cancelled") ||
                         (done && !response.isNull("status") && response.optString("status") != "completed")) error = true
@@ -308,15 +352,36 @@ internal class ProbeReply : ByteArrayOutputStream() {
         }
         if (stream) {
             val frame = StringBuilder()
-            for (line in body.lineSequence() + sequenceOf("")) {
-                if (line.isEmpty() && frame.isNotEmpty()) {
-                    read(frame.toString().trim())
+            var errorEvent = false
+            // 与聊天桥相同，只有实际收到的空行才能封口。单个换行和 EOF 不能代替空行。
+            val wire = raw.replace("\r\n", "\n").replace('\r', '\n')
+            var from = 0
+            var eventLine = false
+            while (from < wire.length) {
+                val end = wire.indexOf('\n', from)
+                if (end < 0) {
+                    if (wire.startsWith("data:", from) || wire.startsWith("event:", from)) error = true
+                    break
+                }
+                val line = wire.substring(from, end)
+                from = end + 1
+                if (line.isEmpty()) {
+                    if (frame.isNotEmpty()) read(frame.toString().trim(), errorEvent)
                     frame.clear()
+                    errorEvent = false
+                    eventLine = false
                 } else if (line.startsWith("data:")) frame.appendLine(line.removePrefix("data:").trimStart())
-                else if (line.startsWith("event:") && line.removePrefix("event:").trim() == "error") error = true
+                else if (line.startsWith("event:")) {
+                    eventLine = true
+                    if (line.removePrefix("event:").trim() == "error") {
+                        errorEvent = true
+                        error = true
+                    }
+                }
             }
+            if (eventLine || frame.isNotEmpty()) error = true
         } else read(body)
-        return when {
+        return failure ?: when {
             error -> State.ERROR
             !recognized -> State.INVALID
             !text -> State.EMPTY
