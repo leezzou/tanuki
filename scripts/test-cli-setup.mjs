@@ -1791,6 +1791,7 @@ test(program+' 首次请求被拒或计划账号断流时，单次授权保留�
     ['deepseek-login',null,'channel',''],['deepseek-login','403\n','localChannel',''],
     ['deepseek-login','403R\n',403,''],['deepseek-login','503\n',503,''],
     ['deepseek-login','422L\n','localFormat',''],['deepseek-login','422\n',422,''],
+    ['deepseek-login','422C\n','outputCap',''],['deepseek-login','409C\n','modelSettings',''],
     ['plan',partial,'stream','部分文字'],['plan',partial+failed,'stream','部分文字'],
     ['plan',partial+cut,'max_tokens','部分文字'],['plan',refusal,'refusal',codex?'':'模型拒绝']
   ]){

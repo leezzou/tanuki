@@ -169,8 +169,11 @@ internal class ModelProbes(
                 failure = CODEC
                 // 官方 OpenAI 和明确指定的 Responses 地址使用原协议，其余渠道沿用聊天请求转换。
                 val responses = mode == "openai" || mode == "responses"
-                val wire = prepare(mode, pick.model, if (responses) "responses" else "chat", true,
-                    prompt(pick.model, responses))
+                val from = if (responses) "responses" else "chat"
+                val payload = prompt(pick.model, responses)
+                val cap = withContext(agentStorageIo) { store.specs.outputCap(checked(), pick.model) }
+                val wire = if (cap == null) prepare(mode, pick.model, from, true, payload)
+                    else MagpieCodec.prepare(mode, pick.model, from, true, payload, cap)
                 failure = CHANGED
                 val current = checked()
                 job.ensureActive()
@@ -189,6 +192,7 @@ internal class ModelProbes(
                 ProbeReply.State.OK -> result("测试成功，模型已返回文字。", true)
                 ProbeReply.State.EMPTY -> result("模型没有返回可用文字，请核对模型能力。")
                 ProbeReply.State.ERROR -> result("模型服务返回错误或回复中断。")
+                ProbeReply.State.REFUSAL -> result("模型拒绝回答测试请求。可以改用其他模型。")
                 ProbeReply.State.DENIED -> result("模型服务拒绝请求，请检查此渠道的模型调用权限。")
                 ProbeReply.State.AUTH -> result("模型服务拒绝认证，请核对账号或密钥。")
                 ProbeReply.State.LIMIT -> result("模型服务额度不足或请求频率受限。")
@@ -201,6 +205,10 @@ internal class ModelProbes(
             return result(TIMEOUT)
         } catch (e: CancellationException) {
             throw e
+        } catch (_: MagpieCodec.OutputCapConflict) {
+            return result("本次请求未发送，请核对模型输出上限和思考预算。")
+        } catch (_: ModelSpecStore.Unavailable) {
+            return result("本机模型设置不可用，请打开模型详情检查。")
         } catch (e: PlanApiFailure) {
             return if (e.limited) result("账号额度不足或请求受限（${e.status}）。") else denied(e.status)
         } catch (_: KeyTransport.NonModelContent) {
@@ -224,7 +232,7 @@ internal class ModelProbes(
 
 /** 只核验完整的助手文字回复，不采信状态码、推理内容、工具参数或错误页。 */
 internal class ProbeReply : ByteArrayOutputStream() {
-    enum class State { OK, EMPTY, ERROR, INVALID, DENIED, AUTH, LIMIT, BUSY, FORMAT }
+    enum class State { OK, EMPTY, ERROR, INVALID, REFUSAL, DENIED, AUTH, LIMIT, BUSY, FORMAT }
 
     // 与对话桥一致，错误的自由文本可能含凭据和误导性的数字。只看服务定义的分类字段。
     private fun reason(detail: JSONObject): State {
@@ -253,9 +261,13 @@ internal class ProbeReply : ByteArrayOutputStream() {
 
     override fun write(bytes: ByteArray, off: Int, len: Int) { limit(len); super.write(bytes, off, len) }
     override fun write(one: Int) { limit(1); super.write(one) }
-    fun clear() { buf.fill(0); reset() }
+    // 复用流式解析器的结构化结论。测试弹窗不解析或转述供应商的拒答正文。
+    private var refused = false
+    fun markRefused() { refused = true }
+    fun clear() { buf.fill(0); reset(); refused = false }
 
     fun check(protocol: String, events: Boolean): State {
+        if (refused) return State.REFUSAL
         val raw = toString("UTF-8")
         val body = raw.trim()
         if (body.isEmpty()) return State.EMPTY

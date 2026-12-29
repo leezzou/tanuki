@@ -329,7 +329,8 @@ class _MultiModelListState extends State<_MultiModelList> {
 }
 
 class _ChannelScope extends StatefulWidget {
-  const _ChannelScope(this.row, this.clients);
+  const _ChannelScope(this.row, this.clients, {this.specs});
+  final _SpecCatalog? specs;
   final Wire row;
   final List<String> clients;
   @override
@@ -431,11 +432,22 @@ class _ChannelScopeState extends State<_ChannelScope> {
                     style: theme.textTheme.titleLarge,
                   ),
                   const SizedBox(height: 6),
-                  Text(
-                    '${catalog.length} 个模型 · 已开放给 ${active.length} 个助手',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
+                  Wrap(
+                    spacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        '${catalog.length} 个模型 · 已开放给 ${active.length} 个助手',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      if (widget.specs case final catalog?)
+                        TextButton(
+                          onPressed: () => catalog.open(context),
+                          child: const Text('模型详情'),
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 12),
                   _HubGroup('', [

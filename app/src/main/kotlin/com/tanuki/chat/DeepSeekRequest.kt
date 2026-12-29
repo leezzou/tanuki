@@ -10,7 +10,11 @@ private val deferredToolFields = setOf("name","input_schema","description","defe
 internal class LocalDeepSeekFormat : IllegalArgumentException()
 
 /** 正文与本次校验得到的协议标记一起传给官方接口，不重复解析整段历史。 */
-internal class DeepSeekMessages(val model: String, val body: ByteArray, val hasToolAddition: Boolean)
+internal class DeepSeekMessages(
+    val model: String, val body: ByteArray, val hasToolAddition: Boolean, val outputCap: Int? = null
+) {
+    fun withLimit(cap: Int?) = if (cap == null) this else DeepSeekMessages(model, body, hasToolAddition, cap)
+}
 
 /** 仅受管 Codex 支持回传同一账号签发的思考块。禁止远端工具和外部资源引用。 */
 internal fun deepSeekRequest(
@@ -146,8 +150,10 @@ private fun checkedRequest(
         }
     }
     if (loaded.isNotEmpty()) require(names.size > deferred.size)
+    // 不使用 optInt 的隐式字符串、浮点转换，保留调用方明确指定的较小上限。
+    val requested = if (input.isNull("max_tokens")) 8192 else requireNotNull(modelSpecPositive(input.opt("max_tokens")))
     val result = JSONObject().put("model",expected).put("messages",messages)
-        .put("stream",true).put("max_tokens",input.optInt("max_tokens",8192).coerceIn(1,131072))
+        .put("stream",true).put("max_tokens",requested.coerceAtMost(131072))
         .put("thinking", JSONObject().put("type", if (thinking) "enabled" else "disabled"))
     if (thinking) {
         val effort = input.getJSONObject("output_config").getString("effort")

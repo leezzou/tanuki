@@ -143,7 +143,7 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
     override fun logout(token: String) { platform(Endpoint.LOGOUT,token = token) }
     override suspend fun stream(token: String, data: DeepSeekMessages, started: () -> Unit, output: OutputStream) = coroutineScope {
         // 账号协议已经过授权校验，只做同协议的工具结构修正，不推断该账号拥有其他 API。
-        val wire = MagpieCodec.prepare("deepseek-login", data.model, "messages", true, data.body)
+        val wire = MagpieCodec.prepare("deepseek-login", data.model, "messages", true, data.body, data.outputCap)
         check(wire.protocol == "messages" && wire.stream)
         val messages = DeepSeekMessages(data.model, wire.bytes, data.hasToolAddition)
         request(Endpoint.MESSAGES,token,messages = messages,owner = this) { input ->

@@ -338,8 +338,21 @@ const managedGateway = (() => {
     out.tools=messageTools??permittedTools(body,tools,catalog);
     const gen = body.generationConfig ?? body.generation_config ?? body;
     if (system.length) out.system=system.join('\n\n');
-    const max=gen.max_output_tokens ?? gen.max_completion_tokens ?? gen.max_tokens ?? gen.maxOutputTokens;
-    if (Number.isSafeInteger(max) && max>0) out.maxTokens=max;
+    // 进入中间表示时不能丢弃较小的预算。冲突的请求字段不能按字段顺序任选一个。
+    const limits=[];
+    for (const source of [body,body.generationConfig,body.generation_config]) {
+      if(!source)continue;
+      for (const name of ['max_output_tokens','max_completion_tokens','max_tokens','maxOutputTokens']) {
+        const value=source[name];
+        if(value==null)continue;
+        ensure(Number.isSafeInteger(value) && value>0 && value<=2147483647);
+        limits.push(value);
+      }
+    }
+    if(limits.length) {
+      ensure(limits.every(value=>value===limits[0]));
+      out.maxTokens=limits[0];
+    }
     if (Number.isFinite(gen.temperature)) out.temperature=gen.temperature;
     const stop=gen.stop ?? gen.stop_sequences ?? gen.stopSequences;
     if (stop?.length) out.stop=typeof stop==='string'?[stop]:stop;
@@ -389,7 +402,33 @@ const managedGateway = (() => {
   }
 
   // 账号调用只发给本机抽象套接字。参数里没有可替换的 HTTP 上游、凭据或额外请求头。
-  async function planStream(route,body,signal,onStart,wire) {
+  // 受保护请求必须用本轮获准的工具重新组包。原协议独有的思考预算只进入手机本地控制行，
+  // 让宿主按实时模型设置校验。不注入目标请求体，也不把它误当成目标协议的思考等级。
+  function rebuiltBudget(protocol,original,outgoing) {
+    const entries=[];
+    if (protocol==='messages' && original.thinking && Object.hasOwn(original.thinking,'budget_tokens')) {
+      entries.push(original.thinking.budget_tokens);
+    } else if (protocol==='gemini') {
+      for (const gen of [original.generationConfig,original.generation_config]) {
+        if (!gen) continue;
+        for (const cfg of [gen.thinkingConfig,gen.thinking_config]) {
+          if (!cfg) continue;
+          for (const key of ['thinkingBudget','thinking_budget']) if (Object.hasOwn(cfg,key)) entries.push(cfg[key]);
+        }
+      }
+    }
+    if (!entries.length) return;
+    if (entries.length!==1) return 'invalid';
+    const value=entries[0];
+    // Gemini 的自动预算与关闭思考没有固定的最小输出要求。
+    if (protocol==='gemini' && (value===-1 || value===0)) return;
+    const limit=outgoing.max_tokens ?? outgoing.max_output_tokens ?? outgoing.generationConfig?.maxOutputTokens;
+    if (!Number.isSafeInteger(value) || value<1 || value>2147483647 || (limit!=null && value>=limit))
+      return 'invalid';
+    return String(value);
+  }
+
+  async function planStream(route,body,signal,onStart,wire,budget) {
     const {createConnection}=require('node:net');
     const {PassThrough}=require('node:stream');
     const uuid=/^[a-f0-9-]{36}$/;
@@ -408,6 +447,11 @@ const managedGateway = (() => {
       const tag=route.sessionTag;
       ensure(tag===undefined || typeof tag==='string' && /^[a-f0-9]{64}$/.test(tag));
       request=['plan',tag?'dsh2':'dsh',route.host,route.id,route.revision,...(tag?[tag]:[])].join(' ');
+    }
+    if (budget!==undefined) {
+      ensure((wire || origin && route.provider==='deepseek-login') &&
+        typeof budget==='string' && /^(?:invalid|[1-9][0-9]{0,9})$/.test(budget));
+      request+=' think='+budget;
     }
     const payload=Buffer.from(JSON.stringify(body));
     ensure(!signal?.aborted);
@@ -451,10 +495,14 @@ const managedGateway = (() => {
         const local=wire && /^(403|422|502|504)L$/.test(header);
         const remoteRefusal=origin && header==='403R';
         const localFormat=(wire || origin && route.provider==='deepseek-login') && header==='422L';
-        if (wire ? !remote && !local : !remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header)) return fail();
+        // 仅受管密钥和已协商协议的独立账号可返回本机设置冲突。上游普通 HTTP 状态不能冒充它。
+        const setting=(wire && !submitted || origin && route.provider==='deepseek-login') &&
+          (header==='422C'?'outputCap':header==='409C'?'modelSettings':null);
+        if (!setting && (wire ? !remote && !local : !remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header))) return fail();
         socket.off('data',read);
         result=new PassThrough();
         result.statusCode=Number(header.slice(0,3));
+        result.setting=setting;
         result.localFormat=localFormat;
         result.localRejection=origin && header==='403' || local && header==='403L';
         result.source=remote?.[2];
@@ -1715,7 +1763,8 @@ const managedGateway = (() => {
           source==='gemini' && normalized?.messages.some(m=>m.role==='tool');
         const raw=!pass && !protectedTurn;
         response=await planStream(route,raw?body:value,controller.signal,start,
-          {from:raw?protocol:source,stream:raw || pass?stream:true});
+          {from:raw?protocol:source,stream:raw || pass?stream:true},
+          !raw && !pass ? rebuiltBudget(protocol,body,value) : undefined);
         // 收到成功状态后即使实际协议与预判不同，后续解析失败也不能被当作可重试网络异常。
         if (response.statusCode===200) checkedStream=true;
         if (response.statusCode===200 && response.source!==source) {
@@ -1725,7 +1774,8 @@ const managedGateway = (() => {
           chatMessages=source==='chat' && protocol==='messages';
         }
       } else if (hosted) {
-        response=await planStream(route,value,controller.signal,start);
+        response=await planStream(route,value,controller.signal,start,undefined,
+          login && route.statusOrigin===true ? rebuiltBudget(protocol,body,value) : undefined);
       } else {
         const target=destination(route,source,model,!pass || stream);
         const headers=headersFor(route,source);
@@ -1739,6 +1789,7 @@ const managedGateway = (() => {
           // 不把手机上过期的凭据描述成服务端拒绝。接入其他 API 的普通 HTTP 响应没有这项标记。
           if((hosted || key) && response.localRejection===true)onModelIncomplete?.('localChannel');
           if((login || key) && response.localFormat===true)onModelIncomplete?.('localFormat');
+          if((login || key) && response.setting)onModelIncomplete?.(response.setting);
           onModelStatus?.(response.statusCode);
           res.writeHead(response.statusCode,{'content-type':'application/json','x-should-retry':'false'});
           res.end('{"error":{"message":"Channel unavailable"}}');

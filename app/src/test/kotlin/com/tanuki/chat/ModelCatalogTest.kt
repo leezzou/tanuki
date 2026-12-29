@@ -49,6 +49,31 @@ class ModelCatalogTest {
         .put("models", org.json.JSONArray().put(JSONObject().put("name", "models/$id")))
         .put("nextPageToken", cursor).toString()
 
+    @Test fun previewSeparatesVerifiedFactsFromWireAndFiltersSecretEcho() = runBlocking {
+        val result = CompletableDeferred<ModelCatalog.Result>()
+        val catalog = ModelCatalog { url ->
+            Page(url, """{"models":[{"name":"models/model-x","inputTokenLimit":8096,"outputTokenLimit":321},
+                {"name":"models/fixture-only","outputTokenLimit":8}]}""")
+        }
+        val wire = catalog.preview("lookup", { _, info -> result.complete(info) }) { profile() }
+        assertEquals(listOf("model-x"), wire)
+        val specs = result.await().specs
+        assertEquals(8096, specs["model-x"]?.inputLimit)
+        assertEquals(321, specs["model-x"]?.outputLimit)
+        assertNull(specs["fixture-only"])
+    }
+
+    @Test fun hostedFactsOnlyIncludeModelsAllowedByTheAccount() {
+        val specs = ModelSpecCatalog(DEEPSEEK_PROVIDER)
+        val data = JSONObject("""{"data":[{"id":"chat","max_output_tokens":54,"input_modalities":["text"]},
+            {"id":"image-only","input_modalities":["image"]},
+            {"id":"not-chat","api_capabilities":{"embeddings":{}}}]}""")
+        assertEquals(listOf("chat"), deepSeekModels(data, specs).keys.toList())
+        assertEquals(54, specs["chat"]?.outputLimit)
+        assertNull(specs["image-only"])
+        assertNull(specs["not-chat"])
+    }
+
     @Test fun googleEncodesOpaqueTokenWithoutFollowingUrlsOrChangingOrigin() = runBlocking {
         val pages = mutableListOf<Page>()
         val result = ModelCatalog { url ->

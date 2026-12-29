@@ -30,6 +30,11 @@ func run(in io.Reader, out io.Writer) (ok bool) {
 		return false
 	}
 	name, stream, wire, err := gateway.DouyaPrepare(frame, body)
+	if err == gateway.ErrDouyaOutputCap {
+		// 只回传固定状态。旧版宿主也会把此行视作无效帧，绝不拿它发出上游请求。
+		fmt.Fprintln(out, "output_cap_conflict")
+		return false
+	}
 	if err != nil {
 		return false
 	}

@@ -85,13 +85,18 @@ class ChannelUsageDeviceTest {
         private val revision = accounts.get(id).getString("revision")
         private fun report() = ChannelUsageLedger(vault()).summary(id, revision, 30)
 
-        private suspend fun probe(): Boolean {
+        private suspend fun probe(refusal: Boolean = false): Boolean {
             val pick = ModelProbePick.read(mapOf(
                 "id" to "", "lookup" to "fixture", "scope" to "phone", "profileId" to id,
                 "revision" to revision, "editRevision" to ChannelAccess.editRevision(accounts.get(id)),
                 "model" to one, "agent" to "", "confirmed" to true
             ))
-            return probes.test(pick) { true }["ok"] == true
+            val result = probes.test(pick) { true }
+            if (refusal) {
+                check(result["message"] == "模型拒绝回答测试请求。可以改用其他模型。")
+                check(answer !in result.toString() && failureText !in result.toString())
+            }
+            return result["ok"] == true
         }
 
         private fun grant(program: AgentProgram): KeyPasses.Grant {
@@ -113,8 +118,9 @@ class ChannelUsageDeviceTest {
             val body = ByteArrayOutputStream()
             val markers = mutableListOf<Pair<Int, Boolean>>()
             ActiveModelRequests.run(request.choice) {
-                request.checked()
-                val wire = MagpieCodec.prepare(request.mode, model, from, true, data.toString().toByteArray())
+                val cap = request.outputCap()
+                check(cap == if (isCodex) 37 else 128)
+                val wire = MagpieCodec.prepare(request.mode, model, from, true, data.toString().toByteArray(), cap)
                 check(wire.protocol == "chat")
                 request.stream(request.checked(), wire, { status, events -> markers.add(status to events) }, body)
             }
@@ -138,14 +144,23 @@ class ChannelUsageDeviceTest {
             val length = headers.single { it.startsWith("Content-Length:") }.substringAfter(':').trim().toInt()
             check(length in 1..32768)
             val source = String(ByteArray(length).also(input::readFully), Charsets.UTF_8)
-            check(JSONObject(source).getString("model") == if (index == 2) two else one)
-            check(secret !in source && (index == 0 || prompt in source))
-            val streaming = index == 0 || index == 2
+            val received = JSONObject(source)
+            check(received.getString("model") == if (index == 2) two else one)
+            // 从实际 HTTP 正文核对独立测试和两类助手。第二个模型有更低的 CLI 原始限制。
+            val field = listOf("max_tokens", "max_completion_tokens").single { received.has(it) }
+            check(received.getInt(field) == if (index == 2) 64 else 37)
+            check(secret !in source && (index <= 0 || prompt in source))
+            val streaming = index <= 0 || index == 2
             val code = if (index == 3) 429 else 200
             val content = if (streaming) "text/event-stream" else "application/json"
             val counts = """{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}"""
             val reply = when {
                 code != 200 -> """{"error":{"message":"$failureText"}}"""
+                index == -1 -> """data: {"choices":[{"delta":{"content":"$answer","refusal":"$failureText"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"""
                 streaming -> """data: {"choices":[{"delta":{"content":"$answer"},"finish_reason":"stop"}]}
 
 data: {"choices":[],"usage":$counts}
@@ -161,9 +176,18 @@ data: [DONE]
 
         suspend fun exercise() = coroutineScope {
             server.soTimeout = 25_000
-            val endpoint = async(Dispatchers.IO) { repeat(4) { index -> server.accept().use { respond(it, index) } } }
+            val endpoint = async(Dispatchers.IO) { for (index in -1..3) server.accept().use { respond(it, index) } }
             try {
                 check(report()["requests"] == 0L)
+                val row = accounts.get(id)
+                for ((model, limit) in listOf(one to 37, two to 128)) {
+                    val read = accounts.specs.read(row, model, "fixture")
+                    accounts.specs.set(row, model, "fixture", ChannelAccess.editRevision(row),
+                        read["specRevision"] as String, mapOf("outputCap" to limit))
+                    check(AccountProfiles(vault()).specs.outputCap(row, model) == limit)
+                }
+                check(!probe(refusal = true))
+                check(report()["health"] == "REFUSAL" && report()["healthTest"] == true)
                 check(probe())
                 check(report()["health"] == "SUCCESS" && report()["healthTest"] == true)
                 accounts.changeAccess(id, mapOf("visible" to listOf(codex.name, claude.name)))
@@ -178,8 +202,8 @@ data: [DONE]
             }
 
             val saved = report()
-            check(saved["requests"] == 4L && saved["tests"] == 1L && saved["success"] == 3L)
-            check(saved["failed"] == 1L && saved["totalMissing"] == 1L && saved["totalTokens"] == 18L)
+            check(saved["requests"] == 5L && saved["tests"] == 2L && saved["success"] == 3L)
+            check(saved["failed"] == 2L && saved["totalMissing"] == 2L && saved["totalTokens"] == 18L)
             check(saved["inputTokens"] == 12L && saved["outputTokens"] == 6L)
             check(saved["damaged"] == false && saved["truncated"] == false && saved["overflow"] == false)
             check(saved["health"] == "RATE_LIMIT" && saved["healthStatus"] == 429 && saved["healthTest"] == false)
@@ -231,7 +255,7 @@ data: [DONE]
             windows(replacement, current)
         }
 
-        // 历史样本只用于检查 UTC 日界和时间范围。设备时钟不变，样本不参与上游四次调用。
+        // 历史样本只用于检查 UTC 日界和时间范围。设备时钟不变，样本不参与上游五次调用。
         private fun windows(channel: String, version: String) {
             val day = 86_400_000L
             val today = 20_000L * day

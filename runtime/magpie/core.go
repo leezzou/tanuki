@@ -7,6 +7,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -14,11 +15,26 @@ const DouyaLimit = 12 << 20
 
 var invalidFrame = errors.New("invalid request")
 
-// 仅接收协议名称。无用户 URL、密钥、账号目录或可指定的上游。
+// ErrDouyaOutputCap 仅用于固定的本地拒绝标记，不向桥回显请求或供应商信息。
+var ErrDouyaOutputCap = errors.New("模型输出上限与请求冲突")
+
+// 仅接收协议、请求身份与本轮限制。无用户 URL、密钥、账号目录或可指定的上游。
 type DouyaFrame struct {
 	Version           int
 	Mode, Model, From string
 	Stream            bool
+	OutputCap         mobileCapValue `json:"outputCap,omitempty"`
+}
+
+// 原样保存帧中的 JSON 标量，拒绝重复的上限，不让后一项覆盖先前较小的值。
+type mobileCapValue string
+
+func (cap *mobileCapValue) UnmarshalJSON(raw []byte) error {
+	if *cap != "" {
+		return invalidFrame
+	}
+	*cap = mobileCapValue(raw)
+	return nil
 }
 
 func mobileProtocol(name string) provider.Protocol {
@@ -97,12 +113,28 @@ func mobileBound(proto provider.Protocol, model string, body []byte) bool {
 // 每次仅生成一个已授权的请求，拒绝、超时和半截流均交回调用者，绝不自动重发。
 func DouyaPrepare(f DouyaFrame, body []byte) (string, bool, []byte, error) {
 	from := mobileProtocol(f.From)
-	if f.Version != 1 || f.Model == "" || strings.ContainsAny(f.Model, "\n\r\t") || from == "" || !mobileBound(from, f.Model, body) {
+	validVersion := f.Version == 1 && f.OutputCap == "" || f.Version == 2 && f.OutputCap != ""
+	if !validVersion || f.Model == "" || strings.ContainsAny(f.Model, "\n\r\t") || from == "" || !mobileBound(from, f.Model, body) {
 		return "", false, nil, invalidFrame
 	}
 	p, err := mobileProvider(f.Mode, from)
 	if err != nil {
 		return "", false, nil, invalidFrame
+	}
+	var limit int
+	if f.Version == 2 {
+		limit, err = mobileTokens(string(f.OutputCap), 1)
+		if err != nil {
+			return "", false, nil, err
+		}
+		// 与宿主既有 DeepSeek 托管账号的技术上限一致，不影响 API Key 渠道。
+		if f.Mode == "deepseek-login" && limit > 131072 {
+			return "", false, nil, ErrDouyaOutputCap
+		}
+		limit, _, err = mobileLimit(from, f.Mode, body, limit, false)
+		if err != nil {
+			return "", false, nil, err
+		}
 	}
 	var server Server
 	apis := server.usable(p, f.Model)
@@ -158,6 +190,12 @@ func DouyaPrepare(f DouyaFrame, body []byte) (string, bool, []byte, error) {
 		body = googleToolRefLoops(to, body)
 		body = geminiTypes(body, false)
 	}
+	if limit > 0 {
+		_, body, err = mobileLimit(to, f.Mode, body, limit, true)
+		if err != nil {
+			return "", false, nil, err
+		}
+	}
 	if !mobileBound(to, f.Model, body) {
 		return "", false, nil, invalidFrame
 	}
@@ -170,4 +208,165 @@ func DouyaPrepare(f DouyaFrame, body []byte) (string, bool, []byte, error) {
 		name = "messages"
 	}
 	return name, stream, body, nil
+}
+
+// 有上限时只校验与上限相关的协议字段。重复键、互斥别名和不支持的类型不能默默带过。
+func mobileOne(obj gjson.Result, names ...string) (string, gjson.Result, error) {
+	var key string
+	var field gjson.Result
+	var err error
+	obj.ForEach(func(k, v gjson.Result) bool {
+		for _, name := range names {
+			if !strings.EqualFold(k.String(), name) {
+				continue
+			}
+			if k.String() != name || key != "" {
+				err = ErrDouyaOutputCap
+				return false
+			}
+			key, field = name, v
+			break
+		}
+		return true
+	})
+	return key, field, err
+}
+
+// 输出上限为正整数。Gemini 的思考预算另允许 -1（自动）和 0（关闭）。
+func mobileTokens(raw string, minimum int64) (int, error) {
+	n, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || n < minimum {
+		return 0, ErrDouyaOutputCap
+	}
+	return int(n), nil
+}
+
+// 只在明确设置上限时调用。取转换前和转换后各自更低的限制，不干预转译器的思考等级映射。
+func mobileLimit(proto provider.Protocol, mode string, body []byte, limit int, write bool) (int, []byte, error) {
+	container := gjson.ParseBytes(body)
+	if !container.IsObject() {
+		return 0, nil, invalidFrame
+	}
+	name, field, err := mobileOne(container, "max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens")
+	if err != nil {
+		return 0, nil, err
+	}
+	var wrapper string
+	var budget gjson.Result
+	switch proto {
+	case provider.Chat:
+		if name != "" && name != "max_tokens" && name != "max_completion_tokens" {
+			return 0, nil, ErrDouyaOutputCap
+		}
+		if name == "" {
+			name = "max_tokens"
+			if mode == "openai" {
+				name = "max_completion_tokens"
+			}
+		}
+	case provider.Responses:
+		if name != "" && name != "max_output_tokens" {
+			return 0, nil, ErrDouyaOutputCap
+		}
+		name = "max_output_tokens"
+	case provider.Anthropic:
+		if name != "" && name != "max_tokens" {
+			return 0, nil, ErrDouyaOutputCap
+		}
+		name = "max_tokens"
+	case provider.Gemini:
+		if name != "" {
+			return 0, nil, ErrDouyaOutputCap
+		}
+		key, config, e := mobileOne(container, "generationConfig", "generation_config")
+		if e != nil {
+			return 0, nil, e
+		}
+		if key == "" {
+			wrapper, name = "generationConfig", "maxOutputTokens"
+			break
+		}
+		if !config.IsObject() {
+			return 0, nil, ErrDouyaOutputCap
+		}
+		container = config
+		name, field, err = mobileOne(config, "maxOutputTokens", "max_output_tokens", "max_tokens", "max_completion_tokens")
+		if err != nil || name != "" && name != "maxOutputTokens" && name != "max_output_tokens" {
+			return 0, nil, ErrDouyaOutputCap
+		}
+		if name == "" {
+			name = "maxOutputTokens"
+			if key == "generation_config" {
+				name = "max_output_tokens"
+			}
+		}
+		_, thinking, e := mobileOne(config, "thinkingConfig", "thinking_config")
+		if e != nil {
+			return 0, nil, e
+		}
+		if thinking.IsObject() {
+			_, budget, err = mobileOne(thinking, "thinkingBudget", "thinking_budget")
+		}
+	default:
+		return 0, nil, invalidFrame
+	}
+	// Magpie 同时接收部分 Chat 客户端发送的 Messages 思考预算。
+	if proto == provider.Chat || proto == provider.Anthropic {
+		_, thinking, e := mobileOne(container, "thinking")
+		if e != nil {
+			return 0, nil, e
+		}
+		if thinking.IsObject() {
+			_, budget, err = mobileOne(thinking, "budget_tokens")
+		}
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var existing int
+	if field.Raw != "" {
+		existing, err = mobileTokens(field.Raw, 1)
+		if err != nil {
+			return 0, nil, err
+		}
+		limit = min(limit, existing)
+	}
+	if budget.Raw != "" {
+		minimum := int64(1)
+		if proto == provider.Gemini {
+			minimum = -1
+		}
+		n, e := mobileTokens(budget.Raw, minimum)
+		// 不缩减思考预算，也不把冲突的请求改成关闭思考后再发。
+		if e != nil || n >= limit {
+			return 0, nil, ErrDouyaOutputCap
+		}
+	}
+	if !write || existing == limit {
+		return limit, body, nil
+	}
+
+	// 只替换目标数值或在对象起始处补一个字段，保留工具入参、长整数、思考签名和原始编码。
+	start, end := field.Index, field.Index+len(field.Raw)
+	text := strconv.Itoa(limit)
+	if field.Raw == "" {
+		start = container.Index + 1
+		end = start
+		text = `"` + name + `":` + text
+		if wrapper != "" {
+			text = `"` + wrapper + `":{` + text + `}`
+		}
+		if !strings.HasPrefix(strings.TrimLeft(container.Raw[1:], " \n\r\t"), "}") {
+			text += ","
+		}
+	}
+	size := len(body) - (end - start) + len(text)
+	if size > DouyaLimit || start < 0 || end > len(body) {
+		return 0, nil, invalidFrame
+	}
+	patched := make([]byte, 0, size)
+	patched = append(patched, body[:start]...)
+	patched = append(patched, text...)
+	return limit, append(patched, body[end:]...), nil
 }

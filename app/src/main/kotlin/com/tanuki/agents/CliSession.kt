@@ -59,6 +59,8 @@ internal class CliSession(
         val step = if (navigated) "浏览器已接收打开指令。" else ""
         val reason = when (cause) {
             "localLimit" -> return "${step}后续请求过大，本机未发送给模型。请精简上下文或图片后重试"
+            "outputCap" -> return "${step}本轮未完成。本机未发送请求，请核对模型输出上限和思考预算"
+            "modelSettings" -> return "${step}本轮未完成。本机模型设置无法读取，请重新打开模型详情"
             "localFormat" -> return "${step}本机未发送这次请求，消息或工具结果格式不兼容，本轮未完成。请新建会话重试"
             "localChannel" -> return "${step}本机未能确认这次模型请求，本轮未完成。请核对渠道权限后重试"
             "toolHistory" -> return if (provider == "deepseek-login")

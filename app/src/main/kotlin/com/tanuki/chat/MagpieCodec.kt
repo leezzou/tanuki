@@ -16,6 +16,7 @@ internal object MagpieCodec {
     const val MAX = 12 * 1024 * 1024
     val protocols = setOf("messages", "responses", "chat", "gemini")
     data class Wire(val protocol: String, val stream: Boolean, val bytes: ByteArray)
+    class OutputCapConflict : IllegalArgumentException("模型输出上限与本次请求冲突")
     private val slots = Semaphore(2)
     @Volatile private var executable: File? = null
 
@@ -24,12 +25,15 @@ internal object MagpieCodec {
     }
 
     suspend fun prepare(
-        mode: String, model: String, from: String, stream: Boolean, bytes: ByteArray,
+        mode: String, model: String, from: String, stream: Boolean, bytes: ByteArray, outputCap: Int? = null,
     ): Wire = withContext(Dispatchers.IO) {
         require(from in protocols && ChannelAccess.valid(model) && bytes.size in 1..MAX)
+        if (outputCap != null && outputCap <= 0) throw OutputCapConflict()
         val file = checkNotNull(executable)
         check(file.isFile && file.canExecute())
-        val header = JSONObject().put("version", 1).put("mode", mode).put("model", model)
+        // 未设置上限时沿用原有帧。旧转换器不认识版本 2，必须拒绝而不能忽略硬上限。
+        val header = JSONObject().put("version", if (outputCap == null) 1 else 2).put("mode", mode).put("model", model)
+            .apply { if (outputCap != null) put("outputCap", outputCap) }
             .put("from", from).put("stream", stream).toString() + "\n"
         withTimeout(15_000) {
             slots.withPermit {
@@ -70,6 +74,7 @@ internal object MagpieCodec {
                 append(c.toChar())
             }
         }.split(' ')
+        if (header.singleOrNull() == "output_cap_conflict" && input.read() == -1) throw OutputCapConflict()
         require(header.size == 3 && header[0] in protocols)
         val stream = header[1].toBooleanStrict()
         val size = header[2].toInt()

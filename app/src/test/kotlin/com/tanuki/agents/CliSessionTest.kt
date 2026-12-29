@@ -977,7 +977,7 @@ class CliSessionTest {
                 h.client.receive()
                 h.send("""{"type":"ready"}""")
                 h.events.receive()
-                for (cause in listOf("permission_error","refusal","pause_turn","stream","max_tokens","toolReference","localChannel","localFormat","private")) {
+                for (cause in listOf("permission_error","refusal","pause_turn","stream","max_tokens","toolReference","localChannel","localFormat","outputCap","modelSettings","private")) {
                     h.cli.prompt("合成回归")
                     h.client.receive()
                     h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
@@ -992,8 +992,10 @@ class CliSessionTest {
                     val message = event["message"].toString()
                     assertFalse("private" in message || "403" in message || "502" in message)
                     assertTrue("未完成" in message)
-                    if (cause in setOf("localChannel","localFormat")) assertTrue("本机" in message && "DeepSeek" !in message)
-                    if (cause !in setOf("private","toolReference","localChannel","localFormat")) assertTrue("DeepSeek" in message)
+                    if (cause == "outputCap") assertTrue("输出上限" in message)
+                    if (cause == "modelSettings") assertTrue("模型设置" in message)
+                    if (cause in setOf("localChannel","localFormat","outputCap","modelSettings")) assertTrue("本机" in message && "DeepSeek" !in message)
+                    if (cause !in setOf("private","toolReference","localChannel","localFormat","outputCap","modelSettings")) assertTrue("DeepSeek" in message)
                 }
             } finally { h.cli.close(); worker.cancelAndJoin() }
         }

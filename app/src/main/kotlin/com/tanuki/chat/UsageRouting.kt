@@ -78,6 +78,7 @@ private suspend fun AccountProfiles.measureInference(
                         usage.copy(outcome = probe.testOutcome(protocol, events))
                     else -> usage
                 }
+                if (result.outcome == UsageOutcome.REFUSAL) probe?.markRefused()
                 recordUsage(choice.id, choice.revision, choice.model, choice.agent, result)
             }
         } catch (_: Exception) {
@@ -92,6 +93,7 @@ private fun ProbeReply.testOutcome(protocol: String, events: Boolean): UsageOutc
 ) {
     ProbeReply.State.OK -> UsageOutcome.SUCCESS
     ProbeReply.State.EMPTY, ProbeReply.State.FORMAT -> UsageOutcome.MODEL
+    ProbeReply.State.REFUSAL -> UsageOutcome.REFUSAL
     ProbeReply.State.DENIED -> UsageOutcome.FORBIDDEN
     ProbeReply.State.AUTH -> UsageOutcome.AUTH
     ProbeReply.State.LIMIT -> UsageOutcome.RATE_LIMIT

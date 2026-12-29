@@ -48,6 +48,14 @@ internal fun checkedServiceUrl(value: String): String {
     return value.trimEnd('/')
 }
 
+// 只用于本地用量和模型设置。请求及票据必须始终核验实时 revision。
+internal fun JSONObject.settingsRevision(): String {
+    if (!isDeepSeek() || !has("settingsRevision")) return getString("revision")
+    val saved = getString("settingsRevision")
+    require(saved.isNotBlank() && saved.length <= 180 && '|' !in saved)
+    return saved
+}
+
 internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 
@@ -125,13 +133,14 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
 
     val waiting = WaitingDshModels(vault)
     private val usageLedger = ChannelUsageLedger(vault)
+    val specs = ModelSpecStore(vault)
 
     // 已发送的请求即使被取消也要结算。写入与账号编辑共用队列，防止旧请求复活已删除的账本。
     internal suspend fun recordUsage(id: String, revision: String, model: String, client: String, usage: ChannelUsage) =
         withContext(NonCancellable + agentStorageIo) {
             val row = find(id) ?: return@withContext
             if (row.optString("revision") == revision && ChannelAccess.managedGateway(row)) {
-                usageLedger.record(id, revision, model, client, usage)
+                usageLedger.record(id, row.settingsRevision(), model, client, usage)
             }
         }
 
@@ -139,7 +148,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         val row = requireNotNull(find(id))
         require(revision.isNotBlank() && editRevision.isNotBlank() && row.optString("revision") == revision &&
             ChannelAccess.editRevision(row) == editRevision && ChannelAccess.managedGateway(row))
-        return usageLedger.summary(id, revision, days)
+        return usageLedger.summary(id, row.settingsRevision(), days)
     }
 
     companion object {
@@ -182,7 +191,10 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         vault.put("profiles", JSONArray(rows).toString())
         ActiveModelRequests.changed(rows, removed)
         removed?.getString("id")?.let { id ->
-            if (rows.none { it.optString("id") == id }) usageLedger.forget(id)
+            if (rows.none { it.optString("id") == id }) {
+                usageLedger.forget(id)
+                specs.clear(id)
+            }
         }
     }
     // 保持已有会话的连接身份，避免旧设置页覆盖之后保存的渠道、授权和默认绑定。
@@ -192,7 +204,11 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map { row ->
-        val visible = ChannelAccess.projection(row) + ("usageAvailable" to ChannelAccess.managedGateway(row))
+        val visible = ChannelAccess.projection(row) + mapOf(
+            "usageAvailable" to ChannelAccess.managedGateway(row),
+            "modelSpecAvailable" to (ModelSpecStore.supports(row) &&
+                (!row.optBoolean("account") || row.optBoolean("signedIn")) && ChannelAccess.catalog(row).isNotEmpty())
+        )
         val pending = row.getJSONArray("agents").strings().filter { pendingDsh(row, it) }
         if (pending.isEmpty()) visible else visible + ("reviewDsh" to pending)
     }
@@ -339,7 +355,17 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
             if (current.optString("model") !in models) current.put("model",models.keys.firstOrNull().orEmpty())
         }
         val usable=signedIn && issue.isEmpty() && ChannelAccess.catalog(current).isNotEmpty()
-        if (renewed || previous==null || usable!=ChannelAccess.available(current)) {
+        val changedLogin = previous != null && current.isDeepSeek() && signedIn != previous.optBoolean("signedIn")
+        if (renewed || previous == null || changedLogin || usable != ChannelAccess.available(current)) {
+            // 临时空目录仍要撤销旧请求，但要让模型重新上架时沿用同一登录期的预算。
+            // 旧记录以原 revision 为归属。真正换票、退出或重登后不再沿用。
+            // 登录后第一次取得目录时，还没有可用授权，仍以第一次实际可用的版本开始记账。
+            val retained = previous != null && (current.has("settingsRevision") || ChannelAccess.available(current))
+            if (current.isDeepSeek() && retained && !renewed && !changedLogin && signedIn) {
+                current.put("settingsRevision", current.settingsRevision())
+            } else {
+                current.remove("settingsRevision")
+            }
             current.put("revision",UUID.randomUUID().toString())
         }
         current.put("signedIn",signedIn).put("available",usable).put("issue",issue)
