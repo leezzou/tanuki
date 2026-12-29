@@ -75,11 +75,19 @@ def main():
         directory = Path(raw)
         source(directory)
         overlay = directory / "overlay.json"
-        overlay.write_text(json.dumps({"Replace": {
+        files = {
             str(directory / "internal/gateway/douya_mobile.go"): str(HERE / "core.go"),
             str(directory / PKG / "main.go"): str(HERE / "main.go")
-        }}))
+        }
+        if args.host:
+            # go vet 需要实际的包目录。测试文件只覆盖主机测试构建，不随 Android 包分发。
+            (directory / PKG).mkdir(parents=True, exist_ok=True)
+            files[str(directory / PKG / "main_test.go")] = str(HERE / "core_test.go")
+        overlay.write_text(json.dumps({"Replace": files}))
         common = ["-trimpath", "-mod=readonly", "-buildvcs=false", "-overlay", str(overlay)]
+        if args.host:
+            subprocess.run(["go", "test", *common, "-count=1", "-run", "^TestMobileOutput", PKG],
+                           env=env, cwd=directory, check=True)
         binary = out / ("gateway-test" if args.host else "jniLibs/arm64-v8a/libdouya-magpie.so")
         binary.parent.mkdir(parents=True, exist_ok=True)
         print("编译 Magpie 协议转换器 " + TAG, flush=True)

@@ -53,6 +53,10 @@ internal class KeyPasses(
             row: JSONObject, wire: MagpieCodec.Wire, started: (Int, Boolean) -> Unit, output: OutputStream
         ) = store.streamMeasuredKey(choice, row, wire, started, output)
 
+        suspend fun outputCap(): Int? = withContext(agentStorageIo) {
+            store.specs.outputCap(checked(), binding.model)
+        }
+
         suspend fun checked(): JSONObject = withContext(agentStorageIo) {
             check(owner?.invoke() != false)
             val row = binding.requireAvailable(store)
@@ -127,9 +131,9 @@ internal object KeyPort {
                 }) {
                     ActiveModelRequests.run(grant.choice) {
                         failure = "403L"
-                        grant.checked()
+                        val cap = grant.outputCap()
                         failure = "422L"
-                        val wire = MagpieCodec.prepare(grant.mode, grant.binding.model, protocol, stream, payload)
+                        val wire = MagpieCodec.prepare(grant.mode, grant.binding.model, protocol, stream, payload, cap)
                         failure = "403L"
                         val row = grant.checked()
                         currentCoroutineContext().ensureActive()
@@ -141,6 +145,10 @@ internal object KeyPort {
                     }
                 }
             }
+        } catch (_: MagpieCodec.OutputCapConflict) {
+            if (!started) status("422C")
+        } catch (_: ModelSpecStore.Unavailable) {
+            if (!started) status("409C")
         } catch (_: Exception) {
             // 收到首字后只能结束流，不写第二个状态头，不回显网络异常或服务端正文。
             if (!started) status(failure)

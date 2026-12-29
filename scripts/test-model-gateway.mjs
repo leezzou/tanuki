@@ -1719,16 +1719,16 @@ test('已核对的手机渠道区分本机拒绝与服务 403，旧版状态码�
     onDenied:()=>assert.fail(),onModelStatus:c=>statuses.push(c),onModelIncomplete:c=>causes.push(c)}));
   for(const [negotiated,line,expected] of [[true,'403',403],[true,'403R',403],[false,'403',403],
       [false,'403R',400],[true,'403RR',400],[true,'401',401],
-      [true,'422L',422],[true,'422',422]]) {
+      [true,'422L',422],[true,'422',422],[true,'422C',422],[true,'409C',409]]) {
     header=line;mark=negotiated;
     const response=await fetch(local+'/v1/messages',{method:'POST',headers:{'x-api-key':token},
       body:JSON.stringify(sample('messages'))});
     assert.equal(response.status,expected,line);
     assert.ok(!(await response.text()).includes('fixture-detail'));
   }
-  assert.deepEqual(messages,['plan cli2','plan cli2','plan cli','plan cli','plan cli2','plan cli2','plan cli2','plan cli2']);
-  assert.deepEqual(causes,['localChannel','localFormat']);
-  assert.deepEqual(statuses,[403,403,403,502,502,401,422,422]);
+  assert.deepEqual(messages,['plan cli2','plan cli2','plan cli','plan cli','plan cli2','plan cli2','plan cli2','plan cli2','plan cli2','plan cli2']);
+  assert.deepEqual(causes,['localChannel','localFormat','outputCap','modelSettings']);
+  assert.deepEqual(statuses,[403,403,403,502,502,401,422,422,422,409]);
 });
 
 test('Claude 经直连 Key 遇到流内错误或截断，保留已输出的文字、不冒充 HTTP 失败且不能重发',async t=>{
@@ -1992,10 +1992,12 @@ test('官方 DeepSeek Key 的 Codex 与 Claude 分别保留 Responses 与 Messag
 });
 
 test('撤销渠道或本机转换失败不触发模型提交，不回退到 CLI 的账号',async t=>{
-  const fixture=await keyFixture(t,{provider:'openai',mode:'chat'},(socket,n)=>socket.end(n===1?'403L\n':'422L\n'));
+  const fixture=await keyFixture(t,{provider:'openai',mode:'chat'},(socket,n)=>socket.end(['403L','422L','422C','409C'][n-1]+'\n'));
   assert.equal((await fixture.send('responses')).status,403);
   assert.equal((await fixture.send('messages')).status,422);
-  assert.deepEqual(fixture.events,['localChannel',403,'localFormat',422]);
+  assert.equal((await fixture.send('responses')).status,422);
+  assert.equal((await fixture.send('messages')).status,409);
+  assert.deepEqual(fixture.events,['localChannel',403,'localFormat',422,'outputCap',422,'modelSettings',409]);
 });
 
 // KeyPort 已经回送 200 时，底层读取异常在套接字一端也表现为正常 EOF。

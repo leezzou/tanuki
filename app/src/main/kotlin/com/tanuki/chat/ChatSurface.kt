@@ -275,7 +275,8 @@ internal fun ChatSurface(
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
             // 在收到确认时绑定当前窗口，不能等到协程真正开始执行时重新取归属。
-            val grantCurrent = if (call.method == "hubGrantModel" || call.method == "hubChannelUsage")
+            val grantCurrent = if (call.method == "hubGrantModel" || call.method == "hubChannelUsage" ||
+                call.method == "hubModelSpec" || call.method == "hubSetModelSpec")
                 grantWindow.capture(agents.browserWindow()) else null
             if (call.method == "ready") {
                 holder.ready = true
@@ -404,6 +405,7 @@ internal fun ChatSurface(
                         "questionReply" -> "提问状态已变化或未收到确认，请查看当前会话"
                         "hubModels", "hubSavedModels" -> "无法获取模型，请检查地址、协议和密钥"
                         "hubSave" -> "保存失败，请检查名称和模型 ID。更换地址或供应商需重新输入密钥"
+                        "hubModelSpec", "hubSetModelSpec" -> "本机模型设置不可用，请重新打开模型详情"
                         "hubChannelUsage" -> "无法读取本机用量，请刷新渠道后重试"
                         "hubGrantModel" -> "未能分配模型，请刷新账号并核对原渠道和可用模型"
                         "hubDelete", "hubAccess" -> "渠道已变化或无法保存，请重新核对渠道"

@@ -108,6 +108,7 @@ internal class WorkspaceHub(
     private var scannedGeneration: Long? = null
     private val accountUpdates = Mutex()
     private val modelCatalog = ModelCatalog()
+    private val modelSpecReceipts = ModelSpecReceipts()
     private val modelProbes by lazy {
         ModelProbes(profiles, { (runtime.context.applicationContext as com.tanuki.TanukiApp).planAccounts.broker })
     }
@@ -675,6 +676,29 @@ internal class WorkspaceHub(
                 showConfirmed(selected, choice, projection)
                 null
             }
+            "hubModelSpec", "hubSetModelSpec" -> {
+                val current = requireNotNull(grantCurrent)
+                val scope = arg("scope")
+                val model = arg("modelId")
+                fun selected() = !agents.remote && runtime.state.value.remote.usingPhone &&
+                    scope.isNotBlank() && scope == agents.scopeId && current()
+                require(selected() && call.argument<Int>("v") == 1)
+                val result = mutations.withLock {
+                    withContext(agentStorageIo) {
+                        val row = profiles.get(arg("profileId"))
+                        require(ModelSpecStore.supports(row) &&
+                            (!row.optBoolean("account") || row.optBoolean("signedIn")) &&
+                            row.getString("revision") == arg("revision") &&
+                            ChannelAccess.editRevision(row) == arg("editRevision"))
+                        check(isActive && selected())
+                        if (call.method == "hubModelSpec") profiles.specs.read(row, model, scope)
+                        else profiles.specs.set(row, model, scope, arg("editRevision"), arg("specRevision"),
+                            requireNotNull(call.argument<Map<*, *>>("patch")))
+                    }
+                }
+                check(selected())
+                result
+            }
             "hubChannelUsage" -> {
                 val current = requireNotNull(grantCurrent)
                 val scope = arg("scope")
@@ -787,7 +811,18 @@ internal class WorkspaceHub(
                 val data = requireNotNull(call.argument<Map<String, Any?>>("profile"))
                 val useDsh = call.argument<Boolean>("useDsh") == true
                 require(!useDsh || (!agents.remote && runtime.state.value.remote.usingPhone))
-                val id = withContext(agentStorageIo) { profiles.saveFromEditor(data, useDsh) }
+                var updatedSpecs = true
+                val id = withContext(agentStorageIo) {
+                    val saved = profiles.saveFromEditor(data, useDsh)
+                    val row = profiles.get(saved)
+                    val result = modelSpecReceipts.take(call.argument("catalogLookup"), agents.scopeId,
+                        (data["id"] as? String).orEmpty(), (data["revision"] as? String).orEmpty(), row)
+                    if (result != null && ModelSpecStore.supports(row)) {
+                        try { profiles.specs.refresh(row, result.specs, result.complete) }
+                        catch (_: IllegalStateException) { updatedSpecs = false }
+                    }
+                    saved
+                }
                 if (useDsh) {
                     try { applyChannel(id, selected, false, modelCurrent) }
                     catch (e: CancellationException) { throw e }
@@ -802,7 +837,7 @@ internal class WorkspaceHub(
                     }
                     if (status != null && status != DshModelStatus.READY) showSelection(status = status)
                 }
-                "ok"
+                if (updatedSpecs) "ok" else "savedSpecsUnavailable"
             }
             "hubSavedModels" -> {
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
@@ -831,10 +866,23 @@ internal class WorkspaceHub(
             }
             "hubModels" -> {
                 val data = requireNotNull(call.argument<Map<String, Any?>>("profile"))
-                modelCatalog.preview(arg("lookup")) { withContext(agentStorageIo) { profiles.preview(data) } }
+                val lookup = arg("lookup")
+                val scope = agents.scopeId
+                val source = (data["id"] as? String).orEmpty()
+                val edit = (data["revision"] as? String).orEmpty()
+                modelCatalog.preview(lookup, { row, result ->
+                    modelSpecReceipts.remember(lookup, scope, source, edit, row, result)
+                }) {
+                    withContext(agentStorageIo) {
+                        if (source.isNotEmpty() && edit.isNotEmpty())
+                            require(ChannelAccess.editRevision(profiles.get(source)) == edit)
+                        profiles.preview(data)
+                    }
+                }
             }
             "hubCancelModels" -> {
                 modelCatalog.cancel(arg("lookup"))
+                modelSpecReceipts.drop(arg("lookup"))
                 null
             }
             "hubApplyDsh", "hubRemoveDsh", "hubDelete" -> mutations.withLock {

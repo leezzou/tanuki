@@ -47,6 +47,7 @@ part 'runtime.dart';
 part 'appearance.dart';
 part 'account.dart';
 part 'channel_usage.dart';
+part 'model_spec.dart';
 part 'channels.dart';
 part 'plan.dart';
 part 'bindings.dart';

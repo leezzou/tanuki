@@ -82,7 +82,7 @@ internal class AccountBrowserService(
         check(identity.exchanged && token == identity.token)
         val data = JSONArray()
         for (name in models) {
-            data.put(JSONObject().put("id", name).put("name", name)
+            data.put(JSONObject().put("id", name).put("name", name).put("max_output_tokens", 1536)
                 .put("api_capabilities", JSONObject().put("anthropic_messages", JSONObject())))
         }
         return JSONObject().put("data", data.put(JSONObject().put("id", "embedding")
@@ -133,6 +133,15 @@ internal class AccountBrowserService(
                 check(identities.none { it.token in row.toString() || it.id in row.toString() })
             }
         }
+        withContext(agentStorageIo) {
+            val row = profiles.get(selected)
+            val view = profiles.specs.read(row, model, "fixture")
+            check((view["effective"] as Map<*, *>)["outputCapLimit"] == 1536)
+            profiles.specs.set(row, model, "fixture", ChannelAccess.editRevision(row),
+                view["specRevision"] as String, mapOf("outputCap" to 768))
+            check(profiles.specs.outputCap(profiles.get(otherId), model) == null)
+        }
+        stage("account-specs-isolated")
         stage("two-synthetic-accounts-listed")
         return selected
     }
@@ -141,7 +150,8 @@ internal class AccountBrowserService(
         val turn = calls.incrementAndGet()
         check(turn in 1..3 && token == identities.last().token && data.model == model)
         // 复用官方 Messages 出站前的同协议校正，不借用密钥渠道的协议或账号。
-        val wire = MagpieCodec.prepare(DEEPSEEK_PROVIDER, model, "messages", true, data.body)
+        check(data.outputCap == 768)
+        val wire = MagpieCodec.prepare(DEEPSEEK_PROVIDER, model, "messages", true, data.body, data.outputCap)
         check(wire.protocol == "messages" && wire.stream)
         val body = wire.bytes.toString(Charsets.UTF_8)
         check(identities.none { it.token in body || it.id in body } && (relay.marker in body) == (turn == 3))
@@ -149,7 +159,10 @@ internal class AccountBrowserService(
         check(request.getJSONObject("thinking").opt("type") == "disabled")
         val input = AccountBrowserProtocol.request(request, relay)
         stage("account-request-$turn")
-        val result = relay.accountExchange(input, refused)
+        val limit = JSONObject(body).getInt("max_tokens")
+        check(limit == minOf(768, JSONObject(data.body.toString(Charsets.UTF_8)).getInt("max_tokens")))
+        stage("account-cap-verified-$turn")
+        val result = relay.accountExchange(input, refused, limit)
         AccountBrowserProtocol.stream(result, started, output)
     }
 

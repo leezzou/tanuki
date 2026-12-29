@@ -39,7 +39,7 @@ internal class ModelCatalog(
         const val MAX_MODELS = 1000
     }
 
-    data class Result(val models: List<String>, val complete: Boolean) {
+    data class Result(val models: List<String>, val complete: Boolean, val specs: ModelSpecCatalog) {
         // 不向界面返回网页、凭据、分页令牌或供应商错误原文。
         fun wire(): Any = if (complete) models else mapOf("models" to models, "complete" to false)
     }
@@ -48,9 +48,17 @@ internal class ModelCatalog(
 
     fun cancel(id: String) { edits[id]?.cancel() }
 
-    suspend fun preview(id: String, profile: suspend () -> JSONObject): Any = supervisorScope {
+    suspend fun preview(
+        id: String, onReady: (JSONObject, Result) -> Unit = { _, _ -> }, profile: suspend () -> JSONObject
+    ): Any = supervisorScope {
         require(id.length in 1..32)
-        val task = async(Dispatchers.IO, start = CoroutineStart.LAZY) { read(profile()).wire() }
+        val task = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val row = profile()
+            val result = read(row)
+            currentCoroutineContext().ensureActive()
+            onReady(row, result)
+            result.wire()
+        }
         if (edits.putIfAbsent(id, task) != null) {
             task.cancel()
             error("重复查询")
@@ -71,6 +79,7 @@ internal class ModelCatalog(
         val endpoint = ModelChannel.catalogUrl(profile)
         val key = profile.optString("apiKey")
         val models = linkedSetOf<String>()
+        val specs = ModelSpecCatalog(provider)
         val seen = mutableSetOf<String>()
         var bytesLeft = 6 * 1024 * 1024
         var rowsLeft = 4000
@@ -93,6 +102,7 @@ internal class ModelCatalog(
                         if (!ChannelAccess.valid(id) || echoesKey(id, key)) continue
                         if (models.size == MAX_MODELS && id !in models) return@withTimeoutOrNull false
                         models.add(id)
+                        specs.add(id, row)
                     }
                     // OpenRouter 从原始行数计算偏移量，不能用去重或过滤后的模型个数。
                     suffix = if (provider == "openrouter" && rows.length() == OPENROUTER_PAGE) {
@@ -116,7 +126,7 @@ internal class ModelCatalog(
         currentCoroutineContext().ensureActive()
         if (complete == null && models.isEmpty()) throw IOException("获取模型超时")
         verify()
-        return Result(models.toList(), complete == true)
+        return Result(models.toList(), complete == true, specs)
     }
 
     private fun echoesKey(text: String, key: String): Boolean =

@@ -338,8 +338,21 @@ const managedGateway = (() => {
     out.tools=messageTools??permittedTools(body,tools,catalog);
     const gen = body.generationConfig ?? body.generation_config ?? body;
     if (system.length) out.system=system.join('\n\n');
-    const max=gen.max_output_tokens ?? gen.max_completion_tokens ?? gen.max_tokens ?? gen.maxOutputTokens;
-    if (Number.isSafeInteger(max) && max>0) out.maxTokens=max;
+    // 进入中间表示时不能丢弃较小的预算。冲突的请求字段不能按字段顺序任选一个。
+    const limits=[];
+    for (const source of [body,body.generationConfig,body.generation_config]) {
+      if(!source)continue;
+      for (const name of ['max_output_tokens','max_completion_tokens','max_tokens','maxOutputTokens']) {
+        const value=source[name];
+        if(value==null)continue;
+        ensure(Number.isSafeInteger(value) && value>0 && value<=2147483647);
+        limits.push(value);
+      }
+    }
+    if(limits.length) {
+      ensure(limits.every(value=>value===limits[0]));
+      out.maxTokens=limits[0];
+    }
     if (Number.isFinite(gen.temperature)) out.temperature=gen.temperature;
     const stop=gen.stop ?? gen.stop_sequences ?? gen.stopSequences;
     if (stop?.length) out.stop=typeof stop==='string'?[stop]:stop;
@@ -451,10 +464,14 @@ const managedGateway = (() => {
         const local=wire && /^(403|422|502|504)L$/.test(header);
         const remoteRefusal=origin && header==='403R';
         const localFormat=(wire || origin && route.provider==='deepseek-login') && header==='422L';
-        if (wire ? !remote && !local : !remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header)) return fail();
+        // 仅受管密钥和已协商协议的独立账号可返回本机设置冲突。上游普通 HTTP 状态不能冒充它。
+        const setting=(wire && !submitted || origin && route.provider==='deepseek-login') &&
+          (header==='422C'?'outputCap':header==='409C'?'modelSettings':null);
+        if (!setting && (wire ? !remote && !local : !remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header))) return fail();
         socket.off('data',read);
         result=new PassThrough();
         result.statusCode=Number(header.slice(0,3));
+        result.setting=setting;
         result.localFormat=localFormat;
         result.localRejection=origin && header==='403' || local && header==='403L';
         result.source=remote?.[2];
@@ -1739,6 +1756,7 @@ const managedGateway = (() => {
           // 不把手机上过期的凭据描述成服务端拒绝。接入其他 API 的普通 HTTP 响应没有这项标记。
           if((hosted || key) && response.localRejection===true)onModelIncomplete?.('localChannel');
           if((login || key) && response.localFormat===true)onModelIncomplete?.('localFormat');
+          if((login || key) && response.setting)onModelIncomplete?.(response.setting);
           onModelStatus?.(response.statusCode);
           res.writeHead(response.statusCode,{'content-type':'application/json','x-should-retry':'false'});
           res.end('{"error":{"message":"Channel unavailable"}}');

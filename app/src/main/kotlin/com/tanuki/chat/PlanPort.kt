@@ -39,6 +39,8 @@ internal fun hostedFailure(error: Exception, verified: Boolean): Int {
 internal fun hostedStatus(error: Exception, verified: Boolean, negotiated: Boolean): String =
     if (negotiated && verified && error is PlanApiFailure && error.status == 403) "403R"
     else if (negotiated && verified && error is LocalDeepSeekFormat) "422L"
+    else if (negotiated && verified && error is MagpieCodec.OutputCapConflict) "422C"
+    else if (negotiated && verified && error is ModelSpecStore.Unavailable) "409C"
     else hostedFailure(error, verified).toString()
 
 /** 随已核验的 DSH 连接失效。状态仅供同会话一次读取，不在会话历史中附加任何标记。 */

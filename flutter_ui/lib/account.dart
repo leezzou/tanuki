@@ -203,10 +203,11 @@ List<String> _accessTargets(Wire row, Iterable<String> ids) => ids
 Future<Wire?> _editVisibility(
   BuildContext context,
   Wire row,
-  Iterable<String> ids,
-) => Navigator.of(context).push<Wire>(
+  Iterable<String> ids, {
+  _SpecCatalog? specs,
+}) => Navigator.of(context).push<Wire>(
   MaterialPageRoute(
-    builder: (_) => _ChannelScope(row, _accessTargets(row, ids)),
+    builder: (_) => _ChannelScope(row, _accessTargets(row, ids), specs: specs),
   ),
 );
 
@@ -375,6 +376,12 @@ class _AccountsState extends State<_Accounts> {
       ? null
       : _usageEntry(context, chat, _usageOwner, row);
 
+  _SpecCatalog? _specs(Wire row) => _changed || working || error != null
+      ? null
+      : _savedSpecs(context, chat, _usageOwner, row);
+
+  PopupMenuItem<String>? _specItem(Wire row) => _specs(row)?.menu(context);
+
   Widget? _grantActions(Wire row, bool disabled) {
     final directory = data;
     if (directory == null ||
@@ -482,7 +489,7 @@ class _AccountsState extends State<_Accounts> {
     if (working || chat.has('remote')) return;
     final scope = chat.text('agentScope');
     final values = enabled == null
-        ? await _editVisibility(context, row, clients)
+        ? await _editVisibility(context, row, clients, specs: _specs(row))
         : <String, dynamic>{'enabled': enabled};
     if (!mounted ||
         values == null ||
@@ -878,6 +885,7 @@ class _AccountsState extends State<_Accounts> {
                                         value: 'test',
                                         child: Text('测试模型'),
                                       ),
+                                    if (_specItem(row) case final item?) item,
                                     if (_usageItem(row) case final item?) item,
                                     if (clients.isNotEmpty && !remote)
                                       const PopupMenuItem(
@@ -969,6 +977,7 @@ class _AccountsState extends State<_Accounts> {
                         deepSeek: true,
                         testModel: (row) => _change('test', row),
                         grantActions: _grantActions,
+                        specItem: _specItem,
                         usageItem: _usageItem,
                       ),
                       if (data != null)
@@ -978,6 +987,7 @@ class _AccountsState extends State<_Accounts> {
                           _planState,
                           _load,
                           (row) => _access(row),
+                          specItem: _specItem,
                           usageItem: _usageItem,
                         ),
                     ]),
@@ -1264,13 +1274,13 @@ class _ProfileEditorState extends State<_ProfileEditor>
     final lookup = discover ? (++_nextLookup).toString() : null;
     final data = {
       if (discover) 'lookup': lookup,
+      if (!discover && _catalogLookup != null) 'catalogLookup': _catalogLookup,
       if (!discover) 'useDsh': canDsh && useDsh,
       'profile': {
         if (widget.profile != null) ...{
           'id': widget.profile!['id'],
-          if (!discover)
-            'revision':
-                widget.profile!['editRevision'] ?? widget.profile!['revision'],
+          'revision':
+              widget.profile!['editRevision'] ?? widget.profile!['revision'],
         },
         if (!discover && _creating) ...{
           'visible': [..._granted, if (canDsh && useDsh) 'DSH'],
@@ -1337,7 +1347,10 @@ class _ProfileEditorState extends State<_ProfileEditor>
           initial: selectedModels,
           chooseDefault: true,
         );
-        if (mounted && !_changed && result != null) _useList(result);
+        if (mounted && !_changed && result != null) {
+          _catalogLookup = lookup;
+          _useList(result);
+        }
       } else {
         if (canDsh && useDsh && chat.has('online') && chat.id.isEmpty) {
           if (!await _openFirstSession(chat) || !mounted) return;
@@ -1345,7 +1358,9 @@ class _ProfileEditorState extends State<_ProfileEditor>
         if (_changed) return;
         final status = await chat.query('hubSave', data);
         if (!mounted || _changed) return;
-        if (status == 'saved') {
+        if (status == 'savedSpecsUnavailable') {
+          chat.message('渠道已保存，本机模型设置无法更新');
+        } else if (status == 'saved') {
           chat.message('已保存，模型同步失败。请点切换模型重试');
         } else {
           chat.confirmed(
@@ -1379,6 +1394,7 @@ class _ProfileEditorState extends State<_ProfileEditor>
 
   bool reveal = false, fetching = false;
   static int _nextLookup = 0;
+  String? _catalogLookup;
   String? _activeLookup;
 
   // 先使迟到的结果失效，再通知宿主断开请求。请求编号在页面之间也不会复用。

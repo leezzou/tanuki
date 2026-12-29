@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1939-channel-usage.md",
-  "recordSha256": "fb7782967fc91633813738c72de7dd6fdde000daa32544d593af276d11b64b04",
-  "sourceFingerprint": "48df983658c7131ebaadeac0524ae269697d49d38b13f16524d76b8a768bb224",
-  "evidenceFingerprint": "023e8dd759b0d472fd0329c5443044b16f51b21f8c018475f99b5cd9ef4639da",
-  "fileCount": 1705
+  "record": "docs/handoffs/20261229-2004-model-specs.md",
+  "recordSha256": "dc12284b914f5694dc6483882d7853c6a3222d15e1409d66eeccf7642ca3ca29",
+  "sourceFingerprint": "cbde4d2a40eb926e8ee6c7338f039549b9bba60872c0c412e5e1d89e951cb9ec",
+  "evidenceFingerprint": "a46311f9041bcc7f113f98ba38851c93d605ac718e820f991dce5cf748b14659",
+  "fileCount": 1715
 }

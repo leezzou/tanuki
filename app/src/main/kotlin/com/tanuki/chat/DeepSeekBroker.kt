@@ -25,7 +25,7 @@ internal fun JSONObject.isDeepSeek() =
 internal fun JSONObject.isHosted() = isPlan() || isDeepSeek()
 
 /** 只将账号授权且可作文字对话的真实模型呈现给用户。名称用于显示，路由始终使用原始 ID。 */
-internal fun deepSeekModels(response: JSONObject): Map<String,String> {
+internal fun deepSeekModels(response: JSONObject, specs: ModelSpecCatalog? = null): Map<String,String> {
     val rows = response.getJSONArray("data")
     val models = linkedMapOf<String,String>()
     for (index in 0 until rows.length()) {
@@ -40,6 +40,7 @@ internal fun deepSeekModels(response: JSONObject): Map<String,String> {
                     (0 until items.length()).any { items.opt(it) == "text" }
                 } != true
             }) continue
+        specs?.add(id, row)
         val name = (row.opt("name") as? String).orEmpty().trim()
         models[id] = name.takeIf { it.length in 1..180 && it.none(Char::isISOControl) } ?: id
         if (models.size == 1000) break
@@ -163,19 +164,32 @@ internal class DeepSeekBroker(
         }
 
     suspend fun refresh(id: String): String = writes.withLock {
-        val token = withContext(agentStorageIo) {
-            check(profiles.get(id).let { it.isDeepSeek() && it.optBoolean("signedIn") })
-            credential(id)
+        val (token, revision) = withContext(agentStorageIo) {
+            val row = profiles.get(id)
+            check(row.isDeepSeek() && row.optBoolean("signedIn"))
+            credential(id) to row.getString("revision")
         }
         try {
-            val models = withContext(Dispatchers.IO) { deepSeekModels(api.list(token)) }
+            val specs = ModelSpecCatalog(DEEPSEEK_PROVIDER)
+            val (models, complete) = withContext(Dispatchers.IO) {
+                val response = api.list(token)
+                val entries = deepSeekModels(response, specs)
+                entries to (response.getJSONArray("data").length() <= 1000 &&
+                    !response.optBoolean("has_more") && response.optString("nextPageToken").isEmpty())
+            }
             val issue = if (models.isEmpty()) "账号没有返回可用模型" else ""
-            withContext(agentStorageIo) {
-                check(credential(id) == token)
-                profiles.deepSeek(id,models,issue)
+            val metadata = withContext(agentStorageIo) {
+                val row = profiles.get(id)
+                check(credential(id) == token && row.isDeepSeek() && row.optBoolean("signedIn") &&
+                    row.getString("revision") == revision)
+                profiles.deepSeek(id, models, issue)
+                try {
+                    profiles.specs.refresh(profiles.get(id), specs, complete)
+                    true
+                } catch (_: IllegalStateException) { false }
             }
             changed()
-            issue
+            if (metadata || issue.isNotEmpty()) issue else "已获取模型，但本机模型设置无法更新"
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (e is PlanApiFailure && e.status == 401) {
@@ -214,15 +228,15 @@ internal class DeepSeekBroker(
         var usedToken: String? = null
         try {
             ModelProbes.asOwner(pick) {
-                val token = withContext(agentStorageIo) {
+                val (token, cap) = withContext(agentStorageIo) {
                     val row = profiles.get(pick.id)
                     check(owner() && row.isDeepSeek() && pick.matches(row))
-                    credential(pick.id)
+                    credential(pick.id) to profiles.specs.outputCap(row, pick.model)
                 }
                 usedToken = token
                 val probe = PlanSelection(pick.id, pick.revision, pick.model, "PROBE")
                 profiles.streamMeasuredHosted(probe, "messages", started, output) { ready, body ->
-                    api.stream(token, checked, ready, body)
+                    api.stream(token, checked.withLimit(cap), ready, body)
                 }
             }
         } catch (error: PlanApiFailure) {
@@ -238,15 +252,15 @@ internal class DeepSeekBroker(
                 val checked = deepSeekRequest(choice.model, data,
                     allowThinking = choice.agent == AgentProgram.CODEX.name,
                     allowToolAddition = choice.agent == AgentProgram.CLAUDE.name)
-                val token = withContext(agentStorageIo) {
+                val (token, cap) = withContext(agentStorageIo) {
                     val row = profiles.get(choice.id)
                     check(row.isDeepSeek() && row.optBoolean("signedIn") && row.getString("revision") == choice.revision)
                     check(ChannelAccess.allowed(row,choice.agent,choice.model))
-                    credential(choice.id)
+                    credential(choice.id) to profiles.specs.outputCap(row, choice.model)
                 }
                 usedToken = token
                 profiles.streamMeasuredHosted(choice, "messages", started, output) { ready, body ->
-                    api.stream(token, checked, ready, body)
+                    api.stream(token, checked.withLimit(cap), ready, body)
                 }
             }
         } catch (e: PlanApiFailure) {

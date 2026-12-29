@@ -146,12 +146,13 @@ internal class BrowserLoopbackRelay(
     }
 
     // 账号的 Messages 已由 Android 正式入口核验。复用同一工具、回执和上行白名单。
-    fun accountExchange(input: JSONObject, refuseAfterRead: Boolean): JSONObject {
+    fun accountExchange(input: JSONObject, refuseAfterRead: Boolean, outputLimit: Int): JSONObject {
         check(!synthetic && agent in setOf(AgentProgram.CLAUDE,AgentProgram.CODEX))
-        return exchange(input, refuseAfterRead)
+        check(outputLimit in 1..768)
+        return exchange(input, refuseAfterRead, outputLimit)
     }
 
-    private fun exchange(input: JSONObject, refuseAfterRead: Boolean = false): JSONObject {
+    private fun exchange(input: JSONObject, refuseAfterRead: Boolean = false, outputLimit: Int? = null): JSONObject {
         val step = calls.getAndIncrement()
         phase = "request"
         check(step in 0..2 && input.opt("model") == model && input.opt("stream") == true)
@@ -212,6 +213,7 @@ internal class BrowserLoopbackRelay(
         phase = "tools"
         val tools = input.getJSONArray("tools").objects()
         val safeRequest = JSONObject().put("model",model).put("stream",false).put("messages",safe)
+        if (outputLimit != null) safeRequest.put("max_tokens", outputLimit)
         if (step < 2) safeRequest.put("tools",JSONArray().put(definition(step,tools)))
         check((marker in safeRequest.toString()) == (step == 2))
         if (step == 2 && refuseAfterRead) {

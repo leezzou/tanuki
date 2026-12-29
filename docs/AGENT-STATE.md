@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.66 渠道用量与健康](handoffs/20261229-1939-channel-usage.md)。起点为合并 0.1.65 的 488338cbe101640c595073f53a4f6965907267a6。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 71。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
+当前交接为 [0.1.67 逐模型详情与输出上限](handoffs/20261229-2004-model-specs.md)。起点为合并 0.1.66 的 642a3b2324c332613c32229c5e3815a2cf913c9d。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 72。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-29 | [逐模型详情与输出上限](handoffs/20261229-2004-model-specs.md) | 支持逐模型查看目录能力、限制输出并恢复默认。实际核验 Codex 和 Claude Code 的六次网页工具请求及模型拒答提示。 |
 | 2026-12-29 | [渠道用量与健康](handoffs/20261229-1939-channel-usage.md) | 手机端按渠道、模型和助手查看实际请求、已知用量和健康记录。Claude Code 与 Codex 经测试账号完成浏览器读回和受控拒绝。 |
 | 2026-12-29 | [电脑端独立启动与扫码引导](handoffs/20261229-1858-desktop-portable.md) | Windows、Mac、Linux 解压即可用。手机按电脑系统和处理器选包，远程任务完成后收起临时提示。 |
 | 2026-12-29 | [流式回复、文件差异与对话设置](handoffs/20261229-1823-chat-controls.md) | 修复 OpenCode 遇到整包回复时的重复请求，在输入区核对设备、助手和模型，直接查看工具返回的文件差异。 |
 | 2026-12-29 | [登录后直接分配模型](handoffs/20261229-1756-model-assignment.md) | 在账号和密钥旁选择助手和模型，明确确认后作为新对话默认值。新增 Codex 真实工具、多轮和撤权验收。 |
-| 2026-12-29 | [电脑终端与模型调用修复](handoffs/20261229-1726-desktop-terminal.md) | 原生终端逐次授权，记住电脑设置、切换地址和配置专用模型。修复兼容服务回包与通知归属。 |
 
 ## 全局未验证与暂停项
 

@@ -125,6 +125,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
 
     val waiting = WaitingDshModels(vault)
     private val usageLedger = ChannelUsageLedger(vault)
+    val specs = ModelSpecStore(vault)
 
     // 已发送的请求即使被取消也要结算。写入与账号编辑共用队列，防止旧请求复活已删除的账本。
     internal suspend fun recordUsage(id: String, revision: String, model: String, client: String, usage: ChannelUsage) =
@@ -182,7 +183,10 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         vault.put("profiles", JSONArray(rows).toString())
         ActiveModelRequests.changed(rows, removed)
         removed?.getString("id")?.let { id ->
-            if (rows.none { it.optString("id") == id }) usageLedger.forget(id)
+            if (rows.none { it.optString("id") == id }) {
+                usageLedger.forget(id)
+                specs.clear(id)
+            }
         }
     }
     // 保持已有会话的连接身份，避免旧设置页覆盖之后保存的渠道、授权和默认绑定。
@@ -192,7 +196,11 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map { row ->
-        val visible = ChannelAccess.projection(row) + ("usageAvailable" to ChannelAccess.managedGateway(row))
+        val visible = ChannelAccess.projection(row) + mapOf(
+            "usageAvailable" to ChannelAccess.managedGateway(row),
+            "modelSpecAvailable" to (ModelSpecStore.supports(row) &&
+                (!row.optBoolean("account") || row.optBoolean("signedIn")) && ChannelAccess.catalog(row).isNotEmpty())
+        )
         val pending = row.getJSONArray("agents").strings().filter { pendingDsh(row, it) }
         if (pending.isEmpty()) visible else visible + ("reviewDsh" to pending)
     }

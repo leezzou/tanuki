@@ -78,6 +78,24 @@ class UsageRoutingTest {
         assertEquals("DSH", ((result["groups"] as List<*>).single() as Map<*, *>)["client"])
     }
 
+    @Test fun refusalTakesPrecedenceInProbesAndRemainsDistinctFromPermissions() = runBlocking {
+        val output = ProbeReply()
+        val privateText = "fixture-refusal"
+        profiles.streamMeasuredHosted(choice, "responses", {}, output) { started, body ->
+            started()
+            body.write((
+                """data: {"type":"response.output_text.delta","delta":"x"}""" + "\n\n" +
+                    """data: {"type":"response.completed","response":{"status":"completed","output":[{"role":"assistant","content":[{"type":"refusal","refusal":"$privateText"}]}]}}""" +
+                    "\n\ndata: [DONE]\n\n"
+                ).toByteArray())
+        }
+        assertEquals(ProbeReply.State.REFUSAL, output.check("responses", true))
+        assertEquals("REFUSAL", summary()["health"])
+        assertTrue(privateText !in summary().toString())
+        output.clear()
+        assertEquals(ProbeReply.State.EMPTY, output.check("responses", true))
+    }
+
     @Test fun preflightNetworkHttpWrongMimeAndStreamBreakAreDistinct() = runBlocking {
         val failure = IOException("合成异常，仅传递给原调用者")
         assertOriginal(failure, runCatching { send { _, _ -> throw failure } }.exceptionOrNull())
