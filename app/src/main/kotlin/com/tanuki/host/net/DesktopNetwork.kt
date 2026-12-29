@@ -12,6 +12,7 @@ internal data class PairedDesktop(
     val anchor: String, val label: String, val platform: String, val phase: String, val problem: String,
     val workspace: String, val endpoint: String, val fingerprint: String, val agents: List<String>,
     val running: Int, val attention: Int, val permissions: List<String>, val connectMs: Long? = null,
+    val savedRoutes: List<String> = emptyList(),
 ) {
     override fun toString() = "PairedDesktop($platform,$phase)"
 }
@@ -38,6 +39,8 @@ internal class DesktopNetwork(
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext.job))
     private val devices = linkedMapOf<String, DesktopHost>()
     private val lock = Mutex()
+    private val checking = mutableSetOf<DesktopHost>()
+    private fun savedRoutes(device: HostCredential) = (vault as? DesktopRouteVault)?.savedRoutes(device).orEmpty()
     private val mutableLinks = MutableStateFlow(DesktopLinks())
     val links = mutableLinks.asStateFlow()
     val all get() = devices.values.toList()
@@ -82,7 +85,8 @@ internal class DesktopNetwork(
         val items = devices.values.map { host ->
             val d = host.device
             PairedDesktop(host.anchor, host.name, d.platform, host.phase, host.problem, d.cwd, d.endpoint, d.fingerprint,
-                d.agents, host.sessions.count { it.active }, host.sessions.count { it.approval != null }, d.permissions, host.connectMs)
+                d.agents, host.sessions.count { it.active }, host.sessions.count { it.approval != null }, d.permissions, host.connectMs,
+                savedRoutes(d))
         }
         mutableLinks.value = DesktopLinks(!ready, editing, issue, items)
         changed()
@@ -167,7 +171,9 @@ internal class DesktopNetwork(
     private fun originalHost(snapshot: PairedDesktop): DesktopHost {
         val host = devices.values.singleOrNull { it.anchor == snapshot.anchor } ?: throw HostFailure("stale")
         val device = host.device
-        hostCheck(device.endpoint == snapshot.endpoint && device.fingerprint == snapshot.fingerprint,"stale")
+        hostCheck(device.endpoint == snapshot.endpoint && device.fingerprint == snapshot.fingerprint &&
+            device.cwd == snapshot.workspace && device.agents == snapshot.agents && device.platform == snapshot.platform &&
+            device.permissions == snapshot.permissions && snapshot.savedRoutes == savedRoutes(device), "stale")
         return host
     }
 
@@ -175,12 +181,61 @@ internal class DesktopNetwork(
     fun recoveryAddress(snapshot: PairedDesktop, invitation: HostInvitation): DesktopAddress =
         DesktopAddress.verified(originalHost(snapshot).device, invitation)
 
-    fun relocate(snapshot: PairedDesktop, address: DesktopAddress): Job = edit {
-        val host = originalHost(snapshot)
+    // 在界面所属的串行上下文复核。即使切走后又回到同一个会话，也不能沿用旧检查结果。
+    private fun routeOwner(host: DesktopHost): () -> Boolean {
+        val visit = nearbyVisit
         val device = host.device
-        host.relocate(address,{ observing && !preferences.paused(device.deviceId) }) {
-            vault.replaceAddress(device, address)
+        val epoch = host.connectionEpoch
+        val session = host.current?.id
+        val activeSession = current?.current?.id
+        val activeTicket = current?.takeIf { it.connected() }?.ticket
+        val saved = savedRoutes(device)
+        return {
+            scope.isActive && observing && nearbyVisit === visit && devices[device.hostId] === host &&
+                host.device === device && host.connectionEpoch == epoch && host.current?.id == session &&
+                current?.current?.id == activeSession && current?.takeIf { it.connected() }?.ticket == activeTicket &&
+                savedRoutes(device) == saved
         }
+    }
+
+    /** 不进入连接循环或编辑事务。只由发起检查的界面显示结果，不影响连接问题和状态。 */
+    suspend fun checkRoute(snapshot: PairedDesktop, address: DesktopAddress): DesktopRouteCheck? {
+        if (!canEdit || !observing || !address.canCheck) return null
+        val host = try { originalHost(snapshot) } catch (_: HostFailure) { return null }
+        if (!checking.add(host)) return null
+        return try {
+            val current = routeOwner(host)
+            val result = wire.checkDesktopRoute(host.device.atAddress(address))
+            currentCoroutineContext().ensureActive()
+            result.takeIf { canEdit && current() }
+        } finally {
+            checking.remove(host)
+        }
+    }
+
+    fun relocate(snapshot: PairedDesktop, address: DesktopAddress, rememberPrevious: Boolean = false): Job {
+        val visit = nearbyVisit
+        return edit {
+            val host = originalHost(snapshot)
+            val device = host.device
+            val current = routeOwner(host)
+            hostCheck(visit === nearbyVisit && current(), "stale")
+            if (rememberPrevious) {
+                val source = DesktopAddress.parse(device.endpoint)
+                hostCheck(vault is DesktopRouteVault && source.canRemember && !source.matchesEndpoint(address.text) &&
+                    snapshot.savedRoutes.size < MAX_SAVED_ROUTES && snapshot.savedRoutes.none(source::matchesEndpoint), "conflict")
+            }
+            host.relocate(address, { observing && !preferences.paused(device.deviceId) }, owner = current) {
+                if (rememberPrevious) (vault as DesktopRouteVault).rememberAndReplace(device, address)
+                else vault.replaceAddress(device, address)
+            }
+        }
+    }
+
+    fun forgetRoute(snapshot: PairedDesktop, address: DesktopAddress): Job = edit {
+        val host = originalHost(snapshot)
+        hostCheck(address.text in snapshot.savedRoutes, "stale")
+        (vault as? DesktopRouteVault ?: throw HostFailure("unsupported")).forgetRoute(host.device, address)
     }
 
     fun canFindNearby(snapshot: PairedDesktop): Boolean {

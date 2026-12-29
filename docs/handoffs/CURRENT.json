@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2151-view-offline.md",
-  "recordSha256": "e1146091655531084a8bf8afc97a0ec97c8eba68b84b17b54eb8bba633912a81",
-  "sourceFingerprint": "1c75e27aa777a071abcbfe1e24b948a8dc9b4ac12af32a9b8c6e8ff7f32b0f71",
-  "evidenceFingerprint": "4552cf23272e0f62f31c460394e9d040d00b102fb0d8ddbbd4af35e828d2a2b1",
-  "fileCount": 1752
+  "record": "docs/handoffs/20261229-2211-desktop-routes.md",
+  "recordSha256": "e7f75ef5e3a2ba99ca70bcb0b685796268d62e647f237ea3cef4a7ab95e73efd",
+  "sourceFingerprint": "b021125aa97cf4b6ab3288276654230dc56b3b9c01089253db63c81841bd73ac",
+  "evidenceFingerprint": "d749c80f23bcc8a7fb849281f07c649415dddf259048cd4e2d4a5ea7cfff48c0",
+  "fileCount": 1756
 }

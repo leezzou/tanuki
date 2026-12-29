@@ -15,6 +15,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.tanuki.host.net.DesktopAddress
+import com.tanuki.host.net.matchesEndpoint
 import com.tanuki.host.net.DesktopNetwork
 import com.tanuki.host.net.endpoint
 import com.tanuki.host.net.DesktopFiles
@@ -66,6 +67,11 @@ internal fun DesktopInvitation(
     var attempted by remember(invitation) { mutableStateOf(false) }
     var waiting by remember(invitation) { mutableStateOf(false) }
     val previous = state.paired.singleOrNull { it.anchor == known?.anchor }
+    val destination = remember(invitation, known) {
+        known?.device?.takeIf { it.fingerprint == invitation.fingerprint }?.let {
+            DesktopAddress.verified(it, invitation)
+        }
+    }
     SecureComputerSheet("连接豆芽电脑端", close = { if (!waiting) close() }, closeLabel = "返回") {
         Text(invitation.endpoint, style = MaterialTheme.typography.titleLarge)
         Text("请与电脑屏幕上的身份指纹核对。", style = MaterialTheme.typography.bodyMedium)
@@ -78,20 +84,26 @@ internal fun DesktopInvitation(
                 else -> "正在配对并保存"
             })
         } else if (known != null) {
-            if (known.device.fingerprint != invitation.fingerprint || previous == null) {
+            if (destination == null || previous == null) {
                 Text("与已保存的电脑身份不符，已保留原连接。", color = MaterialTheme.colorScheme.error)
-            } else if (previous.endpoint != invitation.endpoint) {
+            } else if (!destination.matchesEndpoint(previous.endpoint)) {
                 Text("已配对「${known.name}」 · 原地址 ${previous.endpoint}")
                 Text("使用原来的授权核验新地址，保留工作区和会话。")
-                Button(modifier = Modifier.fillMaxWidth(), enabled = network.canEdit, onClick = {
-                    if (waiting || !network.canEdit) return@Button
-                    val destination = DesktopAddress.verified(known.device,invitation)
-                    waiting = true
-                    attempted = true
-                    scope.launch {
-                        try { network.relocate(previous,destination).join() } finally { waiting = false }
-                    }
-                }) { Text("核验并更新地址") }
+                key(invitation, previous.anchor, previous.endpoint, previous.savedRoutes) {
+                    var checking by remember { mutableStateOf(false) }
+                    var keep by remember { mutableStateOf(false) }
+                    DesktopConnectionCheck(network, previous, destination, checking) { checking = it }
+                    DesktopRetainAddress(previous, network.canEdit && !checking, keep) { keep = it }
+                    Button(modifier = Modifier.fillMaxWidth(), enabled = network.canEdit && !checking, onClick = {
+                        if (waiting || checking || !network.canEdit) return@Button
+                        waiting = true
+                        attempted = true
+                        val move = network.relocate(previous, destination, rememberPrevious = keep)
+                        scope.launch {
+                            try { move.join() } finally { waiting = false }
+                        }
+                    }) { Text("核验并更新地址") }
+                }
                 if (attempted && state.problem.isNotBlank()) Text(state.problem, color = MaterialTheme.colorScheme.error)
             } else if (known.phase == "blocked") {
                 Text(known.problem.ifBlank { "请重新检查这台电脑的授权" }, color = MaterialTheme.colorScheme.error)
@@ -254,15 +266,23 @@ internal fun DesktopRecoverySheet(
     var waiting by remember(previous) { mutableStateOf(false) }
     var issue by remember(previous) { mutableStateOf("") }
     fun matches(item: PairedDesktop) = item.anchor == previous.anchor &&
-        item.endpoint == previous.endpoint && item.fingerprint == previous.fingerprint
-    val current = state.paired.any(::matches)
-    fun canChange() = !waiting && network.canEdit && network.links.value.paired.any(::matches)
+        item.endpoint == previous.endpoint && item.fingerprint == previous.fingerprint &&
+        item.workspace == previous.workspace && item.permissions == previous.permissions && item.agents == previous.agents
+    val live = state.paired.singleOrNull(::matches)
+    // 任务计数、延迟刷新不重置扫码或附近查找。只跟进用户主动删改的地址簿。
+    val target = remember(previous, live?.savedRoutes) {
+        if (live != null) previous.copy(savedRoutes = live.savedRoutes) else previous
+    }
+    var checking by remember(previous, mode, address, target.savedRoutes) { mutableStateOf(false) }
+    var keep by remember(previous, mode, address, target.savedRoutes) { mutableStateOf(false) }
+    fun canChange() = !waiting && !checking && network.canEdit &&
+        network.links.value.paired.any { matches(it) && it.savedRoutes == target.savedRoutes }
     fun review(candidate: DesktopAddress) {
         address = candidate.text
         issue = ""
         mode = RecoveryMode.REVIEW
     }
-    if (current && mode == RecoveryMode.SCAN) {
+    if (live != null && mode == RecoveryMode.SCAN) {
         ComputerScanner(
             start = ComputerEntry.SCAN, recovering = true,
             onCancel = { mode = RecoveryMode.CHOOSE },
@@ -272,7 +292,7 @@ internal fun DesktopRecoverySheet(
             val invite = (code as? ComputerCode.Host)?.invitation
                 ?: throw PairProblem("请扫原电脑上豆芽电脑端的新二维码")
             try {
-                review(network.recoveryAddress(previous, invite))
+                review(network.recoveryAddress(target, invite))
             } catch (e: HostFailure) {
                 throw PairProblem(if (e.code == "identity") "不是这台电脑的二维码，已保留原连接" else "无法核验地址，请返回重试")
             }
@@ -281,7 +301,7 @@ internal fun DesktopRecoverySheet(
     }
     // 附近候选必须留在原查找窗口内确认，不能降级成失去有效期的普通地址。
     if (mode == RecoveryMode.NEARBY && Build.VERSION.SDK_INT >= 34) {
-        DesktopNearbySheet(network, previous, close) { mode = RecoveryMode.CHOOSE }
+        DesktopNearbySheet(network, target, close) { mode = RecoveryMode.CHOOSE }
         return
     }
     val destination = remember(address) {
@@ -295,22 +315,25 @@ internal fun DesktopRecoverySheet(
             Text("正在验证电脑身份与工作区")
             return@SecureComputerSheet
         }
-        if (!current) {
+        if (live == null) {
             Text("连接已变化，请返回重新选择电脑。", color = MaterialTheme.colorScheme.error)
             return@SecureComputerSheet
         }
         if (mode == RecoveryMode.CHOOSE) {
             Text("在原电脑打开豆芽电脑端，按 p 生成新码。更新地址会保留原授权和会话。")
-            Button(enabled = network.canEdit, modifier = Modifier.fillMaxWidth(),
+            Button(enabled = network.canEdit && !checking, modifier = Modifier.fillMaxWidth(),
                 onClick = { if (canChange()) mode = RecoveryMode.SCAN }) { Text("用电脑上的新二维码找回") }
-            if (Build.VERSION.SDK_INT >= 34 && network.canFindNearby(previous)) {
-                OutlinedButton(enabled = network.canEdit, modifier = Modifier.fillMaxWidth(),
-                    onClick = { if (canChange() && network.canFindNearby(previous)) mode = RecoveryMode.NEARBY }) { Text("同一 Wi-Fi 查找") }
+            if (Build.VERSION.SDK_INT >= 34 && network.canFindNearby(target)) {
+                OutlinedButton(enabled = network.canEdit && !checking, modifier = Modifier.fillMaxWidth(),
+                    onClick = { if (canChange() && network.canFindNearby(target)) mode = RecoveryMode.NEARBY }) { Text("同一 Wi-Fi 查找") }
             } else if (Build.VERSION.SDK_INT < 34 && state.paired.any { matches(it) && it.phase == "offline" }) {
                 Text("当前系统无法持续核对附近地址，请扫码或手动输入。", style = MaterialTheme.typography.bodySmall)
             }
-            TextButton(enabled = network.canEdit,
+            TextButton(enabled = network.canEdit && !checking,
                 onClick = { if (canChange()) mode = RecoveryMode.MANUAL }) { Text("手动输入新地址") }
+            DesktopRouteChoices(network, target, checking, { checking = it }) {
+                if (canChange()) review(it)
+            }
             return@SecureComputerSheet
         }
         if (mode == RecoveryMode.MANUAL) {
@@ -330,16 +353,20 @@ internal fun DesktopRecoverySheet(
         } else {
             Text("新地址 $address", style = MaterialTheme.typography.titleMedium)
         }
-        if (destination?.text == previous.endpoint) {
+        if (destination != null) key(mode, address, target.savedRoutes) {
+            DesktopConnectionCheck(network, target, destination, checking) { checking = it }
+        }
+        if (destination?.matchesEndpoint(previous.endpoint) == true) {
             Text("地址未变，请返回重连。")
         } else {
             Text("确认后会核对原电脑的身份、工作区和权限。核验失败将保留原地址。")
-            Button(enabled = network.canEdit && destination != null, modifier = Modifier.fillMaxWidth(), onClick = {
+            if (destination != null) DesktopRetainAddress(target, network.canEdit && !checking, keep) { keep = it }
+            Button(enabled = network.canEdit && !checking && destination != null, modifier = Modifier.fillMaxWidth(), onClick = {
                 if (!canChange() || destination == null || destination.text == previous.endpoint) return@Button
                 focus.clearFocus()
                 waiting = true
                 issue = ""
-                val change = network.relocate(previous, destination)
+                val change = network.relocate(target, destination, rememberPrevious = keep)
                 scope.launch {
                     try {
                         change.join()
