@@ -250,6 +250,44 @@ class CliSessionTest {
         }
     }
 
+    @Test fun modelErrorsNameOnlyTheTrustedChannelAndNeverTheBridgeClaim() = runBlocking {
+        withTimeout(5_000) {
+            val routes = listOf(
+                JSONObject().put("provider", "deepseek-login"),
+                JSONObject().put("provider", "deepseek").put("core", 1).put("mode", "deepseek"),
+                JSONObject().put("provider", "deepseek").put("core", 1).put("mode", "chat")
+            )
+            for (route in routes) {
+                val proxy = route.optString("mode") == "chat"
+                val h = Harness(false, AgentProgram.CLAUDE) { route }
+                val worker = launch(Dispatchers.IO) { h.cli.run(JSONObject().put("managed", true)) }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"ready"}""")
+                    h.events.receive()
+                    for (reason in listOf("modelRequest", "modelIncomplete")) {
+                        h.cli.prompt("合成拒绝")
+                        h.client.receive()
+                        h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000001"}""")
+                        h.client.receive()
+                        assertEquals("authorized", h.events.receive()["type"])
+                        // 让错误帧谎报相反的路由，HTTP 200 后的流内错误也不能借此编造 403。
+                        val claimed = if (proxy) "deepseek" else "chat"
+                        h.send("""{"type":"error","reason":"$reason","status":403,"cause":"permission_error","core":1,"provider":"deepseek","mode":"$claimed","message":"private"}""")
+                        val event = h.events.receive()
+                        val message = event["message"].toString()
+                        assertEquals(reason, event["reason"])
+                        assertEquals(message, proxy, "兼容网关" in message)
+                        assertEquals(message, !proxy, "DeepSeek" in message)
+                        assertEquals(reason == "modelRequest", "403" in message)
+                        assertTrue("调用权限" in message && event["errorAccounts"] == true)
+                        assertFalse("private" in message || "checkDeepSeekLogin" in event || "errorBrowser" in event)
+                    }
+                } finally { worker.cancel(); h.cli.close(); worker.join() }
+            }
+        }
+    }
+
     @Test fun deniedSecondGrantKeepsOnlyAnAcceptedNavigation() = runBlocking {
         withTimeout(5_000) {
             for (accepted in listOf(true, false)) {

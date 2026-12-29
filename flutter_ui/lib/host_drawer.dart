@@ -43,7 +43,7 @@ class _DrawerHost {
   bool get disconnectable => online && !phone;
   // 任务完成会换掉操作票据。连接不变时，保留搜索、滚动和展开状态。
   String get anchor => data['anchor'] as String? ?? id;
-  Record get identity => (id, token, kind, online, current);
+  Record get identity => (id, anchor, token, kind, online, current);
   IconData get icon => switch (kind) {
     'phone' => Icons.phone_android_rounded,
     'ssh' => Icons.terminal_rounded,
@@ -72,6 +72,7 @@ class _DrawerHost {
   // 当前机器继续使用原有会话表。离线记录即使携带旧详情也不能显示或用于搜索。
   Iterable<_HostGroup> groups(String term, _SessionFilter status) sync* {
     if (current || !online) return;
+    final shown = <(String, String)>{};
     for (final agent in records(data['agents'])) {
       final id = agent['id'] as String? ?? '';
       final name = agent['name'] as String? ?? '';
@@ -87,7 +88,8 @@ class _DrawerHost {
                       row['title'],
                       row['cwd'],
                       row['model'],
-                    ])),
+                    ])) &&
+                shown.add((id, row['id'] as String)),
           )
           .toList();
       if (sessions.isNotEmpty) yield (id: id, name: name, sessions: sessions);
@@ -107,6 +109,22 @@ class _DrawerHosts {
   late final current = rows.where((row) => row.current).singleOrNull;
   bool get inTransition =>
       rows.isNotEmpty && (current == null || current!.busy);
+  // 仅在设备重名时显示系统和同一列表中的序号。它们只用于辨认，操作仍核对配对和票据。
+  String label(_DrawerHost host) {
+    if (host.kind != 'desktop') return host.name;
+    final matches = rows.where(
+      (row) => row.kind == host.kind && row.name == host.name,
+    );
+    if (matches.length < 2) return host.name;
+    final platform = host.data['platform'];
+    final system = _networkLabel(platform as String?);
+    final peers = matches
+        .where((row) => row.data['platform'] == platform)
+        .toList();
+    final index = peers.length > 1 ? ' ${peers.indexOf(host) + 1}' : '';
+    return '${system.isEmpty ? '电脑' : system}$index · ${host.name}';
+  }
+
   bool get multiple => current != null && rows.any((row) => !row.phone);
   int get attention =>
       rows.fold<int>(0, (sum, row) => sum + (row.online ? row.attention : 0));
@@ -177,6 +195,8 @@ class _DeviceHeader extends StatelessWidget {
       '${hosts.rows.length} 台设备',
       if (current.busy)
         '处理中'
+      else if (current.kind == 'desktop' && !current.online)
+        current.activity
       else if (hosts.attention > 0)
         '${hosts.attention} 待确认'
       else if (hosts.running > 0)
@@ -203,7 +223,7 @@ class _DeviceHeader extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        current.name,
+                        hosts.label(current),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.titleMedium,
@@ -301,7 +321,7 @@ mixin _DeviceBrowser on State<_Sessions> {
                 final allowed = !expired && valid();
                 return AlertDialog(
                   scrollable: true,
-                  title: Text('断开与${host.name}的连接？'),
+                  title: Text('断开与${frame.label(host)}的连接？'),
                   content: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -384,7 +404,7 @@ mixin _DeviceBrowser on State<_Sessions> {
     void row(Widget child) => slivers.add(SliverToBoxAdapter(child: child));
 
     Widget disconnect(_DrawerHost host) => Tooltip(
-      message: '断开${host.name}的连接',
+      message: '断开${hosts.label(host)}的连接',
       child: TextButton.icon(
         style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
         label: const Text('断开'),
@@ -408,7 +428,8 @@ mixin _DeviceBrowser on State<_Sessions> {
     }
     for (final host in hosts.rows) {
       if (host.current) continue;
-      final matched = _drawerMatch(filter, [host.name, host.kind]);
+      final name = hosts.label(host);
+      final matched = _drawerMatch(filter, [name, host.kind]);
       final open = host.online && (searching != toggled.contains(host.anchor));
       final groups = open || searching
           ? host.groups(matched ? '' : filter, status).toList()
@@ -418,7 +439,6 @@ mixin _DeviceBrowser on State<_Sessions> {
           (!matched || status != _SessionFilter.all))
         continue;
       final active = enabled && host.available;
-      final name = host.name;
       row(
         KeyedSubtree(
           key: _DrawerKey((hosts.origin, host.identity)),
@@ -624,7 +644,7 @@ mixin _DeviceBrowser on State<_Sessions> {
           key: _DrawerKey((hosts.origin, current.identity)),
           minTileHeight: 48,
           title: Text(
-            '当前 · ${current.name}',
+            '当前 · ${hosts.label(current)}',
             style: theme.textTheme.labelLarge,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,

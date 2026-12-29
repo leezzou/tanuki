@@ -1463,11 +1463,15 @@ String? _sandboxNotice(Wire step) {
 }
 
 class _StepsState extends State<_Steps> {
-  bool expanded = false;
+  bool showDetails = false;
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final steps = widget.steps;
+    final command = steps.length == 1 && _codexCommand(steps.single);
+    // 单个命令的标题已含结果。只有额外说明可看时才提供展开入口。
+    final canExpand = !command || _sandboxNotice(steps.single) != null;
+    final expanded = canExpand && showDetails;
     final busy = steps.any((item) => item['status'] == 'RUNNING');
     final current = widget.live && !expanded && steps.isNotEmpty;
     final failures = steps.where((item) => item['status'] == 'FAILED').length;
@@ -1476,7 +1480,7 @@ class _StepsState extends State<_Steps> {
     final unknown = steps.any((item) => item['status'] == 'UNCONFIRMED');
     final stopped = steps.any((item) => item['status'] == 'CANCELLED');
     final denied = steps.where((item) => item['status'] == 'DENIED').length;
-    final reason = steps.length == 1 && _codexCommand(steps.single)
+    final reason = command
         ? 'Codex 命令 · ${_codexLabel(steps.single)}'
         : !busy &&
               errors == steps.length &&
@@ -1525,13 +1529,15 @@ class _StepsState extends State<_Steps> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Semantics(
-                  expanded: expanded,
-                  button: true,
+                  expanded: canExpand ? expanded : null,
+                  button: canExpand,
                   child: InkWell(
-                    onTap: () {
-                      widget.onExpand?.call();
-                      setState(() => expanded = !expanded);
-                    },
+                    onTap: canExpand
+                        ? () {
+                            widget.onExpand?.call();
+                            setState(() => showDetails = !expanded);
+                          }
+                        : null,
                     borderRadius: BorderRadius.circular(12),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(minHeight: 48),
@@ -1574,17 +1580,19 @@ class _StepsState extends State<_Steps> {
                               ),
                             ),
                           ],
-                          const SizedBox(width: 8),
-                          AnimatedRotation(
-                            turns: expanded ? .5 : 0,
-                            duration: motion,
-                            curve: Curves.easeInOutCubic,
-                            child: Icon(
-                              Icons.expand_more_rounded,
-                              size: 19,
-                              color: colors.onSurfaceVariant,
+                          if (canExpand) ...[
+                            const SizedBox(width: 8),
+                            AnimatedRotation(
+                              turns: expanded ? .5 : 0,
+                              duration: motion,
+                              curve: Curves.easeInOutCubic,
+                              child: Icon(
+                                Icons.expand_more_rounded,
+                                size: 19,
+                                color: colors.onSurfaceVariant,
+                              ),
                             ),
-                          ),
+                          ],
                         ],
                       ),
                     ),
@@ -1598,24 +1606,27 @@ class _StepsState extends State<_Steps> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          Text(
-                            [
-                              step['name'],
-                              if (_codexCommand(step))
-                                _codexLabel(step)
-                              else
-                                switch (step['status']) {
-                                  'FAILED' => '失败',
-                                  'SUCCESS' || 'DONE' => '完成',
-                                  'CANCELLED' => '已中断',
-                                  'DENIED' => '未授权',
-                                  'RUNNING' => '进行中',
-                                  _ => '等待结果',
-                                },
-                              if (step['ms'] != null) '${step['ms']} ms',
-                            ].join(' · '),
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
+                          if (!command)
+                            Text(
+                              [
+                                step['name'],
+                                if (_codexCommand(step))
+                                  _codexLabel(step)
+                                else
+                                  switch (step['status']) {
+                                    'FAILED' => '失败',
+                                    'SUCCESS' || 'DONE' => '完成',
+                                    'CANCELLED' => '已中断',
+                                    'DENIED' => '未授权',
+                                    'RUNNING' => '进行中',
+                                    _ => '等待结果',
+                                  },
+                                if (step['ms'] != null) '${step['ms']} ms',
+                              ].join(' · '),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           if (_sandboxNotice(step) case final String notice)
                             Padding(
                               padding: const EdgeInsets.only(top: 4),

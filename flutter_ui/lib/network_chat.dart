@@ -253,17 +253,26 @@ List<(String, IconData, String)> _networkShortcuts(Wire desk) => [
     ('files', Icons.folder_outlined, '文件'),
   if (_hasDesktopTerminal(desk))
     ('desktopTerminal', Icons.terminal_rounded, '终端')
-  else
-    ('refresh', Icons.sync_rounded, desk['phase'] == 'paused' ? '重新连接' : '刷新'),
+  else if (desk['phase'] != 'connecting')
+    ('refresh', Icons.sync_rounded, desk['phase'] == 'online' ? '刷新' : '重新连接'),
   ('back', Icons.arrow_back_rounded, '返回'),
 ];
 
 List<Wire> _networkSessions(_DrawerHost? host) {
   if (host == null || !host.online || host.kind != 'desktop') return const [];
   final out = <Wire>[];
+  final seen = <(String, String)>{};
   for (final agent in records(host.data['agents'])) {
     for (final row in records(agent['sessions'])) {
-      if (row['id'] is! String || row['agentId'] != agent['id']) continue;
+      final id = row['id'];
+      final program = agent['id'];
+      if (id is! String ||
+          id.isEmpty ||
+          program is! String ||
+          program.isEmpty ||
+          row['agentId'] != program ||
+          !seen.add((program, id)))
+        continue;
       out.add({...row, 'agent': agent['name'], 'program': agent['id']});
     }
   }
@@ -285,7 +294,8 @@ class _NetworkSessionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final selected = item['id'] == desk['session'];
+    final selected =
+        item['id'] == desk['session'] && item['program'] == desk['agent'];
     return ListTile(
       selected: selected,
       selectedTileColor: colors.primaryContainer.withValues(alpha: .55),
@@ -320,16 +330,225 @@ class _NetworkSessionTile extends StatelessWidget {
   }
 }
 
+// 授权和操作票据的寿命不同。只认宿主为本次配对分配的标识，不能用设备名或设备号替代。
+Record? _networkScope(_DrawerHost? host, Wire desk) {
+  final anchor = host?.data['anchor'];
+  final access = desk['permissions'];
+  if (host == null ||
+      host.kind != 'desktop' ||
+      !host.current ||
+      host.id != desk['id'] ||
+      anchor is! String ||
+      anchor.isEmpty ||
+      host.online != (desk['phase'] == 'online') ||
+      host.data['phase'] != desk['phase'] ||
+      host.data['platform'] != desk['platform'] ||
+      !const ['online', 'offline', 'connecting'].contains(desk['phase']) ||
+      access is! List ||
+      !access.contains('chat') ||
+      !access.every((value) => value is String) ||
+      !const ['id', 'ticket', 'cwd'].every((key) {
+        final item = desk[key];
+        return item is String && item.isNotEmpty;
+      })) {
+    return null;
+  }
+  final agent = desk['agent'];
+  final session = desk['session'];
+  if (agent is! String ||
+      session is! String ||
+      agent.isEmpty != session.isEmpty)
+    return null;
+  final permissions = List<String>.from(access)..sort();
+  return (
+    host.id,
+    anchor,
+    desk['platform'],
+    desk['cwd'],
+    desk['agent'],
+    desk['session'],
+    jsonEncode(permissions),
+  );
+}
+
+// 消息仅来自当前帧。记录刚才在线阅读的页码，宿主已清空或更换窗口时绝不回放旧正文。
+Record? _networkPage(Wire desk) {
+  final page = _networkMap(desk['messages']);
+  final events = page['events'];
+  final first = page['first'];
+  final last = page['last'];
+  final seq = page['seq'];
+  if (events is! List ||
+      events.isEmpty ||
+      first is! int ||
+      last is! int ||
+      seq is! int ||
+      first < 1 ||
+      events.length > 180 ||
+      events.first is! Map ||
+      events.first['seq'] != first ||
+      events.last is! Map ||
+      events.last['seq'] != last ||
+      last > seq ||
+      events.length != last - first + 1 ||
+      page['latest'] is! bool)
+    return null;
+  return (first, last, seq, page['latest']);
+}
+
+class _NetworkVisit extends StatefulWidget {
+  const _NetworkVisit({
+    required super.key,
+    required this.chat,
+    required this.desk,
+    required this.wide,
+    required this.scope,
+    required this.label,
+  });
+  final ChatModel chat;
+  final Wire desk;
+  final bool wide;
+  final Record? scope;
+  final String label;
+
+  static Widget disconnected(ChatModel chat) => Scaffold(
+    body: StudioBackdrop(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('电脑连接或授权已变化'),
+              const SizedBox(height: 12),
+              FilledButton.tonal(
+                onPressed: () => chat.action('hosts'),
+                child: const Text('管理电脑'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  // 目录比对话先刷新时，不能把上一台设备的对话、列表或审批放在新设备名下。
+  static Widget? open(
+    ChatModel chat,
+    _DrawerHosts hosts,
+    Wire desk,
+    bool wide,
+  ) {
+    final host = hosts.current;
+    final scope = _networkScope(host, desk);
+    if (desk['phase'] == 'online' && scope == null) return null;
+    return _NetworkVisit(
+      key: _DrawerKey((
+        chat,
+        scope ?? (desk['id'], desk['ticket'], desk['session']),
+      )),
+      chat: chat,
+      desk: desk,
+      wide: wide,
+      scope: scope,
+      label: host != null && host.id == desk['id']
+          ? hosts.label(host)
+          : (desk['name'] as String? ?? ''),
+    );
+  }
+
+  @override
+  State<_NetworkVisit> createState() => _NetworkVisitState();
+}
+
+// 倒序列表的原点在底部。多行草稿或审批收起时，在布局阶段补偿视口高度变化。
+class _NetworkPosition extends ScrollPositionWithSingleContext {
+  _NetworkPosition({
+    required super.context,
+    required super.physics,
+    required super.oldPosition,
+  }) : super(keepScrollOffset: false);
+
+  @override
+  bool applyViewportDimension(double dimension) {
+    final shift = hasViewportDimension ? viewportDimension - dimension : 0;
+    final ok = super.applyViewportDimension(dimension);
+    if (shift == 0 || !hasPixels || pixels <= 30) return ok;
+    correctPixels(math.max(0, pixels + shift));
+    return false;
+  }
+}
+
+class _NetworkController extends ScrollController {
+  _NetworkController(this.scope) : super(keepScrollOffset: false);
+
+  final Record? scope;
+
+  final viewport = GlobalKey();
+  bool pinned = true;
+  int? through;
+
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) => _NetworkPosition(
+    physics: physics,
+    context: context,
+    oldPosition: oldPosition,
+  );
+}
+
+class _NetworkVisitState extends State<_NetworkVisit> {
+  // 换票时只移动阅读区，输入、操作菜单和审批保持原来的票据隔离。
+  late final list = _NetworkController(widget.scope);
+  Record? _page;
+
+  @override
+  void dispose() {
+    list.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final desk = widget.desk;
+    final page = widget.scope == null ? null : _networkPage(desk);
+    final online = desk['phase'] == 'online';
+    if (online) {
+      _page = page;
+    } else if (_page != page) {
+      _page = null;
+    }
+    return _NetworkChat(
+      key: _DrawerKey((desk['id'], desk['ticket'], desk['session'])),
+      chat: widget.chat,
+      desk: desk,
+      wide: widget.wide,
+      reader: list,
+      label: widget.label,
+      reading: !online && _page != null,
+    );
+  }
+}
+
 // 所有操作都携带呈现时的主机与会话票据。这里不借用本机的渠道和消息输入框。
 class _NetworkChat extends StatefulWidget {
   final ChatModel chat;
   final Wire desk;
   final bool wide;
+  final _NetworkController reader;
+  final String label;
+  final bool reading;
   const _NetworkChat({
     super.key,
     required this.chat,
     required this.desk,
     required this.wide,
+    required this.reader,
+    required this.label,
+    required this.reading,
   });
   @override
   State<_NetworkChat> createState() => _NetworkChatState();
@@ -340,16 +559,28 @@ class _NetworkChatState extends State<_NetworkChat>
   late final _input = TextEditingController(
     text: desk['draft'] as String? ?? '',
   );
-  final _list = ScrollController();
+  ScrollController get _list => widget.reader;
   bool _sending = false;
   bool _pending = false;
-  bool _pinned = true;
+  bool get _pinned => widget.reader.pinned;
+  set _pinned(bool value) {
+    widget.reader.pinned = value;
+    widget.reader.through = !value && newest ? messages['last'] as int? : null;
+  }
+
+  bool get _waitingForReader {
+    final end = widget.reader.through;
+    final latest = messages['last'];
+    return newest && end != null && latest is int && latest > end;
+  }
+
+  final _touching = <int>{};
   bool _appVisible = true;
   int _read = -1;
-  late final int _entrySeq = desk['seq'] as int? ?? 0;
+  late int _entrySeq = desk['seq'] as int? ?? 0;
   Wire get desk => widget.desk;
   ChatModel get chat => widget.chat;
-  String get host => desk['name'] as String? ?? '';
+  String get host => widget.label;
   String get id => desk['session'] as String? ?? '';
   Wire get messages => _networkMap(desk['messages']);
   bool get online => desk['phase'] == 'online';
@@ -360,7 +591,7 @@ class _NetworkChatState extends State<_NetworkChat>
   bool get _hasCare => online && _networkMap(desk['care']).isNotEmpty;
 
   void _openCare() {
-    if (!_hasCare || !mounted) return;
+    if (!_currentVisit || !_hasCare) return;
     final shown = desk;
     final owner = chat;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -383,10 +614,19 @@ class _NetworkChatState extends State<_NetworkChat>
       (desk['task'] as String).isNotEmpty;
   bool get newest => messages['latest'] == true;
 
+  // 回调和重绘之间可能已重新配对，不能仅凭相同的主机名或会话号操作。
+  bool get _currentVisit {
+    if (!mounted) return false;
+    final scope = widget.reader.scope;
+    return scope == null
+        ? !online
+        : scope == _networkScope(_DrawerHosts(chat).current, chat.desktop);
+  }
+
   // 会话序号代表电脑上的最新进度，不能据此推断用户看到了最新页。
   // 按下按钮和收到宿主新帧之间可能还没重绘，提交前再核对一次实际目标。
   bool _matches(Wire shown, {bool stopping = false}) {
-    if (!mounted) return false;
+    if (!_currentVisit) return false;
     final current = chat.desktop;
     return [desk, current].every(
       (frame) =>
@@ -422,7 +662,7 @@ class _NetworkChatState extends State<_NetworkChat>
   }
 
   String _contextLabel(Wire frame) => [
-    frame['name'],
+    host,
     _networkLabel(frame['agent'] as String?),
     frame['title'],
   ].whereType<String>().where((value) => value.trim().isNotEmpty).join(' · ');
@@ -443,18 +683,28 @@ class _NetworkChatState extends State<_NetworkChat>
         );
   }
 
+  // 确认框可能比对话页活得更久。目标失效时同时移除原会话的标题。
+  Widget _confirmText(Wire shown, String text, {bool stopping = false}) =>
+      ListenableBuilder(
+        listenable: chat,
+        builder: (_, _) => _matches(shown, stopping: stopping)
+            ? Text('${_contextLabel(shown)}\n$text')
+            : const Text('连接或任务已变化，原操作已失效。'),
+      );
+
   Future<void> _discard(Wire shown) async {
     if (!_canDiscard(shown) ||
         !_appVisible ||
         ModalRoute.of(context)?.isCurrent != true)
       return;
+    final details = _confirmText(shown, '草稿清除后无法找回。电脑上的对话记录会保留。');
     final yes = await showDialog<bool>(
       context: context,
       animationStyle: panelMotion(context),
       builder: (ctx) => AlertDialog(
         scrollable: true,
         title: const Text('清除这条草稿？'),
-        content: Text('${_contextLabel(shown)}\n草稿清除后无法找回。电脑上的对话记录会保留。'),
+        content: details,
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -501,6 +751,11 @@ class _NetworkChatState extends State<_NetworkChat>
   void didUpdateWidget(_NetworkChat oldWidget) {
     super.didUpdateWidget(oldWidget);
     final before = oldWidget.desk;
+    final oldPage = _networkMap(before['messages']);
+    if (oldPage['latest'] != messages['latest'] ||
+        (!newest && oldPage['last'] != messages['last'])) {
+      _pinned = true;
+    }
     if (_sending &&
         (busy || before['task'] != desk['task'] || desk['error'] != ''))
       _sending = false;
@@ -524,7 +779,13 @@ class _NetworkChatState extends State<_NetworkChat>
 
   void _afterLayout() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !online || !_list.hasClients || !newest) return;
+      if (!mounted ||
+          !online ||
+          !_list.hasClients ||
+          !newest ||
+          _touching.isNotEmpty ||
+          _list.position.isScrollingNotifier.value)
+        return;
       if (_pinned && _list.offset > 0) _list.jumpTo(0);
       _acknowledge();
     });
@@ -534,6 +795,7 @@ class _NetworkChatState extends State<_NetworkChat>
     if (!mounted ||
         !online ||
         !_appVisible ||
+        !_pinned ||
         id.isEmpty ||
         !_matches(desk) ||
         !_list.hasClients ||
@@ -542,7 +804,10 @@ class _NetworkChatState extends State<_NetworkChat>
         chat.home.currentState?.isDrawerOpen == true)
       return;
     final seq = desk['seq'] as int? ?? 0;
-    if (seq <= 0 || seq == _read) return;
+    if (seq <= 0 ||
+        seq == _read ||
+        messages['last'] != null && messages['last'] != seq)
+      return;
     _read = seq;
     unawaited(chat.desktopAction(desk, 'read'));
   }
@@ -550,14 +815,20 @@ class _NetworkChatState extends State<_NetworkChat>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _list.dispose();
     _input.dispose();
     super.dispose();
   }
 
   Future<void> _invoke(String op, [Wire args = const {}]) async {
-    if (_pending) return;
+    if (!_currentVisit || _pending) return;
     final current = desk;
+    final latest = chat.desktop;
+    if (current['ticket'] != latest['ticket'] ||
+        current['id'] != latest['id'] ||
+        current['phase'] != latest['phase'] ||
+        current['session'] != latest['session'] ||
+        (!online && !const ['resume', 'recover', 'back'].contains(op)))
+      return;
     setState(() => _pending = true);
     try {
       await chat.desktopAction(current, op, args);
@@ -567,25 +838,28 @@ class _NetworkChatState extends State<_NetworkChat>
   }
 
   Future<void> _confirm(String op) async {
+    if (!_currentVisit) return;
     final before = desk;
     final closing = op == 'close';
     final draft = _input.text;
     if ((closing ? !ready || live || desk['uncertain'] == true : !canCancel) ||
         !_matches(before, stopping: !closing))
       return;
+    final details = _confirmText(
+      before,
+      [
+        closing ? '将释放这个助手进程，保留电脑上的历史。' : '只停止这条对话正在运行的任务。',
+        if (closing && draft.isNotEmpty) '结束后会在手机上临时保留草稿，可复制或选择「清除草稿」。',
+      ].join('\n'),
+      stopping: !closing,
+    );
     final yes = await showDialog<bool>(
       context: context,
       animationStyle: panelMotion(context),
       builder: (ctx) => AlertDialog(
         scrollable: true,
         title: Text(closing ? '结束这条对话？' : '停止当前任务？'),
-        content: Text(
-          [
-            _contextLabel(before),
-            closing ? '将释放这个助手进程，保留电脑上的历史。' : '只停止这条对话正在运行的任务。',
-            if (closing && draft.isNotEmpty) '结束后会在手机上临时保留草稿，可复制或选择「清除草稿」。',
-          ].join('\n'),
-        ),
+        content: details,
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -656,9 +930,13 @@ class _NetworkChatState extends State<_NetworkChat>
   }
 
   void _scrollLatest() {
-    _pinned = true;
+    if (!_currentVisit || !online || desk['ticket'] != chat.desktop['ticket'])
+      return;
     if (!newest) {
       unawaited(_invoke('newest'));
+    } else if (_waitingForReader || MediaQuery.disableAnimationsOf(context)) {
+      setState(() => _pinned = true);
+      _afterLayout();
     } else if (_list.hasClients) {
       unawaited(
         _list.animateTo(
@@ -670,24 +948,68 @@ class _NetworkChatState extends State<_NetworkChat>
     }
   }
 
+  void _readingPosition(ScrollMetrics metrics) {
+    final atBottom = metrics.pixels <= 30;
+    if (_pinned == atBottom) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_list.hasClients ||
+          (_list.offset <= 30) != atBottom ||
+          _pinned == atBottom)
+        return;
+      setState(() => _pinned = atBottom);
+      if (atBottom) _afterLayout();
+    });
+  }
+
+  Widget _older() {
+    final shown = desk;
+    final first = messages['first'];
+    return TextButton(
+      onPressed: _pending
+          ? null
+          : () {
+              if (!mounted ||
+                  !online ||
+                  shown['ticket'] != desk['ticket'] ||
+                  first != messages['first'] ||
+                  messages['older'] != true)
+                return;
+              _invoke('older', {'first': first});
+            },
+      child: const Text('查看更早记录'),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final agent = _networkLabel(desk['agent'] as String?);
     final model = desk['model'] as String? ?? '';
-    final heading = id.isEmpty ? host : agent;
-    final subtitle = id.isEmpty
+    final phase = _networkLabel(desk['phase'] as String?);
+    final heading = host;
+    final unavailable = !online && !widget.reading;
+    final subtitle = id.isEmpty || unavailable
         ? [
             _networkLabel(desk['platform'] as String?),
-            _networkLabel(desk['phase'] as String?),
+            if (online) phase,
             ?_desktopVerification(desk),
           ].join(' · ')
-        : '$host · ${model.isEmpty ? '电脑默认模型' : model}';
+        : '$agent · ${model.isEmpty ? '电脑默认模型' : model}';
     final viewport = MediaQuery.sizeOf(context);
     final tiny = viewport.height < 246 || viewport.width < 274;
+    final compact = tiny || MediaQuery.textScalerOf(context).scale(14) >= 21;
     final top = math.min(58.0, viewport.height * .24);
     final create = id.isEmpty;
+    final folder = desk['cwd'] as String? ?? '';
+    final leaf = folder
+        .split(RegExp(r'[/\\]+'))
+        .where((part) => part.isNotEmpty)
+        .lastOrNull;
+    final location = (compact || folder.length > 26) && leaf != null
+        ? leaf
+        : folder;
     return Column(
       children: [
         SizedBox(
@@ -703,7 +1025,9 @@ class _NetworkChatState extends State<_NetworkChat>
               if (widget.wide) const SizedBox(width: 16),
               Expanded(
                 child: Tooltip(
-                  message: '$subtitle\n${desk['cwd']}',
+                  message: unavailable
+                      ? '$heading · $subtitle'
+                      : '$heading · $subtitle\n$folder',
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -716,16 +1040,29 @@ class _NetworkChatState extends State<_NetworkChat>
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      if (!tiny &&
-                          MediaQuery.textScalerOf(context).scale(14) < 21)
+                      if (!compact)
                         Flexible(
-                          child: Text(
-                            subtitle,
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: colors.onSurfaceVariant,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.circle,
+                                size: 7,
+                                color: online
+                                    ? colors.primary
+                                    : colors.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  subtitle,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                     ],
@@ -741,6 +1078,7 @@ class _NetworkChatState extends State<_NetworkChat>
               PopupMenuButton<String>(
                 tooltip: '对话操作',
                 onSelected: (op) {
+                  if (!mounted) return;
                   if (op == 'desktopTerminal') {
                     _openDesktopTerminal(context, chat, desk);
                   } else if (op == 'connection') {
@@ -793,20 +1131,22 @@ class _NetworkChatState extends State<_NetworkChat>
             ],
           ),
         ),
-        if (!tiny)
+        if (!tiny && !unavailable)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Row(
               children: [
                 Icon(
-                  Icons.folder_outlined,
+                  compact && !create
+                      ? Icons.computer_rounded
+                      : Icons.folder_outlined,
                   size: 15,
                   color: colors.onSurfaceVariant,
                 ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    desk['cwd'] as String? ?? '',
+                    compact && !create ? agent : location,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.bodySmall?.copyWith(
@@ -815,12 +1155,21 @@ class _NetworkChatState extends State<_NetworkChat>
                   ),
                 ),
                 if (!create)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 8),
-                    child: Text(
-                      _networkLabel(desk['status'] as String?),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: colors.primary,
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: viewport.width * .45),
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: Text(
+                        online
+                            ? _networkLabel(desk['status'] as String?)
+                            : phase,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: online
+                              ? colors.primary
+                              : colors.onSurfaceVariant,
+                        ),
                       ),
                     ),
                   ),
@@ -839,7 +1188,7 @@ class _NetworkChatState extends State<_NetworkChat>
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 820),
-              child: !online
+              child: unavailable
                   ? _unavailable(theme)
                   : create
                   ? _choose(theme)
@@ -847,7 +1196,7 @@ class _NetworkChatState extends State<_NetworkChat>
             ),
           ),
         ),
-        if (online && !create && viewport.height > 130)
+        if ((online || widget.reading) && !create && viewport.height > 130)
           ConstrainedBox(
             constraints: BoxConstraints(
               maxHeight: viewport.height * (tiny ? .49 : .43),
@@ -858,10 +1207,52 @@ class _NetworkChatState extends State<_NetworkChat>
                   newest &&
                   _networkMap(desk['approval']).isEmpty &&
                   desk['ended'] != true,
-              child: _compose(theme),
+              child: widget.reading ? _readOnly(theme) : _compose(theme),
             ),
           ),
       ],
+    );
+  }
+
+  Widget _readOnly(ThemeData theme) {
+    final connecting = desk['phase'] == 'connecting';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+      child: Material(
+        color: theme.colorScheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(24),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 4,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(
+                    connecting ? '连接期间只读' : '只读',
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                ),
+                if (!connecting) ...[
+                  FilledButton.tonal(
+                    onPressed: _pending ? null : () => _invoke('resume'),
+                    child: const Text('重新连接'),
+                  ),
+                  IconButton(
+                    tooltip: '电脑换了网络？',
+                    onPressed: _pending ? null : () => _invoke('recover'),
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 21),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1024,10 +1415,24 @@ class _NetworkChatState extends State<_NetworkChat>
   Widget _timeline(ThemeData theme) {
     final events = records(messages['events']);
     final items = <_NetworkLine>[];
-    final runningNow = newest && live && desk['status'] == 'running';
+    // 上滑时只记住原页末序号。当前窗口持续接收，审批和停止仍跟随最新任务。
+    final waiting = _waitingForReader;
+    final runningNow =
+        online && !waiting && newest && live && desk['status'] == 'running';
+    final seen = <(Object?, Object?)>{};
+    final enteringAfter = _entrySeq;
+    _entrySeq = math.max(_entrySeq, desk['seq'] as int? ?? 0);
     var retrying = false;
+    var hasNew = false;
     for (final event in events) {
-      if (event['type'] == 'complete') continue;
+      if (waiting && (event['seq'] as int) > widget.reader.through!) {
+        if (event['type'] != 'complete' && event['type'] != 'progress')
+          hasNew = true;
+        continue;
+      }
+      // 同一窗口不能因续接重叠而重复绘制；两个相同字词仍是合法的独立增量。
+      if (!seen.add((event['seq'], event['id'])) || event['type'] == 'complete')
+        continue;
       if (event['type'] == 'progress') {
         // 电脑会把瞬时提示写进可补读的历史。处理状态由当前任务显示，权限和文件变更说明仍须保留。
         if (event['text'] == '正在处理') continue;
@@ -1043,6 +1448,28 @@ class _NetworkChatState extends State<_NetworkChat>
       if (items.isNotEmpty && items.last.append(event)) continue;
       items.add(_NetworkLine(event));
     }
+    if (waiting && items.isEmpty) {
+      return ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+        children: [
+          Text(
+            messages['older'] == true ? '阅读位置已移出当前页' : '更早的记录已由电脑清理',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium,
+          ),
+          if (online) ...[
+            if (messages['older'] == true) _older(),
+            Center(
+              child: FilledButton.tonal(
+                onPressed: _scrollLatest,
+                child: const Text('回到最新'),
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+    if (!online && items.isEmpty) return const Center(child: Text('本页暂无消息'));
     if (newest &&
         items.isEmpty &&
         desk['loaded'] == true &&
@@ -1061,6 +1488,12 @@ class _NetworkChatState extends State<_NetworkChat>
         ),
       );
     }
+    Key lineKey(_NetworkLine line) =>
+        _DrawerKey((line.row['seq'], line.row['id']));
+    final indices = {
+      for (var i = 0; i < items.length; i++)
+        lineKey(items[i]): items.length - i,
+    };
     final working =
         runningNow &&
         !retrying &&
@@ -1074,84 +1507,105 @@ class _NetworkChatState extends State<_NetworkChat>
           onNotification: (n) {
             if (n.depth != 0) return false;
             if (n is ScrollUpdateNotification || n is ScrollEndNotification) {
-              final now = n.metrics.pixels <= 30;
-              if (_pinned != now) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted) setState(() => _pinned = now);
-                });
-              }
-              if (now && n is ScrollEndNotification) _afterLayout();
+              _readingPosition(n.metrics);
+              if (n is ScrollEndNotification && n.metrics.pixels <= 30)
+                _afterLayout();
             }
             return false;
           },
-          child: ListView.builder(
-            controller: _list,
-            reverse: true,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
-            itemCount: items.length + 2,
-            itemBuilder: (context, index) {
-              if (index == 0)
-                return working
-                    ? const _ReplyActivity(sending: false, thinking: true)
-                    : const SizedBox.shrink();
-              if (index > items.length)
-                return Center(
-                  child: messages['older'] == true
-                      ? TextButton(
-                          onPressed: _pending
-                              ? null
-                              : () => _invoke('older', {
-                                  'first': messages['first'],
-                                }),
-                          child: const Text('查看更早记录'),
-                        )
-                      : messages['trimmed'] == true
-                      ? const Text('更早的记录已由电脑清理')
-                      : const SizedBox.shrink(),
+          child: KeyedSubtree(
+            key: widget.reader.viewport,
+            child: _ConversationList(
+              controller: _list,
+              heldOffset: () =>
+                  !_pinned && _list.hasClients ? _list.offset : null,
+              onTouch: (pointer, down) {
+                if (down) {
+                  _touching.add(pointer);
+                } else if (_touching.remove(pointer) &&
+                    _touching.isEmpty &&
+                    _pinned) {
+                  _afterLayout();
+                }
+              },
+              onMetrics: () {
+                if (_list.hasClients && !_waitingForReader)
+                  _readingPosition(_list.position);
+              },
+              findChildIndexCallback: (key) => indices[key],
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+              itemCount: items.length + 2,
+              itemBuilder: (context, index) {
+                if (index == 0)
+                  return working
+                      ? const _ReplyActivity(sending: false, thinking: true)
+                      : const SizedBox.shrink();
+                if (index > items.length)
+                  return Center(
+                    child: online && messages['older'] == true
+                        ? _older()
+                        : messages['trimmed'] == true
+                        ? const Text('更早的记录已由电脑清理')
+                        : const SizedBox.shrink(),
+                  );
+                final line = items[items.length - index];
+                final running =
+                    online &&
+                    !waiting &&
+                    live &&
+                    newest &&
+                    index == 1 &&
+                    line.row['task'] == desk['task'];
+                final outgoing = line.type == 'user';
+                final entering =
+                    online &&
+                    newest &&
+                    _pinned &&
+                    (line.row['seq'] as int) > enteringAfter;
+                return IgnorePointer(
+                  key: lineKey(line),
+                  ignoring: !online,
+                  child: ExcludeFocus(
+                    excluding: !online,
+                    child: _Arrival(
+                      animate: entering,
+                      outgoing: outgoing,
+                      child: outgoing
+                          ? _Message(chat: chat, user: true, text: line.value)
+                          : line.type == 'delta'
+                          ? _AnswerSpace(
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 8,
+                                  ),
+                                  child: _ReplyBody(
+                                    text: line.value,
+                                    chat: chat,
+                                    streaming: running,
+                                    reveal: entering,
+                                  ),
+                                ),
+                                if (running)
+                                  const StreamingCursor(width: 15, height: 2),
+                              ],
+                            )
+                          : line.activity(theme),
+                    ),
+                  ),
                 );
-              final line = items[items.length - index];
-              final running =
-                  live &&
-                  newest &&
-                  index == 1 &&
-                  line.row['task'] == desk['task'];
-              final outgoing = line.type == 'user';
-              final entering = (line.row['seq'] as int) > _entrySeq && newest;
-              return _Arrival(
-                key: _DrawerKey((id, line.row['id'])),
-                animate: entering,
-                outgoing: outgoing,
-                child: outgoing
-                    ? _Message(chat: chat, user: true, text: line.value)
-                    : line.type == 'delta'
-                    ? _AnswerSpace(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            child: _ReplyBody(
-                              text: line.value,
-                              chat: chat,
-                              streaming: running,
-                              reveal: entering,
-                            ),
-                          ),
-                          if (running)
-                            const StreamingCursor(width: 15, height: 2),
-                        ],
-                      )
-                    : line.activity(theme),
-              );
-            },
+              },
+            ),
           ),
         ),
-        if (newest ? !_pinned : MediaQuery.sizeOf(context).height <= 130)
+        if (online &&
+            (newest ? !_pinned : MediaQuery.sizeOf(context).height <= 130))
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: FilledButton.tonalIcon(
               onPressed: _scrollLatest,
               icon: const Icon(Icons.south_rounded, size: 17),
-              label: const Text('回到最新'),
+              label: Text(hasNew ? '有新消息' : '回到最新'),
             ),
           ),
       ],
@@ -1198,7 +1652,9 @@ class _NetworkChatState extends State<_NetworkChat>
             ),
           if (uncertain)
             OutlinedButton(
-              onPressed: ready ? () => _invoke('acknowledge') : null,
+              onPressed: ready && !_waitingForReader
+                  ? () => _invoke('acknowledge')
+                  : null,
               child: const Text('我已核对记录，保留草稿'),
             )
           else if (approval.isNotEmpty)
@@ -1282,8 +1738,10 @@ class _NetworkChatState extends State<_NetworkChat>
                             vertical: 12,
                           ),
                         ),
-                        onChanged: (value) =>
-                            chat.desktopAction(desk, 'draft', {'text': value}),
+                        onChanged: (value) {
+                          if (_currentVisit)
+                            chat.desktopAction(shown, 'draft', {'text': value});
+                        },
                       ),
                     ),
                     if (live)

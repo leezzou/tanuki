@@ -82,6 +82,9 @@ void main() {
         },
         {
           'id': 'oak',
+          'anchor': 'oak-pair',
+          'platform': 'linux',
+          'phase': 'online',
           'kind': 'desktop',
           'name': '书房',
           'token': 'computer-ticket',
@@ -215,6 +218,14 @@ void main() {
       'seq': 0,
     });
     chat.apply({
+      'hosts': [
+        {
+          ...chat.rows('hosts').last,
+          'id': 'ash',
+          'anchor': 'ash-pair',
+          'name': '客厅',
+        },
+      ],
       'desktop': _panel(id: 'ash', ticket: 'later', draft: 'check-b'),
     });
     await t.pump();

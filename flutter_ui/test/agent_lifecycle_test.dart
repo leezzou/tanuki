@@ -190,6 +190,23 @@ void main() {
     expect(lifecycle().single.$2['connection'], 'A:1');
   });
 
+  testWidgets('本机关闭提示使用助手名，不能拿项目路径当助手名', (t) async {
+    await mount(
+      t,
+      extras: {
+        'sessions': [
+          {..._one, 'cwd': '/workspaces'},
+          {..._two, 'cwd': '/workspaces/sample'},
+        ],
+      },
+    );
+    await tap(t, find.byTooltip('关闭 Agent'));
+    expect(find.text('关闭 Qwen Code？'), findsOneWidget);
+    expect(find.text('关闭 /workspaces？'), findsNothing);
+    await tap(t, find.text('取消'));
+    expect(lifecycle(), isEmpty);
+  });
+
   testWidgets('当前 Agent 可关闭，二次确认中断回复，绝不顺带删除历史或关闭同名成员', (t) async {
     await mount(t);
     await tap(t, find.byTooltip('关闭 Agent'));
