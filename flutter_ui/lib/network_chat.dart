@@ -467,6 +467,7 @@ class _NetworkPosition extends ScrollPositionWithSingleContext {
     required super.context,
     required super.physics,
     required super.oldPosition,
+    required super.initialPixels,
   }) : super(keepScrollOffset: false);
 
   @override
@@ -487,6 +488,16 @@ class _NetworkController extends ScrollController {
   final viewport = GlobalKey();
   bool pinned = true;
   int? through;
+  // 只保存阅读意图。服务端滚动窗口移走旧页时，不代表用户已经回到最新。
+  bool previousPage = false;
+
+  // 记录暂时不可用时卸下列表，不缓存原文。恢复相同阅读范围时只还原像素位置。
+  double? _heldOffset;
+  @override
+  void detach(ScrollPosition position) {
+    _heldOffset = !pinned && position.hasPixels ? position.pixels : null;
+    super.detach(position);
+  }
 
   @override
   ScrollPosition createScrollPosition(
@@ -497,6 +508,7 @@ class _NetworkController extends ScrollController {
     physics: physics,
     context: context,
     oldPosition: oldPosition,
+    initialPixels: pinned ? 0 : (_heldOffset ?? 0),
   );
 }
 
@@ -612,7 +624,16 @@ class _NetworkChatState extends State<_NetworkChat>
       desk['status'] != 'cancelling' &&
       desk['task'] is String &&
       (desk['task'] as String).isNotEmpty;
-  bool get newest => messages['latest'] == true;
+  bool _returnRequested = false;
+  bool get _pageMoved =>
+      widget.reader.previousPage && messages['latest'] == true;
+  bool get newest => !widget.reader.previousPage && messages['latest'] == true;
+
+  void _returnToTail() {
+    widget.reader.previousPage = false;
+    _returnRequested = false;
+    _pinned = true;
+  }
 
   // 回调和重绘之间可能已重新配对，不能仅凭相同的主机名或会话号操作。
   bool get _currentVisit {
@@ -626,7 +647,7 @@ class _NetworkChatState extends State<_NetworkChat>
   // 会话序号代表电脑上的最新进度，不能据此推断用户看到了最新页。
   // 按下按钮和收到宿主新帧之间可能还没重绘，提交前再核对一次实际目标。
   bool _matches(Wire shown, {bool stopping = false}) {
-    if (!_currentVisit) return false;
+    if (!newest || !_currentVisit) return false;
     final current = chat.desktop;
     return [desk, current].every(
       (frame) =>
@@ -736,7 +757,8 @@ class _NetworkChatState extends State<_NetworkChat>
   void initState() {
     super.initState();
     _appVisible =
-        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (messages['latest'] == false) widget.reader.previousPage = true;
     WidgetsBinding.instance.addObserver(this);
     _afterLayout();
   }
@@ -744,7 +766,11 @@ class _NetworkChatState extends State<_NetworkChat>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appVisible = state == AppLifecycleState.resumed;
-    if (_appVisible) _afterLayout();
+    if (!_appVisible) _returnRequested = false;
+    if (_appVisible) {
+      _afterLayout();
+      WidgetsBinding.instance.scheduleFrame();
+    }
   }
 
   @override
@@ -752,9 +778,16 @@ class _NetworkChatState extends State<_NetworkChat>
     super.didUpdateWidget(oldWidget);
     final before = oldWidget.desk;
     final oldPage = _networkMap(before['messages']);
-    if (oldPage['latest'] != messages['latest'] ||
-        (!newest && oldPage['last'] != messages['last'])) {
-      _pinned = true;
+    // 缺页是补读中的短暂状态。保留上滑时的末序号，避免重连或换票自动标为已读。
+    if (!online || messages['latest'] == null) _returnRequested = false;
+    if (messages['latest'] == false) {
+      widget.reader.previousPage = true;
+      if (oldPage['latest'] != false || oldPage['last'] != messages['last']) {
+        _returnRequested = false;
+        _pinned = true;
+      }
+    } else if (_returnRequested && _pageMoved) {
+      _returnToTail();
     }
     if (_sending &&
         (busy || before['task'] != desk['task'] || desk['error'] != ''))
@@ -831,7 +864,26 @@ class _NetworkChatState extends State<_NetworkChat>
       return;
     setState(() => _pending = true);
     try {
-      await chat.desktopAction(current, op, args);
+      final ok = await chat.desktopAction(current, op, args);
+      // 宿主切页结果和新帧可能先后到达。操作仅在原票据、前台和原会话中生效。
+      if (op == 'newest' &&
+          ok &&
+          mounted &&
+          online &&
+          _appVisible &&
+          _currentVisit &&
+          chat.desktop['ticket'] == current['ticket'] &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          messages['latest'] != null &&
+          (_pageMoved ||
+              messages['last'] == _networkMap(current['messages'])['last'])) {
+        if (_pageMoved) {
+          _returnToTail();
+          _afterLayout();
+        } else {
+          _returnRequested = true;
+        }
+      }
     } finally {
       if (mounted) setState(() => _pending = false);
     }
@@ -932,7 +984,11 @@ class _NetworkChatState extends State<_NetworkChat>
   void _scrollLatest() {
     if (!_currentVisit || !online || desk['ticket'] != chat.desktop['ticket'])
       return;
-    if (!newest) {
+    if (!_appVisible || _pending) return;
+    if (_pageMoved) {
+      setState(_returnToTail);
+      _afterLayout();
+    } else if (!newest) {
       unawaited(_invoke('newest'));
     } else if (_waitingForReader || MediaQuery.disableAnimationsOf(context)) {
       setState(() => _pinned = true);
@@ -948,11 +1004,16 @@ class _NetworkChatState extends State<_NetworkChat>
     }
   }
 
+  // 缩短的窗口也会触发滚动通知。新记录还在折叠时，只接受用户滚动或明确点击。
+  bool _userScrolled = false;
   void _readingPosition(ScrollMetrics metrics) {
+    if (!newest) return;
     final atBottom = metrics.pixels <= 30;
+    if (atBottom && _waitingForReader && !_userScrolled) return;
     if (_pinned == atBottom) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
+          !newest ||
           !_list.hasClients ||
           (_list.offset <= 30) != atBottom ||
           _pinned == atBottom)
@@ -1413,6 +1474,9 @@ class _NetworkChatState extends State<_NetworkChat>
   }
 
   Widget _timeline(ThemeData theme) {
+    if (messages['latest'] == null && widget.reader.through != null) {
+      return const Center(child: Text('正在同步记录'));
+    }
     final events = records(messages['events']);
     final items = <_NetworkLine>[];
     // 上滑时只记住原页末序号。当前窗口持续接收，审批和停止仍跟随最新任务。
@@ -1448,7 +1512,7 @@ class _NetworkChatState extends State<_NetworkChat>
       if (items.isNotEmpty && items.last.append(event)) continue;
       items.add(_NetworkLine(event));
     }
-    if (waiting && items.isEmpty) {
+    if (_pageMoved || (waiting && items.isEmpty)) {
       return ListView(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
         children: [
@@ -1459,12 +1523,13 @@ class _NetworkChatState extends State<_NetworkChat>
           ),
           if (online) ...[
             if (messages['older'] == true) _older(),
-            Center(
-              child: FilledButton.tonal(
-                onPressed: _scrollLatest,
-                child: const Text('回到最新'),
+            if (!_pageMoved || MediaQuery.sizeOf(context).height <= 130)
+              Center(
+                child: FilledButton.tonal(
+                  onPressed: _pending ? null : _scrollLatest,
+                  child: const Text('回到最新'),
+                ),
               ),
-            ),
           ],
         ],
       );
@@ -1506,8 +1571,14 @@ class _NetworkChatState extends State<_NetworkChat>
         NotificationListener<ScrollNotification>(
           onNotification: (n) {
             if (n.depth != 0) return false;
+            if (n is ScrollStartNotification) {
+              _userScrolled = n.dragDetails != null;
+            } else if (n is ScrollUpdateNotification && n.dragDetails != null) {
+              _userScrolled = true;
+            }
             if (n is ScrollUpdateNotification || n is ScrollEndNotification) {
               _readingPosition(n.metrics);
+              if (n is ScrollEndNotification) _userScrolled = false;
               if (n is ScrollEndNotification && n.metrics.pixels <= 30)
                 _afterLayout();
             }

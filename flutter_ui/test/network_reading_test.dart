@@ -105,6 +105,7 @@ void main() {
   late ChatModel chat;
   Future<void> show(WidgetTester t, Wire data) async {
     sent.clear();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(390, 780);
     addTearDown(t.view.reset);
@@ -362,6 +363,95 @@ void main() {
     expect(sent.single, containsPair('op', 'cancel'));
     expect(sent.single, containsPair('ticket', 'live'));
     expect(sent.single, containsPair('task', 'task'));
+  });
+
+  testWidgets('历史页被裁掉不能代替用户点击回到最新或标为已读', (t) async {
+    await show(t, _frame('online', latest: false, count: 15));
+    final replaced = _frame(
+      'online',
+      lines: [for (var i = 4250; i <= 4260; i++) _line(i)],
+    );
+    final page = (replaced['desktop'] as Map)['messages'] as Map;
+    page['older'] = false;
+    page['trimmed'] = true;
+    await update(t, replaced);
+    expect(sent, isEmpty);
+    expect(find.text('记录 4260'), findsNothing);
+    expect(find.text('回到最新'), findsOneWidget);
+    await t.tap(find.text('回到最新'));
+    await t.pumpAndSettle();
+    expect(find.text('记录 4260').hitTestable(), findsOneWidget);
+    expect(sent.single, containsPair('op', 'read'));
+    expect(sent.single, containsPair('seq', 4260));
+  });
+
+  testWidgets('上滑后窗口暂时清空又补齐不能重置阅读位置并发回执', (t) async {
+    await show(t, _frame('online', count: 46));
+    await t.drag(find.bySubtype<ListView>(), const Offset(0, 700));
+    await t.pumpAndSettle();
+    final item = find.byType(SelectableText).hitTestable().at(1);
+    final text = t.widget<SelectableText>(item).data!;
+    final before = t.getTopLeft(find.text(text)).dy;
+    final reset = _frame('online', count: 70);
+    (reset['desktop'] as Map)['messages'] = <String, dynamic>{};
+    (reset['desktop'] as Map)['loaded'] = false;
+    await update(t, reset);
+    await update(t, _frame('online', count: 70));
+    expect(sent, isEmpty);
+    expect(find.text('记录 70'), findsNothing);
+    expect(t.getTopLeft(find.text(text)).dy, closeTo(before, 1));
+    expect(find.text('有新消息'), findsOneWidget);
+    await t.tap(find.text('有新消息'));
+    await t.pumpAndSettle();
+    expect(sent.single, containsPair('op', 'read'));
+    expect(sent.single, containsPair('seq', 70));
+  });
+
+  testWidgets('非前台期间新票据不能替用户已读，回前台再核对', (t) async {
+    await show(t, _frame('online', count: 4));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    try {
+      await update(t, _frame('online', count: 6, ticket: 'renewed'));
+      expect(sent, isEmpty);
+    } finally {
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    }
+    await t.pumpAndSettle();
+    expect(sent.single, containsPair('op', 'read'));
+    expect(sent.single, containsPair('ticket', 'renewed'));
+  });
+
+  testWidgets('历史窗口消失后换票并恢复仍须用户选择回到最新', (t) async {
+    await show(t, _frame('online', latest: false, count: 15));
+    final reset = _frame('offline', count: 22, ticket: 'lost');
+    (reset['desktop'] as Map)['messages'] = <String, dynamic>{};
+    await update(t, reset);
+    await update(t, _frame('online', count: 22, ticket: 'back'));
+    expect(sent, isEmpty);
+    expect(find.text('记录 22'), findsNothing);
+    await t.tap(find.text('回到最新'));
+    await t.pumpAndSettle();
+    expect(sent.single, containsPair('ticket', 'back'));
+    expect(sent.single, containsPair('op', 'read'));
+  });
+
+  testWidgets('阅读窗口只剩一条交叠记录时不能将布局收缩当成用户主动滑回', (t) async {
+    await show(t, _frame('online', count: 46));
+    await t.drag(find.bySubtype<ListView>(), const Offset(0, 700));
+    await t.pumpAndSettle();
+    final page = _frame(
+      'online',
+      lines: [for (var i = 46; i < 72; i++) _line(i)],
+    );
+    await update(t, page);
+    await t.pumpAndSettle();
+    expect(sent, isEmpty);
+    expect(find.text('记录 71'), findsNothing);
+    expect(find.text('有新消息'), findsOneWidget);
+    await t.tap(find.text('有新消息'));
+    await t.pumpAndSettle();
+    expect(sent.single, containsPair('op', 'read'));
+    expect(sent.single, containsPair('seq', 71));
   });
 
   testWidgets('整页滚出后明确提示，只有点击后向同一主机请求上页', (t) async {

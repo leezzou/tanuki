@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261229-2151-view-offline.md",
-  "recordSha256": "e1a9a4943f3755ec20768e7866d4cbdf8f93d1ec579009a6e8085a889da0ed8b",
-  "sourceFingerprint": "b04a239d27d152b13cb1ca64233b93c0fef5c71c146aa27b59b638a3173c2f7a",
-  "evidenceFingerprint": "7cc21e101e8eeacf1dc75282fa3ade1d46d3b4a0d4312a1a2a3e2a2a9ffd74ef",
+  "recordSha256": "e1146091655531084a8bf8afc97a0ec97c8eba68b84b17b54eb8bba633912a81",
+  "sourceFingerprint": "1c75e27aa777a071abcbfe1e24b948a8dc9b4ac12af32a9b8c6e8ff7f32b0f71",
+  "evidenceFingerprint": "4552cf23272e0f62f31c460394e9d040d00b102fb0d8ddbbd4af35e828d2a2b1",
   "fileCount": 1752
 }
