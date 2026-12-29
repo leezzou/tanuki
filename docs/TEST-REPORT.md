@@ -4,7 +4,7 @@
 
 ### 基线及参数
 
-合并 PR #151 后远端 main 为 7002a6a1bd47d44dada30d68eeccbfd1671199c2。[0.1.60](https://github.com/leezzou/tanuki/releases/tag/v0.1.60) 的八份附件与本机摘要一致。PR 的 Windows 2025、macOS 15、Ubuntu 24.04 托管环境均通过官方 Codex 回环。Android 构建、JVM 和 lint 通过。在未安装 DSH 的 Pixel_7_API_34_arm64（emulator-5582，Android 14 ARM64）上验证。仪器测试面向独立的 com.tanuki.modern.rewrite.workspacecheck，调试应用 SHA-256 为 e59044c00bfa97552c8e954667321475ec78f7d1969b605acd0d06198f170dfb。
+合并 PR #151 后远端 main 为 7002a6a1bd47d44dada30d68eeccbfd1671199c2。[0.1.60](https://github.com/leezzou/tanuki/releases/tag/v0.1.60) 的八份附件与本机摘要一致。PR 的 Windows 2025、macOS 15、Ubuntu 24.04 托管环境均通过官方 Codex 回环。Android 构建、JVM 和 lint 通过。在未安装 DSH 的 Pixel_7_API_34_arm64（emulator-5582，Android 14 ARM64）上验证。仪器测试面向独立的 com.tanuki.modern.rewrite.workspacecheck，首次候选调试应用 SHA-256 为 e59044c00bfa97552c8e954667321475ec78f7d1969b605acd0d06198f170dfb。
 
 ### 协作
 
@@ -12,10 +12,16 @@
 - 运行 scripts/test-desktop-hosts.py --clean-base-emulator emulator-5582 --codex。用一台 Mac 上两套独立 HTTPS 测试服务，验证配对、两台设备同时执行、跨设备审批、断线补读、撤销配对、协作派发和结果。第二台以官方 Codex 连接合成模型。两次设备测试期间关闭外网，测试结束恢复模拟器原网络。未接入两台独立物理电脑。
 - Android Debug 应用与仪器 APK 编译成功。首轮发现 4 个仪器文件仍按旧签名传入 lambda，已改为显式 spawn 参数。testModernDebugUnitTest 限定 TeamPlanTest、TeamPortsTest、TeamControlTest、BootActivationTest、AgentLaunchTest、LocalAgentLeasesTest，64 项通过，无跳过。覆盖单成员取消、授权变更、同目录冲突、限时预览、断线、阻止重复投递、开机启动和本机准入。Flutter 定向执行 team_board_test.dart、workbench_team_test.dart 共 21 项通过。
 
+### 修订验证
+
+- 首次独立审查后保留草稿、不发布首次候选，取消被替换的旧提交构建。补上断线补读、取消失败和 DSH 实际提交冲突三处回归。TeamControlTest 先观察到三处失败，修复后单独运行 20 项通过。DshSubmissionGateTest 独立运行 3 项通过。合入后重新构建调试包、仪器包并执行 28 项 JVM 定向测试，均通过。修订后调试应用 SHA-256 为 94598b2ecd960ba378970f89338d0b81e8b977fccea2d0a594f07022f2a8a27b。
+- Flutter 协作面板首跑 19 项通过、1 项失败。修复同步判断后补跑失败用例通过。再次运行双 HTTPS 电脑的 --codex 场景。让第二台电脑完成任务后，在读取该任务事件时模拟一次连接中断，验证任务工作目录仍被占用。暂停、重连后只读原答复，得到预期的第二条消息，无重复投递。测试网络已恢复。没有安装 DSH，DSH 的拦截仅作 JVM 验证。
+
 ### 开机、构建及覆盖安装
 
 - 在设置中依次打开「开机检查环境」和「开机启动环境」。确认设备空闲后，执行 adb -s emulator-5582 reboot。系统开机次数从 2 变为 3，豆芽收到系统广播，记录一次启动尝试。上次开机状态最终为 ACTIVATED，启动方式为 TAWCROOT。手机界面显示「上次启动 · tawcroot 已启动，按需运行」。空闲后未发现残留的 Node、tawcroot、PRoot、DSH、Codex 或 Claude 进程。关闭开机检查后两个开关均关闭，启动目标已清除。未清空模拟器数据。
-- 运行 assembleModernRelease，Gradle 耗时 5 分 17 秒。核对开发签名、包名、目标版本、原生程序与 CLI 资源，APK 共 54,037,515 字节，SHA-256 <code>3a14a63e91a5828b2a9699b4ebe65f38edfc8f5fde2d19c8176d69b42ca470a8</code>。完成[覆盖安装](APP-UPDATES.md)并冷启动一次，系统报告 2,327 毫秒。原先选择的 Codex 和合成模型仍显示在首页。该数字为单次观测，无性能提升结论。
+- 首次候选 assembleModernRelease 用时 5 分 17 秒。由 0.1.60 [覆盖安装](APP-UPDATES.md)并冷启动一次，系统报告 2,327 毫秒。原先选择的 Codex 和合成模型仍显示在首页。最终候选 assembleModernRelease 用时 4 分 16 秒，以相同版本码 66 再覆盖安装，冷启动一次为 2,686 毫秒，两次安装的应用身份和首次安装时间均保留。数字为单次观测，无性能提升结论。
+- 最终候选核对开发签名、包名、目标版本、原生程序与 CLI 资源，APK 共 54,040,851 字节，SHA-256 <code>ac4623505ab2278d68e0fb51ff6204d597f7a5f78d6c674d4ec9836ed941eacf</code>。
 - 电脑端源码和协议无变化。未重复本机全量 JVM、Flutter、完整 lint 或跨系统官方 CLI 矩阵。远端检查以对应 PR 为准。未验收 Root 真机、各厂商后台策略、公网弱网、个人账号扣费或手机进程被杀后自动还原协作面板。单人取消、权限变化和模型路由以定向回归为依据。
 
 ## 2026-12-29 · 豆芽 0.1.60 · 任务、审批与电脑助手管理

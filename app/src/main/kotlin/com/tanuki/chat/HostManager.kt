@@ -30,6 +30,7 @@ internal class HostView(
     private val tickets = mutableMapOf<HostManager.Target, String>()
     val revision get() = manager.revision
     val taskBoard get() = manager.tasks.state
+    val dshGate get() = manager.dshGate
     fun teamFrame() = manager.teamFrame(this)
     suspend fun teamAction(args: Map<*,*>) = manager.teamAction(this,args)
 
@@ -102,6 +103,7 @@ internal class HostManager(
     private var choosing = false
     private var center: TaskCenter? = null
     private val team = TeamControl(scope, ::teamPorts, ::changed)
+    val dshGate = DshSubmissionGate { team.active }
     val desktops = createDesktops?.invoke(scope, ::changed)?.also { network ->
         network.teamBusy = { computer,row -> team.active && team.occupied(computer.teamPeer(row)) }
     }
@@ -227,6 +229,8 @@ internal class HostManager(
             }
             else -> {
                 check(view === teamView)
+                // 回执尚未到达时会话列表可能仍显示空闲。已启动团队的停止等操作不受影响。
+                if (!team.active) dshGate.checkTeamStart()
                 team.action(args) { peer ->
                     val lane = taskLanes().single {
                         it.scope.host == peer.host && it.scope.session == peer.session &&

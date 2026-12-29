@@ -40,6 +40,9 @@ internal class DesktopHost(
     private var poll = 0L
     private var nonce = randomId()
     val ticket get() = nonce
+    // 只在新的有效连接上换代，选择另一个会话不影响后台结果补读。
+    internal var teamReadConnection = ""
+        private set
     private var refreshing = false
     private var memory = 0L
     private var uptime = 0L
@@ -173,7 +176,10 @@ internal class DesktopHost(
                     val connectedBefore = connected()
                     phase = "online"
                     problem = ""
-                    if (!connectedBefore) identity()
+                    if (!connectedBefore) {
+                        teamReadConnection = randomId()
+                        identity()
+                    }
                     care.prepare(info)
                     apply(first)
                     wait = 1_500L
@@ -410,7 +416,7 @@ internal class DesktopHost(
         val attempt = collaboration[id]?.takeIf { it.turn == turn } ?: return "unconfirmed"
         val row = directory[id]
         if (row?.task == turn) {
-            if (row.active && !connected()) return "unconfirmed"
+            if ((row.active || row.status == "completed") && !connected()) return "unconfirmed"
             if (row.active && row.status != "cancelling" && attempt.cancelFailed) return "cancelFailed"
             return row.status
         }
@@ -447,20 +453,31 @@ internal class DesktopHost(
     }
 
     /** 从投递前的真实序号开始读取。保持界面、已读游标和用户草稿不变。 */
-    suspend fun teamAnswer(id: String, turn: String): String {
+    suspend fun teamAnswer(id: String, turn: String): String? {
         val row = checkNotNull(directory[id])
         val attempt = checkNotNull(collaboration[id])
-        check(connected() && row.task == turn && row.status == "completed" && attempt.turn == turn)
-        if (attempt.checkpoint < row.floor) return ""
+        check(row.task == turn && row.status == "completed" && attempt.turn == turn)
+        if (!connected()) throw java.io.IOException()
+        if (attempt.checkpoint < row.floor) return null
         val epoch = generation
+        val connection = teamReadConnection
         var offset = attempt.checkpoint
         val answer = TeamAnswer(turn)
         while (offset < row.seq) {
             val position = offset
-            val result = request(HostCall("session.events",JSONObject().put("limit",256),
-                row.agent,row.id,seq=position))
+            val result = try {
+                request(HostCall("session.events",JSONObject().put("limit",256),
+                    row.agent,row.id,seq=position))
+            } catch (error: HostFailure) {
+                if (epoch != generation || connection != teamReadConnection || !connected() ||
+                    error.code in setOf("offline","unavailable","busy","capacity","internal","cancelled"))
+                    throw java.io.IOException()
+                throw error
+            }
+            if (epoch != generation || connection != teamReadConnection || !connected()) throw java.io.IOException()
             val batch = withContext(Dispatchers.Default) { device.batch(row,position,result) }
-            check(epoch == generation && connected() && directory[id]?.task == turn &&
+            if (epoch != generation || connection != teamReadConnection || !connected()) throw java.io.IOException()
+            check(directory[id]?.task == turn &&
                 collaboration[id] === attempt && batch.events.isNotEmpty())
             for (event in batch.events) {
                 if (event.seq > row.seq) break

@@ -19,5 +19,5 @@ internal class TeamAnswer(private val turn: String) {
             "cancelled","error" -> error("成员没有完成这一轮")
         }
     }
-    fun text() = if (ended) text.toString() else ""
+    fun text() = if (ended) text.toString() else null
 }

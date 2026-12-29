@@ -336,7 +336,7 @@ internal class TeamPlan(
                 revision++
                 return
             } else if (state != "changed") return
-            "done", "completed" -> if (!bound) return
+            "done", "completed", "missing" -> if (!bound) return
             "cancelled", "error", "failed", "interrupted" -> Unit
             else -> return
         }
@@ -344,6 +344,7 @@ internal class TeamPlan(
             member.leaving -> "left"
             state == "cancelled" || stopped || member.state == "stopping" -> "cancelled"
             state == "changed" -> "changed"
+            state == "missing" -> "missing"
             state in setOf("error", "failed", "interrupted") -> "error"
             answer.isBlank() -> "empty"
             else -> "done"

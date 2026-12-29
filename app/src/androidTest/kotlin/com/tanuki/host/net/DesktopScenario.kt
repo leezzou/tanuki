@@ -39,7 +39,22 @@ internal suspend fun exerciseDesktops(
         }
         override fun update(host: DesktopHost, old: DesktopSession?, row: DesktopSession) { changes++ }
     }
-    val wire = TlsHostWire()
+    val tls = TlsHostWire()
+    val wire = object : HostWire by tls {
+        var dropReplyFor = ""
+        var interrupted = false
+        override suspend fun request(device: HostCredential, call: HostCall): JSONObject {
+            val drop = call.method == "session.events" && dropReplyFor.isNotBlank() && call.sessionId == dropReplyFor
+            val result = tls.request(device,call)
+            if (drop) {
+                // 真实 HTTPS 服务已产生结果，模拟把这一次响应丢在返回途中。
+                dropReplyFor = ""
+                interrupted = true
+                throw HostFailure("offline")
+            }
+            return result
+        }
+    }
     var owner = DesktopNetwork(this, wire, vault(), prefs) {}
     suspend fun control(action: String) = withContext(Dispatchers.IO) {
         Socket().use { socket ->
@@ -204,6 +219,7 @@ internal suspend fun exerciseDesktops(
         // 让协作将第二轮交给非前台电脑。断开的 A 不能收到消息，B 只接收一次。
         owner.leave()
         check(!b.selected())
+        wire.dropReplyFor = two
         val group = TeamControl(this, {
             owner.all.flatMap { host -> host.sessions.map { host.teamPort(it) } }
         }, {})
@@ -216,6 +232,13 @@ internal suspend fun exerciseDesktops(
         val confirm = mapOf("op" to "confirm","token" to review["token"],"independent" to emptyList<String>())
         group.action(confirm) { error("confirm") }
         check(runCatching { group.action(confirm) {} }.isFailure)
+        until("team-read-interrupted") {
+            group.refresh()
+            wire.interrupted && (group.frame()["retryableReads"] as List<*>).size == 1
+        }
+        check(group.active && group.occupied(peer))
+        b.pause()
+        b.resume()
         until("team-background") {
             group.refresh()
             !group.active

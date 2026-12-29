@@ -438,7 +438,9 @@ class MainActivity : ComponentActivity() {
                     }
                     provider
                 }
-                val nativeClient = remember(nativeEndpointProvider, agents) { DshNativeClient(endpointProvider = nativeEndpointProvider) }
+                val nativeClient = remember(nativeEndpointProvider, agents) {
+                    hostView.dshGate.bind(DshNativeClient(endpointProvider = nativeEndpointProvider))
+                }
                 val workbench = rememberWorkbenchEngine(this@MainActivity, agents, nativeClient)
                 var confirmation by remember { mutableStateOf<String?>(null) }
                 val prepareLocal: () -> Unit = prepare@ {

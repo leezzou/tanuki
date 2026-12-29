@@ -68,7 +68,7 @@ internal fun DesktopHost.teamPort(row: DesktopSession) = TeamPort(teamPeer(row),
     answer = { turn -> teamAnswer(row.id,turn) },
     cancel = { turn -> teamCancel(row.id,turn) },
     // currentTurn 在发送中可能只是手机预计的任务号，必须另核对电脑目录回执。
-    desktopTask = row.task, reviewedTurn = reviewedTeamTurn(row))
+    desktopTask = row.task, reviewedTurn = reviewedTeamTurn(row), readConnection = teamReadConnection)
 
 // DSH 原生会话没有可靠的远端回合身份。在途工作参与冲突检测，不能用页面焦点冒充派发能力。
 internal fun TaskLane.teamBlocker() = TeamPort(

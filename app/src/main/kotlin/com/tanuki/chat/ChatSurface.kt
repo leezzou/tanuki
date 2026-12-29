@@ -275,6 +275,9 @@ internal fun ChatSurface(
                 try {
                     if (agents.relayOnly) require(relayChatAction(call.method))
                     check(hostView?.current() != false)
+                    // 立即告知用户并保留输入。异步准备后，真正投递仍由同一入口复核。
+                    if (agents.current == null && call.method in setOf("send", "retryReply", "forkReply"))
+                        hostView?.dshGate?.checkAvailable()
                     if (hostView?.desktop != null) {
                         // 客户端仍可能收到旧对话的异步操作。不能在电脑面板里借用上一页的渠道或权限。
                         check(call.method in setOf("team", "tasks", "desktop", "hostPick", "hostDisconnect", "hosts", "settings", "appUpdate", "link"))
@@ -357,7 +360,9 @@ internal fun ChatSurface(
                         result.success(null)
                     }
                 } catch (e: CancellationException) { throw e }
-                catch (_: DshSelectionChanged) {
+                catch (e: DshSubmissionConflict) {
+                    result.error("chat", e.message, null)
+                } catch (_: DshSelectionChanged) {
                     result.error("channel_changed", "渠道已变更，请重新选择模型", null)
                 } catch (e: CliStartRequired) {
                     result.error("confirm_cli_channel", "请确认本次新对话使用的渠道", e.prompt)

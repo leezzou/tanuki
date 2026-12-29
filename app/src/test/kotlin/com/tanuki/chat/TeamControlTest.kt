@@ -13,9 +13,11 @@ class TeamControlTest {
         var state = "idle"
         var sends = 0
         var cancels = 0
+        var onCancel: () -> Unit = {}
         var text = ""
         var reject = false
-        var reply = "done-$id"
+        var reply: String? = "done-$id"
+        var connection = ""
         var reads = 0
         var reportedTask = ""
         fun followDesktop() { peer = peer.copy(model = "跟随电脑设置", followsDesktopModel = true) }
@@ -32,7 +34,8 @@ class TeamControlTest {
             text = prompt
         }, status = { turn -> if (turn == peer.turn) state else "unconfirmed" },
             answer = { turn -> check(turn == peer.turn); reads++; reading?.await(); reply },
-            cancel = { turn -> check(turn == peer.turn); cancels++ }, desktopTask = reportedTask)
+            cancel = { turn -> check(turn == peer.turn); cancels++; onCancel() },
+            desktopTask = reportedTask, readConnection = connection)
         fun stop(value: String = "completed") {
             peer = peer.copy(busy = false)
             state = value
@@ -62,6 +65,124 @@ class TeamControlTest {
             repeat(4) { yield() }
         }
     }
+    @Test fun explicitRetryTargetsOnlyTheFailedCancellationEvenIfASecondAttemptAlsoFails() = runBlocking {
+        for (whole in listOf(false, true)) with(Lab(this)) {
+            confirm(prepare("a","b"))
+            tick()
+            val turn = a.peer.turn
+            a.onCancel = { a.state = if (a.cancels < 3) "cancelFailed" else "cancelling" }
+            repeat(2) {
+                call("leave","id" to "a")
+                tick()
+                assertEquals(it+1,a.cancels)
+                assertEquals("cancelFailed",entries()[0]["state"])
+                assertEquals(0,b.cancels)
+            }
+            if (whole) call("stop") else call("leave","id" to "a")
+            tick()
+            assertEquals(3,a.cancels)
+            assertEquals(turn,a.peer.turn)
+            assertEquals(if (whole) 1 else 0,b.cancels)
+            assertEquals(1,a.sends)
+            assertEquals(1,b.sends)
+            a.stop("cancelled")
+            b.stop(if (whole) "cancelled" else "completed")
+            tick()
+            assertEquals("left",entries()[0]["state"])
+            assertEquals(if (whole) "cancelled" else "done",entries()[1]["state"])
+            assertFalse(hub.active)
+        }
+    }
+
+    @Test fun interruptedResultReadIsRetainedAndReconnectOnlyReadsTheOriginalTask() = runBlocking {
+        with(Lab(this)) {
+            confirm(prepare("a","b"))
+            val turn = a.peer.turn
+            a.reading = CompletableDeferred()
+            a.stop()
+            tick()
+            assertEquals(1,a.reads)
+            a.state = "unconfirmed"
+            a.reading!!.completeExceptionally(java.io.IOException())
+            b.stop()
+            tick()
+            assertEquals("unconfirmed",entries()[0]["state"])
+            assertEquals("done-b",entries()[1]["answer"])
+            assertTrue(hub.occupied(a.peer))
+            a.reading = null
+            a.state = "completed"
+            tick()
+            assertEquals("done-a",entries()[0]["answer"])
+            assertEquals(turn,a.peer.turn)
+            assertEquals(2,a.reads)
+            assertEquals(1,a.sends)
+            assertEquals(1,b.reads)
+            assertFalse(hub.active)
+        }
+    }
+
+    @Test fun retryReadingACompletedTaskRequiresAUserOrAReconnection() = runBlocking {
+        with(Lab(this)) {
+            confirm(prepare("a"))
+            val run = entries().single().getValueUnsafe("runId")
+            a.reading = CompletableDeferred<Unit>().also { it.completeExceptionally(java.io.IOException()) }
+            a.stop()
+            repeat(6) { tick() }
+            assertEquals(1,a.reads)
+            assertEquals("unconfirmed",entries().single()["state"])
+            assertEquals(listOf(run),hub.frame()["retryableReads"])
+            assertTrue(runCatching { call("read","id" to "b","runId" to run) }.isFailure)
+            a.reading = null
+            call("read","id" to "a","runId" to run)
+            tick()
+            assertEquals(2,a.reads)
+            assertEquals(1,a.sends)
+            assertEquals("done-a",entries().single()["answer"])
+            assertTrue(runCatching { call("read","id" to "a","runId" to run) }.isFailure)
+        }
+    }
+
+    @Test fun missedOfflineFrameDoesNotPreventCatchUpOrMistakeClippedHistoryForAnEmptyReply() = runBlocking {
+        with(Lab(this)) {
+            confirm(prepare("a","b"))
+            a.reading = CompletableDeferred()
+            a.stop()
+            b.reply = null
+            b.stop()
+            tick()
+            val old = a.reading!!
+            a.connection = "new"
+            a.reading = null
+            a.reply = ""
+            old.completeExceptionally(java.io.IOException())
+            tick()
+            assertEquals(2,a.reads)
+            assertEquals(1,a.sends)
+            assertEquals("empty",entries()[0]["state"])
+            assertEquals("missing",entries()[1]["state"])
+            assertFalse(hub.active)
+        }
+    }
+
+    @Test fun leavingAfterFailedReadReleasesOnlyThatMemberAndDoesNotCancelACompletedTask() = runBlocking {
+        with(Lab(this)) {
+            confirm(prepare("a","b"))
+            a.reading = CompletableDeferred<Unit>().also { it.completeExceptionally(java.io.IOException()) }
+            a.stop()
+            tick()
+            call("leave","id" to "a")
+            tick()
+            assertEquals("left",entries()[0]["state"])
+            assertEquals(0,a.cancels)
+            assertEquals(1,a.reads)
+            assertEquals("running",entries()[1]["state"])
+            assertTrue(hub.active)
+            b.stop()
+            tick()
+            assertFalse(hub.active)
+        }
+    }
+
     @Test fun launchUsesExactTurnAndNeverReplaysTheConfirmation() = runBlocking {
         with(Lab(this)) {
             val preview = prepare("a","b")

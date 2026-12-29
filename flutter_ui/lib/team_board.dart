@@ -18,6 +18,7 @@ const _teamStates = {
   'cancelFailed': '未能停止',
   'done': '已完成',
   'empty': '没有文字回复',
+  'missing': '未能读取完整答复',
   'changed': '会话已变化，未发送',
   'cancelled': '已停止',
   'left': '已退出',
@@ -434,6 +435,7 @@ class _TeamBoardState extends State<TeamBoard> {
       'stopped',
       'peers',
       'releasable',
+      'retryableReads',
       'phases',
       'preview',
     ].every((k) => identical(before.data[k], next[k])))
@@ -1007,6 +1009,7 @@ class _TeamBoardState extends State<TeamBoard> {
     final error = const [
       'cancelFailed',
       'unconfirmed',
+      'missing',
       'changed',
       'error',
     ].contains(state);
@@ -1056,6 +1059,20 @@ class _TeamBoardState extends State<TeamBoard> {
                   : colors.primary,
             ),
           ),
+          if (_teamIds(_view.data['retryableReads']).contains(entry['runId']))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: _sending
+                    ? null
+                    : () => _action({
+                        'op': 'read',
+                        'id': entry['id'],
+                        'runId': entry['runId'],
+                      }),
+                child: const Text('重新读取答复'),
+              ),
+            ),
           if (_teamIds(_view.data['releasable']).contains(entry['runId']))
             Align(
               alignment: Alignment.centerLeft,

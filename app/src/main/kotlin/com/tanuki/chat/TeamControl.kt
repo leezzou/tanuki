@@ -14,10 +14,12 @@ internal class TeamPort(
     val peer: TeamPeer,
     val dispatch: (turn: String, text: String) -> Unit,
     val status: (turn: String) -> String,
-    val answer: suspend (turn: String) -> String,
+    // 空串表示确认没有正文，null 表示缺页等原因导致答复不完整，临时断线抛出 IOException。
+    val answer: suspend (turn: String) -> String?,
     val cancel: suspend (turn: String) -> Unit,
     val desktopTask: String = "",
     val reviewedTurn: String = "",
+    val readConnection: String = "",
 )
 
 private fun Map<*,*>.key(name: String): String = (this[name] as String).also { require(it.isNotBlank()) }
@@ -55,6 +57,7 @@ internal class TeamControl(
     private class Ticket(val run: String, var peer: TeamPeer, val turn: String) {
         var reading = false
         var state = "running"
+        var failedRead: String? = null
     }
     private val pending = linkedMapOf<String,Ticket>()
     private val plan = TeamPlan({ ports().map { it.peer } })
@@ -72,6 +75,7 @@ internal class TeamControl(
         return plan.frame() + buildMap {
             put("peers",rows)
             put("releasable",pending.values.filter { it.releasable() }.map { it.run })
+            put("retryableReads",pending.values.filter { it.readableAgain() }.map { it.run })
             preview?.let { put("preview",it.frame()) }
         }
     }
@@ -99,6 +103,12 @@ internal class TeamControl(
     private fun Ticket.live(current: List<TeamPort> = ports()): TeamPort? = current.singleOrNull {
         it.peer.id == peer.id && it.peer.lease == peer.lease && it.peer.host == peer.host &&
             it.peer.agent == peer.agent && it.peer.session == peer.session
+    }
+
+    private fun Ticket.readableAgain(): Boolean {
+        if (reading || failedRead == null) return false
+        val owner = live() ?: return false
+        return owner.peer.turn == turn && owner.peer.sameBinding(peer) && owner.status(turn) == "completed"
     }
 
     // 暂时断网不能解除占用。仍在配对时，只有原会话明确核对过未送达的同一回合才可手动核实。
@@ -137,6 +147,11 @@ internal class TeamControl(
                     refresh()
                 }
                 "locate" -> locate(port(args.key("id")).peer)
+                "read" -> {
+                    val ticket = checkNotNull(pending[args.key("runId")])
+                    check(ticket.peer.id == args.key("id") && ticket.readableAgain())
+                    complete(ticket,checkNotNull(ticket.live()))
+                }
                 "stop" -> {
                     clearPreview()
                     plan.stop().forEach(::cancel)
@@ -186,8 +201,22 @@ internal class TeamControl(
             try {
                 val port = checkNotNull(target.live())
                 val state = port.status(target.turn)
-                if (state in listOf("running","waiting")) port.cancel(target.turn)
-                else check(state in listOf("completed","cancelled","cancelling","failed","interrupted"))
+                when (state) {
+                    "running","waiting","cancelFailed" -> {
+                        // 只有成员退出或整轮停止才会进入这里。再次失败也需要刷新可重试状态。
+                        target.state = "cancelling"
+                        port.cancel(target.turn)
+                    }
+                    "completed" -> {
+                        // 已完成但尚在补读时退出，不再读取或分享这份结果。
+                        if (pending.remove(target.run) === target) {
+                            plan.finish(target.run,"cancelled")
+                            changed()
+                        }
+                    }
+                    "cancelled","cancelling","failed","interrupted" -> Unit
+                    else -> error("任务尚未确认")
+                }
             } catch (_: Exception) {
                 scope.coroutineContext.ensureActive()
                 if (pending[target.run] === target) {
@@ -228,6 +257,10 @@ internal class TeamControl(
                 val owner = ticket.live()
                 val state = owner?.status?.invoke(ticket.turn) ?: "unconfirmed"
                 if (owner != null) ticket.observeModel(owner)
+                // 同一连接上的刷新不会反复读取。恢复连接时即使错过离线帧也能补读。
+                if (state == "unconfirmed") ticket.failedRead = null
+                if (state == "completed" && ticket.failedRead != null &&
+                    ticket.failedRead == owner?.readConnection && ticket.readableAgain()) continue
                 if (ticket.state == state) continue
                 ticket.state = state
                 when (state) {
@@ -247,23 +280,44 @@ internal class TeamControl(
 
     private fun complete(ticket: Ticket, owner: TeamPort) {
         ticket.reading = true
+        ticket.failedRead = null
         val readable = owner.peer.turn == ticket.turn && owner.peer.sameBinding(ticket.peer)
         scope.launch {
             val text = try {
                 if (readable) owner.answer(ticket.turn) else ""
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 scope.coroutineContext.ensureActive()
-                ""
+                if (error is java.io.IOException) {
+                    deferRead(ticket,owner)
+                    return@launch
+                }
+                null
             }
-            if (pending.remove(ticket.run) !== ticket) return@launch
+            if (pending[ticket.run] !== ticket) return@launch
             val current = ticket.live()
+            if (current != null && current.peer.turn == ticket.turn && current.status(ticket.turn) == "unconfirmed") {
+                deferRead(ticket,owner)
+                return@launch
+            }
+            pending.remove(ticket.run)
             // 补读期间也可能首次收到模型。重新核对同一回合，并只与固定后的绑定比较。
             val completed = current != null && current.peer.turn == ticket.turn &&
                 current.status(ticket.turn) == "completed"
             if (completed) ticket.observeModel(current)
             val valid = completed && current.peer.sameBinding(ticket.peer)
-            plan.finish(ticket.run,"completed",if (valid) text else "")
+            if (valid && text == null) plan.finish(ticket.run,"missing")
+            else plan.finish(ticket.run,"completed",if (valid) text.orEmpty() else "")
             changed()
         }
+    }
+
+    private fun deferRead(ticket: Ticket, owner: TeamPort) {
+        if (pending[ticket.run] !== ticket) return
+        ticket.reading = false
+        ticket.state = "unconfirmed"
+        ticket.failedRead = owner.readConnection
+        plan.finish(ticket.run,"unconfirmed")
+        changed()
+        refresh()
     }
 }

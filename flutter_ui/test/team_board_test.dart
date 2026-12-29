@@ -709,6 +709,41 @@ void main() {
     expect(chat.calls, isEmpty);
   });
 
+  testWidgets('答复补读只传递原任务和成员，历史缺页不会显示为空答复', (t) async {
+    await open(
+      t,
+      phases: [
+        _stage([
+          _entry(
+            1,
+            changes: {
+              'state': 'unconfirmed',
+              'active': true,
+              'answer': '',
+              'shareable': false,
+            },
+          ),
+          _entry(
+            2,
+            changes: {'state': 'missing', 'answer': '', 'shareable': false},
+          ),
+        ]),
+      ],
+      active: true,
+    );
+    expect(find.text('重新读取答复'), findsNothing);
+    chat.apply({
+      'team': {
+        ...chat.teamBoard,
+        'retryableReads': ['hidden-run-1'],
+      },
+    });
+    await t.pumpAndSettle();
+    expect(find.text('未能读取完整答复'), findsOneWidget);
+    await tap(t, '重新读取答复');
+    last({'op': 'read', 'runId': 'hidden-run-1', 'id': _entry(1)['id']});
+  });
+
   testWidgets('失联占用由用户核实后解除，恢复后旧对话框不能释放', (t) async {
     final entries = [
       _stage([
