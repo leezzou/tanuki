@@ -1122,7 +1122,7 @@ const managedGateway = (() => {
     for (const value of [error?.code,error?.status,error?.type]) {
       if (typeof value!=='string' || value.length>64) continue;
       switch(value.toLowerCase()) {
-        case 'permission_denied': case 'permission_error': incomplete('permission_error'); break;
+        case 'permission_denied': case 'permission_error': case 'forbidden': incomplete('permission_error'); break;
         case 'invalid_api_key': case 'unauthenticated': case 'authentication_error': incomplete('authentication_error'); break;
         case 'insufficient_quota': case 'resource_exhausted': case 'rate_limit_exceeded':
         case 'rate_limit_error': incomplete('rate_limit_error'); break;

@@ -57,9 +57,17 @@ internal class CliSession(
         }
     }
 
+    // 仅从宿主刚签发的路由提取错误归属。DeepSeek 自定义地址走兼容网关，不保存地址或票据。
+    private fun providerForError(route: JSONObject?): String {
+        val provider = route?.opt("provider") as? String ?: return ""
+        return if (provider == "deepseek" && route.opt("core") == 1 && route.opt("mode") == "chat")
+            "compatible-gateway" else provider
+    }
+
     // 状态来自当前已授权的本机请求，渠道身份和网页操作结果始终取自宿主。
     private fun modelSource(provider: String) = when (provider) {
         "deepseek-login","deepseek" -> "DeepSeek"
+        "compatible-gateway" -> "兼容网关"
         "plan" -> "ChatGPT"
         else -> "模型渠道"
     }
@@ -258,7 +266,7 @@ internal class CliSession(
                         }
                         if (!granted) permitted = emptySet()
                         // 只通知第一次有效授权，绝不把临时凭据发给聊天界面。
-                        if (granted) provider = route?.optString("provider").orEmpty()
+                        if (granted) provider = providerForError(route)
                         if (!authorized && granted) {
                             // 网关获票后仍会核验思考续接和最终请求大小。旧桥没有声明等待时仍按原协议处理。
                             pendingModel = pendingModel || requiresModelStart || (waitForModelStart && frame.optBoolean("pendingModel"))

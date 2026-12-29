@@ -17,8 +17,13 @@ Wire? _currentAgent(ChatModel chat) => chat.sessions
     .where((row) => row['id'] == chat.id && _isOpenAgent(row))
     .firstOrNull;
 
-String _programLabel(Wire item) =>
-    (item['cwd'] as String?) ?? _sourceName(item['program'] as String? ?? '');
+// cwd 是工作目录，可能是 /workspaces 或电脑路径。关闭确认只使用助手身份。
+String _programLabel(Wire item) {
+  final id = item['program'];
+  if (id is String && id.isNotEmpty) return _sourceName(id);
+  final label = item['agent'];
+  return label is String && label.trim().isNotEmpty ? label : 'Agent';
+}
 
 /// 对话、登录和引擎页共用同一组进程状态。标题可以重复，操作只绑定连接标识。
 class _RunningAgents extends StatelessWidget {

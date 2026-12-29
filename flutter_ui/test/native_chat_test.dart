@@ -139,6 +139,7 @@ void main() {
     await tester.tap(find.text('Codex 命令 · 非零退出'));
     await tester.pumpAndSettle();
     expect(find.textContaining('无法区分'), findsOneWidget);
+    expect(find.text('Codex 命令 · 非零退出'), findsOneWidget);
     expect(find.textContaining('private-'), findsNothing);
     expect(find.textContaining('bwrap'), findsNothing);
     await tester.tap(find.text('Codex 命令 · 非零退出').first);

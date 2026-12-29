@@ -957,6 +957,8 @@ class _WorkbenchState extends State<Workbench> {
           },
         );
         if (desktop.isNotEmpty) {
+          final visit = _NetworkVisit.open(chat, hosts, desktop, wide);
+          if (visit == null) return _NetworkVisit.disconnected(chat);
           return Scaffold(
             key: _scaffold,
             drawerEdgeDragWidth: 32,
@@ -970,18 +972,7 @@ class _WorkbenchState extends State<Workbench> {
               child: Row(
                 children: [
                   if (wide) SizedBox(width: 296, child: drawer),
-                  Expanded(
-                    child: _NetworkChat(
-                      key: _DrawerKey((
-                        desktop['id'],
-                        desktop['ticket'],
-                        desktop['session'],
-                      )),
-                      chat: chat,
-                      desk: desktop,
-                      wide: wide,
-                    ),
-                  ),
+                  Expanded(child: visit),
                 ],
               ),
             ),
@@ -1516,7 +1507,7 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
       );
     }
 
-    final remoteRows = desktop.isEmpty
+    final remoteRows = desktop.isEmpty || desktop['phase'] != 'online'
         ? const <Wire>[]
         : _networkSessions(hosts.current);
     final list = (desktop.isEmpty ? chat.sessions : remoteRows)
@@ -1799,7 +1790,9 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                       padding: const EdgeInsets.symmetric(vertical: 24),
                       child: Center(
                         child: Text(
-                          filter.isNotEmpty
+                          desktop.isNotEmpty && desktop['phase'] != 'online'
+                              ? '连接后查看对话'
+                              : filter.isNotEmpty
                               ? '没有匹配的对话'
                               : _status == _SessionFilter.all
                               ? '暂无对话'

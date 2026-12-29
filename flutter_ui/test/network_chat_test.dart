@@ -56,6 +56,7 @@ void main() {
     Size size = const Size(390, 860),
   }) async {
     calls.clear();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = size;
     addTearDown(t.view.reset);
@@ -82,6 +83,9 @@ void main() {
         },
         {
           'id': 'oak',
+          'anchor': 'oak-pair',
+          'platform': 'linux',
+          'phase': 'online',
           'kind': 'desktop',
           'name': '书房',
           'token': 'computer-ticket',
@@ -215,6 +219,14 @@ void main() {
       'seq': 0,
     });
     chat.apply({
+      'hosts': [
+        {
+          ...chat.rows('hosts').last,
+          'id': 'ash',
+          'anchor': 'ash-pair',
+          'name': '客厅',
+        },
+      ],
       'desktop': _panel(id: 'ash', ticket: 'later', draft: 'check-b'),
     });
     await t.pump();
@@ -818,6 +830,7 @@ void main() {
     await show(t, earlier(ended(spaces)));
     expect(find.text('清除草稿'), findsNothing);
     await next(t, {...ended(spaces), 'uncertain': true});
+    await tap(t, find.text('回到最新'));
     expect(find.text('清除草稿'), findsNothing);
     await next(t, ended(spaces));
     expect(find.textContaining('仅含空白'), findsOneWidget);
@@ -847,6 +860,9 @@ void main() {
         await tap(t, find.text('确认清除'));
       }
       await next(t, original);
+      if (find.text('回到最新').evaluate().isNotEmpty) {
+        await tap(t, find.text('回到最新'));
+      }
       expect(sent('discardDraft'), isEmpty);
       expect(sent('draft'), isEmpty);
     }

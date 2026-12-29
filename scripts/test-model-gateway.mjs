@@ -520,25 +520,27 @@ async function deepSeekAccount(t,{signed=true,complete=true,selection,onModelSta
     unavailable:()=>unavailable};
 }
 
-test('DeepSeek 账号收到 Claude 浏览器回执后，错误事件的权限类别不被误报为断流',async t=>{
-  const causes=[];
-  const {invoke,seen,tickets}=await deepSeekAccount(t,{
-    claudeTools:['browser_action'],onModelIncomplete:c=>causes.push(c),
-    streamReply:'event: error\ndata: {"error":{"type":"permission_error","message":"private-403"}}\n\n'
+for (const type of ['permission_error','forbidden']) {
+  test('DeepSeek 账号收到 Claude 浏览器回执后，'+type+' 不被误报为断流',async t=>{
+    const causes=[];
+    const {invoke,seen,tickets}=await deepSeekAccount(t,{
+      claudeTools:['browser_action'],onModelIncomplete:c=>causes.push(c),
+      streamReply:'event: error\ndata: {"error":{"type":"'+type+'","message":"private-403"}}\n\n'
+    });
+    // 仅合成已经打开页面的工具回执，不访问浏览器或外部网站。
+    const name='mcp__douya__browser_action';
+    const request={...sample('messages'),model:'deepseek-flash',
+      tools:[{name,input_schema:{type:'object',properties:{url:{type:'string'}}}}]};
+    request.messages.push({role:'assistant',content:[
+      {type:'tool_use',id:'navigate1',name,input:{url:'https://example.invalid/'}}]},
+      {role:'user',content:[{type:'tool_result',tool_use_id:'navigate1',content:'已打开页面'}]});
+    const response=await invoke(request);
+    assert.equal(tickets.length,1);
+    assert.equal(seen[0].messages.at(-1).content[0].tool_use_id,'navigate1');
+    assert.deepEqual(causes,['permission_error']);
+    assert.doesNotMatch(response.text,/private-403|message_stop|tool_use/);
   });
-  // 仅合成已经打开页面的工具回执，不访问浏览器或外部网站。
-  const name='mcp__douya__browser_action';
-  const request={...sample('messages'),model:'deepseek-flash',
-    tools:[{name,input_schema:{type:'object',properties:{url:{type:'string'}}}}]};
-  request.messages.push({role:'assistant',content:[
-    {type:'tool_use',id:'navigate1',name,input:{url:'https://example.invalid/'}}]},
-    {role:'user',content:[{type:'tool_result',tool_use_id:'navigate1',content:'已打开页面'}]});
-  const response=await invoke(request);
-  assert.equal(tickets.length,1);
-  assert.equal(seen[0].messages.at(-1).content[0].tool_use_id,'navigate1');
-  assert.deepEqual(causes,['permission_error']);
-  assert.doesNotMatch(response.text,/private-403|message_stop|tool_use/);
-});
+}
 
 test('DeepSeek 账号默认模式下只接收完整的相邻工具回执，不启动不完整的请求',async t=>{
   const causes=[];
@@ -2027,6 +2029,27 @@ for (const [client,source,error,cause,flat] of [
     assert.doesNotMatch(await res.text(),/private-403/);
     assert.deepEqual(fixture.events,['started',200,cause]);
     assert.equal(fixture.grants(),1);
+  });
+}
+
+for (const [mode,source,detail] of [
+  ['deepseek','messages',{type:'forbidden'}],
+  ['chat','chat',{code:'FORBIDDEN'}]
+]) {
+  test('Claude 经 DeepSeek Key 的 '+mode+' 路由区分流内权限拒绝与 HTTP 403',async t=>{
+    const fixture=await keyFixture(t,{provider:'deepseek',mode},(socket,n)=>{
+      const error={...detail,message:'private-403'};
+      socket.end(n===1?'+200 '+source+' sse\ndata: '+JSON.stringify({error})+'\n\n':'+403 '+source+' json\n');
+    });
+    const stream=await fixture.send('messages',{stream:true});
+    assert.doesNotMatch(await stream.text(),/private-403/);
+    assert.deepEqual(fixture.events,['started',200,'permission_error']);
+    const denied=await fixture.send('messages');
+    assert.equal(denied.status,403);
+    assert.equal(denied.headers.get('x-should-retry'),'false');
+    await denied.text();
+    assert.deepEqual(fixture.events,['started',200,'permission_error','started',403]);
+    assert.equal(fixture.grants(),2);
   });
 }
 
