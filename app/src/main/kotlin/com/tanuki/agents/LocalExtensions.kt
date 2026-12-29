@@ -120,27 +120,34 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
     }
 
     /** 不在主线程解密。扩展设置损坏不应阻碍对话或原生工具。 */
-    suspend fun bind(program: AgentProgram, thread: String, device: DeviceTools?, sameHost: () -> Boolean): DeviceTools? {
+    suspend fun bind(program: AgentProgram, thread: String, device: DeviceTools?, sameHost: () -> Boolean): DeviceTools? =
+        bind(program,thread,device,sameHost) { null }
+
+    suspend fun bind(program: AgentProgram, thread: String, device: DeviceTools?, sameHost: () -> Boolean,
+                     capturePage: () -> (() -> Boolean)?): DeviceTools? {
         if (device == null || program !in DeviceToolPolicy.supported) return null
         val target = withContext(Dispatchers.IO) {
             try { catalog.read() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
             if (sameHost() && local()) RuntimeChecks.target(runtime) else null
         }
-        return Bound(program,thread,device,sameHost,target)
+        return Bound(program,thread,device,sameHost,target,capturePage)
     }
+
+    private class RuntimePermission(val revision: Long, val currentPage: () -> Boolean)
 
     private inner class Bound(
         val program: AgentProgram, val thread: String, val device: DeviceTools, val sameHost: () -> Boolean,
-        val target: com.tanuki.runtime.SelectedLaunch?
+        val target: com.tanuki.runtime.SelectedLaunch?, val capturePage: () -> (() -> Boolean)?
     ) : DeviceTools {
         private val connections = mutableMapOf<LocalEntry, Pair<McpLink, JSONObject>>()
         private var issued: LocalLibrary? = null
         private var issuedProject: SelectedProject? = null
         private var projectTurn: ProjectTurn? = null
-        @Volatile private var runtimeRevision: Long? = null
+        @Volatile private var runtimePermission: RuntimePermission? = null
 
         override fun beginTurn(): Set<String> {
-            runtimeRevision = device.runtimeRevision()
+            runtimePermission = if (target == null || !sameHost() || !local()) null else
+                device.runtimeRevision()?.let { revision -> capturePage()?.let { RuntimePermission(revision,it) } }
             issued = catalog.current
             issuedProject = projects.current(program.name)
             projectTurn = projectTools.begin(thread,program.name,issuedProject)
@@ -153,8 +160,8 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         override fun names(): Set<String> = buildSet {
             if (!sameHost() || !local()) return@buildSet
             addAll(device.names())
-            val revision = runtimeRevision
-            if (target != null && revision != null && revision == device.runtimeRevision() &&
+            val permit = runtimePermission
+            if (target != null && permit != null && permit.currentPage() && permit.revision == device.runtimeRevision() &&
                 target.generation == runtime.backends.workspaceGeneration.value && !runtime.backends.stopped)
                 add(RuntimeChecks.NAME)
             val library = granted()
@@ -173,7 +180,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         }
 
         override suspend fun finishTurn() {
-            runtimeRevision = null
+            runtimePermission = null
             issued = null
             issuedProject = null
             projectTools.finish(projectTurn)
@@ -192,8 +199,8 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
             try {
                 if (name == RuntimeChecks.NAME) {
                     val launch = target ?: return error()
-                    val revision = runtimeRevision ?: return error()
-                    fun current() = revision == runtimeRevision && valid()
+                    val permit = runtimePermission ?: return error()
+                    fun current() = permit === runtimePermission && valid()
                     return RuntimeChecks.run(method,params,::current,{ check ->
                         approvals.ask(thread,"查询 ${check.label} 版本",check.args.joinToString(" "),
                             "只向本次对话返回版本号。",::current)

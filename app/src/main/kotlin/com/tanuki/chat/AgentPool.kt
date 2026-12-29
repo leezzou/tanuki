@@ -534,7 +534,7 @@ internal class AgentPool(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val all = linkedMapOf<String, AgentThread>()
     // 每个主机连接有独立的界面身份，不向 Flutter 传递 SSH 或认证信息。
-    var scopeId = UUID.randomUUID().toString()
+    @Volatile var scopeId = UUID.randomUUID().toString()
         private set
     val changes = MutableStateFlow(0L)
     var current: AgentThread? = null
@@ -596,6 +596,13 @@ internal class AgentPool(
         projectReview.invalidate()
         startReview.invalidate()
         changed()
+    }
+
+    /** 在发起本轮请求的主线程取一次。切到电脑后手机任务仍在，但原审批不能重新生效。 */
+    internal fun captureRuntimePage(): (() -> Boolean)? {
+        if (remote || !sameHost() || runtime.hosts.desktops?.current != null) return null
+        val page = scopeId
+        return { scopeId == page }
     }
 
     private fun sameHost(): Boolean {
@@ -1149,7 +1156,7 @@ internal class AgentPool(
                     val agy = program == AgentProgram.ANTIGRAVITY
                     val tools = if (remote || program == AgentProgram.CUSTOM || agy && channel == null) null else {
                         val live = { sameHost() && owner.isActive }
-                        runtime.extensions.bind(program,thread.id,device(program, live),live)
+                        runtime.extensions.bind(program,thread.id,device(program, live),live,::captureRuntimePage)
                     }
                     val verifyTools: (suspend () -> Boolean)? = if (channel == null) null else {
                         suspend {

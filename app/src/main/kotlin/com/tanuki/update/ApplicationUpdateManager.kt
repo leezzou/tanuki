@@ -206,9 +206,7 @@ class ApplicationUpdateManager(private val app: TanukiApp) {
             val retained = withContext(Dispatchers.IO) {
                 runCatching {
                     val file = File(directory, "update.apk")
-                    // 停在下载后的二次校验时，文件已经通过下载器的完整摘要检查。继续仍会复验。
-                    if (phase == AppUpdatePhase.CANCELLED && latest.phase == AppUpdatePhase.VERIFYING &&
-                        file.isFile && !java.nio.file.Files.isSymbolicLink(file.toPath()) && file.length() == asset.bytes) asset.bytes
+                    if (phase == AppUpdatePhase.CANCELLED) ApkTransfer.pausedBytes(asset, file)
                     else ApkTransfer.retained(asset, file)
                 }.getOrDefault(0L)
             }

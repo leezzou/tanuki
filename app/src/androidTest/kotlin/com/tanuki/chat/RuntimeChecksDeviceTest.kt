@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assume.assumeTrue
@@ -43,18 +44,23 @@ class RuntimeChecksDeviceTest {
         var same = true
         val tool = RuntimeChecks.NAME
         val program = AgentProgram.CODEX
+        val pool = withContext(Dispatchers.Main.immediate) {
+            AgentPool(runtime,null,store = AgentSessionStore(memory) { emptyList() })
+        }
         suspend fun bind(agent: AgentProgram) =
-            checkNotNull(library.bind(agent,id,registry.forAgent(agent) { same }) { same })
+            checkNotNull(library.bind(agent,id,registry.forAgent(agent) { same },{ same },pool::captureRuntimePage))
+        suspend fun start(tools: com.tanuki.agents.DeviceTools) =
+            withContext(Dispatchers.Main.immediate) { tools.beginTurn() }
         try {
             val bound = bind(program)
-            check(tool !in bound.beginTurn())
+            check(tool !in start(bound))
             registry.change(program,"runtime","confirm",0L)
             check(tool !in bound.names())
             bound.finishTurn()
             val other = bind(AgentProgram.CLAUDE)
-            check(tool !in other.beginTurn())
+            check(tool !in start(other))
             other.finishTurn()
-            check(tool in bound.beginTurn())
+            check(tool in start(bound))
             check(!bound.invoke(tool,"node_version",JSONObject().put("command","other")) { true }.getBoolean("ok"))
             check(library.approvals.state.value.isEmpty())
             suspend fun request(item: RuntimeVersion, allow: Boolean, revoke: Boolean = false): JSONObject {
@@ -82,12 +88,28 @@ class RuntimeChecksDeviceTest {
             }
             check(!request(RuntimeVersion.GIT,true,true).getBoolean("ok") && tool !in bound.names())
             bound.finishTurn()
-            check(tool !in bound.names() && tool in bound.beginTurn())
+            check(tool !in bound.names() && tool in start(bound))
+            // 自研电脑连接在切回本机后依然使用同一个手机进程。不能仅依据 sameHost 恢复旧请求。
+            val before = pool.scopeId
+            val waiting = async { bound.invoke(tool,"node_version",JSONObject()) { true } }
+            val pending = withTimeout(4_000L) { library.approvals.state.first { id in it }.getValue(id) }
+            val old = pending.getValue("request") as String
+            withContext(Dispatchers.Main.immediate) { pool.leavePage() }
+            check(same && before != pool.scopeId && tool !in bound.names())
+            val refused = withTimeout(3_000L) { waiting.await() }
+            check(!refused.getBoolean("ok") && library.approvals.state.value.isEmpty())
+            check(!library.approvals.decide(id,old,true))
+            check(!bound.invoke(tool,"node_version",JSONObject()) { true }.getBoolean("ok"))
+            bound.finishTurn()
+            check(tool in start(bound))
+            check(!library.approvals.decide(id,old,true))
+            check(request(RuntimeVersion.GIT,true).getBoolean("ok"))
             same = false
             check(tool !in bound.names())
             check(!bound.invoke(tool,"node_version",JSONObject()) { true }.getBoolean("ok"))
             bound.finishTurn()
         } finally {
+            withContext(Dispatchers.Main.immediate) { pool.close() }
             check(app.deleteSharedPreferences(id))
         }
     }

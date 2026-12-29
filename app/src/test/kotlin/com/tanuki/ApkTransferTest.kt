@@ -50,6 +50,24 @@ class ApkTransferTest {
         } catch (_: CancellationException) { }
     }
 
+    @Test fun 完整文件改名后立即暂停须重新核对摘要再显示下载量() = fixture { file ->
+        ApkTransfer.fetch(asset, file, { Response(it) }) { _,_ -> }
+        assertEquals(0L, ApkTransfer.retained(asset,file))
+        assertEquals(asset.bytes, ApkTransfer.pausedBytes(asset,file))
+        assertEquals(0L, ApkTransfer.pausedBytes(asset.copy(bytes = asset.bytes + 1),file))
+        assertEquals(0L, ApkTransfer.pausedBytes(asset.copy(sha256 = "a".repeat(64)),file))
+        val alt = File(file.parentFile,"linked.apk")
+        Files.createSymbolicLink(alt.toPath(),file.toPath())
+        assertEquals(0L, ApkTransfer.pausedBytes(asset,alt))
+        file.writeBytes(ByteArray(bytes.size))
+        assertEquals(0L, ApkTransfer.pausedBytes(asset,file))
+        file.delete()
+        pause(file)
+        val partial = ApkTransfer.pausedBytes(asset,file)
+        assertTrue(partial in 1 until asset.bytes)
+        assertEquals(ApkTransfer.retained(asset,file),partial)
+    }
+
     @Test fun 暂停与重建只复用同一来源大小哈希和强标识的真实已写字节() = fixture { file ->
         pause(file)
         val partial = ApkTransfer.retained(asset, file)

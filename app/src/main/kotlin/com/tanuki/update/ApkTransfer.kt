@@ -41,6 +41,16 @@ internal object ApkTransfer {
     } catch (_: IOException) { 0L }
     catch (_: SecurityException) { 0L }
 
+    /** 分片可能已改名而校验阶段仍未发布。不能只凭文件长度把旧安装包计入下载量。 */
+    suspend fun pausedBytes(asset: AppUpdateAsset, target: File): Long {
+        val complete = try {
+            java.nio.file.Files.isRegularFile(target.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                target.length() == asset.bytes && Downloader.applicationHash(target) == asset.sha256
+        } catch (_: IOException) { false }
+        catch (_: SecurityException) { false }
+        return if (complete) asset.bytes else retained(asset,target)
+    }
+
     /** 暂停时在独立 I/O 协程中立即断开当前请求，不等阻塞读取超时，也不影响其他下载。 */
     suspend fun fetch(
         asset: AppUpdateAsset, target: File,
