@@ -203,13 +203,22 @@ class _AgentBindings extends StatelessWidget {
                   subtitle: Text('点一个渠道，检查开关和 $name 的可见范围'),
                   onTap: () => Navigator.pop(ctx, ('access', null)),
                 ),
-              if (id != 'ANTIGRAVITY' &&
-                  (checkAccount || (options.isEmpty && pending.isEmpty)))
+              if (id != 'ANTIGRAVITY' && (checkAccount || options.isEmpty))
                 ListTile(
                   leading: const Icon(Icons.account_circle_outlined),
-                  title: Text(checkAccount ? '检查账号与模型' : '登录模型账号'),
+                  title: Text(
+                    checkAccount
+                        ? '检查账号与模型'
+                        : pending.isEmpty
+                        ? '登录模型账号'
+                        : '从账号分配',
+                  ),
                   subtitle: Text(
-                    checkAccount ? '查看登录状态或刷新模型' : '使用 DeepSeek 或 ChatGPT 账号',
+                    checkAccount
+                        ? '查看登录状态或刷新模型'
+                        : pending.isEmpty
+                        ? '使用 DeepSeek 或 ChatGPT 账号'
+                        : '打开账号登录，为${name}选择模型',
                   ),
                   onTap: () => Navigator.pop(ctx, ('accounts', null)),
                 ),

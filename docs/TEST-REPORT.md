@@ -1,5 +1,30 @@
 # 测试现状
 
+## 2026-12-29 · 豆芽 0.1.63 · 登录后直接分配模型
+
+远端基线 765c29a9eb69527179b07a85026ace7e8bbae888 来自 PR #153。0.1.62 的八份公开附件已与修订版摘要逐一核对。Windows 2025、macOS 15、Ubuntu 24.04 分别跑通官方 Codex 对合成模型的回环和原生终端的 HTTPS 审批。Linux x64 修订后从固定摘要的原包解压 Node 与同版头文件。上版首个 SHA 的旧检查已因修订被 CI 取消。
+
+### 账号和模型
+
+- 定向构建 assembleModernDebug、assembleModernDebugAndroidTest 和 testModernDebugUnitTest，用时 4 分 34 秒。ModelGrantTest、AccountProfilesTest、AccountRoutingTest、ChannelPassesTest、CliModelSwitchTest、DeepSeekAccountTest 共 108 项通过，无跳过。Flutter 定向 model_grant、account_consent、channel_scope、model_actions 共 149 项通过。包括无环境配置、隐藏渠道只开放一个模型、已可见范围保留、过期页面、其他助手和模型不变、撤销与切换。
+- Android 14 ARM64 的 Pixel_7_API_34_arm64（emulator-5582）在同签名 0.1.62 上覆盖安装。原 Codex 和合成渠道仍在。打开「登录 / API Key → 按渠道 → 分配给助手」。用原有两个模型、两个助手的合成密钥渠道为 OpenCode 明确选定一个模型。确认后可见助手变为三位，Codex、Claude Code 的默认值不变。进入「按 Agent」，OpenCode 仅列出已选的一个模型。尚未分配的 Gemini CLI 能通过空状态直接进入「账号登录」。没有接触个人订阅。
+
+### Codex 真实工具任务
+
+仪器目标为 com.tanuki.modern.rewrite.workspacecheck，调试 APK SHA-256 为 5cc46c88f273e24fce3684520aa1a5a92227a799689d7de0609770534708e4d8。在豆芽 Linux 环境未安装 DSH 时，运行 CodexWorkDeviceTest。独立的官方 Codex、手机模型网关、工具、会话和审批路径使用测试目录与受控渠道。核对已授权测试服务列出的 Flash 和 Pro 模型，再临时建立端口映射。每条测试结束撤回映射。三项合计十次真实推理，未登录 ChatGPT。
+
+| 方法 | 推理次数 | 经过的步骤 | 仪器耗时 |
+|---|---:|---|---:|
+| readResumeProposeAndCheck | 5 | Flash 两轮连续对话。读取测试文件，沿用前次工具结果，重新读取新版本后提议只把减号改为加号。经正式草稿审批路径写入。验证程序再通过当前后端调用固定的 grep 确认目标行只出现一次 | 12.827 秒 |
+| switchThenRevoke | 2 | 同一会话从 Flash 明确改为 Pro，校验请求的模型 ID 和两轮历史，未改全局默认。停用后再发送，草稿保留，历史不增长，本机回环与上游都没有新增请求 | 4.984 秒 |
+| readBrowserMarker | 3 | Flash 指挥官方 Codex 通过受控 MCP 打开 Android WebView 中的测试页、读取页面快照，最后答出前两次请求中没有的随机标记。包含浏览器释放耗时 | 24.516 秒 |
+
+另起两个独立仪器进程执行 releaseBrowserProfile、verifyBrowserProfile，分别用时 13.284 秒、0.252 秒，确认隔离浏览器资料已移除。以上测试均验证完成标记和仪器成功。对外只发送限定的合成内容，端侧请求为流，回环向授权上游请求非流式真实推理。工具选项有意限制。固定命令由验收程序发起，未让模型执行任意命令。网页为真实 WebView 加载的隔离夹具，未向外站登录。未验证服务内部路由、个人 DeepSeek 授权后的 403 和计费。
+
+### 预发布包
+
+assembleModernRelease 用时 3 分 51 秒。开发签名 com.tanuki.modern.workspacecheck，版本码 68，Android ARM64，minSdk 26、targetSdk 28。54,106,571 字节，SHA-256 为 7af2e5ea432401db2864996c28f4fb84bc87cdd8e0ff50bdc4b2f6cff956a055。签名、包身份、Magpie 与原生资源检查通过。adb install -r 升级核对首次安装时间、应用身份及升级前后 APK 摘要，首次启动成功，TotalTime 1823 ms。未做物理手机、Root 设备或整套桌面回归。本版界面参考实测另见[对照记录](PRODUCT-REFERENCES.md)，不能计入豆芽端到端验收。
+
 ## 2026-12-29 · 豆芽 0.1.62 · 电脑终端与模型调用修复
 
 基于 main 587d9602c2d4e98d4f3e9d67403623a9dcd327ef。上版 PR #152 的 Android 与桌面检查通过，0.1.61 八份附件摘要与本地一致。本次使用 Android 14 ARM64 的 Pixel_7_API_34_arm64，序列号 emulator-5582。仪器测试目标是独立的 com.tanuki.modern.rewrite.workspacecheck，豆芽环境中没有安装 DSH。参考应用单独安装，账号与文件没有互通。

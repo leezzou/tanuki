@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import io.flutter.plugin.common.MethodCall
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -671,6 +672,25 @@ internal class WorkspaceHub(
                     verifier(modelCurrent).select(pick) { verify -> transport.selectAndConfirm(selected, choice, verify) }
                 }
                 showConfirmed(selected, choice, projection)
+                null
+            }
+            "hubGrantModel" -> {
+                val pick = CliModelGrant.read(requireNotNull(call.arguments as? Map<*, *>))
+                val lifecycle = activity.lifecycle.currentStateFlow
+                require(!agents.remote && runtime.state.value.remote.usingPhone && pick.scope == agents.scopeId &&
+                    lifecycle.value == androidx.lifecycle.Lifecycle.State.RESUMED)
+                // 复用本机页面的归属检查。等待其他窗口完成写入时，切走再切回也须重新确认。
+                val current = agents.browserWindow()
+                mutations.withLock {
+                    withContext(agentStorageIo) {
+                        profiles.grantModel(pick) {
+                            agents.scopeId.takeIf {
+                                isActive && current() && runtime.state.value.remote.usingPhone &&
+                                    lifecycle.value == androidx.lifecycle.Lifecycle.State.RESUMED
+                            }
+                        }
+                    }
+                }
                 null
             }
             "hubBindAgent" -> mutations.withLock {

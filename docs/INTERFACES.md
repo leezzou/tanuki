@@ -238,6 +238,8 @@ SSH 身份包含持久范围与主机密钥。本次连接有单独编号，每�
 
 - 前台启动遵守 EarlyRuntimeStart.PREFERENCE（默认开启）。serviceStarting、serviceStopping、serviceFailed、autoStart 来自 Kotlin 快照。hubOption 设置 autoStart。只有本机已准备好、普通模式、无互斥维护和活动进程且未停止中才会尝试启动。
 - 输入在等待本机引擎时仅由当前 Flutter 实例保留。服务连接后需有同一主机的会话 ID 且 draftReady 为真，才合并本次文字与原有草稿。只发 edit，不触发 send。更换主机或转入 CLI 取消交接。
+- `hubGrantModel` 是手机前台本人对一个助手和一个模型的显式授权。只接受桥接调用 id、scope、program、profileId、revision、editRevision、model、previousId、previousEditRevision 和 confirmed=true。原默认缺失时最后两项版本引用都传空字符串。成功返回 null 并刷新渠道。Flutter 不传凭据、URL 或整份可见范围。
+- 宿主串行校验本机、窗口、账号、模型、兼容性、授权范围和新旧版本。目标原来隐藏时仅为这个助手开放所选模型。已经可见时只允许从已授权范围内选择。合并渠道授权与新建会话默认项后一次写入，原会话及其他助手不变。取消、过期和失焦都不能借旧确认切换渠道。此调用不代替 `hubBindAgent`，也不安装、启动或测试任何助手。
 - hubProfiles 返回 profiles、compatible、defaults 和 accessClients。每个渠道包含 models、默认 model、全局 enabled、可用性 available、可见助手 visible、按助手限制的 modelAccess 和默认分配 agents、choices。账号渠道只有标识、可用模型和状态等公开元数据。hubAccess 接收 profileId 和 access，后者可包含 enabled、visible、modelAccess。未设范围时开放全部模型，空列表禁止使用。
 - hubCatalog 返回 models、failures 和 profiles。每个模型保留供应商名、ID、显示名和可选推理等级。hubAccountState 在登录后附加 modelCount 或 modelIssue。hubBindAgent 只改新建会话的默认选择，hubSelectCli 从当前助手另起对话。hubApplyDsh 校验可见性，只对本机执行。DSH 在发送前重读会话投影，已撤销的渠道无法用旧的选择继续提交。
 - 官方 CLI 的内置桥在每个受管请求前向宿主核对渠道版本、助手、模型和权限。DSH 账号通过同 UID 的 Android 抽象套接字交换短期单次许可。豆芽的 DSH 扩展只允许该许可请求指定模型生成回复，不提供任意 RPC。MCP 扩展在普通本机服务中按需启动，工具继续经过各自的授权检查。

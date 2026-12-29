@@ -68,6 +68,7 @@ class _HubRow extends StatelessWidget {
     super.key,
     this.detail,
     this.end,
+    this.actions,
     this.singleLine = false,
     this.updateDot = false,
   });
@@ -78,29 +79,37 @@ class _HubRow extends StatelessWidget {
   final VoidCallback? onTap;
   final String? detail;
   final Widget? end;
+  final Widget? actions;
   @override
-  Widget build(BuildContext context) => Pressable(
-    enabled: onTap != null,
-    child: ListTile(
-      minTileHeight: 56,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-      leading: _UpdateMark(_HubIcon(icon), updateDot),
-      title: Text(
-        label,
-        maxLines: singleLine ? 1 : null,
-        overflow: singleLine ? TextOverflow.ellipsis : null,
+  Widget build(BuildContext context) {
+    final tile = Pressable(
+      enabled: onTap != null,
+      child: ListTile(
+        minTileHeight: 56,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+        leading: _UpdateMark(_HubIcon(icon), updateDot),
+        title: Text(
+          label,
+          maxLines: singleLine ? 1 : null,
+          overflow: singleLine ? TextOverflow.ellipsis : null,
+        ),
+        subtitle: (detail ?? '').isEmpty
+            ? null
+            : Text(detail!, maxLines: 3, overflow: TextOverflow.ellipsis),
+        trailing:
+            end ??
+            (onTap == null
+                ? null
+                : const Icon(Icons.chevron_right_rounded, size: 20)),
+        onTap: onTap,
       ),
-      subtitle: (detail ?? '').isEmpty
-          ? null
-          : Text(detail!, maxLines: 3, overflow: TextOverflow.ellipsis),
-      trailing:
-          end ??
-          (onTap == null
-              ? null
-              : const Icon(Icons.chevron_right_rounded, size: 20)),
-      onTap: onTap,
-    ),
-  );
+    );
+    if (actions == null) return tile;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [tile, actions!],
+    );
+  }
 }
 
 class _HubPage extends StatefulWidget {

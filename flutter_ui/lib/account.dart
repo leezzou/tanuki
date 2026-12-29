@@ -242,6 +242,8 @@ class _AccountsState extends State<_Accounts> {
   String? error;
   bool working = false;
   late int _channelRevision;
+  // 刷新本机目录时替换缓存，避免每条聊天事件都重新计算每个助手的可用模型。
+  final _grantCache = <String, List<_GrantTarget>>{};
 
   @override
   void initState() {
@@ -273,6 +275,7 @@ class _AccountsState extends State<_Accounts> {
       final result = Wire.from(await chat.query('hubProfiles') as Map);
       if (mounted && !_changed && request == _request)
         setState(() {
+          _grantCache.clear();
           data = result;
           // 首个账号授权成功后仍留在登录页，直接展示选择助手的入口。
           if (_view == null &&
@@ -356,6 +359,109 @@ class _AccountsState extends State<_Accounts> {
 
   List<String> get clients =>
       (data?['accessClients'] as List?)?.cast<String>() ?? const [];
+
+  Widget? _grantActions(Wire row, bool disabled) {
+    final directory = data;
+    if (directory == null ||
+        error != null ||
+        _changed ||
+        _computerSession(chat) ||
+        chat.desktop.isNotEmpty ||
+        chat.text('agentScope').isEmpty ||
+        row['id'] is! String)
+      return null;
+    final targets = _grantCache.putIfAbsent(
+      row['id'] as String,
+      () => _grantTargets(directory, row),
+    );
+    if (targets.isEmpty) return null;
+    final locked =
+        disabled ||
+        working ||
+        (_isDeepSeek(row) && _pendingPlan(_deepSeekState));
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Wrap(
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          TextButton(
+            onPressed: locked ? null : () => _change('test', row),
+            child: const Text('测试'),
+          ),
+          FilledButton.tonalIcon(
+            icon: const Icon(Icons.person_add_alt_rounded, size: 18),
+            label: const Text('分配给助手'),
+            onPressed: locked ? null : () => _grant(directory, row, targets),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _grant(
+    Wire directory,
+    Wire row,
+    List<_GrantTarget> targets,
+  ) async {
+    final route = ModalRoute.of(context);
+    final scope = chat.text('agentScope');
+    final source = chat.id;
+    final version = chat.number('channelRevision');
+    bool current() =>
+        mounted &&
+        !working &&
+        !_changed &&
+        !_computerSession(chat) &&
+        chat.desktop.isEmpty &&
+        identical(data, directory) &&
+        chat.id == source &&
+        scope.isNotEmpty &&
+        chat.text('agentScope') == scope &&
+        chat.number('channelRevision') == version;
+    bool foreground() => current() && route?.isCurrent == true;
+    if (!foreground()) return;
+    final guard = (chat: chat, current: current);
+    final target = await _chooseGrantTarget(context, row, targets, guard);
+    if (!mounted || target == null || !foreground()) return;
+    final name = _sourceName(target.program);
+    final model = await _selectSavedModel(
+      context,
+      target.models,
+      row,
+      name,
+      selectedModel: target.selected,
+      grant: guard,
+    );
+    if (!mounted || model == null || !foreground()) return;
+    final yes = await _confirmGrant(context, chat, row, target, model, current);
+    if (yes != true || !foreground()) return;
+
+    // 授权和默认选择必须由同一条宿主请求提交，失败后不能留下半次授权。
+    setState(() => working = true);
+    try {
+      final ok = await chat.tryAction('hubGrantModel', {
+        'scope': scope,
+        'profileId': row['id'],
+        'revision': row['revision'],
+        'editRevision': row['editRevision'],
+        'program': target.program,
+        'model': model,
+        'previousId': target.previousId,
+        'previousEditRevision': target.previousEditRevision,
+        'confirmed': true,
+      });
+      if (!mounted || _changed || chat.text('agentScope') != scope) return;
+      if (ok && chat.desktop.isEmpty && chat.id == source)
+        chat.confirmed(
+          '$name 新对话将使用 ${row['name']} · ${_channelLabel(row, model)}',
+        );
+      await _load();
+    } finally {
+      if (mounted) setState(() => working = false);
+    }
+  }
 
   Future<void> _access(Wire row, [bool? enabled]) async {
     if (working || chat.has('remote')) return;
@@ -699,6 +805,7 @@ class _AccountsState extends State<_Accounts> {
                                 : Icons.key_outlined,
                             row['name'] as String,
                             working ? null : () => _openChannel(row),
+                            actions: _grantActions(row, false),
                             detail: [
                               if (row['awaitingDsh'] == true) '待同步 DSH',
                               if (row['enabled'] == false)
@@ -708,6 +815,8 @@ class _AccountsState extends State<_Accounts> {
                               else if (clients.isNotEmpty) ...[
                                 '${_channelModels(row).length} 个模型',
                                 if (!remote &&
+                                    !_isDeepSeek(row) &&
+                                    row['hasKey'] != true &&
                                     (_needsAudience(row) ||
                                         (row['account'] != true &&
                                             row['visible'] is List &&
@@ -843,6 +952,7 @@ class _AccountsState extends State<_Accounts> {
                         (row) => _access(row),
                         deepSeek: true,
                         testModel: (row) => _change('test', row),
+                        grantActions: _grantActions,
                       ),
                       if (data != null)
                         _AccountControls(
@@ -3414,6 +3524,7 @@ Future<String?> _selectSavedModel(
   String agent, {
   bool complete = true,
   String? selectedModel,
+  _GrantGuard? grant,
 }) {
   String filter = '';
   final searchable = models.length > 6;
@@ -3524,7 +3635,7 @@ Future<String?> _selectSavedModel(
           ),
         );
       },
-    ),
+    )._whileGrantCurrent(grant),
   );
 }
 

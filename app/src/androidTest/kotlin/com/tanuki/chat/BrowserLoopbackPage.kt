@@ -64,7 +64,7 @@ internal class BrowserLoopbackPage(
             delegate.onRenderProcessGone(view,detail)
     }
 
-    suspend fun open(): DeviceTools {
+    suspend fun open(agent: AgentProgram = AgentProgram.CLAUDE): DeviceTools {
         check(local() && storage.mkdir())
         directoryOwned = true
         val isolated = object : ContextWrapper(context) { override fun getFilesDir() = storage }
@@ -85,7 +85,7 @@ internal class BrowserLoopbackPage(
         }
         val prefs = context.getSharedPreferences(storage.name,Context.MODE_PRIVATE)
         val registry = DeviceToolRegistry(runtime,prefs) { browser }
-        val delegate = checkNotNull(registry.forAgent(AgentProgram.CLAUDE,::local))
+        val delegate = checkNotNull(registry.forAgent(agent,::local))
         check(delegate.names().containsAll(relay.names))
         stage("isolated-view")
         return object : DeviceTools {

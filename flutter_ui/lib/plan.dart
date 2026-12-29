@@ -77,9 +77,11 @@ class _AccountControls extends StatefulWidget {
     this.scope, {
     this.deepSeek = false,
     this.testModel,
+    this.grantActions,
   });
   final bool deepSeek;
   final Future<void> Function(Wire row)? testModel;
+  final Widget? Function(Wire, bool)? grantActions;
   final ChatModel chat;
   final List<Wire> rows;
   final Wire initial;
@@ -482,11 +484,13 @@ class _AccountControlsState extends State<_AccountControls>
         if (active) const PopupMenuItem(value: 'logout', child: Text('退出登录')),
       ],
     );
-    final test = widget.testModel;
+    final actions = widget.grantActions?.call(row, disabled);
+    final test = actions == null ? widget.testModel : null;
     return _HubRow(
       Icons.account_circle_outlined,
       row['name'] as String,
       disabled ? null : () => _select(row),
+      actions: actions,
       detail: !active
           ? widget.deepSeek && row['canRenew'] != true
                 ? '已退出 · 点此添加新账号'
@@ -495,6 +499,8 @@ class _AccountControlsState extends State<_AccountControls>
           ? '已暂停'
           : row['available'] == false
           ? (row['issue'] as String? ?? '点此刷新模型')
+          : actions != null
+          ? '$count 个模型 · ${(row['visible'] as List).length} 个助手可见'
           : _needsAudience(row)
           ? '$count 个模型 · 点此选择助手'
           : _idleModelSelection(chat)

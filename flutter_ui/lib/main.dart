@@ -49,6 +49,7 @@ part 'account.dart';
 part 'channels.dart';
 part 'plan.dart';
 part 'bindings.dart';
+part 'model_grant.dart';
 part 'routes.dart';
 part 'extensions.dart';
 part 'setup.dart';

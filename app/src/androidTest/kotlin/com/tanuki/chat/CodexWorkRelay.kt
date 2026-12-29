@@ -1,0 +1,160 @@
+package com.tanuki.chat
+
+import java.io.Closeable
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** 每次只允许一个预定工具或纯文本回答。只把已核实的合成字段送往固定回环，不转发 CLI 上下文。 */
+internal class CodexWorkRelay(
+    private val stage: (String) -> Unit, private val fixture: ProjectEditFixture? = null,
+) : Closeable {
+    private val http = ProjectEditHttp()
+    val endpoint get() = http.url
+    val capability get() = http.capability
+    val models = listOf("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro")
+    private fun code() = UUID.randomUUID().toString().replace("-", "").take(12)
+    val answers = if (fixture == null) listOf("FLASH" + code(), "PRO" + code())
+        else listOf("READ" + code(), "PENDING_REVIEW")
+    val prompts = if (fixture == null) answers.map { "Return exactly $it and nothing else. Do not use tools." }
+        else listOf(
+            "Use workspace_read once with action read and path sum.js. Do not change anything. " +
+                "After reading, reply only ${answers[0]}. Do not use any other tools.",
+            "Continue with the same file. The previous version expired. First use workspace_read again " +
+                "with action read and path sum.js. Then use workspace_write once with action propose_edit, " +
+                "path sum.js, expectedVersion from the NEW read and text containing the complete file. " +
+                "Replace only the minus operator with plus. Never execute commands. After pending_review, " +
+                "reply only PENDING_REVIEW."
+        )
+    private val received = AtomicInteger()
+    private val sent = AtomicInteger()
+    private val rejected = AtomicInteger()
+    private val calls = mutableListOf<JSONObject>()
+    private val receipts = mutableListOf<JSONObject>()
+    @Volatile private var phase = "request"
+
+    fun serve() = http.serve({ input ->
+        try { exchange(input) } catch (failure: Exception) {
+            val line = failure.stackTrace.firstOrNull { it.fileName == "CodexWorkRelay.kt" }?.lineNumber
+            phase = "$phase-${line ?: 0}"
+            throw failure
+        }
+    }) {
+        rejected.incrementAndGet()
+        stage("rejected-$phase")
+    }
+    override fun close() = http.close()
+
+    fun verify(count: Int) {
+        check(received.get() == count && sent.get() == count && rejected.get() == 0)
+        if (fixture != null) check(calls.size == 3 && receipts.size == 3)
+    }
+
+    private fun row(role: String, content: Any) = JSONObject().put("role", role).put("content", content)
+
+    private fun exchange(input: JSONObject): JSONObject {
+        phase = "request"
+        val index = received.getAndIncrement()
+        val edit = fixture != null
+        check(rejected.get() == 0 && index in 0..(if (edit) 4 else 1))
+        val turn = if (edit) (if (index < 2) 0 else 1) else index
+        val model = if (edit) models.first() else models[turn]
+        check(input.opt("model") == model && input.opt("stream") == true)
+        val rows = input.getJSONArray("messages").objects()
+        val current = rows.indexOfLast { it.opt("role") == "user" && prompts[turn] in it.optString("content") }
+        check(current >= 0)
+        val safe = JSONArray().put(row("user", prompts.first()))
+        val request = JSONObject().put("model", model).put("stream", false).put("messages", safe)
+        phase = "history"
+        val tool = if (edit) project(index, input, rows, current, request, safe) else {
+            check(rows.none { it.has("tool_calls") || it.opt("role") == "tool" })
+            if (turn == 1) {
+                // 同一渠道切换后由正式会话层回填纯文字，第一轮的问题和答案应分别存在。
+                val context = rows.joinToString("\n") { it.optString("content") }
+                check(prompts.first() in context && context.indexOf(answers.first()) != context.lastIndexOf(answers.first()))
+                safe.put(row("assistant", answers.first())).put(row("user", prompts.last()))
+            }
+            null
+        }
+        phase = "model"
+        stage("request-${sent.incrementAndGet()}")
+        val response = http.ask(request)
+        phase = "reply"
+        val choice = response.getJSONArray("choices").objects().single()
+        check(!choice.has("delta") && !response.has("error"))
+        val message = choice.getJSONObject("message")
+        check(message.opt("role") == "assistant" && !message.has("function_call"))
+        if (tool == null) {
+            check(choice.opt("finish_reason") == "stop" && message.optJSONArray("tool_calls")?.length() in listOf(null, 0))
+            check(message.getString("content").trim() == answers[turn])
+        } else {
+            check(choice.opt("finish_reason") == "tool_calls")
+            val call = validateCall(message, tool, if (index == 3) 1 else 0)
+            check(calls.none { it.getString("id") == call.getString("id") })
+            calls.add(call)
+        }
+        stage("reply-${index + 1}")
+        return response
+    }
+
+    private fun validateCall(message: JSONObject, tool: String, kind: Int): JSONObject {
+        val call = message.getJSONArray("tool_calls").objects().single()
+        val id = call.getString("id")
+        check(call.opt("type") == "function" && id.matches(Regex("[a-zA-Z0-9_.:-]{1,160}")))
+        val function = call.getJSONObject("function")
+        check(function.getString("name") == tool)
+        val raw = function.getString("arguments")
+        checkNotNull(fixture).validateCall(kind, raw)
+        return JSONObject().put("type","function").put("id",id)
+            .put("function",JSONObject().put("name",tool).put("arguments",raw))
+    }
+
+    private fun project(
+        index: Int, input: JSONObject, rows: List<JSONObject>, current: Int, request: JSONObject, safe: JSONArray
+    ): String? {
+        val chain = rows.filter { it.opt("role") == "tool" || it.has("tool_calls") }
+        check(chain.size == calls.size * 2 && calls.size == listOf(0,1,1,2,3)[index])
+        if (index >= 2) {
+            val prior = rows.indexOfFirst { it.opt("role") == "user" && prompts.first() in it.optString("content") }
+            val answer = rows.indexOfFirst { it.opt("role") == "assistant" && it.optString("content").trim() == answers.first() }
+            check(prior >= 0 && answer in (prior + 1) until current)
+        }
+        for ((i, call) in calls.withIndex()) {
+            val original = chain[i * 2]
+            val receipt = chain[i * 2 + 1]
+            check(original.opt("role") == "assistant" && receipt.opt("role") == "tool")
+            val name = call.getJSONObject("function").getString("name")
+            val returned = validateCall(original, name, if (i == 2) 1 else 0)
+            check(returned.opt("id") == call.getString("id") && receipt.opt("tool_call_id") == call.getString("id"))
+            val raw = receipt.getString("content")
+            if (i == receipts.size) receipts.add(checkNotNull(fixture).upstream(i, raw))
+            else check(toolReceipt(raw, "project").toString() == receipts[i].toString())
+            safe.put(row("assistant", JSONObject.NULL).put("tool_calls", JSONArray().put(returned)))
+            safe.put(row("tool", receipts[i].toString()).put("tool_call_id", call.getString("id")))
+            if (i == 0 && index >= 2) safe.put(row("assistant", answers.first())).put(row("user", prompts.last()))
+        }
+        if (index == 1 || index == 4) return null
+        val suffix = ProjectEditFixture.names[if (index == 3) 1 else 0]
+        val offered = input.getJSONArray("tools").objects().single {
+            it.opt("type") == "function" && it.optJSONObject("function")?.optString("name")?.endsWith(suffix) == true
+        }.getJSONObject("function")
+        val name = offered.getString("name")
+        check(name.matches(Regex("[A-Za-z0-9_-]{1,64}")))
+        val fields = offered.getJSONObject("parameters").getJSONObject("properties")
+        val properties = JSONObject()
+        val required = if (index == 3) listOf("action","path","expectedVersion","text") else listOf("action","path")
+        for (key in required) {
+            check(fields.getJSONObject(key).opt("type") == "string")
+            properties.put(key,JSONObject().put("type","string"))
+        }
+        val action = if (index == 3) "propose_edit" else "read"
+        fields.getJSONObject("action").optJSONArray("enum")?.let { check(action in it.strings()) }
+        properties.getJSONObject("action").put("enum",JSONArray().put(action))
+        val schema = JSONObject().put("type","object").put("properties",properties)
+            .put("required",JSONArray(required)).put("additionalProperties",false)
+        val fn = JSONObject().put("name",name).put("parameters",schema).put("description",suffix)
+        request.put("tools",JSONArray().put(JSONObject().put("type","function").put("function",fn)))
+        return name
+    }
+}
