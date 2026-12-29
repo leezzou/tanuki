@@ -1,10 +1,10 @@
 # 手机连接豆芽电脑端
 
-电脑上安装的 Codex、Claude Code 或 Pi 可以继续用原来的账号和项目。手机端无需在本机再装一份，也可以保留其他设备上的会话。请只接入自己控制的普通用户和可信项目。
+电脑上的 Codex 和 Pi 可以继续用原来的账号和项目。Claude Code 只接受电脑上专门配置的 API Key，支持文字对话和续接，不开放电脑工具。手机端无需在本机再装一份，也可以保留其他设备上的会话。请只接入自己控制的普通用户和可信项目。
 
 ## 第一次使用
 
-1. 电脑上下载并解压 [douya-host.zip](https://github.com/leezzou/tanuki/releases/download/v0.1.58/douya-host.zip)。需要 Node.js 22.13 或更高版本。安装好要用的官方 CLI 并在电脑上完成登录。Linux 和 macOS 要有 openssl，Windows 使用系统 PowerShell 与 .NET。
+1. 电脑上下载并解压 [douya-host.zip](https://github.com/leezzou/tanuki/releases/download/v0.1.59/douya-host.zip)。需要 Node.js 22.13 或更高版本。安装好要用的官方 CLI。使用 Claude Code 时请先按[专用密钥配置说明](../host-service/README.md#claude-code-只用独立-api-key)启动服务。Linux 和 macOS 要有 openssl，Windows 使用系统 PowerShell 与 .NET。
 2. 在完整解压的文件夹里启动。Windows 双击 start.cmd，Mac 双击 start.command，Linux 运行 ./start.command。也可以在终端运行 `node host-service/host.cjs`。选择一个项目、允许的助手、地址和权限。不要使用管理员账号。
 3. 打开手机的「连接电脑」，扫码或粘贴连接信息。没显示二维码或已过期时，放大电脑窗口再按 p，旧码随即失效。二维码和链接三分钟内有效，只能用一次。不要发给其他人。
 4. 在左侧栏点这台电脑和助手。新建对话，发送消息。要切换设备，直接从侧栏选择即可。临时断网时电脑可以继续执行，回来后先看原任务，不重复发送。

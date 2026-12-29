@@ -53,8 +53,8 @@ class ModelCatalogDeviceTest {
         val shared = binding(claude)
         check(original.id == id && original.model == second)
         check(shared.id == id && shared.model == first)
-        check(original.authorize(profiles).getString("apiKey") == key)
-        check(shared.authorize(profiles).getString("apiKey") == key)
+        verify(original)
+        verify(shared)
         check(runCatching { bind(id, claude, second) }.exceptionOrNull() is IllegalArgumentException)
         check(binding(claude) == shared)
 
@@ -102,7 +102,7 @@ class ModelCatalogDeviceTest {
         check(cancelled == mapOf("cancelled" to true))
         check(rows() == before && binding(codex) == selected)
         check(saved(id, codex) == listOf(first, second, manual))
-        check(selected.authorize(profiles).getString("apiKey") == key)
+        verify(selected)
         // 获取不完整时，原票据仍可手动追加模型。旧窗口后续再提交不能覆盖新保存的编辑。
         val revised = listOf(first, second, manual, "fixture/extra")
         val ticket = before.single().getValue("editRevision")
@@ -135,6 +135,13 @@ class ModelCatalogDeviceTest {
         val key = "catalog-" + UUID.randomUUID()
         private val listener = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 6000 }
         override fun close() = listener.close()
+
+        suspend fun verify(binding: ChannelBinding) {
+            val route = binding.authorize(profiles)
+            check(!route.has("apiKey") && !route.has("baseUrl"))
+            val grant = checkNotNull(KeyPort.passes.redeem(route.getString("ticket")))
+            check(grant.checked().getString("apiKey") == key)
+        }
 
         fun draft(): Frame = mapOf(
             "name" to "临时模型目录", "provider" to "openai",

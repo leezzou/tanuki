@@ -159,6 +159,14 @@ jobs:
           key: ${{ runner.os }}-android-sdk-36-bt35-v1
           restore-keys: |
             ${{ runner.os }}-android-sdk-36-bt35-
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Test Magpie protocol gateway
+        run: |
+          python3 -B runtime/magpie/build.py --host .build/mobile-core
+          python3 -B scripts/test-magpie-core.py .build/mobile-core/gateway-test
       - name: Install Android SDK platform 36 and build-tools 35
         run: |
           set -eu

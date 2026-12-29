@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if defined DOUYA_ANTHROPIC_API_KEY goto run
 chcp 65001 >nul
 where.exe node.exe >nul 2>nul
 if errorlevel 1 (
@@ -8,6 +9,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+:run
 if exist "host-service\host.cjs" cd /d "host-service"
 node.exe host.cjs
 if errorlevel 1 pause

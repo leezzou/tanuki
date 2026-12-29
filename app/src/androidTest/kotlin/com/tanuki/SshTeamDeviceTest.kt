@@ -81,7 +81,7 @@ class SshTeamDeviceTest {
                 it.phase == RemotePhase.SSH_ONLY && it.agentConnectionId == connection &&
                     it.fingerprint == host.fingerprint && it.agentScope == host.agentScope
             }
-            val members = listOf(AgentThread(AgentProgram.CODEX), AgentThread(AgentProgram.CLAUDE))
+            val members = listOf(AgentThread(AgentProgram.CODEX), AgentThread(AgentProgram.QWEN))
             val byId = members.associateBy { it.id }
             val ids = byId.keys.toList()
             val access = AgentAccess()

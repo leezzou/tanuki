@@ -39,6 +39,7 @@ function fixture(t, platform = 'win32', nodeVersion = process.versions.node) {
   const bin = dir('test bin (A) & B');
   const home = dir('profile');
   const env = { HOME: home, USERPROFILE: home, LOCALAPPDATA: dir('local'), APPDATA: dir('roaming'),
+    DOUYA_ANTHROPIC_API_KEY: 'synthetic-claude-service-key',
     PATH: bin, NODE_OPTIONS: '--no-warnings', DOUYA_FIXTURE_SENTINEL: 'synthetic' };
   const starts = [];
   function spawn(file, args, options) {
@@ -46,7 +47,8 @@ function fixture(t, platform = 'win32', nodeVersion = process.versions.node) {
     const proc = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
     proc.stdin.resume();
     setImmediate(() => {
-      const text = args[0] === '--version' || args[1] === '--version' ? '1.12.0\n' : '';
+      const text = args.includes('--version') ?
+        (options.env.CLAUDE_CONFIG_DIR ? '2.1.358 (Claude Code)\n' : '1.12.0\n') : '';
       proc.stdout.end(text);
       proc.emit('exit', 0);
       proc.emit('close', 0);
@@ -54,7 +56,8 @@ function fixture(t, platform = 'win32', nodeVersion = process.versions.node) {
     return proc;
   }
   const mod = { exports: {} };
-  source(mod, key => key === 'node:child_process' ? { spawn } : require(key),
+  const local = require('node:module').createRequire(path.join(__dirname, '..', 'adapters.cjs'));
+  source(mod, key => key === 'node:child_process' ? { spawn } : local(key),
     { env, platform, execPath: process.execPath, arch: process.arch, versions: { node: nodeVersion } });
   const show = (...agents) => mod.exports.discover({ agents, cwd });
   const start = id => mod.exports.launch({ cwd, workspaceId: 'synthetic', sessionId: 'fixture',
@@ -90,15 +93,35 @@ function checks(record, file, args) {
   assert.equal(record.options.shell, false);
   assert.equal(record.options.env.NODE_OPTIONS, undefined);
   assert.equal(record.options.env.DOUYA_FIXTURE_SENTINEL, undefined);
+  assert.ok(!JSON.stringify(record).includes('synthetic-claude-service-key'));
+  assert.equal(record.options.env.DOUYA_ANTHROPIC_API_KEY, undefined);
+  if (record.args.includes('--version')) assert.equal(record.options.env.ANTHROPIC_API_KEY, undefined);
   assert.ok(![record.file, ...record.args].some(v => /\.(?:cmd|bat|ps1)$/i.test(v)));
 }
+
+test('Windows 权限助手使用路径白名单，不继承独立密钥、其他登录或代理设置', () => {
+  const file = path.join(__dirname, '..', 'identity.cjs');
+  const local = require('node:module').createRequire(file);
+  const loader = vm.compileFunction(fs.readFileSync(file, 'utf8'), ['module', 'require', 'process']);
+  const mod = { exports: {} };
+  let child;
+  const env = { SystemRoot: 'C:\\Windows', DOUYA_ANTHROPIC_API_KEY: 'synthetic', HTTPS_PROXY: 'synthetic',
+    ANTHROPIC_API_KEY: 'synthetic', CLAUDE_CODE_OAUTH_TOKEN: 'synthetic' };
+  loader(mod, key => key === 'node:child_process' ? {
+    execFileSync(_, args, options) { child = { args, ...options }; return 'False'; },
+  } : local(key), { env, platform: 'win32' });
+  mod.exports.standardUser();
+  assert.ok(child.env.SystemRoot === env.SystemRoot);
+  assert.ok(!JSON.stringify(child).includes('synthetic'));
+});
 
 test('Windows 官方默认目录和 WinGet 链接不依赖用户重开终端刷新 PATH', async t => {
   const f = fixture(t);
   const claude = write(path.join(f.home, '.local', 'bin', 'claude.exe'), native);
   const codex = write(path.join(f.env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'), native);
   const rows = await f.show('CLAUDE', 'CODEX');
-  assert.ok(rows.every(row => row.available && row.inheritsExtensions));
+  assert.ok(rows.every(row => row.available));
+  assert.deepEqual(rows.map(row => row.inheritsExtensions), [false, true]);
   checks(f.starts[0], claude, ['--version']);
   checks(f.starts[1], codex, ['--version']);
   fs.unlinkSync(claude);

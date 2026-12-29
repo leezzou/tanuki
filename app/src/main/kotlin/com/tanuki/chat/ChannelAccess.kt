@@ -177,7 +177,8 @@ internal object ChannelAccess {
 
     // 服务器的自由文本可能含 URL、请求参数或内部错误。只返回已知类别。
     fun issue(message: String): String = when {
-        Regex("401|403|signed.out|sign.in|credential|token.invalid|unauthori",RegexOption.IGNORE_CASE).containsMatchIn(message) ->
+        Regex("""\b403\b""").containsMatchIn(message) -> "模型目录访问被拒绝（403），请确认渠道权限。"
+        Regex("401|signed.out|sign.in|credential|token.invalid|unauthori",RegexOption.IGNORE_CASE).containsMatchIn(message) ->
             "账号授权不可用，请重新登录"
         Regex("quota|429|rate.limit|402",RegexOption.IGNORE_CASE).containsMatchIn(message) -> "额度不足或请求过于频繁"
         Regex("network|timeout|timed.out|dns|connect|fetch.failed|tls",RegexOption.IGNORE_CASE).containsMatchIn(message) ->

@@ -63,7 +63,7 @@ function info(label,grant,hostId) {
   return {hostId, name:label, platform:process.platform, arch:process.arch, workspaceId:grant.workspaceId,
     cwd:grant.cwd, agents:grant.agents, permissions:grant.permissions, version:1,
     capabilities:['chat','resume','cancel','approval',...grant.permissions.filter(p => p !== 'chat')],
-    inheritsExtensions:grant.trust, uptimeSeconds:Math.floor(process.uptime()), memoryBytes:process.memoryUsage().rss};
+    inheritsExtensions:grant.trust && grant.agents.some(id => id !== 'CLAUDE'), uptimeSeconds:Math.floor(process.uptime()), memoryBytes:process.memoryUsage().rss};
 }
 // 系统主机名可能含很长的域后缀。显示名缩短不影响设备 ID 和证书校验。
 function defaultLabel() {

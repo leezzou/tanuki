@@ -215,14 +215,17 @@ Future<_GuideAccount?> _chooseGuideAccount(
               trailing: const Icon(Icons.chevron_right_rounded),
               onTap: () => Navigator.pop(ctx, _GuideAccount.channels),
             ),
-            ListTile(
-              leading: const Icon(Icons.account_circle_outlined),
-              title: Text('使用 $name 自带设置'),
-              subtitle: Text(
-                program == 'CUSTOM' ? '使用程序自己的授权和额度' : '使用助手自己的账号和额度，可能需要另行登录',
+            if (!requiresModelChannel(program))
+              ListTile(
+                leading: const Icon(Icons.account_circle_outlined),
+                title: Text('使用 $name 自带设置'),
+                subtitle: Text(
+                  program == 'CUSTOM'
+                      ? '使用程序自己的授权和额度'
+                      : '使用助手自己的账号和额度，可能需要另行登录',
+                ),
+                onTap: () => Navigator.pop(ctx, _GuideAccount.personal),
               ),
-              onTap: () => Navigator.pop(ctx, _GuideAccount.personal),
-            ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('取消'),
@@ -377,14 +380,18 @@ class _DouyaSetupState extends State<DouyaSetup> {
         if (!mounted || options == null || !foreground()) return;
         var available = models(options);
         if (available.isEmpty) {
-          if (records(options['profiles']).any(
-            (row) => (row['agents'] as List?)?.contains(selected) == true,
-          )) {
+          final required = requiresModelChannel(selected);
+          final assigned = records(
+            options['profiles'],
+          ).any((row) => (row['agents'] as List?)?.contains(selected) == true);
+          if (assigned && !required) {
             target.message('已选渠道不可用，请返回「账号与模型」重新选择');
             return;
           }
-          if (_hasPhoneChannel(options, selected)) {
-            final choice = await _chooseGuideAccount(context, selected);
+          if (required || _hasPhoneChannel(options, selected)) {
+            final choice = required
+                ? _GuideAccount.channels
+                : await _chooseGuideAccount(context, selected);
             if (!mounted || !foreground() || choice == null) return;
             if (choice == _GuideAccount.channels) {
               await _pushHub(
@@ -428,6 +435,8 @@ class _DouyaSetupState extends State<DouyaSetup> {
             'model': pick.$2,
             'scope': scope,
           });
+        } else if (requiresModelChannel(selected)) {
+          return;
         } else {
           args.addAll({'scope': scope, 'useDefault': true});
         }

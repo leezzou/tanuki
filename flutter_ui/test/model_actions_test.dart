@@ -1865,12 +1865,14 @@ void main() {
       'installed': true,
       'online': true,
       'agentSetup': [
-        {'program': 'GEMINI', 'state': 'INSTALLED'},
+        {'program': 'QWEN', 'state': 'INSTALLED'},
       ],
     });
     await tap(t, account);
     await tap(t, 'CLI 专用登录');
-    await tap(t, '登录 Gemini CLI');
+    expect(find.text('登录 Claude Code'), findsNothing);
+    expect(find.text('登录 Gemini CLI'), findsNothing);
+    await tap(t, '登录 Qwen Code');
     expect(find.text('登录终端'), findsOneWidget);
     expect(find.text('启动'), findsNothing);
     expect(find.textContaining('/auth'), findsOneWidget);

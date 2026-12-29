@@ -105,7 +105,7 @@ void main() {
       expect(calls, isEmpty);
       expect(find.text(title), findsOneWidget);
       expect(find.text('上次检测到 Codex 已安装'), findsOneWidget);
-      expect(find.text('账号与渠道'), findsOneWidget);
+      expect(find.text('账号与模型'), findsOneWidget);
       expect(find.text('连接电脑'), findsOneWidget);
       expect(find.byTooltip('安装 Claude Code'), findsNothing);
       expect(find.text('检查更新'), findsNothing);
@@ -186,7 +186,7 @@ void main() {
 
   testWidgets('账号入口不要求运行环境，已有登录仍可取消', (tester) async {
     await open(tester, {'runtimeStopped': true});
-    await tap(tester, find.text('账号与渠道'));
+    await tap(tester, find.text('账号与模型'));
     expect(calls, ['hubProfiles']);
     expect(find.text('填写 API Key'), findsOneWidget);
     await tester.pageBack();
@@ -200,9 +200,9 @@ void main() {
   });
 
   testWidgets('本机未恢复时登录不会转为安装，切换主机使旧回程无效', (tester) async {
-    await open(tester, {'runtimeStopped': true}, login: 'CLAUDE');
+    await open(tester, {'runtimeStopped': true}, login: 'QWEN');
     expect(calls, isEmpty);
-    expect(find.byTooltip('安装 Claude Code'), findsNothing);
+    expect(find.byTooltip('安装 Qwen Code'), findsNothing);
     await tap(tester, find.text('前往运行环境'));
     chat.apply({
       'runtimeStopped': false,
@@ -279,11 +279,11 @@ void main() {
     expect(find.byTooltip('安装 Claude Code'), findsOneWidget);
     expect(find.textContaining('安装目录和权限'), findsNothing);
     expect(find.text('前往运行环境'), findsNothing);
-    expect(find.text('账号与渠道'), findsOneWidget);
+    expect(find.text('账号与模型'), findsOneWidget);
     chat.apply({'agentMaintenanceBlocked': ''});
     await tester.pumpAndSettle();
     expect(find.textContaining('请先关闭本机终端'), findsNothing);
-    await tap(tester, find.text('账号与渠道'));
+    await tap(tester, find.text('账号与模型'));
     expect(find.text('填写 API Key'), findsOneWidget);
     expect(calls, [
       'agentInventory',

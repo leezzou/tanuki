@@ -49,10 +49,25 @@ void main() {
     (_) {},
   );
 
+  for (final program in ['CLAUDE', 'GEMINI']) {
+    testWidgets('$program 不打开专用登录终端，过期页面也不发送授权请求', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: LoginTerminal(program: program, label: program),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalView), findsNothing);
+      expect(find.textContaining('账号与模型'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(calls, isEmpty);
+    });
+  }
+
   testWidgets('CLI 登录因本机占用中止会给出操作提示，拒绝过期结果', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(
-        home: LoginTerminal(program: 'CLAUDE', label: 'Claude Code'),
+        home: LoginTerminal(program: 'QWEN', label: 'Qwen Code'),
       ),
     );
     await tester.pumpAndSettle();
@@ -83,7 +98,7 @@ void main() {
     });
     await tester.pumpWidget(
       const MaterialApp(
-        home: LoginTerminal(program: 'CLAUDE', label: 'Claude Code'),
+        home: LoginTerminal(program: 'QWEN', label: 'Qwen Code'),
       ),
     );
     await tester.pumpAndSettle();
@@ -103,10 +118,8 @@ void main() {
             builder: (context) => TextButton(
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                  builder: (_) => const LoginTerminal(
-                    program: 'CLAUDE',
-                    label: 'Claude Code',
-                  ),
+                  builder: (_) =>
+                      const LoginTerminal(program: 'QWEN', label: 'Qwen Code'),
                 ),
               ),
               child: const Text('开始'),
@@ -120,7 +133,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.first.method, 'open');
     final ticket = calls.first.arguments['ticket'] as String;
-    expect(calls.first.arguments['program'], 'CLAUDE');
+    expect(calls.first.arguments['program'], 'QWEN');
     expect(calls.first.arguments['cols'], greaterThan(0));
     expect(calls.first.arguments['rows'], greaterThan(0));
     await emit('old', 'output', data: '过期回包');

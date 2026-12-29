@@ -128,7 +128,7 @@ class AgentSetupRequest private constructor(
         }
 
         internal fun login(context: Context, program: AgentProgram): AgentSetupRequest {
-            require(program != AgentProgram.CUSTOM && program != AgentProgram.CODEX)
+            require(program.allowsLoginTerminal)
             return AgentSetupRequest(program, "PTY", ptySource(context), localOnly = true)
         }
 

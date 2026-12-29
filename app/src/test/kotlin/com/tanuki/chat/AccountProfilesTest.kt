@@ -446,6 +446,78 @@ class AccountProfilesTest {
         assertNull(store.binding(AgentProgram.CODEX))
     }
 
+    @Test fun pastedEndpointsUseTheSameBaseForDiscoveryAndAuthorizedAgents(): Unit = runBlocking {
+        val form = profile + mapOf(
+            "baseUrl" to "https://proxy.invalid/tenant/a/v1/chat/completions/",
+            "models" to listOf("test/model", "test/second"),
+            "agents" to listOf("CODEX", "CLAUDE"),
+            "modelAccess" to mapOf("CODEX" to listOf("test/model"), "CLAUDE" to listOf("test/second"))
+        )
+        val base = "https://proxy.invalid/tenant/a/v1"
+        assertEquals("$base/models", ModelChannel.catalogUrl(store.preview(form - "modelAccess")))
+        val id = store.saveFromEditor(form, false)
+        assertEquals(base, store.get(id).getString("baseUrl"))
+        for ((agent, model) in listOf(AgentProgram.CODEX to "test/model", AgentProgram.CLAUDE to "test/second")) {
+            val binding = checkNotNull(store.binding(agent))
+            assertEquals(model, binding.model)
+            assertFalse(binding.needsLocalDsh)
+            val passes = KeyPasses({ "synthetic" })
+            val ticket = binding.authorize(store, null, keys = passes)
+            assertFalse(ticket.has("baseUrl"))
+            assertFalse(ticket.has("apiKey"))
+            val grant = checkNotNull(passes.redeem(ticket.getString("ticket")))
+            assertEquals(base, grant.checked().getString("baseUrl"))
+            assertEquals(model, grant.choice.model)
+            assertEquals(agent.name, grant.choice.agent)
+            assertNull(passes.redeem(ticket.getString("ticket")))
+        }
+        assertNull(store.binding(AgentProgram.GEMINI))
+        val edit = form - "modelAccess" + mapOf("id" to id, "apiKey" to "")
+        assertTrue(runCatching { store.preview(edit) }.isFailure)
+        assertTrue(runCatching { store.preview(edit + ("baseUrl" to "https://other.invalid/v1")) }.isFailure)
+        assertEquals("$base/models", ModelChannel.catalogUrl(store.preview(edit + ("baseUrl" to base))))
+        assertFalse(store.list().toString().contains("hidden-example"))
+    }
+
+    @Test fun endpointNormalizationPreservesProxyPathsAndRejectsInvalidAddresses() {
+        for ((provider, entered, expected) in listOf(
+            Triple("openai", "https://api.openai.com/", "https://api.openai.com/v1/models"),
+            Triple("openai", "https://api.openai.com.invalid", "https://api.openai.com.invalid/models"),
+            Triple("openai", "https://proxy.invalid/custom", "https://proxy.invalid/custom/models"),
+            Triple("openai", "https://proxy.invalid/custom/v1/models", "https://proxy.invalid/custom/v1/models"),
+            Triple("openai", "https://proxy.invalid/custom/v1/responses", "https://proxy.invalid/custom/v1/models"),
+            Triple("deepseek", "https://proxy.invalid/custom/chat/completions", "https://proxy.invalid/custom/models"),
+            Triple("deepseek", "https://api.deepseek.com/anthropic/v1/messages", "https://api.deepseek.com/v1/models"),
+            Triple("deepseek", "https://api.deepseek.com/v1/responses", "https://api.deepseek.com/v1/models"),
+            Triple("anthropic", "https://v1/tenant/v1/messages", "https://v1/tenant/v1/models"),
+            Triple("google", "https://proxy.invalid/a/v1beta/models/", "https://proxy.invalid/a/v1beta/models"),
+            Triple("magpie", "https://v1", "https://v1/v1/models"),
+            Triple("magpie", "http://127.0.0.1:3425/v1/responses", "http://127.0.0.1:3425/v1/models")
+        )) {
+            val form = profile + mapOf("provider" to provider, "agents" to emptyList<String>(), "baseUrl" to entered)
+            assertEquals(expected, ModelChannel.catalogUrl(store.preview(form)))
+            if (provider == "openai" && entered.endsWith("/responses"))
+                assertEquals(entered, store.preview(form).getString("baseUrl"))
+        }
+        for (bad in listOf("http://example.invalid/v1/chat/completions", "https://one@two.invalid/v1/models",
+            "https://example.invalid/v1/models?key=example", "https://example.invalid/v1/models#token")) {
+            assertTrue(runCatching { store.preview(profile + ("baseUrl" to bad)) }.isFailure)
+        }
+    }
+
+    @Test fun savedAddressesChangeOnlyWhenTheUserSuppliesCredentialsAgain() {
+        val id = store.save(profile)
+        val old = store.get(id)
+        val endpoint = "https://proxy.invalid/tenant/v1/chat/completions"
+        old.put("baseUrl", endpoint)
+        vault.put("profiles", org.json.JSONArray().put(old).toString())
+        val form = profile + mapOf("id" to id, "baseUrl" to endpoint, "apiKey" to "")
+        assertEquals(endpoint, store.preview(form).getString("baseUrl"))
+        assertEquals(endpoint, store.get(store.save(form)).getString("baseUrl"))
+        val updated = store.save(form + ("apiKey" to "another-fixture"))
+        assertEquals("https://proxy.invalid/tenant/v1", store.get(updated).getString("baseUrl"))
+    }
+
     @Test fun explicitGatewaySharesOneCredentialAcrossProtocols() {
         val agents = listOf("CODEX", "QWEN", "GEMINI", "CLAUDE", "GOOSE")
         val config = profile + mapOf("provider" to "magpie", "agents" to agents, "baseUrl" to "https://example.test/proxy")
@@ -675,17 +747,26 @@ class AccountProfilesTest {
         assertEquals("pro",binding.config().getString("model"))
         assertFalse(binding.config().has("apiKey"))
         assertFalse(binding.config().has("baseUrl"))
-        assertEquals("hidden-example",binding.authorize(store).getString("apiKey"))
+        val passes = KeyPasses({ "synthetic" })
+        suspend fun permit() = binding.authorize(store, null, keys = passes).also {
+            assertFalse(it.has("apiKey"))
+            assertFalse(it.has("baseUrl"))
+            assertFalse(it.toString().contains("hidden-example"))
+        }
+        val first = permit()
+        val stale = checkNotNull(passes.redeem(first.getString("ticket")))
+        assertEquals("hidden-example", stale.checked().getString("apiKey"))
         store.changeAccess(id,mapOf("enabled" to false))
-        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        assertTrue(runCatching { stale.checked() }.isFailure)
+        assertTrue(runCatching { permit() }.isFailure)
         store.changeAccess(id,mapOf("enabled" to true, "visible" to listOf("CLAUDE"), "modelAccess" to mapOf("CLAUDE" to listOf("test/model"))))
-        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        assertTrue(runCatching { permit() }.isFailure)
         store.changeAccess(id,mapOf("modelAccess" to mapOf("CLAUDE" to listOf("pro"))))
-        assertEquals("hidden-example",binding.authorize(store).getString("apiKey"))
+        permit()
         store.save(data + mapOf("id" to id, "apiKey" to "key-rotated"))
-        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        assertTrue(runCatching { permit() }.isFailure)
         store.remove(id)
-        assertTrue(runCatching { binding.authorize(store) }.isFailure)
+        assertTrue(runCatching { permit() }.isFailure)
     }
 
     @Test fun channelInputsCannotAddSecretAsModelOrInventAnAgent(){

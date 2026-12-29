@@ -1,0 +1,67 @@
+# 账号、模型和 Agent
+
+## 先确认模型能回答
+
+1. 在手机的「账号与模型」里登录 DeepSeek，或点「填写 API Key」添加一个渠道。同一密钥可选多个模型。获取目录失败时核对供应商和地址，支持手填的渠道也可以直接输入模型 ID。
+2. 在「按渠道」打开该行的「⋯ → 测试模型」，选好模型后点「发送测试」。测试只发送一条固定短句，可能消耗额度。测试期间可以取消，已经送到服务端的请求仍可能计费。收到非空模型文字才算成功，单独的 HTTP 200、网页、仅思考内容和未完成的流均不能通过。
+3. 从「按 Agent」选用具体渠道和模型。密钥可以在安装 Agent 之前测试。登录账号的测试沿用已分配且仍获准使用的助手和模型，需要先完成分配。暂停渠道、移除助手权限和停用某个模型是三个独立操作。
+4. 例如只安装 Codex，选用 DeepSeek 账号或已开通模型的 DeepSeek API Key。官方 Codex CLI 负责执行任务，推理由用户选中的渠道提供。无需额外登录 ChatGPT 或安装 DSH。测试只检查所选模型能否回答，工具、图片、推理档位和特定 CLI 的请求还要分别验证。
+
+Claude Code 与 Gemini CLI 保留安装和运行能力。手机上的豆芽不提供这两个产品的个人订阅登录，也不从 CLI 原有登录自动取用额度。给它们选择可用的密钥或其他明确授权的模型渠道。关闭或删除渠道不会触发换账号重发。
+
+Claude 使用[官方 CLI 的隔离启动参数](https://code.claude.com/docs/en/cli-reference)，只把本轮允许的豆芽 MCP 工具显式传入。实测 2.1.358 在此模式提供 Bash、Edit 和 Read，浏览器工具可直接调用。不会自动加载个人命令、钩子或技能。Gemini 使用[API Key 认证](https://geminicli.com/docs/get-started/authentication/)，项目配置要求切换认证方式时，本次调用停止。请检查项目设置或选择其他项目。信任目录不代表授权项目代选账号。
+
+连接电脑时，手机不会把本机密钥发给电脑。[豆芽电脑端](DESKTOP-HOST.md)的 Claude Code 只使用该电脑上的专用 API Key，凭据留在电脑。0.1.59 的普通 SSH 会话暂不开放这两个助手。终端中由用户自行运行的命令、外部服务和自定义 CLI 有各自的配置。
+
+## 本机请求经过哪些组件
+
+```text
+手机上的官方 CLI
+  Codex           Responses
+  Claude Code     Messages
+  Gemini CLI      Gemini
+  兼容客户端      Chat Completions
+        |
+        v
+每轮独立的回环桥 ── 工具范围、会话和流式回复
+        |
+        v
+Android 宿主 ─── 复核助手、账号版本、模型、权限、当前任务
+        |
+        +-- API Key / 显式免密
+        |     单次票据 -> Magpie Go 转换器 -> KeyTransport
+        |
+        +-- DeepSeek 登录
+        |     单次票据 -> Messages 校验 -> Go 格式修正 -> 账号服务
+        |
+        +-- ChatGPT 方案
+        |     单次票据 -> Responses 校验 -> 账号服务
+        |
+        +-- 明确选用的 DSH 账号
+              已登记的本机服务 -> DSH 授权的模型
+```
+
+- [ChannelBinding](../app/src/main/kotlin/com/tanuki/chat/ChannelBinding.kt) 固定本次选择。[KeyPort](../app/src/main/kotlin/com/tanuki/chat/KeyPort.kt) 复用同 UID 抽象套接字。票据只可兑换一次，15 秒内必须交付请求。发出前再次检查同一授权，撤销会取消对应的在途请求。
+- [MagpieCodec](../app/src/main/kotlin/com/tanuki/chat/MagpieCodec.kt) 启动随 APK 签名安装的进程。每个请求通过管道传递。进程没有渠道密钥、服务地址或账号发现功能，退出后不保留会话。转换器最多同时处理两个请求，联网等待不占用转换名额。
+- [Go 入口](../runtime/magpie/core.go) 复用 [Magpie v0.1.7125](https://github.com/yetone/magpie/tree/350975bb6f449cb5fd44acb6f8ee1273b15bdcd0) 的供应商预设、可用协议判断、请求解析和构造、工具结构与厂商字段修正。采用 MIT 许可，保留[原文](../app/src/main/assets/licenses/Magpie-MIT.txt)。桌面账号发现、桌面服务、自动换渠道重试和插件均未启用。
+- [内置桥](../app/src/main/assets/cli/model-gateway.cjs) 处理上游回复、流式事件、工具结果和本轮权限。命名空间工具、私有推理块和受限工具先在桥内按原权限整理。账号凭据或密钥不通过这条受管请求路径下发到 CLI。使用个人脚本、SSH、独立电脑服务或 DSH 自己的供应商设置时，各自的账号和运行范围仍然适用。
+- [KeyTransport](../app/src/main/kotlin/com/tanuki/chat/KeyTransport.kt) 只访问用户指定的模型服务，禁用重定向和自动补发。官方 DeepSeek Key 按实际协议访问 Chat、[Responses](https://api-docs.deepseek.com/guides/responses_api/) 或 [Messages](https://api-docs.deepseek.com/guides/anthropic_api/)。DeepSeek 登录仅使用账号授权的 Messages 端点，不能把登录票据当作任意接口的 API Key。服务商返回的权限、模型和额度限制仍然有效。
+
+## 请求失败时
+
+- 模型列表返回 403 表示目录访问被拒绝。推理请求被拒绝和本机渠道已撤权都有独立提示。不要把浏览器已打开之后的模型拒绝当成网页打开失败。
+- 401 时检查选中渠道的授权，402 或 429 时检查余额、配额和频率。404 时检查地址和模型标识，特别是代理前缀及版本段。400 或 422 时核对模型支持的协议、历史和工具格式。请勿粘贴登录凭据、完整网络日志或含令牌的链接。
+- 本机受管密钥请求拒绝切换模型和备用模型列表。服务端自定义网关内部的计费和转发仍由该服务管理。
+
+## 重建与验证
+
+[构建脚本](../runtime/magpie/build.py) 需要 Git、tar、Python 3、Go 和模块下载能力。本轮使用 Go 1.27.5。首次构建下载固定提交并核对源码树和 MIT 原文。离线镜像可用环境变量 `DOUYA_MAGPIE_REPOSITORY` 指向包含该提交的 Git 仓库，并预先准备 Go 模块缓存。构建只读取固定提交的归档内容，不使用镜像工作区。
+
+```sh
+python3 -B runtime/magpie/build.py --host .build/mobile-core
+python3 -B scripts/test-magpie-core.py .build/mobile-core/gateway-test
+node --test scripts/test-model-gateway.mjs
+./gradlew :app:buildMagpieCore
+```
+
+Android 产物为 `lib/arm64-v8a/libdouya-magpie.so`，属于可执行文件。除既有许可外，APK 中的 `assets/licenses/Magpie-dependencies.txt` 收录 Go 和参与构建的模块许可。

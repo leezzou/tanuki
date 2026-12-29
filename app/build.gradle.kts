@@ -15,8 +15,8 @@ android {
         minSdk = 26
         // 侧载版 Direct 通过私有 Ubuntu 的 glibc 启动。
         targetSdk = 28
-        versionCode = configuredCode ?: 63
-        versionName = requestedVersion ?: "0.1.58"
+        versionCode = configuredCode ?: 64
+        versionName = requestedVersion ?: "0.1.59"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -47,7 +47,7 @@ android {
         jniLibs {
             useLegacyPackaging = true
             // 运行时工具是独立可执行文件，保留原始字节。引擎和 Dart AOT 库按常规流程剥离调试符号。
-            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libsupervisor.so", "**/libtawcroot.so", "**/libdouya-runtime.so")
+            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libsupervisor.so", "**/libtawcroot.so", "**/libdouya-runtime.so", "**/libdouya-magpie.so")
             // Vulkan 校验层只供图形调试使用，不随应用分发。
             excludes += "**/libVkLayer_khronos_validation.so"
         }
@@ -101,6 +101,21 @@ val projectFilesRuntime = tasks.register<Exec>("buildProjectFiles") {
 }
 android.sourceSets.getByName("main").jniLibs.srcDir(projectLibraries)
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(projectFilesRuntime) }
+
+// 与应用一同安装的单次协议转换进程，账号、网络和凭据始终由 Android 负责。
+val magpieOutput = layout.buildDirectory.dir("generated/magpie")
+val magpieCore = tasks.register<Exec>("buildMagpieCore") {
+    workingDir(rootProject.projectDir)
+    inputs.dir(rootProject.file("runtime/magpie"))
+    inputs.file(rootProject.file("app/src/main/assets/licenses/Magpie-MIT.txt"))
+    outputs.dir(magpieOutput)
+    commandLine("python3", "-B", "runtime/magpie/build.py", magpieOutput.get().asFile)
+}
+android.sourceSets.getByName("main").apply {
+    jniLibs.srcDir(magpieOutput.map { it.dir("jniLibs") })
+    assets.srcDir(magpieOutput.map { it.dir("assets") })
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(magpieCore) }
 
 val nativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
     workingDir(rootProject.projectDir)

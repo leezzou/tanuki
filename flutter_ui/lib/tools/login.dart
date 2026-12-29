@@ -4,6 +4,13 @@ part of 'tools.dart';
 const cliMaintenanceBusy = 'maintenanceBusy';
 const cliMaintenanceNotice = '请先关闭本机终端和助手会话。如果 DSH 正在运行，请停止服务后重试。';
 
+// 与 Android 的登录许可一致，添加新的 CLI 不会自动获得专用登录入口。
+bool requiresModelChannel(String program) =>
+    program == 'CLAUDE' || program == 'GEMINI';
+
+bool allowsLoginTerminal(String program) =>
+    const {'OPENCODE', 'QWEN', 'GOOSE', 'PI', 'ANTIGRAVITY'}.contains(program);
+
 /// 单次本机登录。与会话终端、聊天和任务记录完全分离，不缓存或重放输出。
 class LoginTerminal extends StatefulWidget {
   const LoginTerminal({super.key, required this.program, required this.label});
@@ -31,6 +38,10 @@ class _LoginTerminalState extends State<LoginTerminal> {
   @override
   void initState() {
     super.initState();
+    if (!allowsLoginTerminal(widget.program)) {
+      _closed = true;
+      return;
+    }
     _active?._release();
     _active = this;
     channel.setMethodCallHandler(_receive);
@@ -40,6 +51,12 @@ class _LoginTerminalState extends State<LoginTerminal> {
         unawaited(_send('resize', {'cols': cols, 'rows': rows}));
     };
     unawaited(_open());
+  }
+
+  @override
+  void didUpdateWidget(LoginTerminal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.program != widget.program) _release();
   }
 
   Future<void> _open() async {
@@ -165,6 +182,12 @@ class _LoginTerminalState extends State<LoginTerminal> {
 
   @override
   Widget build(BuildContext context) {
+    if (!allowsLoginTerminal(widget.program)) {
+      return Scaffold(
+        appBar: AppBar(title: Text(widget.label)),
+        body: const Center(child: Text('请在「账号与模型」选择已授权的模型')),
+      );
+    }
     final writable = running && _opened;
     final height = MediaQuery.sizeOf(context).height;
     final status = _ok == true

@@ -26,6 +26,31 @@ class AccountRoutingTest {
         store.changeAccess(key, mapOf("visible" to listOf("CODEX")))
     }
 
+    @Test fun apiOnlyProgramsRejectPersonalLoginWithoutDroppingAnApprovedSelection() {
+        store.deepSeek(id, models)
+        store.changeAccess(id, mapOf("visible" to listOf("CLAUDE", "GEMINI")))
+        for (program in listOf(AgentProgram.CLAUDE, AgentProgram.GEMINI)) {
+            assertTrue(program.requiresModelChannel)
+            assertFalse(program.allowsLoginTerminal)
+            assertThrows(IllegalStateException::class.java) { store.conversationRoute(program, official()) }
+            assertThrows(IllegalStateException::class.java) { store.directConnection(program, null) }
+            assertThrows(IllegalStateException::class.java) { store.freshSelection(program) }
+            val selected = select()
+            val route = requireNotNull(store.conversationRoute(program, selected).binding)
+            assertEquals("flash", route.model)
+            assertEquals(id, route.id)
+            store.applySelection(program, selected)
+            assertEquals(selected.pick, store.freshSelection(program).pick)
+            // 可以取消默认分配，不能据此使用个人订阅。仍明确授权的原对话可继续使用原选择。
+            store.applySelection(program, official())
+            assertNull(store.binding(program))
+            assertEquals(selected.pick, store.independentSelection(program, selected, "managed|old|flash").pick)
+        }
+        assertTrue(AgentProgram.QWEN.allowsLoginTerminal)
+        assertFalse(AgentProgram.CODEX.requiresModelChannel)
+        assertNull(store.conversationRoute(codex, official()).binding)
+    }
+
     @Test fun duplicateAssignmentsNeverFallBackToVendorLogin() {
         allowCodex(id)
         allowCodex(second)

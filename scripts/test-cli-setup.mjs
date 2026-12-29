@@ -286,7 +286,9 @@ function harness(t,key,command,script,workspace,adapter=bridge) {
   const {home,work,bin} = fixture(t,workspace);
   fs.writeFileSync(join(bin,command),'#!'+process.execPath+'\n'+script,{mode:0o700});
   const child = spawn(process.execPath,['-e',bridgeArgument(adapter),'--',key],{
-    cwd:work,env:{HOME:home,PATH:bin,OPENAI_API_KEY:'synthetic-inherited',OTHER_PRIVATE:'synthetic-parent'}
+    cwd:work,env:{HOME:home,PATH:bin,OPENAI_API_KEY:'synthetic-inherited',OTHER_PRIVATE:'synthetic-parent',
+      CLAUDE_CODE_OAUTH_TOKEN:'synthetic-inherited',ANTHROPIC_AUTH_TOKEN:'synthetic-inherited',
+      GOOGLE_APPLICATION_CREDENTIALS:'synthetic-inherited',GOOGLE_GENAI_USE_VERTEXAI:'true',GOOGLE_GENAI_USE_GCA:'true'}
   });
   t.after(()=>child.kill());
   const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -307,6 +309,45 @@ function harness(t,key,command,script,workspace,adapter=bridge) {
     }
   }
   return {home,work,send,read,turn,child};
+}
+
+// 合成 CLI 不读取用户凭据。即使 Linux 用户目录已有登录，也必须先选择明确的模型渠道。
+for (const key of ['CLAUDE','GEMINI']) {
+  test(key+' 拒绝个人登录与无凭据初始化，合法 API 渠道只使用隔离目录',async t=>{
+    for (const frame of [{},{model:'fixture'},{profileRevision:'x',managed:true},
+      {baseUrl:'https://example.invalid',model:'fixture'},{apiKey:'   ',baseUrl:'https://example.invalid'}]) {
+      const h=harness(t,key,key.toLowerCase(),'process.exit(9)');
+      h.send({type:'init',...frame});
+      assert.equal((await h.read()).type,'error');
+    }
+    const h=harness(t,key,key.toLowerCase(),[
+      "const fs=require('node:fs');",
+      "const env=process.env;",
+      "if(!env.HOME.includes('/douya-cli/profiles/')||env.ANTHROPIC_AUTH_TOKEN||env.CLAUDE_CODE_OAUTH_TOKEN)process.exit(1);",
+      "if(JSON.stringify([env,process.argv]).includes('synthetic-secret')||env.GOOGLE_APPLICATION_CREDENTIALS)process.exit(2);",
+      "const url=new URL(env.ANTHROPIC_BASE_URL||env.GOOGLE_GEMINI_BASE_URL);",
+      "if(url.hostname!=='127.0.0.1'||!url.port||!/^[-a-f0-9]{36}$/.test(env.ANTHROPIC_API_KEY||env.GEMINI_API_KEY))process.exit(4);",
+      "if(env.ANTHROPIC_API_KEY){",
+      " if(!['--bare','--strict-mcp-config','--setting-sources','--disable-slash-commands'].every(k=>process.argv.includes(k)))process.exit(5);",
+      " if(env.CLAUDE_CONFIG_DIR!==env.HOME+'/.claude'||env.CLAUDE_CODE_SIMPLE!=='1'||env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB!==undefined)process.exit(6);",
+      "}else{",
+      " const cfg=JSON.parse(fs.readFileSync(env.GEMINI_CLI_HOME+'/.gemini/settings.json'));",
+      " const a=cfg.security.auth;if(a.selectedType!=='gemini-api-key'||a.selectedType!==a.enforcedType||a.useExternal!==false||!cfg.advanced.ignoreLocalEnv)process.exit(7);",
+      " if(env.GOOGLE_GENAI_USE_VERTEXAI==='true'||env.GOOGLE_GENAI_USE_GCA==='true'||env.GEMINI_CLI_SYSTEM_SETTINGS_PATH)process.exit(8);",
+      "}",
+      "if(fs.existsSync(env.HOME+'/personal-login'))process.exit(3);",
+      "fs.readFileSync(0,'utf8');",
+      key==='CLAUDE'?
+        "console.log(JSON.stringify({type:'result',subtype:'success',result:'ok'}));":
+        "console.log(JSON.stringify({type:'message',role:'assistant',content:'ok'}));console.log(JSON.stringify({type:'result',status:'success'}));"
+    ].join('\n'));
+    fs.writeFileSync(join(h.home,'personal-login'),'unchanged');
+    h.send({type:'init',provider:key==='CLAUDE'?'anthropic':'google',model:'fixture',
+      apiKey:'synthetic-secret',baseUrl:'https://example.invalid'});
+    assert.equal((await h.read()).type,'ready');
+    assert.equal((await h.turn('ping')).at(-1).type,'done');
+    assert.equal(fs.readFileSync(join(h.home,'personal-login'),'utf8'),'unchanged');
+  });
 }
 
 test('工作区实际可读且缺少进程目录时仅识别本机 Claude 的完整错误行', {timeout:15000}, async t=>{
@@ -330,7 +371,7 @@ test('工作区实际可读且缺少进程目录时仅识别本机 Claude 的完
     const key = kind==='other' ? 'GEMINI' : 'CLAUDE';
     const h = harness(t,key,key.toLowerCase(),script,'workspaces',
       simulator+(kind==='remote' ? asset('bridge') : bridge));
-    h.send({type:'init'});
+    h.send({type:'init',apiKey:'synthetic-secret',baseUrl:'https://fixture.invalid'});
     assert.equal((await h.read()).type,'ready');
     const [error] = await h.turn('检查');
     assert.equal(error.type,'error');
@@ -378,7 +419,7 @@ test('\u5df2\u6709 Gemini \u76ee\u5f55\u51b3\u7b56\u548c\u975e\u5de5\u4f5c\u76ee
       fs.mkdirSync(join(home,'.gemini'));
       fs.writeFileSync(join(home,'.gemini','trustedFolders.json'),JSON.stringify({[work]:'DO_NOT_TRUST'}));
     }
-    send({type:'init'});
+    send({type:'init',apiKey:'synthetic-secret',baseUrl:'https://fixture.invalid'});
     assert.equal((await read()).type,'ready');
     assert.deepEqual(await turn('\u6587\u4ef6'),[{type:'error',reason:'workspaceDenied'}]);
     send({type:'prompt',text:'\u6587\u4ef6',trustWorkspace:true});
@@ -420,7 +461,8 @@ for (const [key,command,flags,events] of [
       "console.error('synthetic-private');",
       "for (const item of "+JSON.stringify(events)+")console.log(JSON.stringify(item));"
     ].join('\n'));
-    send({type:'init'});
+    send({type:'init',...(['CLAUDE','GEMINI'].includes(key) ?
+      {apiKey:'synthetic-secret',baseUrl:'https://fixture.invalid'} : {})});
     assert.equal((await read()).type,'ready');
     for (const suffix of ['first','second']) {
       const events = await turn('synthetic-prompt '+suffix);
@@ -543,6 +585,8 @@ test('自定义网关按 CLI 适配版本路径，保留代理前缀与 OpenAI �
       "  if(new URL(gateway.options.baseURL).hostname!=='127.0.0.1'||new URL(gateway.options.baseURL).pathname!==new URL(expected).pathname||gateway.models.selected.id!=="+JSON.stringify(provider==='google'?'models/vendor/model':'vendor/model')+")process.exit(1);",
       "  if(!process.argv.includes('douya/selected')) process.exit(1);",
       "  console.log(JSON.stringify({type:'text',part:{text:'ok'}}));",
+      "}else if(variable==='ANTHROPIC_BASE_URL'||variable==='GOOGLE_GEMINI_BASE_URL'){",
+      " const url=new URL(process.env[variable]);if(url.hostname!=='127.0.0.1'||url.pathname!==new URL(expected).pathname)process.exit(1);",
       "}else if(process.env[variable]!==expected)process.exit(1);",
       "if(variable==='OPENAI_BASE_URL' && (process.env.QWEN_DISABLE_AUTO_TITLE!=='1'||!process.argv.includes('--bare')))process.exit(1);",
       "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));",
@@ -1845,3 +1889,74 @@ test('Claude 经 API Key 导航后流内失败，禁止在本轮再次提交模�
     }
   }
 });
+
+test('Gemini 即使已信任，也只阻断可能改变账号或渠道的项目配置，不动工作区与历史',async t=>{
+  const h=harness(t,'GEMINI','gemini',[
+    "const fs=require('node:fs'),p=require('node:path'),env=process.env;",
+    "const base=p.join(env.GEMINI_CLI_HOME,'.gemini');",
+    "const cfg=JSON.parse(fs.readFileSync(p.join(base,'settings.json')));",
+    "if(cfg.security.auth.enforcedType!=='gemini-api-key'||cfg.security.auth.useExternal!==false||!cfg.advanced.ignoreLocalEnv)process.exit(4);",
+    "for(const part of ['tmp','history']){const link=p.join(base,part);if(p.isAbsolute(fs.readlinkSync(link))||fs.realpathSync(link)!==p.join(env.HOME,'.gemini',part))process.exit(5);}",
+    "const previous=p.join(base,'history','fixture');",
+    "const next=fs.existsSync(previous);if(next&&!process.argv.includes('--resume'))process.exit(6);",
+    "fs.writeFileSync(previous,'ok');",
+    "console.log(JSON.stringify({type:'init',session_id:'only-synthetic'}));",
+    "console.log(JSON.stringify({type:'message',role:'assistant',content:next?'two':'one'}));"
+  ].join('\n'),'workspaces');
+  const settings=join(h.work,'.gemini','settings.json');
+  fs.mkdirSync(join(h.work,'.gemini'));
+  fs.mkdirSync(join(h.home,'.gemini'));
+  const trust=join(h.home,'.gemini','trustedFolders.json');
+  const rule=JSON.stringify({[h.work]:'TRUST_FOLDER'});
+  fs.writeFileSync(trust,rule);
+  fs.writeFileSync(join(h.work,'.env'),'GOOGLE_GENAI_USE_VERTEXAI=true');
+  h.send({type:'init',baseUrl:'http://127.0.0.1:3425/v1beta',noAuth:true,provider:'google',model:'gemini-2.5-flash'});
+  assert.equal((await h.read()).type,'ready');
+  const valid='{\n// 注释中的 security.auth 不生效\n"ui":{"theme":"theme://example"}, "security":{"folderTrust":{"enabled":true}}}';
+  fs.writeFileSync(settings,valid);
+  const reply=async text=>(await h.turn(text)).map(row=>row.text||'').join('');
+  assert.equal(await reply('first'),'one');
+  for (const auth of [{selectedType:'oauth-personal'}, {enforcedType:'vertex-ai'}, {useExternal:true},
+    {selectedType:'${GEMINI_CLI_AUTH_OVERRIDE}'}, {baseUrl:'https://example.invalid'}]) {
+    fs.writeFileSync(settings,JSON.stringify({security:{auth}}));
+    assert.deepEqual(await h.turn('do not send'),[{type:'error',reason:'workspaceAuth'}]);
+  }
+  fs.writeFileSync(settings,valid);
+  fs.writeFileSync(join(h.work,'.gemini','.env'),'GOOGLE_GENAI_USE_GCA=true\n');
+  assert.deepEqual(await h.turn('do not send'),[{type:'error',reason:'workspaceAuth'}]);
+  fs.writeFileSync(join(h.work,'.gemini','.env'),'LOCAL_THEME=light\n');
+  assert.equal(await reply('second'),'two');
+  assert.equal(fs.readFileSync(settings,'utf8'),valid);
+  assert.equal(fs.readFileSync(trust,'utf8'),rule);
+  assert.ok(!fs.readdirSync(h.home,{recursive:true}).some(n=>/gemini-turn-|douya-tools-/.test(n)));
+});
+
+for (const program of ['CLAUDE','GEMINI']) {
+  test(program+' 独立桥显式直连仅让桥注入指定 Key，CLI 只拿到短期回环票据',async t=>{
+    const claude=program==='CLAUDE';
+    const route=claude?'/v1/messages?beta=true':'/v1beta/models/demo:streamGenerateContent?alt=sse';
+    const key=claude?'x-api-key':'x-goog-api-key';
+    let calls=0;
+    const upstream=createServer((req,res)=>{
+      req.resume();
+      assert.ok(req.url==='/proxy'+route && req.headers[key]==='synthetic-secret' && !req.headers.authorization);
+      calls++;
+      res.writeHead(200,{'content-type':'text/event-stream'}).end('data: ok\n\n');
+    });
+    upstream.listen(0,'127.0.0.1');
+    await once(upstream,'listening');
+    t.after(()=>upstream.close());
+    const h=harness(t,program,program.toLowerCase(),[
+      "const e=process.env,url=e.GOOGLE_GEMINI_BASE_URL||e.ANTHROPIC_BASE_URL,key=e.GEMINI_API_KEY||e.ANTHROPIC_API_KEY;",
+      "if(!url.startsWith('http://127.0.0.1:')||JSON.stringify(e).includes('synthetic-secret'))process.exit(7);",
+      "(async()=>{const ask=k=>fetch(url+"+JSON.stringify(route)+",{method:'POST',headers:{'"+key+"':k},body:'{}'});",
+      "if((await ask('wrong')).ok||!(await (await ask(key)).text()).includes('data: ok'))process.exit(8);",
+      "console.log(JSON.stringify("+(claude?"{type:'result',subtype:'success',result:'ok'}":"{type:'message',role:'assistant',content:'ok'}")+"));})();"
+    ].join('\n'),'workspaces',asset('bridge'));
+    h.send({type:'init',baseUrl:'http://127.0.0.1:'+upstream.address().port+'/proxy'+(claude?'/v1':'/v1beta'),
+      apiKey:'synthetic-secret',provider:claude?'anthropic':'google',model:'demo'});
+    assert.equal((await h.read()).type,'ready');
+    assert.equal((await h.turn('request')).at(-1).type,'done');
+    assert.equal(calls,1);
+  });
+}

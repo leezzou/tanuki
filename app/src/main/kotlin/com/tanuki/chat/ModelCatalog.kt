@@ -18,6 +18,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
+// 只展示本机生成的文案，不读取或转发可能含密钥、地址或内部诊断的错误正文。
+internal class ModelCatalogHttpError(status: Int) : IOException(when (status) {
+    401 -> "渠道未通过认证（401），请核对 API Key 和协议。"
+    403 -> "模型目录访问被拒绝（403），请确认渠道权限。"
+    404, 405 -> "服务未提供此模型目录（$status），请核对 API 地址或手动填写模型 ID。"
+    429 -> "模型目录请求受限（429），请稍后重试。"
+    in 300..399 -> "模型目录要求重定向（$status），请填写最终 API 地址。"
+    in 500..599 -> "模型目录服务暂时不可用（$status），请稍后重试。"
+    else -> "获取模型失败（$status），请核对 API 地址和协议。"
+})
+
 /** 每次查询独占游标和预算。只有编辑页主动查询才分配可以取消的编号。 */
 internal class ModelCatalog(
     private val timeoutMs: Long = 25_000,
@@ -145,15 +156,14 @@ internal class ModelCatalog(
             connection.readTimeout = 12000
             connection.useCaches = false
             connection.setRequestProperty("Accept", "application/json")
+            if (provider == "anthropic") connection.setRequestProperty("anthropic-version", "2023-06-01")
             if (key.isNotBlank()) when (provider) {
                 "google" -> connection.setRequestProperty("x-goog-api-key", key)
-                "anthropic" -> {
-                    connection.setRequestProperty("x-api-key", key)
-                    connection.setRequestProperty("anthropic-version", "2023-06-01")
-                }
+                "anthropic" -> connection.setRequestProperty("x-api-key", key)
                 else -> connection.setRequestProperty("Authorization", "Bearer $key")
             }
-            check(connection.responseCode == 200)
+            val status = connection.responseCode
+            if (status != 200) throw ModelCatalogHttpError(status)
             val limit = minOf(remaining, 2 * 1024 * 1024)
             val buffer = ByteArrayOutputStream()
             connection.inputStream.use { stream ->

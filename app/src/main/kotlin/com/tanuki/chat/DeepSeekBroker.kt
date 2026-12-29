@@ -182,7 +182,11 @@ internal class DeepSeekBroker(
                 invalidate(id,token)
                 "账号授权已失效，请重新登录"
             } else {
-                val issue = if (e is PlanApiFailure && e.status == 429) "请求频繁，请稍后刷新" else "模型获取失败，点此刷新"
+                val issue = when ((e as? PlanApiFailure)?.status) {
+                    403 -> "DeepSeek 拒绝访问模型目录（403），请确认账号权限"
+                    429 -> "请求频繁，请稍后刷新"
+                    else -> "模型获取失败，点此刷新"
+                }
                 withContext(agentStorageIo) {
                     val row = profiles.get(id)
                     if (row.optBoolean("signedIn") && !ChannelAccess.available(row)) profiles.deepSeek(id,null,issue)

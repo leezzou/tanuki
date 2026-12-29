@@ -76,6 +76,7 @@ internal object ChannelHost {
         val input = socket.inputStream.buffered()
         val host = input.record()
         if (host.startsWith("plan ")) return PlanPort.serve(socket,host,input)
+        if (host.startsWith("key ")) return KeyPort.serve(socket,host,input)
         require(host.matches(addressPattern))
         val peer=PlanPort.Peer(host,socket)
         socket.soTimeout = 0

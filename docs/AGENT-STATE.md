@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.58 电脑端与跨设备对话](handoffs/20261226-1605-host-service.md)。起点为合并 0.1.57 的 9c9fd819e936eb41ec0fa25858360301fa8b0a89。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 63。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)与[运行基准](RUNTIME-BENCHMARK.md)。
+当前交接为 [0.1.59 模型渠道与 API 网关](handoffs/20261229-1439-magpie-gateway.md)。起点为合并 0.1.58 的 58e06dbccb29c56d41b971ec3277868df5d3407c。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 64。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[模型网关](MODEL-GATEWAY.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-29 | [模型渠道与 API 网关](handoffs/20261229-1439-magpie-gateway.md) | 本机密钥请求走宿主和 Magpie，按模型验证。Claude 和 Gemini 不接入订阅，继续跨设备任务和审批。 |
 | 2026-12-26 | [电脑端与跨设备对话](handoffs/20261226-1605-host-service.md) | 手机直连独立电脑服务，保留任务与审批，按设备授权传输文件。 |
 | 2026-12-26 | [多台设备与会话](handoffs/20261226-1532-multi-host.md) | 独立的本机和 SSH 连接、侧栏会话切换与并发任务。跨网断线后的任务续接另行测试。 |
 | 2026-12-26 | [基础环境和安装进度](handoffs/20261226-1349-installed-base.md) | 后端工作区、组件损坏、独立重装和系统工具进度。继续核对真实设备授权、网络和模型计费。 |
 | 2026-12-26 | [模型选择、终端和设置](handoffs/20261226-1305-model-choice.md) | 账号与助手分配、模型下架和范围、终端解析、运行方式与 MCP。继续验收真实渠道、特权设备和跨网连接。 |
-| 2026-12-26 | [开始对话与运行环境维护](handoffs/20261226-1233-runtime-components.md) | 确认唯一助手和已分配模型、运行方式装载、组件维护及更新恢复。继续核对 Root 真机、真实渠道和跨网连接。 |
 
 ## 全局未验证与暂停项
 

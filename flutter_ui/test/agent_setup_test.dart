@@ -85,29 +85,29 @@ void main() {
     chat.apply({'checkingAgents': true});
     await tester.pump();
     expect(find.text('正在检测'), findsOneWidget);
-    expect(find.byTooltip('安装 Claude Code'), findsNothing);
+    expect(find.byTooltip('安装 Qwen Code'), findsNothing);
     chat.apply({
       'checkingAgents': false,
       'agentSetup': [
-        {'program': 'CLAUDE', 'state': 'INSTALLED'},
+        {'program': 'QWEN', 'state': 'INSTALLED'},
         {'program': 'GOOSE', 'state': 'MISSING'},
       ],
     });
     await tester.pumpAndSettle();
-    expect(find.byTooltip('安装 Claude Code'), findsNothing);
+    expect(find.byTooltip('安装 Qwen Code'), findsNothing);
     expect(find.byTooltip('安装 Goose'), findsOneWidget);
     expect(find.text('已安装'), findsOneWidget);
     expect(find.text('未安装'), findsOneWidget);
-    expect(find.byTooltip('检测 Claude Code'), findsNothing);
+    expect(find.byTooltip('检测 Qwen Code'), findsNothing);
     expect(find.byTooltip('检测 Goose'), findsNothing);
     expect(inspections, 1);
     await tap(tester, find.byTooltip('重新检测全部 Agent'));
     expect(inspections, 2);
-    await tap(tester, find.text('Claude Code'));
+    await tap(tester, find.text('Qwen Code'));
     expect(calls.single.$1, 'agent');
     expect(calls.single.$2, {
       'id': 'one',
-      'program': 'CLAUDE',
+      'program': 'QWEN',
       'scope': 'phone',
       'useDefault': true,
     });
@@ -476,7 +476,7 @@ void main() {
       },
     ]);
     expect(find.text('用 ChatGPT 登录'), findsNothing);
-    expect(find.text('账号与渠道'), findsOneWidget);
+    expect(find.text('账号与模型'), findsOneWidget);
     await tap(tester, find.text('刷新模型'));
     expect(calls.single.$1, 'hubDeepSeekRefresh');
     expect(calls.single.$2['profileId'], 'ds-local');
@@ -602,7 +602,7 @@ void main() {
     expect(find.text('请检查已选渠道的开关和可见范围'), findsOneWidget);
     await tap(tester, find.text('重新检查'));
     expect(calls, isEmpty);
-    await tap(tester, find.text('账号与渠道'));
+    await tap(tester, find.text('账号与模型'));
     expect(calls.single.$1, 'hubProfiles');
   });
 
@@ -840,22 +840,29 @@ void main() {
     expect(calls.where((call) => call.$1 == 'agent'), isEmpty);
   });
 
-  testWidgets('本机已确认作用域时可直接启动无绑定的 Gemini CLI', (tester) async {
-    await open(tester, {
-      'id': '',
-      'agentReady': true,
-      'host': '本机',
-      'agentScope': 'phone',
-    });
-    await tap(tester, find.text('Gemini CLI'));
-    expect(calls.single.$1, 'agent');
-    expect(calls.single.$2, {
-      'id': '',
-      'program': 'GEMINI',
-      'scope': 'phone',
-      'useDefault': true,
-    });
-  });
+  for (final (program, title) in [
+    ('CLAUDE', 'Claude Code'),
+    ('GEMINI', 'Gemini CLI'),
+  ]) {
+    for (final member in [true, false]) {
+      testWidgets('$title 未授权模型时只进入渠道配置，协作成员 $member', (tester) async {
+        parallel = member;
+        launchOptions = {'profiles': []};
+        await open(tester, {
+          'id': '',
+          'agentReady': true,
+          'host': '本机',
+          'agentScope': 'phone',
+          'agentSetup': [
+            {'program': program, 'state': 'INSTALLED'},
+          ],
+        });
+        await tap(tester, find.text(title));
+        expect(calls.map((item) => item.$1), ['hubProfiles']);
+        expect(calls.any((item) => item.$2.containsKey('useDefault')), isFalse);
+      });
+    }
+  }
 
   testWidgets('脚本自设地址只展示给自定义 CLI，不影响 Codex 个人登录', (tester) async {
     launchOptions = {

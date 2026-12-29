@@ -1,5 +1,42 @@
 # 测试现状
 
+## 2026-12-29 · 豆芽 0.1.59 · 账号和模型网关
+
+### 范围和基线
+
+从 58e06dbccb29c56d41b971ec3277868df5d3407c 开始，已核对 [0.1.58](https://github.com/leezzou/tanuki/releases/tag/v0.1.58) 对应 PR #149，五个托管任务成功，八份附件校验通过。复用 Pixel_7_API_34_arm64 的专用无 DSH 测试盘，Android 14 ARM64，emulator-5582。调试应用 com.tanuki.modern.rewrite.workspacecheck 运行仪器，开发签名预发布应用 com.tanuki.modern.workspacecheck 单独核对覆盖安装。保留安装和项目，不读取个人凭据。具体使用步骤和请求授权边界见[账号、模型和 Agent](MODEL-GATEWAY.md)。
+
+### 首轮设备检查
+
+- 调试 APK 的 SHA-256 为 `e462249fcc839c5b37955ed6c44e4c961ec5de839d571286f64a4e85248f6042`。覆盖旧调试版前后检查运行目录、工作区标识和官方 CLI 链接，合成渠道两个模型仍在。页面实际选择「登录 / API Key → 按渠道 → ⋯ → 测试模型」。在本机受控服务上分别让第一项由流式文字成功结束、第二项收到 403，核对发出的模型及授权错误提示。无自动换路或补发。
+- [MagpieGatewayDeviceTest](../app/src/androidTest/kotlin/com/tanuki/chat/MagpieGatewayDeviceTest.kt) 从 Android 应用进程通过单次票据调用 APK 里的 Go，检查两款助手、第二个模型、模拟密钥、撤权和重复使用。与 ModelCatalogDeviceTest 合计 4 项通过。
+- 实际使用的 CLI 为 Codex 0.180.0、Claude Code 2.1.358、Gemini CLI 0.74.1。分别用原协议和手机转换的 Chat 协议连接获准的本机 Magpie 服务，真实模型 deepseek/deepseek-flash 的 6 次短句回复通过。不安装 DSH、不登录这三个 CLI 的个人订阅。另以 Codex 完成测试项目的 sum.js 修复，真实模型三次返回，两个工具的结果回传和应用更改均验证。该回环只向模型开放两项工具和测试文件内容。详见[运行基准](RUNTIME-BENCHMARK.md)。
+- [IndependentAccountDeviceTest](../app/src/androidTest/kotlin/com/tanuki/chat/IndependentAccountDeviceTest.kt) 验证无 DSH 的基础环境和启动、DeepSeek 匿名授权初始化及取消。独立账号的工具回传使用合成账号服务，Codex 调用 list_agent_models 后再发一轮，Claude Code 调用 ToolSearch。初次将仅覆盖旧工具的脚本用到新版 Claude 时找不到工具，更新夹具后必须从 CLI 实际声明选取并核对真实回执。没有向测试服务以外的端点发送账号信息。
+- 在 Claude 已经打开合成页面后，分别验证搜索成功、拒绝、断流、401、402、403、422、503、本机票据无效和发放前撤权。检查实际浏览器回执和每条错误来源。不能由此判断用户当时的 403 是哪一个服务拒绝。
+- 另在关闭测试机外网时完成 6 项。Codex 与 Claude 共享渠道且各自固定模型、运行中切换、重开会话、共享登录失效，以及两个 CLI 的项目修改测试。修改测试分别包含应用、冲突、放弃三个结局。测试后恢复原有移动数据、Wi-Fi 和飞行模式设置。在线尝试被测试前置检查拒绝，未算作通过。
+- 首轮签名候选在模拟器覆盖 0.1.58 后，包名、签名、首次安装时间和应用标识不变。Model-Lab 的两模型、两助手范围保留，实看 CLI 专用登录列表没有 Gemini 或 Claude。首次启动时同时运行编译任务，系统返回冷启动 3680 毫秒，仅单次记录。
+
+### 发现的问题与回归
+
+- 修正了 Google 代理地址重复追加版本，以及受管 Messages 动态工具声明缺少固定功能头。两条 [KeyTransportTest](../app/src/test/kotlin/com/tanuki/chat/KeyTransportTest.kt) 在旧代码分别复现路径错误和缺失标记，修复后均通过。只有符合结构的工具变更块触发标记，文字和工具参数不会添加 HTTP 头。
+- 先以七个合成截断用例复现不完整的直通和转换回复。现在即便 HTTP 状态为 200，关键结束事件缺失时也不提交待确认工具，不允许同一轮重新取票。完整请求的工具回传不受影响。
+- 旧浏览器回环夹具要求从授权返回值取到密钥，无法通过新的单次票据路径。改为检查票据不含密钥和地址，并保留回环服务对实际 HTTP 认证的校验。仅清理这次新建的隔离浏览器资料，另起测试进程核实已经释放。
+- 先用缺失渠道与本机 Gemini 认证冲突回归复现，确认认证冲突后不能再向这次连接提交目录信任。目录信任、项目设置与个人登录分别处理。
+- macOS 独立电脑端用合成服务、本机回环、隔离 HOME 和官方 Claude Code 2.1.358 执行首次对话、关闭后续接、取消、无专用密钥拒绝、错误回复与不跟随跳转。桌面 Node 默认 99 项，显式打开官方 Claude 用例后 100 项通过，后者包含前者。重新检查时最初临时测试目录缺少 Claude，放回隔离的官方可执行文件后按原断言验证。
+- 回归覆盖的本机网关、CLI、工具和账号 Node 用例共 230 项，Python PTY 19 项。Go 使用 [test-magpie-core.py](../scripts/test-magpie-core.py) 校验 4 种协议组合、预设与拒绝输入。Flutter 93 个文件格式通过，静态分析无问题，811 项测试通过。RPC 契约与 166 行功能清单检查通过。
+- 发布脚本测试分别为合并队列 47 项、应用打包 34 项、源码 14 项和发布检查 23 项。初次把脚本测试临时目录放在工作树内，第二次用了 macOS 临时目录别名，均触发路径保护相关断言。使用仓库外的规范化临时路径复测通过。未启动发布队列服务。
+
+### 隔离授权后的复测
+
+- 调试 APK 的 SHA-256 为 `f605b7b4f65e94d4a3e52900a692a4542646acefe0a54abc23fca18051656d5f`。PRoot 下用全新空目录复现官方 Claude Code 2.1.358 的启动失败。桥强制启用额外子进程隔离时，CLI 在模型请求前因缺少 bubblewrap 退出。移除桥的额外启用要求，保留调用方的强制策略、独立配置、环境变量白名单、--bare 和临时票据。Node 合成回归先复现再通过。保持该版本个人订阅不可用。
+- 模拟器上再次验证实际 Claude、Gemini、Codex 经 Chat 转换访问授权的真实 DeepSeek 测试模型，三项通过。另用 [BrowserLoopbackDeviceTest](../app/src/androidTest/kotlin/com/tanuki/chat/BrowserLoopbackDeviceTest.kt) 仅开放回环网页导航和快照。三次推理、两次工具调用得到页面临时标记。14.302 秒验证完成，27.389 秒释放，另两个仪器进程分别清理并检查测试资料不存在。未涉及真实用户网页。
+- 官方隔离启动模式只声明 Bash、Edit、Read 和显式提供的 MCP 工具。旧的 ToolSearch 和任务列表夹具在该模式失败。保留独立的发现断言，新增直接工具调用路径，检查实际声明、调用 ID、回执、快照内容和推理次数。不能把直接调用当作 ToolSearch 测试通过。
+- 更新仪器夹具后重新运行，调试 APK 校验值不变。直接浏览器回合 3 次请求与 3 次授权均匹配，网页只导航一次，后续快照回执含预期标记。Read 仅访问新建的合成项目文件并检查随机内容，完成后删除。Codex 的工具回合仍核对原会话继续对话。断开测试机外网后，本版再次完成前述 6 项渠道和项目回归，恢复原网络设置。
+- 构建任务 assembleModernDebug、assembleModernDebugAndroidTest、testModernDebugUnitTest（单独强制重跑）、lintModernDebug 和 assembleModernRelease 通过。JVM 2704 项，零跳过，lint 无错误、129 条警告和 2 条提示。电脑端在受限回环另跑 100 项全部通过。原生应用和仪器的不同包名分别核对。
+- 最终仪器更新后重跑 12 项 Claude 工具与回执测试，按导航后直接读快照、读合成文件、本机拒绝、授权前撤权、401、402、403、422、503、超时映射 504、断流和拒绝逐项核对，没有跳过。错误用例均使用合成服务。
+- 最终开发签名 APK 共 53,818,511 字节，SHA-256 `ce0726b01aeaecf759c29b0df32a21bda2b7fdd3676d853534cb56d89216f133`。首次候选从 0.1.58 升级后，在同一模拟器上用最终签名包再次覆盖，安装标识和首次安装时间不变，模型和可见范围仍在，展开的专用登录中无 Claude 或 Gemini。详情见[覆盖安装记录](APP-UPDATES.md)。
+- 未验收真实用户授权、用户原来的 403、物理设备 Root、弱网及全部 Android 仪器用例。此次使用的模型来自用户指定的本机测试服务。桌面 CLI 测试使用隔离的空白配置和合成服务。未读取或导入个人订阅。
+
 ## 2026-12-26 · 豆芽 0.1.58 · 电脑端与跨设备对话
 
 ### 环境与版本

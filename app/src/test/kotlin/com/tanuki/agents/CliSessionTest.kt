@@ -457,6 +457,35 @@ class CliSessionTest {
         }
     }
 
+    @Test fun missingChannelAndGeminiProjectConflictNeverOfferSubscriptionOrTrust() = runBlocking {
+        withTimeout(5000) {
+            for (program in listOf(AgentProgram.GEMINI, AgentProgram.CLAUDE)) {
+                val h = Harness(false, program)
+                val result = async(Dispatchers.IO) { runCatching { h.cli.run() }.exceptionOrNull() }
+                try {
+                    h.client.receive()
+                    h.send("""{"type":"error","reason":"channelRequired","message":"private"}""")
+                    val message = result.await()?.message.orEmpty()
+                    assertTrue("账号与模型" in message && "private" !in message)
+                } finally { h.cli.close(); result.cancelAndJoin() }
+            }
+            val h = Harness(false, AgentProgram.GEMINI)
+            val reader = launch(Dispatchers.IO) { runCatching { h.cli.run() } }
+            try {
+                h.client.receive()
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                h.cli.prompt("本轮")
+                h.client.receive()
+                h.send("""{"type":"error","reason":"workspaceAuth","message":"private"}""")
+                val event = h.events.receive()
+                assertTrue(".gemini" in event["message"].toString() && "private" !in event.toString())
+                assertNotEquals("workspaceTrust", event["reason"])
+                assertTrue(runCatching { h.cli.prompt("本轮", true) }.isFailure)
+            } finally { h.cli.close(); reader.cancelAndJoin() }
+        }
+    }
+
     @Test fun onlyPhoneGeminiMayRequestTemporaryTrust() = runBlocking {
         withTimeout(5000) {
             for ((remote, program) in listOf(false to AgentProgram.GEMINI,

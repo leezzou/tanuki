@@ -417,17 +417,17 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         require(!persist || name.length in 1..48 && name.none { it.isISOControl() })
         require(!persist && model.isEmpty() || validModel(model))
         val base = value("baseUrl").takeIf { it.isNotEmpty() }?.let(::checkedServiceUrl)
-        val url = if (provider == "magpie") {
-            val root = requireNotNull(base).removeSuffix("/v1")
-            checkedServiceUrl("$root/v1")
-        } else base
+        require(provider != "magpie" || base != null)
+        // 已保存的凭据固定在原地址。只有重新输入密钥时才允许按新规则整理旧端点。
+        val original = old != null && old.optString("baseUrl") == base.orEmpty() && old.getString("provider") == provider
+        val url = if (base == null || original && value("apiKey").isEmpty()) base else ModelChannel.enteredBase(provider, base)
         val noAuth = values["noAuth"] == true
         if (url != null && !managed) {
             if (provider !in setOf("openai", "anthropic", "magpie")) require("GOOSE" !in agents)
         }
         var key = value("apiKey")
         if (!noAuth && key.isEmpty() && values["clearKey"] != true && old?.has("apiKey") == true) {
-            require(old.optString("baseUrl") == url.orEmpty() && old.getString("provider") == provider)
+            require(original && old.optString("baseUrl") == url.orEmpty())
             key = old.getString("apiKey")
         }
         require(!noAuth || (url != null && key.isEmpty()))
@@ -527,7 +527,10 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
 
     // 对话内的选模不能借用或改写默认项。旧版无密钥的 CLI 专属模型仍沿用对应配置。
     private fun pinned(program: AgentProgram, selection: CliSelection): JSONObject? {
-        val pick = selection.pick ?: return null
+        val pick = selection.pick ?: run {
+            check(!program.requiresModelChannel)
+            return null
+        }
         val profile = get(pick.id)
         if (profile.getString("revision") != pick.revision && profile.has("dshHome") &&
             !profile.optBoolean("unverifiedDsh")) throw LegacyDshChanged()
@@ -607,9 +610,15 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     }
 
     // 仅为新对话固定用户当前指定的渠道，旧对话和分支继续使用原有选择。
-    fun freshSelection(program: AgentProgram): CliSelection {
-        // 无密钥的自定义 CLI 也可有明确的模型和地址。只看网关绑定会把它误认为未配置。
-        val row = assigned(program) ?: return CliSelection.personal()
+    fun freshSelection(program: AgentProgram): CliSelection = freshSelection(program, null)
+
+    private fun freshSelection(program: AgentProgram, previous: CliSelection?): CliSelection {
+        // 取消默认分配后只允许沿用本次已核验的原选择。无渠道时不读取个人 CLI 登录。
+        val row = assigned(program) ?: run {
+            if (previous?.pick != null) return previous
+            check(!program.requiresModelChannel)
+            return CliSelection.personal()
+        }
         val model = if (dshAccount(row)) checkNotNull(boundDshModel(row, program.name))
             else ChannelAccess.selected(row, program.name)
         val choice = AgentModelChoice(row.getString("id"), row.getString("revision"), model)
@@ -623,8 +632,8 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     fun independentSelection(program: AgentProgram, previous: CliSelection?, route: String): CliSelection {
         check(resolvedCliRoute(route))
         if (previous?.pick != null) conversationRoute(program, previous).binding?.requireAvailable(this)
-        val current = freshSelection(program)
-        if (previous != null) return if (current.pick == null) previous else current
+        val current = freshSelection(program, previous)
+        if (previous != null) return current
         if (route == "default" || route.startsWith("default|")) return current
         val pick = checkNotNull(current.pick)
         check(route == "managed|${pick.revision}|${pick.model}" || route == pick.revision)
@@ -657,6 +666,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
 
     // 原先直接给脚本的无密钥地址仍须遵守渠道开关。这里固定所选地址的身份，只用于撤权和发送前检查。
     fun directConnection(program: AgentProgram, fixed: CliSelection?): Triple<String,JSONObject,ChannelBinding?> {
+        check(!program.requiresModelChannel)
         val row = if (fixed != null) pinned(program,fixed) else assigned(program)
         check(row == null || !row.optBoolean("account") && !row.optBoolean("noAuth") &&
             !row.has("apiKey") && !row.has("models"))

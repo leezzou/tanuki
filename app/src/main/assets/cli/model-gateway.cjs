@@ -389,13 +389,17 @@ const managedGateway = (() => {
   }
 
   // 账号调用只发给本机抽象套接字。参数里没有可替换的 HTTP 上游、凭据或额外请求头。
-  async function planStream(route,body,signal,onStart) {
+  async function planStream(route,body,signal,onStart,wire) {
     const {createConnection}=require('node:net');
     const {PassThrough}=require('node:stream');
     const uuid=/^[a-f0-9-]{36}$/;
     ensure(/^douya-host-[a-f0-9-]{36}$/.test(route.address));
     let request,origin=false;
-    if ((route.provider==='plan' || route.provider==='deepseek-login') && uuid.test(route.ticket)) {
+    if (wire) {
+      ensure(route.core===1 && uuid.test(route.ticket) && !route.apiKey && !route.baseUrl &&
+        ['chat','responses','messages','gemini'].includes(wire.from) && typeof wire.stream==='boolean');
+      request=['key',route.ticket,wire.from,String(wire.stream)].join(' ');
+    } else if ((route.provider==='plan' || route.provider==='deepseek-login') && uuid.test(route.ticket)) {
       origin=route.statusOrigin===true;
       request=(origin?'plan cli2 ':'plan cli ')+route.ticket;
     } else {
@@ -407,16 +411,16 @@ const managedGateway = (() => {
     }
     const payload=Buffer.from(JSON.stringify(body));
     ensure(!signal?.aborted);
-    if(payload.length>8*1024*1024) throw tooLarge;
+    if(payload.length>(wire?limit:8*1024*1024)) throw tooLarge;
     // 对齐宿主对单条消息和嵌套工具回执的上限。不能先提交草稿再把本机超限当作服务端失败。
     if(route.provider==='deepseek-login') for (const message of array(body.messages)) {
       const content=array(message?.content);
       if(content.length>4096 || content.some(b=>b?.type==='tool_result' && array(b.content).length>4096))throw tooLarge;
     }
-    onStart?.();
+    if(!wire) onStart?.();
     return new Promise((resolve,reject)=>{
       const socket=createConnection({path:'\0'+route.address,signal});
-      let result,header='';
+      let result,header='',submitted=false;
       const fail=()=>{
         if (result) result.destroy(Error('channel'));
         else reject(Error('channel'));
@@ -430,22 +434,31 @@ const managedGateway = (() => {
         socket.write(payload);
       });
       function read(bytes) {
+        // Go 校验、授权复核都完成后，宿主才发出提交标记。可能与状态行分包到达。
+        if(wire && !submitted && !header && bytes[0]===43) {
+          submitted=true;
+          onStart?.();
+          bytes=bytes.subarray(1);
+        }
         const index=bytes.indexOf(10);
         if (index<0) {
           header+=bytes.toString('latin1');
-          if (header.length>(origin?4:3)) fail();
+          if (header.length>(wire?32:origin?4:3)) fail();
           return;
         }
         header+=bytes.subarray(0,index).toString('latin1');
+        const remote=wire && submitted && /^([1-5][0-9]{2}) (chat|responses|messages|gemini) (json|sse)$/.exec(header);
+        const local=wire && /^(403|422|502|504)L$/.test(header);
         const remoteRefusal=origin && header==='403R';
-        const localFormat=origin && route.provider==='deepseek-login' && header==='422L';
-        if (!remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header)) return fail();
+        const localFormat=(wire || origin && route.provider==='deepseek-login') && header==='422L';
+        if (wire ? !remote && !local : !remoteRefusal && !localFormat && !/^[1-5][0-9]{2}$/.test(header)) return fail();
         socket.off('data',read);
         result=new PassThrough();
-        result.statusCode=remoteRefusal?403:localFormat?422:Number(header);
+        result.statusCode=Number(header.slice(0,3));
         result.localFormat=localFormat;
-        result.localRejection=origin && header==='403';
-        result.headers={'content-type':'text/event-stream'};
+        result.localRejection=origin && header==='403' || local && header==='403L';
+        result.source=remote?.[2];
+        result.headers={'content-type':remote?.[3]==='json'?'application/json':'text/event-stream'};
         result.once('close',()=>socket.destroy());
         result.on('error',()=>{});
         if (index+1<bytes.length) result.write(bytes.subarray(index+1));
@@ -570,7 +583,7 @@ const managedGateway = (() => {
 
   // Codex 的原生 Responses 保留命名空间、自定义工具与推理项。先转发正文，完整终帧确认后
   // 才放行可执行的工具块。仅握手成功或一条 output_item.done 都不能代表本轮完成。
-  async function relayPlan(response,res,signal,body,partial) {
+  async function relayResponses(response,res,signal,body,partial) {
     const held=[],slots=new Map(),owners=new Map();
     let terminal,refused=false;
     const action=item=>item?.type==='function_call'||item?.type==='custom_tool_call';
@@ -694,6 +707,7 @@ const managedGateway = (() => {
   }
   function supportsEffort(route) {
     if(route.provider==='deepseek-login')return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(route.reasoningRevision);
+    if(route.core===1)return route.provider==='deepseek' && route.mode==='deepseek' && route.noAuth===false;
     return route.provider==='deepseek' && !route.noAuth && route.apiKey &&
       /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/.test(route.baseUrl);
   }
@@ -1067,7 +1081,49 @@ const managedGateway = (() => {
     if(raw)yield {raw};
   }
 
-  async function relayMessages(response,res,signal,sse) {
+  // 原生 Chat / Gemini 不能重新编码，会丢失供应商的工具签名等扩展字段。
+  // 仅正文即时发出，含动作或完成原因的帧必须等到整段 SSE 检查通过再交付。
+  async function relayKeyEvents(response,res,signal,protocol) {
+    response.setEncoding('utf8');
+    const headers={'content-type':'text/event-stream','cache-control':'no-store','x-should-retry':'false'};
+    let held='',tool=false,finished=false,ended=false;
+    for await(const {raw,event,data} of messageFrames(response)) {
+      ensure(!signal.aborted && event!=='error');
+      if (data?.trim()==='[DONE]') {
+        ensure(finished && !ended);
+        ended=true;
+      } else if (data) {
+        const p=JSON.parse(data);
+        streamError(p);
+        const choices=protocol==='chat'?p.choices:p.candidates;
+        const choice=choices?.[0];
+        ensure(!ended && array(choices).length<=1 && (!choice || !finished && (choice.index??0)===0));
+        if (choice && protocol==='chat') {
+          const delta=choice.delta??choice.message;
+          if (array(delta?.tool_calls).length || delta?.function_call) tool=true;
+          if (delta?.refusal || choice.finish_reason==='content_filter') incomplete('refusal');
+          if (choice.finish_reason==='length') incomplete('max_tokens');
+          if (choice.finish_reason) {
+            ensure(tool?['tool_calls','function_call'].includes(choice.finish_reason):choice.finish_reason==='stop');
+            finished=true;
+          }
+        } else if (protocol==='gemini') {
+          if (array(choice?.content?.parts).some(p=>p.functionCall || p.function_call)) tool=true;
+          if (p.promptFeedback?.blockReason || array(choice?.safetyRatings).some(r=>r.blocked)) incomplete('refusal');
+          if (choice?.finishReason==='MAX_TOKENS') incomplete('max_tokens');
+          if (choice?.finishReason) {ensure(choice.finishReason==='STOP');finished=true;}
+        }
+      }
+      if (tool || finished) {held+=raw;continue;}
+      if (!res.headersSent) res.writeHead(200,headers);
+      if (!res.write(raw)) await once(res,'drain',{signal});
+    }
+    ensure(finished);
+    if (!res.headersSent) res.writeHead(200,headers);
+    res.end(held);
+  }
+
+  async function relayMessagesOrJson(response,res,signal,sse,protocol) {
     response.setEncoding('utf8');
     const headers={'content-type':sse?'text/event-stream':'application/json',
       'cache-control':'no-store','x-should-retry':'false'};
@@ -1078,7 +1134,12 @@ const managedGateway = (() => {
         ensure(total<=32*1024*1024);
         raw+=chunk;
       }
-      streamError(JSON.parse(raw));
+      const packet=JSON.parse(raw);
+      streamError(packet);
+      if (protocol==='responses') {
+        if (packet.incomplete_details?.reason==='max_output_tokens') incomplete('max_tokens');
+        ensure(!packet.incomplete_details && (packet.status==null || packet.status==='completed'));
+      }
       res.writeHead(200,headers).end(raw);
       return;
     }
@@ -1383,6 +1444,14 @@ const managedGateway = (() => {
 
   function sourceFor(route,protocol) {
     const name=route.provider;
+    if (route.core===1) {
+      // 这里只预判哪些内容要在客户端先保护。实际转换和路由由宿主的 Magpie 判定。
+      if (route.mode==='magpie') return protocol;
+      if (route.mode==='deepseek') return protocol==='gemini'?'chat':protocol;
+      if (route.mode==='openai') return protocol==='responses'?'responses':'chat';
+      ensure(['chat','responses','messages','gemini'].includes(route.mode));
+      return route.mode;
+    }
     if (name==='dsh') return 'dsh';
     if (name==='plan') return 'responses';
     if (name==='deepseek-login') return 'messages';
@@ -1463,7 +1532,7 @@ const managedGateway = (() => {
 
   async function handle({req,res,model,token,authorize,live,onDenied,antigravity,conversation,
     reasoningEffort,onReasoningUnavailable,onModelStart,onModelStatus,onModelIncomplete,claudeTools}) {
-    let stage = 'input', checkedStream=false, streamingMessages=false, directPlan=false, partial='';
+    let stage = 'input', checkedStream=false, streamingMessages=false, directResponses=false, keyEvents=false, partial='';
     const controller=new AbortController();
     let guardRetry=false,chatMessages=false;
     res.once('close',()=>{
@@ -1489,6 +1558,8 @@ const managedGateway = (() => {
       }
       if (protocol!=='gemini') ensure(body.model===model);
       const stream=protocol==='gemini'?req.url.includes(':streamGenerateContent'):body.stream===true;
+      // 读取请求体期间，上一条流可能已中断。取票前再次核对，禁止同轮回退重发。
+      ensure(live() && !controller.signal.aborted);
       const route=await authorize();
       if (!route) {onDenied();throw Error('denied');}
       ensure(live() && !controller.signal.aborted);
@@ -1496,10 +1567,11 @@ const managedGateway = (() => {
       if(reasoningEffort!==undefined && (protocol!=='responses' || !acceptsEffort(model,reasoningEffort) ||
           !supportsEffort(route) || body.reasoning?.effort!==reasoningEffort || body.thinking!==undefined))
         throw unsupported;
-      const source=sourceFor(route,protocol);
+      const key=route.core===1;
+      let source=sourceFor(route,protocol);
       const hosted=route.provider==='plan' || route.provider==='deepseek-login';
       // DeepSeek 的账号调用由宿主发出。先归一化各个 CLI 的工具和历史记录，不转发厂商私有字段。
-      const pass=!scoped && source===protocol && (!hosted || stream && route.provider==='plan');
+      let pass=!scoped && source===protocol && (!hosted || stream && route.provider==='plan');
       const login=route.provider==='deepseek-login';
       let normalized,session;
       const server=req.socket?.server;
@@ -1540,7 +1612,7 @@ const managedGateway = (() => {
         value.thinking={type:'enabled'};
         value.output_config={effort:effortMap[effort]};
       }
-      if (route.provider==='deepseek') {
+      if (route.provider==='deepseek' && source==='chat') {
         const missing=value.tools?.length && (value.messages.some(m=>
           m.role==='assistant' && typeof m.reasoning_content!=='string') || !pass && !paired(normalized.messages));
         // 明确请求思考时不降级、不重试。未指定时保持现有兼容行为，只使用同一渠道。
@@ -1558,10 +1630,28 @@ const managedGateway = (() => {
       const start=()=>{
         if(session?.next)turnCatalogs.set(server,session.next);
         chatMessages=source==='chat' && protocol==='messages';
-        guardRetry=hosted || chatMessages || pass && protocol==='messages';
+        guardRetry=key || hosted || chatMessages || pass && protocol==='messages';
         onModelStart?.();
       };
-      if (hosted) {
+      if (key) {
+        // 受限工具、私有推理签名及命名空间必须先按本轮授权还原，不允许扩大可调用集合。
+        const protectedTurn=scoped || route.provider==='deepseek' && source==='chat' ||
+          normalized?.messages.some(m=>m[replay]) ||
+          protocol==='responses' && array(body.tools).some(t=>t.type!=='function') ||
+          protocol==='messages' && (mentionsAddition(body) || array(body.tools).length!==normalized?.tools.length) ||
+          source==='gemini' && normalized?.messages.some(m=>m.role==='tool');
+        const raw=!pass && !protectedTurn;
+        response=await planStream(route,raw?body:value,controller.signal,start,
+          {from:raw?protocol:source,stream:raw || pass?stream:true});
+        // 收到成功状态后即使实际协议与预判不同，后续解析失败也不能被当作可重试网络异常。
+        if (response.statusCode===200) checkedStream=true;
+        if (response.statusCode===200 && response.source!==source) {
+          source=response.source;
+          if(pass) normalized=requestOf(protocol,body,model,claudeTools,session);
+          pass=false;
+          chatMessages=source==='chat' && protocol==='messages';
+        }
+      } else if (hosted) {
         response=await planStream(route,value,controller.signal,start);
       } else {
         const target=destination(route,source,model,!pass || stream);
@@ -1574,8 +1664,8 @@ const managedGateway = (() => {
         response.destroy();
         if ([400,401,402,403,404,408,409,413,422,429,500,502,503,504].includes(response.statusCode)) {
           // 不把手机上过期的凭据描述成服务端拒绝。接入其他 API 的普通 HTTP 响应没有这项标记。
-          if(hosted && response.localRejection===true)onModelIncomplete?.('localChannel');
-          if(login && response.localFormat===true)onModelIncomplete?.('localFormat');
+          if((hosted || key) && response.localRejection===true)onModelIncomplete?.('localChannel');
+          if((login || key) && response.localFormat===true)onModelIncomplete?.('localFormat');
           onModelStatus?.(response.statusCode);
           res.writeHead(response.statusCode,{'content-type':'application/json','x-should-retry':'false'});
           res.end('{"error":{"message":"Channel unavailable"}}');
@@ -1584,22 +1674,27 @@ const managedGateway = (() => {
         throw Error('upstream');
       }
       onModelStatus?.(200);
-      if (pass && route.provider==='plan') {
-        checkedStream=directPlan=true;
-        await relayPlan(response,res,controller.signal,body,text=>{
+      // 已发 200 后宿主断流也会表现为正常 EOF。原生 Responses 必须等到完整终帧再交付工具。
+      const sse=String(response.headers['content-type']??'').toLowerCase().includes('text/event-stream');
+      if (pass && protocol==='responses' && (sse || route.provider==='plan')) {
+        checkedStream=directResponses=true;
+        await relayResponses(response,res,controller.signal,body,text=>{
           if(partial.length<1024*1024)partial+=text.slice(0,1024*1024-partial.length);
         });
-      } else if (pass && protocol==='messages') {
+      } else if (pass && key && sse && protocol!=='messages') {
+        checkedStream=keyEvents=true;
+        await relayKeyEvents(response,res,controller.signal,protocol);
+      } else if (pass && (protocol==='messages' || key)) {
         checkedStream=true;
-        streamingMessages=String(response.headers['content-type']??'').toLowerCase().includes('text/event-stream');
-        await relayMessages(response,res,controller.signal,streamingMessages);
+        streamingMessages=sse;
+        await relayMessagesOrJson(response,res,controller.signal,streamingMessages,protocol);
       } else if (pass) {
         const mime=String(response.headers['content-type'] ?? '');
         res.writeHead(200,{'content-type':mime.includes('event-stream')?'text/event-stream':'application/json','cache-control':'no-store'});
         response.once('error',()=>res.destroy()).pipe(res);
       } else {
         const allowed=new Map(normalized.tools.map(t=>[t.name,t.parameters]));
-        checkedStream=source==='messages'||route.provider==='plan'||chatMessages;
+        checkedStream ||= source==='messages'||route.provider==='plan'||chatMessages;
         streamingMessages=stream && protocol==='messages';
         await sendReply(res,translated(response,source,saved?.record,onModelIncomplete),protocol,stream,model,body,
           controller.signal,(text,calls)=>{
@@ -1633,11 +1728,13 @@ const managedGateway = (() => {
         return;
       }
       if (checkedStream) {
+        guardRetry=false;
         onModelIncomplete?.(error?.[messageFailure]??'stream',partial);
-        if (directPlan) {
+        if (directResponses || keyEvents) {
           if(!res.headersSent)res.writeHead(200,{'content-type':'text/event-stream','cache-control':'no-store',
             'x-should-retry':'false'});
-          res.end('data: {"type":"error","code":"incomplete_response","message":"Incomplete response"}\n\n');
+          res.end(directResponses?'data: {"type":"error","code":"incomplete_response","message":"Incomplete response"}\n\n':
+            'data: {"error":{"code":"incomplete_response","message":"Incomplete response"}}\n\n');
           return;
         }
         if (streamingMessages && (!chatMessages || res.headersSent || error?.[messageFailure])) {

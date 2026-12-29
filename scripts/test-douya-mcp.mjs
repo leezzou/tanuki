@@ -230,15 +230,11 @@ for(const program of ['GEMINI','QWEN','GOOSE','PI','ANTIGRAVITY']){
       assert.equal(args[args.indexOf('--allowed-tools')+1],'mcp__'+keys[0]+'__browser_view');
     }
     if(program==='GEMINI'){
-      for(const type of ['tmp','history']){
-        const link=path.join(env.GEMINI_CLI_HOME,'.gemini',type);
-        assert.equal(path.isAbsolute(fs.readlinkSync(link)),false);
-        assert.equal(fs.realpathSync(link),fs.realpathSync(path.join(home,'.gemini',type)));
-      }
+      assert.equal(env.GEMINI_CLI_HOME,undefined);
       assert.equal(env.GEMINI_CLI_SYSTEM_SETTINGS_PATH,undefined);
       assert.equal(env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH,undefined);
-      const config=JSON.parse(fs.readFileSync(path.join(env.GEMINI_CLI_HOME,'.gemini/settings.json'),'utf8'));
-      assert.equal(config.security.auth.selectedType,'gemini-api-key');
+      const config={mcpServers:turn.geminiMcp};
+      assert.ok(!JSON.stringify(config).includes(device.secret));
       assert.equal(env.GEMINI_CLI_TRUSTED_FOLDERS_PATH,path.join(home,'trustedFolders.json'));
       const [name]=Object.keys(config.mcpServers);
       assert.ok(!config.mcpServers[name].trust);
@@ -270,7 +266,8 @@ for(const program of ['GEMINI','QWEN','GOOSE','PI','ANTIGRAVITY']){
     }
     if(program==='GEMINI'){
       assert.deepEqual(fs.readdirSync(home),['.gemini']);
-      assert.deepEqual(fs.readdirSync(path.join(home,'.gemini')).sort(),['history','tmp']);
+      // 工具配置不再修改会话目录，链接与回收由主桥集成测试核对。
+      assert.deepEqual(fs.readdirSync(path.join(home,'.gemini')),[]);
     }else assert.deepEqual(fs.readdirSync(home),[]);
     host.close(device);
   });

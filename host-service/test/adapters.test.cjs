@@ -88,6 +88,8 @@ function mockCodex() {
   const readline = require('node:readline');
   const path = require('node:path');
   const args = process.argv.slice(2);
+  assert.equal(process.env.DOUYA_ANTHROPIC_API_KEY, undefined);
+  assert.equal(process.env.ANTHROPIC_API_KEY, undefined);
   if (args[0] === '--version') return console.log('codex-cli 0.180.0');
   assert.equal(args[0], 'app-server');
   assert.equal(process.env.DOUYA_FIXTURE_SENTINEL, undefined);
@@ -195,7 +197,7 @@ test('只探测授权的固定程序，未适配的客户端不可启动', async
   const found = await discover({ cwd: f.cwd, agents: ['CODEX', 'CODEX', 'CLAUDE', 'PI', 'GEMINI', 'CUSTOM', 'node', 'DSH'] });
   assert.deepEqual(found, [
     { id: 'CODEX', name: 'Codex', version: '0.180.0', available: true, inheritsExtensions: true },
-    { id: 'CLAUDE', name: 'Claude Code', version: '', available: false, inheritsExtensions: true },
+    { id: 'CLAUDE', name: 'Claude Code · 需电脑 API Key', version: '', available: false, inheritsExtensions: false },
     { id: 'PI', name: 'Pi', version: '', available: false },
     { id: 'GEMINI', name: 'Gemini CLI', version: '', available: false },
   ]);
@@ -426,12 +428,26 @@ if (process.env.DOUYA_TEST_CODEX === '1') {
 function mockPrint() {
   const assert = require('node:assert/strict');
   const args = process.argv.slice(2);
+  for (const key of ['DOUYA_ANTHROPIC_API_KEY', 'DOUYA_ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR']) assert.ok(!process.env[key]);
+  assert.ok(!JSON.stringify([process.env, args]).includes('synthetic-claude-service-key'));
+  if (args[0] === '--version') {
+    assert.ok(process.env.CLAUDE_CONFIG_DIR && !process.env.ANTHROPIC_API_KEY);
+    return console.log('2.1.358 (Claude Code)');
+  }
   const claude = args.includes('--include-partial-messages');
   const after = option => args[args.indexOf(option) + 1];
   assert.ok(args.includes('--print'));
   assert.equal(process.env.DOUYA_FIXTURE_SENTINEL, undefined);
   assert.equal(process.env.NODE_OPTIONS, undefined);
   if (claude) {
+    assert.ok(args.includes('--bare'));
+    assert.equal(process.env.CLAUDE_CODE_SIMPLE, '1');
+    assert.equal(process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, process.platform === 'darwin' ? '1' : undefined);
+    assert.ok(process.env.CLAUDE_CONFIG_DIR.startsWith(process.env.HOME));
+    assert.ok(!process.env.CODEX_HOME);
+    assert.ok(process.env.ANTHROPIC_API_KEY);
+    assert.match(process.env.ANTHROPIC_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.ok(args.includes('--tools'));
     assert.equal(after('--tools'), '');
     assert.equal(after('--permission-mode'), 'dontAsk');
@@ -439,6 +455,7 @@ function mockPrint() {
     assert.ok(args.includes('--strict-mcp-config'));
     assert.deepEqual(JSON.parse(after('--mcp-config')), { mcpServers: {} });
   } else {
+    assert.ok(!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_BASE_URL);
     for (const option of ['--no-tools', '--no-approve', '--no-extensions', '--no-mcp', '--offline']) {
       assert.ok(args.includes(option));
     }
@@ -447,13 +464,20 @@ function mockPrint() {
   const id = args.includes(resume) ? after(resume) : claude ? 'synthetic-claude' : after('--session-id');
   let text = '';
   process.stdin.setEncoding('utf8').on('data', chunk => { text += chunk; });
-  process.stdin.on('end', () => {
+  process.stdin.on('end', async () => {
     assert.ok(!args.includes(text));
     const body = text === 'second' ? '继续' : '第一轮🌱';
     if (text === 'second') assert.ok(args.includes(resume));
     const output = frame => process.stdout.write(JSON.stringify(frame) + '\n');
     process.stderr.write('synthetic-sensitive\n');
     if (claude) {
+      if (text !== 'offline') {
+        await new Promise((resolve, reject) => {
+          require('node:http').request(process.env.ANTHROPIC_BASE_URL + '/v1/messages', {
+            method: 'POST', headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'content-type': 'application/json' },
+          }, response => response.resume().once('end', resolve)).once('error', reject).end('{}');
+        });
+      }
       const session_id = text === 'wrong' ? 'wrong' : id;
       output({ type: 'system', subtype: 'init', session_id, model: 'test-claude', note: 'synthetic-sensitive' });
       if (text === 'error') {
@@ -485,6 +509,8 @@ function mockPrint() {
 for (const [id, name] of [['CLAUDE', 'claude'], ['PI', 'pi']]) {
   test(name + ' 的原生打印协议只接收标准输入、复用会话、过滤思考和最终重复快照', async t => {
     const f = fixture(t);
+    if (id === 'CLAUDE') await syntheticClaude(t, emptyResponse);
+    else process.env.DOUYA_ANTHROPIC_API_KEY = 'synthetic-claude-service-key';
     f.install(name, mockPrint);
     const client = await f.start(id);
     await client.send({ taskId: 'one', text: 'synthetic-sensitive & echo' });
@@ -499,11 +525,14 @@ for (const [id, name] of [['CLAUDE', 'claude'], ['PI', 'pi']]) {
   });
 }
 
-test('Claude 登录失败和错误续接都不伪装为助手回复', async t => {
+test('Claude API 失败和错误续接都不伪装为助手回复', async t => {
   const f = fixture(t);
+  await syntheticClaude(t, emptyResponse);
   f.install('claude', mockPrint);
-  const client = await f.start('CLAUDE', { resumeId: 'synthetic-claude' });
-  for (const taskId of ['wrong', 'error']) {
+  const client = await f.start('CLAUDE');
+  await client.send({ taskId: 'initial', text: 'initial' });
+  await f.event('initial', 'complete');
+  for (const taskId of ['wrong', 'error', 'offline']) {
     await client.send({ taskId, text: taskId });
     await f.event(taskId, 'error');
     assert.equal(f.text(taskId), '');
@@ -736,5 +765,238 @@ if (process.env.DOUYA_TEST_CODEX_ENGINE === '1') {
       await sessions.revoke(deviceId);
       await assert.rejects(call(second), { code: 'forbidden' });
     } finally { await sessions.close(); }
+  });
+}
+
+test('Claude 只有订阅、通用密钥、错误地址或授权令牌时不探测、不启动；其他助手仍可用', async t => {
+  const f = fixture(t);
+  f.install('claude', function () { require('node:fs').writeFileSync('unexpected', ''); });
+  f.install('codex', mockCodex);
+  const defaults = { ...process.env, ANTHROPIC_API_KEY: 'synthetic-other',
+    ANTHROPIC_AUTH_TOKEN: 'synthetic-other', CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-other' };
+  for (const [key, base] of [
+    ['', ''], ['sk-ant-oat01-synthetic', ''], ['Bearer synthetic', ''], ['unsafe\nvalue', ''],
+    ['synthetic-local', 'http://not-local.invalid'], ['synthetic-local', 'https://user@not-local.invalid'],
+    ['synthetic-local', 'https://not-local.invalid/api?a=b'], ['synthetic-local', 'https://not-local.invalid/api#x'],
+    ['synthetic-local', 'https://not-local.invalid/%2e%2e/api'], ['synthetic-local', 'https://not-local.invalid/../api'],
+  ]) {
+    process.env = { ...defaults, DOUYA_ANTHROPIC_API_KEY: key, DOUYA_ANTHROPIC_BASE_URL: base };
+    const [agent] = await discover({ cwd: f.cwd, agents: ['CLAUDE'] });
+    assert.ok(!agent.available && /API Key/.test(agent.name));
+    await assert.rejects(f.start('CLAUDE'), { code: 'unavailable' });
+  }
+  assert.deepEqual(fs.readdirSync(f.cwd), []);
+  process.env = { ...defaults, DOUYA_ANTHROPIC_API_KEY: 'synthetic-claude-service-key' };
+  const [codex] = await discover({ cwd: f.cwd, agents: ['CODEX'] });
+  assert.equal(codex.available, true);
+});
+
+test('Claude 拒绝缺少裸模式的旧版及未隔离的旧会话，不能切回个人配置', async t => {
+  const f = fixture(t);
+  process.env.DOUYA_ANTHROPIC_API_KEY = 'synthetic-claude-service-key';
+  f.install('claude', function () { console.log('2.1.80 (Claude Code)'); });
+  assert.equal((await discover({ cwd: f.cwd, agents: ['CLAUDE'] }))[0].available, false);
+  await assert.rejects(f.start('CLAUDE'), { code: 'unavailable' });
+  f.install('claude', mockPrint);
+  await assert.rejects(f.start('CLAUDE', { resumeId: randomUUID() }), { code: 'unavailable' });
+  if (process.platform === 'win32') return;
+  const location = path.join(f.home, '.douya-host', 'claude-api');
+  fs.rmSync(location, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(location), { recursive: true, mode: 0o700 });
+  fs.symlinkSync(f.cwd, location);
+  await assert.rejects(f.start('CLAUDE'), { code: 'unavailable' });
+  assert.deepEqual(fs.readdirSync(f.cwd), []);
+});
+
+test('Claude 改用另一密钥、网关或会话不可挪用原历史，取消建连和立即关闭均不发送', async t => {
+  const f = fixture(t);
+  let seen = 0;
+  await syntheticClaude(t, (req, res) => { seen++; emptyResponse(req, res); });
+  const original = { ...process.env };
+  f.install('claude', mockPrint);
+  const sessionId = randomUUID();
+  const client = await f.start('CLAUDE', { sessionId });
+  assert.ok(!process.env.DOUYA_ANTHROPIC_API_KEY && !process.env.DOUYA_ANTHROPIC_BASE_URL);
+  const opening = client.send({ taskId: 'abort', text: 'hold' });
+  await client.cancel('abort');
+  await opening;
+  await f.event('abort', 'cancelled');
+  const closing = client.send({ taskId: 'close', text: 'hold' });
+  await client.close();
+  await closing;
+  assert.equal(seen, 0);
+  const resumeId = randomUUID();
+  for (const changes of [{ DOUYA_ANTHROPIC_API_KEY: 'synthetic-other-key' },
+    { DOUYA_ANTHROPIC_BASE_URL: original.DOUYA_ANTHROPIC_BASE_URL + '/other' }]) {
+    process.env = { ...original, ...changes };
+    await assert.rejects(f.start('CLAUDE', { sessionId, resumeId }), { code: 'unavailable' });
+  }
+  process.env = original;
+  await assert.rejects(f.start('CLAUDE', { sessionId: randomUUID(), resumeId }), { code: 'unavailable' });
+  assert.equal(seen, 0);
+});
+
+// 这个合成程序充当官方进程的网络端，不接触真实账号或本机已有配置。
+function mockClaudeGateway() {
+  if (process.argv.includes('--version')) return console.log('2.1.358 (Claude Code)');
+  const env = process.env;
+  const http = require('node:http');
+  const assert = require('node:assert/strict');
+  const base = env.ANTHROPIC_BASE_URL;
+  const token = env.ANTHROPIC_API_KEY;
+  assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.ok(token && !JSON.stringify([process.argv, env]).includes('synthetic-claude-service-key'));
+  function call(route, body, auth = token) {
+    return new Promise((resolve, reject) => {
+      http.request(base + route, { method: 'POST', headers: { 'content-type': 'application/json',
+        'anthropic-version': '2023-06-01', 'anthropic-beta': 'synthetic', 'x-api-key': auth,
+        'x-ignored': 'not-for-upstream', 'cookie': 'not-for-upstream' } }, res => {
+        let value = '';
+        res.setEncoding('utf8').on('data', s => { value += s; });
+        res.on('end', () => resolve({ status: res.statusCode, value })).on('error', reject);
+      }).on('error', reject).end(JSON.stringify({ model: 'synthetic', messages: [{ role: 'user', content: body }] }));
+    });
+  }
+  let input = '';
+  process.stdin.setEncoding('utf8').on('data', s => { input += s; });
+  process.stdin.on('end', async () => {
+    const output = row => console.log(JSON.stringify({ ...row, session_id: 'synthetic-only' }));
+    output({ type: 'system', subtype: 'init', model: 'synthetic' });
+    const route = '/v1/messages?beta=true';
+    if (input === 'request') {
+      assert.ok((await call(route, 'bad', 'wrong')).status >= 400);
+      assert.ok((await call('/v1/messages?extra=1', 'bad')).status >= 400);
+      assert.ok((await call('/v1/organizations/me', 'bad')).status >= 400);
+      const resp = await call(route, input);
+      assert.equal(resp.status, 200);
+      assert.equal(resp.value, '{"ok":true}');
+      assert.ok((await call(route, 'duplicate')).status >= 400);
+      output({ type: 'result', subtype: 'success', result: 'delivered' });
+    } else {
+      const resp = await call(route, input);
+      assert.ok(resp.status >= 400 && !resp.value.includes('synthetic-private'));
+      // 即便 CLI 把失败包装成成功也不能把错误正文发到手机。
+      output({ type: 'result', subtype: 'success', result: 'synthetic-private' });
+    }
+  });
+}
+
+function emptyResponse(_, res) {
+  res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+}
+
+async function syntheticClaude(t, handle) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      await handle(req, res, JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    } catch { res.destroy(); }
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  process.env.DOUYA_ANTHROPIC_API_KEY = 'synthetic-claude-service-key';
+  process.env.DOUYA_ANTHROPIC_BASE_URL = 'http://127.0.0.1:' + server.address().port + '/fixed';
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'synthetic-other-account';
+  process.env.ANTHROPIC_API_KEY = 'synthetic-other-account';
+  process.env.CLAUDE_CONFIG_DIR = path.join(process.env.HOME, '.claude');
+}
+
+test('Claude 单轮只发一次到电脑指定的 Messages，过滤无关头、重定向、错误内容及跨包密钥回显，取消断开', async t => {
+  const f = fixture(t);
+  f.install('claude', mockClaudeGateway);
+  const received = [];
+  let disconnected = false;
+  await syntheticClaude(t, (req, res, body) => {
+    const h = req.headers;
+    if (req.url !== '/fixed/v1/messages?beta=true' || h['x-api-key'] !== 'synthetic-claude-service-key' ||
+        h['anthropic-version'] !== '2023-06-01' || h['anthropic-beta'] !== 'synthetic' ||
+        h['x-ignored'] || h.authorization || h.cookie) return res.writeHead(403).end();
+    const value = body.messages[0].content;
+    received.push(value);
+    if (value === 'hold') return res.on('close', () => { disconnected = true; });
+    if (value === 'redirect') return res.writeHead(307, { location: '/elsewhere' }).end('synthetic-private');
+    if (value === 'refusal') return res.writeHead(403).end('synthetic-private');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (value === 'echo') {
+      res.write('{"text":"synthetic-claude-');
+      return setTimeout(() => res.end('service-key"}'), 5);
+    }
+    res.end('{"ok":true}');
+  });
+  const client = await f.start('CLAUDE');
+  for (const taskId of ['request', 'redirect', 'refusal', 'echo', 'hold']) {
+    await client.send({ taskId, text: taskId });
+    if (taskId === 'hold') {
+      const until = Date.now() + 5000;
+      while (!received.includes(taskId) && Date.now() < until) await delay(10);
+      await client.cancel(taskId);
+    }
+    await f.event(taskId, taskId === 'request' ? 'complete' : taskId === 'hold' ? 'cancelled' : 'error');
+    assert.equal(f.text(taskId), taskId === 'request' ? 'delivered' : '');
+  }
+  assert.deepEqual(received, ['request', 'redirect', 'refusal', 'echo', 'hold']);
+  assert.ok(!JSON.stringify(f.events).includes('synthetic-private'));
+  assert.ok(!JSON.stringify(f.events).includes('synthetic-claude-service-key'));
+  assert.ok(disconnected);
+});
+
+if (process.env.DOUYA_TEST_CLAUDE_BIN && process.env.DOUYA_TEST_CLAUDE_LOOPBACK === 'yes') {
+  test('官方 Claude Code 裸模式在独立目录回环两轮，关闭重开后延续原生会话', { timeout: 90000 }, async t => {
+    const pathBin = process.env.DOUYA_TEST_CLAUDE_BIN;
+    const f = fixture(t, { real: true });
+    process.env.PATH = pathBin;
+    const personal = path.join(f.home, '.claude');
+    const preference = JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' } });
+    fs.mkdirSync(personal, { mode: 0o700 });
+    fs.writeFileSync(path.join(personal, 'settings.json'), preference, { mode: 0o600 });
+    const observed = [];
+    await syntheticClaude(t, (req, res, data) => {
+      const h = req.headers;
+      if (!/^\/fixed\/v1\/messages(?:\?beta=true)?$/.test(req.url) ||
+          h['x-api-key'] !== 'synthetic-claude-service-key' || h.authorization || h.cookie ||
+          h['anthropic-version'] !== '2023-06-01' || !data.stream) return res.writeHead(403).end();
+      const previous = JSON.stringify(data.messages).includes('answer-1');
+      const prompt = JSON.stringify(data.messages).includes('question-' + (observed.length + 1));
+      observed.push({ previous, prompt, tools: data.tools?.length || 0 });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (type, rest) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...rest }) + '\n\n');
+      send('message_start', { message: { id: 'msg_synthetic' + observed.length, model: data.model, type: 'message',
+        role: 'assistant', content: [], stop_reason: null, usage: { input_tokens: 20, output_tokens: 0 } } });
+      send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+      send('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'answer-' + observed.length } });
+      send('content_block_stop', { index: 0 });
+      send('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } });
+      send('message_stop', {});
+      res.end();
+    });
+    const [probe] = await discover({ cwd: f.cwd, agents: ['CLAUDE'] });
+    assert.ok(probe.available);
+    const sessionId = randomUUID();
+    const first = await f.start('CLAUDE', { sessionId });
+    await first.send({ taskId: 'one', text: 'question-1' });
+    await f.event('one', 'complete', 30000);
+    const { id } = await f.event('one', 'native.session');
+    await first.close();
+    const second = await f.start('CLAUDE', { sessionId, resumeId: id });
+    await second.send({ taskId: 'two', text: 'question-2' });
+    await f.event('two', 'complete', 30000);
+    assert.equal(f.text('one'), 'answer-1');
+    assert.equal(f.text('two'), 'answer-2');
+    assert.deepEqual(observed, [
+      { previous: false, prompt: true, tools: 0 }, { previous: true, prompt: true, tools: 0 },
+    ]);
+    assert.deepEqual(fs.readdirSync(f.cwd), []);
+    assert.deepEqual(fs.readdirSync(personal), ['settings.json']);
+    assert.ok(fs.readFileSync(path.join(personal, 'settings.json'), 'utf8') === preference);
+    for (const file of fs.readdirSync(f.home, { recursive: true })) {
+      const target = path.join(f.home, file);
+      if (!fs.lstatSync(target).isFile()) continue;
+      const bytes = fs.readFileSync(target);
+      assert.ok(!bytes.includes('synthetic-claude-service-key') && !bytes.includes('synthetic-other-account'));
+    }
   });
 }

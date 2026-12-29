@@ -178,8 +178,7 @@ Future<void> _officialLogin(
 ) async {
   if (chat.has('remote') || chat.has('sshOnly') || chat.has('relayOnly'))
     return;
-  if (program == 'CUSTOM' || !_agentPrograms.any((p) => p.$1 == program))
-    return;
+  if (program != 'CODEX' && !allowsLoginTerminal(program)) return;
   if (!_agentReady(chat)) {
     await _pushHub(context, _RuntimePage(chat));
   } else {
@@ -195,6 +194,12 @@ Future<void> chooseAgent(
   bool forParallel = false,
   void Function(String program, String? customRevision)? onPrepared,
 }) async {
+  if (loginProgram != null &&
+      loginProgram != 'CODEX' &&
+      !allowsLoginTerminal(loginProgram)) {
+    chat.message('请在「账号与模型」选择已授权的模型');
+    return;
+  }
   (String, String, bool, bool, String) currentTarget() => (
     chat.id,
     chat.text('host'),
@@ -268,8 +273,7 @@ Future<void> chooseAgent(
       await chooseAgent(context, chat);
     } else if (result == 'login') {
       if (loginProgram == null ||
-          loginProgram == 'CODEX' ||
-          loginProgram == 'CUSTOM' ||
+          !allowsLoginTerminal(loginProgram) ||
           chat.has('remote') ||
           chat.has('sshOnly') ||
           chat.has('relayOnly') ||
@@ -735,9 +739,13 @@ class _AgentPickerState extends State<_AgentPicker> {
       if (optionsFailed) chat.message('账号读取失败，请重试');
       return;
     }
+    if (remote && requiresModelChannel(program)) {
+      chat.message('SSH 暂不支持为此助手选择模型渠道，请在手机上使用');
+      return;
+    }
     if (!remote && channels.isEmpty) {
       // 没有可用渠道不能等同于同意使用稍后出现的账号。仅在本机确实未绑定时使用 CLI 自带设置。
-      if (_assigned(program)) {
+      if (requiresModelChannel(program) || _assigned(program)) {
         Navigator.pop(ctx, 'accounts');
         return;
       }
@@ -1060,7 +1068,11 @@ class _AgentPickerState extends State<_AgentPicker> {
               ),
               const SizedBox(height: 12),
               Text(
-                remote
+                requiresModelChannel(program)
+                    ? remote
+                          ? 'SSH 暂不能为此助手绑定模型渠道。安装后可在电脑上自行使用。'
+                          : '安装后请在「账号与模型」选择已授权的模型或填写 API Key。'
+                    : remote
                     ? '可在「$host」上登录。请勿在对话中发送凭证。'
                     : program == 'CODEX'
                     ? '可使用已配置的 DeepSeek、API Key 或 ChatGPT 账号。'
@@ -1189,7 +1201,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                 if (!widget.loginOnly && !widget.updateOnly && !remote)
                   TextButton(
                     onPressed: () => Navigator.pop(ctx, 'accounts'),
-                    child: const Text('账号与渠道'),
+                    child: const Text('账号与模型'),
                   ),
                 if (!widget.loginOnly &&
                     !widget.updateOnly &&
@@ -1443,7 +1455,7 @@ class _AgentPickerState extends State<_AgentPicker> {
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 child: Text(switch (widget.loginProgram) {
-                  'GEMINI' || 'QWEN' => '在登录终端中输入 /auth，退出页面会结束登录。',
+                  'QWEN' => '在登录终端中输入 /auth，退出页面会结束登录。',
                   'PI' => '在登录终端中输入 /login，退出页面会结束登录。',
                   _ => '退出登录终端会结束登录进程。',
                 }, style: Theme.of(ctx).textTheme.bodySmall),
@@ -1524,10 +1536,19 @@ class _AgentPickerState extends State<_AgentPicker> {
         !remote &&
         !(widget.loginOnly && installed) &&
         chat.text('agentMaintenanceBlocked') == program;
+    final needsChannel =
+        !remote &&
+        !widget.preparing &&
+        !widget.updateOnly &&
+        requiresModelChannel(program) &&
+        channels.isEmpty &&
+        ok;
+    final noSshChannel = remote && requiresModelChannel(program) && ok;
     final unavailable = missingModels && channels.isEmpty;
     final blocked = (unavailable || personalAgy) && _assigned(program);
     final launch =
         locked ||
+            noSshChannel ||
             (!remote &&
                 !widget.preparing &&
                 (optionsFailed || loadingOptions)) ||
@@ -1571,11 +1592,13 @@ class _AgentPickerState extends State<_AgentPicker> {
                       Text(
                         ok && optionsFailed
                             ? _setupLabel(state, command)
+                            : noSshChannel
+                            ? 'SSH 暂不能绑定模型渠道'
                             : personalAgy
                             ? '本机渠道需要豆芽安装的 1.6.4 或更高版本'
                             : blocked
                             ? '已选渠道不可用'
-                            : unavailable
+                            : needsChannel || unavailable
                             ? '点此配置渠道'
                             : ok && channels.isNotEmpty
                             ? selected == null
@@ -1696,6 +1719,10 @@ class _AgentPickerState extends State<_AgentPicker> {
                 child: Text(
                   widget.preparing
                       ? '选用'
+                      : noSshChannel
+                      ? '暂不可用'
+                      : needsChannel
+                      ? '配置渠道'
                       : blocked
                       ? '管理'
                       : unavailable || personalAgy

@@ -121,25 +121,12 @@ const douyaToolHost = (() => {
         turn.agy.tools=context.names.map(n=>'mcp_'+server+'_'+n);
         turn.agy.allow=context.names.map(n=>'mcp('+server+'/'+n+')');
       }else if(program==='GEMINI'){
-        // 原生账号由官方 CLI 在既有个人目录中管理。单独配置的模型渠道才有专属会话目录。
+        // 用户认证、临时目录、历史续接统一由主桥处理，工具开关不能改变渠道。
         if(!env.GOOGLE_GEMINI_BASE_URL || !env.GEMINI_CLI_TRUSTED_FOLDERS_PATH){
           delete env.DOUYA_TOOL_LINK;
           return;
         }
-        env.GEMINI_CLI_HOME=folder();
-        fs.mkdirSync(path.join(folder(),'.gemini'),{mode:0o700});
-        const profile=path.join(env.HOME,'.gemini');
-        for(const channel of ['tmp','history']){
-          const target=path.join(profile,channel);
-          try{fs.mkdirSync(target,{mode:0o700});}catch(e){if(e.code!=='EEXIST')throw e;}
-          if(fs.realpathSync(target)!==target||!fs.lstatSync(target).isDirectory())throw Error('invalid profile');
-          // 绝对客体路径在不同装载器下不一定指向同一位置，保持在当前独立渠道的目录树内。
-          const parent=path.join(folder(),'.gemini');
-          const link=path.join(parent,channel);
-          fs.symlinkSync(path.relative(parent,target),link);
-          if(fs.realpathSync(link)!==target)throw Error('invalid session link');
-        }
-        write('.gemini/settings.json',JSON.stringify({...config,security:{auth:{selectedType:'gemini-api-key'}}}));
+        turn.geminiMcp=config.mcpServers;
         const policy=context.names.map(n=>'[[rule]]\nmcpName = "'+server+'"\ntoolName = "'+n+
           '"\ndecision = "allow"\npriority = 100\n').join('\n');
         args.push('--policy',write('tools.toml',policy));
