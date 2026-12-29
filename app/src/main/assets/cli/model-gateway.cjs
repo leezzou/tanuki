@@ -1138,7 +1138,53 @@ const managedGateway = (() => {
     res.end(held);
   }
 
-  async function relayMessagesOrJson(response,res,signal,sse,protocol) {
+  // 兼容渠道可能忽略 stream=true。OpenCode 的流读取器会跳过整包 JSON，
+  // 然后携原提问再次请求。这里只转换已收完整的一份响应，绝不向上游重发。
+  function chatFrames(packet,request) {
+    ensure(array(packet.choices).length===1);
+    const {index=0,message,finish_reason:reason,...detail}=packet.choices[0];
+    ensure(index===0 && message?.role==='assistant');
+    if (message.refusal || reason==='content_filter') incomplete('refusal');
+    if (reason==='length') incomplete('max_tokens');
+    const {choices,usage,...meta}=packet;
+    const chunk=(delta,finish_reason,extra={})=>'data: '+JSON.stringify({
+      ...meta,object:'chat.completion.chunk',choices:[{index,delta,finish_reason,...(finish_reason?{}:detail)}],...extra
+    })+'\n\n';
+    const calls=message.tool_calls;
+    const legacy=message.function_call;
+    ensure(calls==null || Array.isArray(calls));
+    if (calls?.length || legacy) {
+      ensure(!(calls?.length && legacy) && reason===(legacy?'function_call':'tool_calls'));
+      // 保留工具目录的客户端仍可逐轮缩小权限。先验证整组，再交给 CLI 执行。
+      const available=legacy?array(request.functions):permittedTools(request,
+        array(request.tools).filter(t=>t?.type==='function').map(t=>t.function));
+      ensure(legacy?request.tool_choice==null && request.function_call!=='none':request.function_call==null);
+      const selected=legacy?request.function_call?.name:null;
+      ensure(request.parallel_tool_calls!==false || !calls || calls.length<=1);
+      const seen=new Set();
+      for(const [i,call] of (legacy?[{function:legacy}]:calls).entries()) {
+        const fn=call?.function;
+        ensure(typeof fn?.name==='string' && fn.name && available.some(t=>t?.name===fn.name) &&
+          (!selected || selected===fn.name) && typeof fn.arguments==='string' && fn.arguments.trim());
+        argumentsFor(fn);
+        if(!legacy) {
+          ensure(call.type==='function' && typeof call.id==='string' && call.id.trim() &&
+            !seen.has(call.id) && (call.index==null || call.index===i));
+          seen.add(call.id);
+          call.index=i;
+        }
+      }
+    } else {
+      const choice=request.tool_choice;
+      const mode=choice?.type==='allowed_tools'?(choice.allowed_tools??choice).mode:choice?.type??choice;
+      ensure((mode==null || mode==='auto' || mode==='none') && !request.function_call?.name);
+      ensure(reason==='stop' && typeof message.content==='string' && message.content.length);
+    }
+    // 原生推理字段、工具签名和计数原样保留。用量只在结束帧出现一次。
+    return chunk(message,null)+chunk({},reason,usage==null?{}:{usage})+'data: [DONE]\n\n';
+  }
+
+  async function relayMessagesOrJson(response,res,signal,sse,protocol,chatRequest) {
     response.setEncoding('utf8');
     const headers={'content-type':sse?'text/event-stream':'application/json',
       'cache-control':'no-store','x-should-retry':'false'};
@@ -1151,6 +1197,12 @@ const managedGateway = (() => {
       }
       const packet=JSON.parse(raw);
       streamError(packet);
+      if(chatRequest) {
+        ensure(!signal.aborted && protocol==='chat');
+        const frames=chatFrames(packet,chatRequest);
+        res.writeHead(200,{...headers,'content-type':'text/event-stream'}).end(frames);
+        return;
+      }
       if (protocol==='responses') {
         if (packet.incomplete_details?.reason==='max_output_tokens') incomplete('max_tokens');
         ensure(!packet.incomplete_details && (packet.status==null || packet.status==='completed'));
@@ -1712,6 +1764,9 @@ const managedGateway = (() => {
       } else if (pass && key && sse && protocol!=='messages') {
         checkedStream=keyEvents=true;
         await relayKeyEvents(response,res,controller.signal,protocol);
+      } else if (pass && stream && !sse && protocol==='chat') {
+        checkedStream=keyEvents=true;
+        await relayMessagesOrJson(response,res,controller.signal,false,protocol,body);
       } else if (pass && (protocol==='messages' || key)) {
         checkedStream=true;
         streamingMessages=sse;

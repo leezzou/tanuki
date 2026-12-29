@@ -9,16 +9,26 @@ import org.json.JSONObject
 /** 每次只允许一个预定工具或纯文本回答。只把已核实的合成字段送往固定回环，不转发 CLI 上下文。 */
 internal class CodexWorkRelay(
     private val stage: (String) -> Unit, private val fixture: ProjectEditFixture? = null,
+    private val command: ApprovedReadWork? = null,
 ) : Closeable {
+    init { check(fixture == null || command == null) }
     private val http = ProjectEditHttp()
     val endpoint get() = http.url
     val capability get() = http.capability
-    val models = listOf("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro")
+    private val switching = fixture == null && command == null
+    val models = if (switching) listOf("deepseek/deepseek-flash", "deepseek/deepseek-v4-pro")
+        else listOf("deepseek/deepseek-flash")
     private fun code() = UUID.randomUUID().toString().replace("-", "").take(12)
-    val answers = if (fixture == null) listOf("FLASH" + code(), "PRO" + code())
-        else listOf("READ" + code(), "PENDING_REVIEW")
-    val prompts = if (fixture == null) answers.map { "Return exactly $it and nothing else. Do not use tools." }
-        else listOf(
+    val answers = when {
+        command != null -> listOf(command.marker, "PEER" + code())
+        fixture != null -> listOf("READ" + code(), "PENDING_REVIEW")
+        else -> listOf("FLASH" + code(), "PRO" + code())
+    }
+    private fun echo(code: String) = "Return exactly $code and nothing else. Do not use tools."
+    val prompts = when {
+        command != null -> listOf(command.prompt, echo(answers.last()))
+        fixture == null -> answers.map(::echo)
+        else -> listOf(
             "Use workspace_read once with action read and path sum.js. Do not change anything. " +
                 "After reading, reply only ${answers[0]}. Do not use any other tools.",
             "Continue with the same file. The previous version expired. First use workspace_read again " +
@@ -27,6 +37,7 @@ internal class CodexWorkRelay(
                 "Replace only the minus operator with plus. Never execute commands. After pending_review, " +
                 "reply only PENDING_REVIEW."
         )
+    }
     private val received = AtomicInteger()
     private val sent = AtomicInteger()
     private val rejected = AtomicInteger()
@@ -49,6 +60,7 @@ internal class CodexWorkRelay(
     fun verify(count: Int) {
         check(received.get() == count && sent.get() == count && rejected.get() == 0)
         if (fixture != null) check(calls.size == 3 && receipts.size == 3)
+        if (command != null) check(calls.size == 1 && receipts.size == 1)
     }
 
     private fun row(role: String, content: Any) = JSONObject().put("role", role).put("content", content)
@@ -57,17 +69,23 @@ internal class CodexWorkRelay(
         phase = "request"
         val index = received.getAndIncrement()
         val edit = fixture != null
-        check(rejected.get() == 0 && index in 0..(if (edit) 4 else 1))
-        val turn = if (edit) (if (index < 2) 0 else 1) else index
-        val model = if (edit) models.first() else models[turn]
+        val last = when {
+            edit -> 4
+            command != null -> 2
+            else -> 1
+        }
+        check(rejected.get() == 0 && index in 0..last)
+        val turn = if (switching) index else if (index < 2) 0 else 1
+        val model = if (switching) models[turn] else models.first()
         check(input.opt("model") == model && input.opt("stream") == true)
         val rows = input.getJSONArray("messages").objects()
         val current = rows.indexOfLast { it.opt("role") == "user" && prompts[turn] in it.optString("content") }
         check(current >= 0)
-        val safe = JSONArray().put(row("user", prompts.first()))
+        val safe = JSONArray().put(row("user", if (command == null) prompts.first() else prompts[turn]))
         val request = JSONObject().put("model", model).put("stream", false).put("messages", safe)
         phase = "history"
-        val tool = if (edit) project(index, input, rows, current, request, safe) else {
+        val tool = if (edit) project(index, input, rows, current, request, safe)
+        else if (command != null) approved(index, input, rows, request, safe) else {
             check(rows.none { it.has("tool_calls") || it.opt("role") == "tool" })
             if (turn == 1) {
                 // 同一渠道切换后由正式会话层回填纯文字，第一轮的问题和答案应分别存在。
@@ -105,9 +123,39 @@ internal class CodexWorkRelay(
         val function = call.getJSONObject("function")
         check(function.getString("name") == tool)
         val raw = function.getString("arguments")
-        checkNotNull(fixture).validateCall(kind, raw)
+        if (command != null) {
+            check(raw.length <= 256)
+            command.validate(JSONObject(raw))
+        } else checkNotNull(fixture).validateCall(kind, raw)
         return JSONObject().put("type","function").put("id",id)
             .put("function",JSONObject().put("name",tool).put("arguments",raw))
+    }
+
+    private fun approved(
+        index: Int, input: JSONObject, rows: List<JSONObject>, request: JSONObject, safe: JSONArray
+    ): String? {
+        val proof = checkNotNull(command)
+        val chain = rows.filter { it.opt("role") == "tool" || it.has("tool_calls") }
+        if (index == 1) {
+            check(chain.size == 2 && chain.first().opt("role") == "assistant" && chain.last().opt("role") == "tool")
+            val call = calls.single()
+            val id = call.getString("id")
+            val name = call.getJSONObject("function").getString("name")
+            check(validateCall(chain.first(),name,0).opt("id") == id && chain.last().opt("tool_call_id") == id)
+            val receipt = toolReceipt(chain.last().getString("content"),"isError")
+            proof.result(receipt)
+            receipts.add(receipt)
+            safe.put(row("assistant",JSONObject.NULL).put("tool_calls",JSONArray().put(call)))
+            safe.put(row("tool",receipt.toString()).put("tool_call_id",id))
+            return null
+        }
+        check(chain.isEmpty() && proof.marker !in input.toString())
+        if (index == 2) {
+            // 第二个助手只复用模型额度，不继承第一位的历史、工具或任务。
+            check(proof.prompt !in input.toString())
+            return null
+        }
+        return offer(input,request,"mcp_call",listOf("server","name","arguments"))
     }
 
     private fun project(
@@ -136,6 +184,13 @@ internal class CodexWorkRelay(
         }
         if (index == 1 || index == 4) return null
         val suffix = ProjectEditFixture.names[if (index == 3) 1 else 0]
+        val required = if (index == 3) listOf("action","path","expectedVersion","text") else listOf("action","path")
+        return offer(input,request,suffix,required,if (index == 3) "propose_edit" else "read")
+    }
+
+    private fun offer(
+        input: JSONObject, request: JSONObject, suffix: String, required: List<String>, action: String? = null
+    ): String {
         val offered = input.getJSONArray("tools").objects().single {
             it.opt("type") == "function" && it.optJSONObject("function")?.optString("name")?.endsWith(suffix) == true
         }.getJSONObject("function")
@@ -143,17 +198,18 @@ internal class CodexWorkRelay(
         check(name.matches(Regex("[A-Za-z0-9_-]{1,64}")))
         val fields = offered.getJSONObject("parameters").getJSONObject("properties")
         val properties = JSONObject()
-        val required = if (index == 3) listOf("action","path","expectedVersion","text") else listOf("action","path")
         for (key in required) {
             check(fields.getJSONObject(key).opt("type") == "string")
             properties.put(key,JSONObject().put("type","string"))
         }
-        val action = if (index == 3) "propose_edit" else "read"
-        fields.getJSONObject("action").optJSONArray("enum")?.let { check(action in it.strings()) }
-        properties.getJSONObject("action").put("enum",JSONArray().put(action))
+        if (action != null) {
+            fields.getJSONObject("action").optJSONArray("enum")?.let { check(action in it.strings()) }
+            properties.getJSONObject("action").put("enum",JSONArray().put(action))
+        }
         val schema = JSONObject().put("type","object").put("properties",properties)
             .put("required",JSONArray(required)).put("additionalProperties",false)
-        val fn = JSONObject().put("name",name).put("parameters",schema).put("description",suffix)
+        val description = if (action == null) "Use the approved read only. arguments is an object encoded as a JSON string." else suffix
+        val fn = JSONObject().put("name",name).put("parameters",schema).put("description",description)
         request.put("tools",JSONArray().put(JSONObject().put("type","function").put("function",fn)))
         return name
     }

@@ -220,13 +220,22 @@ internal class ProjectEditFixture(
 }
 
 /** 解包官方 CLI 的 MCP 计时和文本包装，验收方还需逐字段校验唯一回包。 */
-internal fun toolReceipt(value: Any, field: String): JSONObject {
+internal fun toolReceipt(value: Any, field: String, gemini: Boolean = false): JSONObject {
     val items = mutableListOf<JSONObject>()
     fun unpack(input: Any, depth: Int) {
         check(depth <= 7)
         when (input) {
             is String -> {
                 check(input.length <= 8192)
+                // Gemini CLI 给 MCP 文本加整段不可信内容边界。仅在检验受控页面时按原格式读出唯一对象。
+                if (gemini && input.startsWith("<untrusted_context>\n")) {
+                    val suffix = "\n</untrusted_context>"
+                    check(input.endsWith(suffix))
+                    val payload = input.removePrefix("<untrusted_context>\n").removeSuffix(suffix)
+                    check('<' !in payload && payload.startsWith("{") && payload.endsWith("}"))
+                    unpack(payload, depth + 1)
+                    return
+                }
                 val start = input.indexOfFirst { it == '{' || it == '[' }
                 if (start < 0) {
                     check(input.length <= 256)
@@ -246,6 +255,8 @@ internal fun toolReceipt(value: Any, field: String): JSONObject {
                 input.has(field) -> items.add(input)
                 input.optString("type") in setOf("text","input_text") -> unpack(input.get("text"), depth + 1)
                 input.has("content") -> unpack(input.get("content"), depth + 1)
+                gemini && input.length() == 1 && input.has("output") -> unpack(input.get("output"),depth + 1)
+                gemini && input.length() == 1 && input.has("result") -> unpack(input.get("result"),depth + 1)
                 else -> error("工具回包结构不符")
             }
             else -> error("工具回包类型不符")
