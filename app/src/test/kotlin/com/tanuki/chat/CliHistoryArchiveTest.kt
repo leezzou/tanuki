@@ -285,17 +285,22 @@ class CliHistoryArchiveTest {
         assertEquals(expected, after.models.firstUse)
         after.attach()
         val target = checkNotNull(after.channel)
-        assertTrue(target.authorize(profiles, after.models.firstUse).has("apiKey"))
+        val keys = KeyPasses({ "synthetic" })
+        val route = target.authorize(profiles, after.models.firstUse, keys = keys)
+        assertFalse(route.has("apiKey"))
+        val grant = checkNotNull(keys.redeem(route.getString("ticket")))
+        assertEquals(id, grant.checked().getString("id"))
         val child = after.forkReply(2)
         child.models.inheritFirstUse(after.models)
         val original = profiles.get(id)
         val changed = profiles.changeAccess(id, mapOf("modelAccess" to mapOf("CODEX" to listOf("b"))))
         assertTrue(target.issue(changed).isEmpty())
         assertEquals(original.getString("revision"), changed.getString("revision"))
-        assertTrue(target.authorize(profiles).has("apiKey"))
+        assertTrue(runCatching { grant.checked() }.isFailure)
+        assertTrue(target.authorize(profiles, null, keys = keys).has("ticket"))
         for (thread in listOf(after, child)) {
             assertEquals(expected, thread.models.firstUse)
-            assertTrue(runCatching { target.authorize(profiles, thread.models.firstUse) }.isFailure)
+            assertTrue(runCatching { target.authorize(profiles, thread.models.firstUse, keys = keys) }.isFailure)
         }
     }
 

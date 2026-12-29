@@ -445,6 +445,12 @@ class AppReleaseTests(unittest.TestCase):
                       "assets/cli/local-tools.cjs": b"bridge", "assets/tools/douya-mcp.mjs": b"tools"}
         current = base | extra | cli | manager | extensions
         check(current, "0.1.44", 49, "28")
+        gateway = {"lib/arm64-v8a/libdouya-magpie.so": elf, "assets/licenses/Magpie-MIT.txt": b"MIT",
+                   "assets/licenses/Magpie-dependencies.txt": b"notices"}
+        check(current | gateway, "0.1.59", 64, "28")
+        for absent in gateway:
+            with self.subTest(missing=absent), self.assertRaises(ValueError):
+                check({k:v for k,v in (current | gateway).items() if k != absent}, "0.1.59", 64, "28")
         for absent in extensions:
             with self.subTest(missing=absent), self.assertRaises(ValueError):
                 check({k:v for k,v in current.items() if k != absent}, "0.1.44", 49, "28")

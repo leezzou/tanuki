@@ -61,6 +61,7 @@ internal object ActiveModelRequests {
 
     // 和账号写入在同一串行队列中处理。网络中断由各请求自己的 IO 协程完成。
     fun changed(rows: List<JSONObject>, removed: JSONObject? = null) {
+        ModelProbes.changed(rows, removed)
         // 不同主机各自保存账号。只撤销明确删除或已换凭据的渠道，不以缺行或助手可见范围推断。
         for ((job, grant) in calls) {
             if (removed?.optString("id") == grant.id && removed.optString("revision") == grant.revision) {
@@ -73,6 +74,10 @@ internal object ActiveModelRequests {
         }
         if (active.isEmpty()) return
         for ((job, choice) in active) {
+            if (removed?.optString("id") == choice.id && removed.optString("revision") == choice.revision) {
+                job.cancel()
+                continue
+            }
             val row = rows.firstOrNull { it.optString("id") == choice.id } ?: continue
             if (row.optString("revision") != choice.revision ||
                 !ChannelAccess.allowed(row, choice.agent, choice.model)) job.cancel()

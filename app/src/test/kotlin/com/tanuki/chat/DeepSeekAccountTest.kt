@@ -274,6 +274,10 @@ class DeepSeekAccountTest {
         profiles.changeAccess(id,mapOf("visible" to listOf("CODEX")))
         profiles.assign(AgentProgram.CODEX,id,model)
         val binding = profiles.binding(AgentProgram.CODEX)!!
+        service.status = 403
+        assertTrue("403" in broker.refresh(id))
+        assertTrue(profiles.get(id).getBoolean("signedIn"))
+        assertEquals("",binding.issue(profiles))
         service.status = 503
         assertTrue(broker.refresh(id).isNotEmpty())
         assertEquals("",binding.issue(profiles))
@@ -281,6 +285,22 @@ class DeepSeekAccountTest {
         assertTrue(broker.refresh(id).isNotEmpty())
         assertFalse(profiles.get(id).getBoolean("signedIn"))
         assertTrue(binding.issue(profiles).isNotEmpty())
+    }
+
+    @Test fun 首次读取目录被拒绝时保留授权并可以再次刷新() = runBlocking {
+        service.status = 403
+        val id = broker.connect(grant)
+        val account = profiles.get(id)
+        assertTrue(account.getBoolean("signedIn"))
+        assertFalse(ChannelAccess.available(account))
+        assertTrue("403" in account.getString("issue"))
+        val issue = ChannelAccess.issue("fetch failed: HTTP 403 private-body")
+        assertTrue("403" in issue)
+        assertFalse("登录" in issue || "private-body" in issue)
+        assertTrue("登录" in ChannelAccess.issue("HTTP 401"))
+        service.status = 200
+        assertEquals("", broker.refresh(id))
+        assertTrue(ChannelAccess.available(profiles.get(id)))
     }
 
     @Test fun 空目录可重试且不将示例账号或密钥送到别的地址() = runBlocking {

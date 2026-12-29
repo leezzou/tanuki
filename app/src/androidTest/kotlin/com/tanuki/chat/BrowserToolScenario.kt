@@ -136,6 +136,30 @@ internal class BrowserToolScenario(
         check(!state.loading && state.url == page.url && state.title == "Ready")
     }
 
+    /** 官方 --bare 模式直接声明可用工具。要求真实导航、快照和两次回执，不计为搜索。 */
+    fun direct(turn: Int, input: JSONObject): Pair<String, String>? {
+        val names = input.getJSONArray("tools").objects().map { it.getString("name") }
+        val view = "mcp__douya__browser_view"
+        check("ToolSearch" !in names && "DeferredToolPlaceholder" !in names && names.count { it == view } == 1)
+        if (turn == 1) return opening(turn, input)
+        if (turn == 2) {
+            check(opening(turn, input) == null)
+            return view to """{"action":"snapshot"}"""
+        }
+        check(turn == 3)
+        val blocks = input.getJSONArray("messages").objects().flatMap { it.optJSONArray("content")?.objects().orEmpty() }
+        val calls = blocks.filter { it.optString("type") == "tool_use" }
+        val results = blocks.filter { it.optString("type") == "tool_result" }
+        val ids = listOf("call_plan_1","call_plan_2")
+        check(calls.map { it.getString("id") } == ids && results.map { it.getString("tool_use_id") } == ids)
+        check(results.none { it.optBoolean("is_error") })
+        check(calls.last().getString("name") == view && calls.last().getJSONObject("input").getString("action") == "snapshot")
+        check("DOUYA_MARKER" in results.last().toString())
+        verifyClaudeFlow(true)
+        stage("web-direct-snapshot-confirmed")
+        return null
+    }
+
     /** 由官方 CLI 自己执行 ToolSearch。若降级为全量工具或文字回执，不能算作发现成功。 */
     fun search(turn: Int, input: JSONObject): Pair<String, String>? {
         val names = input.getJSONArray("tools").objects().map { it.getString("name") }

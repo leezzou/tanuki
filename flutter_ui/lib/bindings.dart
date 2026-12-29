@@ -235,7 +235,9 @@ class _AgentBindings extends StatelessWidget {
                   onTap: () => Navigator.pop(ctx, ('add', null)),
                 ),
             ],
-            if (!clear && id != 'CUSTOM' && !chat.has('remote'))
+            if (!clear &&
+                (id == 'CODEX' || allowsLoginTerminal(id)) &&
+                !chat.has('remote'))
               ListTile(
                 leading: const Icon(Icons.login_rounded),
                 title: Text('登录 $name'),
@@ -245,7 +247,12 @@ class _AgentBindings extends StatelessWidget {
             if (_assigned(id))
               ListTile(
                 leading: const Icon(Icons.link_off_rounded),
-                title: const Text('恢复 CLI 自带设置'),
+                title: Text(
+                  requiresModelChannel(id) ? '取消默认渠道' : '恢复 CLI 自带设置',
+                ),
+                subtitle: requiresModelChannel(id)
+                    ? const Text('下次新建对话时重新选择模型')
+                    : null,
                 onTap: () => Navigator.pop(ctx, ('', null)),
               ),
           ],
@@ -384,6 +391,8 @@ class _AgentBindings extends StatelessWidget {
                                     ? '恢复后请重选'
                                     : assigned
                                     ? '渠道不可用'
+                                    : requiresModelChannel(id)
+                                    ? '请选择模型渠道'
                                     : '使用自带设置'),
                           ),
                           semanticsLabel: profile?['name'] as String?,

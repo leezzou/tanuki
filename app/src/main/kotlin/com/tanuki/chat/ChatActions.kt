@@ -203,6 +203,7 @@ internal class ChatActions(
         }
         fun launchCli(program: AgentProgram, member: Boolean) {
             val selection = requestedCliLaunch(call, agents.remote, agents.scopeId)
+            if (program.requiresModelChannel && selection?.pick == null) throw CliSelectionChanged()
             val personal = selection?.takeIf { it.pick == null }
             val permission = if (call.hasArgument("startBoundDsh")) {
                 val generation = (call.argument<Any>("startBoundDsh") as? String)?.toLongOrNull()

@@ -4,6 +4,7 @@
 
 | 你要做什么 | 手机端入口 | 电脑端准备 |
 | --- | --- | --- |
+| 扫码连接豆芽电脑端 | 扫码连接电脑 | 下载[豆芽电脑端](DESKTOP-HOST.md)并选定项目、助手和权限 |
 | 打开电脑终端，或用电脑上的 CLI | 输入电脑地址、粘贴 SSH 命令、扫码或查找电脑 | 开启 SSH。终端需要支持 PTY，运行助手还需要兼容的 Node.js 和 CLI |
 | 直接使用 DSH Go 电脑版的 Codex、Claude Code 或 DSH | 扫码连接电脑 | 打开「设备 → 连接手机」 |
 | 从外网打开 DSH Remote | 扫码连接电脑 | 在已设置好的 DSH Remote 上生成配对码 |
@@ -14,7 +15,7 @@
 
 ## 希望扫码接入自己的电脑
 
-如果电脑已经有助手，可以先试[豆芽电脑端](DESKTOP-HOST.md)。电脑端和 SSH 分开管理，手机不会自动尝试别的设备、账号或网络。
+如果电脑已经有助手，可以先试[豆芽电脑端](DESKTOP-HOST.md)。豆芽独立电脑端的 Claude Code 需单独配置电脑上的 API Key。旧版第三方网关的账号由对方管理。电脑端和 SSH 分开管理，手机不会自动尝试别的设备、账号或网络。
 
 ## 已连接一台电脑，想再加一台
 
@@ -65,7 +66,7 @@
 
 **电脑上有 DSH Go** 就用「设备 → 连接手机」。手机点「扫码连接电脑」，只扫描自己电脑上刚显示的二维码，核对名称和局域网地址后选择助手。如果想直接运行 Shell 命令，请走下面的 SSH 方式。
 
-**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.58)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.58/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
+**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.59)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.59/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
 
 ```sh
 node douya-ssh.mjs

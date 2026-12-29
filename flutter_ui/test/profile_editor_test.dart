@@ -482,6 +482,22 @@ void main() {
     expect(tester.testTextInput.isVisible, isFalse);
   });
 
+  testWidgets('目录被拒绝时显示宿主提示，保留手动填写入口', (tester) async {
+    const reason = '模型目录访问被拒绝（403），请确认渠道权限。';
+    await open(
+      tester,
+      catalog: (_, _) => throw PlatformException(code: 'chat', message: reason),
+    );
+    await tester.enterText(input('API Key'), 'fake-key');
+    await tap(tester, find.text('获取模型'));
+    expect(find.text(reason), findsOneWidget);
+    await tester.enterText(input('模型 ID'), 'demo/manual');
+    await tester.pumpAndSettle();
+    expect(find.text(reason), findsNothing);
+    await tap(tester, find.text('保存'));
+    expect(calls.where((m) => m == 'hubSave').length, 1);
+  });
+
   testWidgets('模型发现失败可以手填继续，首次保存只有一个提交入口', (tester) async {
     await open(tester, offline: true);
     await tester.enterText(input('API Key'), 'fake-key');

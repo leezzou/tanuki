@@ -220,7 +220,7 @@ void main() {
     old();
     await t.pumpAndSettle();
     expect(find.text('连接已更改，请重新打开'), findsOneWidget);
-    expect(find.text('手机账号与渠道'), findsNothing);
+    expect(find.text('手机账号与模型'), findsNothing);
     expect(calls, isEmpty);
     chat.apply({'remote': false, 'sshOnly': false, 'agentScope': 'local'});
     await t.pumpAndSettle();
@@ -255,7 +255,7 @@ void main() {
     expect(find.text('填写 API Key'), findsNothing);
     expect(find.text('手机渠道 A'), findsNothing);
     expect(calls, isEmpty);
-    await tap(t, '手机账号与渠道');
+    await tap(t, '手机账号与模型');
     expect(find.text('手机渠道 A'), findsOneWidget);
     expect(find.text('手机账号 B'), findsOneWidget);
     expect(find.byTooltip('渠道关联图'), findsNothing);
@@ -288,7 +288,7 @@ void main() {
     expect(find.text('填写 API Key'), findsNothing);
     expect(find.text('手机渠道 A'), findsNothing);
     expect(calls, isEmpty);
-    await tap(t, '手机账号与渠道');
+    await tap(t, '手机账号与模型');
     await tap(t, '填写 API Key');
     Finder input(String label) => find.byWidgetPredicate(
       (w) => w is TextField && w.decoration?.labelText == label,
@@ -385,14 +385,14 @@ void main() {
     await t.pumpAndSettle();
     await tap(t, '账号与模型');
     expect(find.text('选择电脑助手'), findsNothing);
-    expect(find.text('手机账号与渠道'), findsNothing);
+    expect(find.text('手机账号与模型'), findsNothing);
     expect(calls, isEmpty);
   });
 
   testWidgets('断连撤回手机渠道编辑页，保留空会话也不能沿用旧的保存动作', (t) async {
     await mount(t, ssh);
     await tap(t, '当前电脑');
-    await tap(t, '手机账号与渠道');
+    await tap(t, '手机账号与模型');
     await tap(t, '填写 API Key');
     Finder input(String label) => find.byWidgetPredicate(
       (w) => w is TextField && w.decoration?.labelText == label,

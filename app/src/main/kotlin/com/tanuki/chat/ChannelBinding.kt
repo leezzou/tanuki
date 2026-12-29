@@ -43,11 +43,12 @@ internal data class ChannelBinding(
         return row
     }
 
-    // 仅把这一条请求需要的连接交给内置桥。子进程只收到回环地址和当轮临时令牌。
+    // 每条请求只给内置桥一张单次票据，渠道地址与 API Key 留在 Android 宿主。
     suspend fun authorize(store: AccountProfiles): JSONObject = authorize(store, null)
 
     suspend fun authorize(
         store: AccountProfiles, firstUse: CliHistoryAccess?, task: (() -> Boolean)? = null,
+        keys: KeyPasses = KeyPort.passes,
     ): JSONObject = withContext(agentStorageIo) {
         check(!direct)
         val row = requireAvailable(store)
@@ -56,14 +57,7 @@ internal data class ChannelBinding(
         val provider = row.getString("provider")
         if (hosted) { check(row.isHosted()); PlanPort.grant(this@ChannelBinding, ChannelHost.address, task) }
         else if (account) ChannelHost.grant(provider,model)
-        else {
-            val baseUrl = row.optString("baseUrl").ifEmpty { ModelChannel.defaults.getValue(provider) }
-            val noAuth = row.optBoolean("noAuth")
-            val key = if (noAuth) "" else row.getString("apiKey")
-            check(noAuth || key.isNotBlank())
-            JSONObject().put("provider",provider).put("baseUrl",checkedServiceUrl(baseUrl))
-                .put("apiKey",key).put("noAuth",noAuth)
-        }
+        else keys.issue(this@ChannelBinding, row, store, firstUse, task)
     }
 
     suspend fun ensureEngine(runtime: RuntimeManager, permission: DshStartPermission? = null): Boolean {

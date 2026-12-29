@@ -166,6 +166,29 @@ void main() {
     });
   }
 
+  for (final program in ['CLAUDE', 'GEMINI']) {
+    testWidgets('引导选 $program 后缺少渠道时打开配置，返回后不自动登录或启动', (tester) async {
+      await show(tester, {
+        ...installed,
+        'agentSetup': [
+          {'program': program, 'state': 'INSTALLED'},
+        ],
+      });
+      await tap(tester, '安装或选择 Agent');
+      await tap(tester, '选用');
+      await tap(tester, '下一步');
+      calls.clear();
+      await tap(tester, '开始对话');
+      expect(calls, contains('hubProfiles'));
+      expect(launches, isEmpty);
+      expect(find.textContaining('自带设置'), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(launches, isEmpty);
+      expect(calls.where((name) => name == 'hubLaunchOptions'), hasLength(2));
+    });
+  }
+
   testWidgets('引导只有明确点自带设置才发出个人账号选择', (tester) async {
     await startWithPhoneAccount(tester, phoneAccount());
     expect(launches, isEmpty);

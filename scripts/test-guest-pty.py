@@ -108,8 +108,8 @@ class TerminalTest(unittest.TestCase):
             tmp = folder / temp
             tmp.mkdir(exist_ok=True)
             if substitute:
-                base = folder / '.local/share/douya-cli/CLAUDE'
-                binary = base / '2.1.0/node_modules/.bin/claude'
+                base = folder / '.local/share/douya-cli/OPENCODE'
+                binary = base / '2.1.0/node_modules/.bin/opencode'
                 binary.parent.mkdir(parents=True)
                 (base/'current').symlink_to('2.1.0')
                 target = (folder if outside else binary.parent.parent)/'entry'
@@ -337,15 +337,27 @@ echo "marker:$value"
             self.assertEqual("keep", (exposed/"goose").read_text())
             self.assertFalse((exposed/"codex").exists())
 
+    def test_managed_login_rejects_api_only_agents_without_touching_the_shell(self):
+        for program in ("CLAUDE", "GEMINI"):
+            with tempfile.TemporaryDirectory() as root:
+                home = Path(root).resolve()
+                _, binary = install(home, program)
+                binary.write_text('#!/bin/sh\ntouch "$HOME/attempted"\n')
+                with self.start(program, directory=home) as proc:
+                    self.send(proc, type="open", cols=99, rows=28)
+                    self.assertNotEqual(0, proc.wait(5))
+                    self.assertFalse((home/"attempted").exists())
+                    self.assertTrue(binary.is_file())
+
     def test_login_terminal_stays_on_its_original_home(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root).resolve()
-            _, binary = install(home, "CLAUDE")
+            _, binary = install(home, "OPENCODE")
             binary.write_text('#!/bin/sh\nprintf "login:%s:%s:%s\\n" "$HOME" "$1" "$2"\n')
-            with self.start("CLAUDE", directory=home) as proc:
+            with self.start("OPENCODE", directory=home) as proc:
                 self.send(proc, type="open", cols=99, rows=28)
                 text = self.read(proc)
-                self.assertIn(f"login:{home}:auth:login", text)
+                self.assertIn(f"login:{home}:providers:login", text)
                 self.assertNotIn("与聊天分开登录", text)
                 self.assertFalse((home/".local/share/douya-terminal").exists())
                 self.assertFalse(list((home/"pty-tmp").iterdir()))
@@ -397,7 +409,7 @@ echo "marker:$value"
     def stalled(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root).resolve()
-            with self.start('CLAUDE', BLOCKED, directory=home) as proc:
+            with self.start('OPENCODE', BLOCKED, directory=home) as proc:
                 try:
                     self.send(proc, type='open', cols=80, rows=24)
                     self.await_flag(proc, home/'blocked')
@@ -492,14 +504,14 @@ echo "marker:$value"
                 self.assertEqual(b'', proc.stderr.read())
 
     def test_uses_installed_login_binary_without_any_engine(self):
-        with self.start('CLAUDE','#!/bin/sh\nprintf "%s %s\\n" "$1" "$2"; stty size\n') as proc:
+        with self.start('OPENCODE','#!/bin/sh\nprintf "%s %s\\n" "$1" "$2"; stty size\n') as proc:
             self.send(proc,type='open',cols=81,rows=29)
             text = self.read(proc)
-            self.assertIn('auth login',text)
+            self.assertIn('providers login',text)
             self.assertIn('29 81',text)
 
     def test_rejects_unsupported_input_and_escaping_link(self):
-        for name, cols, outside in [('DSH',80,False),('CLAUDE',80,True),('SHELL',501,False)]:
+        for name, cols, outside in [('DSH',80,False),('OPENCODE',80,True),('SHELL',501,False)]:
             with self.start(name,'#!/bin/sh\necho unexpected',outside) as proc:
                 self.send(proc,type='open',cols=cols,rows=24)
                 self.assertNotEqual(0,proc.wait(5))

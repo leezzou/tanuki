@@ -130,7 +130,7 @@ class _ComputerAccounts extends StatelessWidget {
                     ]),
                     if (!relay)
                       _HubGroup('这台手机', [
-                        _HubRow(Icons.phone_android_rounded, '手机账号与渠道', () {
+                        _HubRow(Icons.phone_android_rounded, '手机账号与模型', () {
                           if (current())
                             _pushHub(
                               context,
@@ -426,6 +426,17 @@ class _AccountsState extends State<_Accounts> {
     }
     if (method == 'scope') return _access(row);
     if (method == 'edit') return _edit(row);
+    if (method == 'test') {
+      if (working || _changed || _computerSession(chat)) return;
+      final targets = _probeTargets(row);
+      if (targets.isEmpty || chat.text('agentScope').isEmpty) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _TestModelDialog(chat, row, targets),
+      );
+      return;
+    }
 
     if (working) return;
     final remove = method == 'hubDelete';
@@ -544,7 +555,7 @@ class _AccountsState extends State<_Accounts> {
         child: Scaffold(
           backgroundColor: Colors.transparent,
           appBar: AppBar(
-            title: Text(remote ? '手机账号与渠道' : '账号与模型'),
+            title: Text(remote ? '手机账号与模型' : '账号与模型'),
             backgroundColor: Colors.transparent,
             centerTitle: true,
             actions: [
@@ -736,6 +747,13 @@ class _AccountsState extends State<_Accounts> {
                                   tooltip: '渠道操作',
                                   onSelected: (v) => _change(v, row),
                                   itemBuilder: (_) => [
+                                    if (!remote &&
+                                        chat.text('agentScope').isNotEmpty &&
+                                        _probeTargets(row).isNotEmpty)
+                                      const PopupMenuItem(
+                                        value: 'test',
+                                        child: Text('测试模型'),
+                                      ),
                                     if (clients.isNotEmpty && !remote)
                                       const PopupMenuItem(
                                         value: 'scope',
@@ -861,7 +879,7 @@ class _AccountsState extends State<_Accounts> {
                             )
                           else
                             for (final (id, label, _, _) in _agentPrograms)
-                              if (id != 'CODEX' && id != 'CUSTOM')
+                              if (allowsLoginTerminal(id))
                                 _HubRow(
                                   _agentGlyph(id),
                                   '登录 $label',
@@ -1214,7 +1232,8 @@ class _ProfileEditorState extends State<_ProfileEditor>
     } on PlatformException catch (e) {
       if (!mounted || _changed || lookup != _activeLookup) return;
       if (discover) {
-        setState(() => fetchError = '获取失败，请检查地址和密钥，或手动填写模型 ID。');
+        final message = e.code == 'chat' ? e.message : null;
+        setState(() => fetchError = message ?? '获取失败，请检查地址和密钥，或手动填写模型 ID。');
       } else {
         chat.message(e.message ?? '请检查模型配置');
       }
@@ -2461,6 +2480,10 @@ class _ModelPickerState extends State<_ModelPicker> {
     if (working || _changed) return;
     final source = chat.id;
     final wasCli = cli;
+    if (cli && !saved && requiresModelChannel(chat.text('program'))) {
+      chat.message('请选择已授权的模型渠道');
+      return;
+    }
     final ticket = chat.modelTicket;
     final queued = cli && chat.has('running');
     final carry = chat.text('carryRevision');
@@ -3099,7 +3122,7 @@ class _ModelPickerState extends State<_ModelPicker> {
                               : () =>
                                     Navigator.pop(context, _AccountView.signIn),
                         ),
-                      if (cli)
+                      if (cli && !requiresModelChannel(chat.text('program')))
                         _HubRow(
                           Icons.account_circle_outlined,
                           '使用 CLI 自带设置',
@@ -3180,6 +3203,205 @@ class _ModelPickerState extends State<_ModelPicker> {
       );
     },
   );
+}
+
+// 手填渠道只检验本人保存的模型。登录账号沿用已分配的助手和模型，绝不自动扩大授权。
+Map<String, String> _probeTargets(Wire row) {
+  if (row['enabled'] == false ||
+      row['available'] == false ||
+      row['revision'] is! String ||
+      row['id'] is! String) {
+    return {};
+  }
+  if (row['account'] != true) {
+    if (row['hasKey'] != true && row['noAuth'] != true) return {};
+    return {
+      for (final id in _channelModels(row))
+        if (id.isNotEmpty) id: '',
+    };
+  }
+  if ((!_isDeepSeek(row) && !_isPlan(row)) || row['signedIn'] != true)
+    return {};
+  final targets = <String, String>{};
+  for (final agent
+      in (row['agents'] as List? ?? const []).whereType<String>()) {
+    if (agent == 'DSH' || agent == 'ANTIGRAVITY' || !_canChoose(row, agent))
+      continue;
+    final model = _choiceFor(row, agent);
+    if (model.isNotEmpty && _scopeModels(row, agent).contains(model)) {
+      targets.putIfAbsent(model, () => agent);
+    }
+  }
+  return targets;
+}
+
+class _TestModelDialog extends StatefulWidget {
+  const _TestModelDialog(this.chat, this.row, this.targets);
+  final ChatModel chat;
+  final Wire row;
+  final Map<String, String> targets;
+
+  @override
+  State<_TestModelDialog> createState() => _TestModelDialogState();
+}
+
+class _TestModelDialogState extends State<_TestModelDialog> {
+  late final String scope;
+  late final String source;
+  late String model = widget.targets.containsKey(widget.row['model'])
+      ? widget.row['model'] as String
+      : widget.targets.keys.first;
+  String? lookup, message;
+  bool ok = false;
+  bool get current =>
+      !_computerSession(widget.chat) &&
+      widget.chat.id == source &&
+      widget.chat.text('agentScope') == scope;
+
+  @override
+  void initState() {
+    super.initState();
+    scope = widget.chat.text('agentScope');
+    source = widget.chat.id;
+    widget.chat.addListener(_checkOrigin);
+  }
+
+  void _checkOrigin() {
+    if (current || message != null) return;
+    _cancel();
+    setState(() => message = '主机或会话已变化，请重新选择渠道。');
+  }
+
+  void _cancel() {
+    final id = lookup;
+    if (id == null) return;
+    lookup = null;
+    Future<void> cancel() async {
+      try {
+        await widget.chat.query('hubCancelModelTest', {'lookup': id});
+      } on PlatformException {
+        // 旧主机可能已释放本次请求。
+      } on MissingPluginException {
+        // 页面已被宿主销毁。
+      }
+    }
+
+    unawaited(cancel());
+  }
+
+  @override
+  void dispose() {
+    widget.chat.removeListener(_checkOrigin);
+    _cancel();
+    super.dispose();
+  }
+
+  Future<void> _choose() async {
+    final next = await _selectSavedModel(
+      context,
+      widget.targets.keys.toList(),
+      widget.row,
+      '测试模型',
+      selectedModel: model,
+    );
+    if (mounted && current && next != null) setState(() => model = next);
+  }
+
+  Future<void> _send() async {
+    if (lookup != null || message != null || !current) return;
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    setState(() => lookup = id);
+    final row = widget.row;
+    try {
+      final result = await widget.chat.query('hubTestModel', {
+        'scope': scope,
+        'lookup': id,
+        'profileId': row['id'],
+        'revision': row['revision'],
+        'editRevision': row['editRevision'] ?? row['revision'],
+        'model': model,
+        'agent': widget.targets[model],
+        'confirmed': true,
+      });
+      if (!mounted || lookup != id || !current) return;
+      if (result is! Map || result['message'] is! String) {
+        throw PlatformException(code: 'model_test');
+      }
+      setState(() {
+        lookup = null;
+        ok = result['ok'] == true;
+        message = result['message'] as String;
+      });
+    } on PlatformException {
+      if (mounted && lookup == id) {
+        setState(() {
+          lookup = null;
+          message = '本机未能完成测试，请核对当前渠道。';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final running = lookup != null;
+    final ready = !running && message == null;
+    final agent = widget.targets[model]!;
+    final choose = ready && widget.targets.length > 1;
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('测试模型'),
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            widget.row['name'] as String,
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          if (choose)
+            TextButton.icon(
+              onPressed: _choose,
+              icon: const Icon(Icons.expand_more_rounded),
+              label: Text(model),
+            )
+          else
+            Text(model),
+          if (agent.isNotEmpty) Text('使用 ${_sourceName(agent)} 已有的渠道授权'),
+          const SizedBox(height: 12),
+          if (ready)
+            const Text('将向此模型发送一次简短测试，可能消耗额度。')
+          else if (running) ...[
+            const LinearProgressIndicator(),
+            const SizedBox(height: 12),
+            const Text('等待模型回复…'),
+          ] else
+            Text(
+              message!,
+              style: TextStyle(
+                color: ok ? null : Theme.of(context).colorScheme.error,
+              ),
+            ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () {
+            _cancel();
+            Navigator.pop(context);
+          },
+          child: Text(
+            ready
+                ? '取消'
+                : running
+                ? '取消测试'
+                : '关闭',
+          ),
+        ),
+        if (ready) FilledButton(onPressed: _send, child: const Text('发送测试')),
+      ],
+    );
+  }
 }
 
 Future<String?> _selectSavedModel(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +24,7 @@ void main() {
     bool cli = false,
     bool emptyCatalog = false,
     bool rejectSend = false,
+    Future<Wire> Function(Wire)? testModel,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(352, 780);
@@ -108,6 +111,8 @@ void main() {
           row.addAll(Wire.from(args['access']));
         }
         writes.add((method, args));
+        if (method == 'hubTestModel' && testModel != null)
+          return testModel(args);
         return null;
       },
     );
@@ -122,6 +127,90 @@ void main() {
     await tester.pumpWidget(DouyaApp(chat: chat));
     await tester.pumpAndSettle();
   }
+
+  Future<void> openTest(WidgetTester tester) async {
+    showAccounts(tester.element(find.byType(Scaffold).first), chat);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('渠道操作'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('未安装助手时可选择已存模型，只有确认后发一次测试', (tester) async {
+    await mount(
+      tester,
+      testModel: (_) async => {'ok': true, 'message': '测试成功，模型已返回文字。'},
+    );
+    rows = [
+      rows[1]..addAll({
+        'revision': 'auth',
+        'editRevision': 'saved',
+        'models': ['x/hide', 'x/second'],
+        'agents': [],
+        'visible': [],
+      }),
+    ];
+    await openTest(tester);
+    await tap(tester, '测试模型');
+    expect(find.textContaining('可能消耗额度'), findsOneWidget);
+    await tap(tester, 'x/hide');
+    await tap(tester, 'x/second');
+    expect(writes.where((w) => w.$1 == 'hubTestModel'), isEmpty);
+    await tap(tester, '发送测试');
+    final request = writes.singleWhere((w) => w.$1 == 'hubTestModel').$2;
+    expect(request['model'], 'x/second');
+    expect(request['profileId'], 'x');
+    expect(request['scope'], 'phone');
+    expect(request['agent'], '');
+    expect(request['editRevision'], 'saved');
+    expect(request['confirmed'], true);
+    expect(request, isNot(contains('apiKey')));
+    expect(find.textContaining('测试成功'), findsOneWidget);
+    expect(
+      writes.where(
+        (w) => w.$1 == 'hubBindAgent' || w.$1 == 'hubSave' || w.$1 == 'send',
+      ),
+      isEmpty,
+    );
+  });
+
+  testWidgets('测试支持中途取消，晚到的回复不再上屏', (tester) async {
+    final pending = Completer<Wire>();
+    await mount(tester, testModel: (_) => pending.future);
+    rows = [
+      rows[1]..addAll({'revision': 'r', 'noAuth': true, 'hasKey': false}),
+    ];
+    await openTest(tester);
+    await tap(tester, '测试模型');
+    await tester.tap(find.text('发送测试'));
+    await tester.pump();
+    await tester.tap(find.text('取消测试'));
+    await tester.pumpAndSettle();
+    final request = writes.singleWhere((w) => w.$1 == 'hubTestModel').$2;
+    final cancel = writes.singleWhere((w) => w.$1 == 'hubCancelModelTest').$2;
+    expect(cancel['lookup'], request['lookup']);
+    pending.complete({'ok': true, 'message': '迟到的结果'});
+    await tester.pumpAndSettle();
+    expect(find.text('迟到的结果'), findsNothing);
+  });
+
+  testWidgets('本机账号测试只展示已授权的具体助手和模型，变更主机后不能继续', (tester) async {
+    await mount(tester);
+    rows = [
+      rows.first..addAll({
+        'provider': 'deepseek-login',
+        'signedIn': true,
+        'agents': ['CODEX'],
+      }),
+    ];
+    await openTest(tester);
+    await tap(tester, '测试模型');
+    expect(find.text('local/pro'), findsOneWidget);
+    expect(find.textContaining('已有的渠道授权'), findsOneWidget);
+    chat.apply({'agentScope': 'new'});
+    await tester.pumpAndSettle();
+    expect(find.text('发送测试'), findsNothing);
+    expect(writes.where((w) => w.$1 == 'hubTestModel'), isEmpty);
+  });
 
   for (final linked in [false, true]) {
     for (final changed in [false, true]) {

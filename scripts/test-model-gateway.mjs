@@ -1860,3 +1860,188 @@ test('Claude 中途丢弃已出字的 Messages 请求时及时断开，禁止同
     assert.deepEqual([grants,submitted],[1,1]);
   }
 });
+
+// 这里只替换 Android 的抽象套接字；授权、重建、流式回包和失败归因都经过真实 Node 桥。
+async function keyFixture(t, route, answer) {
+  const net=(await import('node:net')).default;
+  const token=randomUUID(),address='douya-host-'+randomUUID(),model='fixture/second';
+  const events=[],requests=[],tickets=new Set(),partial=[];
+  let live=true,grants=0;
+  const host=net.createServer(socket=>{
+    let bytes=Buffer.alloc(0);
+    socket.on('data',part=>{
+      bytes=Buffer.concat([bytes,part]);
+      const i=bytes.indexOf(10);
+      if(i<0)return;
+      const [verb,ticket,from,stream,length]=bytes.subarray(0,i).toString().split(' ');
+      if(bytes.length-i-1<Number(length))return;
+      assert.equal(verb,'key');
+      assert.equal(bytes.length-i-1,Number(length));
+      assert.ok(tickets.delete(ticket));
+      const body=JSON.parse(bytes.subarray(i+1));
+      assert.equal(body.model,model);
+      requests.push({from,stream,body});
+      answer(socket,requests.length);
+    });
+  });
+  host.listen(0,'127.0.0.1');
+  await once(host,'listening');
+  t.after(()=>host.close());
+  const original=net.createConnection;
+  t.mock.method(net,'createConnection',function(options,...rest) {
+    if (options?.path==='\0'+address)
+      return original({host:'127.0.0.1',port:host.address().port,signal:options.signal});
+    return original(options,...rest);
+  });
+  const url=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>live,
+    authorize:async()=>{
+      grants++;
+      const ticket=randomUUID();
+      tickets.add(ticket);
+      return {core:1,ticket,address,noAuth:false,reasoningRevision:'test-revision',...route};
+    },
+    onModelStart:()=>events.push('started'),onModelStatus:n=>events.push(n),
+    onModelIncomplete:(reason,text)=>{
+      events.push(reason);
+      if (reason==='stream') {live=false;partial.push(text);}
+    },onDenied:()=>assert.fail()}));
+  const send=async(protocol,body={})=>{
+    const path=protocol==='chat'?'/v1/chat/completions':protocol==='gemini'?
+      '/v1beta/models/'+model+(body.stream?':streamGenerateContent?alt=sse':':generateContent'):'/v1/'+protocol;
+    const auth=protocol==='gemini'?{'x-goog-api-key':token}:{authorization:'Bearer '+token};
+    return fetch(url+path,{method:'POST',headers:{...auth,'content-type':'application/json'},
+      body:JSON.stringify({...sample(protocol,false),...body,model})});
+  };
+  return {events,requests,send,partial,grants:()=>grants};
+}
+
+test('仅携带单次票据的 Codex 请求交给 Go 转换，Chat 的回答仍按 Responses 送回',async t=>{
+  const fixture=await keyFixture(t,{provider:'openai',mode:'chat'},socket=>{
+    socket.write('+');
+    socket.write('200 ch');
+    socket.end('at sse\ndata: {"choices":[{"delta":{"content":"测试完成"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  const res=await fixture.send('responses');
+  assert.equal(res.status,200);
+  const result=await res.json();
+  assert.equal(result.output.at(-1).content[0].text,'测试完成');
+  assert.deepEqual(fixture.events,['started',200]);
+  assert.equal(fixture.requests[0].from,'responses');
+  assert.ok(Array.isArray(fixture.requests[0].body.input));
+});
+
+test('官方 DeepSeek Key 的 Codex 与 Claude 分别保留 Responses 与 Messages，403 不串到本地授权',async t=>{
+  const fixture=await keyFixture(t,{provider:'deepseek',mode:'deepseek'},
+    socket=>socket.end('+403 messages json\n'));
+  for (const protocol of ['responses','messages']) {
+    const res=await fixture.send(protocol);
+    assert.equal(res.status,403);
+    assert.equal(res.headers.get('x-should-retry'),'false');
+    assert.equal(fixture.requests.at(-1).from,protocol);
+  }
+  assert.deepEqual(fixture.events,['started',403,'started',403]);
+  assert.equal(fixture.requests.length,2);
+});
+
+test('撤销渠道或本机转换失败不触发模型提交，不回退到 CLI 的账号',async t=>{
+  const fixture=await keyFixture(t,{provider:'openai',mode:'chat'},(socket,n)=>socket.end(n===1?'403L\n':'422L\n'));
+  assert.equal((await fixture.send('responses')).status,403);
+  assert.equal((await fixture.send('messages')).status,422);
+  assert.deepEqual(fixture.events,['localChannel',403,'localFormat',422]);
+});
+
+// KeyPort 已经回送 200 时，底层读取异常在套接字一端也表现为正常 EOF。
+for (const route of [{provider:'deepseek',mode:'deepseek'},{provider:'openai',mode:'openai'},
+    {provider:'custom',mode:'responses'}]) {
+  const frame=value=>'data: '+JSON.stringify(value)+'\n\n';
+  const tool={type:'function_call',id:'fc_1',call_id:'call_1',name:'weather',arguments:'{"city":"X"}',status:'completed'};
+  const call=frame({type:'response.output_item.done',output_index:1,item:tool});
+  const delta=frame({type:'response.output_text.delta',output_index:0,delta:'已收到'});
+  const message={type:'message',role:'assistant',content:[{type:'output_text',text:'已收到'}]};
+  const complete=output=>frame({type:'response.completed',response:{status:'completed',output}});
+  test(route.mode+' Key 的 Codex 在 200 截断后保留部分文字，拦住工具和同轮重试',async t=>{
+    const f=await keyFixture(t,route,socket=>socket.end('+200 responses sse\n'+delta+call));
+    const response=await f.send('responses',{stream:true});
+    assert.equal(response.status,200);
+    const text=await response.text();
+    assert.match(text,/已收到/);
+    assert.match(text,/incomplete_response/);
+    assert.doesNotMatch(text,/weather|response\.completed|response\.output_item\.done/);
+    assert.deepEqual(f.events,['started',200,'stream']);
+    assert.deepEqual(f.partial,['已收到']);
+    const retry=await f.send('responses',{stream:false});
+    assert.equal(retry.status,400);
+    await retry.text();
+    assert.deepEqual([f.grants(),f.requests.length],[1,1]);
+  });
+
+  test(route.mode+' Key 的 Codex 原生完整工具和续答各自只申请一次票据',async t=>{
+    const f=await keyFixture(t,route,(socket,n)=>socket.end('+200 responses sse\n'+delta+
+      (n===1?call+complete([message,tool]):complete([message]))+'data: [DONE]\n\n'));
+    const first=await (await f.send('responses',{stream:true})).text();
+    assert.match(first,/response\.output_item\.done/);
+    assert.match(first,/response\.completed/);
+    assert.doesNotMatch(first,/incomplete_response/);
+    const result={type:'function_call_output',call_id:tool.call_id,output:'晴'};
+    const input=[...sample('responses').input,message,tool,result];
+    const second=await (await f.send('responses',{stream:true,input})).text();
+    assert.match(second,/已收到/);
+    assert.match(second,/response\.completed/);
+    assert.doesNotMatch(second,/incomplete_response/);
+    assert.deepEqual(f.events,['started',200,'started',200]);
+    assert.equal(f.grants(),2);
+    assert.deepEqual(f.requests.map(r=>[r.from,r.stream]),[['responses','true'],['responses','true']]);
+    assert.deepEqual(f.requests[1].body.input,input);
+  });
+}
+
+for (const protocol of ['chat','gemini']) {
+  const frame=p=>'data: '+JSON.stringify(p)+'\r\n\r\n';
+  const gemini=protocol==='gemini';
+  const body=frame(gemini?{candidates:[{content:{parts:[{text:'进度'}]}}]}:
+    {choices:[{delta:{content:'进度'},finish_reason:null}]});
+  const tool=frame(gemini?{candidates:[{content:{parts:[{functionCall:{name:'weather',args:{}}}]}}]}:
+    {choices:[{delta:{tool_calls:[{index:0,id:'c',type:'function',function:{name:'weather',arguments:'{}'}}]}}]});
+  const end=gemini?frame({candidates:[{finishReason:'STOP'}]}):
+    frame({choices:[{delta:{},finish_reason:'tool_calls'}]})+frame({choices:[],usage:{total_tokens:15}})+'data: [DONE]\r\n\r\n';
+  test(protocol+' Key 直通保留原始流和扩展字段，缺少结束原因时不放行工具',async t=>{
+    const f=await keyFixture(t,{provider:'custom',mode:protocol},(socket,n)=>{
+      socket.write('+200 '+protocol+' sse\n'+body+tool);
+      socket.end(n===1?end:'');
+    });
+    assert.equal(await (await f.send(protocol,{stream:true})).text(),body+tool+end);
+    const failed=await (await f.send(protocol,{stream:true})).text();
+    assert.match(failed,/进度/);
+    assert.doesNotMatch(failed,/weather/);
+    assert.match(failed,/incomplete_response/);
+    assert.deepEqual(f.events,['started',200,'started',200,'stream']);
+    const retry=await f.send(protocol);
+    assert.equal(retry.status,400);
+    await retry.text();
+    assert.equal(f.grants(),2);
+  });
+}
+
+test('Responses Key 直通非流式 JSON 保持原文且不把截断交给 CLI',async t=>{
+  const full='{"status":"completed","output":[],"extra":"字段"}';
+  const f=await keyFixture(t,{provider:'custom',mode:'responses'},
+    (socket,n)=>socket.end('+200 responses json\n'+(n===1?full:full.slice(0,-1))));
+  assert.equal(await (await f.send('responses')).text(),full);
+  const failed=await f.send('responses');
+  assert.equal(failed.headers.get('x-should-retry'),'false');
+  assert.doesNotMatch(await failed.text(),/字段/);
+  assert.deepEqual(f.events,['started',200,'started',200,'stream']);
+});
+
+test('Chat Key 转换到 Codex 时若只读到正文没有完成原因，同轮不能用新票重复计费',async t=>{
+  const f=await keyFixture(t,{provider:'openai',mode:'chat'},
+    socket=>socket.end('+200 chat sse\ndata: {"choices":[{"delta":{"content":"文字"}}]}\n\n'));
+  const failed=await f.send('responses');
+  assert.equal(failed.headers.get('x-should-retry'),'false');
+  await failed.text();
+  assert.deepEqual(f.events,['started',200,'stream']);
+  const retry=await f.send('responses');
+  assert.equal(retry.status,400);
+  await retry.text();
+  assert.equal(f.grants(),1);
+});

@@ -43,7 +43,10 @@ internal class CliLoginTerminal(
                         "open" -> {
                             require(active == null && runtime.state.value.remote.usingPhone)
                             val program = AgentProgram.valueOf(requireNotNull(call.argument<String>("program")))
-                            require(program != AgentProgram.CODEX && program != AgentProgram.CUSTOM)
+                            if (!program.allowsLoginTerminal) {
+                                result.error("login", "此助手不支持登录终端，请在「账号与模型」选择模型", null)
+                                return@launch
+                            }
                             val init = dimensions(call)
                             val window = Window(ticket)
                             active = window

@@ -21,15 +21,63 @@ internal object ModelChannel {
     // Anthropic 和 Gemini 的推理客户端会追加版本；拉取目录时由本机负责追加。
     // OpenAI 兼容地址可以是任意路径，保留用户指定的版本与反向代理前缀。
     private val versions = mapOf("anthropic" to "/v1", "google" to "/v1beta")
+
+    // 仅处理新输入的地址。检查原始路径，不能把主机名当成版本或改写代理前缀。
+    fun enteredBase(provider: String, base: String): String {
+        val uri = URI(base)
+        val path = uri.rawPath
+        val official = defaults[provider]?.let(::URI)?.takeIf {
+            uri.scheme == it.scheme && uri.host.equals(it.host, ignoreCase = true) && (uri.port == -1 || uri.port == 443)
+        }
+        // DeepSeek 的三个官方推理地址共用一个账号的 API Key，第三方同名路径不可合并。
+        if (provider == "deepseek" && official != null &&
+            path in setOf("/v1/responses", "/responses", "/anthropic", "/anthropic/v1/messages", "/models"))
+            return checkedServiceUrl(base.removeSuffix(path) + official.rawPath)
+        val suffix = when {
+            path.endsWith("/v1/models") -> "/models"
+            path.endsWith("/v1beta/models") && provider == "google" -> "/models"
+            path.endsWith("/v1/messages") && provider in setOf("anthropic", "magpie") -> "/messages"
+            path.endsWith("/v1/responses") && (provider == "magpie" || provider == "openai" && official != null) -> "/responses"
+            path.endsWith("/chat/completions") && provider !in versions -> "/chat/completions"
+            else -> ""
+        }
+        val root = base.removeSuffix(suffix)
+        val prefix = path.removeSuffix(suffix)
+        return checkedServiceUrl(when {
+            provider == "magpie" && !prefix.endsWith("/v1") -> "$root/v1"
+            prefix.isEmpty() && official != null && provider in setOf("openai", "openrouter", "groq", "mistral") ->
+                root + official.rawPath
+            else -> root
+        })
+    }
+
+    // 用户常粘贴完整的目录地址或带 /v1 的代理前缀。旧地址和新地址采用同一个版本规则。
+    fun googleRoot(base: String): String {
+        val url = enteredBase("google", base)
+        val path = URI(url).rawPath
+        return when {
+            path.endsWith("/v1") -> url.removeSuffix("/v1")
+            path.endsWith("/v1beta") -> url.removeSuffix("/v1beta")
+            else -> url
+        }
+    }
+
     private fun serviceRoot(profile: JSONObject): String {
         val provider = profile.getString("provider")
         val base = checkedServiceUrl(profile.optString("baseUrl").ifEmpty { defaults.getValue(provider) })
+        if (provider == "google") return googleRoot(base)
         val version = versions[provider] ?: return base
         return if (URI(base).rawPath.endsWith(version)) base.removeSuffix(version) else base
     }
 
-    fun catalogUrl(profile: JSONObject): String =
-        serviceRoot(profile) + versions[profile.getString("provider")].orEmpty() + "/models"
+    fun catalogUrl(profile: JSONObject): String {
+        val provider = profile.getString("provider")
+        val root = serviceRoot(profile)
+        // 第三方 Responses 专用地址须原样传给推理网关，只在获取目录时改成同版本的列表端点。
+        val base = if (provider == "openai" && URI(root).rawPath.endsWith("/v1/responses"))
+            root.removeSuffix("/responses") else root
+        return base + versions[provider].orEmpty() + "/models"
+    }
 
     suspend fun models(profile: JSONObject): List<String> = ModelCatalog().read(profile).models
 

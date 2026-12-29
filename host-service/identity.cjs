@@ -8,11 +8,21 @@ const {execFileSync} = require('node:child_process');
 const {X509Certificate} = require('node:crypto');
 const {check, hash, randomUUID, isUuid} = require('./protocol.cjs');
 const windows = process.platform === 'win32';
+// 仅给系统 ACL 和证书助手提供必要的 Windows 路径，不继承登录变量和代理凭据。
+function systemEnvironment(root) {
+  const env = { DOUYA_ACL_PATH: root };
+  for (const name of ['SystemRoot','WINDIR','SystemDrive','USERPROFILE','APPDATA','LOCALAPPDATA',
+    'ProgramFiles','ProgramData','TEMP','TMP']) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  env.PATH = path.join(env.SystemRoot || 'C:\\Windows', 'System32');
+  return env;
+}
 const ps = (command, root='') => execFileSync(path.join(process.env.SystemRoot || 'C:\\Windows',
   'System32','WindowsPowerShell','v1.0','powershell.exe'),
   ['-NoProfile','-NonInteractive','-Command',"$ErrorActionPreference='Stop';" + command],
   {encoding:'utf8', windowsHide:true, timeout:30000, stdio:['ignore','pipe','pipe'],
-    env:{...process.env, DOUYA_ACL_PATH:root}}).trim();
+    env:systemEnvironment(root)}).trim();
 
 function standardUser() {
   if (windows) {

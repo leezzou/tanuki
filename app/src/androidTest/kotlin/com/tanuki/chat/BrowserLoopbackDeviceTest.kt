@@ -97,8 +97,10 @@ class BrowserLoopbackDeviceTest {
             cli = CliSession(agent,pipe,false,{
                 check(grants.incrementAndGet() <= 3)
                 binding.authorize(profiles).also {
-                    check(it.opt("provider") == "openai" && it.opt("baseUrl") == relay.endpoint &&
-                        it.opt("apiKey") == relay.capability)
+                    // 密钥只应出现在测试服务实际收到的 HTTP 头，桥只能拿到单次票据。
+                    check(it.opt("provider") == "openai" && it.opt("mode") == "chat" && it.optInt("core") == 1)
+                    check(it.getString("ticket").isNotBlank() && !it.has("apiKey") && !it.has("baseUrl"))
+                    check(relay.capability !in it.toString() && relay.endpoint !in it.toString())
                 }
             },tools,verifyTools = {
                 withContext(agentStorageIo) { binding.issue(profiles).isEmpty() }

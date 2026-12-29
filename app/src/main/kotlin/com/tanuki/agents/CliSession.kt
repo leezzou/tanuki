@@ -94,6 +94,7 @@ internal class CliSession(
     private val commands = Mutex()
     @Volatile private var ready = false
     @Volatile private var canChooseEffort = false
+    @Volatile private var trustChallenge = false
 
     @Synchronized private fun write(data: JSONObject) {
         check(!closed.get())
@@ -102,11 +103,12 @@ internal class CliSession(
     }
     // 先在调用方排队，再切 IO 写管道。紧随发送的停止不能越过发送，也不能被当作空闲操作。
     suspend fun prompt(text: String, trustWorkspace: Boolean = false, reasoningEffort: String? = null) = commands.withLock {
-        require(!trustWorkspace || (!remote && program == AgentProgram.GEMINI))
+        require(!trustWorkspace || (!remote && program == AgentProgram.GEMINI && trustChallenge))
         require(reasoningEffort == null || canChooseEffort && reasoningEffort in setOf("none", "low", "high", "max"))
         require(text.isNotBlank() && text.length <= 64000)
         check(ready && waiting.compareAndSet(false, true))
         try {
+            trustChallenge = false
             stopping.set(false)
             permitted = if (remote || tools == null || !allowedTools()) emptySet() else tools.beginTurn()
             val frame = JSONObject().put("type", "prompt").put("text", text)
@@ -176,6 +178,9 @@ internal class CliSession(
                 val kind = if (beforeModel && type == "done" && frame.optString("reason") != "cancelled") "error" else type
                 if (!ready) {
                     if (agyVersion(frame)) throw Failure(AGY_VERSION)
+                    if (!remote && kind == "error" && program.requiresModelChannel &&
+                        frame.optString("reason") == "channelRequired")
+                        throw Failure("请在「账号与模型」为 ${program.title} 选择已授权的模型渠道")
                     if (kind != "ready" && program == AgentProgram.CUSTOM)
                         throw Failure(if (config.has("customScript")) "无法启动自定义 CLI，请检查脚本副本和本机解释器"
                             else "无法启动自定义 CLI，请检查 PATH 中的 douya-agent")
@@ -265,10 +270,12 @@ internal class CliSession(
                         navigated = false
                         permitted = emptySet()
                         tools?.finishTurn()
-                        waiting.set(false)
                         val reason = frame.optString("reason")
                         val gemini = program == AgentProgram.GEMINI && kind == "error"
-                        val request = gemini && !remote && reason == "workspaceTrust"
+                        // 只有真实的目录信任请求才可确认。认证冲突不能转成目录信任，原文仍由桥复核。
+                        val request = gemini && !remote && reason == "workspaceTrust" && waiting.get() && !stopping.get()
+                        trustChallenge = request
+                        waiting.set(false)
                         val managedCodex = kind == "error" && program == AgentProgram.CODEX &&
                             !remote && authorize != null
                         val message = when {
@@ -283,6 +290,8 @@ internal class CliSession(
                                 else "此渠道不可用，请检查账号、模型和可见范围"
                             limited -> "Claude Code 无法打开工作区，当前环境缺少进程目录。请在设置 → 运行环境选择免 Root 方式"
                             request -> "Gemini 需要确认本机工作区的信任设置"
+                            gemini && !remote && reason == "workspaceAuth" ->
+                                "Gemini 的项目认证设置与所选渠道冲突，本次请求没有发送。请检查项目的 .gemini 配置或更换工作区"
                             gemini && reason in setOf("workspaceTrust", "workspaceDenied") ->
                                 "请在${if (remote) "远程主机" else "本机"}终端运行 gemini，检查目录信任设置"
                             program == AgentProgram.CUSTOM -> "本轮未完成，请检查自定义 CLI 的输出、运行环境和所选模型"

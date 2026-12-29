@@ -79,7 +79,7 @@ class IndependentAccountDeviceTest {
         val failure = args.getString("browserFailure")
         val flow = args.getString("claudeBrowserFlow")
         if (flow != null) {
-            require(program == AgentProgram.CLAUDE && flow in setOf("search","disconnect","refusal"))
+            require(program == AgentProgram.CLAUDE && flow in setOf("search","direct","disconnect","refusal"))
             require(failure == null && !tools && !extensions && args.getString("browserTurn") == null)
         }
         if (failure != null) {
@@ -109,7 +109,17 @@ class IndependentAccountDeviceTest {
         val local = if (extensions) IndependentToolsScenario(runtime,program,vault,::stage) else null
         api.scenario = scenario
         api.local = local
+        // Claude 的隔离模式仅声明 Bash、Read、Edit。只让它读取刚刚创建的合成文件。
+        val sample = if (tools && program == AgentProgram.CLAUDE) {
+            runtime.backends.requireIdle()
+            check(!runtime.backends.current.getCapabilities().privileged)
+            File.createTempFile("Fixture-", ".txt", runtime.paths.workspaces)
+        } else null
         try {
+            sample?.let {
+                it.writeText(api.marker)
+                api.readPath = "/workspaces/" + it.name
+            }
             val device = local?.setup(this) ?: scenario?.tools
             val id = service.deepSeek.connect("fixture-deepseek")
             check(ChannelAccess.visible(profiles.get(id)).isEmpty())
@@ -202,14 +212,14 @@ class IndependentAccountDeviceTest {
                     try {
                         val completed = done.receive()
                         if (flow != null) {
-                            val search = flow == "search"
-                            val requests = if (search) 4 else 2
+                            val snapshot = flow == "search" || flow == "direct"
+                            val requests = when (flow) { "search" -> 4; "direct" -> 3; else -> 2 }
                             check(api.calls.get() == requests && grants.get() == requests) {
                                 "模型请求或授权次数不符，检查工具回执和自动重试"
                             }
-                            checkNotNull(scenario).verifyClaudeFlow(search)
+                            checkNotNull(scenario).verifyClaudeFlow(snapshot)
                             check(output == api.reply) { "回复须保留合成正文，不能吞字、重复或带出错误详情" }
-                            if (search) {
+                            if (snapshot) {
                                 check(completed && failureReason.isEmpty() && !api.injected)
                             } else {
                                 check(!completed && api.injected && failureReason == "modelIncomplete")
@@ -271,6 +281,7 @@ class IndependentAccountDeviceTest {
             ChannelHost.refreshPlans()
             scenario?.close()
             local?.close()
+            if (sample != null) check(sample.delete())
         }
     }
 
@@ -363,6 +374,8 @@ class IndependentAccountDeviceTest {
         @Volatile var scenario: BrowserToolScenario? = null
         @Volatile var local: IndependentToolsScenario? = null
         val calls = AtomicInteger()
+        val marker = "READ_" + java.util.UUID.randomUUID()
+        @Volatile var readPath: String? = null
         private var listModels = false
         override fun initialize(data: JSONObject): JSONObject = error("无真实授权")
         override fun exchange(data: JSONObject): JSONObject = error("无真实授权")
@@ -380,11 +393,15 @@ class IndependentAccountDeviceTest {
             inspect(text)
             check(token == "fixture-deepseek" && token !in text)
             check(input.getString("model") == model && input.getBoolean("stream"))
-            val interrupted = flow != null && flow != "search" && turn == 2
+            val interrupted = flow in setOf("disconnect","refusal") && turn == 2
             val web = if (flow != null) {
                 check(input.getJSONObject("thinking").getString("type") == "disabled")
                 val browser = checkNotNull(scenario)
-                if (flow == "search") browser.search(turn, input) else browser.opening(turn, input)
+                when (flow) {
+                    "search" -> browser.search(turn, input)
+                    "direct" -> browser.direct(turn, input)
+                    else -> browser.opening(turn, input)
+                }
             } else if (failure != null) {
                 val action = checkNotNull(scenario).opening(turn, input)
                 if (turn == 2) {
@@ -401,6 +418,12 @@ class IndependentAccountDeviceTest {
                     it.optJSONArray("content")?.objects().orEmpty()
                 }
                 val result = blocks.first { it.optString("type") == "tool_result" && it.optString("tool_use_id") == "call_plan_1" }
+                check(!result.optBoolean("is_error") && result.has("content"))
+                if (readPath != null) {
+                    val read = blocks.single { it.optString("type") == "tool_use" }
+                    check(read.getString("name") == "Read" && read.getJSONObject("input").getString("file_path") == readPath)
+                    check(marker in result.toString())
+                }
                 if (listModels) check("model" in result.toString().lowercase() && "rejected" !in result.toString().lowercase())
             }
             fun event(type: String, fields: String) {
@@ -410,7 +433,14 @@ class IndependentAccountDeviceTest {
             }
             val tool = web?.first ?: if (invoke) {
                 val methods = input.getJSONArray("tools").objects().map { it.getString("name") }
-                listOf("list_agent_models","update_plan","TodoWrite").first { it in methods }
+                // 只从实际声明里选，不输出参数或项目内容。合成读文件用例不能降级到其他工具。
+                val allowed = if (readPath != null) listOf("Read") else
+                    listOf("list_agent_models","update_plan","TaskList","ToolSearch","TodoWrite")
+                val selected = allowed.firstOrNull { it in methods }
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                    putString("toolFixture", selected ?: "unavailable")
+                })
+                checkNotNull(selected)
             } else ""
             if (invoke) listModels = tool == "list_agent_models"
             started()
@@ -419,7 +449,9 @@ class IndependentAccountDeviceTest {
             if (invoke) {
                 event("content_block_start","""{"index":0,"content_block":{"type":"tool_use","id":"call_plan_$turn","name":"$tool","input":{}}}""")
                 val args = web?.second ?: when (tool) {
-                    "list_agent_models" -> "{}"
+                    "Read" -> JSONObject().put("file_path",checkNotNull(readPath)).toString()
+                    "list_agent_models", "TaskList" -> "{}"
+                    "ToolSearch" -> """{"query":"select:TaskList"}"""
                     "update_plan" -> """{"plan":[{"step":"Check the output","status":"completed"}]}"""
                     else -> """{"todos":[{"content":"Check the output","activeForm":"Checking","status":"completed"}]}"""
                 }

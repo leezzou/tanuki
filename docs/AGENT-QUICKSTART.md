@@ -12,6 +12,8 @@
 
 ## 2. 新机器前置条件
 
+手机模型网关需要 Git、tar 和 Go 1.27.5。初次构建会获取 Magpie 固定提交和模块依赖，详见[模型网关重建](MODEL-GATEWAY.md#重建与验证)。
+
 已验证宿主是 Apple Silicon macOS。当前 `runtime/build-native-runtime.sh` 固定 Darwin NDK 工具链目录，`prepare-build-tools.sh` 下载 macOS ARM64 JDK；**不承诺 Linux/Windows 无修改可用**。Intel Mac 使用已有合适 JDK17并验证 NDK；其他系统须先移植宿主工具链路径，不能将 Android ARM64 运行验证当作宿主跨平台验证。
 
 需要：

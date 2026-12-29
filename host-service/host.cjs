@@ -14,13 +14,14 @@ const {stdin:input,stdout:output} = require('node:process');
 const {knownAgents,check} = require('./protocol.cjs');
 const {standardUser,storageRoot,privateDir,workspace} = require('./identity.cjs');
 const {startHost} = require('./service.cjs');
-const {discover} = require('./adapters.cjs');
+const {discover,claudeConfigured} = require('./adapters.cjs');
 
 const help = '豆芽电脑端\n\n直接运行 node host.cjs 选择项目、助手和连接方式。\n' +
   '无界面运行需要已有配对。请用相同项目、监听地址、授权与助手启动。\n' +
   'node host.cjs --headless --workspace <目录> --listen <本机地址> --agents CODEX --trust-cli\n' +
   '可选参数有 --port 48428、--name <设备名>、--files read 或 --files write。\n' +
   '--trust-cli 允许使用电脑上已配置的官方 CLI、扩展和计费。只在信任该配置时使用。\n' +
+  'Claude Code 仅使用电脑端独立设置的 DOUYA_ANTHROPIC_API_KEY，不使用订阅。地址可用 DOUYA_ANTHROPIC_BASE_URL 设置。\n' +
   '服务仅在本进程运行期间可用。按 Ctrl+C 安全停止。不自动更改防火墙或开机项。';
 function addresses(interfaces=networkInterfaces()) {
   const rows = new Set();
@@ -108,7 +109,8 @@ async function configure(flags,ask) {
       files = parseIds(idx,sameVolume?['none','read','write']:['none','read'])[0];
     }
     line('\n'+ids.join('、')+' · '+dir+'\n监听 '+address+':'+flags.port);
-    line('这会使用电脑已有的登录、插件、MCP 和计费。只授权你信任的配置、手机和项目。');
+    if (ids.includes('CLAUDE')) line('Claude Code 只使用本次电脑端指定的 API Key 计费，不能续接个人订阅会话。');
+    if (ids.some(id=>id!=='CLAUDE')) line('其他助手可能使用电脑已有的登录、插件、MCP 和计费。只授权你信任的配置、手机和项目。');
     line('文件设置控制手机传输和 Codex 可向手机申请的文件权限。电脑已有 CLI 和扩展仍可能使用当前用户的其他权限。');
     allowExtensions = confirmation(await ask('允许按此范围连接？[y/N] '));
     check(allowExtensions,'forbidden');
@@ -136,9 +138,14 @@ async function displayInvite(server,signal) {
 async function main(argv) {
   const flags = parse(argv);
   if (flags.help) { line(help); return; }
+  // 在检查系统权限、生成身份和运行任何子进程之前收起电脑端的私有配置。
+  const ready = claudeConfigured();
   standardUser();
   check(flags.headless || (input.isTTY && output.isTTY),'invalid_request');
   line('豆芽电脑端');
+  if (!ready && (!flags.agents || flags.agents.includes('CLAUDE'))) {
+    line('Claude Code 暂不可用。请在电脑设置独立的 DOUYA_ANTHROPIC_API_KEY，检查服务地址后重启。不使用订阅登录。');
+  }
   let server,stopped=false;
   const dialog = flags.headless ? null : createInterface({input,output});
   const quit = new AbortController();

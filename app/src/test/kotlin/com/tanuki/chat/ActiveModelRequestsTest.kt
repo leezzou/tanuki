@@ -17,6 +17,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ActiveModelRequestsTest {
+    @Test fun removingOneKeyOnlyStopsThatRevision() = runBlocking {
+        withTimeout(5000) {
+            val ready = CountDownLatch(3)
+            val finish = CompletableDeferred<Unit>()
+            fun call(id: String, revision: String) = async(Dispatchers.IO) {
+                runCatching {
+                    ActiveModelRequests.run(PlanSelection(id, revision, "test-model", "CODEX")) {
+                        ready.countDown()
+                        finish.await()
+                    }
+                }
+            }
+            val deleted = call("channel", "old")
+            val replaced = call("channel", "new")
+            val other = call("another", "old")
+            try {
+                assertTrue(ready.await(2, TimeUnit.SECONDS))
+                val removed = org.json.JSONObject().put("id", "channel").put("revision", "old")
+                ActiveModelRequests.changed(emptyList(), removed)
+                assertTrue(deleted.await().exceptionOrNull() is CancellationException)
+                assertTrue(replaced.isActive && other.isActive)
+            } finally { finish.complete(Unit) }
+            assertTrue(replaced.await().isSuccess && other.await().isSuccess)
+        }
+    }
+
     @Test
     fun disconnectWhileWaitingForFirstTokenInterruptsTransportExactlyOnce() = runBlocking {
         withTimeout(5000) {

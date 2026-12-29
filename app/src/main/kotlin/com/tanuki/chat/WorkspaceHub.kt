@@ -107,6 +107,9 @@ internal class WorkspaceHub(
     private var scannedGeneration: Long? = null
     private val accountUpdates = Mutex()
     private val modelCatalog = ModelCatalog()
+    private val modelProbes by lazy {
+        ModelProbes(profiles, { (runtime.context.applicationContext as com.tanuki.TanukiApp).planAccounts.broker })
+    }
 
     // 登录状态、模型目录分别来自 DSH。凭据已保存并不表示远端已返回可用模型。
     private suspend fun synchronizeAccount(
@@ -703,6 +706,17 @@ internal class WorkspaceHub(
                     "dshStartId" to runtime.startRequestGeneration().toString())
             }
             "hubProfiles" -> profileView()
+            "hubTestModel" -> {
+                val data = requireNotNull(call.arguments as? Map<*, *>)
+                val pick = ModelProbePick.read(data)
+                modelProbes.test(pick) {
+                    !agents.remote && runtime.state.value.remote.usingPhone && pick.scope == agents.scopeId
+                }
+            }
+            "hubCancelModelTest" -> {
+                modelProbes.cancel(arg("lookup"))
+                null
+            }
             "hubAccess" -> mutations.withLock {
                 require(!agents.remote && runtime.state.value.remote.usingPhone)
                 val id=arg("profileId")

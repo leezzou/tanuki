@@ -91,6 +91,33 @@ class ModelCatalogTest {
         }
     }
 
+    @Test fun unauthenticatedMessagesGatewaysStillGetProtocolVersion() = runBlocking {
+        lateinit var page: Page
+        val result = ModelCatalog { url ->
+            Page(url, """{"data":[{"id":"demo"}]}""").also { page = it }
+        }.read(profile("anthropic").apply { remove("apiKey") }.put("noAuth", true))
+        assertEquals(listOf("demo"), result.models)
+        assertEquals("2023-06-01", page.getRequestProperty("anthropic-version"))
+        assertNull(page.getRequestProperty("x-api-key"))
+        assertNull(page.getRequestProperty("Authorization"))
+    }
+
+    @Test fun firstPageErrorsHaveSafeActionableMessagesWithoutRedirectOrRetry() = runBlocking {
+        for (status in listOf(302, 401, 403, 404, 429, 502)) {
+            val pages = mutableListOf<Page>()
+            val catalog = ModelCatalog { url ->
+                Page(url, "private-body fixture-only", status).also { pages.add(it) }
+            }
+            val result = runCatching { catalog.preview("one") { profile("openai") } }
+            val message = result.exceptionOrNull()?.message.orEmpty()
+            assertTrue(message, status.toString() in message)
+            assertFalse("fixture-only" in message || "private-body" in message || "catalog.invalid" in message)
+            if (status == 403) assertFalse("登录" in message || "网络" in message)
+            assertFalse(pages.single().instanceFollowRedirects)
+            assertEquals(1, pages.single().closes.get())
+        }
+    }
+
     @Test fun openRouterAdvancesByRawRowsEvenIfModelsAreDuplicated() = runBlocking {
         val urls = mutableListOf<URL>()
         val full = (1..100).joinToString(",") { """{"id":"same"}""" }

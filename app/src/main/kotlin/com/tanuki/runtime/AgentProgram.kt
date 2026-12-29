@@ -13,4 +13,11 @@ enum class AgentProgram(val title: String, executable: String) {
     CUSTOM("自定义 CLI", "douya-agent");
 
     val argv = listOf(executable)
+
+    // 仅约束豆芽启动的助手。普通终端和已有的用户配置不参与登录决策。
+    val requiresModelChannel: Boolean get() = this == CLAUDE || this == GEMINI
+    val allowsLoginTerminal: Boolean get() = when (this) {
+        OPENCODE, QWEN, GOOSE, PI, ANTIGRAVITY -> true
+        else -> false
+    }
 }

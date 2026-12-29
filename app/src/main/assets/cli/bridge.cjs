@@ -13,6 +13,7 @@ const commands = {
   ANTIGRAVITY:'agy', QWEN:'qwen', GOOSE:'goose', PI:'pi', CUSTOM:'douya-agent'
 };
 const program = process.argv[1];
+const apiOnly = program === 'CLAUDE' || program === 'GEMINI';
 // 本机 Goose 会把 --with-extension 写入会话，并在 --resume 时自动重启旧命令。
 // 只由豆芽持久化已确认的文字上下文。SSH 没有本机工具，继续使用官方命名会话。
 const localGoose = program === 'GOOSE' && typeof douyaToolHost !== 'undefined';
@@ -170,6 +171,14 @@ function init(frame) {
   const apiKey = noAuth && program !== 'CUSTOM' ? 'douya-local' : frame.apiKey ?? '';
   const provider = frame.provider ?? '';
   check([model,apiKey,baseUrl,provider].every(s => typeof s === 'string' && !/[\x00-\x1f\x7f]/.test(s)));
+  // Android 的本机与 SSH 桥都不能自动使用 CLI 个人登录。受管网关在上方生成占位配置，
+  // 直接渠道也必须明确提供端点和密钥（或显式无鉴权），确保子进程使用隔离目录。
+  if (apiOnly) {
+    if (!baseUrl || !apiKey.trim() || /^(?:Bearer\s|sk-ant-(?:oat|ort|sid|admin)|ya29\.)/i.test(apiKey.trim())) {
+      send({type:'error',reason:'channelRequired',message:'请在账号与模型中选择已授权模型'});
+      return shutdown();
+    }
+  }
   check(model.length <= 256 && !model.startsWith('-') && apiKey.length <= 8192 && baseUrl.length <= 2048);
   check(!provider || /^[a-zA-Z0-9][\w.-]{0,63}$/.test(provider));
   if (baseUrl) {
@@ -271,6 +280,77 @@ function gatewayProfile(env,{model,apiKey,provider,baseUrl},turn) {
   });
 }
 
+// Gemini 0.74 的受信工作区优先于用户配置，且 .gemini/.env 不受 ignoreLocalEnv 约束。
+// 只核对可能覆盖认证的字段，不修改用户的设置或系统策略。缺失文件是正常情况。
+const geminiAuth = {selectedType:'gemini-api-key',enforcedType:'gemini-api-key',useExternal:false};
+function geminiWorkspaceSafe() {
+  const read = file => {
+    const meta=fs.lstatSync(file,{throwIfNoEntry:false});
+    if (!meta) return;
+    check(meta.isFile() && meta.size<=512*1024 && fs.realpathSync(file)===file);
+    const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    try {
+      const info=fs.fstatSync(fd);
+      check(info.dev===meta.dev && info.ino===meta.ino && info.size===meta.size);
+      const buf=Buffer.alloc(info.size);
+      check(fs.readSync(fd,buf,0,buf.length,0)===buf.length);
+      return buf.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  };
+  const object=v=>v && typeof v==='object' && !Array.isArray(v);
+  try {
+    const cwd=fs.realpathSync(process.cwd());
+    const system=process.platform==='darwin' ? '/Library/Application Support/GeminiCli' :
+      process.platform==='win32' ? 'C:\\ProgramData\\gemini-cli' : '/etc/gemini-cli';
+    let ignoreLocal=true;
+    for (const dir of [path.join(cwd,'.gemini'),system]) {
+      const raw=read(path.join(dir,'settings.json'));
+      if (raw===undefined) continue;
+      // 官方配置允许 JSON 注释，保留字符串内的斜杠及转义。
+      const cfg=JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+        part=>part[0]==='"'?part:' '));
+      check(object(cfg));
+      if (Object.hasOwn(cfg,'security')) {
+        check(object(cfg.security));
+        if (Object.hasOwn(cfg.security,'auth')) {
+          const auth=cfg.security.auth;
+          check(object(auth) && Object.keys(auth).every(k=>Object.hasOwn(geminiAuth,k) && auth[k]===geminiAuth[k]));
+        }
+      }
+      if (cfg.advanced?.ignoreLocalEnv!==undefined) ignoreLocal=cfg.advanced.ignoreLocalEnv===true;
+    }
+    // 按 CLI 的顺序只检查最先命中的 dotenv。仅匹配变量名，值不写出、不用于认证。
+    for (let dir=cwd;;dir=path.dirname(dir)) {
+      for (const name of ignoreLocal?['.gemini/.env']:['.gemini/.env','.env']) {
+        const raw=read(path.join(dir,name));
+        if (raw===undefined) continue;
+        return !/^\s*(?:export\s+)?(?:GEMINI_(?:API_KEY|MODEL|CLI_(?:AUTH_OVERRIDE|HOME|USE_COMPUTE_ADC|SYSTEM_\w+|TRUST\w*))|GOOGLE_(?:API_KEY|APPLICATION_CREDENTIALS|GEMINI_\w+|GENAI_\w+|CLOUD_\w+)|GCLOUD_PROJECT|CLOUD_SHELL|NODE_OPTIONS|NODE_PATH|ANTHROPIC_\w+)\s*(?:=|:\s)/im.test(raw);
+      }
+      if (dir===path.dirname(dir)) return true;
+    }
+  } catch { return false; }
+}
+
+// 开关工具不能改变登录来源。每轮只借用本渠道已确认的两类会话目录，不链接账号或设置。
+function geminiProfile(turn,env) {
+  const temp=turn.temp??=fs.mkdtempSync(path.join(env.HOME,'gemini-turn-'));
+  env.GEMINI_CLI_HOME=temp;
+  const parent=path.join(temp,'.gemini');
+  fs.mkdirSync(parent,{mode:0o700});
+  const profile=path.join(env.HOME,'.gemini');
+  for (const dir of [profile,path.join(profile,'tmp'),path.join(profile,'history')]) {
+    try { fs.mkdirSync(dir,{mode:0o700}); } catch (e) { if (e.code!=='EEXIST') throw e; }
+    check(fs.lstatSync(dir).isDirectory() && fs.realpathSync(dir)===dir);
+    if (dir===profile) continue;
+    // 保留客体内相对路径，PRoot 与原生装载器下都不能跳到别的渠道。
+    const link=path.join(parent,path.basename(dir));
+    fs.symlinkSync(path.relative(parent,dir),link);
+    check(fs.realpathSync(link)===dir);
+  }
+  const settings={security:{auth:geminiAuth},advanced:{ignoreLocalEnv:true},mcpServers:turn.geminiMcp};
+  fs.writeFileSync(path.join(parent,'settings.json'),JSON.stringify(settings),{flag:'wx',mode:0o600});
+}
+
 function environment(settings,turn) {
   if (settings.managed) {
     check(turn?.origin && turn.token);
@@ -296,7 +376,11 @@ function environment(settings,turn) {
       : isolatedHome(baseUrl,provider,separate ? [profileRevision,model] : []);
     for (const k of Object.keys(env)) if (k.startsWith('XDG_')) delete env[k];
   }
-  if (settings.managed) env.NO_PROXY=env.no_proxy='127.0.0.1';
+  if (apiOnly) {
+    // 独立桥没有 Android 网关。也仅给子进程本轮票据，真实密钥留在本桥的 forward 内。
+    for (const name of Object.keys(env)) if (/_PROXY$/i.test(name)) delete env[name];
+  }
+  if (settings.managed || apiOnly) env.NO_PROXY=env.no_proxy='127.0.0.1';
   switch (program) {
     case 'CODEX':
       if (baseUrl) {
@@ -310,17 +394,24 @@ function environment(settings,turn) {
       } else set('CODEX_API_KEY',apiKey);
       break;
     case 'CLAUDE':
-      set('ANTHROPIC_API_KEY',apiKey);
-      set('ANTHROPIC_BASE_URL',sdkRoot(baseUrl,'/v1'));
+      if (!turn) break;
+      env.CLAUDE_CONFIG_DIR=path.join(env.HOME,'.claude');
+      if (fs.lstatSync(env.CLAUDE_CONFIG_DIR,{throwIfNoEntry:false}))
+        check(fs.lstatSync(env.CLAUDE_CONFIG_DIR).isDirectory() && fs.realpathSync(env.CLAUDE_CONFIG_DIR)===env.CLAUDE_CONFIG_DIR);
+      env.CLAUDE_CODE_SIMPLE='1';
+      // Linux 上强制该可选项会让官方 CLI 依赖 bubblewrap，PRoot 下连首个请求都无法发出。
+      // 保留调用方明确要求的额外隔离。默认仍只传白名单和本轮回环票据。
+      if (/^(1|true|yes|on)$/i.test(process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB || ''))
+        env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB='1';
+      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=env.DISABLE_AUTOUPDATER='1';
+      env.ANTHROPIC_API_KEY=turn.token;
+      env.ANTHROPIC_BASE_URL=turn.origin+new URL(sdkRoot(baseUrl,'/v1')).pathname.replace(/\/+$/,'');
       break;
     case 'GEMINI':
-      if (baseUrl) {
-        profileSetting(env.HOME,'.gemini','settings.json',
-          JSON.stringify({security:{auth:{selectedType:'gemini-api-key'}}}));
-        // 自定义网关同样遵守用户在交互界面做出的工作区信任选择。
-        env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = path.join(process.env.HOME,'.gemini','trustedFolders.json');
-      }
-      if (turn && trustedFolder) {
+      if (!turn) break;
+      // 保留用户在交互界面作出的目录信任选择。信任工作区不代表同意使用其中的账号。
+      env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = path.join(process.env.HOME,'.gemini','trustedFolders.json');
+      if (trustedFolder) {
         const folder = workspaceIdentity();
         check(folder && folder.id === trustedFolder);
         turn.temp = fs.mkdtempSync(path.join(fs.realpathSync(env.HOME),'gemini-turn-'));
@@ -328,8 +419,9 @@ function environment(settings,turn) {
         fs.writeFileSync(file,JSON.stringify({[folder.cwd]:'TRUST_FOLDER'}),{mode:0o600,flag:'wx'});
         env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = file;
       }
-      set('GEMINI_API_KEY',apiKey);
-      set('GOOGLE_GEMINI_BASE_URL',sdkRoot(baseUrl,'/v1beta'));
+      env.GEMINI_API_KEY=turn.token;
+      env.GOOGLE_GEMINI_BASE_URL=turn.origin+new URL(sdkRoot(baseUrl,'/v1beta')).pathname.replace(/\/+$/,'');
+      env.GOOGLE_GENAI_USE_GCA=env.GOOGLE_GENAI_USE_VERTEXAI=env.GEMINI_CLI_USE_COMPUTE_ADC='false';
       break;
     case 'QWEN':
       // 豆芽已用首条消息生成标题。不要在回答后再请求一次计费模型生成标题。
@@ -423,7 +515,9 @@ function invocation(text) {
       args.push('-');
       break;
     case 'CLAUDE':
-      args = ['--print','--verbose','--output-format','stream-json','--include-partial-messages',...modelArgs,...resume];
+      // --bare 禁用个人 OAuth 和钥匙串。只加载 local-tools 显式提供的本轮 MCP。
+      args = ['--print','--bare','--verbose','--output-format','stream-json','--include-partial-messages',
+        '--strict-mcp-config','--setting-sources','','--disable-slash-commands',...modelArgs,...resume];
       break;
     case 'GEMINI':
       args = ['--prompt','','--output-format','stream-json',...modelArgs,...resume];
@@ -563,6 +657,7 @@ function readEvent(turn,event) {
   }
   function append(value) {
     if (typeof value !== 'string' || !value) return;
+    if (apiOnly && config.managed && (!turn.authorized || turn.pendingModel)) return;
     if (config.verifyPlainHistory && !turn.modelStarted) turn.unknownHistory=true;
     turn.answer += value;
     check(turn.answer.length <= 4 * 1024 * 1024);
@@ -732,10 +827,13 @@ function finish(turn,code) {
     try { consume(turn,'',true); } catch { turn.failed = true; }
   }
   const incomplete = turn.failed || turn.modelStopped || turn.pendingModel || code !== 0 || !turn.answer.trim();
+  if (turn.workspaceAuth && !turn.cancelled) return send({type:'error',reason:'workspaceAuth'});
+  // Gemini 在信任提示前还未交付用户问题，不能因此丢弃已核验的原生恢复标识。
+  const trust = program === 'GEMINI' && code === 55 && !turn.failed && !turn.answer && !turn.id && !trustedFolder;
   if (config.managed && (!turn.authorized || turn.pendingModel) &&
-      (turn.denied || turn.cancelled || turn.reasoningError || incomplete)) sessionId=undefined;
+      (turn.denied || turn.cancelled || turn.reasoningError || incomplete && !trust)) sessionId=undefined;
   if (turn.cancelled) return send({type:'done',reason:'cancelled'});
-  if (program === 'GEMINI' && code === 55 && !turn.failed && !turn.answer && !turn.id && !trustedFolder) {
+  if (trust) {
     const folder = workspaceIdentity();
     if (folder && folder.id === turn.workspace) trustRequest = {id:folder.id,text:turn.text};
     return send({type:'error',reason:trustRequest ? 'workspaceTrust' : 'workspaceDenied'});
@@ -780,7 +878,8 @@ function finish(turn,code) {
 // 部分 SDK 会将非标准鉴权头跟随 307 转给其他服务。只允许本轮 CLI 请求固定推理路径，
 // 由桥补充真实密钥并流式转发。永不跟随重定向，也不转交 Cookie、Location 或诊断正文。
 function forward(turn,req,res) {
-  const {provider,model,baseUrl,noAuth,apiKey} = config;
+  const {model,baseUrl,noAuth,apiKey} = config;
+  const provider = apiOnly ? (program==='GEMINI'?'google':'anthropic') : config.provider;
   const google = provider === 'google', anthropic = provider === 'anthropic';
   const header = google ? 'x-goog-api-key' : anthropic ? 'x-api-key' : 'authorization';
   const prefix = google || anthropic ? '' : 'Bearer ';
@@ -791,6 +890,7 @@ function forward(turn,req,res) {
     res.writeHead(400,{'content-type':'application/json'}).end('{"error":{"message":"Channel unavailable"}}');
   };
   if (active !== turn || turn.stopping || req.method !== 'POST' || req.headers[header] !== prefix+turn.token) return fail();
+  if (google && !validGatewayModel(model)) return fail();
   const googleId = /^(models|tunedModels)\//.test(model) ? model : 'models/'+model;
   const endpoint = google ? sdkRoot(baseUrl,'/v1beta')+'/v1beta/'+googleId+':streamGenerateContent'
     : anthropic ? sdkRoot(baseUrl,'/v1')+'/v1/messages' : baseUrl.replace(/\/+$/,'')+'/chat/completions';
@@ -832,7 +932,7 @@ function authorize(turn) {
       turn.access.delete(request);
       if(route) {
         turn.authorized=true;
-        turn.hosted=route.provider==='plan'||route.provider==='deepseek-login';
+        turn.hosted=route.core===1||route.provider==='plan'||route.provider==='deepseek-login';
       }
       if(route?.apiKey)turn.secret=route.apiKey;
       resolve(route);
@@ -872,7 +972,7 @@ function prompt(text,approve,tools,reasoningEffort) {
       send(frame);
     },()=>active===turn && !turn.stopping && !turn.cancelled && !turn.modelStopped,()=>!turn.pendingModel);
   }
-  const proxy = config.managed || (config.baseUrl && (program === 'PI' || program === 'OPENCODE'));
+  const proxy = config.managed || (config.baseUrl && (apiOnly || program === 'PI' || program === 'OPENCODE'));
   if (!proxy && !turn.device) return launch(turn,request);
   turn.token = randomUUID();
   turn.access = new Map();
@@ -959,6 +1059,10 @@ function checkWorkspaceError(stream,turn) {
 function launch(turn,{args,input}) {
   let child;
   try {
+    if (program==='GEMINI' && !geminiWorkspaceSafe()) {
+      turn.workspaceAuth=true;
+      return finish(turn,1);
+    }
     // 自行安装的程序固定原路径，受管程序每轮启动前重新解析已核验版本。
     if (managedBinary) binary = resolveBinary(config.managed);
     if (config.managed && program === 'CODEX') {
@@ -971,6 +1075,7 @@ function launch(turn,{args,input}) {
     }
     const env=environment(config,turn);
     if (turn.device) douyaToolHost.configure(turn,program,args,env);
+    if (program==='GEMINI') geminiProfile(turn,env);
     if (turn.agy) {
       const deny=['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','download_url(*)'];
       if (!turn.agy.allow.length) deny.push('mcp(*)');

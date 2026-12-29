@@ -4,7 +4,7 @@
 
 ## 第一次连接
 
-1. 电脑安装 Node.js 长期支持版（至少 22.13）和要用的官方 CLI。先在电脑上确认助手能启动并已完成所需的登录。Linux 和 macOS 需要 openssl，Windows 使用系统 PowerShell 和 .NET。
+1. 电脑安装 Node.js 长期支持版（至少 22.13）和要用的官方 CLI。Claude Code 需要单独的 API Key，按下文配置。其他助手按各自要求在电脑登录。Linux 和 macOS 需要 openssl，Windows 使用系统 PowerShell 和 .NET。
 2. 完整解压 douya-host.zip。Windows 双击 start.cmd，macOS 打开 start.command，Linux 在解压目录运行 `./start.command`。三个系统也可以在解压目录运行 `node host-service/host.cjs`。
 3. 输入完整项目目录，选择允许这部手机使用的助手。再选手机可达的本机局域网地址。只选择 127.0.0.1 时，仅电脑本机或已配置的隧道能访问。
 4. 文件管理默认关闭。可以授权浏览下载，或允许另存新文件。核对账号、项目、工具和计费后再确认。
@@ -26,6 +26,20 @@
 优先保留原配对。重启电脑端时选择原项目、助手、文件权限和手机能访问的原地址。手机断开不影响电脑已经收到的任务，关闭电脑端进程会中断运行中的任务。
 
 要改为另一份授权，请先在电脑按 d 核对并撤销旧设备，再移除手机里的旧记录，重新配对。新配对有独立身份，看不到旧配对的会话。
+
+## Claude Code 只用独立 API Key
+
+Claude Code 不使用订阅、系统钥匙串、通用密钥变量或个人 CLI 的登录状态。请安装支持 [裸模式](https://code.claude.com/docs/en/cli-reference) 的官方 Claude Code 2.1.81 或更高版本。费用按所选 API 服务结算。电脑端也不接入 Gemini 订阅。
+
+用电脑上的密钥管理器，给此次启动的 Node.js 进程单独注入 `DOUYA_ANTHROPIC_API_KEY`。在 Bash 或 zsh 下，也可在解压目录运行下面的命令，然后输入专用 API Key 并回车。输入时不回显，退出后不会保留在当前终端。不要把密钥写进项目、启动参数、启动脚本或手机聊天。
+
+```sh
+( set +x; IFS= read -rs DOUYA_ANTHROPIC_API_KEY && export DOUYA_ANTHROPIC_API_KEY && exec node host-service/host.cjs )
+```
+
+默认请求 `https://api.anthropic.com`。仅在明确使用自己的 [Messages API 网关](https://code.claude.com/docs/en/llm-gateway) 时，才为该进程另设 `DOUYA_ANTHROPIC_BASE_URL`。请使用对应网关的 Key。该地址会收到请求和密钥，必须是可信的 HTTPS 服务或本机回环地址。可含路径前缀，例如 `https://gateway.example.com/anthropic`，不含用户信息、查询、片段或 `/v1/messages`。不跟随重定向。
+
+豆芽只向官方 CLI 提供单轮回环票据，停用工具、扩展和 MCP。电脑服务将会话保存在专属数据目录下的 `claude-api` 中。恢复原对话需使用同一项目、配对、地址和密钥。旧个人会话、换密钥或换网关后请新建对话。不会删除个人登录和原会话。未配置时可继续使用其他助手。
 
 ## 授权范围
 

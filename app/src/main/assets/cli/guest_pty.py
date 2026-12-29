@@ -14,8 +14,6 @@ import termios
 import time
 
 PROGRAMS = {
-    "CLAUDE": ("claude", "auth", "login"),
-    "GEMINI": ("gemini",),
     "OPENCODE": ("opencode", "providers", "login"),
     "QWEN": ("qwen",),
     "GOOSE": ("goose", "configure"),

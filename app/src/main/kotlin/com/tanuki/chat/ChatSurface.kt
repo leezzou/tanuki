@@ -350,6 +350,8 @@ internal fun ChatSurface(
                     result.error("cli_local_account", DSH_SIGN_IN_NEEDED, null)
                 } catch (_: CliSelectionChanged) {
                     result.error("channel_changed", "无法确认原渠道，请重新选择助手和模型", null)
+                } catch (e: ModelCatalogHttpError) {
+                    result.error("chat", e.message, null)
                 } catch (_: Exception) {
                     val message = when (call.method) {
                         "desktop", "hostPick", "hostDisconnect" -> "设备状态已变化，请重新选择"

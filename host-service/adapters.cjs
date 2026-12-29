@@ -12,7 +12,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 // 这些程序须由电脑操作者确认沿用原有配置后，才能放入授权清单。
 const programs = new Map([
   ['CODEX', { name: 'Codex', inheritsExtensions: true, command: 'codex', packages: [['@openai/codex', 'bin/codex.js']] }],
-  ['CLAUDE', { name: 'Claude Code', inheritsExtensions: true, command: 'claude', packages: [['@anthropic-ai/claude-code', 'cli.js', 'bin/claude.exe']] }],
+  ['CLAUDE', { name: 'Claude Code', inheritsExtensions: false, command: 'claude', packages: [['@anthropic-ai/claude-code', 'cli.js', 'bin/claude.exe']] }],
   ['PI', { name: 'Pi', command: 'pi', packages: [
     ['@earendil-works/pi-coding-agent', 'dist/cli.js', 'dist/bundle/cli.js'], ['@mariozechner/pi-coding-agent', 'dist/cli.js'],
   ] }],
@@ -56,7 +56,7 @@ function isInside(dir, file) {
 function childEnvironment(cwd) {
   const env = { NO_COLOR: '1', TERM: 'dumb', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', PI_OFFLINE: '1' };
-  // 官方工具自行使用电脑上的登录状态。不转交宿主服务变量、运行时注入选项或 API Key。
+  // 仅保留必要路径和语言，不转交宿主服务变量、注入选项或密钥。Claude 再替换为独立目录。
   for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'WINDIR',
     'ProgramFiles', 'TMP', 'TEMP', 'TMPDIR', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
     'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'LANG', 'LC_ALL', 'LC_CTYPE']) {
@@ -302,7 +302,7 @@ function openChild(spec, args) {
       const killer = path.join(env.SystemRoot, 'System32', 'taskkill.exe');
       await new Promise(resolve => {
         const task = spawn(killer, ['/PID', String(child.pid), '/T', '/F'], {
-          shell: false, windowsHide: true, env, stdio: 'ignore', timeout: 2000,
+          shell: false, windowsHide: true, env: { SystemRoot: env.SystemRoot }, stdio: 'ignore', timeout: 2000,
         });
         task.once('error', resolve);
         task.once('exit', resolve);
@@ -328,11 +328,20 @@ async function discover({ cwd, agents }) {
   for (const id of new Set(agents)) {
     const program = programs.get(id);
     if (!program) continue;
+    if (id === 'CLAUDE' && !claudeConfigured()) {
+      result.push({ id, name: 'Claude Code · 需电脑 API Key', available: false, version: '', inheritsExtensions: false });
+      continue;
+    }
     let version = '';
     if (program.command) {
       let proc;
       try {
         const bin = locate(program, dir, env);
+        if (id === 'CLAUDE') {
+          version = await claudeVersion(bin, dir, env);
+          result.push({ id, name: program.name, version, available: Boolean(version), inheritsExtensions: false });
+          continue;
+        }
         proc = openChild({ bin, cwd: dir, env }, ['--version']);
         let output = '';
         proc.child.stdin.end();
@@ -450,6 +459,219 @@ function filePermission(spec, params) {
   if (identity) return { absolute, relative, access, identity };
 }
 
+// 只接收本次电脑端进程专用的配置。启动时即从可继承环境移除，不回退到通用变量或系统登录。
+// 仅导出可用性，真实密钥只用于本进程发送已选地址的 API 请求。
+const claudeSettings = new WeakMap();
+function claudeApi() {
+  const env = process.env;
+  if (claudeSettings.has(env)) return claudeSettings.get(env);
+  const key = env.DOUYA_ANTHROPIC_API_KEY;
+  const raw = env.DOUYA_ANTHROPIC_BASE_URL || 'https://api.anthropic.com';
+  delete env.DOUYA_ANTHROPIC_API_KEY;
+  delete env.DOUYA_ANTHROPIC_BASE_URL;
+  claudeSettings.set(env, null);
+  if (!key || !/^[!-~]{1,4096}$/.test(key) || /^(?:sk-ant-(?:oat|ort|sid|admin)|bearer\b)/i.test(key) ||
+      env.NODE_DEBUG || env.NODE_DEBUG_NATIVE || raw.length > 2048 ||
+      !/^https?:\/\/[a-zA-Z0-9.[\]:-]+(?:\/[a-zA-Z0-9._/-]*)?$/.test(raw) ||
+      /\/\.{1,2}(?:\/|$)/.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    if (!url.hostname || url.username || url.password || url.port === '0') return null;
+    if (url.protocol === 'http:') {
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
+      if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+    }
+    // 保留用户明确指定的路径前缀；只补全一次 /v1/messages。
+    const base = url.origin + url.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
+    if (base.endsWith('/v1/messages')) return null;
+    const setting = { key, base };
+    claudeSettings.set(env, setting);
+    return setting;
+  } catch { return null; }
+}
+function claudeConfigured() {
+  return Boolean(claudeApi());
+}
+
+// 配置和会话只写入电脑服务的私有目录。探测、不同项目、会话和计费来源各自隔离。
+// 旧个人会话没有这个私有目录，不能让 --resume 去检索个人登录或借别人的会话续接。
+function claudeEnvironment(env, cwd, session) {
+  try {
+    const api = claudeApi();
+    requireValue(api);
+    const parent = canonical(windows ? env.LOCALAPPDATA : env.HOME, cwd);
+    const root = path.join(parent, windows ? 'DouyaHost' : '.douya-host');
+    external(root, cwd);
+    requireValue(!isInside(root, cwd));
+    const { privateDir } = require('./identity.cjs');
+    const storage = privateDir(root);
+    requireValue(fs.realpathSync.native(storage) === root);
+    const host = require('node:process');
+    function child(dir, name, existing = false) {
+      const file = path.join(dir, name);
+      if (!existing && !fs.existsSync(file)) fs.mkdirSync(file, { mode: 0o700 });
+      const st = fs.lstatSync(file);
+      requireValue(st.isDirectory() && fs.realpathSync.native(file) === file &&
+        (host.platform === 'win32' || st.uid === host.getuid() && !(st.mode & 0o077)));
+      return file;
+    }
+    const dir = child(storage, 'claude-api');
+    const id = session ? require('node:crypto').createHmac('sha256', api.key)
+      .update(JSON.stringify([api.base, cwd, session.workspaceId, session.sessionId])).digest('hex') : 'probe';
+    const home = child(dir, id, Boolean(session?.resumeId));
+    const config = child(home, 'config', Boolean(session?.resumeId));
+    const tmp = child(home, 'tmp');
+    const isolated = { ...env, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SIMPLE: '1',
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+      DISABLE_ERROR_REPORTING: '1', API_MAX_RETRIES: '0', HOME: home, USERPROFILE: home,
+      APPDATA: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, XDG_STATE_HOME: home,
+      XDG_DATA_HOME: home, XDG_CACHE_HOME: home, TMP: tmp, TEMP: tmp, TMPDIR: tmp };
+    // Linux 上额外启用环境清理会强制要求 bubblewrap。只继承明确的启用意愿，绝不强制关闭。
+    if (host.platform === 'darwin' || /^(1|true|yes|on)$/i.test(host.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB || ''))
+      isolated.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+    delete isolated.CODEX_HOME;
+    return isolated;
+  } catch { throw fail('unavailable'); }
+}
+
+async function claudeVersion(bin, cwd, env) {
+  const clean = claudeEnvironment(env, cwd);
+  const proc = openChild({ bin, cwd: clean.HOME, env: clean }, ['--version', '--bare']);
+  try {
+    let output = '';
+    proc.child.stdin.end();
+    proc.child.stdout.on('error', () => {}).setEncoding('utf8').on('data', chunk => {
+      if (output.length < 128) output += chunk.slice(0, 128 - output.length);
+    });
+    const code = await Promise.race([proc.closed, delay(12_000, null, { ref: false })]);
+    const match = /^(\d{1,4})\.(\d{1,5})\.(\d{1,5}) \(Claude Code\)$/.exec(output.trim());
+    if (code !== 0 || !match) return '';
+    const [major, minor, patch] = match.slice(1).map(Number);
+    // 官方 2.1.81 才引入 --bare，明确关闭 OAuth 和钥匙串认证。
+    if (major < 2 || major === 2 && (minor < 1 || minor === 1 && patch < 81)) return '';
+    const version = [major, minor, patch].join('.');
+    return bin.version && version !== bin.version ? '' : version;
+  } finally { await proc.stop(); }
+}
+
+// 即使自定义端点错误地在响应正文中回显密钥，也不能落入 CLI 自身会话或手机。
+// 只保留可能被下一块补全的尾部；完整的 SSE 行应当立即写出。
+function withoutSecret(secret) {
+  const key = Buffer.from(secret);
+  let tail = Buffer.alloc(0);
+  return new (require('node:stream').Transform)({
+    transform(chunk, _, done) {
+      const bytes = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+      if (bytes.includes(key)) return done(fail('unavailable'));
+      let end = bytes.length;
+      if (bytes.at(-1) !== 10) {
+        for (let n = Math.min(key.length - 1, bytes.length); n > 0; n--) {
+          if (bytes[bytes.length - n] === key[0] && bytes.subarray(-n).equals(key.subarray(0, n))) {
+            end -= n;
+            break;
+          }
+        }
+      }
+      tail = bytes.subarray(end);
+      done(null, bytes.subarray(0, end));
+    },
+    flush(done) { done(null, tail); },
+  });
+}
+
+// 官方 --bare 支持 ANTHROPIC_BASE_URL。CLI 只获得本轮回环票据，不接触真实密钥。
+// 仅允许一次 Messages 请求和必要的计数；禁重定向、代理环境和自动重投，任何异常均关闭。
+async function claudeBridge(turn) {
+  const api = claudeApi();
+  requireValue(api, 'unavailable');
+  const http = require('node:http');
+  const { pipeline } = require('node:stream/promises');
+  const controller = new AbortController();
+  const ticket = require('node:crypto').randomBytes(32).toString('hex');
+  let address, sent = false, counted = false, confirmed = false;
+  const server = http.createServer({ maxHeaderSize: 32 * 1024 }, async (req, res) => {
+    function reject(status = 403) {
+      if (res.headersSent || res.destroyed) return res.destroy();
+      res.writeHead(status, { 'content-type': 'application/json', 'x-should-retry': 'false', connection: 'close' });
+      res.end('{"type":"error","error":{"type":"api_error","message":"API unavailable"}}');
+    }
+    req.on('error', () => {});
+    res.on('error', () => {});
+    const h = req.headers;
+    const path = /^\/v1\/messages(\/count_tokens)?(?:\?beta=true)?$/.exec(req.url);
+    if (!path || !address || controller.signal.aborted || req.method !== 'POST' || h.host !== address ||
+        h.origin || h.authorization || h['x-api-key'] !== ticket || h['content-encoding'] ||
+        !/^application\/json(?:;|$)/i.test(h['content-type'] || '') || sent || (path[1] && counted)) return reject();
+    if (path[1]) counted = true;
+    else sent = true;
+    const local = new AbortController();
+    const signal = AbortSignal.any([controller.signal, local.signal]);
+    res.once('close', () => { if (!res.writableFinished) local.abort(); });
+    let status = 502;
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        requireValue(size <= 32 * 1024 * 1024);
+        chunks.push(chunk);
+      }
+      requireValue(size > 0 && !signal.aborted);
+      const headers = { 'content-type': 'application/json', 'content-length': size, 'x-api-key': api.key,
+        'anthropic-version': '2023-06-01', 'accept-encoding': 'identity' };
+      if (h['anthropic-beta'] && /^[a-zA-Z0-9,_. -]{1,8192}$/.test(h['anthropic-beta'])) {
+        headers['anthropic-beta'] = h['anthropic-beta'];
+      }
+      const transport = api.base.startsWith('https:') ? require('node:https') : http;
+      const upstream = await new Promise((resolve, rejectRequest) => {
+        const out = transport.request(api.base + req.url, { method: 'POST', headers, agent: false,
+          rejectUnauthorized: true, signal, timeout: 300_000 }, resolve);
+        out.once('error', rejectRequest);
+        out.once('timeout', () => out.destroy(fail('unavailable')));
+        out.end(Buffer.concat(chunks, size));
+      });
+      const type = upstream.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+      if (upstream.statusCode !== 200 || !['application/json', 'text/event-stream'].includes(type) ||
+          !['identity', undefined].includes(upstream.headers['content-encoding'])) {
+        if (upstream.statusCode >= 400 && upstream.statusCode <= 599) status = upstream.statusCode;
+        upstream.destroy();
+        throw fail('unavailable');
+      }
+      if (!path[1]) confirmed = true;
+      res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
+      await pipeline(upstream, withoutSecret(api.key), res, { signal });
+    } catch {
+      if (!path[1]) turn.failed = true;
+      reject(status);
+    }
+  });
+  server.maxConnections = 4;
+  let closing;
+  const close = () => closing ??= new Promise(resolve => {
+    controller.abort();
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    address = '127.0.0.1:' + server.address().port;
+    return { close, confirmed: () => confirmed,
+      env: { ANTHROPIC_BASE_URL: 'http://' + address, ANTHROPIC_API_KEY: ticket } };
+  } catch {
+    await close();
+    throw fail('unavailable');
+  }
+}
+
+// 若用户恰在本机监听建立期间撤权，关闭操作同样要等到入口和在途连接已释放。
+async function stopBridge(turn) {
+  const bridge = turn.bridge || await turn.opening.catch(() => null);
+  await bridge?.close();
+}
+
 const codexOptions = [
   'app-server', '--listen', 'stdio://',
   ...['check_for_update_on_startup=false', 'analytics.enabled=false', 'feedback.enabled=false',
@@ -479,6 +701,14 @@ class Adapter {
       taskId, text, patches: new Map(), content: new Map(), bytes: 0, early: [], earlySize: 0,
     };
     try {
+      if (this.spec.agentId === 'CLAUDE') {
+        turn.opening = claudeBridge(turn);
+        const bridge = await turn.opening;
+        if (this.closed || turn.finishing || this.turn !== turn) return bridge.close();
+        turn.bridge = bridge;
+        requireValue(workspaceIdentity(this.spec.cwd) === this.spec.identity, 'stale');
+        turn.claude = claudeEnvironment(this.spec.env, this.spec.cwd, this.spec.claude);
+      }
       if (this.spec.agentId !== 'CODEX') return this.print(turn);
       if (this.proc) return this.startTurn(turn);
       const grant = this.spec.permissions;
@@ -493,7 +723,9 @@ class Adapter {
   }
 
   start(args) {
-    const proc = this.proc = openChild(this.spec, args);
+    const turn = this.turn;
+    const proc = this.proc = openChild(turn?.bridge ?
+      { ...this.spec, env: { ...turn.claude, ...turn.bridge.env } } : this.spec, args);
     this.read(proc).catch(() => this.close());
   }
 
@@ -546,6 +778,7 @@ class Adapter {
   async finish(turn, type, data = {}) {
     if (this.turn !== turn || turn.finishing || this.closed) return;
     turn.finishing = true;
+    if (turn.opening) await stopBridge(turn);
     clearTimeout(turn.timer);
     if (turn.cancelling) { type = 'cancelled'; data = {}; }
     if (type !== 'complete') {
@@ -559,6 +792,7 @@ class Adapter {
 
   async close() {
     this.closed = true;
+    if (this.turn?.opening) await stopBridge(this.turn);
     clearTimeout(this.turn?.timer);
     this.turn = undefined;
     await this.proc?.stop();
@@ -801,7 +1035,7 @@ class Adapter {
     const claude = this.spec.agentId === 'CLAUDE';
     if (!claude) turn.expectedSession = this.native || randomUUID();
     const args = claude ? [
-      '--print', '--verbose', '--output-format', 'stream-json', '--include-partial-messages',
+      '--print', '--bare', '--verbose', '--output-format', 'stream-json', '--include-partial-messages',
       '--tools', '', '--permission-mode', 'dontAsk', '--disable-slash-commands', '--setting-sources', '',
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       ...(this.native ? ['--resume', this.native] : []),
@@ -838,6 +1072,11 @@ class Adapter {
     }
     if (!turn.verified) return;
     if (claude) {
+      // 电脑指定的 API 未返回成功之前，不能把别的来源或 CLI 诊断当成助手答复。
+      if (['assistant', 'stream_event', 'result'].includes(type) && !turn.bridge.confirmed()) {
+        turn.failed = true;
+        return;
+      }
       if (type === 'system' && frame.subtype === 'init') await this.model(turn, frame.model);
       if (type === 'stream_event') {
         const event = frame.event;
@@ -885,15 +1124,22 @@ async function launch({ agentId, cwd, emit, sessionId, workspaceId, resumeId, pe
     typeof workspaceId === 'string' && workspaceId.length > 0);
   requireValue(!resumeId || nativeId(resumeId));
   requireValue(Array.isArray(permissions) && permissions.includes('chat'), 'forbidden');
+  if (agentId === 'CLAUDE') requireValue(claudeConfigured(), 'unavailable');
   const dir = workspace(cwd);
   const env = childEnvironment(dir);
   const bin = locate(program, dir, env);
   const adapter = new Adapter({ agentId, cwd: dir, identity: workspaceIdentity(dir),
     bin, env, emit, resumeId, permissions: new Set(permissions) });
+  if (agentId === 'CLAUDE') {
+    requireValue(await claudeVersion(bin, dir, env), 'unavailable');
+    requireValue(workspaceIdentity(dir) === adapter.spec.identity && commandIdentity(bin, dir) === bin.identity, 'stale');
+    adapter.spec.claude = { sessionId, workspaceId, resumeId };
+    claudeEnvironment(env, dir, adapter.spec.claude);
+  }
   return {
     send: event => adapter.send(event), cancel: taskId => adapter.cancel(taskId),
     close: () => adapter.close(), answer: event => adapter.answer(event),
   };
 }
 
-module.exports = { launch, discover };
+module.exports = { launch, discover, claudeConfigured };

@@ -825,6 +825,8 @@ internal class AgentPool(
               customRevision: String? = null, customIdentity: String? = null, permission: DshStartPermission? = null) {
         check(sameHost())
         check(if (remote) choice == null && confirmed == null else (choice != null) xor (confirmed != null))
+        if (program.requiresModelChannel && (remote || choice == null && confirmed?.pick == null))
+            throw CliSelectionChanged()
         check(!relayOnly)
         check(setup.active != program)
         all.values.filter { it.emptyFailure() }.forEach(::remove)
@@ -955,6 +957,9 @@ internal class AgentPool(
                         throw CliSession.Failure("程序已更换，历史仅供查看。请重新选择自定义 CLI")
                     value
                 }
+                // 旧归档和 SSH 重连同样不能恢复个人登录。保留历史和草稿，不自动切换计费账号。
+                if (remote && program.requiresModelChannel)
+                    throw CliSession.Failure("SSH 暂不支持为此助手选择模型渠道，请在手机上使用")
                 val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
                     if (program == AgentProgram.ANTIGRAVITY && (choice != null || pinned?.pick != null || confirmed?.pick != null ||
                             previous.startsWith("managed|")) && !managedAntigravityReady)
@@ -977,6 +982,10 @@ internal class AgentPool(
                         throw CliSession.Failure(CliSession.AGY_VERSION)
                     if (bound != null) Triple("managed|${bound.revision}|${bound.model}", bound.config(), bound)
                     else {
+                        if (program.requiresModelChannel) {
+                            reselect = true
+                            throw CliSession.Failure("请在「账号与模型」选择已授权的模型后新建对话")
+                        }
                         val fixed = pinned ?: confirmed ?: choice?.let(CliSelection::launched)
                         val (binding, settings, guard) = accounts.directConnection(program,fixed)
                         val login = runtime.context.getSharedPreferences("douya-login", 0).getString(program.name, "")
@@ -1122,6 +1131,7 @@ internal class AgentPool(
     fun chooseModel(id: String, ticket: String, selection: CliSelection, keep: Boolean) {
         val source = checkNotNull(current)
         check(!remote && sameHost() && source.id == id && !projectReview.busy && !rounds.active)
+        if (source.program.requiresModelChannel && selection.pick == null) throw CliSelectionChanged()
         val request = source.models.begin(ticket, selection, keep)
         // 先阻止并发提交到旧渠道。正式切换前的快照也不包含未来指令或新渠道凭据。
         save(source)

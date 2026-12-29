@@ -143,6 +143,9 @@ def runtime_layout(archive: zipfile.ZipFile, version: str | None, code: int | No
             assets += (KERNEL, "assets/flutter_assets/isolate_snapshot_data")
         else:
             libraries += (AOT_LIB,)
+    if code is not None and code >= 64:
+        libraries += ("lib/arm64-v8a/libdouya-magpie.so",)
+        assets += ("assets/licenses/Magpie-MIT.txt", "assets/licenses/Magpie-dependencies.txt")
     if code is not None and code >= 49:
         libraries += ("lib/arm64-v8a/libdouya-project.so",)
         assets += ("assets/cli/mcp-session.cjs", "assets/cli/local-tools.cjs", "assets/tools/douya-mcp.mjs")
