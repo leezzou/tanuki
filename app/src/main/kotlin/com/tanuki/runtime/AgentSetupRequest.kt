@@ -33,6 +33,10 @@ internal class BundledCliScripts(private val read: (String) -> ByteArray) {
         compile("$gateway\nconst douyaToolSource='$schema';\n$local\n$bridge")
     }
 
+    private val sshChannel by lazy { read("cli/ssh-channel.cjs").decodeToString() }
+    val sshInventory = lazy { checked(compile("$sshChannel\n$setup") + "(require,module);") }
+    val sshBridge = lazy { checked(compile("$gateway\n$sshChannel\n$bridge") + "(require,module);") }
+
     val basic = lazy { checked(compile("$gateway\n\n$bridge") + "(require,module);") }
     val tools = lazy { checked("$withTools(require,module);") }
     val install = lazy { checked(compile(setup) + "(require,module);") }
@@ -85,7 +89,8 @@ class AgentSetupRequest private constructor(
     private val source: String,
     private val localOnly: Boolean = false,
     private val local: Lazy<String>? = null,
-    private val upgrade: AgentUpgrade? = null
+    private val upgrade: AgentUpgrade? = null,
+    private val ssh: Lazy<String>? = null
 ) {
     internal val kind get() = agentCommandKind(action, localOnly)
     internal val chatBridge: Boolean get() = kind == CommandKind.BRIDGE
@@ -103,16 +108,18 @@ class AgentSetupRequest private constructor(
 
     internal fun remoteCommand(): String {
         require(!localOnly)
-        val quoted = source.replace("'", "'\\''")
+        val quoted = (ssh?.value ?: source).replace("'", "'\\''")
+        // 专用桥从空白环境启动，杜绝 SSH 登录环境中的个人授权、代理口令或 Node 预加载项。
+        val clean = if (ssh == null) "" else "/usr/bin/env -i HOME=\"\$HOME\" PATH=\"\$PATH\" LANG=C.UTF-8 "
         return "${sshSearchPath()} && " +
-            "if command -v node >/dev/null 2>&1; then exec node -e '$quoted' -- ${arguments().joinToString(" ")}; " +
+            "if command -v node >/dev/null 2>&1; then exec ${clean}node -e '$quoted' -- ${arguments().joinToString(" ")}; " +
             "else printf 'START\\nNO_NODE\\n'; fi"
     }
 
     companion object {
         private var cache: BundledCliScripts? = null
 
-        // 不保存 Context。只有这里能为启动请求提供资产，远端请求不触发本机网关读取与压缩。
+        // 不保存 Context。只有这里能为启动请求提供资产，SSH 只在需要专用渠道时加载独立的压缩桥。
         @Synchronized private fun scripts(context: Context): BundledCliScripts {
             cache?.let { return it }
             val assets = context.applicationContext.assets
@@ -124,7 +131,8 @@ class AgentSetupRequest private constructor(
         internal fun launch(context: Context, program: AgentProgram): AgentSetupRequest {
             val scripts = scripts(context)
             val local = if (program in com.tanuki.agents.DeviceToolPolicy.supported) scripts.tools else scripts.basic
-            return AgentSetupRequest(program, "", scripts.bridge, local = local)
+            return AgentSetupRequest(program, "", scripts.bridge, local = local,
+                ssh = scripts.sshBridge.takeIf { program.requiresModelChannel })
         }
 
         internal fun login(context: Context, program: AgentProgram): AgentSetupRequest {
@@ -149,7 +157,7 @@ class AgentSetupRequest private constructor(
             val scripts = scripts(context)
             // 不将任何程序的私有目录加入 PATH。这里只使用公共的安装检查租约。
             return AgentSetupRequest(only ?: AgentProgram.CUSTOM, if (online) "UPDATES" else "INVENTORY",
-                scripts.setup, local = scripts.install)
+                scripts.setup, local = scripts.install, ssh = scripts.sshInventory)
         }
 
         internal fun update(context: Context, program: AgentProgram, upgrade: AgentUpgrade): AgentSetupRequest {

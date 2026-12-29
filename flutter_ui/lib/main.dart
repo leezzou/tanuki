@@ -20,6 +20,8 @@ import 'tools/tools.dart';
 
 part 'desktop.dart';
 part 'host_drawer.dart';
+part 'task_inbox.dart';
+part 'desktop_care.dart';
 part 'network_chat.dart';
 part 'conversation.dart';
 part 'phone_start.dart';
@@ -377,12 +379,14 @@ class _Shortcut extends StatelessWidget {
     this.onTap, {
     this.compact = false,
     this.updateDot = false,
+    this.pending = 0,
   });
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final bool compact;
   final bool updateDot;
+  final int pending;
 
   @override
   Widget build(BuildContext context) {
@@ -402,13 +406,19 @@ class _Shortcut extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _UpdateMark(
-                  Icon(
-                    icon,
-                    color: theme.colorScheme.primary,
-                    size: compact ? 21 : 23,
+                Badge.count(
+                  count: pending,
+                  isLabelVisible: pending > 0,
+                  smallSize: 5,
+                  largeSize: 15,
+                  child: _UpdateMark(
+                    Icon(
+                      icon,
+                      color: theme.colorScheme.primary,
+                      size: compact ? 21 : 23,
+                    ),
+                    updateDot,
                   ),
-                  updateDot,
                 ),
                 SizedBox(height: compact ? 4 : 7),
                 FittedBox(
@@ -442,6 +452,51 @@ class _WorkbenchState extends State<Workbench> {
   ChatModel get chat => widget.chat;
 
   bool _newCliBusy = false;
+  MaterialPageRoute<void>? _inbox;
+  String _handledNotice = '';
+
+  void _showInbox() {
+    if (_inbox?.isActive == true || !mounted) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    _scaffold.currentState?.closeDrawer();
+    final owner = chat;
+    final route = MaterialPageRoute<void>(
+      builder: (_) => TaskInbox(chat: owner),
+    );
+    _inbox = route;
+    unawaited(
+      Navigator.of(context).push(route).whenComplete(() {
+        if (_inbox == route) _inbox = null;
+      }),
+    );
+  }
+
+  void _openNotice() {
+    final owner = chat;
+    final id = owner.taskBoard['open'];
+    if (id is! String || id.isEmpty || id == _handledNotice) return;
+    _handledNotice = id;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(owner, chat) || owner.taskBoard['open'] != id)
+        return;
+      if (_inbox?.isActive == true) {
+        Navigator.of(
+          context,
+        ).popUntil((route) => route == _inbox || route.isFirst);
+      } else {
+        _showInbox();
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            identical(chat, owner) &&
+            owner.taskBoard['open'] == id &&
+            _inbox?.isActive == true) {
+          unawaited(owner.action('tasks', {'op': 'shown', 'id': id}));
+        }
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    });
+  }
 
   // 新设备先由宿主选中。每次请求只打开一次选择器，不能代用户创建、发消息或启动 DSH。
   void _composeOnSelectedHost(_DrawerHosts hosts) {
@@ -538,6 +593,10 @@ class _WorkbenchState extends State<Workbench> {
   }
 
   void _open(String method) {
+    if (method == 'tasks') {
+      _showInbox();
+      return;
+    }
     FocusManager.instance.primaryFocus?.unfocus();
     final desktop = chat.desktop;
     if (desktop.isNotEmpty) {
@@ -800,7 +859,9 @@ class _WorkbenchState extends State<Workbench> {
         }
         final hosts = _DrawerHosts(chat);
         final desktop = chat.desktop;
-        if (desktop.isEmpty) _composeOnSelectedHost(hosts);
+        _openNotice();
+        if (desktop.isEmpty && _inbox?.isActive != true)
+          _composeOnSelectedHost(hosts);
         if (desktop.isEmpty && chat.flag('needsGuide'))
           return DouyaSetup(chat: chat);
         final id = chat.id;
@@ -1383,7 +1444,43 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
         ? ''
         : filter;
     final localBusy = hosts.inTransition || _hostPending;
+    final board = chat.taskBoard;
+    final attention = records(
+      board['items'],
+    ).where((row) => row['state'] == 'waiting' && row['online'] == true).length;
     final desktop = chat.desktop;
+    final hasComputerArchive =
+        desktop['phase'] == 'online' &&
+        _networkMap(desktop['care'])['archive'] == true;
+    void chooseStatus(_SessionFilter desired) {
+      if (desired != _SessionFilter.archived || desktop.isEmpty) {
+        _refine(() => _status = desired);
+        return;
+      }
+      // 电脑归档保存在原设备，需按授权单独分页。当前目录中的已结束对话仍属于普通列表。
+      final current = chat.desktop;
+      if (!mounted ||
+          localBusy ||
+          !hasComputerArchive ||
+          current['ticket'] != desktop['ticket'] ||
+          current['id'] != desktop['id'] ||
+          current['phase'] != 'online' ||
+          _networkMap(current['care'])['archive'] != true) {
+        return;
+      }
+      FocusManager.instance.primaryFocus?.unfocus();
+      final nav = Navigator.of(context);
+      if (!widget.wide) chat.home.currentState?.closeDrawer();
+      unawaited(
+        nav.push(
+          MaterialPageRoute<void>(
+            builder: (_) =>
+                DesktopCare(chat: chat, shown: desktop, openArchive: true),
+          ),
+        ),
+      );
+    }
+
     final remoteRows = desktop.isEmpty
         ? const <Wire>[]
         : _networkSessions(hosts.current);
@@ -1449,7 +1546,7 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
         ),
       ],
     );
-    // 充足高度时保留四个导航入口，键盘压缩窗口时移动同一棵子树，保留搜索焦点。
+    // 键盘压缩窗口时移动同一棵子树，保留搜索焦点。
     final header = Padding(
       key: _header,
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
@@ -1501,6 +1598,16 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
           Row(
             spacing: 6,
             children: [
+              if (board.isNotEmpty)
+                Expanded(
+                  child: _Shortcut(
+                    Icons.inbox_outlined,
+                    '任务',
+                    () => widget.onOpen('tasks'),
+                    compact: true,
+                    pending: attention,
+                  ),
+                ),
               for (final (method, icon, label)
                   in (desktop.isNotEmpty
                       ? _networkShortcuts(desktop)
@@ -1561,8 +1668,9 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                   child: Row(
                     children: [
                       for (final status in _SessionFilter.values)
-                        if (desktop.isEmpty ||
-                            status != _SessionFilter.archived)
+                        if (status != _SessionFilter.archived ||
+                            desktop.isEmpty ||
+                            hasComputerArchive)
                           Semantics(
                             selected: _status == status,
                             child: TextButton(
@@ -1583,7 +1691,7 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                                     ? colors.primary
                                     : colors.onSurfaceVariant,
                               ),
-                              onPressed: () => _refine(() => _status = status),
+                              onPressed: () => chooseStatus(status),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [

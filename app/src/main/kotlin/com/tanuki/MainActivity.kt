@@ -205,10 +205,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        manager.hosts.tasks.visible(true)
         startOnOpen(intent)
     }
 
     override fun onStop() {
+        manager.hosts.tasks.visible(false)
         manager.hosts.saveDrafts()
         launchRequest?.cancel()
         launchRequest = null
@@ -217,6 +219,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        manager.hosts.tasks.refresh()
         foregroundChecks?.cancel()
         foregroundChecks = lifecycleScope.launch {
             while (isActive) {
@@ -344,7 +347,10 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState?.getBoolean("pendingBrowserPage") == true) requestBrowserPage()
         consumeBrowserIntent(intent)
         consumeChatIntent(intent)
-        if (savedInstanceState == null) consumeUpdateIntent(intent)
+        if (savedInstanceState == null) {
+            consumeUpdateIntent(intent)
+            if (manager.hosts.tasks.notification(intent)) pendingPage = PageDestination.CHAT
+        }
         restoreExternalDocument(savedInstanceState)
         consumeExternalDocumentIntent(intent, restored = savedInstanceState != null)
         pendingBrowserState = savedInstanceState?.getBundle("agentBrowser")
@@ -1307,6 +1313,7 @@ class MainActivity : ComponentActivity() {
         consumeBrowserIntent(intent)
         consumeChatIntent(intent)
         consumeUpdateIntent(intent)
+        if (manager.hosts.tasks.notification(intent)) pendingPage = PageDestination.CHAT
         consumeExternalDocumentIntent(intent, restored = false)
     }
     private fun allowApplicationUpdate() {

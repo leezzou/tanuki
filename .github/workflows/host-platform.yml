@@ -2,7 +2,7 @@ name: Host platform
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
     paths:
       - 'host-service/**'
       - '.github/workflows/host-platform.yml'
@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: host-platform-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   native-cli:

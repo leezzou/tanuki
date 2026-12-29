@@ -77,6 +77,10 @@ internal class AgentSetup(
 
     fun frames() = states.values.toList()
 
+    fun sshRevision(program: AgentProgram): String? =
+        if (program.requiresModelChannel && active != program && !checking)
+            states[program]?.get("sshRevision") as? String else null
+
     /** 每次打开选择器只用一次只读检查。整批验证后再提交，不混合两个主机或两次检测的状态。 */
     suspend fun refresh(online: Boolean = false, inspect: suspend () -> AgentPipe) {
         if (active != null || checking || !scope.isActive) return
@@ -127,7 +131,10 @@ internal class AgentSetup(
                 // 重开面板的本地检测只验证安装状态，不丢掉刚查询到的同版本升级结果。
                 val keep = (!online || item["source"] == "LOCAL") && prior?.get("state") == "INSTALLED" && item["version"] != null &&
                     prior["version"] == item["version"] && prior["source"] in setOf("ONLINE","OFFLINE")
-                record(program, if (keep) requireNotNull(prior) else item + ("program" to program.name), inconclusive)
+                // 清单中撤销的 SSH 授权不能被上一轮在线版本信息带回来。
+                val row = if (keep) (requireNotNull(prior) - "sshRevision") +
+                    item.filterKeys { it == "sshRevision" } else item + ("program" to program.name)
+                record(program, row, inconclusive)
             }
         } finally {
             checking = false
@@ -276,9 +283,9 @@ private val installResults = checkResults + setOf("CHANGED", "NO_NPM", "NETWORK_
 /** SSH 对端只可回传有限的标识符和数值，拒绝带正文的消息、额外字段和无界输入。 */
 private class SetupReader(input: InputStream) {
     private val stream = input.buffered()
-    fun line(): String {
+    fun line(limit: Int = 76): String {
         val text = StringBuilder()
-        repeat(76) {
+        repeat(limit) {
             val byte = stream.read()
             if (byte == 10) return text.toString()
             require(byte in 65..90 || byte in 48..57 || byte == 95 || byte == 32 || byte == 46)
@@ -297,18 +304,25 @@ internal fun readProgramInventory(input: InputStream): Map<AgentProgram, Frame> 
     require(reader.line() == "START")
     val results = mutableMapOf<AgentProgram, Frame>()
     for (index in AgentProgram.entries.indices) {
-        val line = reader.line()
+        val line = reader.line(113)
         if (index == 0 && line == "NO_NODE") {
             reader.end()
             return AgentProgram.entries.associateWith { mapOf("state" to "NO_NODE") }
         }
-        val fields = line.split(' ')
+        val parts = line.split(' ')
+        val marker = parts.last().takeIf { it.startsWith("SSH_") }
+        val fields = if (marker == null) parts else parts.dropLast(1)
         require(fields.size == 2 || fields.size == 5)
         val key = AgentProgram.valueOf(fields[0])
         val state = fields[1]
         require(state in checkResults && key !in results)
         results[key] = buildMap {
             put("state", state)
+            if (marker != null) {
+                require(key.requiresModelChannel && state in setOf("AVAILABLE", "INSTALLED"))
+                require(marker.matches(Regex("SSH_[A-F0-9]{32}")))
+                put("sshRevision", marker.removePrefix("SSH_"))
+            }
             if (fields.size == 5) {
                 require(state == "INSTALLED" && key != AgentProgram.CUSTOM)
                 val version = fields[2]

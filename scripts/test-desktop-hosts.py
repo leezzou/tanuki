@@ -15,6 +15,7 @@ TEST = "com.tanuki.host.net.DesktopHostsDeviceTest#independentHostsRecoverWithou
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("pair", "connect", "two-files", "create", "waiting", "both-active", "return", "answer",
           "finish-a", "resume-b", "catch-up", "drop-a", "lost-a", "second-b", "recreate", "restore-b", "restore-history",
+          "files-roundtrip", "two-tasks", "keep-paused", "catch-up-a", "archived", "restored", "archived-history", "archive-verified",
           "key-store-restored")
 
 

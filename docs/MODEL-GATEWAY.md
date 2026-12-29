@@ -11,7 +11,7 @@ Claude Code 与 Gemini CLI 保留安装和运行能力。手机上的豆芽不�
 
 Claude 使用[官方 CLI 的隔离启动参数](https://code.claude.com/docs/en/cli-reference)，只把本轮允许的豆芽 MCP 工具显式传入。实测 2.1.358 在此模式提供 Bash、Edit 和 Read，浏览器工具可直接调用。不会自动加载个人命令、钩子或技能。Gemini 使用[API Key 认证](https://geminicli.com/docs/get-started/authentication/)，项目配置要求切换认证方式时，本次调用停止。请检查项目设置或选择其他项目。信任目录不代表授权项目代选账号。
 
-连接电脑时，手机不会把本机密钥发给电脑。[豆芽电脑端](DESKTOP-HOST.md)的 Claude Code 只使用该电脑上的专用 API Key，凭据留在电脑。0.1.59 的普通 SSH 会话暂不开放这两个助手。终端中由用户自行运行的命令、外部服务和自定义 CLI 有各自的配置。
+连接电脑时，手机不会把本机密钥发给电脑。[豆芽电脑端](DESKTOP-HOST.md)的 Claude Code 只使用该电脑上的专用 API Key，凭据留在电脑。SSH 上的 Claude Code 与 Gemini CLI 也只接受该电脑[单独指定的 API Key 和模型](REMOTE-HOST.md#ssh-上的-claude-code-和-gemini-cli)，仅开放文字对话。终端中由用户自行运行的命令、外部服务和自定义 CLI 有各自的配置。
 
 ## 本机请求经过哪些组件
 

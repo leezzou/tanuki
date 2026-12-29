@@ -1,8 +1,9 @@
 name: verify
 
-# 推送与面向 main 的 PR 都执行同一套门禁；不跑设备、不使用 secrets、不发布。
+# PR 验证待合入代码，main 验证实际合并结果。功能分支推送和版本标签不重复构建。
 on:
   push:
+    branches: [main]
   pull_request:
     branches: [main]
   # 发布前可手动选择严格模式；日常 push/PR 固定走普通 PR 模式。

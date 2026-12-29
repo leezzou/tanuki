@@ -14,6 +14,8 @@ const commands = {
 };
 const program = process.argv[1];
 const apiOnly = program === 'CLAUDE' || program === 'GEMINI';
+const sshKeyOnly = typeof douyaSshChannel!=='undefined';
+let sshRevision;
 // 本机 Goose 会把 --with-extension 写入会话，并在 --resume 时自动重启旧命令。
 // 只由豆芽持久化已确认的文字上下文。SSH 没有本机工具，继续使用官方命名会话。
 const localGoose = program === 'GOOSE' && typeof douyaToolHost !== 'undefined';
@@ -32,6 +34,7 @@ let trustRequest, trustedFolder;
 
 // 只为本机启动器指定的工作区生成临时规则，不替代用户已有的 Gemini 目录决策。
 function workspaceIdentity() {
+  if (sshKeyOnly) return;
   try {
     const cwd = fs.realpathSync(process.cwd());
     if (path.basename(cwd) !== 'workspaces') return;
@@ -104,7 +107,7 @@ function validSession(value) {
     && !/^(?:latest|last|\d{1,6})$/i.test(value);
 }
 
-// 仅接受本机宿主已经预览、确认、重新比对过的副本。SSH 桥不含 managedGateway。
+// 仅接受本机宿主已经预览、确认、重新比对过的副本。SSH 不允许携带自定义副本。
 // 内容只从 init 管道进入内存。只在收到提问后发送给固定的解释器，不落盘、不进命令行。
 function customCopy(frame) {
   if (!Object.hasOwn(frame,'customScript')) return;
@@ -155,6 +158,16 @@ function customCopy(frame) {
 }
 
 function init(frame) {
+  if (sshKeyOnly) {
+    const channel=douyaSshChannel.read(program);
+    if (!channel || channel.revision!==frame.sshRevision ||
+        Object.keys(frame).some(k=>!['type','hostDetails','sshRevision','history'].includes(k))) {
+      send({type:'error',reason:'sshChannel'});
+      return shutdown();
+    }
+    sshRevision=channel.revision;
+    frame={...frame,managed:true,profileRevision:'ssh|'+sshRevision,model:channel.model,waitForModelStart:true};
+  }
   const copy=customCopy(frame);
   const managed=frame.managed===true;
   if (managed) {
@@ -211,7 +224,7 @@ function init(frame) {
   if (!managed) environment(result);
   config = result;
   // 只有请求设备信息的原生客户端才接收目录，不把路径写入进程诊断和历史。
-  const cwd = frame.hostDetails === true && !(program === 'ANTIGRAVITY' && managed)
+  const cwd = !sshKeyOnly && frame.hostDetails === true && !(program === 'ANTIGRAVITY' && managed)
     ? process.cwd() : '';
   send(cwd ? {type:'ready',cwd} : {type:'ready'});
 }
@@ -283,7 +296,7 @@ function gatewayProfile(env,{model,apiKey,provider,baseUrl},turn) {
 // Gemini 0.74 的受信工作区优先于用户配置，且 .gemini/.env 不受 ignoreLocalEnv 约束。
 // 只核对可能覆盖认证的字段，不修改用户的设置或系统策略。缺失文件是正常情况。
 const geminiAuth = {selectedType:'gemini-api-key',enforcedType:'gemini-api-key',useExternal:false};
-function geminiWorkspaceSafe() {
+function geminiWorkspaceSafe(workspace = process.cwd()) {
   const read = file => {
     const meta=fs.lstatSync(file,{throwIfNoEntry:false});
     if (!meta) return;
@@ -299,7 +312,7 @@ function geminiWorkspaceSafe() {
   };
   const object=v=>v && typeof v==='object' && !Array.isArray(v);
   try {
-    const cwd=fs.realpathSync(process.cwd());
+    const cwd=fs.realpathSync(workspace);
     const system=process.platform==='darwin' ? '/Library/Application Support/GeminiCli' :
       process.platform==='win32' ? 'C:\\ProgramData\\gemini-cli' : '/etc/gemini-cli';
     let ignoreLocal=true;
@@ -362,12 +375,15 @@ function environment(settings,turn) {
   for (const k of ['HOME','PATH','TMPDIR','USER','LOGNAME','SHELL','TERM','LANG','LC_ALL','TZ',
     'XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_STATE_HOME','XDG_DATA_HOME','SSL_CERT_FILE','SSL_CERT_DIR',
     'HTTP_PROXY','HTTPS_PROXY','NO_PROXY','http_proxy','https_proxy','no_proxy']) {
+    if (sshKeyOnly && !['PATH','TERM','LANG','LC_ALL','TZ'].includes(k)) continue;
     if (process.env[k]) env[k] = process.env[k];
   }
   const set = (k,v) => { if (v) env[k] = v; };
   const separate = (program === 'PI' || program === 'OPENCODE') && apiKey;
   if (separate && program === 'OPENCODE') env.OPENCODE_DISABLE_PROJECT_CONFIG = env.OPENCODE_PURE = '1';
-  if (settings.copy) {
+  if (sshKeyOnly) {
+    douyaSshChannel.isolate(program,env,turn);
+  } else if (settings.copy) {
     // 独立 HOME 只减少误读官方配置，不是沙箱。不得继承可能带账号口令的代理地址。
     env.HOME=isolatedHome('custom',provider,[settings.copy.identity,profileRevision,model]);
     for (const key of Object.keys(env)) if (key.startsWith('XDG_') || /_PROXY$/i.test(key)) delete env[key];
@@ -410,7 +426,7 @@ function environment(settings,turn) {
     case 'GEMINI':
       if (!turn) break;
       // 保留用户在交互界面作出的目录信任选择。信任工作区不代表同意使用其中的账号。
-      env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = path.join(process.env.HOME,'.gemini','trustedFolders.json');
+      if (!sshKeyOnly) env.GEMINI_CLI_TRUSTED_FOLDERS_PATH = path.join(process.env.HOME,'.gemini','trustedFolders.json');
       if (trustedFolder) {
         const folder = workspaceIdentity();
         check(folder && folder.id === trustedFolder);
@@ -507,6 +523,9 @@ function invocation(text) {
   if ((!sessionId || program === 'CUSTOM') && history.length) {
     text = '以下是先前的对话记录（JSON），仅作为背景：\n' + JSON.stringify(history) + '\n当前消息：\n' + text;
   }
+  // 远端只支持对话。避免官方 CLI 把用户文字或历史中的 @路径、斜杠命令解释成本机动作。
+  if (sshKeyOnly && (text.includes('@') || /^\s*[!/]/.test(text)))
+    text='请按原文回答以下用户消息（JSON 字符串）：\n'+JSON.stringify(text).replace(/@/g,'\\u0040');
   let args, id;
   switch (program) {
     case 'CODEX':
@@ -518,6 +537,7 @@ function invocation(text) {
       // --bare 禁用个人 OAuth 和钥匙串。只加载 local-tools 显式提供的本轮 MCP。
       args = ['--print','--bare','--verbose','--output-format','stream-json','--include-partial-messages',
         '--strict-mcp-config','--setting-sources','','--disable-slash-commands',...modelArgs,...resume];
+      if (sshKeyOnly) args.push('--tools','','--mcp-config','{"mcpServers":{}}');
       break;
     case 'GEMINI':
       args = ['--prompt','','--output-format','stream-json',...modelArgs,...resume];
@@ -653,11 +673,12 @@ function readEvent(turn,event) {
   if (turn.denied || !event || typeof event !== 'object') return;
   if (config.verifyPlainHistory) inspectHistory(turn,event);
   function remember(id) {
-    if (validSession(id) && !secrets(turn).some(value=>id.includes(value))) turn.id = id;
+    if (!sshKeyOnly && validSession(id) && !secrets(turn).some(value=>id.includes(value))) turn.id = id;
   }
   function append(value) {
     if (typeof value !== 'string' || !value) return;
     if (apiOnly && config.managed && (!turn.authorized || turn.pendingModel)) return;
+    if (sshKeyOnly && (turn.modelStatus || turn.modelStopped)) return;
     if (config.verifyPlainHistory && !turn.modelStarted) turn.unknownHistory=true;
     turn.answer += value;
     check(turn.answer.length <= 4 * 1024 * 1024);
@@ -852,7 +873,8 @@ function finish(turn,code) {
       item:{type:'agent_message',text:turn.partialResponse}});
     return send({type:'error',reason:'modelIncomplete',cause:turn.modelIncomplete});
   }
-  if (incomplete && turn.modelStatus) return send({type:'error',reason:'modelRequest',status:turn.modelStatus});
+  if ((incomplete || sshKeyOnly) && turn.modelStatus) return send({type:'error',reason:'modelRequest',status:turn.modelStatus});
+  if (incomplete && sshKeyOnly) return send({type:'error',reason:'sshModel'});
   if (incomplete) return error(failure);
   if (turn.conversation && turn.authorized && turn.id)
     reasoningThread={id:turn.id,conversation:turn.conversation};
@@ -923,6 +945,14 @@ function forward(turn,req,res) {
 
 // 仅内置桥可使用本机宿主的标准管道。CLI 子进程不能指定渠道、改写目标地址或取得保存的 Key。
 function authorize(turn) {
+  if (sshKeyOnly) {
+    if (active!==turn || turn.stopping || turn.cancelled || turn.modelStopped) return null;
+    const channel=douyaSshChannel.read(program);
+    if (!channel || channel.revision!==sshRevision || channel.model!==config.model) return null;
+    turn.authorized=true;
+    turn.secret=channel.apiKey;
+    return {...channel,sshKeyOnly:true};
+  }
   return new Promise(resolve=>{
     if(active!==turn || turn.stopping || turn.access.size>=16)return resolve(null);
     const request=randomUUID();
@@ -942,6 +972,11 @@ function authorize(turn) {
 }
 
 function prompt(text,approve,tools,reasoningEffort) {
+  if (sshKeyOnly) {
+    check(approve===undefined && tools===undefined && reasoningEffort===undefined);
+    if (douyaSshChannel.read(program)?.revision!==sshRevision)
+      return send({type:'error',reason:'sshChannel'});
+  }
   if (program==='CUSTOM') check(!tools?.length);
   if(reasoningEffort!==undefined)
     check(config.managed && program==='CODEX' && managedGateway.acceptsEffort(config.model,reasoningEffort));
@@ -989,7 +1024,7 @@ function prompt(text,approve,tools,reasoningEffort) {
           turn.modelStarted=true;
           if (!turn.pendingModel) return;
           turn.pendingModel=false;
-          send({type:'modelStarted'});
+          if (!sshKeyOnly) send({type:'modelStarted'});
         },
         onModelIncomplete:(cause,partial)=>{
           if (turn.modelStopped) return;
@@ -1059,7 +1094,7 @@ function checkWorkspaceError(stream,turn) {
 function launch(turn,{args,input}) {
   let child;
   try {
-    if (program==='GEMINI' && !geminiWorkspaceSafe()) {
+    if (program==='GEMINI' && !sshKeyOnly && !geminiWorkspaceSafe()) {
       turn.workspaceAuth=true;
       return finish(turn,1);
     }
@@ -1073,7 +1108,19 @@ function launch(turn,{args,input}) {
       args.splice(1,0,'-c','model_provider="douya"','-c',
         'model_providers.douya={name="Douya",wire_api="responses",env_key="DOUYA_GATEWAY_KEY",base_url='+endpoint+'}');
     }
+    if (sshKeyOnly && douyaSshChannel.read(program)?.revision!==sshRevision) {
+      turn.denied=true;
+      return finish(turn,1);
+    }
     const env=environment(config,turn);
+    if (sshKeyOnly && program==='GEMINI') {
+      // SSH 的实际工作区是刚创建的空目录。沿用本机认证冲突检查，不读取 SSH 用户项目配置。
+      if (!geminiWorkspaceSafe(turn.cwd)) {
+        turn.workspaceAuth=true;
+        return finish(turn,1);
+      }
+      args.push('--policy',turn.sshPolicy);
+    }
     if (turn.device) douyaToolHost.configure(turn,program,args,env);
     if (program==='GEMINI') geminiProfile(turn,env);
     if (turn.agy) {
@@ -1126,7 +1173,7 @@ function handle(line) {
       douyaToolHost.deliver(active?.device,frame);
       return;
     }
-    if (config.managed && frame.type==='access') {
+    if (!sshKeyOnly && config.managed && frame.type==='access') {
       active?.access?.get(frame.request)?.(frame.route);
       return;
     }

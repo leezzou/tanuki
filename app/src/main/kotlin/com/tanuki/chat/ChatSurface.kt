@@ -73,6 +73,12 @@ internal fun ChatSurface(
     val edits by extensions.projectTools.state.collectAsState()
     val version by agents.changes.collectAsState()
     val directoryRevision = hostView?.revision?.collectAsState()?.value
+    val taskBoard = hostView?.taskBoard?.collectAsState()?.value.orEmpty()
+    DisposableEffect(hostView, controller, approval, online, sshOnly) {
+        val subscription = if (hostView != null && online && !sshOnly)
+            hostView.attachDsh(DshTasks(hostView,controller,approval)) else null
+        onDispose { subscription?.close() }
+    }
     val devices = remember(hostView, directoryRevision) { hostView?.rows().orEmpty() }
     val desktop = remember(hostView, directoryRevision) { hostView?.desktop?.panel().orEmpty() }
     var project by remember(hostView) { mutableStateOf<DesktopFileSelection?>(null) }
@@ -211,7 +217,7 @@ internal fun ChatSurface(
         ?: (model["currentProvider"] as? String)?.removePrefix("douya-")
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
         model + mapOf(
-        "hosts" to devices, "hostCompose" to opening, "desktop" to desktop,
+        "tasks" to taskBoard, "hosts" to devices, "hostCompose" to opening, "desktop" to desktop,
         "planLimited" to (!agents.remote && planId != null && planId in limits),
         "localToolRequest" to if (agents.remote) null else thread?.id?.let { localCards[it] },
         // 不向对话、历史、日志或归档同步原文。只有用户在本机会话点开时才能单独读取。
@@ -268,9 +274,12 @@ internal fun ChatSurface(
                     check(hostView?.current() != false)
                     if (hostView?.desktop != null) {
                         // 客户端仍可能收到旧对话的异步操作。不能在电脑面板里借用上一页的渠道或权限。
-                        check(call.method in setOf("desktop", "hostPick", "hostDisconnect", "hosts", "settings", "appUpdate", "link"))
+                        check(call.method in setOf("tasks", "desktop", "hostPick", "hostDisconnect", "hosts", "settings", "appUpdate", "link"))
                     }
-                    if (call.method == "desktop") {
+                    if (call.method == "tasks") {
+                        checkNotNull(hostView).taskAction(activity,call.arguments as Map<*,*>)
+                        result.success(null)
+                    } else if (call.method == "desktop") {
                         val view = checkNotNull(hostView)
                         val args = call.arguments as Map<*, *>
                         if (args["op"] == "files") {
@@ -354,6 +363,7 @@ internal fun ChatSurface(
                     result.error("chat", e.message, null)
                 } catch (_: Exception) {
                     val message = when (call.method) {
+                        "tasks" -> "任务状态已变化，请返回任务中心重新选择"
                         "desktop", "hostPick", "hostDisconnect" -> "设备状态已变化，请重新选择"
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"

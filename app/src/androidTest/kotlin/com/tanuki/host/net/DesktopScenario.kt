@@ -2,6 +2,8 @@
 package com.tanuki.host.net
 
 import java.io.DataInputStream
+import com.tanuki.chat.tasks
+import com.tanuki.tasks.TaskBook
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -10,7 +12,8 @@ import org.json.JSONObject
 
 /** 仅供受控模拟器和 JVM 回环。两个端口分别是真实的 Node HTTPS 服务和独立 SQLite 目录。 */
 internal suspend fun exerciseDesktops(
-    port: Int, native: Boolean, createVault: (() -> HostVault)? = null, stage: (String) -> Unit,
+    port: Int, native: Boolean, createVault: (() -> HostVault)? = null, cache: java.io.File? = null,
+    stage: (String) -> Unit,
 ) = coroutineScope {
     val memory = object : HostVault {
         var rows = emptyList<HostCredential>()
@@ -103,6 +106,36 @@ internal suspend fun exerciseDesktops(
         val openFiles = a.op("files")
         val project = a.openFiles(openFiles)
         check(project.valid && project.host === a)
+        val temp = withContext(Dispatchers.IO) {
+            if (cache != null) java.nio.file.Files.createTempDirectory(cache.toPath(),"file-handoff-").toFile()
+            else java.nio.file.Files.createTempDirectory("file-handoff-").toFile()
+        }
+        val transfer = DesktopFileTransfer(a.device.workspaceId,a.device.permissions,checkNotNull(a.fileLimits),
+            { withContext(this@coroutineScope.coroutineContext.minusKey(Job)) { project.valid } },call = a::fileCall)
+        try {
+            val name = "cross-device.txt"
+            val content = "project-A\n".repeat(16_001).toByteArray()
+            val progress = mutableListOf<FileProgress>()
+            suspend fun upload() {
+                val input = content.inputStream()
+                transfer.upload("",name,content.size.toLong(),temp,{ input.read(it) },{ progress.add(it) })
+            }
+            check(transfer.canUpload)
+            upload()
+            check(runCatching { upload() }.isFailure)
+            val received = transfer.list("").entries.single { it.name == name }
+            check(received.size == content.size.toLong())
+            var ok = false
+            transfer.download("",received,temp,{ progress.add(it) }) { file ->
+                check(file.readBytes().contentEquals(content))
+                ok = true
+            }
+            check(ok && progress.count { it.phase == FilePhase.DOWNLOAD } >= 4)
+            check(withContext(Dispatchers.IO) { temp.list()?.isEmpty() == true })
+            stage("files-roundtrip")
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { check(temp.deleteRecursively()) }
+        }
         check(runCatching { b.openFiles(openFiles) }.isFailure)
         check(runCatching { a.openFiles(openFiles + ("session" to "other")) }.isFailure)
         val send = a.op("send","text" to "alpha-1")
@@ -113,6 +146,7 @@ internal suspend fun exerciseDesktops(
         create(b)
         val two = checkNotNull(b.current).id
         check(!project.valid && runCatching { a.openFiles(openFiles) }.isFailure)
+        check(runCatching { transfer.list("") }.isFailure)
         check(runCatching { b.openFiles(b.op("files")) }.isFailure)
         check(runCatching { b.openFiles() }.isFailure)
         check(runCatching { owner.action(permission) }.isFailure)
@@ -120,6 +154,15 @@ internal suspend fun exerciseDesktops(
         b.act("send","text" to "bravo-1")
         until("both-active") { b.current?.active == true && b.panel()["busy"] != true }
         check(a.current?.approval?.id == "a-1" && a.current?.task != b.current?.task)
+        val book = TaskBook()
+        fun allTasks() = book.refresh(owner.all.flatMap { it.tasks() })
+        val running = allTasks()
+        check(running.rows.size == 2 && running.rows.first().state == "waiting")
+        val pending = running.rows.first()
+        check(pending.lane.scope.host == a.key.id && pending.lane.scope.session == one)
+        check(pending.lane.pulse?.mark == "a-1")
+        check(running.rows.last().lane.scope.host == b.key.id && running.rows.last().state == "running")
+        stage("two-tasks")
         owner.show(a.anchor, one)
         until("return") { a.panel()["loaded"] == true }
         check(runCatching { owner.action(permission) }.isFailure)
@@ -130,6 +173,14 @@ internal suspend fun exerciseDesktops(
         check(control("release").getString("data") == "released")
         until("finish-a") { a.current?.status == "completed" && a.panel()["loaded"] == true }
         check(a.text() == "alpha-reply-1")
+        val latest = allTasks()
+        check(latest.pick(pending.key) == null && latest.rows.single { it.lane.scope.host == a.key.id }.state == "completed")
+        check(!latest.rows.single { it.lane.scope.host == b.key.id }.lane.online)
+        owner.observe(false)
+        owner.observe(true)
+        until("keep-paused") { a.connected() && !b.connected() && b.phase == "paused" }
+        owner.show(a.anchor,one)
+        until("catch-up-a") { a.panel()["loaded"] == true }
         check(a.events().filterIsInstance<Map<*,*>>().count { it["type"] == "approval.result" } == 1)
         check(runCatching { owner.action(send) }.isFailure)
         check(b.phase == "paused" && prefs.paused(b.device.deviceId))
@@ -168,6 +219,29 @@ internal suspend fun exerciseDesktops(
         check(runCatching { owner.action(previous) }.isFailure)
         until("restore-history") { next.panel()["loaded"] == true }
         check(next.events() == before && prefs.changes > 5)
+        fun care() = next.panel()["care"] as Map<*,*>
+        check(care()["archive"] == true)
+        val stopped = checkNotNull(next.current)
+        val args = arrayOf<Pair<String,Any?>>("item" to two,"program" to "CODEX","expected" to stopped.seq)
+        next.act("draft","text" to "unsent")
+        check((care()["live"] as List<*>).isEmpty())
+        check(runCatching {
+            next.act("care","nonce" to care()["nonce"],"action" to "archive",*args)
+        }.isFailure)
+        next.act("draft","text" to "")
+        val archive = next.op("care","nonce" to care()["nonce"],"action" to "archive",*args)
+        owner.action(archive)
+        until("archived") { care()["busy"] == false && next.sessions.isEmpty() }
+        check(care()["problem"] == "" && (care()["saved"] as List<*>).size == 1)
+        check(runCatching { owner.action(archive) }.isFailure)
+        next.act("care","nonce" to care()["nonce"],"action" to "restore",*args)
+        until("restored") { care()["busy"] == false && next.sessions.singleOrNull()?.id == two }
+        check((care()["saved"] as List<*>).isEmpty())
+        owner.show(next.anchor,two)
+        until("archived-history") { next.panel()["loaded"] == true }
+        check(next.events() == before)
+        check(allTasks().rows.any { it.lane.scope.host == next.key.id && it.state == "completed" })
+        stage("archive-verified")
         owner.remove(next.anchor, revoke = true).join()
         check(owner.current == null && owner.all.size == 1 && vault().read().single().hostId == first.hostId)
         val error = runCatching { wire.request(next.device, HostCall("host.info")) }.exceptionOrNull()

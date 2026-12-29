@@ -1,5 +1,7 @@
 package com.tanuki.chat
 
+import com.tanuki.tasks.TaskCenter
+import com.tanuki.tasks.TaskLane
 import com.tanuki.host.AndroidHost
 import com.tanuki.host.PipeHost
 import com.tanuki.host.HostDirectory
@@ -27,6 +29,13 @@ internal class HostView(
 ) {
     private val tickets = mutableMapOf<HostManager.Target, String>()
     val revision get() = manager.revision
+    val taskBoard get() = manager.tasks.state
+
+    fun attachDsh(tasks: DshTasks) = manager.attachDsh(tasks)
+    suspend fun taskAction(activity: android.app.Activity,args: Map<*,*>) {
+        check(current())
+        manager.tasks.action(activity,args) { manager.locate(this,it) }
+    }
     var composer = ""
         private set
 
@@ -89,7 +98,26 @@ internal class HostManager(
     val revision = MutableStateFlow(0L)
     private var active: HostView? = null
     private var choosing = false
+    private var center: TaskCenter? = null
     val desktops = createDesktops?.invoke(scope, ::changed)
+    val tasks by lazy {
+        TaskCenter(runtime.context, scope, ::taskLanes) { enabled -> desktops?.observe(enabled) }.also { hub ->
+            center = hub
+            desktops?.onRemoved = hub::forget
+            scope.launch { runtime.extensions.approvals.state.collect { hub.changed() } }
+        }
+    }
+    private var selectedDsh: DshTasks? = null
+
+    fun attachDsh(items: DshTasks): Closeable {
+        selectedDsh = items
+        val subscription = items.observe(scope,tasks::changed)
+        return Closeable {
+            subscription.cancel()
+            if (selectedDsh === items) selectedDsh = null
+            tasks.changed()
+        }
+    }
     private val phone = AndroidHost(runtime)
     private var online = emptyMap<HostKey, PipeHost>()
     private val directory = HostDirectory { key -> Seat(online.getValue(key)) }
@@ -142,7 +170,51 @@ internal class HostManager(
         directory.reconcile(live.keys)
     }
 
-    fun changed() { revision.value++ }
+    fun changed() {
+        revision.value++
+        center?.changed()
+    }
+
+    private fun taskLanes(): List<TaskLane> = buildList {
+        val cards = runtime.extensions.approvals.state.value
+        for (key in directory.keys) {
+            val seat = directory.require(key)
+            val host = seat.host
+            val label = if (host is SshHost) remote.ui.value.profiles.firstOrNull { host.matches(it) } else null
+            val name = label?.let { "${it.name} · ${host.name}" } ?: host.name
+            for (thread in seat.pool.threads) {
+                val request = if (key == HostKey.Phone) cards[thread.id]?.get("request") as? String else null
+                add(thread.task(key.id,seat.anchor,name,host.connected(),request))
+            }
+            selectedDsh?.takeIf { it.view.page.key == key }?.let { addAll(it.rows(name,seat.anchor)) }
+        }
+        desktops?.all?.forEach { addAll(it.tasks()) }
+    }
+
+    suspend fun locate(view: HostView, lane: TaskLane) {
+        check(view.current())
+        val address = lane.scope
+        val dest = devices(view.page).single { it.first.key?.id == address.host }.first
+        val selected = address.session
+        val key = checkNotNull(dest.key)
+        if (dest.desktop != null) {
+            val computer = checkNotNull(desktops).byAnchor(dest.desktop)
+            check(computer.connected() && computer.sessions.any { it.id == selected && it.agent == address.agent })
+        } else {
+            val seat = directory.require(key)
+            check(seat.anchor == lane.lease)
+            if (address.agent == "DSH") {
+                val dsh = checkNotNull(selectedDsh)
+                check(dsh.view === view && dsh.controller.state.value.sessions.any { it.id == selected })
+                desktops?.leave()
+                view.agents.select(null)
+                dsh.controller.select(selected)
+                return
+            }
+            check(seat.pool.threads.any { it.id == selected && it.program.name == address.agent })
+        }
+        check(!dispatch(view,dest,false,selected,false))
+    }
 
     fun saveDrafts() {
         for (key in directory.keys) directory.require(key).pool.flushDrafts()
@@ -198,6 +270,7 @@ internal class HostManager(
             add(s.loading)
             add(s.archived)
             add(s.needsAttention())
+            add(s.pulse ?: "")
             add(s.activeModel)
         }
     }

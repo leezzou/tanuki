@@ -18,6 +18,8 @@ interface AgentPipe : Closeable {
 internal fun remoteAgentCommand(program: List<String>): String {
     val args = AgentProcess.checked(program)
     val target = AgentProgram.entries.single { it.argv == args }
+    // 旧版直接启动命令不经过渠道核验。需要专用 API 的助手只能从 SSH 桥进入。
+    require(!target.requiresModelChannel)
     return "${sshSearchPath(target)} && pwd -P && exec " + args.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
 }
 

@@ -3,7 +3,7 @@
 
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { createStore, SessionFailure, reject } = require('./session-store.cjs');
+const { createStore, SessionFailure, reject, PAGE_BYTES } = require('./session-store.cjs');
 
 const AGENTS = new Set(['CODEX', 'CLAUDE', 'GEMINI', 'OPENCODE', 'ANTIGRAVITY', 'QWEN', 'GOOSE', 'PI']);
 const PERMISSIONS = new Set(['chat', 'files.read', 'files.write', 'terminal', 'install']);
@@ -65,6 +65,17 @@ function validate(req, hostId, auth) {
       valid = !agentId && !sessionId && !taskId && fields(params, [], ['cursor', 'waitMs']) &&
         (!Object.hasOwn(params, 'cursor') || (typeof params.cursor === 'string' && /^[0-9a-f]{64}$/.test(params.cursor))) &&
         (!Object.hasOwn(params, 'waitMs') || (params.cursor && integer(params.waitMs, 20000)));
+      break;
+    case 'sessions.page':
+      valid = !agentId && !sessionId && !taskId && req.seq === 0 &&
+        fields(params, ['archived'], ['after', 'limit']) && typeof params.archived === 'boolean' &&
+        (!Object.hasOwn(params, 'after') || (uuid(params.after) && params.after === params.after.toLowerCase())) &&
+        (!Object.hasOwn(params, 'limit') || (integer(params.limit, 64) && params.limit > 0));
+      break;
+    case 'session.archive':
+    case 'session.restore':
+      valid = agentId && sessionId && !taskId && req.seq === 0 &&
+        fields(params, ['expectedSeq']) && integer(params.expectedSeq, Number.MAX_SAFE_INTEGER);
       break;
     case 'session.create':
       valid = agentId && !sessionId && !taskId && fields(params, ['workspaceId']);
@@ -168,6 +179,32 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     return out;
   }
 
+  function directory(auth) {
+    const sessions = db.rows(auth).map(summary);
+    // 原目录属于完整快照，绝不截断后伪装成全量。
+    if (Buffer.byteLength(JSON.stringify(sessions)) > PAGE_BYTES) reject('capacity');
+    return sessions;
+  }
+
+  function directoryPage(auth, { archived, after, limit = 32 }) {
+    const anchor = after ? db.get(after) : null;
+    if (after && (!anchor || anchor.deviceId !== auth.deviceId || anchor.scope !== auth.scope ||
+        !auth.agents.has(anchor.agentId) || !!anchor.archived !== archived)) reject('stale');
+    const rows = db.rows(auth, archived, anchor, limit + 1);
+    const sessions = [];
+    let bytes = 0;
+    for (const row of rows) {
+      if (sessions.length === limit) break;
+      const entry = { ...summary(row), archived };
+      bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (bytes > PAGE_BYTES) break;
+      sessions.push(entry);
+    }
+    if (rows.length && !sessions.length) reject('capacity');
+    const more = sessions.length < rows.length;
+    return { sessions, more, next: more ? sessions.at(-1).sessionId : '' };
+  }
+
   function interrupt(row) {
     row.state = 'interrupted';
     row.approval = null;
@@ -232,7 +269,10 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
   function blockResume(row) {
     // 未确认原进程已释放，同一原生号仍由原会话占用，任何设备都不能重新附着。
     row.resumeBlocked = 1;
-    if (row.state === 'interrupted' || row.state === 'failed') {
+    if (row.archived) {
+      // 归档后回收失败只影响续聊资格，不能改写已结束的任务或事件号。
+      db.save(row);
+    } else if (row.state === 'interrupted' || row.state === 'failed') {
       row.state = 'interrupted';
       db.save(row);
     } else {
@@ -240,7 +280,7 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     }
   }
 
-  function release(sessionId, adapter) {
+  function release(sessionId, adapter, archiving = false) {
     let resolve;
     const stopped = new Promise(done => { resolve = done; });
     retiring.set(sessionId, stopped);
@@ -249,9 +289,9 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
       if (retiring.get(sessionId) !== stopped) return;
       clearTimeout(timer);
       retiring.delete(sessionId);
-      if (!ok) {
+      if (!ok || archiving) {
         try {
-          db.write(() => blockResume(db.get(sessionId)));
+          db.write(() => ok ? db.released(sessionId) : blockResume(db.get(sessionId)));
           wake(sessionId);
         } catch {
           void close().catch(() => {});
@@ -267,7 +307,7 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     return stopped;
   }
 
-  function retire(slot) {
+  function retire(slot, archiving = false) {
     if (!slot || slots.get(slot.sessionId) !== slot) return;
     slots.delete(slot.sessionId);
     clearTimeout(slot.timer);
@@ -276,7 +316,7 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
       return;
     }
     // 先撤掉事件接收资格，再关闭适配器。等待其释放时不持有数据库事务。
-    return release(slot.sessionId, slot.adapter);
+    return release(slot.sessionId, slot.adapter, archiving);
   }
 
   function receive(slot, event) {
@@ -415,13 +455,27 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
     }
 
     const slot = slots.get(sessionId);
+    const moving = method === 'session.archive' || method === 'session.restore';
     let after;
     const result = db.write(() => {
-      if (row?.closed) reject('conflict');
+      if ((row?.closed || row?.archived) && !moving) reject('conflict');
       switch (method) {
         case 'session.create':
           row = db.create(deviceId, scope, auth.workspaceId, agentId);
           break;
+        case 'session.archive':
+        case 'session.restore': {
+          if (ACTIVE.has(row.state) || row.approval || slot?.taskId ||
+              retiring.has(sessionId) || abandoned.has(sessionId)) reject('busy');
+          if (params.expectedSeq !== row.seq) reject('stale');
+          const archive = method === 'session.archive';
+          if (!!row.archived === archive || (!row.closed && row.state === 'idle')) reject('conflict');
+          // 有可验证的原生会话号才回收空闲进程。没有原生号时保留唯一的续聊渠道。
+          const releasing = archive && !!slot && !!row.nativeId && !row.resumeBlocked;
+          db.setArchived(row, archive, releasing);
+          if (releasing) after = () => { retire(slot, true); };
+          break;
+        }
         case 'task.send': {
           if (params.expectedSeq !== undefined && params.expectedSeq !== row.seq) reject('stale');
           if (ACTIVE.has(row.state) || retiring.has(sessionId) || abandoned.has(sessionId)) reject('busy');
@@ -479,6 +533,10 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
           reject('unsupported');
       }
       const receipt = summary(row);
+      if (moving) {
+        receipt.archived = !!row.archived;
+        if (row.archived && row.nativeId) receipt.model = '';
+      }
       db.remember(deviceId, req, digest, receipt);
       return receipt;
     });
@@ -496,21 +554,23 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
       if (signal?.aborted) reject('cancelled');
       const { agentId, sessionId, taskId, id, seq, method, params } = req;
       const envelope = { v: 1, hostId, agentId, sessionId, taskId, id };
+      if (method === 'sessions.page') {
+        return { ...envelope, seq: 0, result: directoryPage(auth, params) };
+      }
       if (method === 'sessions.list') {
-        const directory = () => db.rows(deviceId, auth.scope).filter(row => auth.agents.has(row.agentId)).map(summary);
-        let sessions = directory();
+        let sessions = directory(auth);
         if (params.waitMs && hash(sessions) === params.cursor) {
           await wait('@' + deviceId, params.waitMs, signal);
           available(deviceId);
           if (signal?.aborted) reject('cancelled');
-          sessions = directory();
+          sessions = directory(auth);
         }
         return { ...envelope, seq: 0, result: { sessions, cursor: hash(sessions) } };
       }
       if (method === 'session.events') {
         const { limit = 128, waitMs = 0 } = params;
         let row = owned(auth, agentId, sessionId);
-        if (waitMs && row.seq === seq && !row.closed) {
+        if (waitMs && row.seq === seq && !row.closed && !row.archived) {
           await wait(sessionId, waitMs, signal);
           available(deviceId);
           if (signal?.aborted) reject('cancelled');
@@ -520,6 +580,15 @@ function createSessions({ root, hostId, launch, now = Date.now }) {
         return { ...envelope, seq: result.latest, result };
       }
       const result = mutate(auth, req);
+      // 先提交归档，再等本会话的空闲进程回收完毕。此时不持有数据库事务，
+      // 其他会话可以继续。避免手机刚收到成功回执就恢复，却撞上仍在回收的 CLI。
+      const retiringHere = method === 'session.archive' && retiring.get(sessionId);
+      if (retiringHere) {
+        await retiringHere;
+        available(deviceId);
+        if (signal?.aborted) reject('cancelled');
+        owned(authorize(deviceId, grant), agentId, sessionId);
+      }
       return { ...envelope, sessionId: result.sessionId, seq: result.seq, result };
     } catch (error) {
       if (error instanceof SessionFailure) throw error;

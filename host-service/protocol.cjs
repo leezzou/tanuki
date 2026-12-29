@@ -10,6 +10,7 @@ const statuses = Object.freeze({
 const fields = ['v','hostId','agentId','sessionId','taskId','id','seq','method','params'];
 const spec = Object.freeze({
   'host.pair':['invite','name'], 'host.info':[], 'host.agents':[], 'host.revoke':[],
+  'agents.request':['action'], 'agents.status':['jobId'], 'agents.cancel':['jobId'],
   'files.list':['workspaceId','path','limit','cursor'],
   'files.read':['workspaceId','path','offset','limit','version'],
   'files.upload.begin':['workspaceId','path','size','sha256'],
@@ -17,6 +18,8 @@ const spec = Object.freeze({
   'files.upload.chunk':['workspaceId','uploadId','offset','data'],
   'files.upload.finish':['workspaceId','uploadId'],
   'files.upload.cancel':['workspaceId','uploadId'],
+  'sessions.page':['archived','after','limit'],
+  'session.archive':['expectedSeq'], 'session.restore':['expectedSeq'],
   'sessions.list':['cursor','waitMs'], 'session.create':['workspaceId'], 'session.events':['waitMs','limit'],
   'task.send':['text','expectedSeq'], 'task.cancel':[], 'session.close':[], 'approval.respond':['approvalId','decision'],
 });
@@ -48,8 +51,24 @@ function validate(r, hostId) {
   check(r.id && Number.isSafeInteger(r.seq) && r.seq >= 0 && typeof r.method === 'string');
   check(Object.hasOwn(spec, r.method), 'unsupported');
   check(object(r.params, spec[r.method]));
-  if (r.method.startsWith('host.') || r.method.startsWith('files.') || r.method === 'sessions.list') {
+  if (r.method.startsWith('host.') || r.method.startsWith('files.') ||
+      r.method === 'sessions.list' || r.method === 'sessions.page') {
     check(!r.agentId && !r.sessionId && !r.taskId && r.seq === 0);
+  }
+  if (r.method === 'sessions.page') {
+    const p=r.params;
+    check(typeof p.archived === 'boolean' &&
+      (!Object.hasOwn(p,'after') || isUuid(p.after)) &&
+      (!Object.hasOwn(p,'limit') || (Number.isSafeInteger(p.limit) && p.limit >= 1 && p.limit <= 64)));
+  }
+  if (r.method === 'session.archive' || r.method === 'session.restore') {
+    check(r.agentId && r.sessionId && !r.taskId && r.seq === 0 &&
+      Number.isSafeInteger(r.params.expectedSeq) && r.params.expectedSeq >= 0);
+  }
+  if (r.method.startsWith('agents.')) {
+    check(knownAgents.includes(r.agentId) && !r.sessionId && !r.taskId && r.seq === 0);
+    check(r.method === 'agents.request'
+      ? ['install','update'].includes(r.params.action) : isUuid(r.params.jobId));
   }
   return r;
 }

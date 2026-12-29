@@ -19,6 +19,15 @@ internal class CliSelectionChanged : IllegalArgumentException()
 
 internal fun requestedCliLaunch(call: MethodCall, remote: Boolean, scope: String): CliSelection? {
     val profileFields = listOf("profileId", "revision", "model")
+    val sshKeyOnly = remote && AgentProgram.entries.any {
+        it.requiresModelChannel && it.name == (call.argument<Any>("program") as? String)
+    }
+    if (sshKeyOnly || call.hasArgument("sshRevision") || call.hasArgument("sshScope")) {
+        if (!sshKeyOnly || scope.isBlank() || (call.argument<Any>("sshScope") as? String) != scope ||
+            listOf("apiKey", "baseUrl", "provider", "noAuth", "managed", "sessionId").any(call::hasArgument) ||
+            (call.argument<Any>("sshRevision") as? String)?.matches(Regex("[A-F0-9]{32}")) != true)
+            throw CliSelectionChanged()
+    }
     val personal = call.hasArgument("useDefault")
     if (remote) {
         if (personal || call.hasArgument("scope") || call.hasArgument("startBoundDsh") || profileFields.any(call::hasArgument)) throw CliSelectionChanged()
@@ -203,7 +212,12 @@ internal class ChatActions(
         }
         fun launchCli(program: AgentProgram, member: Boolean) {
             val selection = requestedCliLaunch(call, agents.remote, agents.scopeId)
-            if (program.requiresModelChannel && selection?.pick == null) throw CliSelectionChanged()
+            if (program.requiresModelChannel) {
+                if (agents.remote) {
+                    val revision = call.argument<Any>("sshRevision") as? String
+                    if (revision == null || revision != agents.setup.sshRevision(program)) throw CliSelectionChanged()
+                } else if (selection?.pick == null) throw CliSelectionChanged()
+            }
             val personal = selection?.takeIf { it.pick == null }
             val permission = if (call.hasArgument("startBoundDsh")) {
                 val generation = (call.argument<Any>("startBoundDsh") as? String)?.toLongOrNull()

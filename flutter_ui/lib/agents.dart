@@ -698,12 +698,54 @@ class _AgentPickerState extends State<_AgentPicker> {
     return true;
   }
 
+  Future<void> _sshKeyHelp(String program, String label) async {
+    final filename = program.toLowerCase();
+    final refresh = await showDialog<bool>(
+      context: context,
+      animationStyle: panelMotion(context),
+      builder: (ctx) => AlertDialog(
+        title: Text('$label · SSH 渠道'),
+        scrollable: true,
+        content: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('在 SSH 主机用普通用户创建以下文件。目录权限设为 700，文件设为 600。'),
+            const SizedBox(height: 12),
+            SelectableText('~/.douya-ssh/$filename.json'),
+            const SizedBox(height: 8),
+            const SelectableText(
+              '{"apiKey":"专用密钥","model":"模型 ID"}',
+              style: TextStyle(fontFamily: 'monospace', fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              '默认使用官方 API。可添加 baseUrl 指向同协议的 HTTPS 或主机回环地址。密钥只保留在电脑上，请勿粘贴到聊天。',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('关闭'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('重新检测'),
+          ),
+        ],
+      ),
+    );
+    if (refresh == true && mounted && widget.current() && remote)
+      await _inspect();
+  }
+
   Future<void> _launch(
     BuildContext ctx,
     String program,
     String label,
     List<Wire> channels, {
     Wire? bound,
+    String? sshRevision,
   }) async {
     final epoch = runtimeEpoch;
     if (_agentRuntimeIssue(chat) != null ||
@@ -713,6 +755,17 @@ class _AgentPickerState extends State<_AgentPicker> {
         busy ||
         !widget.current())
       return;
+    if (remote && requiresModelChannel(program)) {
+      if (sshRevision == null) {
+        await _sshKeyHelp(program, label);
+        return;
+      }
+      final scope = chat.text('agentScope');
+      if (scope.isEmpty || widget.preparing || chat.has('relayOnly')) return;
+      widget.onSelect({'sshScope': scope, 'sshRevision': sshRevision});
+      Navigator.pop(ctx, program);
+      return;
+    }
     final custom = program == 'CUSTOM' ? _custom : null;
     if (custom != null &&
         (custom['enabled'] != true || custom['revision'] is! String))
@@ -737,10 +790,6 @@ class _AgentPickerState extends State<_AgentPicker> {
       await _readOptions();
       if (!mounted || !widget.current()) return;
       if (optionsFailed) chat.message('账号读取失败，请重试');
-      return;
-    }
-    if (remote && requiresModelChannel(program)) {
-      chat.message('SSH 暂不支持为此助手选择模型渠道，请在手机上使用');
       return;
     }
     if (!remote && channels.isEmpty) {
@@ -1070,7 +1119,7 @@ class _AgentPickerState extends State<_AgentPicker> {
               Text(
                 requiresModelChannel(program)
                     ? remote
-                          ? 'SSH 暂不能为此助手绑定模型渠道。安装后可在电脑上自行使用。'
+                          ? '安装后在 SSH 主机配置豆芽专用 API Key 和模型。'
                           : '安装后请在「账号与模型」选择已授权的模型或填写 API Key。'
                     : remote
                     ? '可在「$host」上登录。请勿在对话中发送凭证。'
@@ -1543,12 +1592,25 @@ class _AgentPickerState extends State<_AgentPicker> {
         requiresModelChannel(program) &&
         channels.isEmpty &&
         ok;
-    final noSshChannel = remote && requiresModelChannel(program) && ok;
+    final sshKey = remote && requiresModelChannel(program);
+    final revision = state['sshRevision'];
+    final sshRevision =
+        sshKey &&
+            ok &&
+            revision is String &&
+            RegExp(r'^[A-F0-9]{32}$').hasMatch(revision)
+        ? revision
+        : null;
+    final noSshChannel = sshKey && ok && sshRevision == null;
     final unavailable = missingModels && channels.isEmpty;
     final blocked = (unavailable || personalAgy) && _assigned(program);
     final launch =
         locked ||
-            noSshChannel ||
+            (sshKey &&
+                (!ok ||
+                    checking ||
+                    widget.preparing ||
+                    chat.has('relayOnly'))) ||
             (!remote &&
                 !widget.preparing &&
                 (optionsFailed || loadingOptions)) ||
@@ -1560,7 +1622,14 @@ class _AgentPickerState extends State<_AgentPicker> {
         ? null
         : blocked
         ? () => Navigator.pop(ctx, 'accounts')
-        : () => _launch(ctx, program, label, channels, bound: selected);
+        : () => _launch(
+            ctx,
+            program,
+            label,
+            channels,
+            bound: selected,
+            sshRevision: sshRevision,
+          );
     return Column(
       children: [
         Row(
@@ -1593,7 +1662,9 @@ class _AgentPickerState extends State<_AgentPicker> {
                         ok && optionsFailed
                             ? _setupLabel(state, command)
                             : noSshChannel
-                            ? 'SSH 暂不能绑定模型渠道'
+                            ? '需要在 SSH 主机配置 API Key'
+                            : sshRevision != null
+                            ? 'SSH 专用渠道 · 仅对话'
                             : personalAgy
                             ? '本机渠道需要豆芽安装的 1.6.4 或更高版本'
                             : blocked
@@ -1720,7 +1791,7 @@ class _AgentPickerState extends State<_AgentPicker> {
                   widget.preparing
                       ? '选用'
                       : noSshChannel
-                      ? '暂不可用'
+                      ? '配置方式'
                       : needsChannel
                       ? '配置渠道'
                       : blocked

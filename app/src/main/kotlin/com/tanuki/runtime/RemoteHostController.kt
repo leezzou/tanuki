@@ -581,6 +581,7 @@ class RemoteHostController(
     /** 在同一条已认证的连接上打开独立通道。排队期间即使端口被复用也不改连其他主机。 */
     suspend fun openAgent(program: List<String>, agentConnectionId: Int): AgentPipe {
         val args = AgentProcess.checked(program)
+        require(AgentProgram.entries.none { it.argv == args && it.requiresModelChannel })
         return withAgentPipe(agentConnectionId) { it.openAgent(args) }
     }
 

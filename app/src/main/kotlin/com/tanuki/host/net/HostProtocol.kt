@@ -42,7 +42,8 @@ internal object HostProtocol {
         // 复制后才核对字段和编码，避免上层同时改写可变的 JSONObject 改变已验证的请求。
         for (key in call.params.keys()) {
             val value = call.params.opt(key)
-            valid(key.length <= 32 && (value is String || value is Int || value is Long))
+            valid(key.length <= 32 && (value is String || value is Int || value is Long ||
+                value is Boolean && key == "archived" && call.method == "sessions.page"))
             if (value is String) {
                 valid(value.length <= MAX_REQUEST && Charsets.UTF_8.newEncoder().canEncode(value))
             }
@@ -73,6 +74,20 @@ internal object HostProtocol {
         when (method) {
             "host.pair" -> throw HostFailure("invalid_request")
             "host.info", "host.agents", "host.revoke" -> valid(noTarget && p.length() == 0)
+            "agents.request", "agents.cancel", "agents.status" -> {
+                hostCheck("install" in device.permissions, "forbidden")
+                valid(call.agentId.isNotEmpty() && call.sessionId.isEmpty() && call.taskId.isEmpty() &&
+                    call.seq == 0L && p.length() == 1)
+                if (method == "agents.request") valid(p.opt("action") in setOf("install","update"))
+                else valid(hostIdPattern.matches(p.opt("jobId") as? String ?: ""))
+            }
+            "sessions.page" -> {
+                valid(noTarget && p.only("archived","after","limit") && p.opt("archived") is Boolean &&
+                    (!p.has("after") || hostIdPattern.matches(p.opt("after") as? String ?: "")) &&
+                    (!p.has("limit") || p.inRange("limit",1,64)))
+            }
+            "session.archive", "session.restore" -> valid(hasSession && call.taskId.isEmpty() &&
+                call.seq == 0L && p.length() == 1 && p.inRange("expectedSeq"))
             "sessions.list" -> {
                 valid(noTarget && p.only("cursor", "waitMs") && wait)
                 if (p.length() > 0) valid(cursor.matches(p.opt("cursor") as? String ?: ""))
@@ -141,6 +156,31 @@ internal object HostProtocol {
         val device = target as HostCredential
         when (call.method) {
             "session.events" -> verifyEvents(device, call, seq, result)
+            "agents.request","agents.status","agents.cancel" -> {
+                val job = DesktopInstall.parse(result,call.agentId)
+                hostCheck(seq == 0L && if (call.method == "agents.request") job.action == call.params.opt("action")
+                    else job.id == call.params.opt("jobId"))
+            }
+            "session.archive","session.restore" -> {
+                val item = device.session(result)
+                hostCheck(item.agent == call.agentId && item.id == session && !item.active &&
+                    result.flag("archived") == (call.method == "session.archive") && item.seq == seq &&
+                    seq == call.params.number("expectedSeq"))
+            }
+            "sessions.page" -> {
+                hostCheck(seq == 0L)
+                val list = result.rows("sessions",call.params.optInt("limit",32))
+                val more = result.flag("more")
+                val ids = mutableSetOf<String>()
+                for (entry in list) {
+                    val item = device.session(entry)
+                    val archived = entry.flag("archived")
+                    hostCheck(ids.add(item.id) && archived == call.params.flag("archived") &&
+                        (!archived || !item.active) && item.id != call.params.opt("after"))
+                }
+                val next = result.atom("next",true)
+                hostCheck(if (more) next.isNotEmpty() && next == list.lastOrNull()?.opt("sessionId") else next.isEmpty())
+            }
             "session.create", "session.close", "task.send", "task.cancel", "approval.respond" -> {
                 verifySummary(device, result)
                 hostCheck(result.hostString("agentId") == call.agentId &&

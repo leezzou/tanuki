@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import com.tanuki.agents.CliSession
 import com.tanuki.host.PipeHost
+import com.tanuki.host.SshHost
 import com.tanuki.host.HostKey
 import java.lang.ref.WeakReference
 import com.tanuki.agents.DeviceTools
@@ -35,6 +36,12 @@ internal fun ChannelBinding.confirmedDeepSeekLogout(row: JSONObject?): Boolean =
 
 /** 每个 CLI 独享进程、对话和通知。只在主线程修改界面投影。 */
 internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + UUID.randomUUID()) {
+    var pulse: com.tanuki.tasks.TaskPulse? = null
+        private set
+    private fun finishPulse(state: String) {
+        pulse?.takeIf { it.active }?.let { pulse = it.copy(state = state, time = System.currentTimeMillis()) }
+    }
+
     var connection = ""
     val marker get() = "$connection:$attempt"
     var continuation = ""
@@ -165,20 +172,21 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             append(mapOf("steps" to listOf(AgentArchive.restoredStep(row))))
             return
         }
-        val old = history.size
-        if (row.optBoolean("user")) begin(row.getString("text"))
-        else {
-            update(mapOf("type" to "chunk", "text" to row.getString("text")))
-            update(mapOf("type" to "done"))
-        }
-        if (history.size > old) {
-            if (row.optBoolean("partial")) history[history.lastIndex] = history.last() + ("partial" to true)
-            if (row.optBoolean("interrupted") && row.optBoolean("partial") && !row.optBoolean("user")) {
-                history[history.lastIndex] = history.last() + ("interrupted" to true)
+        // 归档和分支只重建消息。不能触发发送、工具审批或完成事件，历史任务由任务簿恢复。
+        val user = row.optBoolean("user")
+        val text = row.getString("text")
+        if (!user && text.isEmpty()) return
+        // 分支仍需显示上一条回复摘要，但不能增加实际回复计数。
+        latest = if (user) "" else text.take(262144)
+        append(buildMap {
+            if (user) put("user", true)
+            put("text", if (user) text else latest)
+            row.optLong("time").takeIf { it > 0 }?.let { put("time", it) }
+            if (row.optBoolean("partial")) {
+                put("partial", true)
+                if (!user && row.optBoolean("interrupted")) put("interrupted", true)
             }
-            val time = row.optLong("time")
-            history[history.lastIndex] = if (time > 0) history.last() + ("time" to time) else history.last() - "time"
-        }
+        })
     }
 
     fun begin(text: String) {
@@ -219,6 +227,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         if (pending?.dispatched == true) models.loseContext()
         discardPrompt()
         if (channel == null && original != null && draft.isEmpty() && revision == edit) draft = original
+        finishPulse("failed")
         running = false
         models.fail("本轮未发出，未切换模型")
         channelIssue = issue
@@ -229,6 +238,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         if (!checkingAccess) return false
         models.fail("本轮已停止，未切换模型")
         discardPrompt()
+        finishPulse("interrupted")
         running = false
         return true
     }
@@ -238,6 +248,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         trustMarker = ""
         error = ""
         running = true
+        pulse = com.tanuki.tasks.TaskPulse(UUID.randomUUID().toString(),"running",System.currentTimeMillis())
         latest = ""
         attempt++
     }
@@ -316,6 +327,11 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                     event["reason"] == "reasoningContext" && effortSupported) marker else ""
                 trustMarker = if (running && event["type"] == "error" && event["reason"] == "workspaceTrust" &&
                     program == AgentProgram.GEMINI && history.lastOrNull()?.get("user") == true) marker else ""
+                if (running) finishPulse(when {
+                    event["reason"] == "cancelled" -> "interrupted"
+                    interrupted -> "failed"
+                    else -> "completed"
+                })
                 models.finishTurn(!interrupted, event["historyKind"])
                 if (event["type"] == "error") {
                     error = event["message"] as? String ?: "Agent 未完成本轮"
@@ -789,6 +805,8 @@ internal class AgentPool(
         val customIdentity = source.customIdentity
         if (remote) {
             if (review != null) throw CliSelectionChanged()
+            if (source.program.requiresModelChannel &&
+                source.route != setup.sshRevision(source.program)?.let { "ssh-key|$it" }) throw CliSelectionChanged()
             return start(source.program, customIdentity = customIdentity)
         }
         val window = customWindow
@@ -825,7 +843,10 @@ internal class AgentPool(
               customRevision: String? = null, customIdentity: String? = null, permission: DshStartPermission? = null) {
         check(sameHost())
         check(if (remote) choice == null && confirmed == null else (choice != null) xor (confirmed != null))
-        if (program.requiresModelChannel && (remote || choice == null && confirmed?.pick == null))
+        val sshRoute = if (remote && program.requiresModelChannel)
+            setup.sshRevision(program)?.let { "ssh-key|$it" } ?: throw CliSelectionChanged()
+        else null
+        if (program.requiresModelChannel && !remote && choice == null && confirmed?.pick == null)
             throw CliSelectionChanged()
         check(!relayOnly)
         check(setup.active != program)
@@ -833,6 +854,7 @@ internal class AgentPool(
         check(all.values.count { it.live || it.loading } < 5) { "请先关闭一个外部会话" }
         val thread = AgentThread(program).apply {
             draft = initialDraft
+            if (sshRoute != null) route = sshRoute
             this.customRevision = customRevision
             this.customIdentity = customIdentity
             val selected = confirmed ?: choice?.let(CliSelection::launched)
@@ -958,9 +980,14 @@ internal class AgentPool(
                     value
                 }
                 // 旧归档和 SSH 重连同样不能恢复个人登录。保留历史和草稿，不自动切换计费账号。
-                if (remote && program.requiresModelChannel)
-                    throw CliSession.Failure("SSH 暂不支持为此助手选择模型渠道，请在手机上使用")
-                val (route, config, channel) = if (remote) Triple("ssh",JSONObject(),null) else withContext(agentStorageIo) {
+                val (route, config, channel) = if (remote) {
+                    if (program.requiresModelChannel) {
+                        if ((host !is SshHost && originalHost?.sshConnected != true) ||
+                            !previous.matches(Regex("ssh-key[|][A-F0-9]{32}")) || thread.continuation.isNotBlank())
+                            throw CliSession.Failure("请在 SSH 主机配置豆芽专用 API 渠道并新建对话")
+                        Triple(previous, JSONObject().put("sshRevision", previous.substringAfter('|')), null)
+                    } else Triple("ssh", JSONObject(), null)
+                } else withContext(agentStorageIo) {
                     if (program == AgentProgram.ANTIGRAVITY && (choice != null || pinned?.pick != null || confirmed?.pick != null ||
                             previous.startsWith("managed|")) && !managedAntigravityReady)
                         throw CliSession.Failure(CliSession.AGY_VERSION)

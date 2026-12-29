@@ -65,7 +65,7 @@ try {
         if ($dir) { New-Item -ItemType Directory -Path (Join-Path $created $dir) | Out-Null }
     }
     $files = @('adapters.cjs', 'sessions.cjs', 'session-store.cjs', 'identity.cjs', 'protocol.cjs',
-        'access.cjs', 'service.cjs', 'host.cjs', 'ci\platform.cjs', 'test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
+        'access.cjs', 'service.cjs', 'host.cjs', 'maintenance.cjs', 'maintenance-ui.cjs', 'ci\platform.cjs', 'test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
         'test\sessions.test.cjs', 'test\service.test.cjs')
     if (Test-Path -LiteralPath (Join-Path $source 'files.cjs')) { $files += 'files.cjs' }
     foreach ($file in $files) {

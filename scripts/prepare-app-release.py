@@ -101,6 +101,7 @@ HOST_KIT = {
     **{"host-service/" + name: "host-service/" + name for name in (
         "host.cjs", "protocol.cjs", "identity.cjs", "access.cjs", "adapters.cjs", "service.cjs",
         "sessions.cjs", "session-store.cjs", "files.cjs", "FILES.md", "SESSIONS.md",
+        "maintenance.cjs", "maintenance-ui.cjs", "MAINTENANCE.md",
     )},
 }
 

@@ -262,6 +262,23 @@ function commandIdentity(bin, cwd) {
   }).join(',');
 }
 
+// root 仅由电脑服务在进程内传入。已启用的私有副本一旦损坏，禁止换到其他位置或配置。
+function selectBin(id, program, cwd, env, root) {
+  if (root === undefined) return locate(program, cwd, env);
+  const bin = require('./maintenance.cjs').managedBin(root, id);
+  if (bin === null) return locate(program, cwd, env);
+  if (bin.args.length) {
+    requireValue(bin.file === process.execPath && bin.args.length === 1 &&
+      bin.args[0].endsWith('.js'), 'unavailable');
+  } else {
+    requireValue(id === 'CLAUDE' && executable(bin.file, cwd).file === bin.file &&
+      (windows || nativeImage(bin.file)), 'unavailable');
+  }
+  const mode = id === 'PI' ? piMode(bin.version) : null;
+  requireValue(id !== 'PI' || mode, 'unavailable');
+  return { ...bin, identity: commandIdentity(bin, cwd), ...(mode ? { piMode: mode } : {}) };
+}
+
 function openChild(spec, args) {
   const { bin, cwd, env } = spec;
   let child;
@@ -320,7 +337,7 @@ function openChild(spec, args) {
   return { child, exit, closed, stop: () => stopping ??= stop() };
 }
 
-async function discover({ cwd, agents }) {
+async function discover({ cwd, agents }, root) {
   requireValue(Array.isArray(agents));
   const dir = workspace(cwd);
   const env = childEnvironment(dir);
@@ -336,9 +353,10 @@ async function discover({ cwd, agents }) {
     if (program.command) {
       let proc;
       try {
-        const bin = locate(program, dir, env);
+        const bin = selectBin(id, program, dir, env, root);
         if (id === 'CLAUDE') {
           version = await claudeVersion(bin, dir, env);
+          if (bin.version && bin.version !== version) version = '';
           result.push({ id, name: program.name, version, available: Boolean(version), inheritsExtensions: false });
           continue;
         }
@@ -352,6 +370,7 @@ async function discover({ cwd, agents }) {
         const timeout = id === 'CODEX' ? 12_000 : 3500;
         const code = await Promise.race([proc.closed, delay(timeout, null, { ref: false })]);
         if (code === 0) version = output.match(/\b[vV]?(\d{1,4}\.\d{1,5}\.\d{1,5})\b/)?.[1] || '';
+        if (bin.version && version !== bin.version) version = '';
         if (id === 'PI' && piMode(version) !== (bin.piMode || 'current')) version = '';
       } catch { /* 获取不到版本不算可用。 */ }
       finally { await proc?.stop(); }
@@ -1117,7 +1136,7 @@ class Adapter {
   }
 }
 
-async function launch({ agentId, cwd, emit, sessionId, workspaceId, resumeId, permissions = ['chat'] }) {
+async function launch({ agentId, cwd, emit, sessionId, workspaceId, resumeId, permissions = ['chat'] }, root) {
   const program = programs.get(agentId);
   requireValue(program?.command, 'unsupported');
   requireValue(typeof emit === 'function' && safeId(sessionId) &&
@@ -1127,7 +1146,7 @@ async function launch({ agentId, cwd, emit, sessionId, workspaceId, resumeId, pe
   if (agentId === 'CLAUDE') requireValue(claudeConfigured(), 'unavailable');
   const dir = workspace(cwd);
   const env = childEnvironment(dir);
-  const bin = locate(program, dir, env);
+  const bin = selectBin(agentId, program, dir, env, root);
   const adapter = new Adapter({ agentId, cwd: dir, identity: workspaceIdentity(dir),
     bin, env, emit, resumeId, permissions: new Set(permissions) });
   if (agentId === 'CLAUDE') {
