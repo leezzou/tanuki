@@ -105,7 +105,7 @@ class DesktopAddressTest {
     @Test fun pausedProfileOnlyValidatesExplicitDestinationWithoutResumingOrRePairing() = exercise { net, old ->
         val host = net.all.single()
         val oldTicket = host.ticket
-        net.relocate(old,next).join()
+        net.relocate(old,next) { true }.join()
         assertEquals("",net.links.value.problem)
         assertEquals(listOf(next.text),addresses)
         assertEquals(listOf("host.info"),methods)
@@ -120,7 +120,7 @@ class DesktopAddressTest {
         assertTrue(host.device.sameBinding(devices.single()))
         assertEquals(next.text,net.links.value.paired.single().endpoint)
         assertTrue(host.device.atAddress(DesktopAddress.parse(old.endpoint)).sameBinding(original))
-        net.relocate(old,DesktopAddress.parse("192.0.2.9:4444")).join()
+        net.relocate(old,DesktopAddress.parse("192.0.2.9:4444")) { true }.join()
         assertNotEquals("",net.links.value.problem)
         assertEquals(1,writes)
         assertEquals(1,methods.size)
@@ -136,7 +136,7 @@ class DesktopAddressTest {
             { sample.paired().put("agents",JSONArray().put("CLAUDE")) },
         )) {
             readInfo = fail
-            net.relocate(old,next).join()
+            net.relocate(old,next) { true }.join()
             assertTrue(net.links.value.problem.isNotEmpty())
             assertSame(original,host.device)
             assertSame(original,devices.single())
@@ -144,7 +144,7 @@ class DesktopAddressTest {
         }
         readInfo = { sample.paired() }
         beforeSave = { throw HostFailure("storage") }
-        net.relocate(old,next).join()
+        net.relocate(old,next) { true }.join()
         assertEquals(0,writes)
         assertSame(original,host.device)
         assertSame(original,devices.single())
@@ -159,7 +159,7 @@ class DesktopAddressTest {
         net.show(old.anchor,sample.SESSION)
         val probe = CompletableDeferred<JSONObject>()
         readInfo = { probe.await() }
-        val moving = net.relocate(old,next)
+        val moving = net.relocate(old,next) { true }
         while (addresses.lastOrNull() != next.text) yield()
         net.action(host.panel() + mapOf("op" to "send", "text" to "测试"))
         while ("task.send" !in methods) yield()
@@ -183,7 +183,7 @@ class DesktopAddressTest {
         val saving = CompletableDeferred<Unit>()
         val commit = CompletableDeferred<Unit>()
         beforeSave = { saving.complete(Unit);commit.await() }
-        val moving = net.relocate(old,next)
+        val moving = net.relocate(old,next) { true }
         saving.await()
         assertFalse(host.connected())
         assertSame(original,host.device)
@@ -226,7 +226,7 @@ class DesktopAddressTest {
         assertTrue(methods.isEmpty())
         assertEquals(0, writes)
         assertTrue(paused)
-        net.relocate(old, address).join()
+        net.relocate(old, address) { true }.join()
         assertEquals(1, writes)
         assertTrue(paused)
         assertEquals(listOf("host.info"), methods)

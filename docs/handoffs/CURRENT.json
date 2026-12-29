@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261229-2211-desktop-routes.md",
-  "recordSha256": "e7f75ef5e3a2ba99ca70bcb0b685796268d62e647f237ea3cef4a7ab95e73efd",
-  "sourceFingerprint": "b021125aa97cf4b6ab3288276654230dc56b3b9c01089253db63c81841bd73ac",
-  "evidenceFingerprint": "d749c80f23bcc8a7fb849281f07c649415dddf259048cd4e2d4a5ea7cfff48c0",
+  "recordSha256": "ca6cbc1be2755a40808efe258a468e1d5afe37f4f5084f3920b509a5adf825c9",
+  "sourceFingerprint": "dc3534e0a8a4fa89b439c0b55b471d7e0a2219c7b119ce3aa53a36297cece580",
+  "evidenceFingerprint": "2f903b4f7c271b3a4db9f02b9416af42115b2547caf6b3d8a4e874fec486f267",
   "fileCount": 1756
 }

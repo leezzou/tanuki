@@ -213,19 +213,22 @@ internal class DesktopNetwork(
         }
     }
 
-    fun relocate(snapshot: PairedDesktop, address: DesktopAddress, rememberPrevious: Boolean = false): Job {
+    fun relocate(
+        snapshot: PairedDesktop, address: DesktopAddress, rememberPrevious: Boolean = false,
+        foreground: () -> Boolean,
+    ): Job {
         val visit = nearbyVisit
         return edit {
             val host = originalHost(snapshot)
             val device = host.device
             val current = routeOwner(host)
-            hostCheck(visit === nearbyVisit && current(), "stale")
+            hostCheck(foreground() && visit === nearbyVisit && current(), "stale")
             if (rememberPrevious) {
                 val source = DesktopAddress.parse(device.endpoint)
                 hostCheck(vault is DesktopRouteVault && source.canRemember && !source.matchesEndpoint(address.text) &&
                     snapshot.savedRoutes.size < MAX_SAVED_ROUTES && snapshot.savedRoutes.none(source::matchesEndpoint), "conflict")
             }
-            host.relocate(address, { observing && !preferences.paused(device.deviceId) }, owner = current) {
+            host.relocate(address, { observing && !preferences.paused(device.deviceId) }, owner = { foreground() && current() }) {
                 if (rememberPrevious) (vault as DesktopRouteVault).rememberAndReplace(device, address)
                 else vault.replaceAddress(device, address)
             }

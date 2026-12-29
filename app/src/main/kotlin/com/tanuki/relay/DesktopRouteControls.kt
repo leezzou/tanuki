@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.tanuki.relay
 
+import android.view.ViewTreeObserver
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
@@ -16,6 +17,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.tanuki.host.net.DesktopAddress
 import com.tanuki.host.net.DesktopNetwork
 import com.tanuki.host.net.DesktopRouteCheck
+import com.tanuki.host.net.DesktopRoutePage
 import com.tanuki.host.net.PairedDesktop
 import com.tanuki.host.net.MAX_SAVED_ROUTES
 import com.tanuki.host.net.canCheck
@@ -24,6 +26,39 @@ import com.tanuki.host.net.matchesEndpoint
 import com.tanuki.ui.TanukiDetails
 import kotlinx.coroutines.launch
 
+/** 挂在对话框内，切换到等待界面时保留，不能沿用主连接的后台订阅周期。 */
+@Composable
+internal fun rememberDesktopRoutePage(key: Any, onLeave: () -> Unit = {}): DesktopRoutePage {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val view = LocalView.current
+    val page = remember(key, lifecycle, view) {
+        DesktopRoutePage {
+            lifecycle.currentState == Lifecycle.State.RESUMED && view.isAttachedToWindow && view.hasWindowFocus()
+        }
+    }
+    val clear by rememberUpdatedState(onLeave)
+    DisposableEffect(page) {
+        fun leave() {
+            page.leave()
+            clear()
+        }
+        val listener = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP ||
+                event == Lifecycle.Event.ON_DESTROY) leave()
+        }
+        val focus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (!focused) leave() }
+        lifecycle.addObserver(listener)
+        view.viewTreeObserver.addOnWindowFocusChangeListener(focus)
+        onDispose {
+            lifecycle.removeObserver(listener)
+            val tree = view.viewTreeObserver
+            if (tree.isAlive) tree.removeOnWindowFocusChangeListener(focus)
+            leave()
+        }
+    }
+    return page
+}
+
 /** 页面内临时结果，不进保存状态、主连接提示或通知。输入、页面或配对变化即取消。 */
 @Composable
 internal fun DesktopConnectionCheck(
@@ -31,34 +66,27 @@ internal fun DesktopConnectionCheck(
     checking: Boolean, onChecking: (Boolean) -> Unit,
 ) {
     if (!address.canCheck) return
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val view = LocalView.current
-    fun foreground() = lifecycle.currentState == Lifecycle.State.RESUMED && view.hasWindowFocus() && network.canEdit
     var result by remember { mutableStateOf<DesktopRouteCheck?>(null) }
-    DisposableEffect(lifecycle, view) {
-        val listener = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                onChecking(false)
-                result = null
-            }
-        }
-        lifecycle.addObserver(listener)
-        onDispose {
-            lifecycle.removeObserver(listener)
-            onChecking(false)
-        }
+    var permit by remember { mutableStateOf<(() -> Boolean)?>(null) }
+    val page = rememberDesktopRoutePage(address) {
+        permit = null
+        result = null
+        onChecking(false)
     }
     if (checking) {
-        LaunchedEffect(Unit) {
+        LaunchedEffect(permit) {
+            val allowed = permit
             val visit = network.nearbyVisit
-            val answer = if (foreground()) network.checkRoute(owner, address) else null
-            if (foreground() && visit === network.nearbyVisit) result = answer
+            val answer = if (allowed?.invoke() == true && network.canEdit) network.checkRoute(owner, address) else null
+            if (allowed?.invoke() == true && network.canEdit && visit === network.nearbyVisit) result = answer
             onChecking(false)
         }
     }
     OutlinedButton(enabled = checking || network.canEdit, onClick = {
-        if (checking || foreground()) {
+        val allowed = page.capture()
+        if (checking || (network.canEdit && allowed())) {
             result = null
+            permit = if (checking) null else allowed
             onChecking(!checking)
         }
     }) {

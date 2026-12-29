@@ -73,6 +73,7 @@ internal fun DesktopInvitation(
         }
     }
     SecureComputerSheet("连接豆芽电脑端", close = { if (!waiting) close() }, closeLabel = "返回") {
+        val page = rememberDesktopRoutePage(invitation)
         Text(invitation.endpoint, style = MaterialTheme.typography.titleLarge)
         Text("请与电脑屏幕上的身份指纹核对。", style = MaterialTheme.typography.bodyMedium)
         Text(invitation.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
@@ -98,7 +99,7 @@ internal fun DesktopInvitation(
                         if (waiting || checking || !network.canEdit) return@Button
                         waiting = true
                         attempted = true
-                        val move = network.relocate(previous, destination, rememberPrevious = keep)
+                        val move = network.relocate(previous, destination, rememberPrevious = keep, foreground = page.capture())
                         scope.launch {
                             try { move.join() } finally { waiting = false }
                         }
@@ -308,6 +309,7 @@ internal fun DesktopRecoverySheet(
         try { DesktopAddress.parse(address.trim()) } catch (_: HostFailure) { null }
     }
     SecureComputerSheet("找回这台电脑", close = { if (!waiting) close() }) {
+        val page = rememberDesktopRoutePage(previous)
         Text(previous.label, style = MaterialTheme.typography.titleLarge)
         Text("原地址 ${previous.endpoint}", style = MaterialTheme.typography.bodyMedium)
         if (waiting) {
@@ -366,7 +368,7 @@ internal fun DesktopRecoverySheet(
                 focus.clearFocus()
                 waiting = true
                 issue = ""
-                val change = network.relocate(target, destination, rememberPrevious = keep)
+                val change = network.relocate(target, destination, rememberPrevious = keep, foreground = page.capture())
                 scope.launch {
                     try {
                         change.join()

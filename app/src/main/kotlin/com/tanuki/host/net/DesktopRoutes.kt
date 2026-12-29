@@ -6,6 +6,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
+/** 只在主线程使用。窗口失焦后，即使再次回到同一地址，也必须重新确认。 */
+internal class DesktopRoutePage(private val foreground: () -> Boolean) {
+    private var visit = Any()
+
+    fun leave() { visit = Any() }
+
+    fun capture(): () -> Boolean {
+        val start = visit
+        val active = foreground()
+        return { active && start === visit && foreground() }
+    }
+}
+
 /** 地址簿只保存用户勾选过的数字私网端点，绝不用于后台重试或自动切换。 */
 internal const val MAX_SAVED_ROUTES = 2
 

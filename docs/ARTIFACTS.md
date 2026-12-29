@@ -4,7 +4,7 @@
 
 [下载豆芽 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.75/Tanuki-0.1.75-workspacecheck-arm64-release.apk) 或使用应用内更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 82，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.74。请保留数据安装。
 
-APK 共 54,396,043 字节，SHA-256 `0470f655aee7790fb2d3c0134039a3b0d511b82f2809b28e9c1bbc315552f1fc`。
+APK 共 54,398,411 字节，SHA-256 `18eb3c071e76c8a82fc0b5793ed682cfd1d81ea181bfd75b76e9bae8de502325`。
 
 [十四份附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.75) 对应本机 artifacts/releases/0.1.75/。包括 APK、app-update.json、[电脑端源码版](https://github.com/leezzou/tanuki/releases/download/v0.1.75/douya-host.zip)、[SSH 地址卡](https://github.com/leezzou/tanuki/releases/download/v0.1.75/douya-ssh.mjs)、源码 ZIP、原生对应源码与两份摘要清单，另有六个自带 Node.js 的电脑端系统包。电脑升级前请退出服务并备份。详见[多设备和会话](HOSTS.md)和[连接电脑](DESKTOP-HOST.md)。
 

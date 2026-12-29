@@ -136,7 +136,7 @@ class DesktopRoutesTest {
     }
 
     @Test fun lateReplyOrFailedCheckCannotSuspendRunningWorkOrForgetTheCurrentConnection() = exercise { net, first ->
-        net.relocate(first, remote, rememberPrevious = true).join()
+        net.relocate(first, remote, rememberPrevious = true) { true }.join()
         net.resume(first.anchor)
         val host = net.byAnchor(first.anchor)
         while (!host.connected()) yield()
@@ -175,7 +175,7 @@ class DesktopRoutesTest {
         val asked = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         answer = { asked.complete(Unit); release.await(); HostWireFixture.paired() }
-        val moving = net.relocate(first,remote,rememberPrevious = true)
+        val moving = net.relocate(first,remote,rememberPrevious = true) { true }
         asked.await()
         net.show(first.anchor)
         release.complete(Unit)
@@ -185,18 +185,58 @@ class DesktopRoutesTest {
         assertEquals(listOf(remote.text to "host.info"), calls)
     }
 
+    @Test fun leavingAndReturningBeforeVerificationFinishesRequiresNewConfirmation() = exercise { net, first ->
+        var resumed = true
+        val page = DesktopRoutePage { resumed }
+        val asked = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        answer = { asked.complete(Unit); release.await(); HostWireFixture.paired() }
+        val permission = page.capture()
+        val move = net.relocate(first, remote, rememberPrevious = true, foreground = permission)
+        asked.await()
+        resumed = false
+        page.leave()
+        resumed = true
+        assertFalse(permission())
+        release.complete(Unit)
+        move.join()
+        assertTrue(net.canEdit)
+        assertEquals(first, net.links.value.paired.single())
+        assertTrue(store().read().single().sameBinding(device))
+        assertTrue(store().apply { read() }.savedRoutes(device).isEmpty())
+        assertEquals(listOf(remote.text to "host.info"), calls)
+
+        net.relocate(first, remote, foreground = page.capture()).join()
+        assertEquals(remote.text, net.links.value.paired.single().endpoint)
+        assertEquals(2, calls.size)
+    }
+
+    @Test fun expiredOrUnfocusedPageCannotEvenBeginRelocation() = exercise { net, first ->
+        var focused = false
+        val page = DesktopRoutePage { focused }
+        val absent = page.capture()
+        focused = true
+        net.relocate(first, remote, foreground = absent).join()
+        val disposed = page.capture()
+        page.leave()
+        net.relocate(first, remote, foreground = disposed).join()
+        assertTrue(calls.isEmpty())
+        assertTrue(net.canEdit)
+        assertEquals(first, net.links.value.paired.single())
+    }
+
     @Test fun changingAddressRequiresFreshVerificationAndOptInAndForgetOnlyRemovesBookmark() = exercise { net, first ->
         assertNotNull(net.checkRoute(first, remote)?.verifiedMs)
         answer = { HostWireFixture.paired().put("permissions",JSONArray(listOf("chat","install"))) }
-        net.relocate(first, remote, rememberPrevious = true).join()
+        net.relocate(first, remote, rememberPrevious = true) { true }.join()
         assertEquals(first, net.links.value.paired.single())
         assertEquals(2, calls.size)
         answer = { HostWireFixture.paired() }
-        net.relocate(first,remote).join()
+        net.relocate(first,remote) { true }.join()
         val next = net.links.value.paired.single()
         assertEquals(remote.text,next.endpoint)
         assertTrue(next.savedRoutes.isEmpty())
-        net.relocate(next,home,rememberPrevious = true).join()
+        net.relocate(next,home,rememberPrevious = true) { true }.join()
         val saved = net.links.value.paired.single()
         assertEquals(listOf(remote.text),saved.savedRoutes)
         assertEquals(home.text,saved.endpoint)
