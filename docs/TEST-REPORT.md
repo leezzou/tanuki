@@ -12,7 +12,7 @@
 
 ### 网关与真实 CLI
 
-- node --test scripts/test-model-gateway.mjs 共 126 项通过。本次 9 项整包转流式回归改动前全失败。覆盖推理字段、扩展签名、用量、第二轮工具结果、非流式保留、不完整和未声明的工具、重复 ID、截断及禁止重试。
+- node --test scripts/test-model-gateway.mjs 共 136 项通过。本次 9 项整包转流式回归改动前全失败。覆盖推理字段、扩展签名、用量、第二轮工具结果、非流式保留、不完整和未声明的工具、重复 ID、截断及禁止重试。独立审查发现首版没有对照本轮工具子集，补充 10 组整包用例后复现 6 项失败。修订后整组检查工具范围，拒绝夹带未开放调用的批次，强制调用时纯文本不算成功。
 - macOS ARM64 官方 OpenCode 1.19.6 接合成渠道和工具。旧网关给流式客户端回一次完整 JSON，下一次请求仍是同一段输入，没有工具回执。仅改用 SSE 即正常。修复后用 JSON、SSE 分别验证文字和工具共四项。文字各一次请求，工具各三次请求、两次动作并正确读回标记。
 - Android 仪器目标 com.tanuki.modern.rewrite.workspacecheck。豆芽环境没有 DSH，仅限合成项目和获授权的本机服务，未用 ChatGPT、Claude 或 Gemini 订阅。各项只允许指定 CLI，临时授权同一款 DeepSeek Flash。上游实际推理，验收中继只提交核验过的合成内容并请求非流式返回，客户端使用流式协议。审批由测试程序核对指定工具与内容后通过。
 
@@ -25,8 +25,8 @@
 
 浏览器使用真实 Android WebView 的合成页面，前两次请求不带答案。每次单独移除本次资料再跨进程确认。首轮 Gemini、OpenCode 均在一次实际推理后被本地验收中继拒绝。两次也计入测试消耗。Gemini 的回包带不可信内容边界，按上游格式修正验收解析，生产信任逻辑未改。OpenCode 收到 JSON 后没执行导航便重复提问，修复了产品网关。两者均先用离线合成响应复核再跑真实推理。验收中继拒绝不能说明个人账号曾经的 403 已消除。
 
-- 聊天候选调试包 SHA-256 为 d315724d5da39c29b68987983159bb4f5ea8a2c6db7cee0e80ddabd9de8e891b。前三项在该包执行，最后一项在网关修订调试包 2a5046998e0a1accd97baaf264992677a9c118e485e0647a7b086e76169b760d 执行，其他协议未重复跑全套。
-- 初次 assembleModernDebug 和 assembleModernDebugAndroidTest 耗时 2 分 57 秒。增加定位和合成契约后只编译仪器测试，最后一轮 53 秒。网关修订后增量调试包 10 秒，assembleModernRelease 57 秒。Android ARM64 开发签名 com.tanuki.modern.workspacecheck，版本码 69，minSdk 26、targetSdk 28。54,131,751 字节，SHA-256 为 b659e36da10183c0ab06f8806b0ae94fd8b26a99a9f2e845149292fb759469b3。签名、Magpie 和原生资源校验通过。核对同签名及摘要，从 0.1.63 到首个聊天候选再到同版本修订包安装身份与首次时间不变，冷启动 TotalTime 分别为 2810、1878 ms。未测物理机、Root、私人账号、三平台桌面端和正式账单。
+- 聊天候选调试包 SHA-256 为 d315724d5da39c29b68987983159bb4f5ea8a2c6db7cee0e80ddabd9de8e891b。前三项在该包执行，最后一项在网关修订调试包 2a5046998e0a1accd97baaf264992677a9c118e485e0647a7b086e76169b760d 执行，其他协议未重复跑全套。按审查意见修订本轮工具范围后，调试包 abc67b996979a0caa1d91f19030dc069d940e4c2a740d1f932fba950dc30a31c 再跑 OpenCode 网页流程，另计三轮真实推理，25.599 秒，跨进程确认移除资料。
+- 初次 assembleModernDebug 和 assembleModernDebugAndroidTest 耗时 2 分 57 秒。增加定位和合成契约后只编译仪器测试，最后一轮 53 秒。网关修订后增量调试包 10 秒，assembleModernRelease 57 秒。工具授权修订后分别为 10 秒和 63 秒。Android ARM64 开发签名 com.tanuki.modern.workspacecheck，版本码 69，minSdk 26、targetSdk 28。54,131,895 字节，SHA-256 为 d63f30ac7678d190f04555d7446fd055ede3bdbe76ddb7d5f49c9a9bcff6cc9a。签名、Magpie 和原生资源校验通过。核对同签名及摘要，从 0.1.63 到首个聊天候选再到两次同版本修订包安装身份与首次时间不变，冷启动 TotalTime 分别为 2810、1878、2594 ms。未测物理机、Root、私人账号、三平台桌面端和正式账单。
 
 ## 2026-12-29 · 豆芽 0.1.63 · 登录后直接分配模型
 

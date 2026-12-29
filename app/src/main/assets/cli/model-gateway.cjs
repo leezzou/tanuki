@@ -1155,10 +1155,12 @@ const managedGateway = (() => {
     ensure(calls==null || Array.isArray(calls));
     if (calls?.length || legacy) {
       ensure(!(calls?.length && legacy) && reason===(legacy?'function_call':'tool_calls'));
-      const available=legacy?array(request.functions):array(request.tools).filter(t=>t?.type==='function').map(t=>t.function);
-      const choice=legacy?request.function_call:request.tool_choice;
-      const selected=legacy?choice?.name:choice?.function?.name;
-      ensure(choice!=='none' && (request.parallel_tool_calls!==false || !calls || calls.length<=1));
+      // 保留工具目录的客户端仍可逐轮缩小权限。先验证整组，再交给 CLI 执行。
+      const available=legacy?array(request.functions):permittedTools(request,
+        array(request.tools).filter(t=>t?.type==='function').map(t=>t.function));
+      ensure(legacy?request.tool_choice==null && request.function_call!=='none':request.function_call==null);
+      const selected=legacy?request.function_call?.name:null;
+      ensure(request.parallel_tool_calls!==false || !calls || calls.length<=1);
       const seen=new Set();
       for(const [i,call] of (legacy?[{function:legacy}]:calls).entries()) {
         const fn=call?.function;
@@ -1172,7 +1174,12 @@ const managedGateway = (() => {
           call.index=i;
         }
       }
-    } else ensure(reason==='stop' && typeof message.content==='string' && message.content.length);
+    } else {
+      const choice=request.tool_choice;
+      const mode=choice?.type==='allowed_tools'?(choice.allowed_tools??choice).mode:choice?.type??choice;
+      ensure((mode==null || mode==='auto' || mode==='none') && !request.function_call?.name);
+      ensure(reason==='stop' && typeof message.content==='string' && message.content.length);
+    }
     // 原生推理字段、工具签名和计数原样保留。用量只在结束帧出现一次。
     return chunk(message,null)+chunk({},reason,usage==null?{}:{usage})+'data: [DONE]\n\n';
   }

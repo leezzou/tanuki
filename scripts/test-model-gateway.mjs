@@ -2154,3 +2154,34 @@ for (const [reason,calls,options] of [
   assert.equal(response.headers.get('x-should-retry'),'false');
   assert.equal(f.grants(),1);
 });
+
+const selectedChatTool={type:'function',function:{name:'weather'}};
+const subsetChatTools=mode=>({type:'allowed_tools',allowed_tools:{mode,tools:[selectedChatTool]}});
+const otherChatCall={...closedChatCall,id:'two',function:{name:'other',arguments:'{}'}};
+for(const [label,opts,calls,allowed] of [
+  ['仅允许列表内的调用',{tool_choice:subsetChatTools('auto')},[closedChatCall],true],
+  ['列表外的工具',{tool_choice:subsetChatTools('auto')},[otherChatCall],false],
+  ['整组拒绝包含未开放工具的并行调用',{tool_choice:subsetChatTools('required')},[closedChatCall,otherChatCall],false],
+  ['指定函数仅限本轮',{tool_choice:selectedChatTool},[otherChatCall],false],
+  ['指定函数必须调用',{tool_choice:selectedChatTool},[],false],
+  ['必须调用任意工具',{tool_choice:'required'},[],false],
+  ['必须调用列表内工具',{tool_choice:subsetChatTools('required')},[],false],
+  ['必须调用且确有调用',{tool_choice:subsetChatTools('required')},[closedChatCall],true],
+  ['旧版指定函数必须调用',{function_call:{name:'weather'}},[],false],
+  ['非强制时允许正文',{tool_choice:subsetChatTools('auto')},[],true]
+]) test('Chat 整包按本轮授权验证 '+label,async t=>{
+  const packet=calls.length?chatPacket({content:null,tool_calls:calls},'tool_calls'):chatPacket({content:'晴天'},'stop');
+  const f=await keyFixture(t,{provider:'custom',mode:'chat'},
+    socket=>socket.end('+200 chat json\n'+JSON.stringify(packet)));
+  const tools=[...sample('chat').tools,{type:'function',function:{name:'other',parameters:{type:'object'}}}];
+  const response=await f.send('chat',{stream:true,tools,...opts});
+  const wire=await response.text();
+  if (allowed) {
+    assert.match(wire,calls.length?/weather/:/晴天/);
+    assert.match(wire,/data: \[DONE\]/);
+  } else {
+    assert.match(wire,/incomplete_response/);
+    assert.doesNotMatch(wire,/tool_calls|weather|other|杭州|晴天|\[DONE\]/);
+  }
+  assert.equal(f.grants(),1);
+});
