@@ -82,12 +82,17 @@ class _HubRow extends StatelessWidget {
   final Widget? actions;
   @override
   Widget build(BuildContext context) {
+    // 带渠道操作的行尾还要放开关和菜单，小屏或大字时优先留出名称空间。
+    final compact =
+        actions != null &&
+        MediaQuery.sizeOf(context).width <
+            232 + MediaQuery.textScalerOf(context).scale(120);
     final tile = Pressable(
       enabled: onTap != null,
       child: ListTile(
         minTileHeight: 56,
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-        leading: _UpdateMark(_HubIcon(icon), updateDot),
+        leading: compact ? null : _UpdateMark(_HubIcon(icon), updateDot),
         title: Text(
           label,
           maxLines: singleLine ? 1 : null,

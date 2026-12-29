@@ -548,6 +548,8 @@ class _ConversationState extends State<Conversation> {
       }
 
       final setup = !failed && needsSession && !computer && !_agentReady(chat);
+      final supported = chat.text('deviceAbi').isEmpty || chat.has('arm64');
+      final repair = setup && !preparing ? _localRuntimeIssue(chat) : null;
       if (!failed && !needsSession && !manageFirst) {
         return LayoutBuilder(
           builder: (context, bounds) {
@@ -634,15 +636,22 @@ class _ConversationState extends State<Conversation> {
                       ),
                     ),
                   ),
+                if (!supported && !preparing && repair == null)
+                  Text(
+                    '本机运行需要 ARM64 设备',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
                 for (final (icon, title, hint, method) in [
-                  if (!progress)
+                  if (repair != null)
+                    (Icons.layers_outlined, repair.title, '查看运行环境', 'runtime')
+                  else if (!progress && (preparing || supported))
                     (
                       Icons.phone_android_rounded,
-                      '这台手机',
                       preparing ? '查看准备进度' : '准备本机环境',
+                      preparing ? '这台手机' : '初始化环境，再选择助手',
                       preparing ? 'runtime' : 'start',
                     ),
-                  (Icons.dns_outlined, '连接电脑', '扫码或输入 SSH 地址', 'hosts'),
+                  (Icons.dns_outlined, '连接电脑', '扫码或查找附近电脑', 'hosts'),
                 ])
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 380),
@@ -654,15 +663,21 @@ class _ConversationState extends State<Conversation> {
                         title: Text(title),
                         subtitle: Text(hint),
                         trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => widget.open(method),
+                        onTap: () {
+                          // 本机环境刚就绪或用户改了主机时，旧的初始化入口不能改为安装助手。
+                          if (method == 'start' &&
+                              (_agentReady(chat) ||
+                                  _computerSession(chat) ||
+                                  chat.desktop.isNotEmpty ||
+                                  chat.has('busy') ||
+                                  chat.id.isNotEmpty ||
+                                  chat.text('agentScope') != scope ||
+                                  _localRuntimeIssue(chat) != null))
+                            return;
+                          widget.open(method);
+                        },
                       ),
                     ),
-                  ),
-                if (!progress)
-                  TextButton.icon(
-                    onPressed: () => widget.open('agents'),
-                    icon: const Icon(Icons.swap_horiz_rounded),
-                    label: const Text('选择 Agent'),
                   ),
               ] else if (failed || needsSession || manageFirst) ...[
                 if (failed)

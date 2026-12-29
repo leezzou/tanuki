@@ -76,14 +76,14 @@ class _AccountControls extends StatefulWidget {
     this.reload,
     this.scope, {
     this.deepSeek = false,
-    this.testModel,
-    this.grantActions,
+    required this.tools,
+    required this.toggle,
     this.usageItem,
     this.specItem,
   });
   final bool deepSeek;
-  final Future<void> Function(Wire row)? testModel;
-  final Widget? Function(Wire, bool)? grantActions;
+  final Widget? Function(Wire, bool) tools;
+  final Widget? Function(Wire, bool) toggle;
   final PopupMenuItem<String>? Function(Wire)? usageItem;
   final PopupMenuItem<String>? Function(Wire)? specItem;
   final ChatModel chat;
@@ -490,8 +490,7 @@ class _AccountControlsState extends State<_AccountControls>
         if (active) const PopupMenuItem(value: 'logout', child: Text('退出登录')),
       ],
     );
-    final actions = widget.grantActions?.call(row, disabled);
-    final test = actions == null ? widget.testModel : null;
+    final actions = widget.tools(row, disabled);
     return _HubRow(
       Icons.account_circle_outlined,
       row['name'] as String,
@@ -505,28 +504,17 @@ class _AccountControlsState extends State<_AccountControls>
           ? '已暂停'
           : row['available'] == false
           ? (row['issue'] as String? ?? '点此刷新模型')
-          : actions != null
-          ? '$count 个模型 · ${(row['visible'] as List).length} 个助手可见'
           : _needsAudience(row)
           ? '$count 个模型 · 点此选择助手'
+          : actions != null && row['visible'] is List
+          ? '$count 个模型 · ${(row['visible'] as List).length} 个助手可见'
           : _idleModelSelection(chat)
           ? '$count 个模型 · 分配给助手'
           : '$count 个模型 · 切换模型',
-      end:
-          test != null &&
-              chat.text('agentScope').isNotEmpty &&
-              _probeTargets(row).isNotEmpty
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextButton(
-                  onPressed: disabled ? null : () => test(row),
-                  child: const Text('测试'),
-                ),
-                menu,
-              ],
-            )
-          : menu,
+      end: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [if (active) ?widget.toggle(row, disabled), menu],
+      ),
     );
   }
 

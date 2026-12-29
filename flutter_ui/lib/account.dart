@@ -244,8 +244,12 @@ class _AccountsState extends State<_Accounts> {
   bool working = false;
   late int _channelRevision;
   final _usageOwner = ValueNotifier<_UsageOwner?>(null);
-  // 刷新本机目录时替换缓存，避免每条聊天事件都重新计算每个助手的可用模型。
-  final _grantCache = <String, List<_GrantTarget>>{};
+  // 目录刷新时替换缓存。聊天流式更新不应反复遍历所有助手和完整模型目录。
+  final _toolsCache =
+      <
+        (String, Object?, Object?),
+        ({List<_GrantTarget> targets, bool probe, _SpecCatalog? specs})
+      >{};
 
   @override
   void initState() {
@@ -284,7 +288,7 @@ class _AccountsState extends State<_Accounts> {
       final result = Wire.from(await chat.query('hubProfiles') as Map);
       if (mounted && !_changed && request == _request)
         setState(() {
-          _grantCache.clear();
+          _toolsCache.clear();
           data = result;
           if (owner == _localUsageOwner(chat, request))
             _usageOwner.value = owner;
@@ -382,70 +386,284 @@ class _AccountsState extends State<_Accounts> {
 
   PopupMenuItem<String>? _specItem(Wire row) => _specs(row)?.menu(context);
 
-  Widget? _grantActions(Wire row, bool disabled) {
-    final directory = data;
-    if (directory == null ||
-        error != null ||
+  bool _busySource(Wire row) =>
+      working ||
+      (_isDeepSeek(row) && _pendingPlan(_deepSeekState)) ||
+      (_isPlan(row) && _pendingPlan(_planState));
+
+  Widget? _channelToggle(Wire row, bool disabled) {
+    final owner = _usageOwner.value;
+    if (clients.isEmpty ||
         _changed ||
-        _computerSession(chat) ||
-        chat.desktop.isNotEmpty ||
-        chat.text('agentScope').isEmpty ||
+        owner == null ||
+        owner != _localUsageOwner(chat, _request) ||
         row['id'] is! String)
       return null;
-    final targets = _grantCache.putIfAbsent(
-      row['id'] as String,
-      () => _grantTargets(directory, row),
+    final directory = data;
+    return Semantics(
+      label: '启用${row['name']}',
+      child: Switch.adaptive(
+        value: row['enabled'] != false,
+        onChanged: disabled || _busySource(row) || error != null
+            ? null
+            : (enabled) {
+                if (!mounted ||
+                    !identical(data, directory) ||
+                    owner != _usageOwner.value ||
+                    owner != _localUsageOwner(chat, _request) ||
+                    ModalRoute.of(context)?.isCurrent != true)
+                  return;
+                _access(row, enabled);
+              },
+      ),
     );
-    if (targets.isEmpty) return null;
-    final locked =
-        disabled ||
-        working ||
-        (_isDeepSeek(row) && _pendingPlan(_deepSeekState));
+  }
+
+  // 用户添加的无密钥网关只开放可见范围编辑，不走账号和密钥的快捷授权。
+  bool _manualAudience(Wire row) =>
+      row['noAuth'] == true &&
+      row['hasKey'] == false &&
+      row['account'] == false &&
+      row['shared'] == true &&
+      row['enabled'] == true &&
+      row['available'] == true &&
+      row['visible'] is List &&
+      clients.isNotEmpty &&
+      !_computerSession(chat) &&
+      chat.desktop.isEmpty;
+
+  Widget? _channelTools(Wire row, bool disabled) {
+    final directory = data;
+    final owner = _usageOwner.value;
+    if (directory == null ||
+        owner == null ||
+        error != null ||
+        _changed ||
+        owner != _localUsageOwner(chat, _request) ||
+        row['id'] is! String)
+      return null;
+    final key = (row['id'] as String, row['revision'], row['editRevision']);
+    // 模型详情还绑定当前会话。会话有变化时重新取这条渠道的目录。
+    if (_toolsCache[key]?.specs?.current() == false) _toolsCache.remove(key);
+    final (:targets, :probe, :specs) = _toolsCache.putIfAbsent(
+      key,
+      () => (
+        targets: _grantTargets(directory, row),
+        probe: _probeTargets(row).isNotEmpty,
+        specs: _savedSpecs(context, chat, _usageOwner, row),
+      ),
+    );
+    final locked = disabled || _busySource(row);
+    final usage = _usageAction(context, chat, _usageOwner, row);
+    final assigned = (row['agents'] as List? ?? const [])
+        .whereType<String>()
+        .where(clients.contains)
+        .toSet();
+    final manual = _manualAudience(row);
+    if (targets.isEmpty &&
+        !manual &&
+        assigned.isEmpty &&
+        !probe &&
+        specs == null &&
+        usage == null)
+      return null;
+    bool current() =>
+        mounted &&
+        !_busySource(row) &&
+        !_changed &&
+        identical(data, directory) &&
+        owner == _usageOwner.value &&
+        owner == _localUsageOwner(chat, _request) &&
+        ModalRoute.of(context)?.isCurrent == true;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final actions = <Widget>[
+      if (specs != null)
+        TextButton(
+          onPressed: locked ? null : () => specs.open(context),
+          child: const Text('模型'),
+        ),
+      if (usage != null)
+        TextButton(onPressed: locked ? null : usage, child: const Text('用量')),
+      if (probe)
+        TextButton(
+          onPressed: locked
+              ? null
+              : () {
+                  if (current()) _change('test', row);
+                },
+          child: const Text('测试'),
+        ),
+      if (targets.isNotEmpty || manual)
+        FilledButton.tonal(
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+          ),
+          onPressed: locked
+              ? null
+              : () {
+                  if (!current()) return;
+                  if (manual) {
+                    _access(row);
+                  } else {
+                    _grant(directory, row, targets);
+                  }
+                },
+          child: Text(manual ? '选择助手' : '分配给助手'),
+        ),
+    ];
+    // 只为原本就可用、已经分配的助手提供直接换模。隐藏的分配不泄露原模型。
+    Widget assignment(String id) {
+      final target = targets.where((item) => item.program == id).singleOrNull;
+      final canUse =
+          _canChoose(row, id) &&
+          (row['account'] != true || row['signedIn'] == true) &&
+          (row['reviewDsh'] as List?)?.contains(id) != true;
+      final model = canUse ? _choiceFor(row, id) : '';
+      final change =
+          canUse &&
+          target != null &&
+          !target.hidden &&
+          target.previousId == row['id'];
+      final label = !canUse
+          ? '暂不可用'
+          : model.isEmpty
+          ? '待选模型'
+          : _usageName(_channelLabel(row, model), _usageName(model, '已选模型'));
+      final text = '${_sourceName(id)} · $label';
+      return InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: locked || !change
+            ? null
+            : () {
+                if (current())
+                  _grant(directory, row, targets, selected: target);
+              },
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: change ? 48 : 32),
+          child: Row(
+            children: [
+              Text('默认', style: theme.textTheme.bodySmall),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  text,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: !locked && change
+                        ? colors.primary
+                        : colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              if (change)
+                Icon(
+                  Icons.swap_horiz_rounded,
+                  size: 19,
+                  color: colors.onSurfaceVariant,
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-      child: Wrap(
-        alignment: WrapAlignment.end,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 8,
+      padding: const EdgeInsets.fromLTRB(16, 0, 12, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          TextButton(
-            onPressed: locked ? null : () => _change('test', row),
-            child: const Text('测试'),
-          ),
-          FilledButton.tonalIcon(
-            icon: const Icon(Icons.person_add_alt_rounded, size: 18),
-            label: const Text('分配给助手'),
-            onPressed: locked ? null : () => _grant(directory, row, targets),
-          ),
+          for (final id in assigned) assignment(id),
+          if (actions.isNotEmpty)
+            TextButtonTheme(
+              data: TextButtonThemeData(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+              ),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 4,
+                children: actions,
+              ),
+            ),
         ],
       ),
+    );
+  }
+
+  Widget _addSource({
+    required bool remote,
+    required bool login,
+    required bool enabled,
+  }) {
+    final scale = MediaQuery.textScalerOf(context).scale(14);
+    final stacked = MediaQuery.sizeOf(context).width < 240 + scale * 5;
+    final style = FilledButton.styleFrom(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      minimumSize: const Size.fromHeight(48),
+    );
+    final key = (login && !remote ? FilledButton.tonalIcon : FilledButton.icon)(
+      onPressed: enabled ? () => _edit() : null,
+      icon: const Icon(Icons.key_rounded, size: 19),
+      label: const Text('填写 API Key'),
+      style: style,
+    );
+    if (remote) return key;
+    final signIn = Semantics(
+      selected: login,
+      child: (login ? FilledButton.icon : FilledButton.tonalIcon)(
+        onPressed: working
+            ? null
+            : () => setState(() => _view = _AccountView.signIn),
+        icon: const Icon(Icons.person_add_alt_rounded, size: 19),
+        label: const Text('账号登录'),
+        style: style,
+      ),
+    );
+    if (stacked)
+      return Column(children: [signIn, const SizedBox(height: 8), key]);
+    return Row(
+      children: [
+        Expanded(child: signIn),
+        const SizedBox(width: 10),
+        Expanded(child: key),
+      ],
     );
   }
 
   Future<void> _grant(
     Wire directory,
     Wire row,
-    List<_GrantTarget> targets,
-  ) async {
+    List<_GrantTarget> targets, {
+    _GrantTarget? selected,
+  }) async {
     final route = ModalRoute.of(context);
+    final owner = _usageOwner.value;
     final scope = chat.text('agentScope');
     final source = chat.id;
-    final version = chat.number('channelRevision');
     bool current() =>
         mounted &&
-        !working &&
+        !_busySource(row) &&
         !_changed &&
-        !_computerSession(chat) &&
-        chat.desktop.isEmpty &&
         identical(data, directory) &&
-        chat.id == source &&
-        scope.isNotEmpty &&
-        chat.text('agentScope') == scope &&
-        chat.number('channelRevision') == version;
+        owner != null &&
+        owner == _usageOwner.value &&
+        owner == _localUsageOwner(chat, _request) &&
+        chat.id == source;
     bool foreground() => current() && route?.isCurrent == true;
     if (!foreground()) return;
     final guard = (chat: chat, current: current);
-    final target = await _chooseGrantTarget(context, row, targets, guard);
+    if (selected != null &&
+        (!targets.contains(selected) ||
+            selected.hidden ||
+            selected.previousId != row['id']))
+      return;
+    final target =
+        selected ?? await _chooseGrantTarget(context, row, targets, guard);
     if (!mounted || target == null || !foreground()) return;
     final name = _sourceName(target.program);
     final model = await _selectSavedModel(
@@ -486,16 +704,38 @@ class _AccountsState extends State<_Accounts> {
   }
 
   Future<void> _access(Wire row, [bool? enabled]) async {
-    if (working || chat.has('remote')) return;
+    if (working ||
+        _changed ||
+        _computerSession(chat) ||
+        chat.desktop.isNotEmpty)
+      return;
     final scope = chat.text('agentScope');
+    final owner = _usageOwner.value;
+    final directory = data;
+    bool current() =>
+        owner != null &&
+        owner == _usageOwner.value &&
+        owner == _localUsageOwner(chat, _request) &&
+        identical(directory, data) &&
+        !working &&
+        error == null;
+    if (!current()) return;
     final values = enabled == null
         ? await _editVisibility(context, row, clients, specs: _specs(row))
         : <String, dynamic>{'enabled': enabled};
     if (!mounted ||
         values == null ||
-        chat.has('remote') ||
+        _changed ||
+        _computerSession(chat) ||
+        chat.desktop.isNotEmpty ||
         scope != chat.text('agentScope'))
       return;
+    // 保存前再次确认打开编辑器时的目录仍有效。切回同一主机也不能复活旧授权。
+    if (!current()) {
+      chat.message('渠道已变更，请重新选择助手和模型');
+      if (_usageOwner.value == null && !working) await _load();
+      return;
+    }
     setState(() => working = true);
     try {
       final saved = await _saveVisibility(chat, scope, row, values);
@@ -661,15 +901,11 @@ class _AccountsState extends State<_Accounts> {
       final rows = records(data?['profiles']);
       final remote = _computerSession(chat);
       final online = chat.has('online') && !remote;
-      final views = [
-        if (!remote) _AccountView.signIn,
-        _AccountView.channels,
-        _AccountView.agents,
-      ];
+      const views = [_AccountView.channels, _AccountView.agents];
       final fallback = remote || rows.isNotEmpty
           ? _AccountView.channels
           : _AccountView.signIn;
-      final view = views.contains(_view) ? _view! : fallback;
+      final view = _view ?? fallback;
       final enabled = data != null && !working;
       final theme = Theme.of(context);
       final idle = _idleModelSelection(chat);
@@ -756,13 +992,10 @@ class _AccountsState extends State<_Accounts> {
                         ].join(' · '),
                       ),
                     ]),
-                  FilledButton.icon(
-                    onPressed: enabled ? () => _edit() : null,
-                    icon: const Icon(Icons.key_rounded, size: 20),
-                    label: const Text('填写 API Key'),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size.fromHeight(48),
-                    ),
+                  _addSource(
+                    remote: remote,
+                    login: view == _AccountView.signIn,
+                    enabled: enabled,
                   ),
                   const SizedBox(height: 16),
                   if (remote)
@@ -827,7 +1060,7 @@ class _AccountsState extends State<_Accounts> {
                                 : Icons.key_outlined,
                             row['name'] as String,
                             working ? null : () => _openChannel(row),
-                            actions: _grantActions(row, false),
+                            actions: _channelTools(row, false),
                             detail: [
                               if (row['awaitingDsh'] == true) '待同步 DSH',
                               if (row['enabled'] == false)
@@ -843,7 +1076,11 @@ class _AccountsState extends State<_Accounts> {
                                         (row['account'] != true &&
                                             row['visible'] is List &&
                                             (row['visible'] as List).isEmpty)))
-                                  '点此选择助手'
+                                  _manualAudience(row) ? '未选助手' : '点此选择助手'
+                                else if ((row['agents'] as List?)?.isEmpty ==
+                                        true &&
+                                    row['shared'] == true)
+                                  '未设默认'
                                 else
                                   '${clients.where((id) => _canChoose(row, id)).length} 个助手可见',
                               ] else ...[
@@ -858,16 +1095,9 @@ class _AccountsState extends State<_Accounts> {
                             end: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                if (clients.isNotEmpty && !remote)
-                                  Semantics(
-                                    label: '启用${row['name']}',
-                                    child: Switch.adaptive(
-                                      onChanged: working
-                                          ? null
-                                          : (v) => _access(row, v),
-                                      value: row['enabled'] != false,
-                                    ),
-                                  )
+                                if (_channelToggle(row, false)
+                                    case final toggle?)
+                                  toggle
                                 else
                                   _StatusDot(
                                     row['hasKey'] == true ||
@@ -975,8 +1205,8 @@ class _AccountsState extends State<_Accounts> {
                         _load,
                         (row) => _access(row),
                         deepSeek: true,
-                        testModel: (row) => _change('test', row),
-                        grantActions: _grantActions,
+                        tools: _channelTools,
+                        toggle: _channelToggle,
                         specItem: _specItem,
                         usageItem: _usageItem,
                       ),
@@ -987,6 +1217,8 @@ class _AccountsState extends State<_Accounts> {
                           _planState,
                           _load,
                           (row) => _access(row),
+                          tools: _channelTools,
+                          toggle: _channelToggle,
                           specItem: _specItem,
                           usageItem: _usageItem,
                         ),

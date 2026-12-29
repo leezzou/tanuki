@@ -140,17 +140,35 @@ class _MultiModelList extends StatefulWidget {
 class _MultiModelListState extends State<_MultiModelList> {
   late Set<String> selected = widget.initial.toSet();
   late final models = {...widget.catalog, ...widget.initial}.toList();
-  String query = '';
+  final search = TextEditingController();
+  bool onlySelected = false;
+
+  @override
+  void dispose() {
+    search.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
+    // 搜索和筛选只改变展示，确认时仍提交完整的选择与原来的默认顺序。
+    final query = search.text.trim().toLowerCase();
     final shown = models
         .where(
           (id) =>
-              _modelMatches(id, query) ||
-              _modelMatches(_channelLabel(widget.channel, id), query),
+              (!onlySelected || selected.contains(id)) &&
+              (_modelMatches(id, query) ||
+                  _modelMatches(_channelLabel(widget.channel, id), query)),
         )
         .toList();
     final all = shown.isNotEmpty && shown.every(selected.contains);
+    final batchLabel = switch ((all, query.isEmpty, onlySelected)) {
+      (true, true, true) => '清空已选',
+      (true, true, false) => '取消全选',
+      (true, false, _) => '取消选中结果',
+      (false, true, _) => '全选',
+      (false, false, _) => '全选结果',
+    };
     final theme = Theme.of(context);
     final inset = MediaQuery.viewInsetsOf(context).bottom;
     return Padding(
@@ -164,52 +182,107 @@ class _MultiModelListState extends State<_MultiModelList> {
           child: LayoutBuilder(
             builder: (context, box) {
               final compact = box.maxHeight < 288;
+              final narrow =
+                  box.maxWidth <
+                  180 + 9 * MediaQuery.textScalerOf(context).scale(14);
               return Column(
                 children: [
                   if (!compact)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          runSpacing: 4,
+                          children: [
+                            Text(
                               widget.title,
                               style: theme.textTheme.titleMedium,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                          ),
-                          Text(
-                            '已选 ${selected.length} / ${models.length}',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ],
+                            Text(
+                              '已选 ${selected.length} / ${models.length}',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   if (!widget.complete && !compact)
                     Text('仅获取部分模型，可返回手动添加', style: theme.textTheme.bodySmall),
                   if (box.maxHeight > 126)
                     Padding(
+                      key: const ValueKey('model-search'),
                       padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
-                      child: TextField(
-                        autocorrect: false,
-                        textInputAction: TextInputAction.search,
-                        onChanged: (value) =>
-                            setState(() => query = value.trim().toLowerCase()),
-                        decoration: InputDecoration(
-                          hintText: !widget.complete && compact
-                              ? '搜索已获取的部分模型'
-                              : '搜索模型',
-                          isDense: true,
-                          prefixIcon: const Icon(Icons.search_rounded),
-                        ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: search,
+                              autocorrect: false,
+                              textInputAction: TextInputAction.search,
+                              onChanged: (_) => setState(() {}),
+                              decoration: InputDecoration(
+                                hintText: !widget.complete && compact
+                                    ? '搜索已获取的部分模型'
+                                    : '搜索模型',
+                                isDense: true,
+                                prefixIcon: search.text.isEmpty
+                                    ? const Icon(Icons.search_rounded)
+                                    : IconButton(
+                                        tooltip: '清除搜索',
+                                        icon: const Icon(Icons.close_rounded),
+                                        onPressed: () => setState(search.clear),
+                                      ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          if (narrow)
+                            IconButton.filledTonal(
+                              tooltip: '只看已选',
+                              isSelected: onlySelected,
+                              icon: const Icon(Icons.filter_list_rounded),
+                              selectedIcon: const Icon(
+                                Icons.filter_alt_rounded,
+                              ),
+                              onPressed: () =>
+                                  setState(() => onlySelected = !onlySelected),
+                            )
+                          else
+                            FilterChip(
+                              avatar: Icon(
+                                onlySelected
+                                    ? Icons.check_rounded
+                                    : Icons.filter_list_rounded,
+                                size: 18,
+                              ),
+                              showCheckmark: false,
+                              selected: onlySelected,
+                              label: const Text('只看已选'),
+                              onSelected: (value) =>
+                                  setState(() => onlySelected = value),
+                            ),
+                        ],
                       ),
                     ),
                   Expanded(
                     child: shown.isEmpty
-                        ? const Center(child: Text('没有匹配的模型'))
+                        ? Center(
+                            child: Text(
+                              !onlySelected
+                                  ? '没有匹配的模型'
+                                  : selected.isEmpty
+                                  ? '尚未选择模型'
+                                  : '已选模型中没有匹配项',
+                            ),
+                          )
                         : ListView.builder(
-                            key: ValueKey(query),
+                            key: ValueKey((query, onlySelected)),
                             keyboardDismissBehavior:
                                 ScrollViewKeyboardDismissBehavior.onDrag,
                             itemCount: shown.length,
@@ -279,30 +352,33 @@ class _MultiModelListState extends State<_MultiModelList> {
                       vertical: compact ? 0 : 8,
                     ),
                     child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Flexible(
-                          child: TextButton(
-                            onPressed: shown.isEmpty
-                                ? null
-                                : () => setState(() {
-                                    if (all) {
-                                      selected.removeAll(shown);
-                                    } else {
-                                      selected.addAll(shown);
-                                    }
-                                  }),
-                            child: Text(
-                              all
-                                  ? '取消全选'
-                                  : query.isEmpty
-                                  ? '全选'
-                                  : '全选结果',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                        if (shown.isEmpty)
+                          TextButton(
+                            onPressed: () => setState(() {
+                              search.clear();
+                              onlySelected = false;
+                            }),
+                            child: const Text('重置筛选'),
+                          )
+                        else
+                          Flexible(
+                            child: TextButton(
+                              onPressed: () => setState(() {
+                                if (all) {
+                                  selected.removeAll(shown);
+                                } else {
+                                  selected.addAll(shown);
+                                }
+                              }),
+                              child: Text(
+                                batchLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ),
-                        ),
-                        const Spacer(),
                         FilledButton(
                           onPressed:
                               (!widget.allowEmpty && selected.isEmpty) ||
@@ -353,28 +429,27 @@ class _ChannelScopeState extends State<_ChannelScope> {
   };
 
   Future<void> _models(String id) async {
+    // 隐藏的助手对任何模型都没有使用权。只有用户明确打开开关时才恢复旧范围。
+    final visible = active.contains(id);
+    final previous = visible ? (limits[id] ?? catalog) : const <String>[];
     final result = await _pickModels(
       context,
       title: '${_sourceName(id)} 可用模型',
       catalog: catalog,
-      initial: limits[id] ?? catalog,
+      initial: previous,
       allowEmpty: true,
       channel: widget.row,
     );
     if (result == null || !mounted) return;
     // 当前目录可能只是账号的一部分。原样确认不改变限制，也不能重新打开已经隐藏的助手。
-    final previous = limits[id] ?? catalog;
     if (result.length == previous.length &&
         previous.toSet().containsAll(result)) {
       return;
     }
     setState(() {
       editedLimits.add(id);
-      if (result.length == catalog.length) {
-        limits.remove(id);
-      } else {
-        limits[id] = result;
-      }
+      // 手动选满当前目录仍然只授权这些模型。分次勾选不能变成授权将来新增的模型。
+      limits[id] = result;
       if (result.isEmpty) {
         active.remove(id);
       } else {

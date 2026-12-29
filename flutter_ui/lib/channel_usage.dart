@@ -25,6 +25,18 @@ PopupMenuItem<String>? _usageEntry(
   ValueNotifier<_UsageOwner?> source,
   Wire row,
 ) {
+  final open = _usageAction(context, chat, source, row);
+  return open == null
+      ? null
+      : PopupMenuItem<String>(onTap: open, child: const Text('用量与健康'));
+}
+
+VoidCallback? _usageAction(
+  BuildContext context,
+  ChatModel chat,
+  ValueNotifier<_UsageOwner?> source,
+  Wire row,
+) {
   final owner = source.value;
   if (owner == null || row['usageAvailable'] != true) return null;
   final id = row['id'], revision = row['revision'], edit = row['editRevision'];
@@ -37,29 +49,26 @@ PopupMenuItem<String>? _usageEntry(
       source.value == owner &&
       owner == _localUsageOwner(chat, owner.request);
   if (!current()) return null;
-  // 菜单自身持有展示时的标识。异步刷新后不能按列表位置读另一个账号。
-  return PopupMenuItem<String>(
-    onTap: () {
-      if (!current() || ModalRoute.of(context)?.isCurrent != true) return;
-      _pushHub(
-        context,
-        _UsagePage(
-          chat: chat,
-          changes: Listenable.merge([chat, source]),
-          current: current,
-          name: _usageName(row['name'], '本机渠道'),
-          paused: row['enabled'] == false,
-          identity: {
-            'scope': owner.scope,
-            'profileId': id,
-            'revision': revision,
-            'editRevision': edit,
-          },
-        ),
-      );
-    },
-    child: const Text('用量与健康'),
-  );
+  // 菜单和直达入口都绑定展示时的目录。异步刷新后不能按列表位置读另一个账号。
+  return () {
+    if (!current() || ModalRoute.of(context)?.isCurrent != true) return;
+    _pushHub(
+      context,
+      _UsagePage(
+        chat: chat,
+        changes: Listenable.merge([chat, source]),
+        current: current,
+        name: _usageName(row['name'], '本机渠道'),
+        paused: row['enabled'] == false,
+        identity: {
+          'scope': owner.scope,
+          'profileId': id,
+          'revision': revision,
+          'editRevision': edit,
+        },
+      ),
+    );
+  };
 }
 
 class _UsagePage extends StatefulWidget {

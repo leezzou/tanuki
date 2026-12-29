@@ -237,6 +237,75 @@ Future<_GuideAccount?> _chooseGuideAccount(
   );
 }
 
+// 首页只保留下一步提示，不缓存账号目录、渠道名称或模型，也不把保存当成授权。
+typedef _GuideHint = ({String text, _AccountView area});
+
+_GuideHint? _guideHint(Wire data, String? program) {
+  for (final state in [data['deepSeekState'], data['planState']]) {
+    if (state is Map && _pendingPlan(Wire.from(state))) {
+      return (text: '登录中，查看进度', area: _AccountView.signIn);
+    }
+  }
+  final profiles = records(
+    data['profiles'],
+  ).where((row) => !_usesDshLogin(row) && row['shared'] == true).toList();
+  if (profiles.isEmpty) return null;
+  final enabled = profiles.where((row) => row['enabled'] == true);
+  if (enabled.isEmpty) return (text: '渠道已停用', area: _AccountView.channels);
+  final authorized = enabled.where(
+    (row) => row['account'] == true
+        ? row['signedIn'] == true
+        : row['hasKey'] == true || row['noAuth'] == true,
+  );
+  if (authorized.isEmpty) {
+    return enabled.any((row) => row['account'] == true)
+        ? (text: '账号需要重新登录', area: _AccountView.signIn)
+        : (text: '请检查渠道密钥', area: _AccountView.channels);
+  }
+  final listed = authorized.where(
+    (row) => row['available'] == true && _channelModels(row).isNotEmpty,
+  );
+  if (listed.isEmpty) {
+    return (text: '请刷新模型列表', area: _AccountView.channels);
+  }
+  // 只认显式分配且仍在可见范围内的模型。目录首项不能替代已撤回的默认选择。
+  bool assigned(Wire row) {
+    final support = (data['compatible'] as Map?)?[row['provider']];
+    if (support is! List || row['visible'] is! List) return false;
+    for (final id in (row['agents'] as List? ?? const []).whereType<String>()) {
+      if ((program != null && id != program) ||
+          !support.contains(id) ||
+          !_canChoose(row, id) ||
+          _needsChoice(row, id))
+        continue;
+      final choice = (row['choices'] as Map?)?[id] ?? row['model'];
+      if (_scopeModels(row, id).contains(choice)) return true;
+    }
+    return false;
+  }
+
+  final count = listed.length;
+  final title = count == 1 && listed.first['account'] == true
+      ? '账号已登录'
+      : count == profiles.length
+      ? '已保存 $count 个渠道'
+      : '$count 个渠道有模型';
+  final bound = listed.where(assigned).length;
+  final status = bound == 0
+      ? '待分配'
+      : bound == count
+      ? '已分配'
+      : '$bound 个已分配';
+  return (
+    text: '$title · $status',
+    area: bound == count ? _AccountView.agents : _AccountView.channels,
+  );
+}
+
+bool _compactGuide(BuildContext context) =>
+    MediaQuery.sizeOf(context).height <
+    560 * (MediaQuery.textScalerOf(context).scale(14) / 14).clamp(1, 1.6);
+
 /// 首屏直接选择运行位置，准备期间允许同时配置模型。
 class DouyaSetup extends StatefulWidget {
   const DouyaSetup({super.key, required this.chat});
@@ -254,36 +323,180 @@ class _DouyaSetupState extends State<DouyaSetup> {
   bool opening = false;
   int _navigation = 0;
 
+  // 账号进度来自本机公开投影。下载每一帧只会重绘进度，不重复访问存储。
+  Record? get _phone =>
+      chat.has('localExtensions') &&
+          !_computerSession(chat) &&
+          chat.desktop.isEmpty &&
+          chat.id.isEmpty &&
+          !chat.has('cli') &&
+          chat.text('agentScope').isNotEmpty &&
+          chat.has('needsGuide')
+      ? (chat, chat.text('agentScope'), chat.text('host'))
+      : null;
+  Record? _owner;
+  int? _revision;
+  int _reading = 0;
+  _GuideHint? _hint;
+  int? _editing;
+  int _visit = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    chat.addListener(_follow);
+    _follow();
+  }
+
+  @override
+  void didUpdateWidget(DouyaSetup oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(chat, oldWidget.chat)) {
+      oldWidget.chat.removeListener(_follow);
+      chat.addListener(_follow);
+      _follow();
+    }
+  }
+
+  @override
+  void dispose() {
+    chat.removeListener(_follow);
+    super.dispose();
+  }
+
+  void _follow() {
+    final owner = _phone;
+    if (owner != _owner) {
+      _visit++;
+      _editing = null;
+      _owner = owner;
+      _revision = null;
+      _hint = null;
+      _reading++;
+    }
+    if (owner == null || _revision == chat.number('channelRevision')) return;
+    _revision = chat.number('channelRevision');
+    _hint = null;
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() async {
+    if (_owner == null) return;
+    final request = ++_reading;
+    _GuideHint? hint;
+    try {
+      final data = await chat
+          .query('hubProfiles')
+          .timeout(const Duration(seconds: 5));
+      if (data is! Map || data['profiles'] is! List)
+        throw const FormatException();
+      hint = _guideHint(Wire.from(data), program);
+    } catch (_) {
+      // 锁屏、目录暂不可读或响应不完整时不能冒充空目录。
+      hint = (text: '渠道读取失败，点此重试', area: _AccountView.channels);
+    }
+    if (mounted && request == _reading && _phone == _owner) {
+      setState(() => _hint = hint);
+    }
+  }
+
+  Future<void> _account(_AccountView? page, {bool key = false}) async {
+    if (_computerSession(chat) ||
+        chat.desktop.isNotEmpty ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        key && _editing != null)
+      return;
+    _leaveStep();
+    final token = _visit;
+    final site = _owner;
+    final revision = _revision;
+    bool current() =>
+        mounted &&
+        token == _visit &&
+        _phone == site &&
+        !_computerSession(chat) &&
+        chat.desktop.isEmpty &&
+        ModalRoute.of(context)?.isCurrent == true;
+    if (key && site != null) {
+      // 仅在点按后读取最新协议目录。退出引导、换设备或选择其他入口后不再打开表单。
+      setState(() => _editing = token);
+      try {
+        final target = chat;
+        final response = await target
+            .query('hubProfiles')
+            .timeout(const Duration(seconds: 5));
+        if (!current() || !mounted) return;
+        if (response is! Map ||
+            response['compatible'] is! Map ||
+            (response['compatible'] as Map)['openai'] is! List ||
+            response['defaults'] is! Map) {
+          chat.message('无法读取渠道设置，请稍后重试');
+          return;
+        }
+        await Navigator.of(context).push<bool>(
+          MaterialPageRoute(
+            builder: (_) => _ProfileEditor(target, Wire.from(response), null),
+          ),
+        );
+      } on TimeoutException {
+        if (current()) chat.message('读取渠道超时，请重试');
+        return;
+      } on PlatformException {
+        if (current()) chat.message('无法读取渠道设置，请解锁设备后重试');
+        return;
+      } on MissingPluginException {
+        if (current()) chat.message('尚未连接 Android 宿主');
+        return;
+      } finally {
+        if (mounted && _editing == token) setState(() => _editing = null);
+      }
+    } else if (page == null) {
+      await showModelPicker(context, chat);
+    } else {
+      await _pushHub(context, _accountPage(chat, initial: page));
+    }
+    // 编辑、登录不一定改变当前会话的渠道版本，回到引导后再核对一次。
+    if (current() && revision == _revision) await _refresh();
+  }
+
   // 用户另开账号页或选择器后，原查询即便在返回后才完成，也不能接着启动旧助手。
-  void _leaveStep() => _navigation++;
+  void _leaveStep() {
+    _navigation++;
+    _visit++;
+    if (_editing != null) setState(() => _editing = null);
+  }
 
   void _back(int step) {
     _leaveStep();
     if (step > 2) {
+      if (step == 4) unawaited(_refresh());
       setState(() => continuation = step - 1);
     } else {
       setState(() {
         continuation = 2;
         program = null;
       });
+      _hint = null;
+      unawaited(_refresh());
       chat.action('hubBack');
     }
   }
 
+  void _prepared(String? selected, String? revision) {
+    if (!mounted) return;
+    _leaveStep();
+    setState(() {
+      program = selected;
+      customRevision = revision;
+      continuation = 3;
+      _hint = null;
+    });
+    unawaited(_refresh());
+  }
+
   void _pick() {
     _leaveStep();
-    chooseAgent(
-      context,
-      chat,
-      onPrepared: (selected, revision) {
-        if (mounted)
-          setState(() {
-            program = selected;
-            customRevision = revision;
-            continuation = 3;
-          });
-      },
-    );
+    chooseAgent(context, chat, onPrepared: _prepared);
   }
 
   Future<void> _finish() async {
@@ -467,13 +680,20 @@ class _DouyaSetupState extends State<DouyaSetup> {
     final height = MediaQuery.sizeOf(context).height;
     final short = height < 430;
     final inset = MediaQuery.sizeOf(context).width < 310 ? 12.0 : 22.0;
+    final showAccounts =
+        !_computerSession(chat) &&
+        (step == 3 ||
+            step == 0 && _owner != null && !_agentReady(chat) && !short);
     final actions = _ModelActions(
       chat: chat,
       guide: true,
       onNavigate: _leaveStep,
-      height: short ? 42 : 48,
+      height: 48,
     );
-    final mainAction = step == 0 || issue != null ? null : _command(step);
+    final mainAction =
+        step == 0 || issue != null || step == 2 && !chat.has('online')
+        ? null
+        : _command(step);
     return PopScope(
       canPop: !second,
       onPopInvokedWithResult: (popped, _) {
@@ -496,11 +716,11 @@ class _DouyaSetupState extends State<DouyaSetup> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (short) actions,
+                          if (short && !showAccounts) actions,
                           SizedBox(
                             height: short
                                 ? 16
-                                : ((height - 520) * .24).clamp(14, 98),
+                                : ((height - 595) * .20).clamp(12, 76),
                           ),
                           TweenAnimationBuilder<double>(
                             tween: Tween(begin: 0, end: 1),
@@ -515,10 +735,9 @@ class _DouyaSetupState extends State<DouyaSetup> {
                               step: step,
                               program: program,
                               pick: _pick,
-                              skip: () => setState(() {
-                                program = null;
-                                continuation = 3;
-                              }),
+                              leave: _leaveStep,
+                              accounts: showAccounts ? _accounts(step) : null,
+                              skip: () => _prepared(null, null),
                             ),
                           ),
                           if (short && mainAction != null) ...[
@@ -529,7 +748,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
                       ),
                     ),
                   ),
-                  if (!short)
+                  if (!short && (!showAccounts || mainAction != null))
                     Padding(
                       padding: EdgeInsets.fromLTRB(
                         inset,
@@ -540,7 +759,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          actions,
+                          if (!showAccounts) actions,
                           if (mainAction != null) ...[
                             const SizedBox(height: 12),
                             mainAction,
@@ -557,12 +776,69 @@ class _DouyaSetupState extends State<DouyaSetup> {
     );
   }
 
+  Widget _accounts(int step) {
+    final hint = _hint;
+    final selected = step == 3 && program != null
+        ? (program == 'DSH' ? 'DSH' : _sourceName(program!))
+        : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (step == 0)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '账号与模型',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              TextButton(
+                onPressed: () => _account(null),
+                child: const Text('切换模型'),
+              ),
+            ],
+          ),
+        _HubGroup('', [
+          _HubRow(
+            Icons.person_outline_rounded,
+            '登录账号',
+            () => _account(_AccountView.signIn),
+            detail: _compactGuide(context) ? null : 'DeepSeek、ChatGPT',
+          ),
+          _HubRow(
+            Icons.key_outlined,
+            '添加 API Key',
+            _editing != null
+                ? null
+                : () => _account(_AccountView.channels, key: true),
+            end: _editing != null
+                ? const SizedBox.square(
+                    dimension: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : null,
+          ),
+          if (selected != null)
+            _HubRow(
+              Icons.tune_rounded,
+              '分配模型',
+              () => _account(hint?.area ?? _AccountView.agents),
+              detail: [selected, ?hint?.text].join(' · '),
+            )
+          else if (hint != null)
+            _HubRow(Icons.tune_rounded, hint.text, () => _account(hint.area)),
+        ]),
+      ],
+    );
+  }
+
   Widget _header(BuildContext context, int step, bool short, Duration motion) {
     final colors = Theme.of(context).colorScheme;
     final side = math.min(76.0, MediaQuery.sizeOf(context).width / 2);
     final second = step > 0;
     return SizedBox(
-      height: short ? 46 : 58,
+      height: short ? 48 : 58,
       child: Row(
         children: [
           SizedBox(
@@ -583,7 +859,10 @@ class _DouyaSetupState extends State<DouyaSetup> {
                       style: IconButton.styleFrom(
                         backgroundColor: colors.surface.withValues(alpha: .82),
                       ),
-                      onPressed: () => showDouyaAppearance(context, chat),
+                      onPressed: () {
+                        _leaveStep();
+                        showDouyaAppearance(context, chat);
+                      },
                     ),
                   ),
           ),
@@ -647,7 +926,7 @@ class _DouyaSetupState extends State<DouyaSetup> {
         child: Text(batch > 0 ? '取消准备' : '处理中'),
       );
     }
-    final online = chat.has('online');
+    final prepare = chat.text('prepare');
     final blocked =
         chat.has('busy') ||
         opening ||
@@ -665,21 +944,24 @@ class _DouyaSetupState extends State<DouyaSetup> {
               if (_localRuntimeIssue(chat) != null) return;
               switch (step) {
                 case 1:
-                  chat.action('hubPrepare');
-                case 2:
-                  if (online) {
-                    _startDshConversation(chat);
-                  } else {
-                    _pick();
+                  // 检测结果已变化时让用户先确认新动作，不能把安装环境的点击变成启动服务。
+                  if (!_computerSession(chat) &&
+                      !chat.has('busy') &&
+                      prepare == chat.text('prepare') &&
+                      !_localBasePrepared(chat)) {
+                    chat.action('hubPrepare');
                   }
+                case 2:
+                  _startDshConversation(chat);
                 case 3:
+                  _leaveStep();
                   setState(() => continuation = 4);
                 case 4:
                   _finish();
               }
             },
       child: Text(switch (step) {
-        2 => online ? '开始对话' : '选择 Agent',
+        2 => '开始对话',
         3 => '下一步',
         4 => program == null ? '进入工作台' : '开始对话',
         _ => _prepareLabel(chat),
@@ -694,12 +976,16 @@ class _SetupContents extends StatelessWidget {
     required this.step,
     required this.program,
     required this.pick,
+    required this.leave,
+    required this.accounts,
     required this.skip,
   });
   final ChatModel chat;
   final int step;
   final String? program;
   final VoidCallback pick;
+  final VoidCallback leave;
+  final Widget? accounts;
   final VoidCallback skip;
 
   @override
@@ -709,6 +995,12 @@ class _SetupContents extends StatelessWidget {
     final available = chat.number('space') / 1073741824;
     final online = chat.has('online');
     final ready = _localBasePrepared(chat);
+    final initialize = !const {
+      'RECOVERY',
+      'TOOLS',
+      'START',
+      'HEALTH',
+    }.contains(chat.text('prepare'));
     final issue = _localRuntimeIssue(chat);
     final recovery = step == 0 ? null : issue;
     final abi = chat.text('deviceAbi');
@@ -716,7 +1008,6 @@ class _SetupContents extends StatelessWidget {
     final device = [
       if (abi.isNotEmpty) abi,
       if (memory > 0) '${memory.toStringAsFixed(1)} GB 内存',
-      if (available > 0) '可用 ${available.toStringAsFixed(1)} GB',
     ].join(' · ');
     final selected = program == null
         ? ''
@@ -724,7 +1015,20 @@ class _SetupContents extends StatelessWidget {
         ? 'DSH'
         : _sourceName(program!);
     final busy = chat.has('busy');
-    final short = MediaQuery.sizeOf(context).height < 560;
+    final short = _compactGuide(context);
+    final inventory = step == 2 ? chat.rows('agentSetup') : const <Wire>[];
+    final installed = <String>[
+      if (step == 2 && !_computerSession(chat))
+        for (final (id, label, _, _) in _agentPrograms)
+          if (inventory.any(
+            (entry) =>
+                entry['program'] == id &&
+                entry['state'] == 'INSTALLED' &&
+                entry['invalidInventory'] != true,
+          ))
+            label,
+    ];
+    final room = available > 0 ? '可用 ${available.toStringAsFixed(1)} GB' : null;
     final engine =
         chat
                 .rows('engines')
@@ -749,7 +1053,7 @@ class _SetupContents extends StatelessWidget {
       children: [
         if (!short) ...[
           if (step == 0)
-            const _Sprout(size: 64)
+            const _Sprout(size: 56)
           else
             DecoratedBox(
               decoration: BoxDecoration(
@@ -767,39 +1071,49 @@ class _SetupContents extends StatelessWidget {
                 ),
               ),
             ),
-          const SizedBox(height: 19),
+          const SizedBox(height: 14),
         ],
         Text(
           recovery?.title ??
-              ['欢迎使用豆芽', '准备本机环境', '选择你的助手', '账号与模型', '准备就绪'][step],
+              [
+                '欢迎使用豆芽',
+                initialize ? '初始化环境' : '准备本机环境',
+                '选择你的助手',
+                '账号与模型',
+                '准备就绪',
+              ][step],
           style: theme.textTheme.headlineSmall?.copyWith(
             fontWeight: FontWeight.w700,
           ),
         ),
-        const SizedBox(height: 8),
-        Text(
-          recovery?.detail ??
-              [
-                '想在哪里运行助手？',
-                busy
-                    ? '准备期间可以先设置账号和模型。'
-                    : '安装 Ubuntu、Node.js、Python、Git 和编译工具。',
-                chat.has('baseReady')
-                    ? '基础环境已就绪。可以安装多个 Agent，或稍后再选。'
-                    : online
-                    ? '本机服务已连接。可以选用已有助手，稍后检查基础环境。'
-                    : '可以先选择助手，稍后检查基础环境。',
-                selected.isEmpty
-                    ? '先添加账号或 API Key，稍后再分配给助手。'
-                    : '为 $selected 选择账号和可用模型，也可以稍后设置。',
-                selected.isEmpty ? '从工作台打开文件或选择助手。' : '接下来使用 $selected。',
-              ][step],
-          style: theme.textTheme.bodyMedium?.copyWith(
-            fontSize: 15,
-            color: colors.onSurfaceVariant,
+        if (!(short && step == 0)) ...[
+          const SizedBox(height: 8),
+          Text(
+            recovery?.detail ??
+                [
+                  '在哪里运行助手？',
+                  busy
+                      ? '准备期间可以先登录或添加 API Key。'
+                      : initialize
+                      ? '只安装 Ubuntu 和开发工具，助手由你选择。'
+                      : '继续上次的本机设置。',
+                  chat.has('baseReady')
+                      ? '基础环境已就绪，可安装多个助手。'
+                      : online
+                      ? '本机服务已连接，可选用已有助手。'
+                      : '可以先选择助手，稍后检查基础环境。',
+                  selected.isEmpty
+                      ? '可以先保存账号，稍后再分配给助手。'
+                      : '为 $selected 选择账号和可用模型，也可以稍后设置。',
+                  selected.isEmpty ? '从工作台打开文件或选择助手。' : '接下来使用 $selected。',
+                ][step],
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontSize: 15,
+              color: colors.onSurfaceVariant,
+            ),
           ),
-        ),
-        SizedBox(height: short ? 16 : 30),
+        ],
+        SizedBox(height: short ? 12 : 20),
         if (step == 0 || recovery != null) ...[
           if (recovery != null)
             _SetupTile(
@@ -812,32 +1126,39 @@ class _SetupContents extends StatelessWidget {
             _SetupTile(
               Icons.phone_android_rounded,
               '使用本机',
-              chat.has('remote')
+              _computerSession(chat)
                   ? '请先断开远程连接'
                   : abi.isNotEmpty && !chat.has('arm64')
                   ? '需要 ARM64 设备'
                   : issue != null
                   ? issue.title
+                  : busy
+                  ? '查看准备进度'
                   : ready && chat.has('baseReady')
-                  ? ['本机已就绪', ?modeHint].join(' · ')
+                  ? ['本机已就绪，选择助手', ?modeHint].join(' · ')
                   : ready && online
                   ? '本机服务已连接'
-                  : device.isNotEmpty
-                  ? [?modeHint, device].join(' · ')
-                  : '在手机上运行，建议预留 4 GB',
-              chat.has('remote') || (abi.isNotEmpty && !chat.has('arm64'))
+                  : [
+                      '初始化环境，再选择助手',
+                      [?modeHint, ?room].join(short ? '\n' : ' · '),
+                    ].where((line) => line.isNotEmpty).join('\n'),
+              _computerSession(chat) || (abi.isNotEmpty && !chat.has('arm64'))
                   ? null
-                  : issue != null
-                  ? () => _pushHub(context, _RuntimePage(chat))
-                  : () => chat.action('hubNext'),
+                  : () {
+                      leave();
+                      if (issue != null) {
+                        _pushHub(context, _RuntimePage(chat));
+                      } else {
+                        chat.action('hubNext');
+                      }
+                    },
             ),
           const SizedBox(height: 12),
-          _SetupTile(
-            Icons.dns_outlined,
-            '连接电脑',
-            '查找附近电脑、扫码或输入地址',
-            () => chat.action('hubRemote'),
-          ),
+          _SetupTile(Icons.dns_outlined, '连接电脑', '扫码或查找附近电脑', () {
+            leave();
+            chat.action('hubRemote');
+          }),
+          if (accounts != null) ...[const SizedBox(height: 16), accounts!],
         ] else if (step == 1) ...[
           if (busy)
             Material(
@@ -846,17 +1167,12 @@ class _SetupContents extends StatelessWidget {
               child: _PreparationStatus(chat),
             )
           else ...[
-            _SetupTile(
-              Icons.storage_outlined,
-              '建议预留 4 GB',
-              available > 0 ? '可用空间 ${available.toStringAsFixed(1)} GB' : null,
-              null,
-            ),
+            _SetupTile(Icons.storage_outlined, '建议预留 4 GB', room, null),
             const SizedBox(height: 12),
             _SetupTile(
               Icons.layers_outlined,
               '启动方式',
-              modeHint,
+              [?modeHint, if (device.isNotEmpty) device].join(' · '),
               () => _pushHub(context, _RuntimePage(chat)),
             ),
             if (chat.text('failure').isNotEmpty) ...[
@@ -892,50 +1208,24 @@ class _SetupContents extends StatelessWidget {
               chat.text('currentModel').isEmpty
                   ? '本机已启动'
                   : _modelLabel(chat.text('currentModel')),
-              () => _startDshConversation(chat),
+              null,
             ),
             const SizedBox(height: 12),
           ],
           _SetupTile(
             Icons.widgets_outlined,
             '安装或选择 Agent',
-            'Codex、Claude Code、DSH、Gemini 等',
+            installed.isEmpty
+                ? 'Codex、Claude Code、Gemini 等'
+                : '已安装 ${installed.take(3).join('、')}${installed.length > 3 ? '等' : ''}',
             busy ? null : pick,
           ),
           const SizedBox(height: 12),
-          _SetupTile(Icons.skip_next_outlined, '暂不安装', null, skip),
+          Center(
+            child: TextButton(onPressed: skip, child: const Text('暂不安装')),
+          ),
         ] else if (step == 3) ...[
-          _SetupTile(
-            Icons.person_outline_rounded,
-            '登录账号',
-            'DeepSeek、ChatGPT',
-            () => _pushHub(
-              context,
-              _Accounts(chat, initial: _AccountView.signIn),
-            ),
-          ),
-          const SizedBox(height: 12),
-          _SetupTile(
-            Icons.key_outlined,
-            '添加 API Key',
-            '管理渠道与多个模型',
-            () => _pushHub(
-              context,
-              _Accounts(chat, initial: _AccountView.channels),
-            ),
-          ),
-          if (selected.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            _SetupTile(
-              Icons.tune_rounded,
-              '分配模型',
-              selected,
-              () => _pushHub(
-                context,
-                _Accounts(chat, initial: _AccountView.agents),
-              ),
-            ),
-          ],
+          if (accounts != null) accounts!,
         ] else ...[
           _SetupTile(
             Icons.developer_mode_outlined,
@@ -986,7 +1276,9 @@ class _SetupTile extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(15, 14, 12, 14),
             child: Row(
               children: [
-                if (MediaQuery.sizeOf(context).width >= 294) ...[
+                if (MediaQuery.sizeOf(context).width >= 294 &&
+                    MediaQuery.textScalerOf(context).scale(14) * 22 <=
+                        MediaQuery.sizeOf(context).width) ...[
                   Container(
                     width: 40,
                     height: 40,
@@ -1010,8 +1302,6 @@ class _SetupTile extends StatelessWidget {
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
                         ),
                       ],
                     ],

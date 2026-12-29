@@ -722,6 +722,74 @@ void main() {
     expect(chat.input.text, '保留问题');
   });
 
+  testWidgets('按助手只看已选可叠加搜索，保留筛选外的模型和其他助手的范围', (tester) async {
+    await mount(tester, cli: true);
+    tester.view.physicalSize = const Size(320, 568);
+    rows.first['modelNames'] = {'local/extra': '推理模型'};
+    await tester.pumpAndSettle();
+    await tap(tester, '切换模型');
+    await tap(tester, '可选 1 / 3');
+    await tap(tester, 'Codex');
+    expect(find.text('已选 1 / 3'), findsOneWidget);
+    await tap(tester, '只看已选');
+    expect(find.text('清空已选'), findsOneWidget);
+    expect(find.text('取消全选'), findsNothing);
+    expect(find.text('local/pro'), findsOneWidget);
+    expect(find.text('local/fast'), findsNothing);
+    expect(find.text('推理模型'), findsNothing);
+    expect(find.text('x/hide'), findsNothing);
+    expect(find.text('x/pause'), findsNothing);
+    final search = find.widgetWithText(TextField, '搜索模型');
+    await tester.enterText(search, '推理');
+    await tester.pumpAndSettle();
+    expect(find.text('已选模型中没有匹配项'), findsOneWidget);
+    tester.view.physicalSize = const Size(320, 235);
+    await tester.pumpAndSettle();
+    expect(find.text('推理'), findsOneWidget);
+    expect(find.text('已选模型中没有匹配项'), findsOneWidget);
+    tester.view.physicalSize = const Size(320, 568);
+    await tester.pumpAndSettle();
+    expect(find.text('推理'), findsOneWidget);
+    await tap(tester, '只看已选');
+    await tap(tester, '推理模型');
+    await tap(tester, '只看已选');
+    expect(find.text('推理模型'), findsOneWidget);
+    expect(find.text('local/pro'), findsNothing);
+    expect(find.text('已选 2 / 3'), findsOneWidget);
+    await tap(tester, '确定（2）');
+    expect(writes, isEmpty);
+    await tap(tester, '保存');
+    expect(writes.single.$1, 'hubAccess');
+    expect(writes.single.$2['access'], {
+      'visible': ['DSH', 'CODEX'],
+      'modelAccess': {
+        'DSH': ['local/fast', 'local/extra'],
+        'CODEX': ['local/pro', 'local/extra'],
+      },
+    });
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('在已选视图取消最后一个模型后可退出且不改授权，重新打开重置筛选', (tester) async {
+    await mount(tester, cli: true);
+    await tap(tester, '切换模型');
+    await tap(tester, '可选 1 / 3');
+    await tap(tester, 'Codex');
+    await tap(tester, '只看已选');
+    await tap(tester, 'local/pro');
+    expect(find.text('尚未选择模型'), findsOneWidget);
+    expect(find.text('已选 0 / 3'), findsOneWidget);
+    await tap(tester, '重置筛选');
+    expect(find.text('local/fast'), findsOneWidget);
+    expect(find.text('已选 0 / 3'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, 'Codex');
+    expect(find.text('已选 1 / 3'), findsOneWidget);
+    expect(find.text('local/fast'), findsOneWidget);
+    expect(writes, isEmpty);
+  });
+
   testWidgets('调整渠道范围时切换主机不得把旧表单写入新主机', (tester) async {
     await mount(tester, cli: true);
     await tap(tester, '切换模型');
@@ -861,6 +929,63 @@ void main() {
     expect(access['modelAccess']['CODEX'], ['local/pro']);
     expect(access, isNot(contains('editedLimits')));
   });
+
+  testWidgets('未开放助手的模型选择从零开始，只有明确选中的模型才对它可见', (tester) async {
+    await mount(tester);
+    rows.first.addAll({
+      'visible': ['DSH'],
+      'modelAccess': <String, List<String>>{},
+    });
+    await tap(tester, '登录 / API Key');
+    await tap(tester, 'DeepSeek 账号');
+    await tap(tester, 'Codex');
+    expect(find.text('已选 0 / 3'), findsOneWidget);
+    await tap(tester, 'local/pro');
+    await tap(tester, '确定（1）');
+    expect(writes, isEmpty);
+    await tap(tester, '保存');
+    final access = writes.single.$2['access'] as Map;
+    expect(access['visible'], ['DSH', 'CODEX']);
+    expect(access['modelAccess']['CODEX'], ['local/pro']);
+  });
+
+  testWidgets('隐藏的助手不预选以前的授权，退出选择不更改记录', (tester) async {
+    await mount(tester);
+    rows.first['visible'] = ['DSH'];
+    await tap(tester, '登录 / API Key');
+    await tap(tester, 'DeepSeek 账号');
+    await tap(tester, 'Codex');
+    expect(find.text('已选 0 / 3'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, '保存');
+    final access = writes.single.$2['access'] as Map;
+    expect(access['visible'], ['DSH']);
+    expect(access['modelAccess']['CODEX'], ['local/pro']);
+  });
+
+  for (final hidden in [true, false]) {
+    testWidgets('分两次勾满当前模型仍保留白名单，起初隐藏为 $hidden', (tester) async {
+      await mount(tester);
+      if (hidden) rows.first['visible'] = ['DSH'];
+      await tap(tester, '登录 / API Key');
+      await tap(tester, 'DeepSeek 账号');
+      await tap(tester, 'Codex');
+      if (hidden) await tap(tester, 'local/pro');
+      await tap(tester, 'local/fast');
+      await tap(tester, '确定（2）');
+      await tap(tester, 'Codex');
+      await tap(tester, 'local/extra');
+      await tap(tester, '确定（3）');
+      await tap(tester, '保存');
+      final access = writes.single.$2['access'] as Map;
+      expect(
+        access['modelAccess']['CODEX'],
+        unorderedEquals(['local/pro', 'local/fast', 'local/extra']),
+      );
+      expect(access['modelAccess']['DSH'], ['local/fast', 'local/extra']);
+    });
+  }
 
   testWidgets('原模型暂时下架后再次开启可见性不自动开放其他模型', (tester) async {
     await mount(tester);
