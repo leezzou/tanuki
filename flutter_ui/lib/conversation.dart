@@ -1434,7 +1434,26 @@ class _Steps extends StatefulWidget {
   State<_Steps> createState() => _StepsState();
 }
 
+// 只有本机命令事件使用这些固定状态。进程退出值本身不能证明工具沙箱是否可用。
+bool _codexCommand(Wire step) => step['name'] == 'Codex 命令';
+
+String _codexLabel(Wire step) => switch (step['status']) {
+  'RUNNING' => '执行中',
+  'SUCCESS' => '已完成',
+  'NONZERO' => '非零退出',
+  'DENIED' => '已拒绝，未执行',
+  'CANCELLED' => '已中断',
+  'FAILED' => '执行失败',
+  _ => '结果未确认',
+};
+
 String? _sandboxNotice(Wire step) {
+  if (_codexCommand(step)) {
+    return switch (step['status']) {
+      'NONZERO' || 'FAILED' => '仅凭进程状态，无法区分沙箱启动失败和命令本身出错。',
+      _ => null,
+    };
+  }
   if (step['status'] != 'FAILED') return null;
   return switch (step['error']) {
     '工具返回错误（SANDBOX_UNAVAILABLE）' => '当前环境无法启动沙箱，命令未执行',
@@ -1451,10 +1470,18 @@ class _StepsState extends State<_Steps> {
     final steps = widget.steps;
     final busy = steps.any((item) => item['status'] == 'RUNNING');
     final current = widget.live && !expanded && steps.isNotEmpty;
-    final errors = steps.where((item) => item['status'] == 'FAILED').length;
+    final failures = steps.where((item) => item['status'] == 'FAILED').length;
+    final nonzero = steps.where((item) => item['status'] == 'NONZERO').length;
+    final errors = failures + nonzero;
+    final unknown = steps.any((item) => item['status'] == 'UNCONFIRMED');
     final stopped = steps.any((item) => item['status'] == 'CANCELLED');
     final denied = steps.where((item) => item['status'] == 'DENIED').length;
-    final reason = !busy && errors == steps.length && steps.isNotEmpty
+    final reason = steps.length == 1 && _codexCommand(steps.single)
+        ? 'Codex 命令 · ${_codexLabel(steps.single)}'
+        : !busy &&
+              errors == steps.length &&
+              steps.isNotEmpty &&
+              !_codexCommand(steps.last)
         ? _sandboxNotice(steps.last)
         : null;
     final summary =
@@ -1463,7 +1490,9 @@ class _StepsState extends State<_Steps> {
           '${steps.length} 个步骤',
           if (busy) '执行中' else if (stopped) '已中断',
           if (denied > 0) '$denied 项未授权',
-          if (errors > 0) '$errors 项失败',
+          if (failures > 0) '$failures 项失败',
+          if (nonzero > 0) '$nonzero 项非零退出',
+          if (unknown) '结果未确认',
         ].join(' · ');
     final motion = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
@@ -1522,6 +1551,8 @@ class _StepsState extends State<_Steps> {
                                   ? Icons.pending_outlined
                                   : errors > 0
                                   ? Icons.error_outline
+                                  : unknown
+                                  ? Icons.help_outline
                                   : stopped
                                   ? Icons.stop_circle_outlined
                                   : denied > 0
@@ -1570,14 +1601,17 @@ class _StepsState extends State<_Steps> {
                           Text(
                             [
                               step['name'],
-                              switch (step['status']) {
-                                'FAILED' => '失败',
-                                'SUCCESS' || 'DONE' => '完成',
-                                'CANCELLED' => '已中断',
-                                'DENIED' => '未授权',
-                                'RUNNING' => '进行中',
-                                _ => '等待结果',
-                              },
+                              if (_codexCommand(step))
+                                _codexLabel(step)
+                              else
+                                switch (step['status']) {
+                                  'FAILED' => '失败',
+                                  'SUCCESS' || 'DONE' => '完成',
+                                  'CANCELLED' => '已中断',
+                                  'DENIED' => '未授权',
+                                  'RUNNING' => '进行中',
+                                  _ => '等待结果',
+                                },
                               if (step['ms'] != null) '${step['ms']} ms',
                             ].join(' · '),
                             style: const TextStyle(fontWeight: FontWeight.w600),
@@ -1593,10 +1627,11 @@ class _StepsState extends State<_Steps> {
                                 ),
                               ),
                             ),
-                          if (step['command'] != null ||
-                              step['output'] != null ||
-                              step['error'] != null ||
-                              step['args'] != null)
+                          if (!_codexCommand(step) &&
+                              (step['command'] != null ||
+                                  step['output'] != null ||
+                                  step['error'] != null ||
+                                  step['args'] != null))
                             Container(
                               padding: const EdgeInsets.all(12),
                               margin: const EdgeInsets.only(top: 6),
@@ -1637,6 +1672,7 @@ class _StepsState extends State<_Steps> {
 
 // 只展示工具实际附带的文本片段。按命令、路径或聊天正文猜测改动会误报。
 Iterable<Wire> _validChanges(Wire step) sync* {
+  if (_codexCommand(step)) return;
   for (final diff in records(step['diffs'])) {
     if (diff['path'] is String &&
         (diff['path'] as String).trim().isNotEmpty &&

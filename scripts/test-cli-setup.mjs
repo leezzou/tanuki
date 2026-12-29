@@ -1177,20 +1177,26 @@ test('本机受管 Codex 只为完整纯文字回合给出回执，内置操作�
     if(text==='withExtra')emit({...warning,item:{...warning.item,action:'synthetic-private'}});
     emit({type:'turn.started'});
     if(text==='late')emit(warning);
+    const command={type:'command_execution',id:'item_3',command:'synthetic-private',aggregated_output:'synthetic-secret'};
+    if(text==='tool')emit({type:'item.started',item:{...command,status:'in_progress'}});
     for(let i=0;i<(text==='twice'?2:1);i++) {
       const reply=await fetch(base+'/responses',{method:'POST',
         headers:{authorization:'Bearer '+process.env.DOUYA_GATEWAY_KEY},
         body:JSON.stringify({model:'fixture',stream:true,input:[{role:'user',content:text}]})});
       if(!reply.ok || !(await reply.text()).includes('ok'))process.exit(5);
     }
-    if(text==='tool')emit({type:'item.completed',item:{type:'command_execution',command:'synthetic-private'}});
+    if(text==='tool') {
+      emit({type:'item.started',item:{...command,status:'in_progress'}});
+      emit({type:'item.completed',item:{...command,status:'failed',exit_code:1}});
+      emit({type:'item.completed',item:{type:'mcp_tool_call',status:'completed',id:'item_4'}});
+    }
     if(text==='future')emit({type:'item.completed',item:{type:'future_action',payload:'synthetic-private'}});
     if(text==='noise')console.log('synthetic-private');
     emit({type:'item.completed',item:{type:'agent_message',text:'ok'}});
     if(text!=='cut')emit({type:'turn.completed',usage:{}});
   }
   const {send,read}=harness(t,'CODEX','codex','('+codex.toString()+')().catch(()=>process.exit(2))');
-  send({type:'init',managed:true,waitForModelStart:true,verifyPlainHistory:true,profileRevision:'revision',model:'fixture'});
+  send({type:'init',managed:true,codexCommandEvents:true,waitForModelStart:true,verifyPlainHistory:true,profileRevision:'revision',model:'fixture'});
   assert.deepEqual(await read(),{type:'ready'});
   for(const [text,historyKind] of Object.entries({first:'text',tool:'tool',future:'unknown',
     noise:'unknown',twice:'unknown',cut:'unknown',metadata:'text',wrongModel:'unknown',wrongLevel:'unknown',
@@ -1202,6 +1208,10 @@ test('本机受管 Codex 只为完整纯文字回合给出回执，内置操作�
       send({type:'access',request:frame.request,route:{provider:'openai',
         baseUrl:'http://127.0.0.1:'+service.address().port+'/v1',apiKey:'synthetic-secret'}});
       if(!i)assert.deepEqual(await read(),{type:'modelStarted'});
+    }
+    if(text==='tool') {
+      assert.deepEqual(await read(),{type:'codexCommand',slot:0,status:'running'});
+      assert.deepEqual(await read(),{type:'codexCommand',slot:0,status:'nonzero'});
     }
     assert.deepEqual(await read(),{type:'text',text:'ok'});
     if(text==='first')assert.deepEqual(await read(),{type:'session',id:'same-thread'});
@@ -2122,3 +2132,53 @@ for (const program of ['CLAUDE','GEMINI']) {
     assert.equal(calls,1);
   });
 }
+
+test('本机 Codex 命令按回合去重，工具声明与正文互不冒充，不暴露输入和输出',async t=>{
+  const command=(id,status,exit_code)=>({
+    type:status==='in_progress'?'item.started':'item.completed',
+    item:{id,type:'command_execution',status,exit_code,
+      command:'synthetic-private',aggregated_output:'bwrap: synthetic-secret'}
+  });
+  const start=command('item_0','in_progress',null),done=command('item_0','completed',0);
+  const reply={type:'item.completed',item:{id:'item_9',type:'agent_message',text:'回答保持原样'}};
+  const packets=[start,{type:'turn.started'},start,start,done,done,start,
+    command('item_1','failed',7),command('item_2','declined',null),
+    command('item_3','failed',null),command('item_4','completed',undefined),
+    command('item_5','completed','0'),command('item_6','completed',23),
+    {type:'item.completed',item:{id:'item_7',type:'mcp_tool_call',status:'completed'}},
+    {type:'item.completed',item:{id:'item_8',type:'command_execution',status:'completed',exit_code:0}},
+    reply,{type:'turn.completed'},command('item_10','failed',1)];
+  const script='require("node:fs").readFileSync(0);for(const p of '+JSON.stringify(packets)+') console.log(JSON.stringify(p));';
+  for(const enabled of [true,false]){
+    const h=harness(t,'CODEX','codex',script);
+    h.send({type:'init',codexCommandEvents:enabled});
+    assert.equal((await h.read()).type,'ready');
+    for (const prompt of ['一','二']) {
+      const frames=await h.turn(prompt);
+      const events=frames.filter(f=>f.type==='codexCommand');
+      const expected=['running','completed','nonzero','declined','failed','unconfirmed','nonzero'];
+      assert.deepEqual(events,enabled?expected.map((status,i)=>({type:'codexCommand',slot:Math.max(0,i-1),status})):[]);
+      assert.deepEqual(frames.filter(f=>f.type!=='codexCommand'),[{type:'text',text:'回答保持原样'},{type:'done'}]);
+    }
+  }
+});
+
+test('本机 Codex 命令在停止和进程异常关闭时不伪造成功',async t=>{
+  const script=[
+    'require("node:fs").readFileSync(0);',
+    'console.log(JSON.stringify({type:"turn.started"}));',
+    'console.log(JSON.stringify({type:"item.started",item:{id:"item_1",type:"command_execution",command:"synthetic-private",status:"in_progress"}}));'
+  ].join('\n');
+  for(const cancel of [false,true]){
+    const h=harness(t,'CODEX','codex',script+(cancel?'setInterval(()=>{},1000);':'process.exitCode=1;'));
+    h.send({type:'init',codexCommandEvents:true});
+    assert.equal((await h.read()).type,'ready');
+    h.send({type:'prompt',text:'合成输入'});
+    assert.deepEqual(await h.read(),{type:'codexCommand',slot:0,status:'running'});
+    if(cancel)h.send({type:'cancel'});
+    assert.deepEqual(await h.read(),{type:'codexCommand',slot:0,status:'interrupted'});
+    const last=await h.read();
+    if (cancel)assert.equal(last.reason,'cancelled');
+    else assert.equal(last.type,'error');
+  }
+});

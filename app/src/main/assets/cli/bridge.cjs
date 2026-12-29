@@ -219,6 +219,7 @@ function init(frame) {
   const profileRevision = frame.profileRevision ?? '';
   check(typeof profileRevision === 'string' && profileRevision.length <= 256 && !/[\x00-\x1f\x7f]/.test(profileRevision));
   const result = {model,apiKey,baseUrl,provider,noAuth,profileRevision,managed,copy,
+    codexCommandEvents:!sshKeyOnly && program==='CODEX' && frame.codexCommandEvents===true,
     verifyPlainHistory:managed && program!=='CUSTOM' && frame.verifyPlainHistory===true,
     waitForModelStart:managed && (program==='CODEX' || frame.waitForModelStart===true)};
   if (!managed) environment(result);
@@ -711,6 +712,51 @@ function codexPreview(turn,input) {
   }};
 }
 
+// exec --json 只提供进程状态和可空退出码。原始命令、输出、调用标识都不转发，
+// 也不从任意进程可打印的文字推断沙箱错误。已有 MCP 工具继续由本机工具桥报告。
+function codexCommand(turn,event) {
+  if (!config.codexCommandEvents || turn.cancelled || turn.stopping || turn.commandsClosed) return;
+  if (event.type==='turn.started') {
+    turn.commandItems??=new Map();
+    return;
+  }
+  if (event.type==='turn.failed' || event.type==='turn.completed') {
+    endCommands(turn,event.type==='turn.failed');
+    return;
+  }
+  if (turn.pendingModel || !turn.commandItems || !['item.started','item.completed'].includes(event.type)) return;
+  const item=event.item;
+  if (item?.type!=='command_execution' || typeof item.id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(item.id) ||
+      typeof item.command!=='string' || !item.command.length) return;
+  const code=item.exit_code;
+  if (code!=null && (!Number.isInteger(code) || code < -2147483648 || code > 2147483647)) return;
+  let status;
+  if (event.type==='item.started') {
+    if(item.status!=='in_progress' || code!=null)return;
+    status='running';
+  } else if (item.status==='declined') status='declined';
+  else if (item.status==='completed' || item.status==='failed') {
+    if(code!=null && code!==0)status='nonzero';
+    else if(item.status==='failed')status='failed';
+    else status=code===0?'completed':'unconfirmed';
+  } else return;
+  const previous=turn.commandItems.get(item.id);
+  if(previous && (previous.closed || status==='running'))return;
+  if(!previous && turn.commandItems.size>=256)return;
+  const slot=previous?.slot??turn.commandItems.size;
+  turn.commandItems.set(item.id,{slot,closed:status!=='running'});
+  send({type:'codexCommand',slot,status});
+}
+
+// 标记仍未结束的步骤。不把最后一段助手回答或 CLI 自身的零退出码当成命令成功。
+function endCommands(turn,interrupted) {
+  if(!turn.commandItems || turn.commandsClosed)return;
+  turn.commandsClosed=true;
+  for(const item of turn.commandItems.values())if(!item.closed)
+    send({type:'codexCommand',slot:item.slot,status:interrupted?'interrupted':'unconfirmed'});
+  turn.commandItems.clear();
+}
+
 // 各厂商的流事件名和文本字段不同。只消费可展示的助手正文，避免把最终快照重复追加。
 function readEvent(turn,event) {
   if (turn.denied || !event || typeof event !== 'object') return;
@@ -743,6 +789,7 @@ function readEvent(turn,event) {
   if ((type === 'error' && program !== 'CODEX') || event.is_error === true) turn.failed = true;
   switch (program) {
     case 'CODEX':
+      codexCommand(turn,event);
       if (type === 'thread.started') {
         // 只有官方 CLI 明确确认了本轮指定的 resume 线程，才可复用前一成功回合的内存。
         if(turn.previous && turn.previous.id===event.thread_id && !turn.authorized && !turn.access.size)
@@ -884,6 +931,7 @@ function finish(turn,code) {
   if (!turn.cancelled) {
     try { consume(turn,'',true); } catch { turn.failed = true; }
   }
+  endCommands(turn,turn.cancelled || turn.failed || turn.modelStopped || code!==0);
   const incomplete = turn.failed || turn.modelStopped || turn.pendingModel || code !== 0 || !turn.answer.trim();
   if (turn.workspaceAuth && !turn.cancelled) return send({type:'error',reason:'workspaceAuth'});
   // Gemini 在信任提示前还未交付用户问题，不能因此丢弃已核验的原生恢复标识。

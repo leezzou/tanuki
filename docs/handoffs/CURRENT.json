@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2151-first-launch.md",
-  "recordSha256": "9f817a08b9788a22f4ee51f71086fccb7feaceef6efb0555848876c0336e1bde",
-  "sourceFingerprint": "e821a2c978d35cfb740fb3a51563fed4ed15c6c7a0a603b6689a0216a795550a",
-  "evidenceFingerprint": "c5039f0a2718007d2f682fa554e8ac8b73d89281e80aac9b8d0387e8a1d2cb13",
-  "fileCount": 1743
+  "record": "docs/handoffs/20261229-2151-updates.md",
+  "recordSha256": "27ebb6ce939d52a7017fb8d070734a33f591ef682acff59d06f273cebd8eec33",
+  "sourceFingerprint": "4e11e1cec68687796378ba5667dfed655a2369d7c8d2279907b2ef1da1059ff2",
+  "evidenceFingerprint": "6eb70e314ac6b474d8261b8ac61b804319fa85b6b7fe188e8e6cb9c56f9bf1ff",
+  "fileCount": 1750
 }

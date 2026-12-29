@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import com.tanuki.ui.design.TanukiPillButton
 import com.tanuki.ui.design.TanukiPillButtonTone
 import com.tanuki.ui.design.TanukiStatusDot
+import com.tanuki.ui.design.TanukiStatusTone
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -43,6 +44,13 @@ internal fun rememberInstallAccess(): Boolean {
     return allowed
 }
 
+/** 与聊天侧栏共用仓库给出的兼容候选，不用上次版本号或单独的红点开关。 */
+@Composable
+internal fun ApplicationUpdateMark(background: ApkUpdateCheckState) {
+    val candidate = background.candidate ?: return
+    TanukiStatusDot(TanukiStatusTone.Danger, contentDescription = "豆芽可更新至 " + candidate.versionName)
+}
+
 /** 单列操作兼容小屏和大字体，状态、真实字节进度与安装确认始终分开。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -66,6 +74,7 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
     val candidate = state.candidate
     val checking = state.phase == AppUpdatePhase.CHECKING
     val ready = state.phase == AppUpdatePhase.READY
+    val progress = ApplicationUpdatePresentation.progress(state, now)
     val timerStart = remember(state.phase, state.startedAt) {
         state.startedAt.takeIf { it > 0 } ?: SystemClock.elapsedRealtime()
     }
@@ -81,11 +90,27 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
             }
             val subtitle = when {
                 candidate != null -> "当前版本 $currentVersion · ${megabytes(candidate.bytes)} MiB"
-                background.status == UpdateCheckStatus.FAILED -> background.lastError.ifBlank { "暂时无法连接更新服务" }
+                background.status == UpdateCheckStatus.FAILED -> ApplicationUpdatePresentation.checkError(background)
                 background.lastCheckedAt > 0 -> "上次检查 $lastChecked"
                 else -> ""
             }
             if (subtitle.isNotEmpty()) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = muted)
+            if (candidate != null && !state.busy) {
+                if (background.status == UpdateCheckStatus.FAILED) {
+                    Text(ApplicationUpdatePresentation.checkError(background),
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                }
+                TextButton(onClick = onCheck, enabled = !background.checking, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(if (background.checking) "正在检查更新…" else "重新检查")
+                }
+            }
+            if (progress != null) {
+                LinearProgressIndicator(progress = { progress.fraction }, modifier = Modifier.fillMaxWidth().semantics {
+                    contentDescription = "应用更新下载进度"
+                })
+                Text(progress.amount, style = MaterialTheme.typography.labelLarge)
+                Text(progress.detail, style = MaterialTheme.typography.bodyMedium, color = muted)
+            }
             val failure = AppUpdateFailure.from(state)
             when {
                 failure != null -> InlineFailureBlock(failure = failure, onAction = { kind ->
@@ -98,14 +123,8 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                     }
                 })
                 state.busy -> {
-                    if (state.phase == AppUpdatePhase.DOWNLOADING && state.total > 0) {
-                        val fraction = (state.received.toDouble() / state.total).toFloat().coerceIn(0f,1f)
-                        LinearProgressIndicator(progress = fraction, modifier = Modifier.fillMaxWidth().semantics {
-                            contentDescription = "应用更新下载进度"
-                        })
-                        Text("${(fraction * 100).toInt()}% · ${megabytes(state.received)} / ${megabytes(state.total)} MiB",
-                            style = MaterialTheme.typography.labelLarge)
-                    } else LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = "应用更新正在处理" })
+                    if (progress == null) LinearProgressIndicator(
+                        Modifier.fillMaxWidth().semantics { contentDescription = "应用更新正在处理" })
                     Text("已用 ${(now - timerStart).coerceAtLeast(0) / 1_000} 秒", style = MaterialTheme.typography.bodySmall, color = muted)
                     if (!checking) TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text(if (state.phase == AppUpdatePhase.DOWNLOADING) "暂停下载" else "取消校验")
@@ -125,8 +144,15 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                     if (state.message.startsWith("无法打开")) Text(state.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                 }
                 candidate != null -> {
-                    TanukiPillButton(text = if (state.phase == AppUpdatePhase.CANCELLED) "继续下载" else "下载更新",
-                        onClick = onDownload, modifier = Modifier.fillMaxWidth())
+                    val paused = state.phase == AppUpdatePhase.CANCELLED
+                    val action = when {
+                        !paused -> "下载更新"
+                        state.received <= 0 -> "重新下载"
+                        state.received == state.total -> "继续校验"
+                        else -> "继续下载"
+                    }
+                    if (paused && state.received <= 0) Text("没有可续传的分片，将从头下载。", style = MaterialTheme.typography.bodySmall, color = muted)
+                    TanukiPillButton(text = action, onClick = onDownload, modifier = Modifier.fillMaxWidth())
                 }
                 else -> TanukiPillButton(text = "检查更新", onClick = onCheck,
                     tone = TanukiPillButtonTone.Filled, modifier = Modifier.fillMaxWidth())
@@ -139,9 +165,6 @@ internal fun ApplicationUpdateCard(state: AppUpdateState, currentVersion: String
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (candidate != null) {
                     Text("上次检查 $lastChecked", style = MaterialTheme.typography.bodySmall, color = muted)
-                    if (!state.busy) TextButton(onClick = onCheck, enabled = !background.checking) {
-                        Text(if (background.checking) "正在检查" else "重新检查")
-                    }
                 }
                 Text(ApplicationUpdatePresentation.summary, style = MaterialTheme.typography.labelLarge)
                 for (line in listOf(ApplicationUpdatePresentation.details, ApplicationUpdatePresentation.dataNotice)) {

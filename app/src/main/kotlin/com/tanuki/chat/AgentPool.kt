@@ -338,7 +338,12 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                 models.loseContext(CliCarryIssue.TOOLS)
                 val call = event["callId"] as? String ?: return
                 val index = history.indexOfLast { it["call"] == call }
-                val step = mapOf("name" to (event["name"] ?: "工具"), "status" to when (event["status"]) {
+                val command = program == AgentProgram.CODEX && event["name"] == CliSession.CODEX_COMMAND
+                val step = if (command) {
+                    val status = event["status"] as? String ?: return
+                    if (status !in setOf("RUNNING", "SUCCESS", "DENIED", "FAILED", "NONZERO", "CANCELLED", "UNCONFIRMED")) return
+                    mapOf("name" to CliSession.CODEX_COMMAND, "status" to status)
+                } else mapOf("name" to (event["name"] ?: "工具"), "status" to when (event["status"]) {
                     "completed", "SUCCESS" -> "SUCCESS"
                     "failed", "FAILED" -> "FAILED"
                     "denied", "DENIED" -> "DENIED"
@@ -356,12 +361,16 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                 if (interrupted) {
                     models.loseContext()
                     models.fail("本轮已中断，未切换模型")
+                }
+                // 桥进程自身异常退出也要关闭卡片。助手回复结束不代表其命令获得了终态。
+                if (interrupted || program == AgentProgram.CODEX) {
                     for (i in history.indices.reversed()) {
                         val row = history[i]
                         if (row["user"] == true) break
                         val step = (row["steps"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: continue
-                        if (step["status"] == "RUNNING") {
-                            val ended = step.entries.associate { it.key to it.value } + ("status" to "CANCELLED")
+                        if (step["status"] == "RUNNING" && (interrupted || step["name"] == CliSession.CODEX_COMMAND)) {
+                            val status = if (interrupted) "CANCELLED" else "UNCONFIRMED"
+                            val ended = step.entries.associate { it.key to it.value } + ("status" to status)
                             history[i] = row + ("steps" to listOf(ended))
                         }
                     }
@@ -404,8 +413,13 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             }
             rounds.finish(id, connection, attempt, state, answer)
         } else if (kind == "tool") {
-            rounds.tool(id, connection, attempt,
-                event["status"] !in setOf("completed", "failed", "denied", "SUCCESS", "FAILED", "DENIED"))
+            // Codex 可以并行执行多条命令，其中一条先结束不代表整组已结束。
+            val busy = if (program == AgentProgram.CODEX) history.asReversed().asSequence()
+                .takeWhile { it["user"] != true }.any { row ->
+                    val step = (row["steps"] as? List<*>)?.singleOrNull() as? Map<*, *>
+                    step?.get("status") == "RUNNING"
+                } else event["status"] !in setOf("completed", "failed", "denied", "SUCCESS", "FAILED", "DENIED")
+            rounds.tool(id, connection, attempt, busy)
         }
     }
 
@@ -520,7 +534,7 @@ internal class AgentPool(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val all = linkedMapOf<String, AgentThread>()
     // 每个主机连接有独立的界面身份，不向 Flutter 传递 SSH 或认证信息。
-    var scopeId = UUID.randomUUID().toString()
+    @Volatile var scopeId = UUID.randomUUID().toString()
         private set
     val changes = MutableStateFlow(0L)
     var current: AgentThread? = null
@@ -582,6 +596,13 @@ internal class AgentPool(
         projectReview.invalidate()
         startReview.invalidate()
         changed()
+    }
+
+    /** 在发起本轮请求的主线程取一次。切到电脑后手机任务仍在，但原审批不能重新生效。 */
+    internal fun captureRuntimePage(): (() -> Boolean)? {
+        if (remote || !sameHost() || runtime.hosts.desktops?.current != null) return null
+        val page = scopeId
+        return { scopeId == page }
     }
 
     private fun sameHost(): Boolean {
@@ -1135,7 +1156,7 @@ internal class AgentPool(
                     val agy = program == AgentProgram.ANTIGRAVITY
                     val tools = if (remote || program == AgentProgram.CUSTOM || agy && channel == null) null else {
                         val live = { sameHost() && owner.isActive }
-                        runtime.extensions.bind(program,thread.id,device(program, live),live)
+                        runtime.extensions.bind(program,thread.id,device(program, live),live,::captureRuntimePage)
                     }
                     val verifyTools: (suspend () -> Boolean)? = if (channel == null) null else {
                         suspend {

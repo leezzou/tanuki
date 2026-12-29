@@ -770,6 +770,8 @@ class _LiveSteps extends StatelessWidget {
   final bool failed;
 
   (IconData, String) _summary(Wire step) {
+    if (_codexCommand(step))
+      return (Icons.terminal_rounded, 'Codex 命令 · ${_codexLabel(step)}');
     final name = (step['name'] as String? ?? '').toLowerCase();
     if (name.contains('bash') || name == 'exec' || name.contains('shell')) {
       final command = (step['command'] as String? ?? '').trim();
@@ -832,7 +834,7 @@ class _LiveSteps extends StatelessWidget {
     final (icon, label) = _summary(step);
     final running = step['status'] == 'RUNNING';
     final (mark, status) = switch (step['status']) {
-      'FAILED' => (Icons.error_outline, '失败'),
+      'FAILED' || 'NONZERO' => (Icons.error_outline, '失败'),
       'DENIED' => (Icons.block_rounded, '未授权'),
       'CANCELLED' => (Icons.stop_circle_outlined, '已中断'),
       'SUCCESS' || 'DONE' => (Icons.done_rounded, '完成'),
@@ -857,7 +859,7 @@ class _LiveSteps extends StatelessWidget {
                   color: colors.onSurfaceVariant,
                 ),
               ),
-              if (steps.length > 1 || failed)
+              if (steps.length > 1 || failed && !_codexCommand(step))
                 Text(
                   summary,
                   style: theme.textTheme.bodySmall?.copyWith(
@@ -885,7 +887,8 @@ class _LiveSteps extends StatelessWidget {
                   mark,
                   semanticLabel: status,
                   size: 16,
-                  color: step['status'] == 'FAILED'
+                  color:
+                      step['status'] == 'FAILED' || step['status'] == 'NONZERO'
                       ? colors.error
                       : colors.onSurfaceVariant,
                 ),

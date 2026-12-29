@@ -55,7 +55,7 @@ class Downloader private constructor(
     private val progress: (Long, Long) -> Unit,
     private val allowedHosts: Set<String>,
     private val retryDelay: suspend (Int) -> Unit,
-    private val mirrorCache: Boolean = true,
+    private val applicationUpdate: Boolean = false,
 ) {
     internal constructor(connection: (URL) -> HttpURLConnection, progress: (Long, Long) -> Unit) :
         this(connection, progress, ALLOWED_HOSTS, { delay(DownloadRetryPolicy.delayMillis(it)) })
@@ -69,7 +69,8 @@ class Downloader private constructor(
     suspend fun fetch(url: String, target: File, sha256: String, expectedBytes: Long = -1): File {
         require(SHA256_HEX.matches(sha256)) { "SHA-256 校验值格式无效" }
         return download(url, target, DigestCheck("SHA-256", "SHA-256", hexToBytes(sha256)),
-            expectedBytes.declaredSize(), keepMirror = mirrorCache && expectedBytes > 0)
+            expectedBytes.declaredSize(), keepMirror = !applicationUpdate && expectedBytes > 0,
+            apkSource = if (applicationUpdate) applicationSource(url, sha256, expectedBytes) else null)
     }
 
     /** Strict npm SRI: exactly `sha512-<base64>` decoding to 64 bytes; weak or mixed algorithms are rejected. */
@@ -78,7 +79,8 @@ class Downloader private constructor(
         download(url, target, DigestCheck("SHA-512", "SHA-512", sha512Integrity(integrity)), expectedBytes.declaredSize(), maxBytes)
 
     private suspend fun download(url: String, target: File, check: DigestCheck, expected: Long?,
-                                 maxBytes: Long = Long.MAX_VALUE, keepMirror: Boolean = false): File {
+                                 maxBytes: Long = Long.MAX_VALUE, keepMirror: Boolean = false,
+                                 apkSource: String? = null): File {
         currentCoroutineContext().ensureActive()
         require(maxBytes > 0)
         if (expected != null && expected > maxBytes) throw DownloadLimitException()
@@ -88,7 +90,7 @@ class Downloader private constructor(
         val cache = Cache(target, expected, maxBytes, keepMirror, progress)
         if (cache.recover(check)) return target
         val slots = cache.slots
-        val sourceIdentity = sourceKey(url)
+        val sourceIdentity = apkSource ?: sourceKey(url)
         val slot = if (keepMirror) selectPartial(slots, sourceIdentity, checkNotNull(expected)) else slots.first()
         val part = slot.part
         val validator = slot.validator
@@ -357,12 +359,33 @@ class Downloader private constructor(
             }.maxByOrNull { it.second }?.first
         }
 
+        // 同名附件被替换时，即使服务器复用标识也不能把旧版本的字节当成当前进度。
+        private fun applicationSource(url: String, sha256: String, expected: Long) =
+            sourceKey("apk\n$expected\n$sha256\n$url")
+
+        /** 仅供应用更新展示磁盘进度。完整分片仍要先校验，未完成的分片必须有强 ETag。 */
+        internal suspend fun applicationBytes(target: File, url: String, sha256: String, expected: Long): Long {
+            if (expected <= 0 || Files.isSymbolicLink(target.toPath())) return 0L
+            val slot = Partial(target.path)
+            if (!Files.isRegularFile(slot.part.toPath(), NOFOLLOW_LINKS)) return 0L
+            val length = slot.part.length()
+            val id = if (length == expected) slot.sourceId() else slot.reusableId(expected)
+            if (id != applicationSource(url, sha256, expected)) return 0L
+            if (length == expected && applicationHash(slot.part) != sha256) return 0L
+            return length
+        }
+
+        internal suspend fun applicationHash(file: File): String {
+            val context = currentCoroutineContext()
+            return digest(file, "SHA-256") { context.ensureActive() }.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+
         // 应用 APK 的来源与 Ubuntu/Node/npm 完全分离，不扩大既有运行环境下载边界。
         internal fun applicationUpdates(connection: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
                                         progress: (Long, Long) -> Unit): Downloader =
             Downloader(connection, progress,
                 setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"),
-                { delay(DownloadRetryPolicy.delayMillis(it)) }, mirrorCache = false)
+                { delay(DownloadRetryPolicy.delayMillis(it)) }, applicationUpdate = true)
         fun hash(file: File): String = digest(file, "SHA-256").joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 }
