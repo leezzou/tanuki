@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2131-desktop-update.md",
-  "recordSha256": "362f3156f5462bac1edb916f233ba6e579bdb8db256bfdae6ef02cecbffcd0b6",
-  "sourceFingerprint": "a34d8226519da1d7071b85430928d8f6b6cf46084ab379c70cd685f9cf4775b5",
-  "evidenceFingerprint": "9857ce0c0adfad4552f774dfe2d3cd2748449ec6e925c7207823b366ba5d2152",
-  "fileCount": 1740
+  "record": "docs/handoffs/20261229-2151-first-launch.md",
+  "recordSha256": "de85ead7d14f22fffbe2c54a69de7a10f1089d31ae9dbc5e4c2e4aa9f745b258",
+  "sourceFingerprint": "09e436956ddcb703fa85b0eda11605f1ac261e0c374c6bcd665b3fd03a8e4617",
+  "evidenceFingerprint": "073b1fbf7004910ab5c35abdbf9bf4959cf68ee0b91bea0270a3a6226a8e5607",
+  "fileCount": 1743
 }

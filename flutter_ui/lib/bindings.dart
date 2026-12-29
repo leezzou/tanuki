@@ -26,33 +26,34 @@ class _ViewSwitch extends StatelessWidget {
           padding: const EdgeInsets.all(2),
           child: Stack(
             children: [
-              Positioned.fill(
-                child: AnimatedAlign(
-                  duration: motion,
-                  curve: const Cubic(.2, .8, .2, 1),
-                  alignment: AlignmentDirectional(
-                    selected * 2.0 / (labels.length - 1) - 1,
-                    0,
-                  ),
-                  child: FractionallySizedBox(
-                    widthFactor: 1 / labels.length,
-                    heightFactor: 1,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: dark ? const Color(0x26ffffff) : Colors.white,
-                        borderRadius: BorderRadius.circular(14),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Color(dark ? 0x44000000 : 0x22000000),
-                            offset: const Offset(0, 1),
-                            blurRadius: 2,
-                          ),
-                        ],
+              if (selected >= 0)
+                Positioned.fill(
+                  child: AnimatedAlign(
+                    duration: motion,
+                    curve: const Cubic(.2, .8, .2, 1),
+                    alignment: AlignmentDirectional(
+                      selected * 2.0 / (labels.length - 1) - 1,
+                      0,
+                    ),
+                    child: FractionallySizedBox(
+                      widthFactor: 1 / labels.length,
+                      heightFactor: 1,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: dark ? const Color(0x26ffffff) : Colors.white,
+                          borderRadius: BorderRadius.circular(14),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Color(dark ? 0x44000000 : 0x22000000),
+                              offset: const Offset(0, 1),
+                              blurRadius: 2,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
               Row(
                 children: [
                   for (final (index, label) in labels.indexed)
