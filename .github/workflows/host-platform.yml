@@ -75,9 +75,31 @@ jobs:
           persist-credentials: false
           sparse-checkout: host-service
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: runner.os != 'Linux'
         with:
           node-version: '22'
           package-manager-cache: false
+      - name: 使用独立校验过的 Linux Node 和同版开发头文件
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          # 共享缓存的头文件可能允许组写。取官方原包，保留电脑端对编译输入的权限检查。
+          test "$(uname -m)" = x86_64
+          dir="$(mktemp -d "$RUNNER_TEMP/douya-node.XXXXXXXX")"
+          file=node-v22.23.5-linux-x64.tar.xz
+          digest=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --max-time 180 \
+            --silent --show-error --output "$dir/$file" "https://nodejs.org/dist/v22.23.5/$file"
+          (
+            cd "$dir"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check
+            tar -xJf "$file" --no-same-owner --no-same-permissions --strip-components=1 \
+              node-v22.23.5-linux-x64/bin/node node-v22.23.5-linux-x64/include/node
+            test "$(bin/node --version)" = v22.23.5
+          )
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - name: 验证原生 PTY 和已配对的 HTTPS 回环
         if: runner.os != 'Windows'
         shell: bash

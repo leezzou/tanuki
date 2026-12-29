@@ -28,7 +28,13 @@
 
 ### 交付与性能
 
-开发签名 ARM64 预发布包 com.tanuki.modern.workspacecheck，versionCode 67，minSdk 26，targetSdk 28。构建 4 分 19 秒，54,093,563 字节，SHA-256 为 2ce27e480061d737d6e5027376d0f0957a4910738e0bc9a663f986c836540077。通过 APK 原生组件和 Magpie 打包检查。确认发布包签名与上版一致，adb install -r 覆盖 0.1.61，核对安装前后摘要、应用身份与首次安装时间。冷启动成功，仍显示原 Codex 与合成模型。三次 am start -S -W 的 TotalTime 为 1393、1374、1578 ms，中位数 1393 ms，0.1.61 为 1518 ms。期间另装参考应用并在测量前停止其引擎。样本少，不据此推定普遍加速。未验证物理手机、Root 容器、跨公网穿透、个人付费渠道与实体多电脑。Windows 与 Linux 结果以本版后续 CI 为准。
+开发签名 ARM64 预发布包 com.tanuki.modern.workspacecheck，versionCode 67，minSdk 26，targetSdk 28。构建 4 分 19 秒，54,093,563 字节，SHA-256 为 2ce27e480061d737d6e5027376d0f0957a4910738e0bc9a663f986c836540077。通过 APK 原生组件和 Magpie 打包检查。确认发布包签名与上版一致，adb install -r 覆盖 0.1.61，核对安装前后摘要、应用身份与首次安装时间。冷启动成功，仍显示原 Codex 与合成模型。三次 am start -S -W 的 TotalTime 为 1393、1374、1578 ms，中位数 1393 ms，0.1.61 为 1518 ms。期间另装参考应用并在测量前停止其引擎。样本少，不据此推定普遍加速。未验证物理手机、Root 容器、跨公网穿透、个人付费渠道与实体多电脑。
+
+### 电脑平台实测与修订
+
+PR #153 第一轮在 Windows 2025、macOS 15、Ubuntu 24.04 通过了官方 Codex 回环。Windows 和 macOS 的原生终端、HTTPS 授权通过。Ubuntu x64 在校验安装环境时退出 48，日志无法确认是哪项输入不满足要求。在本机 Ubuntu 24.04 ARM64 临时容器中，普通用户使用官方 Node 22.23.5、g++ 13、隔离 HOME。允许组写入头文件目录时复现同一失败阶段和退出码。使用经过校验的原始权限后，同一份电脑端通过 terminal-install 6 项、terminal 15 项、terminal-wire 12 项，含真实 node-pty 和 HTTPS 授权。
+
+已将 Ubuntu 的终端 CI 调整为下载经固定 SHA-256 核验的同版 Node 与头文件，独立解压到私有目录，避免共享工具缓存影响。电脑端本身的权限、完整性和版本检查不变。修订只涉及 CI 与记录，复用完全相同的 APK 和电脑端产品文件。最终 x64 结果以本次 PR 最新提交为准。
 
 ## 2026-12-29 · 豆芽 0.1.61 · 跨设备协作与开机启动
 
