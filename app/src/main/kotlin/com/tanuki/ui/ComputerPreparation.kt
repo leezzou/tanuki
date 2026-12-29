@@ -152,7 +152,7 @@ private fun DesktopDownloadPanel(system: ComputerSystem, current: () -> Boolean)
             else "整包未签名。请用普通账户运行，若系统拦截请停止。",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Text("把可信项目文件夹拖进电脑窗口，按回车。按提示选择助手和地址，核对权限。")
+        Text("拖入可信项目文件夹或输入完整路径，按回车。有 o 选项时也可打开选择框。核对项目、助手和网络，确认权限。")
     }
 }
 
@@ -160,7 +160,7 @@ private fun DesktopDownloadPanel(system: ComputerSystem, current: () -> Boolean)
 private fun DesktopPairingSteps(hasSystem: Boolean) {
     if (hasSystem) HorizontalDivider()
     Text(if (hasSystem) "连接手机" else "已打开电脑端？", style = MaterialTheme.typography.titleMedium)
-    Text("手机和电脑连接同一网络。在电脑端输入 p 并回车，保持窗口打开。")
+    Text("手机和电脑连同一网络。在电脑端输入 p 并回车，保持窗口打开。看不到二维码时放大窗口。")
     Text("只扫自己电脑上的码。核对电脑上的身份指纹，再点「确认配对」。")
     Text("任务使用电脑上的账号与额度。文件管理、终端和安装申请默认关闭。",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

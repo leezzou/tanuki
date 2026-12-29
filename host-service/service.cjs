@@ -88,7 +88,7 @@ async function startHost({
   label=defaultLabel(), allowExtensions=false, now=Date.now,
   adapters=require('./adapters.cjs'), newSessions=require('./sessions.cjs').createSessions,
   newFiles, newMaintenance=createMaintenance, newTerminal=createTerminal,
-  headless=false, foreground=false, change=()=>{},
+  headless=false, foreground=false, beforeListen, change=()=>{},
 }) {
   standardUser();
   check(net.isIP(address) && !address.includes('%') && address !== '0.0.0.0' && address !== '::');
@@ -311,6 +311,8 @@ async function startHost({
     server.maxConnections = 80;
     server.setTimeout(45000,s => s.destroy());
     server.on('clientError',(_,s) => s.destroy());
+    // 仅本机入口传入同步核对函数。先完成最后一次检查，再绑定这一个地址。
+    beforeListen?.(initial);
     server.listen({host:address,port,exclusive:true});
     await once(server,'listening');
     port = server.address().port;

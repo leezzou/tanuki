@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2129-team-history.md",
-  "recordSha256": "2f29bc89552c5320bf65e0ba6ff6b3a25dff6dabc9bdb25337091b55109749e7",
-  "sourceFingerprint": "b43c440d2b5ad48ac6712c5e592826d81623ab056a7d3e2bacebc520889d2c77",
-  "evidenceFingerprint": "2a3c01783164c014465832118b7467999a21412cacadeeed5e842245a80218c4",
-  "fileCount": 1735
+  "record": "docs/handoffs/20261229-2131-desktop-update.md",
+  "recordSha256": "362f3156f5462bac1edb916f233ba6e579bdb8db256bfdae6ef02cecbffcd0b6",
+  "sourceFingerprint": "a34d8226519da1d7071b85430928d8f6b6cf46084ab379c70cd685f9cf4775b5",
+  "evidenceFingerprint": "9857ce0c0adfad4552f774dfe2d3cd2748449ec6e925c7207823b366ba5d2152",
+  "fileCount": 1740
 }

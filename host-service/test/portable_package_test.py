@@ -4,6 +4,7 @@
 import contextlib
 import hashlib
 import io
+import json
 from pathlib import Path
 import runpy
 import tempfile
@@ -38,6 +39,12 @@ class DesktopPackageTest(unittest.TestCase):
     def test_release_kit_is_complete_and_matches_source(self):
         file = self.root / "douya-host.zip"
         table = {key: key.encode() for key in API["KIT"]}
+        release = "host-service/release.json"
+        stamp = dict(schemaVersion=1, version="0.1.100", channel="workspacecheck")
+        self.assertIn(release, table)
+        self.assertIn("host-service/desktop-update.cjs", table)
+        self.assertIn("host-service/first-connect.cjs", table)
+        table[release] = json.dumps(stamp).encode()
         def kit(items):
             with zipfile.ZipFile(file, "w") as archive:
                 for key, data in items.items():
@@ -45,13 +52,29 @@ class DesktopPackageTest(unittest.TestCase):
                     info.external_attr = 0o100644 << 16
                     archive.writestr(info, data)
         def baseline(path):
+            self.assertNotEqual(path, release)
             return table[path.removeprefix("host-service/") if path in (
                 "host-service/start.cmd","host-service/start.command","host-service/README.md") else path]
         load = API["load_kit"]
         with patch.dict(load.__globals__, checkout=baseline):
             kit(table)
-            self.assertIn("host-service/host.cjs", load(file))
-            for variant in (dict(table, extra=b"local"), {**table, "host-service/host.cjs":b"changed"},
+            loaded = load(file)
+            self.assertIn("host-service/host.cjs", loaded)
+            self.assertEqual(loaded[release], table[release])
+            stable = json.dumps(dict(stamp, channel="production")).encode()
+            kit({**table, release: stable})
+            self.assertEqual(load(file)[release], stable)
+            for change in (dict(schemaVersion=2), dict(version="0.1.71-ci"), dict(channel="unknown"),
+                           dict(version="03.02.1"), dict(version=None), dict(schemaVersion=True),
+                           dict(url="https://example.invalid")):
+                kit({**table, release: json.dumps({**stamp, **change}).encode()})
+                with self.assertRaises(ValueError):
+                    load(file)
+            for invalid in (b"\xff", b"[]" + 512 * b" ", stable[:-1] + b', "schemaVersion": 1}'):
+                kit({**table, release: invalid})
+                with self.assertRaises(ValueError):
+                    load(file)
+            for variant in ({k: v for k, v in table.items() if k != release}, dict(table, extra=b"local"), {**table, "host-service/host.cjs":b"changed"},
                             {k: v for k, v in table.items() if k != "LICENSE"}):
                 kit(variant)
                 with self.assertRaises(ValueError):

@@ -89,11 +89,18 @@ def audit(file, dest=None):
         required = {START[system], node, npm + "LICENSE", npm + "bin/npm-cli.js", "runtime/LICENSE",
                     "scripts/douya-ssh.mjs", "LICENSE", "THIRD_PARTY_NOTICES", "host-service/host.cjs",
                     "host-service/portable.cjs", "host-service/lan-presence.cjs",
+                    "host-service/desktop-update.cjs", "host-service/first-connect.cjs", "host-service/release.json",
                     "host-service/terminal-install.cjs", "host-service/terminal.cjs"}
         if system == "linux":
             required.update("runtime/include/node/" + f for f in
                             ("node_api.h","node_api_types.h","js_native_api.h","js_native_api_types.h","node_version.h"))
         check(required <= records.keys() and len(records) + 1 + int(system == "linux") == len(archive.infolist()))
+        release_file = prefix + "host-service/release.json"
+        check(0 < archive.getinfo(release_file).file_size <= 512)
+        stamp = json.loads(archive.read(release_file))
+        check(set(stamp) == {"schemaVersion", "version", "channel"} and type(stamp["schemaVersion"]) is int
+              and stamp["schemaVersion"] == 1 and stamp["channel"] in ("workspacecheck", "production")
+              and re.fullmatch(r"(?:0|[1-9][0-9]{0,7})(?:\.(?:0|[1-9][0-9]{0,7})){2}", stamp["version"]))
         check(records[node] == expected["node256"] == source["node256"])
         check(set(START.values()).intersection(records) == {START[system]})
         checked_cpu = False
@@ -237,7 +244,7 @@ def interactive(root, launcher, node, env, first=False):
     try:
         if first:
             progress("检查解压后无参数启动和回车退出")
-            expect("项目文件夹（可拖入）")
+            check("u 检查电脑端更新" in expect("项目文件夹（可拖入）"))
             os.write(master, b"\r")
         else:
             progress("检查首次启动和助手发现")
@@ -297,7 +304,13 @@ def run(archive):
             args = [str(start), "--help"]
         result = subprocess.run(args, cwd=package, env=launch_env, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=15)
-        check(result.returncode == 0 and "豆芽电脑端" in result.stdout.decode())
+        check(result.returncode == 0 and "--check-update" in result.stdout.decode())
+        stamp = json.loads((package / "host-service/release.json").read_bytes())
+        result = subprocess.run([*args[:-1], "--version"], cwd=package, env=launch_env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15)
+        channel = "预发布渠道" if stamp["channel"] == "workspacecheck" else "正式渠道"
+        check(result.returncode == 0 and "豆芽电脑端 " + stamp["version"] + " · " + channel in result.stdout.decode())
+        check(not (root / "home/.douya-host").exists() and not (root / "local/DouyaHost").exists())
         if sys.platform != "win32":
             interactive(root, start, node, launch_env, first=True)
             interactive(root, start, node, launch_env)

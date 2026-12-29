@@ -83,7 +83,7 @@ internal fun ComputerEntryCard(
     enabled: Boolean,
     scanner: ComputerScanSession,
     onAddress: () -> Unit,
-    guideFirst: Boolean = true,
+    promoteGuide: Boolean = true,
     onStart: () -> Unit = {},
     onCode: (ComputerCode) -> Unit
 ) {
@@ -97,24 +97,24 @@ internal fun ComputerEntryCard(
     }
     @Composable
     fun PreparationRow() {
-        ActionRow("电脑怎么准备？", if (guideFirst) "下载豆芽电脑端，或使用 SSH" else null,
+        ActionRow("电脑怎么准备？", if (promoteGuide) "下载电脑端，获取二维码" else null,
             enabled = idle(), glyph = TanukiGlyph.Desktop, onClick = { open(ComputerEntry.GUIDE) })
     }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp)) {
-            if (guideFirst) {
+            ActionRow("扫码连接电脑", "扫描豆芽电脑端的二维码", enabled = idle(),
+                glyph = TanukiGlyph.Scan, onClick = { open(ComputerEntry.SCAN) })
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (promoteGuide) {
                 PreparationRow()
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
-            ActionRow("输入电脑地址", "电脑开启 SSH 后，填写地址和用户名", enabled = idle(),
-                glyph = TanukiGlyph.Terminal, onClick = { if (idle()) onAddress() })
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            ActionRow("扫码连接电脑", "豆芽电脑端、局域网 SSH 或远程配对码", enabled = idle(),
-                glyph = TanukiGlyph.Scan, onClick = { open(ComputerEntry.SCAN) })
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("粘贴连接信息", "配对链接或 SSH 命令", enabled = idle(),
                 glyph = TanukiGlyph.Paste, onClick = { open(ComputerEntry.PASTE) })
-            if (!guideFirst) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            ActionRow("输入电脑地址", "已开启 SSH 的电脑", enabled = idle(),
+                glyph = TanukiGlyph.Terminal, onClick = { if (idle()) onAddress() })
+            if (!promoteGuide) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 PreparationRow()
             }
@@ -223,7 +223,7 @@ internal fun ComputerPairing(
     }
     ComputerEntryCard(
         enabled = available, scanner = scanner, onAddress = { onAddress("") }, onStart = { failure = null },
-        guideFirst = !hasSshHistory && entries.isEmpty()
+        promoteGuide = !hasSshHistory && entries.isEmpty()
     ) { target ->
         when (target) {
             is ComputerCode.Host -> if (desktops == null) failure = "电脑连接暂不可用" else invitation = target.invitation

@@ -103,13 +103,23 @@ HOST_KIT = {
         "sessions.cjs", "session-store.cjs", "files.cjs", "FILES.md", "SESSIONS.md",
         "maintenance.cjs", "maintenance-ui.cjs", "MAINTENANCE.md",
         "startup-profile.cjs", "lan-presence.cjs",
-        "native-assistants.cjs", "opencode-assistant.cjs", "gemini-assistant.cjs", "key-store.cjs", "key-menu.cjs", "qwen-approval.json", "NATIVE-ASSISTANTS.md",
+        "native-assistants.cjs", "opencode-assistant.cjs", "gemini-assistant.cjs", "key-store.cjs", "key-menu.cjs", "desktop-update.cjs", "first-connect.cjs", "qwen-approval.json", "NATIVE-ASSISTANTS.md",
         "terminal.cjs", "terminal-runtime.cjs", "terminal-ui.cjs", "terminal-install.cjs", "TERMINAL.md",
     )},
 }
 
 
-def desktop_kit(root, directory, version):
+def desktop_stamp(version, channel):
+    # 只按本次发布的版本和渠道生成，不能读取打包机上的同名文件。
+    part = r"(?:0|[1-9][0-9]{0,7})"
+    if not re.fullmatch(rf"{part}\.{part}\.{part}", version) or channel not in PACKAGES:
+        raise ValueError("电脑端更新需要三段数字版本号和明确渠道")
+    return (json.dumps(dict(schemaVersion=1, version=version, channel=channel),
+                       separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def desktop_kit(root, directory, version, channel):
+    stamp = desktop_stamp(version, channel)
     output = directory / "douya-host.zip"
     if output.is_symlink() or (output.exists() and not output.is_file()):
         raise ValueError("电脑端发布目录存在冲突")
@@ -130,8 +140,13 @@ def desktop_kit(root, directory, version):
                 info.create_system = 3
                 info.external_attr = (0o100755 if destination == "start.command" else 0o100644) << 16
                 kit.writestr(info, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            info = zipfile.ZipInfo("Douya-Host/host-service/release.json")
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            kit.writestr(info, stamp)
         with zipfile.ZipFile(staged) as archive:
-            if archive.testzip() is not None or len(archive.infolist()) != len(HOST_KIT):
+            if (archive.testzip() is not None or len(archive.infolist()) != len(HOST_KIT) + 1
+                    or archive.read("Douya-Host/host-service/release.json") != stamp):
                 raise ValueError("电脑端附件校验失败")
         os.replace(staged, output)
     return output
@@ -300,6 +315,8 @@ def main():
     parser.add_argument("--include-host", action="store_true", help="随包附带电脑端，0.1.65 起包含六个系统包与便携源码版")
     parser.add_argument("--include-ssh-helper", action="store_true", help="在发布目录附带同版电脑端脚本 douya-ssh.mjs")
     options = parser.parse_args()
+    if options.include_host:
+        desktop_stamp(options.version, options.channel)
     if options.force_native and (options.channel != "workspacecheck" or options.verified_apk):
         raise ValueError("强制 native 仅用于 workspacecheck 新构建，不能同时复用固定 APK")
     validate_version(options.version, options.version_code)
@@ -382,7 +399,7 @@ def prepare(options, tested_apk, pinned):
     if helper is not None:
         selected.append(copy_ssh_helper(helper, directory, options.version))
     if options.include_host:
-        kit = desktop_kit(ROOT, directory, options.version)
+        kit = desktop_kit(ROOT, directory, options.version, options.channel)
         selected.append(kit)
         selected.extend(desktop_bundles(directory, options.version, kit))
     (directory / "RELEASE-SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in selected))

@@ -371,7 +371,7 @@ class MergeReleaseTests(unittest.TestCase):
     def test_desktop_kit_and_helper_follow_release_version(self):
         six = r.attachment_names("0.1.46")
         self.assertEqual(6, len(six))
-        for version in ("0.1.47", "0.1.57", "0.1.58", "0.1.64", "0.1.65", "0.1.100"):
+        for version in ("0.1.47", "0.1.57", "0.1.58", "0.1.64", "0.1.65", "0.1.71", "0.1.100"):
             names = r.attachment_names(version)
             self.assertIn("douya-ssh.mjs", names)
             self.assertEqual("douya-host.zip" in names, r.version_key(version) >= 58)
