@@ -60,6 +60,7 @@ class _DrawerHost {
       if (attention > 0) '$attention 待确认',
       if (running > 0) '$running 运行中',
       if (running + attention == 0) '在线',
+      if ((data['unread'] as int? ?? 0) > 0) '${data['unread']} 未读',
     ],
   ].join(' · ');
 
@@ -308,6 +309,8 @@ mixin _DeviceBrowser on State<_Sessions> {
                       Text(
                         !allowed
                             ? '设备或任务已变化，请重新确认。'
+                            : host.kind == 'desktop'
+                            ? '手机将暂停接收进度。电脑上的任务会继续，重新连接后可补读。'
                             : host.running + host.attention > 0
                             ? '断开可能会中止这台电脑上的任务。只想查看其他设备时，直接切换即可。'
                             : '断开后，需要重新连接才能打开这台电脑上的对话。',
@@ -564,7 +567,10 @@ mixin _DeviceBrowser on State<_Sessions> {
               final detail = [
                 if (item['attention'] == true) '待确认',
                 if (item['running'] == true) '运行中',
-                if (item['archived'] == true) '已归档',
+                if (item['closed'] == true)
+                  '已结束'
+                else if (item['archived'] == true)
+                  '已归档',
                 if (item['cwd'] case final String cwd when cwd.isNotEmpty) cwd,
                 if (item['model'] case final String model when model.isNotEmpty)
                   _modelLabel(model),

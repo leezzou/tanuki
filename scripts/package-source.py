@@ -22,7 +22,7 @@ FILES = (
 # 原生对应源码附件不作为 Git 检出或可迁移源码指纹的前置条件；
 # 两个附件都已生成时才一并打包，以满足二进制分发的许可要求。
 EXTRAS = ("artifacts/sources/native/Tanuki-native-corresponding-sources.tar.gz", "artifacts/sources/native/native-source-SHA256SUMS")
-TREES = ("flutter_ui", "app/src", "gradle", "runtime", "scripts", ".github", "docs", "licenses")
+TREES = ("flutter_ui", "host-service", "app/src", "gradle", "runtime", "scripts", ".github", "docs", "licenses")
 OMIT_PARTS = {".dart_tool", ".flutter-plugins", ".flutter-plugins-dependencies", ".android", ".ios", "coverage", "__pycache__", ".DS_Store", ".git", ".gradle", ".build", "build", "private", ".private",
               ".idea", ".vscode", ".ssh", ".aws", ".kotlin", ".cxx", ".externalNativeBuild", ".cache",
               "node_modules", ".npm", ".pnpm-store", ".venv", "venv", ".pytest_cache", ".mypy_cache",
@@ -105,7 +105,7 @@ def main(version=None, release_manifest=None) -> None:
             relative = path.relative_to(ROOT)
             info = zipfile.ZipInfo(f"{archive_name}/{relative.as_posix()}", date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
-            executable = path.name == "gradlew" or path.suffix in {".sh", ".py", ".mjs"}
+            executable = path.name == "gradlew" or path.suffix in {".sh", ".py", ".mjs", ".command"}
             info.external_attr = (0o100755 if executable else 0o100644) << 16
             archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
         if generated is not None:

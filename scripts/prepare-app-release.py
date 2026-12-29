@@ -94,6 +94,45 @@ def copy_source_attachments(root, directory, version):
     native_checksum(directory)
 
 
+# 只从同版公开源码取出运行所需文件，排除测试夹具、临时数据库和本机配置。
+HOST_KIT = {
+    **{name: name for name in ("LICENSE", "THIRD_PARTY_NOTICES", "scripts/douya-ssh.mjs")},
+    **{"host-service/" + name: name for name in ("README.md", "start.command", "start.cmd")},
+    **{"host-service/" + name: "host-service/" + name for name in (
+        "host.cjs", "protocol.cjs", "identity.cjs", "access.cjs", "adapters.cjs", "service.cjs",
+        "sessions.cjs", "session-store.cjs", "files.cjs", "FILES.md", "SESSIONS.md",
+    )},
+}
+
+
+def desktop_kit(root, directory, version):
+    output = directory / "douya-host.zip"
+    if output.is_symlink() or (output.exists() and not output.is_file()):
+        raise ValueError("电脑端发布目录存在冲突")
+    with tempfile.TemporaryDirectory(dir=directory) as temporary:
+        staged = Path(temporary) / output.name
+        with zipfile.ZipFile(directory / f"Tanuki-{version}-source.zip") as source, zipfile.ZipFile(staged, "w") as kit:
+            for name, destination in sorted(HOST_KIT.items()):
+                path = root / name
+                key = f"Tanuki-{version}/{name}"
+                matches = [member for member in source.infolist() if member.filename == key]
+                if (len(matches) != 1 or path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+                        or not 0 < matches[0].file_size == path.stat().st_size <= 2 * 1024 * 1024):
+                    raise ValueError(f"电脑端源码缺失或大小不符 {name}")
+                payload = source.read(matches[0])
+                if payload != path.read_bytes():
+                    raise ValueError(f"电脑端与公开源码不一致 {name}")
+                info = zipfile.ZipInfo("Douya-Host/" + destination)
+                info.create_system = 3
+                info.external_attr = (0o100755 if destination == "start.command" else 0o100644) << 16
+                kit.writestr(info, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        with zipfile.ZipFile(staged) as archive:
+            if archive.testzip() is not None or len(archive.infolist()) != len(HOST_KIT):
+                raise ValueError("电脑端附件校验失败")
+        os.replace(staged, output)
+    return output
+
+
 def ssh_helper_source(root, directory, requested):
     # 自动队列沿用六个附件。手工流程也可绑定 merge-base，只有显式请求才增加电脑端脚本。
     source = root / "scripts/douya-ssh.mjs"
@@ -235,6 +274,7 @@ def main():
     parser.add_argument("--verified-apk", type=Path, help="已完成测试的 APK；只封装固定字节，不重新构建")
     parser.add_argument("--verified-apk-sha256", help="已测 APK 的完整 SHA-256，必须与 --verified-apk 成对提供")
     parser.add_argument("--force-native", action="store_true", help="缓存身份不匹配时仅强制原生task，不跳过原生产物")
+    parser.add_argument("--include-host", action="store_true", help="在发布目录附带同版豆芽电脑端 douya-host.zip")
     parser.add_argument("--include-ssh-helper", action="store_true", help="在发布目录附带同版电脑端脚本 douya-ssh.mjs")
     options = parser.parse_args()
     if options.force_native and (options.channel != "workspacecheck" or options.verified_apk):
@@ -271,6 +311,9 @@ def prepare(options, tested_apk, pinned):
     else:
         run([sys.executable, "scripts/check-handoff.py", "--release", "--shared-stamp"], "确认最新交接")
     helper = ssh_helper_source(ROOT, directory, options.include_ssh_helper)
+    kit = directory / "douya-host.zip"
+    if kit.is_symlink() or (kit.exists() and (not options.include_host or not kit.is_file())):
+        raise ValueError("发布目录已有冲突的 douya-host.zip，请检查目录和 --include-host 选项")
     if tested_apk is None:
         command = ["env", f"TANUKI_VERSION_NAME={options.version}", f"TANUKI_VERSION_CODE={options.version_code}",
                    *build_command(options.channel, options.version, options.version_code, options.force_native)]
@@ -315,6 +358,8 @@ def prepare(options, tested_apk, pinned):
                 directory / "Tanuki-native-corresponding-sources.tar.gz", directory / "native-source-SHA256SUMS"]
     if helper is not None:
         selected.append(copy_ssh_helper(helper, directory, options.version))
+    if options.include_host:
+        selected.append(desktop_kit(ROOT, directory, options.version))
     (directory / "RELEASE-SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in selected))
     if options.source_commit and pinned_source(options.source_commit) != source_tree:
         raise ValueError("打包期间源码树发生变化")

@@ -69,6 +69,39 @@ class AppReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.certificate_digest(unsafe)
 
+    def test_desktop_kit_is_reproducible_and_only_contains_verified_public_files(self):
+        root = Path(self.temp.name)
+        directory = root / "out"
+        directory.mkdir()
+        source = directory / "Tanuki-0.1.1-source.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            for name in release.HOST_KIT:
+                item = root / name
+                item.parent.mkdir(exist_ok=True, parents=True)
+                item.write_bytes(f"synthetic {name}".encode())
+                archive.write(item, "Tanuki-0.1.1/" + name)
+            archive.writestr("Tanuki-0.1.1/host-service/test/private.cjs", "excluded")
+        result = release.desktop_kit(root, directory, "0.1.1")
+        self.assertEqual(directory / "douya-host.zip", result)
+        original = result.read_bytes()
+        self.assertEqual(original, release.desktop_kit(root, directory, "0.1.1").read_bytes())
+        with zipfile.ZipFile(result) as kit:
+            expected = {"Douya-Host/" + name for name in release.HOST_KIT.values()}
+            self.assertEqual(expected, set(kit.namelist()))
+            self.assertEqual(len(expected), len(release.HOST_KIT))
+            self.assertTrue(kit.getinfo("Douya-Host/start.command").external_attr >> 16 & 0o100)
+            for origin, name in release.HOST_KIT.items():
+                self.assertEqual((root / origin).read_bytes(), kit.read("Douya-Host/" + name))
+        (root / "host-service/host.cjs").write_text("mismatch")
+        with self.assertRaises(ValueError):
+            release.desktop_kit(root, directory, "0.1.1")
+        self.assertEqual(original, result.read_bytes())
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("Tanuki-0.1.1/README.md", "unrelated")
+        with self.assertRaises(ValueError):
+            release.desktop_kit(root, directory, "0.1.1")
+        self.assertEqual(original, result.read_bytes())
+
     def test_cli_missing_version_cannot_trigger_a_build(self):
         result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare-app-release.py"), "--channel", "workspacecheck"], capture_output=True, text=True)
         self.assertNotEqual(0, result.returncode)

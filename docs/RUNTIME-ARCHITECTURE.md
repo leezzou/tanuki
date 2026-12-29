@@ -1,5 +1,9 @@
 # 运行环境、程序与模型
 
+## 0.1.58 远程执行
+
+[DesktopHost](../app/src/main/kotlin/com/tanuki/host/net/DesktopHost.kt) 按配对身份管理目录、事件和文件。电脑端通过[独立适配器](../host-service/adapters.cjs)在普通用户权限下使用已安装的 CLI。手机的 Ubuntu、DSH 和本机账号均可未初始化。
+
 ## 0.1.57 设备与手机执行环境
 
 [主机层](HOSTS.md)在手机 RuntimeBackend 之外管理设备。选择电脑不切换手机的 Ubuntu、装载方式或工作区，也不会释放手机任务持有的运行租约。AndroidHost 复用 RuntimeManager，SshHost 按已验证的连接身份打开电脑进程。账号和命令不随当前页面搬到其他设备。

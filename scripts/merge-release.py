@@ -342,10 +342,21 @@ def set_floor(home, state, code, reason, candidate_sha=None, apk_sha256=None):
         atomic_json(home / "floor/value.json", {"minimum": code, "candidate": candidate, "history": history})
 
 
+def extra_attachments(version):
+    # 重试旧版任务时沿用当时的附件集合与命令行约定。
+    patch = version_key(version)
+    extras = {}
+    if patch >= 47:
+        extras["douya-ssh.mjs"] = "--include-ssh-helper"
+    if patch >= 58:
+        extras["douya-host.zip"] = "--include-host"
+    return extras
+
+
 def attachment_names(version):
     return {"Tanuki-%s-workspacecheck-arm64-release.apk" % version, "app-update.json",
             "Tanuki-%s-source.zip" % version, "Tanuki-native-corresponding-sources.tar.gz",
-            "native-source-SHA256SUMS", "RELEASE-SHA256SUMS"}
+            "native-source-SHA256SUMS", "RELEASE-SHA256SUMS", *extra_attachments(version)}
 
 
 def checksum_entries(path):
@@ -360,11 +371,11 @@ def checksum_entries(path):
 
 def bundle_inventory(directory, job):
     names = attachment_names(job["version"])
-    require({p.name for p in directory.iterdir()} == names, "发布目录必须恰好包含六附件")
+    require({p.name for p in directory.iterdir()} == names, "发布目录必须恰好包含本版本规定的附件")
     require(all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in directory.iterdir()),
             "附件不是非空普通文件")
     checks = checksum_entries(directory / "RELEASE-SHA256SUMS")
-    require(set(checks) == names - {"RELEASE-SHA256SUMS"}, "发布散列必须覆盖另五附件")
+    require(set(checks) == names - {"RELEASE-SHA256SUMS"}, "发布散列必须覆盖其余全部附件")
     for name, value in checks.items():
         require(digest(directory / name) == value, "附件散列不匹配：" + name)
     native = "Tanuki-native-corresponding-sources.tar.gz"
@@ -378,7 +389,7 @@ def bundle_inventory(directory, job):
             and entry["minSdk"] == 26 and entry["assetName"] == apk and entry["sha256"] == checks[apk]
             and entry["bytes"] == (directory / apk).stat().st_size, "APK 清单身份不匹配")
     require(document.get("sourceCommit") == job["sha"] and document.get("sourceTree") == job["tree"],
-            "六附件未绑定本次精确源码 SHA/tree")
+            "附件未绑定本次精确源码 SHA/tree")
     with zipfile.ZipFile(directory / ("Tanuki-%s-source.zip" % job["version"])) as source:
         name = "Tanuki-%s/RELEASE-SOURCE.json" % job["version"]
         require(source.getinfo(name).file_size <= 16 * 1024 * 1024, "源码发布证明过大")
@@ -409,7 +420,7 @@ def publish_bundle(provider, job, directory, notes, stopped=lambda: False):
         names = [a["name"] for a in remote]
         require(len(names) == len(set(names)) and set(names) <= set(inventory), "远端包含重名或额外附件")
         if complete:
-            require(set(names) == set(inventory), "远端六附件不完整")
+            require(set(names) == set(inventory), "远端附件不完整")
         for asset in remote:
             expected = inventory[asset["name"]]
             require(asset["size"] == expected["bytes"], "远端同名附件大小冲突：" + asset["name"])
@@ -519,7 +530,7 @@ class Executor:
         directory = self.checkout / "artifacts/releases" / job["version"]
         command = [sys.executable, "scripts/prepare-app-release.py", "--version", job["version"],
                    "--version-code", str(job["code"]), "--channel", "workspacecheck", "--source-commit", job["sha"],
-                   "--merge-base", parent]
+                   "--merge-base", parent, *extra_attachments(job["version"]).values()]
         # 已封装完成的候选由 inventory 固定，失败后的完整 APK 通过固定字节模式复用。
         candidate = self.checkout / "app/build/outputs/apk/modern/release/app-modern-release.apk"
         receipt = self.home / "candidates" / (job["sha"] + ".json")
@@ -631,7 +642,7 @@ def run_once(state, save, executor, provider, home, stopped=lambda: False):
             notes.write_text("豆芽 v%s · workspacecheck 开发签名 Pre-release\n\n"
                              "Source commit: `%s`\nSource tree: `%s`\nPR: #%d\n\n"
                              "ARM64 · minSdk26 / targetSdk28 · non-debuggable\nCertificate SHA-256: `%s`\n\n%s\n\n"
-                             "完整源码、原生对应源码、更新清单和实际 APK 散列见六附件。\n%s" %
+                             "完整源码、原生对应源码、更新清单和实际 APK 散列见发布附件。\n%s" %
                              (job["version"], job["sha"], job["tree"], job["pr"], CERTIFICATE, job["validation"], upgrade))
             require(not stopped(), "执行器停止，候选保留")
             with writer(home / "floor", "versionCode floor/发布"):

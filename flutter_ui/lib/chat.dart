@@ -200,6 +200,36 @@ class ChatModel extends ChangeNotifier {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
+  Wire get desktop {
+    final raw = _state['desktop'];
+    if (raw is! Map ||
+        raw['id'] is! String ||
+        raw['ticket'] is! String ||
+        has('relayOnly'))
+      return const {};
+    return Wire.from(raw);
+  }
+
+  Future<bool> desktopAction(
+    Wire shown,
+    String operation, [
+    Wire extra = const {},
+  ]) {
+    final active = desktop;
+    if (shown.isEmpty ||
+        active.isEmpty ||
+        shown['id'] != active['id'] ||
+        shown['session'] != active['session'] ||
+        shown['ticket'] != active['ticket'])
+      return Future.value(false);
+    return tryAction('desktop', {
+      ...extra,
+      'op': operation,
+      for (final key in ['id', 'ticket', 'agent', 'session', 'task', 'seq'])
+        key: shown[key],
+    });
+  }
+
   int? optionalNumber(String key) => _state[key] as int?;
   int number(String key) => optionalNumber(key) ?? 0;
   List<Wire> rows(String key) => records(_state[key]);
@@ -314,7 +344,14 @@ class ChatModel extends ChangeNotifier {
       } else if (call.method == 'keyboardPixels' && !_disposed) {
         keyboardPixels.value = call.arguments as int;
       } else if (call.method == 'back') {
-        return await navigator.currentState?.maybePop() ?? false;
+        final before = desktop;
+        if (await navigator.currentState?.maybePop() ?? false) return true;
+        if (before.isEmpty ||
+            _disposed ||
+            desktop['ticket'] != before['ticket'])
+          return false;
+        await desktopAction(before, 'back');
+        return true;
       }
       return null;
     });

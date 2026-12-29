@@ -1,5 +1,9 @@
 # 研发与发布历史事实
 
+## 2026-12-26 对话、工具结果与安装恢复
+
+[0.1.53](https://github.com/leezzou/tanuki/releases/tag/v0.1.53) 由 5e861a0c4862f2419217fdab96601f76c378515e 经 [PR #144](https://github.com/leezzou/tanuki/pull/144) 合至 7d7fcbed02d7838e7dc24c815fd8e4f5eb9c55c2。工具调用和结果在原对话中展示。恢复下载时校验分段、整包和来源，保留中断点。签名包在测试盘更新后核对历史与模型分配。真实账号、物理 Root 手机、相机与公网待验。 详细证据保留在[测试记录](TEST-REPORT.md)、[运行基准](RUNTIME-BENCHMARK.md)和[覆盖安装](APP-UPDATES.md)。
+
 ## 2026-12-26 连接电脑与运行后端登记
 
 [0.1.52](https://github.com/leezzou/tanuki/releases/tag/v0.1.52) 由 2fc687e9090235cc5059505ac2ec7938cb5522cf 经 [PR #143](https://github.com/leezzou/tanuki/pull/143) 合至 b5d7cd51188ee6af0463569511a158ce0291bd09。连接电脑的引导、SSH 终端、多助手协作和运行方式登记见[连接电脑](REMOTE-HOST.md)与[运行环境架构](RUNTIME-ARCHITECTURE.md)。运行与升级依据见[测试报告](TEST-REPORT.md)、[运行基准](RUNTIME-BENCHMARK.md)与[应用内更新](APP-UPDATES.md)。

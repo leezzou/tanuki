@@ -196,6 +196,7 @@ jobs:
         # 原生构建由 W2 的本地引导和人工验证覆盖；这里只验证 Kotlin/JVM/AndroidTest 编译与 lint。
         run: |
           ./gradlew --no-daemon --console=plain --stacktrace \
+            "-Dorg.gradle.jvmargs=-Xmx2304m -Dfile.encoding=UTF-8" \
             -PtestBuildType=debug \
             -I scripts/workspace-verification.init.gradle \
             -x buildNativeRuntime \

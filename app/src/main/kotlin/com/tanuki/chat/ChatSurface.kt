@@ -1,6 +1,8 @@
 package com.tanuki.chat
 
 import android.Manifest
+import com.tanuki.host.net.DesktopFiles
+import com.tanuki.host.net.DesktopFileSelection
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.ComponentActivity
@@ -72,7 +74,10 @@ internal fun ChatSurface(
     val version by agents.changes.collectAsState()
     val directoryRevision = hostView?.revision?.collectAsState()?.value
     val devices = remember(hostView, directoryRevision) { hostView?.rows().orEmpty() }
-    val opening = hostView?.composer?.takeIf { devices.any { it["current"] == true && it["busy"] == false } }.orEmpty()
+    val desktop = remember(hostView, directoryRevision) { hostView?.desktop?.panel().orEmpty() }
+    var project by remember(hostView) { mutableStateOf<DesktopFileSelection?>(null) }
+    project?.let { selection -> DesktopFiles(selection) { project = null } }
+    val opening = hostView?.composer?.takeIf { desktop.isEmpty() && devices.any { it["current"] == true && it["busy"] == false } }.orEmpty()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
     val connected by rememberUpdatedState(online)
@@ -116,7 +121,7 @@ internal fun ChatSurface(
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), voice::grant)
     val reader = remember { MessageReader(activity) }
     val replies = remember { ReplyController(activity, agents, controller, transport) }
-    DisposableEffect(id) { onDispose { reader.stop(); voice.hangup() } }
+    DisposableEffect(id, desktop["id"]) { onDispose { reader.stop(); voice.hangup() } }
 
     var pending by remember { mutableStateOf<Pair<DshComposerSessionToken, DshAttachmentKind>?>(null) }
     fun read(uris: List<Uri>?) {
@@ -206,7 +211,7 @@ internal fun ChatSurface(
         ?: (model["currentProvider"] as? String)?.removePrefix("douya-")
     val frame = (thread?.frame() ?: dshFrame(s, c, approvals, history)) + voiceState + overview + appearanceFrame +
         model + mapOf(
-        "hosts" to devices, "hostCompose" to opening,
+        "hosts" to devices, "hostCompose" to opening, "desktop" to desktop,
         "planLimited" to (!agents.remote && planId != null && planId in limits),
         "localToolRequest" to if (agents.remote) null else thread?.id?.let { localCards[it] },
         // 不向对话、历史、日志或归档同步原文。只有用户在本机会话点开时才能单独读取。
@@ -261,7 +266,19 @@ internal fun ChatSurface(
                 try {
                     if (agents.relayOnly) require(relayChatAction(call.method))
                     check(hostView?.current() != false)
-                    if (call.method == "hostPick" || call.method == "hostDisconnect") {
+                    if (hostView?.desktop != null) {
+                        // 客户端仍可能收到旧对话的异步操作。不能在电脑面板里借用上一页的渠道或权限。
+                        check(call.method in setOf("desktop", "hostPick", "hostDisconnect", "hosts", "settings", "appUpdate", "link"))
+                    }
+                    if (call.method == "desktop") {
+                        val view = checkNotNull(hostView)
+                        val args = call.arguments as Map<*, *>
+                        if (args["op"] == "files") {
+                            check(project == null)
+                            project = checkNotNull(view.desktop).openFiles(args)
+                        } else view.desktopAction(args)
+                        result.success(null)
+                    } else if (call.method == "hostPick" || call.method == "hostDisconnect") {
                         val view = checkNotNull(hostView)
                         val show = view.dispatch(call.method == "hostDisconnect", requireNotNull(call.argument("token")),
                             call.argument("session"), call.argument<Boolean>("newChat") == true)
@@ -335,7 +352,7 @@ internal fun ChatSurface(
                     result.error("channel_changed", "无法确认原渠道，请重新选择助手和模型", null)
                 } catch (_: Exception) {
                     val message = when (call.method) {
-                        "hostPick", "hostDisconnect" -> "设备状态已变化，请重新选择"
+                        "desktop", "hostPick", "hostDisconnect" -> "设备状态已变化，请重新选择"
                         "loginCodex" -> if (agents.codexInUse) "请先结束本机 Codex 会话并保留历史，再登录" else "请等待安装或授权结束后重试"
                         "send" -> "消息未发出，请检查连接和输入长度"
                         "trustGemini" -> "本次请求已失效，请检查 Gemini 会话或等待协作结束"

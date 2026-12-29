@@ -14,7 +14,7 @@ import com.tanuki.BuildConfig
 import com.tanuki.update.AppUpdatePolicy
 
 private enum class ComputerPlatform(val label: String) {
-    MAC("Mac"), WINDOWS("Windows"), LINUX("Linux"), DESKTOP("DSH Go 电脑版"),
+    DOUYA("豆芽电脑端"), MAC("Mac"), WINDOWS("Windows"), LINUX("Linux"),
     REMOTE("不在同一网络")
 }
 
@@ -39,7 +39,7 @@ internal fun ComputerPreparation(
         )
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ComputerPlatform.entries.forEach { option ->
-                if (option != ComputerPlatform.DESKTOP || onScan != null) {
+                if (option != ComputerPlatform.DOUYA || onScan != null) {
                     FilterChip(
                         selected = platform == option,
                         onClick = { platform = option },
@@ -56,13 +56,14 @@ internal fun ComputerPreparation(
             fun launch(action: () -> Unit) {
                 if (active && platform == selected) action()
             }
-            val desktop = selected == ComputerPlatform.DESKTOP
+            val desktop = selected == ComputerPlatform.DOUYA
             Surface(
                 Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surfaceContainerLow
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     when (selected) {
+                        ComputerPlatform.DOUYA -> DouyaComputerHelp()
                         ComputerPlatform.MAC -> {
                             Text("1. 在「系统设置 → 通用 → 共享」打开「远程登录」，确认你的账户获准访问。")
                             Text("2. 点旁边的信息按钮，把显示的 ssh 命令填入手机的「电脑地址」。")
@@ -76,7 +77,7 @@ internal fun ComputerPreparation(
                             ComputerCommand("ipconfig")
                             ComputerCommand("echo %USERNAME%")
                             Text("填写当前网络的 IPv4 地址和最后一行的用户名。")
-                            Text("直连 Windows 可用终端，运行助手需连接 WSL 里的 SSH 服务。",
+                            Text("此处的 Windows SSH 直连用于终端。要使用 Windows 原生助手，请选「豆芽电脑端」。",
                                 style = MaterialTheme.typography.bodySmall)
                             TanukiDetails("Windows 登录提示") {
                                 Text("请用账户密码，不能用开机 PIN。")
@@ -106,10 +107,6 @@ internal fun ComputerPreparation(
                                 Text("电脑已配置 DSH Remote 时，用它生成的配对码连接。此方式仅支持对话。")
                             }
                         }
-                        ComputerPlatform.DESKTOP -> {
-                            Text("在 DSH Go 电脑版打开「设备 → 连接手机」。")
-                            Text("只扫自己电脑上当前显示的二维码，核对电脑名称和局域网地址。")
-                        }
                     }
                 }
             }
@@ -123,6 +120,11 @@ internal fun ComputerPreparation(
             } else if (desktop) {
                 if (onScan != null) Button(onClick = { launch(onScan) }, modifier = Modifier.fillMaxWidth()) {
                     Text("去扫码")
+                }
+                if (onPaste != null) {
+                    OutlinedButton(onClick = { launch(onPaste) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("粘贴配对链接")
+                    }
                 }
             } else {
                 Text("填好地址就能点「检查连接」，无需先输密码。", style = MaterialTheme.typography.bodySmall)
@@ -174,4 +176,27 @@ private fun ComputerQrHelp(fromScanner: Boolean, onScan: () -> Unit) {
         }
     }
     OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) { Text("去扫码") }
+}
+
+@Composable
+private fun DouyaComputerHelp() {
+    val context = LocalContext.current
+    val link = "https://github.com/${AppUpdatePolicy.REPOSITORY}/releases/download/v${BuildConfig.VERSION_NAME}/douya-host.zip"
+    var result by remember { mutableStateOf<String?>(null) }
+    Text("1. 在电脑上安装 Node.js 22.13 或更新版本，准备一个已登录的助手。")
+    Text("2. 下载并解压豆芽电脑端。Windows 打开 start.cmd，Mac 打开 start.command。")
+    TextButton(onClick = {
+        result = try {
+            context.getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("douya-host.zip", link))
+            "已复制下载链接"
+        } catch (_: RuntimeException) { "请长按链接复制" }
+    }) { Text(result ?: "复制电脑端下载链接") }
+    TanukiDetails("Linux 和手动启动") {
+        SelectionContainer { Text(link, style = MaterialTheme.typography.bodySmall) }
+        Text("在解压后的 host-service 文件夹打开终端，运行")
+        ComputerCommand("node host.cjs")
+    }
+    Text("3. 选择项目、助手和同一网络的地址。手机扫电脑上的码，或粘贴连接信息。保持电脑端运行。")
+    Text("没看到码或已过期？放大电脑窗口，按 p 重新生成，旧码随即失效。")
 }

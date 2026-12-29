@@ -790,7 +790,7 @@ class SharedChannelDeviceTest {
             httpProbe = { error("不应访问 DSH") },
         )
         val network = withContext(Dispatchers.Main) {
-            HostManager(runtime, controller, access = AgentAccess(controller::maintenanceOwner)) { device ->
+            HostManager(runtime, controller, access = AgentAccess(controller::maintenanceOwner), createDesktops = null) { device ->
                 val data = if (device.key.connectionId == null) memory else Memory()
                 AgentPool(runtime, device.key.connectionId, store = AgentSessionStore(data, data::names),
                     host = device, device = { _, _ -> null })

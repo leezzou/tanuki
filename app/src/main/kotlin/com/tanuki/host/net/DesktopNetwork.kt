@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package com.tanuki.host.net
+
+import java.io.Closeable
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+internal data class PairedDesktop(
+    val anchor: String, val label: String, val platform: String, val phase: String, val problem: String,
+    val workspace: String, val endpoint: String, val fingerprint: String, val agents: List<String>,
+    val running: Int, val attention: Int, val permissions: List<String>,
+) {
+    override fun toString() = "PairedDesktop($platform,$phase)"
+}
+
+internal data class DesktopLinks(
+    val loading: Boolean = true, val editing: Boolean = false, val problem: String = "",
+    val paired: List<PairedDesktop> = emptyList(),
+)
+
+internal interface DesktopPreferences : DesktopObserver {
+    suspend fun prepare() = Unit
+    fun paused(id: String): Boolean = false
+    fun pause(id: String, value: Boolean) = Unit
+    fun forget(id: String) = Unit
+    object None : DesktopPreferences
+}
+
+/** 与应用同寿命。配对变更串行提交，任务和断线恢复各自独立，撤销与暂时断开语义不同。 */
+internal class DesktopNetwork(
+    parent: CoroutineScope, private val wire: HostWire, private val vault: HostVault,
+    private val preferences: DesktopPreferences = DesktopPreferences.None,
+    private val changed: () -> Unit,
+) : Closeable {
+    private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext.job))
+    private val devices = linkedMapOf<String, DesktopHost>()
+    private val lock = Mutex()
+    private val mutableLinks = MutableStateFlow(DesktopLinks())
+    val links = mutableLinks.asStateFlow()
+    val all get() = devices.values.toList()
+    var current: DesktopHost? = null
+        private set
+    private var ready = false
+    private var editing = false
+    private var issue = ""
+    private var storageFailure = false
+    val canEdit get() = scope.isActive && ready && !storageFailure && !editing
+    private val restore = scope.launch { restore() }
+
+    private fun add(device: HostCredential): DesktopHost {
+        check(device.hostId !in devices && devices.values.none { it.device.deviceId == device.deviceId })
+        val host = DesktopHost(scope, device, wire, { current === it }, ::publish, preferences)
+        devices[device.hostId] = host
+        if (!preferences.paused(device.deviceId)) host.resume()
+        return host
+    }
+
+    private fun publish() {
+        if (!scope.isActive) return
+        val items = devices.values.map { host ->
+            val d = host.device
+            val endpoint = if (':' in d.address) "[${d.address}]:${d.port}" else "${d.address}:${d.port}"
+            PairedDesktop(host.anchor, host.name, d.platform, host.phase, host.problem, d.cwd, endpoint, d.fingerprint,
+                d.agents, host.sessions.count { it.active }, host.sessions.count { it.approval != null }, d.permissions)
+        }
+        mutableLinks.value = DesktopLinks(!ready, editing, issue, items)
+        changed()
+    }
+
+    private suspend fun restore() = lock.withLock {
+        try {
+            preferences.prepare()
+            val stored = vault.read()
+            validHost(stored.size <= 16 && stored.distinctBy { it.hostId }.size == stored.size &&
+                stored.distinctBy { it.deviceId }.size == stored.size)
+            stored.forEach(::add)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 保存失败不能当成空设备库，更不能用下一次配对覆盖旧档。
+            storageFailure = true
+            issue = "已有配对记录暂时无法读取，请解锁手机后重新打开应用"
+        } finally {
+            ready = true
+            publish()
+        }
+    }
+
+    suspend fun awaitReady() { restore.join() }
+
+    private fun edit(action: suspend () -> Unit): Job {
+        check(scope.isActive && !editing && ready && !storageFailure)
+        editing = true
+        issue = ""
+        publish()
+        return scope.launch {
+            try {
+                lock.withLock { action() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                issue = desktopProblem((e as? HostFailure)?.code ?: "storage")
+            } finally {
+                editing = false
+                publish()
+            }
+        }
+    }
+
+    fun pair(invite: HostInvitation, phoneName: String): Job = edit {
+        if (invite.hostId in devices) {
+            issue = desktopProblem("duplicate")
+            return@edit
+        }
+        if (devices.size >= 16) throw HostFailure("capacity")
+        val device = wire.pair(invite, phoneName)
+        validHost(device.hostId == invite.hostId && device.address == invite.address &&
+            device.port == invite.port && device.fingerprint == invite.fingerprint &&
+            devices.values.none { it.device.deviceId == device.deviceId })
+        try {
+            vault.write(devices.values.map { it.device } + device)
+        } catch (e: Exception) {
+            // 只回滚这次刚授予的新设备，不能撤掉旧连接。
+            val revoked = withContext(NonCancellable) {
+                withTimeoutOrNull(4500) {
+                    runCatching { wire.request(device, HostCall("host.revoke")).flag("revoked") }.getOrNull()
+                }
+            }
+            if (revoked != true) issue = "配对未保存，请在电脑端撤销刚添加的手机"
+            else issue = desktopProblem("storage")
+            if (e is CancellationException) throw e
+            return@edit
+        }
+        add(device)
+    }
+
+    fun byAnchor(anchor: String): DesktopHost = checkNotNull(devices.values.singleOrNull { it.anchor == anchor })
+
+    fun pause(anchor: String) {
+        val host = byAnchor(anchor)
+        preferences.pause(host.device.deviceId, true)
+        host.pause()
+    }
+
+    fun resume(anchor: String) {
+        val host = byAnchor(anchor)
+        preferences.pause(host.device.deviceId, false)
+        host.resume()
+    }
+
+    fun show(anchor: String, session: String? = null, create: Boolean = false) {
+        val host = byAnchor(anchor)
+        require(session == null || !create && host.sessions.any { it.id == session })
+        if (current !== host) current?.leave()
+        current = host
+        host.focus(session, create)
+        publish()
+    }
+
+    fun leave() {
+        val old = current ?: return
+        current = null
+        old.leave()
+        publish()
+    }
+
+    fun remove(anchor: String, revoke: Boolean): Job = edit {
+        val host = byAnchor(anchor)
+        val device = host.device
+        if (revoke) {
+            try {
+                validHost(wire.request(device, HostCall("host.revoke")).flag("revoked"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                issue = "没能确认电脑已撤销授权。记录仍在，请重试或在电脑端撤销"
+                return@edit
+            }
+            host.pause()
+        }
+        vault.write(devices.values.filter { it !== host }.map { it.device })
+        if (host === current) current = null
+        devices.remove(device.hostId)
+        host.close()
+        preferences.forget(device.deviceId)
+    }
+
+    fun action(args: Map<*, *>) {
+        val host = checkNotNull(current)
+        check(host.key.id == args["id"])
+        if (args["op"] == "resume" || args["op"] == "refresh" && host.phase == "paused") {
+            check(args["ticket"] == host.ticket)
+            resume(host.anchor)
+        } else host.act(args)
+    }
+
+    override fun close() {
+        scope.cancel()
+        current = null
+        devices.values.forEach { it.close() }
+        devices.clear()
+    }
+}

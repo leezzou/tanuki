@@ -20,6 +20,7 @@ import 'tools/tools.dart';
 
 part 'desktop.dart';
 part 'host_drawer.dart';
+part 'network_chat.dart';
 part 'conversation.dart';
 part 'phone_start.dart';
 part 'dialogue.dart';
@@ -538,6 +539,22 @@ class _WorkbenchState extends State<Workbench> {
 
   void _open(String method) {
     FocusManager.instance.primaryFocus?.unfocus();
+    final desktop = chat.desktop;
+    if (desktop.isNotEmpty) {
+      if (method == 'hosts' || method == 'appUpdate') {
+        unawaited(chat.action(method));
+      } else if (const {
+        'create',
+        'refresh',
+        'files',
+        'back',
+      }.contains(method)) {
+        unawaited(
+          chat.desktopAction(desktop, method == 'create' ? 'new' : method),
+        );
+      }
+      return;
+    }
     if ((method == 'create' || method == 'refresh') &&
         _waitingComputerDsh(chat)) {
       chat.action('hosts');
@@ -782,8 +799,10 @@ class _WorkbenchState extends State<Workbench> {
           return const Scaffold(body: Center(child: _Sprout(size: 52)));
         }
         final hosts = _DrawerHosts(chat);
-        _composeOnSelectedHost(hosts);
-        if (chat.flag('needsGuide')) return DouyaSetup(chat: chat);
+        final desktop = chat.desktop;
+        if (desktop.isEmpty) _composeOnSelectedHost(hosts);
+        if (desktop.isEmpty && chat.flag('needsGuide'))
+          return DouyaSetup(chat: chat);
         final id = chat.id;
         final starting =
             chat.has('serviceStarting') &&
@@ -841,6 +860,37 @@ class _WorkbenchState extends State<Workbench> {
             _open(method);
           },
         );
+        if (desktop.isNotEmpty) {
+          return Scaffold(
+            key: _scaffold,
+            drawerEdgeDragWidth: 32,
+            drawer: wide
+                ? null
+                : Drawer(
+                    width: (viewport.width - 24).clamp(0.0, 320.0),
+                    child: drawer,
+                  ),
+            body: StudioBackdrop(
+              child: Row(
+                children: [
+                  if (wide) SizedBox(width: 296, child: drawer),
+                  Expanded(
+                    child: _NetworkChat(
+                      key: _DrawerKey((
+                        desktop['id'],
+                        desktop['ticket'],
+                        desktop['session'],
+                      )),
+                      chat: chat,
+                      desk: desktop,
+                      wide: wide,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
         final source = chat.text('agent');
         final placeholder = source == 'DSH' && !chat.has('cli');
         final idlePhone =
@@ -1333,7 +1383,11 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
         ? ''
         : filter;
     final localBusy = hosts.inTransition || _hostPending;
-    final list = chat.sessions
+    final desktop = chat.desktop;
+    final remoteRows = desktop.isEmpty
+        ? const <Wire>[]
+        : _networkSessions(hosts.current);
+    final list = (desktop.isEmpty ? chat.sessions : remoteRows)
         .where(
           (s) =>
               _status.accepts(s) &&
@@ -1346,7 +1400,7 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                     s['name'],
                     s['agent'],
                     s['program'],
-                    if (s['external'] != true) 'DSH',
+                    if (desktop.isEmpty && s['external'] != true) 'DSH',
                   ])),
         )
         .toList();
@@ -1429,7 +1483,11 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                 style: multiple
                     ? IconButton.styleFrom(minimumSize: const Size.square(48))
                     : null,
-                onPressed: chat.has('creating') || localBusy
+                onPressed:
+                    (desktop.isEmpty
+                            ? chat.has('creating')
+                            : desktop['phase'] != 'online') ||
+                        localBusy
                     ? null
                     : () {
                         if (mounted && !_hostPending && hosts.active(chat))
@@ -1444,7 +1502,9 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
             spacing: 6,
             children: [
               for (final (method, icon, label)
-                  in (chat.has('relayOnly')
+                  in (desktop.isNotEmpty
+                      ? _networkShortcuts(desktop)
+                      : chat.has('relayOnly')
                       ? const [
                           ('model', Icons.tune_rounded, '模型'),
                           ('refresh', Icons.refresh_rounded, '刷新'),
@@ -1501,42 +1561,46 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                   child: Row(
                     children: [
                       for (final status in _SessionFilter.values)
-                        Semantics(
-                          selected: _status == status,
-                          child: TextButton(
-                            style: TextButton.styleFrom(
-                              minimumSize: Size(56, multiple ? 48 : 40),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
+                        if (desktop.isEmpty ||
+                            status != _SessionFilter.archived)
+                          Semantics(
+                            selected: _status == status,
+                            child: TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: Size(56, multiple ? 48 : 40),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                textStyle: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                backgroundColor: _status == status
+                                    ? colors.secondaryContainer
+                                    : null,
+                                foregroundColor: _status == status
+                                    ? colors.primary
+                                    : colors.onSurfaceVariant,
                               ),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              textStyle: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
+                              onPressed: () => _refine(() => _status = status),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(status.label),
+                                  if (status == _SessionFilter.attention &&
+                                      (chat.sessions.any(status.accepts) ||
+                                          multiple && hosts.attention > 0))
+                                    Padding(
+                                      padding: const EdgeInsets.only(left: 4),
+                                      child: Badge(
+                                        backgroundColor: colors.error,
+                                      ),
+                                    ),
+                                ],
                               ),
-                              backgroundColor: _status == status
-                                  ? colors.secondaryContainer
-                                  : null,
-                              foregroundColor: _status == status
-                                  ? colors.primary
-                                  : colors.onSurfaceVariant,
-                            ),
-                            onPressed: () => _refine(() => _status = status),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(status.label),
-                                if (status == _SessionFilter.attention &&
-                                    (chat.sessions.any(status.accepts) ||
-                                        multiple && hosts.attention > 0))
-                                  Padding(
-                                    padding: const EdgeInsets.only(left: 4),
-                                    child: Badge(backgroundColor: colors.error),
-                                  ),
-                              ],
                             ),
                           ),
-                        ),
                     ],
                   ),
                 ),
@@ -1586,6 +1650,27 @@ class _SessionsState extends State<_Sessions> with _DeviceBrowser {
                       itemCount: list.length,
                       itemBuilder: (context, i) {
                         final item = list[i];
+                        if (desktop.isNotEmpty) {
+                          return _NetworkSessionTile(
+                            desk: desktop,
+                            item: item,
+                            onTap: localBusy
+                                ? null
+                                : () {
+                                    if (!mounted ||
+                                        _hostPending ||
+                                        !hosts.active(chat))
+                                      return;
+                                    if (!widget.wide)
+                                      chat.home.currentState?.closeDrawer();
+                                    unawaited(
+                                      chat.desktopAction(desktop, 'select', {
+                                        'target': item['id'],
+                                      }),
+                                    );
+                                  },
+                          );
+                        }
                         final archived = item['archived'] == true;
                         final external = archived || item['external'] == true;
                         final hint = item['draftHint'] as String?;

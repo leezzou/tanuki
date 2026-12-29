@@ -21,6 +21,10 @@ internal interface Host {
     val name: String
     fun connected(): Boolean
     fun selected(): Boolean
+}
+
+/** 手机上的运行环境和 SSH 都以管道托管 CLI。电脑服务由远端托管，使用带回执的消息协议。 */
+internal interface PipeHost : Host {
     suspend fun inventory(online: Boolean, only: AgentProgram?): AgentPipe
     suspend fun prepare(program: AgentProgram, install: Boolean): AgentPipe
     suspend fun upgrade(program: AgentProgram, version: AgentUpgrade): AgentPipe
@@ -28,7 +32,7 @@ internal interface Host {
 }
 
 /** 沿用本机租约与 SSH 固定白名单命令。电脑本地账号和手机渠道分开处理。 */
-internal abstract class BoundHost : Host {
+internal abstract class BoundHost : PipeHost {
     protected suspend fun admitted(open: suspend () -> AgentPipe): AgentPipe {
         check(connected() && selected()) { "执行设备已变化，请重新选择" }
         val pipe = open()

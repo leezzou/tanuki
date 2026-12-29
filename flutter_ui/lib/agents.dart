@@ -110,7 +110,7 @@ bool _chooseAgentFirst(ChatModel chat) =>
     return (
       title: '未收到有效的助手清单',
       detail:
-          '远程助手需要 POSIX Shell 和 Node.js。Windows 可在 WSL 内开启 SSH 并连接该环境，也可在“管理连接”中配对 DSH Go 电脑版。',
+          'Windows 原生助手请在「连接电脑」里扫码配对豆芽电脑端。SSH 助手需要 POSIX Shell 和 Node.js，也可以连接 WSL 中的 SSH 服务。',
     );
   }
   return null;
