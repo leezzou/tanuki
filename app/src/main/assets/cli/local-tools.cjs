@@ -3,7 +3,7 @@ const douyaToolHost = (() => {
   const {randomUUID, timingSafeEqual} = require('node:crypto');
   const supported = new Set(['CLAUDE', 'CODEX', 'OPENCODE', 'GEMINI', 'QWEN', 'PI', 'GOOSE', 'ANTIGRAVITY']);
   const offered = new Set(['status', 'browser_view', 'browser_action', 'shared_files', 'android_screen', 'android_click',
-    'mcp_catalog', 'mcp_call', 'skill_list', 'skill_read', 'workspace_read', 'workspace_write']);
+    'mcp_catalog', 'mcp_call', 'skill_list', 'skill_read', 'workspace_read', 'workspace_write', 'runtime_check']);
   const labels = {
     status:'浏览器权限', tabs:'查看标签页', snapshot:'读取页面', screenshot:'截取页面',
     navigate:'打开网页', new_tab:'新建标签页', select_tab:'切换标签', close_tab:'关闭标签',
@@ -12,6 +12,7 @@ const douyaToolHost = (() => {
     list:'浏览共享目录', stat:'查看文件信息', read:'读取共享文件', screen:'请求读取屏幕', tap:'请求点击控件'
   };
   const extraLabels={
+    runtime_check:{node_version:'查询 Node.js 版本',python_version:'查询 Python 版本',git_version:'查询 Git 版本'},
     mcp_catalog:{catalog:'查看 MCP 工具'},mcp_call:{call:'调用 MCP 工具'},
     skill_list:{list:'查看技能'},skill_read:{read:'读取技能'},
     workspace_read:{list:'浏览项目',read:'读取项目文件'},workspace_write:{create:'新建项目文件',propose_edit:'提议修改项目文件'}

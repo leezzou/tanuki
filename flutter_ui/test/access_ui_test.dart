@@ -1,4 +1,5 @@
 import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -119,6 +120,7 @@ void main() {
           'title': name,
           'browser': 'off',
           'files': 'off',
+          'runtime': 'off',
           'phone': 'off',
           'revision': 3,
           'projectRevision': 4,
@@ -130,6 +132,15 @@ void main() {
         if (method == 'hubExtDecision' && delayed != null)
           return delayed.future;
         if (method == 'hubExtDevices') return {'items': items};
+        if (method == 'hubExtAccess') {
+          final row = items.singleWhere(
+            (item) => item['program'] == args['program'],
+          );
+          expect(args['revision'], row['revision']);
+          row[args['kind'] as String] = args['mode'];
+          row['revision'] = (row['revision'] as int) + 1;
+          return {'items': items};
+        }
         if (method == 'hubExtLocalProjects') {
           final item = items.singleWhere(
             (it) => it['program'] == args['program'],
@@ -178,6 +189,33 @@ void main() {
     await t.tap(f);
     await t.pumpAndSettle();
   }
+
+  testWidgets('本机版本查询默认关闭，按助手单独确认，可立即撤销', (t) async {
+    await open(t, tools: true);
+    await tap(t, '版本查询');
+    expect(find.text('允许 Codex 查询开发工具版本？'), findsOneWidget);
+    expect(find.textContaining('每次都要你确认'), findsOneWidget);
+    await tap(t, '取消');
+    expect(sent('hubExtAccess'), isEmpty);
+    await tap(t, '版本查询');
+    await tap(t, '允许');
+    expect(sent('hubExtAccess').single, {
+      'id': 'one',
+      'program': 'CODEX',
+      'revision': 3,
+      'kind': 'runtime',
+      'mode': 'confirm',
+    });
+    await tap(t, '版本查询');
+    expect(sent('hubExtAccess').last, {
+      'id': 'one',
+      'program': 'CODEX',
+      'revision': 4,
+      'kind': 'runtime',
+      'mode': 'off',
+    });
+    expect(t.takeException(), isNull);
+  });
 
   testWidgets('窄屏直接找到项目，切换授权对象后须明确确认，撤销只影响指定助手', (t) async {
     await open(t, tools: true);

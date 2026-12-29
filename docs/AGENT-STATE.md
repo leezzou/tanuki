@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.72 首次登录与快速选模型](handoffs/20261229-2151-first-launch.md)。起点为合并 0.1.71 的 4f9887670ff071dbc3150205378d51654b76b3a9。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 79。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
+当前交接为 [0.1.73 更新续传与命令回执](handoffs/20261229-2151-updates.md)。起点为合并 0.1.72 的 6cee7adbe47955ac4b038f4998e67b40633d715e。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 80。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-29 | [更新续传与命令回执](handoffs/20261229-2151-updates.md) | 更新页显示下载速度和剩余大小。手机 Codex 分开显示命令结果，可按助手开启版本查询并逐项确认。 |
 | 2026-12-29 | [首次登录与快速选模型](handoffs/20261229-2151-first-launch.md) | 欢迎页可先登录账号或添加密钥。渠道旁直接查看模型、用量和分配，保留每个助手的授权边界。 |
 | 2026-12-29 | [扫码连接电脑与电脑端更新](handoffs/20261229-2131-desktop-update.md) | 手机先扫码，电脑可选项目文件夹、核对助手和网络后出码。电脑可按需检查、下载和核验更新，不自动替换。 |
 | 2026-12-29 | [协作历史与原会话定位](handoffs/20261229-2129-team-history.md) | 本机加密记录协作索引。按原回合核对本机和电脑成员，重开不重发。超长回复和协作摘要标明截断。 |
 | 2026-12-29 | [Codex 首段与长回复](handoffs/20261229-2102-long-replies.md) | 本机 Codex 首个可核实的模型请求提前显示正文。长回复仅更新活动段落，工具、推理与官方完成回执分开验证。 |
-| 2026-12-29 | [换网找回电脑与连接耗时](handoffs/20261229-2043-nearby-host.md) | 已配对电脑离线后可由手机发起同网查找。Mac 二维码、两轮 Codex、断线补读、重启及撤销已验。跨机 Wi-Fi 发现待真机。 |
 
 ## 全局未验证与暂停项
 

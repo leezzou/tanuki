@@ -7,12 +7,14 @@ import com.tanuki.BuildConfig
 import com.tanuki.runtime.Paths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -46,6 +48,11 @@ internal object UpdateCheckHttp {
             val connection = url.openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = false
+                // 应用清单的新鲜度由仓库的两分钟快照控制，主动刷新不能再命中本机 HTTP 缓存。
+                if (deadline != null) {
+                    connection.useCaches = false
+                    connection.setRequestProperty("Cache-Control", "no-cache")
+                }
                 connection.connectTimeout = if (deadline == null) BackgroundUpdateChecks.CONNECT_TIMEOUT_MS else remaining(deadline)
                 connection.readTimeout = if (deadline == null) BackgroundUpdateChecks.READ_TIMEOUT_MS else remaining(deadline)
                 connection.setRequestProperty("Accept", if (deadline == null) "application/json" else "application/atom+xml, application/json")
@@ -104,16 +111,22 @@ class ApkUpdateCheckRepository(private val context: Context, private val paths: 
     }
 
     fun startCheck(force: Boolean = false) {
-        scope.launch { checkNow(force) }
+        // 还原完成后，同一次点击先发布检查状态。请求和磁盘操作仍由独立的 I/O 作用域完成。
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { checkNow(force) }
     }
 
     suspend fun checkNow(force: Boolean = false): ApkUpdateCheckState {
         restored.await()
-        return refresh.run {
+        val snapshot = mutable.value
+        // 缓存命中不创建共享任务，以免吞掉同时到达的手动刷新。
+        if (!snapshot.checking && !ApkReleaseLookup.due(snapshot, System.currentTimeMillis(), force)) return snapshot
+        return refresh.run(onStart = {
+            mutable.update { it.copy(status = UpdateCheckStatus.CHECKING) }
+        }) {
             gate.withLock {
                 val previous = mutable.value
-                if (!ApkReleaseLookup.due(previous,System.currentTimeMillis(),force)) return@withLock previous
-                mutable.value = previous.copy(status = UpdateCheckStatus.CHECKING)
+                // 通知去重写入可能刚好完成。保留它的版本记录，同时维持本次检查提示。
+                if (!previous.checking) mutable.value = previous.copy(status = UpdateCheckStatus.CHECKING)
                 val result = try {
                     val identity = installedIdentity(context)
                     val deadline = System.nanoTime() + 9_000_000_000L
@@ -133,7 +146,7 @@ class ApkUpdateCheckRepository(private val context: Context, private val paths: 
                     }
                     ApkReleaseLookup.success(identity,candidate,System.currentTimeMillis(),previous)
                 } catch (cancelled: CancellationException) {
-                    mutable.value = previous
+                    mutable.value = previous.copy(status = snapshot.status)
                     throw cancelled
                 } catch (_: NoAppRelease) {
                     ApkUpdateCheckState(
@@ -142,14 +155,8 @@ class ApkUpdateCheckRepository(private val context: Context, private val paths: 
                         lastCheckedAt = System.currentTimeMillis()
                     )
                 } catch (error: Exception) {
-                    val message = when (error) {
-                        is java.net.SocketTimeoutException -> "连接超时，请重试"
-                        is java.io.IOException -> "暂时无法连接更新服务"
-                        is UpdateHttpError -> "更新服务暂不可用"
-                        else -> "未能验证发布信息"
-                    }
                     BackgroundUpdateChecks.apkFailure(previous, BuildConfig.VERSION_NAME,
-                        BuildConfig.VERSION_CODE.toLong(), System.currentTimeMillis(), message)
+                        BuildConfig.VERSION_CODE.toLong(), System.currentTimeMillis(), ApkReleaseLookup.failureMessage(error))
                 }
                 mutable.value = result
                 persist(result)

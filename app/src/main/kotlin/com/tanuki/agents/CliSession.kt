@@ -26,7 +26,35 @@ internal class CliSession(
     companion object {
         fun interruptedPage(program: AgentProgram) =
             "浏览器已接收打开指令，${program.title} 回复未完成。可继续读取当前页，无需重复打开。"
+        const val CODEX_COMMAND = "Codex 命令"
         const val AGY_VERSION = "请在豆芽中安装或更新官方 Antigravity CLI 至 1.6.4 或更高版本，再重新检测"
+    }
+
+    // 命令只接受单轮、有限编号和固定终态。卡片标识由宿主生成，不能覆盖已有 MCP 工具。
+    private class CommandEvents {
+        private val calls = mutableMapOf<Int,String?>()
+        fun clear() = calls.clear()
+
+        fun read(frame: JSONObject, stopping: Boolean): Map<String, Any?>? {
+            if (frame.length() != 3) return null
+            val slot = frame.opt("slot") as? Int ?: return null
+            if (slot !in 0..255) return null
+            val status = when (frame.opt("status")) {
+                "running" -> "RUNNING"
+                "completed" -> "SUCCESS"
+                "nonzero" -> "NONZERO"
+                "failed" -> "FAILED"
+                "declined" -> "DENIED"
+                "unconfirmed" -> "UNCONFIRMED"
+                "interrupted" -> "CANCELLED"
+                else -> return null
+            }
+            if (stopping && status != "CANCELLED") return null
+            if (slot in calls && (calls[slot] == null || status == "RUNNING")) return null
+            val id = calls[slot] ?: "command-" + java.util.UUID.randomUUID()
+            calls[slot] = if (status == "RUNNING") id else null
+            return mapOf("type" to "tool", "callId" to id, "name" to CODEX_COMMAND, "status" to status)
+        }
     }
 
     // 状态来自当前已授权的本机请求，渠道身份和网页操作结果始终取自宿主。
@@ -166,6 +194,8 @@ internal class CliSession(
         val timer = launch { delay(45_000); if (!ready) close() }
         var navigated = false
         try {
+            val commandEvents = if (!remote && program == AgentProgram.CODEX) CommandEvents() else null
+            if (commandEvents != null) config.put("codexCommandEvents", true)
             if (includeDirectory) config.put("hostDetails", true)
             write(config.put("type", "init"))
             val stream = pipe.input.buffered()
@@ -180,6 +210,11 @@ internal class CliSession(
                 val type = frame.getString("type")
                 // 本机网关完成请求校验之前，不得把 CLI 的本地输出视为已经发送的回合。
                 val beforeModel = (requiresModelStart || waitForModelStart) && !authorized
+                if (type == "codexCommand") {
+                    if (ready && waiting.get() && !beforeModel)
+                        commandEvents?.read(frame, stopping.get())?.let { emit(it) }
+                    continue
+                }
                 if (ready && beforeModel && (type == "text" || type == "tool" || type == "session")) continue
                 val kind = if (beforeModel && type == "done" && frame.optString("reason") != "cancelled") "error" else type
                 if (!ready) {
@@ -246,9 +281,15 @@ internal class CliSession(
                         require(id.matches(Regex("[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}")))
                         emit(mapOf("type" to kind, "id" to id))
                     }
-                    "tool" -> emit(mapOf("type" to kind, "callId" to frame.getString("callId").take(100),
-                        "name" to frame.optString("name").take(80), "status" to frame.optString("status").take(24)))
+                    "tool" -> {
+                        val name = frame.optString("name").take(80)
+                        val id = frame.getString("callId").take(100)
+                        if (name == CODEX_COMMAND || id.startsWith("command-")) continue
+                        emit(mapOf("type" to kind, "callId" to id,
+                            "name" to name, "status" to frame.optString("status").take(24)))
+                    }
                     "error", "done" -> {
+                        commandEvents?.clear()
                         val limited = !remote && kind == "error" && !authorized && program == AgentProgram.CLAUDE &&
                             frame.optString("reason") == "workspaceProc"
                         val oversized = kind == "error" && !remote && authorize != null && !authorized &&

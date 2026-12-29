@@ -417,3 +417,53 @@ test('只有本机显式注册的连接能看到或调用扩展和项目工具',
   assert.equal(failed.isError,true);
   assert.equal(JSON.parse(failed.content[0].text).error,'user_denied');
 });
+
+test('本机环境检查只暴露三条固定操作，普通工具、额外字段和任意命令都不触达宿主',async()=>{
+  const tool='runtime_check', visible=[tool], calls=[];
+  const list=await respond({jsonrpc:'2.0',method:'tools/list',id:4},{},visible);
+  assert.deepEqual(list.result.tools.map(t=>t.name),visible);
+  assert.deepEqual(list.result.tools[0].inputSchema.properties.action.enum,['node_version','python_version','git_version']);
+  const io={local:async(method,params)=>{
+    calls.push([method,params]);
+    return {ok:true,result:{program:'node',version:'v22.21.0'}};
+  }};
+  for (const [args,scopes] of [
+    [{action:'node_version'},undefined],[{action:'node_version'},['status']],
+    [{action:'node_version',args:[]},visible],[{action:'git_version',path:'project'},visible],
+    [{action:'python_version',command:'python3 -V'},visible],[{action:'node -v'},visible],
+    [{action:'constructor'},visible],[{},visible],
+  ]) assert.equal((await invoke(tool,args,io,scopes)).isError,true);
+  assert.deepEqual(calls,[]);
+  const result=await invoke(tool,{action:'node_version'},io,visible);
+  assert.equal(JSON.parse(result.content[0].text).version,'v22.21.0');
+  assert.deepEqual(calls,[['node_version',{}]]);
+});
+
+test('固定版本查询经当前会话逐次确认，工具卡区分同意、拒绝与失败',async()=>{
+  const host=deviceHost(), steps=[], calls=[], tool='runtime_check';
+  const session=host.create('CODEX',[tool],frame=>{
+    if(frame.type==='tool')steps.push([frame.name,frame.status]);
+    if(frame.type!=='device')return;
+    calls.push([frame.tool,frame.method,frame.params]);
+    const reply=frame.method==='node_version'?{ok:true,result:{program:'node',version:'v22.21.0'}}:
+      {ok:false,error:{code:frame.method==='python_version'?'user_denied':'runtime_check_failed'}};
+    host.deliver(session,{request:frame.request,last:true,chunk:Buffer.from(JSON.stringify(reply)).toString('base64')});
+  },()=>true);
+  assert.ok(session);
+  const server=http.createServer((req,res)=>host.handle(session,req,res));
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  try{
+    for(const [action,outcome] of [['node_version','v22.21.0'],['python_version','user_denied'],['git_version','runtime_check_failed']]){
+      const response=await fetch('http://127.0.0.1:'+server.address().port+'/tools',{method:'POST',
+        headers:{'content-type':'application/json',authorization:'Bearer '+session.secret},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:tool,arguments:{action}}})});
+      const value=JSON.parse((await response.json()).result.content[0].text);
+      assert.equal(value.version??value.error,outcome);
+      assert.deepEqual(calls.at(-1),[tool,action,{}]);
+    }
+    assert.deepEqual(steps,[['查询 Node.js 版本','running'],['查询 Node.js 版本','completed'],
+      ['查询 Python 版本','running'],['查询 Python 版本','denied'],
+      ['查询 Git 版本','running'],['查询 Git 版本','failed']]);
+  }finally{host.close(session);server.close();server.closeAllConnections();}
+});

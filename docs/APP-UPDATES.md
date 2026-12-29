@@ -1,5 +1,11 @@
 # 应用内更新
 
+## 从 0.1.72 更新至 0.1.73
+
+Android ARM64 开发签名预发布版，版本码 80。应用内检查更新、下载、继续下载和系统安装仍分开处理。断点不匹配会重新下载。手动刷新遇到网络异常时仍可查看本机已核实的候选版本。安装前请确认信任的来源。
+
+Android 14 ARM64 模拟器从 0.1.72 保留数据升级至候选包，又覆盖到本版最终签名包。核对安装身份、环境、渠道暂停及原有模型范围。已验证应用内下载公开历史样本、暂停、续传和校验，测试包未开启未知来源安装，系统确认页未验收。详情见[测试报告](TEST-REPORT.md)。
+
 ## 从 0.1.71 更新至 0.1.72
 
 Android ARM64 开发签名预发布版。保持应用包名、证书和数据目录。先从 0.1.71 覆盖到 0.1.72 候选，再同版本码覆盖到最终包，未卸载或清空数据。保留原有渠道、用量、手机 Codex 及暂停的电脑连接。测试期间只手动撤销了专为本轮建立的 Mac 配对。登录和添加密钥可以在准备环境前完成。已有会话的渠道不会因更改新对话默认值切换。
@@ -200,6 +206,14 @@ Android 14 ARM64 专用模拟器，使用 adb install -r，应用为 com.tanuki.
 前台的 [DSH 自动升级](UPDATE-RECOVERY.md) 独立于上述 WorkManager 提醒任务。本机已安装 DSH 时回到前台会检查官方 npm latest，自动升级只在本机服务停止且环境空闲时执行。APK 当前版本旁显示真实状态点和短文案，DSH 版本卡片保留“有更新：`<version>`”徽标；手动“检查更新”仍可用，官方版本检查完成时会同步独立后台快照；开始时间早于后台结果的旧结果不会覆盖较新快照。后台发现新版本且通知权限允许时，分别通过 `updates` 通知渠道提示一次；同一版本由持久化 `notifiedVersion` 去重，不重复骚扰，不自动下载/安装。Android 13+ 未授予 `POST_NOTIFICATIONS` 时静默跳过，手动检查入口会顺带申请权限。DSH 安装/切换/卸载后只按当前安装身份重算 `installedVersion/available`，保留已知 latest 与通知去重，不重新联网。检查失败只记录时间和简短原因，不弹错误、不影响应用使用；最小查询间隔 60 秒避免重复请求。
 
 实现：[`BackgroundUpdateChecks.kt`](../app/src/main/kotlin/com/tanuki/update/BackgroundUpdateChecks.kt)、[`BackgroundUpdateRepositories.kt`](../app/src/main/kotlin/com/tanuki/update/BackgroundUpdateRepositories.kt)、[`UpdateCheckWorkers.kt`](../app/src/main/kotlin/com/tanuki/update/UpdateCheckWorkers.kt)、[`UpdateNotifier.kt`](../app/src/main/kotlin/com/tanuki/update/UpdateNotifier.kt)。
+
+## 检查和继续下载
+
+应用打开后在后台检查。侧栏、菜单、原生设置的「引擎与更新」和「应用更新」共用验证过的新版提示。手动点击检查时显示进度，已知候选仍可见。短时请求共用进行中的检查，失败不会把可用版本清空。不会因助手尚未安装而隐藏更新。
+
+下载时展示已传和剩余的大小。速度按本次实际新增的字节计算，暂停或持续停顿后隐藏过期数值。没有足够数据时不显示预计时间。点暂停后，等磁盘写入结束再显示已保存的大小。应用重新打开时重新核对磁盘记录。
+
+继续下载需核对版本、来源、大小、SHA-256 和服务器的强 ETag。旧版仅绑定地址的未完成文件、服务器不支持续传或已更换附件时会重新获取。已经收齐但还未完成校验时可以继续校验。摘要、版本、证书或设备条件不合格时无法交给安装器。正常升级不清空账号、配对、工作区、环境和会话。
 
 ## 下载与安装
 

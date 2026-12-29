@@ -116,6 +116,54 @@ void main() {
     expect(find.text('查看权限'), findsNothing);
   });
 
+  testWidgets('Codex 命令单独显示终态，多步保留非零退出，不披露命令或误报沙箱', (tester) async {
+    Wire row(int seq, String status) => {
+      'seq': seq,
+      'steps': [
+        {
+          'name': 'Codex 命令',
+          'status': status,
+          'output': 'private-output bwrap:',
+          'command': 'private-command',
+          'args': 'private-path',
+          'error': 'private-error',
+        },
+      ],
+    };
+    final chat = await open(tester, {
+      'cli': true,
+      'history': [row(1, 'NONZERO')],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Codex 命令 · 非零退出'), findsOneWidget);
+    await tester.tap(find.text('Codex 命令 · 非零退出'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('无法区分'), findsOneWidget);
+    expect(find.textContaining('private-'), findsNothing);
+    expect(find.textContaining('bwrap'), findsNothing);
+    await tester.tap(find.text('Codex 命令 · 非零退出').first);
+    await tester.pumpAndSettle();
+    chat.apply({
+      'history': [row(1, 'NONZERO'), row(2, 'SUCCESS')],
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('非零退出'), findsOneWidget);
+    for (final (state, label) in [
+      ('SUCCESS', '已完成'),
+      ('DENIED', '已拒绝，未执行'),
+      ('CANCELLED', '已中断'),
+      ('UNCONFIRMED', '结果未确认'),
+      ('FAILED', '执行失败'),
+    ]) {
+      chat.apply({
+        'history': [row(1, state)],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Codex 命令 · $label'), findsOneWidget);
+    }
+    expect(calls, isEmpty);
+  });
+
   testWidgets('工具失败显示本机沙箱原因，保留原始错误与用户拒绝结果', (tester) async {
     await open(tester, {
       'history': [

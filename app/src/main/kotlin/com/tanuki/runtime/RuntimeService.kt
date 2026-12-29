@@ -80,7 +80,7 @@ class RuntimeService : Service() {
         val first = transfers.firstOrNull()
         val fraction = if (snapshot.operationActive) snapshot.measuredFraction()
             else if (apk.busy) {
-                if (apk.total > 0 && apk.phase == com.tanuki.update.AppUpdatePhase.DOWNLOADING) (apk.received.toDouble() / apk.total).toFloat().coerceIn(0f, 1f) else null
+                if (apk.total > 0 && apk.phase == com.tanuki.update.AppUpdatePhase.DOWNLOADING) apk.byteFraction else null
             }
             else first?.takeIf { it.total > 0 }?.let { (it.received.toDouble() / it.total).toFloat().coerceIn(0f, 1f) }
         val timing = if (snapshot.operationActive) snapshot.timing else if (apk.busy) OperationTiming(startedAtMillis = apk.startedAt) else first?.timing ?: OperationTiming()

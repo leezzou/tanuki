@@ -30,6 +30,43 @@ class AgentToolArchiveTest {
         return (row.getValue("steps") as List<*>).single() as Map<*, *>
     }
 
+    @Test fun 命令开始和结束更新同一行且归档不夹带命令和输出() {
+        val source = AgentThread(AgentProgram.CODEX).apply {
+            begin("合成输入")
+            for ((index,status) in listOf("NONZERO","SUCCESS","DENIED","UNCONFIRMED","FAILED","CANCELLED").withIndex()) {
+                tool("Codex 命令", "RUNNING", index.toString())
+                tool("Codex 命令", status, index.toString())
+            }
+            tool("Codex 命令", "RUNNING", "pending")
+            update(mapOf("type" to "done", "reason" to "cancelled"))
+        }
+        assertEquals(8, source.history.size)
+        val closed = listOf("NONZERO","SUCCESS","DENIED","UNCONFIRMED","FAILED","CANCELLED","CANCELLED")
+        val live = source.history.drop(1).map { (it["steps"] as List<*>).single() as Map<*,*> }
+        assertEquals(closed, live.map { it["status"] })
+        assertFalse(live.toString().contains(privateValue))
+        val reopened = restore(archive(source))
+        val saved = reopened.history.drop(1).map(::step)
+        assertEquals(closed, saved.map { it["status"] })
+        assertTrue(saved.all { it["name"] == "Codex 命令" })
+        assertEquals(1,AgentArchive.transcript(reopened.history, 30000).length())
+    }
+
+    @Test fun versionChecksOnlyPersistTheFixedActionLabel() {
+        val names = listOf("查询 Node.js 版本","查询 Python 版本","查询 Git 版本")
+        val source = AgentThread(AgentProgram.CODEX).apply {
+            begin("查看版本")
+            for ((index,label) in names.withIndex()) {
+                tool(label,"RUNNING",index.toString())
+                tool(label,"SUCCESS",index.toString())
+            }
+            update(mapOf("type" to "done"))
+        }
+        val rows = archive(source)
+        assertFalse(rows.toString().contains(privateValue))
+        assertEquals(names,restore(rows).history.drop(1).map { step(it)["name"] })
+    }
+
     @Test fun readingHistoryAndCreatingBranchesNeverSubmitsATask() {
         val original = AgentThread(AgentProgram.CLAUDE).apply {
             begin("问题")

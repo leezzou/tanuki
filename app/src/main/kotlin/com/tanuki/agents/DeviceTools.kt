@@ -15,6 +15,7 @@ import org.json.JSONObject
 /** 工具由本机宿主提供。远程会话、模型渠道与 CLI 自身均不持有手机浏览器的连接凭据。 */
 internal interface DeviceTools {
     fun names(): Set<String>
+    fun runtimeRevision(): Long? = null
     fun beginTurn(): Set<String> = names()
     suspend fun finishTurn() {}
     suspend fun invoke(name: String, method: String, params: JSONObject, active: () -> Boolean): JSONObject
@@ -28,6 +29,7 @@ internal object DeviceToolPolicy {
     val modes = mapOf(
         "browser" to listOf("control", "view", "off"),
         "files" to listOf("off", "view"),
+        "runtime" to listOf("off", "confirm"),
         "phone" to listOf("off", "confirm"),
     )
     private val view = setOf("tabs", "snapshot", "screenshot")
@@ -97,6 +99,11 @@ internal class DeviceToolRegistry(
     fun forAgent(program: AgentProgram, sameHost: () -> Boolean): DeviceTools? {
         if (program !in DeviceToolPolicy.supported) return null
         return object : DeviceTools {
+            // 审批由会话的本机扩展层负责。撤销再开启也不恢复此前的调用。
+            override fun runtimeRevision(): Long? = synchronized(prefs) {
+                if (policy(program,"runtime") == "confirm") revision(program) else null
+            }
+
             override fun names(): Set<String> {
                 if (!sameHost() || !runtime.state.value.remote.usingPhone) return emptySet()
                 return DeviceToolPolicy.offered(policy(program,"browser"), policy(program,"files"), policy(program,"phone"))

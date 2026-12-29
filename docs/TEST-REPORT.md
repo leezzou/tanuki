@@ -1,5 +1,37 @@
 # 测试现状
 
+## 2026-12-29 · 豆芽 0.1.73 · 更新续传与命令回执
+
+基线 6cee7adbe47955ac4b038f4998e67b40633d715e。对照 DeepChat 的 updateWatcher、updateSafety、update 和 SettingsUpdate，复用豆芽现有后台检查与签名链。没有增加自动安装或第三方镜像。
+
+### 下载和取消
+
+- 隔离的 Kotlin/Compose 定向编译在加入已有资源 JAR 后通过。JUnit 的 ApkTransfer、ApkReleaseLookup、ApplicationUpdatePresentation、AppUpdateDownload、AppUpdateFiles、AppUpdatePolicy、DownloadResume、DownloadRange、DownloaderRetry 九组共 45 项通过，耗时 0.483 秒。包括服务器不接受范围请求、弱标识、损坏记录、完整分片、阻塞读取中取消和断流后不显示过期速度。
+- macOS ARM64 上将候选下载器编译为 JVM 测试程序。通过 GitHub 正式附件链接取得 0.1.69。2055 ms 后写入 1,587,524 字节，取消后 4 ms 结束，磁盘实际保留同样字节。二次请求首次回调为原偏移，共 3235 次回调无倒退，续传用时 15,534 ms。54,291,519 字节完整哈希及逐字节对比通过。仅为当时公开网络和 Mac 文件系统结果，没有在 Mac 上安装 APK。
+
+
+### 官方 CLI 诊断与本机版本查询
+
+- 在 0.1.72 签名包复现官方 Codex 配合 DeepSeek Flash 能连续聊天，但内置 Shell 调用 `node -v` 和指定完整路径都未成功。随后单独使用官方 Codex 0.180.0、只读沙箱、隔离 HOME、合成 Responses 回环复现。Mac ARM64 三组配置均取得版本。Android 14 ARM64 基础环境通过 RuntimeBackend 直接运行 Node 和经普通 shell 查询成功，官方 CLI 的三组内置命令均未取得版本，工具回包涉及 bubblewrap，最终 CLI 自身仍可能以零退出。临时回归只记结果类型，未将原始回包带入产品。
+- 原始找不到文件的具体位置未确定。另查到 [Codex Linux 只读沙箱要求 seccomp](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/linux-sandbox/src/seccomp.rs#L19-L46)，本仓库 runtime/build-tawcroot.py 不假装支持该过滤器。没有因此调低官方沙箱或绕开审批。内置命令和豆芽固定检查单独验收。
+- 本机 Codex 事件按回合编号折叠到同一步，区分成功、非零、失败、拒绝、中断和未确认。Mac 隔离 HOME 运行官方 CLI 0.180.0、合成服务，观察到实际退出值 0 及 7，最终模型文本不变。亮色 390 宽和窄屏大字深色组件图查看了折叠及展开状态，不将离屏组件当作设备。
+- 新工具仅返回格式核实过的程序和版本号，默认关闭。旧版两项 Node 测试分别未找到工具和拒绝注册。合并后 node --test scripts/test-douya-mcp.mjs scripts/test-cli-setup.mjs 95 项通过。Flutter 五组 access_ui、native_chat、agent_tools、tool_diffs、session_details 共 61 项通过，6 个改动文件格式和 analyze 通过。首次组件测试漏计会话 id，改为精确核对当前 id 后通过。
+
+### 集成构建及模拟器
+
+- 更新模块独立的 Android 编译及 68 项 JVM 回归通过。合入本机工具、命令回执和 0.1.72 复审修订后重新执行 assembleModernDebug、assembleModernDebugAndroidTest 和 13 组 testModernDebugUnitTest，116 项通过、无跳过，3 分 22 秒，84 项构建任务执行 18、复用 66。前后数量不累加。
+- Android 14 ARM64 模拟器 Pixel_7_API_34_arm64，emulator-5582，独立调试安装，无 DSH。RuntimeChecksDeviceTest 验证默认关闭、按助手启用、越权参数拒绝、审批拒绝、三种固定程序实际执行、旧审批失效、撤销重开和切走主机。1 项通过，0.949 秒。使用临时权限表，不取个人账号。
+- ApkInstallAccessTest 首轮 5 项中 4 项通过，安装器布局用例要求模拟器已允许此测试包安装未知应用，条件不满足。未代改设备设置。集成后单选其余 4 项重跑均通过，0.803 秒。真实确认页和点击系统安装未验收。
+- PublicUpdateDeliveryTest 在模拟器上直接下载 GitHub 0.1.69 签名包。更新模块阶段暂停并保留 1,578,185 字节，停止耗时 5 ms，续传 16,920 ms。合并后再测，开始到暂停 2,521 ms，4 ms 停止，保留 1,579,648 字节，重新请求从相同偏移继续，续传 12,167 ms。最终 54,291,519 字节，摘要、包名、版本及签名通过。两次测试均清理临时文件，均未降级安装。
+
+### 签名覆盖与真实模型
+
+- assembleModernRelease 首轮成功，4 分 2 秒，62 项执行 27、复用 35。Android ARM64 开发签名预发布，com.tanuki.modern.workspacecheck，最低 Android 8，targetSdk 28，版本码 80。从 0.1.72 覆盖安装，UID、首次安装时间、包摘要和证书均核对，冷启动 1,672 ms。手动点检查更新，观察到「正在检查」和用时，随后回到「已是最新」。只验过没有更高版本的界面。
+- 设备设置页发现版本查询说明末字单独换一行。缩短为「Node.js、Python、Git，逐次确认」，两个相关组件文件共 20 项回归通过，单文件格式和静态检查通过。增量签名构建 47 秒，62 项执行 10、复用 52。同版本覆盖，身份不变，冷启动 1,995 ms。重新核对设置页文字及已选开关。仅为两次 adb 启动样本，不作为性能对比。
+- 0.1.72 暂停的测试渠道升级后仍暂停。只在用户允许的本机测试网关模型目录核实 Flash 后，手动启用，Codex 仍只能选已分配的 Flash。明确切换新对话，独立开启本机版本查询。最终签名包内从手机 Codex + DeepSeek Flash 实际发送消息，要求调用一次 runtime_check。收到「查询 Node.js 版本」，在手机核对固定参数后点「仅允许这一次」。命令返回后模型流式给出 v24.24.0，耗时 19.3 秒含审批。另一次指定使用官方内置 exec_command 同样查询版本，显示「Codex 命令 · 非零退出」和未能创建进程，5.8 秒。界面展开后能核对失败状态。两次均有模型回复，内置命令并未成功。
+- 已关闭该会话、暂停本轮渠道、恢复原合成默认模型和默认关闭的版本查询，清理临时连接。无个人账号、无 ChatGPT 登录、无 DSH。真实测试服务不等于个人 DeepSeek 订阅或账单。暂未验证真机、Root、所有 CLI、本机系统安装器的用户确认及恶劣网络。后续改进步骤展开时重复显示命令名称及关闭会话时的名称。
+- 最终开发签名包 54,352,683 字节，SHA-256 1fd8d4228c75d93579ab4ce4920a262ca8e2324d6920aacdc87e336292e7655b。原生运行文件、对应源码、各接入许可、受管脚本与 ARM64 打包检查通过。
+
 ## 2026-12-29 · 豆芽 0.1.72 · 首次登录与快速选模型
 
 基线 4f9887670ff071dbc3150205378d51654b76b3a9。用户可以从首次欢迎页直接登录或添加密钥，手机环境与助手安装仍为独立选项。每条渠道直接显示可用操作，按助手选择默认模型时核对选中的助手、渠道、模型和原授权版本。

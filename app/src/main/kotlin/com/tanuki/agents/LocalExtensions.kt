@@ -122,21 +122,25 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
     /** 不在主线程解密。扩展设置损坏不应阻碍对话或原生工具。 */
     suspend fun bind(program: AgentProgram, thread: String, device: DeviceTools?, sameHost: () -> Boolean): DeviceTools? {
         if (device == null || program !in DeviceToolPolicy.supported) return null
-        withContext(Dispatchers.IO) {
+        val target = withContext(Dispatchers.IO) {
             try { catalog.read() } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+            if (sameHost() && local()) RuntimeChecks.target(runtime) else null
         }
-        return Bound(program,thread,device,sameHost)
+        return Bound(program,thread,device,sameHost,target)
     }
 
     private inner class Bound(
-        val program: AgentProgram, val thread: String, val device: DeviceTools, val sameHost: () -> Boolean
+        val program: AgentProgram, val thread: String, val device: DeviceTools, val sameHost: () -> Boolean,
+        val target: com.tanuki.runtime.SelectedLaunch?
     ) : DeviceTools {
         private val connections = mutableMapOf<LocalEntry, Pair<McpLink, JSONObject>>()
         private var issued: LocalLibrary? = null
         private var issuedProject: SelectedProject? = null
         private var projectTurn: ProjectTurn? = null
+        @Volatile private var runtimeRevision: Long? = null
 
         override fun beginTurn(): Set<String> {
+            runtimeRevision = device.runtimeRevision()
             issued = catalog.current
             issuedProject = projects.current(program.name)
             projectTurn = projectTools.begin(thread,program.name,issuedProject)
@@ -149,6 +153,10 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         override fun names(): Set<String> = buildSet {
             if (!sameHost() || !local()) return@buildSet
             addAll(device.names())
+            val revision = runtimeRevision
+            if (target != null && revision != null && revision == device.runtimeRevision() &&
+                target.generation == runtime.backends.workspaceGeneration.value && !runtime.backends.stopped)
+                add(RuntimeChecks.NAME)
             val library = granted()
             if (library != null && library.visible(program,true).isNotEmpty()) {
                 add("skill_list")
@@ -165,6 +173,7 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
         }
 
         override suspend fun finishTurn() {
+            runtimeRevision = null
             issued = null
             issuedProject = null
             projectTools.finish(projectTurn)
@@ -181,6 +190,15 @@ internal class LocalExtensions(private val runtime: RuntimeManager, store: com.t
             fun valid() = active() && name in names()
             if (!valid()) return error()
             try {
+                if (name == RuntimeChecks.NAME) {
+                    val launch = target ?: return error()
+                    val revision = runtimeRevision ?: return error()
+                    fun current() = revision == runtimeRevision && valid()
+                    return RuntimeChecks.run(method,params,::current,{ check ->
+                        approvals.ask(thread,"查询 ${check.label} 版本",check.args.joinToString(" "),
+                            "只向本次对话返回版本号。",::current)
+                    }) { check -> RuntimeChecks.execute(runtime,launch,check,::current) }
+                }
                 if (name in setOf("workspace_read","workspace_write")) {
                     val project = selected() ?: return error()
                     return projectTools.invoke(name,method,params,project,::valid,projectTurn) { request ->

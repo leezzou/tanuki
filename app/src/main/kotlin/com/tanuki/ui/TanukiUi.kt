@@ -855,6 +855,7 @@ private fun SettingsPage(
                                 Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                             }
                             Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                            if (title == "引擎与更新") ApplicationUpdateMark(model.apkUpdateCheck)
                             TanukiIcon(TanukiGlyph.Chevron, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                         }
                     }
@@ -898,7 +899,10 @@ private fun SettingsPage(
     }
     if (section == "引擎与更新") {
         SettingsGroup("更新与组件") {
-            ActionRow("应用更新", model.apkUpdateCheck.candidate?.let { "发现新版本 ${it.versionName}" } ?: "当前版本 ${model.versionName}", onClick = { select("应用更新") })
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ApplicationUpdateMark(model.apkUpdateCheck)
+                ActionRow("应用更新", model.apkUpdateCheck.candidate?.let { "发现新版本 ${it.versionName}" } ?: "当前版本 ${model.versionName}", onClick = { select("应用更新") })
+            }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             ActionRow("组件维护与诊断", "管理运行环境和助手版本，检查运行状态", onClick = { select("组件维护与诊断") })
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

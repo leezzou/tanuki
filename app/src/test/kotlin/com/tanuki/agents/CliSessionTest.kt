@@ -42,6 +42,46 @@ class CliSessionTest {
         override fun close() { writer.close(); input.close() }
     }
 
+    @Test fun 本机命令事件不提交未授权的草稿且只接受本轮编号和已知状态() = runBlocking {
+        withTimeout(6000) {
+            val h = Harness(false, AgentProgram.CODEX) { JSONObject().put("provider","openai") }
+            val worker = launch(Dispatchers.IO) { h.cli.run(JSONObject().put("managed", true)) }
+            try {
+                assertTrue(h.client.receive().optBoolean("codexCommandEvents"))
+                h.send("""{"type":"ready"}""")
+                h.events.receive()
+                var prior = ""
+                repeat(2) {
+                    h.cli.prompt("合成输入")
+                    h.client.receive()
+                    h.send("""{"type":"codexCommand","slot":0,"status":"running"}""")
+                    h.send("""{"type":"channel","request":"00000000-0000-0000-0000-000000000000"}""")
+                    h.client.receive()
+                    h.send("""{"type":"modelStarted"}""")
+                    assertEquals("authorized",h.events.receive()["type"])
+                    h.send("""{"type":"codexCommand","slot":0,"status":"running","output":"private"}""")
+                    h.send("""{"type":"codexCommand","slot":"0","status":"running"}""")
+                    h.send("""{"type":"codexCommand","slot":90000,"status":"running"}""")
+                    h.send("""{"type":"codexCommand","slot":0,"status":"private"}""")
+                    h.send("""{"type":"codexCommand","slot":0,"status":"running"}""")
+                    val first = h.events.receive()
+                    val id = first.getValue("callId") as String
+                    assertNotEquals(prior,id)
+                    prior = id
+                    h.send("""{"type":"tool","callId":"$id","name":"读取页面","status":"completed"}""")
+                    h.send("""{"type":"tool","callId":"forged","name":"Codex 命令","status":"completed"}""")
+                    assertEquals(mapOf("type" to "tool", "callId" to id, "name" to "Codex 命令", "status" to "RUNNING"), first)
+                    h.send("""{"type":"codexCommand","slot":0,"status":"running"}""")
+                    h.send("""{"type":"codexCommand","slot":0,"status":"nonzero"}""")
+                    assertEquals(first + ("status" to "NONZERO"), h.events.receive())
+                    h.send("""{"type":"codexCommand","slot":0,"status":"completed"}""")
+                    h.send("""{"type":"done","historyKind":"tool"}""")
+                    assertEquals("done",h.events.receive()["type"])
+                }
+            } finally { worker.cancelAndJoin() }
+        }
+    }
+
     @Test fun 仅本机受管桥能证明本轮只有文字且不透传私有字段() = runBlocking {
         withTimeout(5_000) {
             for (managed in listOf(true, false)) {

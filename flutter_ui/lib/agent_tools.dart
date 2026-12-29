@@ -347,7 +347,14 @@ class _AgentToolsPageState extends State<_AgentToolsPage> {
   Future<void> _toggle(Wire row, String kind, String mode) async {
     if (busy || switched) return;
     if (mode != 'off') {
-      final files = kind == 'files';
+      final (action, explanation) = switch (kind) {
+        'files' => ('读取共享文件', '仅限豆芽已获准读取的手机共享存储。文件内容可能发给所选模型。'),
+        'runtime' => (
+          '查询开发工具版本',
+          '只可在手机的免 Root 环境查询 Node.js、Python 和 Git。每次都要你确认，版本号会发给所选模型。',
+        ),
+        _ => ('请求手机协助', '还需在手机控制中选择目标应用并限时授权。每次读屏和点击都由你确认。'),
+      };
       final allowed = await showDialog<bool>(
         context: context,
         builder: (context) => _guard(
@@ -357,12 +364,8 @@ class _AgentToolsPageState extends State<_AgentToolsPage> {
               horizontal: 16,
               vertical: 14,
             ),
-            title: Text('允许 ${row['title']} ${files ? '读取共享文件' : '请求手机协助'}？'),
-            content: Text(
-              files
-                  ? '仅限豆芽已获准读取的手机共享存储。文件内容可能发给所选模型。'
-                  : '还需在手机控制中选择目标应用并限时授权。每次读屏和点击都由你确认。',
-            ),
+            title: Text('允许 ${row['title']} $action？'),
+            content: Text(explanation),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context),
@@ -562,6 +565,15 @@ class _AgentToolsPageState extends State<_AgentToolsPage> {
                     '只读已授权的手机共享存储',
                     Icons.folder_open_rounded,
                   ),
+                  if (row.containsKey('runtime'))
+                    _toggleRow(
+                      row,
+                      'runtime',
+                      'confirm',
+                      '版本查询',
+                      'Node.js、Python、Git，逐次确认',
+                      Icons.terminal_rounded,
+                    ),
                   _toggleRow(
                     row,
                     'phone',

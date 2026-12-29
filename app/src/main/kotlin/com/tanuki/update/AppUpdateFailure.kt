@@ -1,6 +1,7 @@
 package com.tanuki.update
 
 import com.tanuki.runtime.AppFailure
+import com.tanuki.runtime.FailureActionKind
 import com.tanuki.runtime.FailureCatalog
 import com.tanuki.runtime.FailureDomain
 import com.tanuki.runtime.FailureInput
@@ -13,7 +14,7 @@ import com.tanuki.runtime.FailureInput
 object AppUpdateFailure {
     fun from(state: AppUpdateState): AppFailure? {
         if (state.phase != AppUpdatePhase.FAILED) return null
-        return FailureCatalog.describe(
+        val failure = FailureCatalog.describe(
             FailureInput(
                 message = state.message,
                 operation = "app-update",
@@ -24,5 +25,10 @@ object AppUpdateFailure {
                 occurredAtMillis = state.startedAt
             )
         )
+        val issue = ApkTransferIssue.entries.firstOrNull { it.text == state.message } ?: return failure
+        val action = failure.primaryAction
+        return failure.copy(reason = issue.text, primaryAction =
+            if (action.kind == FailureActionKind.RETRY && state.received in 1 until state.total)
+                action.copy(label = "继续下载") else action)
     }
 }

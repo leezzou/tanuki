@@ -1,5 +1,6 @@
 package com.tanuki.chat
 
+import com.tanuki.agents.CliSession
 import com.tanuki.runtime.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -115,6 +116,8 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
 
         // 仅保存宿主定义的固定中文动作。原始工具名、参数、输出和调用标识都不进入步骤摘要。
         private val safeActions = setOf(
+            CliSession.CODEX_COMMAND,
+            "查询 Node.js 版本", "查询 Python 版本", "查询 Git 版本",
             "浏览器权限", "查看标签页", "读取页面", "截取页面", "打开网页", "新建标签页",
             "切换标签", "关闭标签", "点击页面控件", "填写页面内容", "滚动页面", "后退",
             "前进", "刷新页面", "查找页面内容", "缩放页面", "浏览共享目录", "查看文件信息",
@@ -125,7 +128,8 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
         private fun action(value: Any?) = (value as? String)?.takeIf { it in safeActions } ?: "工具"
 
         // 旧进程无法续接半途的工具。未收到终态的步骤只能按中断展示。
-        private fun terminal(value: Any?) = when (value as? String) {
+        private fun terminal(value: Any?, name: Any?) = when (value as? String) {
+            "NONZERO", "UNCONFIRMED" -> if (name == CliSession.CODEX_COMMAND) value else "CANCELLED"
             "SUCCESS" -> "SUCCESS"
             "FAILED" -> "FAILED"
             "DENIED" -> "DENIED"
@@ -134,7 +138,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
 
         fun restoredStep(row: JSONObject) = mapOf(
             "name" to action(row.opt("step")),
-            "status" to terminal(row.opt("status")),
+            "status" to terminal(row.opt("status"), row.opt("step")),
         )
 
         fun restoreHistory(thread: AgentThread, obj: JSONObject) {
@@ -171,7 +175,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
                     val step = (item["steps"] as? List<*>)?.singleOrNull() as? Map<*, *> ?: continue
                     if (stepSlots == 0) continue
                     stepSlots--
-                    result += JSONObject().put("step", action(step["name"])).put("status", terminal(step["status"]))
+                    result += JSONObject().put("step", action(step["name"])).put("status", terminal(step["status"], step["name"]))
                     continue
                 }
                 val text = item["text"] as? String ?: continue

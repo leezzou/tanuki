@@ -1,6 +1,7 @@
 package com.tanuki.update
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import org.json.JSONObject
@@ -13,9 +14,15 @@ internal class NoAppRelease : Exception("当前渠道暂未发布兼容版本")
 internal class ApkRefresh(private val scope: CoroutineScope) {
     private var current: Deferred<ApkUpdateCheckState>? = null
 
-    suspend fun run(block: suspend () -> ApkUpdateCheckState): ApkUpdateCheckState {
+    suspend fun run(
+        onStart: () -> Unit = {}, block: suspend () -> ApkUpdateCheckState
+    ): ApkUpdateCheckState {
         val task = synchronized(this) {
-            current?.takeUnless { it.isCompleted } ?: scope.async { block() }.also { current = it }
+            current?.takeUnless { it.isCompleted } ?: scope.async(start = CoroutineStart.LAZY) { block() }.also {
+                current = it
+                onStart()
+                it.start()
+            }
         }
         return task.await()
     }
@@ -24,6 +31,34 @@ internal class ApkRefresh(private val scope: CoroutineScope) {
 /** 只处理发布元数据，不创建运行服务，不下载 APK。 */
 internal object ApkReleaseLookup {
     private const val ROOT = "https://github.com/${AppUpdatePolicy.REPOSITORY}/releases"
+
+    private enum class ErrorHint(val text: String) {
+        TIMEOUT("更新服务响应超时，请重试"),
+        DNS("无法解析更新服务地址，请检查网络"),
+        TLS("无法建立安全连接，请检查系统时间和网络"),
+        CONNECTION("无法连接更新服务，请检查网络后重试"),
+        LIMITED("检查过于频繁，请稍后重试"),
+        REJECTED("更新服务拒绝了请求，请稍后重试或更换网络"),
+        SERVER("更新服务暂不可用，请稍后重试"),
+        INVALID("无法验证发布信息，请稍后重新检查")
+    }
+
+    /** 只持久化固定分类。旧快照和原始异常可能包含重定向地址或网络配置。 */
+    fun failureMessage(error: Exception): String = when (error) {
+        is java.net.SocketTimeoutException -> ErrorHint.TIMEOUT
+        is java.net.UnknownHostException -> ErrorHint.DNS
+        is javax.net.ssl.SSLException -> ErrorHint.TLS
+        is java.io.IOException -> ErrorHint.CONNECTION
+        is UpdateHttpError -> when (error.status) {
+            429 -> ErrorHint.LIMITED
+            403 -> ErrorHint.REJECTED
+            else -> ErrorHint.SERVER
+        }
+        else -> ErrorHint.INVALID
+    }.text
+
+    fun displayError(message: String) = ErrorHint.entries.firstOrNull { it.text == message }?.text
+        ?: "检查更新未完成，请重试"
 
     fun due(previous: ApkUpdateCheckState, now: Long, force: Boolean): Boolean {
         val interval = if (previous.status == UpdateCheckStatus.SUCCEEDED) 120_000L else 60_000L
