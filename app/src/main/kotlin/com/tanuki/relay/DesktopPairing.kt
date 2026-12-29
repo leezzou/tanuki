@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.tanuki.relay
 
+import android.os.Build
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -18,6 +19,7 @@ import com.tanuki.host.net.DesktopNetwork
 import com.tanuki.host.net.endpoint
 import com.tanuki.host.net.DesktopFiles
 import com.tanuki.host.net.DesktopFileSelection
+import com.tanuki.host.net.HostFailure
 import com.tanuki.host.net.HostInvitation
 import com.tanuki.host.net.PairedDesktop
 import com.tanuki.ui.TanukiDetails
@@ -36,6 +38,15 @@ private fun status(text: String) = when (text) {
     "connecting" -> "正在连接"
     "blocked" -> "需检查授权"
     else -> "离线"
+}
+
+private fun PairedDesktop.connectionLabel() = buildString {
+    append(platform(platform)).append(" · ").append(status(phase))
+    if (attention > 0) append(" · $attention 待确认")
+    else if (running > 0) append(" · $running 运行中")
+    if (phase == "online" && connectMs != null && connectMs >= 0L) {
+        append(" · 上次核验 ").append(if (connectMs == 0L) "<1" else connectMs.toString()).append(" ms")
+    }
 }
 
 private fun DesktopNetwork.openDesktop(anchor: String, create: Boolean) {
@@ -134,7 +145,7 @@ internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: 
     val state by network.links.collectAsState()
     var pending by remember(network) { mutableStateOf<PairedDesktop?>(null) }
     var moving by remember(network) { mutableStateOf<PairedDesktop?>(null) }
-    moving?.let { target -> AddressSheet(network,target) { moving = null } }
+    moving?.let { target -> DesktopRecoverySheet(network, target, { moving = null }) }
     var project by remember(network) { mutableStateOf<DesktopFileSelection?>(null) }
     project?.let { selection -> DesktopFiles(selection) { project = null } }
     val available = enabled && !state.loading && !state.editing && pending == null && project == null && moving == null
@@ -146,8 +157,7 @@ internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(item.label, style = MaterialTheme.typography.titleMedium)
-                            Text(platform(item.platform) + " · " + status(item.phase) +
-                                if (item.attention > 0) " · ${item.attention} 待确认" else if (item.running > 0) " · ${item.running} 运行中" else "",
+                            Text(item.connectionLabel(),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         FilledTonalButton(enabled = available, onClick = {
@@ -158,6 +168,9 @@ internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: 
                     }
                     Text(item.workspace, style = MaterialTheme.typography.bodyMedium)
                     if (item.problem.isNotBlank()) Text(item.problem, color = MaterialTheme.colorScheme.error)
+                    if (item.phase in setOf("offline", "paused", "blocked")) {
+                        OutlinedButton(enabled = available, onClick = { moving = item }) { Text("电脑换了网络？") }
+                    }
                     TanukiDetails("连接与权限") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(item.endpoint, modifier = Modifier.weight(1f))
@@ -223,54 +236,127 @@ internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: 
     }
 }
 
+private enum class RecoveryMode { CHOOSE, SCAN, NEARBY, REVIEW, MANUAL }
+
 @Composable
-private fun AddressSheet(network: DesktopNetwork, previous: PairedDesktop, close: () -> Unit) {
+internal fun DesktopRecoverySheet(
+    network: DesktopNetwork,
+    previous: PairedDesktop,
+    close: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val state by network.links.collectAsState()
+    val stopLegacy = LocalStopLegacyDiscovery.current
+    LaunchedEffect(previous) { stopLegacy() }
+    var mode by remember(previous) { mutableStateOf(RecoveryMode.CHOOSE) }
     var address by remember(previous) { mutableStateOf("") }
     var waiting by remember(previous) { mutableStateOf(false) }
     var issue by remember(previous) { mutableStateOf("") }
-    val destination = remember(address) {
-        try { DesktopAddress.parse(address.trim()) } catch (_: com.tanuki.host.net.HostFailure) { null }
+    fun matches(item: PairedDesktop) = item.anchor == previous.anchor &&
+        item.endpoint == previous.endpoint && item.fingerprint == previous.fingerprint
+    val current = state.paired.any(::matches)
+    fun canChange() = !waiting && network.canEdit && network.links.value.paired.any(::matches)
+    fun review(candidate: DesktopAddress) {
+        address = candidate.text
+        issue = ""
+        mode = RecoveryMode.REVIEW
     }
-    SecureComputerSheet("更改地址", close = { if (!waiting) close() }) {
-        Text(previous.label,style = MaterialTheme.typography.titleLarge)
-        Text("原地址 ${previous.endpoint}")
-        Text("在电脑端按 n 查看地址。仍使用这台电脑的授权、工作区和会话。")
-        OutlinedTextField(
-            value = address, onValueChange = {
-                if (it.length <= 80) { address = it; issue = "" }
-            },
-            enabled = !waiting, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            label = { Text("新地址与端口") }, placeholder = { Text("192.168.1.23:48428") },
-            supportingText = { Text(when {
-                destination?.text == previous.endpoint -> "地址与已保存的相同"
-                destination == null && address.isNotBlank() -> "请填写 IP 和端口，例如 192.168.1.23:48428"
-                else -> "IPv6 地址需加方括号"
-            }) },
-        )
+    if (current && mode == RecoveryMode.SCAN) {
+        ComputerScanner(
+            start = ComputerEntry.SCAN, recovering = true,
+            onCancel = { mode = RecoveryMode.CHOOSE },
+            onAddress = { mode = RecoveryMode.MANUAL },
+        ) { code ->
+            pairRequire(mode == RecoveryMode.SCAN && canChange(), "连接已变化，请返回重试")
+            val invite = (code as? ComputerCode.Host)?.invitation
+                ?: throw PairProblem("请扫原电脑上豆芽电脑端的新二维码")
+            try {
+                review(network.recoveryAddress(previous, invite))
+            } catch (e: HostFailure) {
+                throw PairProblem(if (e.code == "identity") "不是这台电脑的二维码，已保留原连接" else "无法核验地址，请返回重试")
+            }
+        }
+        return
+    }
+    // 附近候选必须留在原查找窗口内确认，不能降级成失去有效期的普通地址。
+    if (mode == RecoveryMode.NEARBY && Build.VERSION.SDK_INT >= 34) {
+        DesktopNearbySheet(network, previous, close) { mode = RecoveryMode.CHOOSE }
+        return
+    }
+    val destination = remember(address) {
+        try { DesktopAddress.parse(address.trim()) } catch (_: HostFailure) { null }
+    }
+    SecureComputerSheet("找回这台电脑", close = { if (!waiting) close() }) {
+        Text(previous.label, style = MaterialTheme.typography.titleLarge)
+        Text("原地址 ${previous.endpoint}", style = MaterialTheme.typography.bodyMedium)
         if (waiting) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text("正在验证电脑身份与工作区")
-        } else {
-            Button(enabled = network.canEdit && destination != null && destination.text != previous.endpoint,
-                modifier = Modifier.fillMaxWidth(), onClick = {
-                    if (waiting || !network.canEdit || destination == null) return@Button
-                    focus.clearFocus()
-                    waiting = true
-                    issue = ""
-                    scope.launch {
-                        try {
-                            network.relocate(previous,destination).join()
-                            val saved = network.links.value
-                            if (saved.paired.any { it.anchor == previous.anchor && it.endpoint == destination.text }) close()
-                            else issue = saved.problem.ifBlank { "地址未更新，请重试" }
-                        } finally { waiting = false }
-                    }
-                }) { Text("核验并更新地址") }
+            return@SecureComputerSheet
         }
-        if (issue.isNotBlank()) Text(issue,color = MaterialTheme.colorScheme.error)
+        if (!current) {
+            Text("连接已变化，请返回重新选择电脑。", color = MaterialTheme.colorScheme.error)
+            return@SecureComputerSheet
+        }
+        if (mode == RecoveryMode.CHOOSE) {
+            Text("在原电脑打开豆芽电脑端，按 p 生成新码。更新地址会保留原授权和会话。")
+            Button(enabled = network.canEdit, modifier = Modifier.fillMaxWidth(),
+                onClick = { if (canChange()) mode = RecoveryMode.SCAN }) { Text("用电脑上的新二维码找回") }
+            if (Build.VERSION.SDK_INT >= 34 && network.canFindNearby(previous)) {
+                OutlinedButton(enabled = network.canEdit, modifier = Modifier.fillMaxWidth(),
+                    onClick = { if (canChange() && network.canFindNearby(previous)) mode = RecoveryMode.NEARBY }) { Text("同一 Wi-Fi 查找") }
+            } else if (Build.VERSION.SDK_INT < 34 && state.paired.any { matches(it) && it.phase == "offline" }) {
+                Text("当前系统无法持续核对附近地址，请扫码或手动输入。", style = MaterialTheme.typography.bodySmall)
+            }
+            TextButton(enabled = network.canEdit,
+                onClick = { if (canChange()) mode = RecoveryMode.MANUAL }) { Text("手动输入新地址") }
+            return@SecureComputerSheet
+        }
+        if (mode == RecoveryMode.MANUAL) {
+            Text("在电脑端按 n 查看地址。")
+            OutlinedTextField(
+                value = address, onValueChange = {
+                    if (it.length <= 80) { address = it; issue = "" }
+                },
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                label = { Text("新地址与端口") }, placeholder = { Text("192.168.1.23:48428") },
+                supportingText = { Text(when {
+                    destination == null && address.isNotBlank() -> "请填写 IP 和端口，例如 192.168.1.23:48428"
+                    else -> "IPv6 地址需加方括号"
+                }) },
+            )
+        } else {
+            Text("新地址 $address", style = MaterialTheme.typography.titleMedium)
+        }
+        if (destination?.text == previous.endpoint) {
+            Text("地址未变，请返回重连。")
+        } else {
+            Text("确认后会核对原电脑的身份、工作区和权限。核验失败将保留原地址。")
+            Button(enabled = network.canEdit && destination != null, modifier = Modifier.fillMaxWidth(), onClick = {
+                if (!canChange() || destination == null || destination.text == previous.endpoint) return@Button
+                focus.clearFocus()
+                waiting = true
+                issue = ""
+                val change = network.relocate(previous, destination)
+                scope.launch {
+                    try {
+                        change.join()
+                        val saved = network.links.value
+                        if (saved.paired.any { it.anchor == previous.anchor && it.endpoint == destination.text }) close()
+                        else issue = saved.problem.ifBlank { "地址未更新，请重试" }
+                    } finally { waiting = false }
+                }
+            }) { Text("核验并更新地址") }
+        }
+        if (issue.isNotBlank()) Text(issue, color = MaterialTheme.colorScheme.error)
+        TextButton(onClick = {
+            if (!waiting) {
+                address = ""
+                issue = ""
+                mode = RecoveryMode.CHOOSE
+            }
+        }) { Text("换种方式") }
     }
 }

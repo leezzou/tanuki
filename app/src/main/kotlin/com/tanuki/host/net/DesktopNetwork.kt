@@ -11,7 +11,7 @@ import kotlinx.coroutines.sync.withLock
 internal data class PairedDesktop(
     val anchor: String, val label: String, val platform: String, val phase: String, val problem: String,
     val workspace: String, val endpoint: String, val fingerprint: String, val agents: List<String>,
-    val running: Int, val attention: Int, val permissions: List<String>,
+    val running: Int, val attention: Int, val permissions: List<String>, val connectMs: Long? = null,
 ) {
     override fun toString() = "PairedDesktop($platform,$phase)"
 }
@@ -48,6 +48,9 @@ internal class DesktopNetwork(
     private var issue = ""
     private var storageFailure = false
     private var observing = true
+    // 附近发现只属于发起时的页面，切换后再返回同一台设备也不复用旧结果。
+    @Volatile var nearbyVisit = Any()
+        private set
     var onRemoved: (String) -> Unit = {}
     var teamBusy: (DesktopHost,DesktopSession) -> Boolean = { _,_ -> false }
 
@@ -55,6 +58,7 @@ internal class DesktopNetwork(
     fun observe(enabled: Boolean) {
         if (observing == enabled) return
         observing = enabled
+        if (!enabled) nearbyVisit = Any()
         for (host in all) {
             if (host.phase == "blocked") continue
             if (!enabled) host.pause()
@@ -78,7 +82,7 @@ internal class DesktopNetwork(
         val items = devices.values.map { host ->
             val d = host.device
             PairedDesktop(host.anchor, host.name, d.platform, host.phase, host.problem, d.cwd, d.endpoint, d.fingerprint,
-                d.agents, host.sessions.count { it.active }, host.sessions.count { it.approval != null }, d.permissions)
+                d.agents, host.sessions.count { it.active }, host.sessions.count { it.approval != null }, d.permissions, host.connectMs)
         }
         mutableLinks.value = DesktopLinks(!ready, editing, issue, items)
         changed()
@@ -105,12 +109,12 @@ internal class DesktopNetwork(
 
     suspend fun awaitReady() { restore.join() }
 
-    private fun edit(action: suspend () -> Unit): Job {
+    private fun edit(start: CoroutineStart = CoroutineStart.DEFAULT, action: suspend () -> Unit): Job {
         check(scope.isActive && !editing && ready && !storageFailure)
         editing = true
         issue = ""
         publish()
-        return scope.launch {
+        return scope.launch(start = start) {
             try {
                 lock.withLock { action() }
             } catch (e: CancellationException) {
@@ -153,12 +157,57 @@ internal class DesktopNetwork(
 
     fun byAnchor(anchor: String): DesktopHost = checkNotNull(devices.values.singleOrNull { it.anchor == anchor })
 
-    fun relocate(snapshot: PairedDesktop, address: DesktopAddress): Job = edit {
+    /** 只从本机当前电脑解析操作票据，界面不能传入新地址或新授权。 */
+    fun recoveryTarget(args: Map<*, *>): PairedDesktop {
+        val host = checkNotNull(current)
+        check(canEdit && args["op"] == "recover" && host.key.id == args["id"] && host.ticket == args["ticket"])
+        return links.value.paired.single { it.anchor == host.anchor }
+    }
+
+    private fun originalHost(snapshot: PairedDesktop): DesktopHost {
         val host = devices.values.singleOrNull { it.anchor == snapshot.anchor } ?: throw HostFailure("stale")
         val device = host.device
         hostCheck(device.endpoint == snapshot.endpoint && device.fingerprint == snapshot.fingerprint,"stale")
+        return host
+    }
+
+    /** 仅取同一已配对电脑的新路由。二维码中的邀请不会被兑换或保存。 */
+    fun recoveryAddress(snapshot: PairedDesktop, invitation: HostInvitation): DesktopAddress =
+        DesktopAddress.verified(originalHost(snapshot).device, invitation)
+
+    fun relocate(snapshot: PairedDesktop, address: DesktopAddress): Job = edit {
+        val host = originalHost(snapshot)
+        val device = host.device
         host.relocate(address,{ observing && !preferences.paused(device.deviceId) }) {
             vault.replaceAddress(device, address)
+        }
+    }
+
+    fun canFindNearby(snapshot: PairedDesktop): Boolean {
+        if (!canEdit || !observing || wire !is NearbyWire || vault !is NearbyVault) return false
+        val host = try { originalHost(snapshot) } catch (_: HostFailure) { return false }
+        return host.phase == "offline" && !preferences.paused(host.device.deviceId)
+    }
+
+    fun nearbyOwner(snapshot: PairedDesktop): () -> Boolean {
+        val host = originalHost(snapshot)
+        val screen = nearbyVisit
+        val outage = host.offlineVisit
+        return { nearbyVisit === screen && host.offlineVisit === outage }
+    }
+
+    fun recoverNearby(permit: NearbyPermit): Job {
+        val snapshot = permit.previous
+        check(canFindNearby(snapshot))
+        permit.claim()
+        // 弹层可能立即关闭。先进入带 finally 的作用域，取消才不会把编辑状态永久留在忙碌中。
+        return edit(CoroutineStart.UNDISPATCHED) {
+            val host = originalHost(snapshot)
+            val device = host.device
+            hostCheck(observing && !preferences.paused(device.deviceId), "stale")
+            host.relocate(permit.address, { observing && !preferences.paused(device.deviceId) }, permit) {
+                (vault as NearbyVault).replaceNearby(device, permit)
+            }
         }
     }
 
@@ -177,6 +226,7 @@ internal class DesktopNetwork(
     fun show(anchor: String, session: String? = null, create: Boolean = false) {
         val host = byAnchor(anchor)
         require(session == null || !create && host.sessions.any { it.id == session })
+        nearbyVisit = Any()
         if (current !== host) current?.leave()
         current = host
         host.focus(session, create)
@@ -185,6 +235,7 @@ internal class DesktopNetwork(
 
     fun leave() {
         val old = current ?: return
+        nearbyVisit = Any()
         current = null
         old.leave()
         publish()
@@ -205,7 +256,10 @@ internal class DesktopNetwork(
             host.pause()
         }
         vault.write(devices.values.filter { it !== host }.map { it.device })
-        if (host === current) current = null
+        if (host === current) {
+            nearbyVisit = Any()
+            current = null
+        }
         devices.remove(device.hostId)
         host.close()
         onRemoved(host.key.id)
@@ -222,6 +276,7 @@ internal class DesktopNetwork(
     }
 
     override fun close() {
+        nearbyVisit = Any()
         scope.cancel()
         current = null
         devices.values.forEach { it.close() }

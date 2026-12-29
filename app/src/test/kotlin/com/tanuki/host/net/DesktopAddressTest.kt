@@ -13,16 +13,29 @@ class DesktopAddressTest {
     private val original = sample.credential(agents = listOf("CODEX"))
     private val next = DesktopAddress.parse("192.0.2.8:4040")
 
-    private inner class Store : HostWire, HostVault, DesktopPreferences {
+    private inner class Store : HostWire, HostVault, DesktopPreferences, NearbyWire, NearbyVault {
         var devices = listOf(original)
         val addresses = mutableListOf<String>()
         val methods = mutableListOf<String>()
         var readInfo: suspend () -> JSONObject = { sample.paired() }
+        var initialInfo: () -> JSONObject = { sample.paired() }
         var beforeSave: suspend () -> Unit = {}
+        var beforeReply: suspend (String) -> Unit = {}
         var submit = CompletableDeferred<JSONObject>()
         var paused = true
         var writes = 0
         var pairings = 0
+        var nearbyChecks = 0
+        override suspend fun verifyNearby(device: HostCredential, permit: NearbyPermit): JSONObject {
+            permit.verify()
+            nearbyChecks++
+            assertEquals(permit.address.text, device.endpoint)
+            return request(device, HostCall("host.info"))
+        }
+        override suspend fun replaceNearby(expected: HostCredential, permit: NearbyPermit) {
+            permit.verify()
+            replaceAddress(expected, permit.address)
+        }
         override fun paused(id: String) = paused
         override fun pause(id: String, value: Boolean) { paused = value }
         override suspend fun read() = devices
@@ -42,8 +55,9 @@ class DesktopAddressTest {
             check(device.hostId == original.hostId && device.deviceId == original.deviceId)
             addresses += device.endpoint
             methods += call.method
+            beforeReply(call.method)
             return when (call.method) {
-                "host.info" -> if (device === original) sample.paired() else readInfo()
+                "host.info" -> if (device === original) initialInfo() else readInfo()
                 "host.agents" -> JSONObject().put("agents", JSONArray().put(JSONObject()
                     .put("id","CODEX").put("name","Codex").put("available",true).put("version","1.0.0")))
                 "sessions.list" -> if (call.params.has("cursor")) awaitCancellation() else
@@ -98,6 +112,8 @@ class DesktopAddressTest {
         assertEquals(1,writes)
         assertTrue(paused)
         assertEquals("paused",host.phase)
+        assertNull(net.links.value.paired.single().connectMs)
+        assertNull(host.panel()["connectMs"])
         assertSame(host,net.byAnchor(old.anchor))
         assertNotEquals(oldTicket,host.ticket)
         // 凭据库从刚解密的原记录生成新地址，重载后的凭据是等价的独立对象。
@@ -178,6 +194,8 @@ class DesktopAddressTest {
         moving.join()
         while (!host.connected()) yield()
         assertSame(host,net.current)
+        assertNotNull(host.connectMs)
+        assertEquals(host.connectMs,net.links.value.paired.single().connectMs)
         assertEquals(sample.SESSION,host.current?.id)
         assertEquals("原草稿",host.panel()["draft"])
         assertTrue(host.connectionEpoch > epoch)
@@ -186,5 +204,184 @@ class DesktopAddressTest {
         assertEquals(next.text,addresses.last())
         assertEquals(next.text,host.device.endpoint)
         assertEquals(1,writes)
+    }
+
+    @Test fun recoveryUsesOnlyTheBoundComputerAndDoesNothingUntilConfirmed() = exercise { net, old ->
+        val host = net.all.single()
+        net.show(old.anchor)
+        val action = host.panel() + ("op" to "recover")
+        assertEquals(old, net.recoveryTarget(action))
+        for (wrong in listOf("id" to "wrong", "ticket" to "old")) {
+            assertThrows(IllegalStateException::class.java) { net.recoveryTarget(action + wrong) }
+        }
+        val scanned = HostInvitation.parse(sample.link("192.0.2.8", 4040))
+        val address = net.recoveryAddress(old, scanned)
+        assertEquals(next.text, address.text)
+        for (other in listOf(sample.link().replace(sample.HOST, sample.DEVICE), sample.link(fingerprint = sample.invite))) {
+            val error = assertThrows(HostFailure::class.java) {
+                net.recoveryAddress(old, HostInvitation.parse(other))
+            }
+            assertEquals("identity", error.code)
+        }
+        assertTrue(methods.isEmpty())
+        assertEquals(0, writes)
+        assertTrue(paused)
+        net.relocate(old, address).join()
+        assertEquals(1, writes)
+        assertTrue(paused)
+        assertEquals(listOf("host.info"), methods)
+        assertThrows(IllegalStateException::class.java) { net.recoveryTarget(action) }
+        assertThrows(HostFailure::class.java) { net.recoveryAddress(old, scanned) }
+        net.leave()
+        assertThrows(IllegalStateException::class.java) { net.recoveryTarget(action) }
+    }
+
+    @Test fun verificationTimeTracksOnlyTheLatestValidConnection() = runBlocking {
+        withTimeout(4_000L) {
+            val store = Store()
+            var clock = 100L
+            val host = DesktopHost(this, original, store, { true }, {}, store, { clock })
+            fun expectSample(ms: Long?) {
+                assertEquals(ms, host.connectMs)
+                assertEquals(ms, host.header()["connectMs"])
+                assertEquals(ms, host.panel()["connectMs"])
+            }
+            try {
+                var duration = 27L
+                val agents = CompletableDeferred<Unit>()
+                store.beforeReply = { method ->
+                    when (method) {
+                        "host.info" -> clock += duration
+                        "host.agents" -> { agents.await(); clock += 2_500 }
+                        "sessions.list" -> clock += 15_000
+                    }
+                }
+                host.resume()
+                while ("host.agents" !in store.methods) yield()
+                expectSample(null)
+                agents.complete(Unit)
+                while (!host.connected()) yield()
+                expectSample(27L)
+                duration = 8L
+                host.act(host.panel() + ("op" to "refresh"))
+                expectSample(null)
+                while (!host.connected()) yield()
+                expectSample(8L)
+                host.pause()
+                expectSample(null)
+                val disconnect = CompletableDeferred<Unit>()
+                var listed = false
+                store.beforeReply = { method ->
+                    if (method == "sessions.list") {
+                        if (listed) {
+                            disconnect.await()
+                            throw HostFailure("offline")
+                        }
+                        listed = true
+                    }
+                }
+                host.resume()
+                while (!host.connected()) yield()
+                expectSample(0L)
+                disconnect.complete(Unit)
+                while (host.connected()) yield()
+                assertEquals("offline", host.phase)
+                expectSample(null)
+                host.pause()
+                store.beforeReply = { clock += 15L }
+                store.initialInfo = { sample.paired().put("workspaceId", "wrong-project") }
+                val previousCalls = store.methods.size
+                host.resume()
+                while (host.phase == "connecting") yield()
+                assertEquals("blocked", host.phase)
+                assertEquals(desktopProblem("stale"), host.problem)
+                assertEquals(listOf("host.info"), store.methods.drop(previousCalls))
+                expectSample(null)
+            } finally {
+                host.close()
+            }
+        }
+    }
+
+    private suspend fun Store.offline(net: DesktopNetwork, old: PairedDesktop): PairedDesktop {
+        assertFalse(net.canFindNearby(old))
+        initialInfo = { throw HostFailure("offline") }
+        net.resume(old.anchor)
+        while (net.all.single().phase == "connecting") yield()
+        val disconnected = net.links.value.paired.single()
+        assertTrue(net.canFindNearby(disconnected))
+        return disconnected
+    }
+
+    private fun approve(net: DesktopNetwork, item: PairedDesktop): NearbyPermit {
+        val local = checkNotNull(com.tanuki.lan.LanAddress.literal("192.168.8.2"))
+        val peer = checkNotNull(com.tanuki.lan.LanAddress.literal("192.168.8.9"))
+        val discovery = DesktopNearbySession(
+            item, checkNotNull(NearbySubnet.create(local, 24)), { 100L }, net.nearbyOwner(item),
+            { false }, { error("意外的套接字请求") },
+        )
+        val type = DesktopNearbySession.TYPE
+        assertTrue(discovery.found("Douya-052041", type))
+        assertTrue(discovery.update("Douya-052041", type, listOf(peer), 4040, mapOf("v" to byteArrayOf(49)), null))
+        val entry = discovery.state.value.candidates.single()
+        assertTrue(discovery.select(entry))
+        return checkNotNull(discovery.confirm(entry))
+    }
+
+    @Test fun explicitNearbyApprovalVerifiesOneAddressThenRestoresTheSamePairedHost() = exercise { net, old ->
+        val item = offline(net, old)
+        val host = net.all.single()
+        net.show(item.anchor)
+        val approval = approve(net, item)
+        assertEquals(0, nearbyChecks)
+        assertEquals(0, writes)
+        assertTrue(addresses.all { it == old.endpoint })
+        net.recoverNearby(approval).join()
+        while (!host.connected()) yield()
+        assertSame(host, net.current)
+        assertEquals(1, nearbyChecks)
+        assertEquals(1, writes)
+        assertEquals(approval.address.text, host.device.endpoint)
+        assertTrue(original.atAddress(approval.address).sameBinding(host.device))
+        assertFalse(net.canFindNearby(item))
+        assertEquals(1, methods.count { it == "host.agents" })
+        assertFalse(methods.any { it.startsWith("task.") })
+    }
+
+    @Test fun staleVisitMismatchedProjectAndLateConfirmationCannotCommit() = exercise { net, old ->
+        val item = offline(net, old)
+        net.show(item.anchor)
+        val stale = approve(net, item)
+        net.leave()
+        net.show(item.anchor)
+        assertThrows(HostFailure::class.java) { net.recoverNearby(stale) }
+        assertEquals(0, nearbyChecks)
+        val previousOutage = approve(net, item)
+        net.pause(item.anchor)
+        offline(net, item)
+        assertThrows(HostFailure::class.java) { net.recoverNearby(previousOutage) }
+        assertEquals(0, nearbyChecks)
+        readInfo = { sample.paired().put("cwd", "/another") }
+        net.recoverNearby(approve(net, item)).join()
+        assertEquals(desktopProblem("stale"), net.links.value.problem)
+        assertEquals(0, writes)
+        val delayed = CompletableDeferred<JSONObject>()
+        readInfo = { delayed.await() }
+        val changing = net.recoverNearby(approve(net, item))
+        while (nearbyChecks < 2) yield()
+        net.leave()
+        delayed.complete(sample.paired())
+        changing.join()
+        assertSame(original, devices.single())
+        assertEquals(0, writes)
+    }
+
+    @Test fun immediateCancellationOfNearbyVerificationReleasesTheEditingLock() = exercise { net, old ->
+        val item = offline(net, old)
+        readInfo = { awaitCancellation() }
+        net.recoverNearby(approve(net, item)).cancelAndJoin()
+        assertEquals(0, writes)
+        assertTrue(net.canEdit)
+        assertSame(original, devices.single())
     }
 }

@@ -20,11 +20,12 @@ const {discover,claudeConfigured,geminiConfigured} = require('./adapters.cjs');
 const {createMaintenance,maintainedAgents,managedStatus} = require('./maintenance.cjs');
 const maintenanceUI = require('./maintenance-ui.cjs');
 const terminalUI = require('./terminal-ui.cjs');
+const {lanInterface} = require('./lan-presence.cjs');
 
 const help = '豆芽电脑端\n\n直接运行 node host.cjs 选择项目、助手和连接方式。\n' +
   '核对范围后输入 p 启动并显示二维码，y 仅启动，回车退出。文件管理、安装申请和终端默认关闭。\n' +
   '输入 s 启动并记住本次设置。下次直接打开，核对后输入 y 启动。\n' +
-  '服务运行时，n 查看地址，p 配对新手机，f 忘记已保存的设置，q 停止。\n' +
+  '服务运行时，n 查看地址，p 配对新手机，l 让已配对手机找回电脑，f 忘记设置，q 停止。\n' +
   '本机单独安装或更新    node host.cjs --install CODEX    node host.cjs --update PI\n' +
   '服务专用副本仅支持 CODEX、CLAUDE 和 PI，须在电脑确认。\n' +
   '也可接入电脑已有的 QWEN 0.32.0 和 OPENCODE 2.6.7。仅限可信项目，详见 NATIVE-ASSISTANTS.md。\n' +
@@ -62,8 +63,7 @@ function suggestAddress(interfaces) {
   const address=candidates[0];
   if (isIP(address)!==4 || address.startsWith('100.') || /\.(0|255)$/.test(address)) return '';
   const matches=Object.entries(interfaces).filter(([,rows])=>rows?.some(row=>!row.internal && row.address===address));
-  const local=/^(?:en\d+|eth\d+|(?:en|wl)[posx][0-9a-f][a-z0-9]*|wlan\d+|(?:Wi-?Fi|Ethernet|以太网|无线局域网|WLAN)(?: \d+)?)$/i;
-  return matches.length===1 && local.test(matches[0][0]) ? address : '';
+  return matches.length===1 && lanInterface(matches[0][0]) ? address : '';
 }
 
 function parse(args) {
@@ -471,6 +471,7 @@ async function menu(session,ui) {
   function commands() {
     print('p 邀请    n 地址    d 设备');
     print('m 助手    t 终端    q 停止');
+    if (server.presence) print(server.presence.active ? 'l 关闭附近找回' : 'l 让已配对手机找回电脑');
     if (canManage) print('k 专用 API Key 和模型');
     const options=[];
     if (canSave) options.push('s 记住本次');
@@ -487,6 +488,7 @@ async function menu(session,ui) {
     const key=command(await ask('操作（? 帮助） '));
     if (key==='k' && canManage) { await keys.menu(config.agents,ui,true); commands(); continue; }
     if (key==='n') { showAddress(server,ui,true); continue; }
+    if (key==='l' && server.presence) { await server.presence.toggle(ui,confirmation); continue; }
     if (key==='p') { await requestInvite(server,ui); continue; }
     if (key==='s' && canSave) {
       summary(config,print);

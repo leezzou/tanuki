@@ -88,7 +88,8 @@ def audit(file, dest=None):
             records[path] = digest
         required = {START[system], node, npm + "LICENSE", npm + "bin/npm-cli.js", "runtime/LICENSE",
                     "scripts/douya-ssh.mjs", "LICENSE", "THIRD_PARTY_NOTICES", "host-service/host.cjs",
-                    "host-service/portable.cjs", "host-service/terminal-install.cjs", "host-service/terminal.cjs"}
+                    "host-service/portable.cjs", "host-service/lan-presence.cjs",
+                    "host-service/terminal-install.cjs", "host-service/terminal.cjs"}
         if system == "linux":
             required.update("runtime/include/node/" + f for f in
                             ("node_api.h","node_api_types.h","js_native_api.h","js_native_api_types.h","node_version.h"))

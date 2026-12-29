@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -108,7 +109,7 @@ import kotlinx.coroutines.withContext
 /**
  * 远程页：独立滚动容器，支持下拉刷新。
  *
- * 页面可见时启动系统 NsdManager 发现，之后每 5 秒重扫；离开页面立即停止并释放多播锁。
+ * 旧 SSH 和中继查找由用户单独开启，不能因豆芽电脑端获得附近设备权限而自动启动。
  * Android 13+ 仅当用户点击查找时才申请附近设备权限，手动或扫码连接无需此权限。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -124,16 +125,30 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
     val access = LanDiscoveryPermission.decide(Build.VERSION.SDK_INT, permissionGranted, askedBefore)
     var manualRefresh by remember { mutableStateOf(false) }
 
+    var browsing by remember(controller) { mutableStateOf(false) }
+    val stopLegacy = remember(controller) { {
+        browsing = false
+        controller.stop()
+    } }
+    fun browseLegacy() {
+        if (lifecycleOwner.lifecycle.currentState != Lifecycle.State.RESUMED) return
+        if (browsing) controller.refresh() else controller.start()
+        browsing = true
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         permissionGranted = granted
         askedBefore = true
         preferences.markPermissionAsked()
-        if (granted && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) controller.start()
+        if (granted) {
+            browsing = true
+            if (lifecycleOwner.lifecycle.currentState == Lifecycle.State.RESUMED) controller.start()
+        }
     }
 
     fun requestDiscovery() {
         when (access) {
-            DiscoveryAccess.ALLOWED -> controller.refresh()
+            DiscoveryAccess.ALLOWED -> browseLegacy()
             DiscoveryAccess.REQUEST -> permissionLauncher.launch(LanDiscoveryPermission.PERMISSION)
             DiscoveryAccess.DEGRADED -> {
                 val intent = android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -143,24 +158,21 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
         }
     }
 
-    // 生命周期驱动发现：只在页面可见时扫描，避免后台耗电和持续组播。
+    // 只恢复权限状态。首次返回权限框时也必须确认本页刚发起过独立请求。
     DisposableEffect(lifecycleOwner, controller) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     val granted = LanDiscoveryController.hasPermission(context)
                     permissionGranted = granted
-                    askedBefore = true && preferences.permissionAsked()
-                    if (granted) controller.start() else controller.stop()
+                    askedBefore = preferences.permissionAsked()
+                    if (granted && browsing) controller.start() else stopLegacy()
                 }
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> controller.stop()
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> stopLegacy()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && permissionGranted) {
-            controller.start()
-        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             controller.stop()
@@ -178,9 +190,9 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
     PullToRefreshBox(
         isRefreshing = manualRefresh,
         onRefresh = {
-            if (permissionGranted) {
+            if (permissionGranted && browsing) {
                 manualRefresh = true
-                controller.refresh()
+                browseLegacy()
             }
         },
         modifier = Modifier.fillMaxSize()
@@ -192,14 +204,16 @@ internal fun RemoteHostSettingsPage(model: TanukiUiModel, c: TanukiUiCallbacks, 
                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp + bottomInset),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            RemoteHostSettingsContent(
-                model = model,
-                c = c,
-                discovery = discovery,
-                access = access,
-                onRefresh = ::requestDiscovery,
-                onConnected = onConnected
-            )
+            CompositionLocalProvider(com.tanuki.relay.LocalStopLegacyDiscovery provides stopLegacy) {
+                RemoteHostSettingsContent(
+                    model = model,
+                    c = c,
+                    discovery = discovery,
+                    access = access,
+                    onRefresh = ::requestDiscovery,
+                    onConnected = onConnected
+                )
+            }
         }
     }
 }
@@ -578,10 +592,10 @@ private fun LanDiscoveryCard(
                     Text(LanDiscoveryCopy.SECTION_TITLE, style = MaterialTheme.typography.titleSmall)
                     Text(
                         when {
-                            access == DiscoveryAccess.REQUEST -> "查找同一 Wi-Fi 下的电脑"
+                            access == DiscoveryAccess.REQUEST -> "查找 SSH 和自建中继"
                             access == DiscoveryAccess.DEGRADED -> "需要附近设备权限"
                             state.scanning -> "正在查找同一 Wi-Fi 下的电脑…"
-                            state.hosts.isEmpty() -> "未发现电脑"
+                            state.hosts.isEmpty() -> "查找 SSH 和自建中继"
                             else -> "已发现 ${state.hosts.size} 台"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -592,7 +606,7 @@ private fun LanDiscoveryCard(
                     Text(when (access) {
                         DiscoveryAccess.REQUEST -> "查找电脑"
                         DiscoveryAccess.DEGRADED -> "去设置"
-                        DiscoveryAccess.ALLOWED -> "刷新"
+                        DiscoveryAccess.ALLOWED -> if (state.hosts.isEmpty() && !state.scanning) "查找电脑" else "刷新"
                     })
                 }
             }

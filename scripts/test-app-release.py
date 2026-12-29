@@ -115,7 +115,7 @@ class AppReleaseTests(unittest.TestCase):
             expected = {"Douya-Host/" + name for name in release.HOST_KIT.values()}
             self.assertEqual(expected, set(kit.namelist()))
             self.assertEqual(len(expected), len(release.HOST_KIT))
-            for name in ("startup-profile.cjs", "terminal.cjs", "terminal-runtime.cjs", "terminal-ui.cjs",
+            for name in ("startup-profile.cjs", "lan-presence.cjs", "terminal.cjs", "terminal-runtime.cjs", "terminal-ui.cjs",
                          "terminal-install.cjs", "TERMINAL.md", "native-assistants.cjs", "opencode-assistant.cjs", "gemini-assistant.cjs", "key-store.cjs", "key-menu.cjs",
                          "qwen-approval.json", "NATIVE-ASSISTANTS.md"):
                 self.assertIn("Douya-Host/host-service/" + name, kit.namelist())

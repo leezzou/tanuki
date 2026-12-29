@@ -10,6 +10,17 @@ class ComputerCodeTest {
     private val remote = "https://synthetic.invalid/pair#v1.$synthetic"
     private val desktop = "dshgo://pair?v=1&n=Lab&k=$synthetic&s=ICEiIyQlJicoKSorLC0uLw&a=192.168.1.9%3A8245"
 
+    @Test fun recoveryTakesOnlyTheOriginalHostProtocol() {
+        val fixture = com.tanuki.host.net.HostWireFixture
+        val link = fixture.link("192.0.2.8", 4040)
+        assertEquals(fixture.HOST, readRecoveryCode("  $link\n").invitation.hostId)
+        for (text in listOf(ssh, remote, desktop, "ssh://test@192.0.2.8:22", "192.0.2.8:4040", link.dropLast(4))) {
+            val error = assertThrows(PairProblem::class.java) { readRecoveryCode(text) }
+            assertFalse(error.message.orEmpty().contains(synthetic))
+            assertFalse(error.message.orEmpty().contains(fixture.pin))
+        }
+    }
+
     @Test fun threeFormatsNoNetworkOrPlaintextLogging() {
         assertEquals(ssh, (readComputerCode(ssh) as ComputerCode.Ssh).link)
         assertEquals("https://synthetic.invalid", (readComputerCode(remote) as ComputerCode.Remote).code.origin)

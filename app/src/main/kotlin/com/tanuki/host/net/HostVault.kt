@@ -51,7 +51,7 @@ private fun privateDirectory(context: Context): () -> File {
 internal class EncryptedHostVault(
     directory: () -> File,
     factory: (KeyValueStore) -> SecretVault,
-) : HostVault {
+) : HostVault, NearbyVault {
     constructor(context: Context) : this(
         privateDirectory(context), { AndroidKeystoreVault(it, "douya.host.devices.v1") }
     )
@@ -143,7 +143,15 @@ internal class EncryptedHostVault(
         commit { before -> before.withVerifiedAddress(expected, address) }
     }
 
-    private suspend fun commit(transform: (List<HostCredential>) -> List<HostCredential>) {
+    override suspend fun replaceNearby(expected: HostCredential, permit: NearbyPermit) {
+        permit.verify()
+        hostCheck(expected.endpoint == permit.previous.endpoint && expected.fingerprint == permit.previous.fingerprint, "stale")
+        commit(permit) { before -> before.withVerifiedAddress(expected, permit.address) }
+    }
+
+    private suspend fun commit(
+        nearby: NearbyPermit? = null, transform: (List<HostCredential>) -> List<HostCredential>,
+    ) {
         access { file, context ->
             // 先核对原档。密钥失效时绝不能误当首次使用，用空快照覆盖已有电脑。
             val before = load(file)
@@ -161,6 +169,8 @@ internal class EncryptedHostVault(
                     it.fd.sync()
                 }
                 context.ensureActive()
+                // 加密和同步文件可能跨过查找期限。原子替换前再次核对授权和当前网络。
+                nearby?.verify()
                 Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
                 observed = identities(devices)
             } finally {

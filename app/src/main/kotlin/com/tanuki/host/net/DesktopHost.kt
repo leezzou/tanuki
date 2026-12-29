@@ -17,6 +17,7 @@ internal class DesktopHost(
     private val isCurrent: (DesktopHost) -> Boolean,
     private val changed: () -> Unit,
     private val observer: DesktopObserver = DesktopObserver.None,
+    private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : Host, Closeable {
     @Volatile var device = device
         private set
@@ -71,8 +72,17 @@ internal class DesktopHost(
     val sessions get() = directory.values.toList()
     val current get() = directory[foreground]
     val anchor = randomId()
-    var phase = "paused"
+    // 原链路曾恢复或被用户暂停后，即使又离线，也不能复用此前选中的公告。
+    @Volatile var offlineVisit = Any()
         private set
+    var connectMs: Long? = null
+        private set
+    var phase = "paused"
+        private set(value) {
+            if (field == "offline" && value != "offline" && !relocating) offlineVisit = Any()
+            if (value != "online") connectMs = null
+            field = value
+        }
     var problem = ""
         private set
     var agents = emptyList<DesktopAgent>()
@@ -163,13 +173,24 @@ internal class DesktopHost(
     suspend fun relocate(
         address: DesktopAddress,
         reconnectAfter: () -> Boolean,
+        nearby: NearbyPermit? = null,
         persist: suspend () -> Unit,
     ) {
         val previous = device
         val candidate = previous.atAddress(address)
         hostCheck(!relocating && previous.endpoint != address.text,"stale")
         hostCheck(jobs.isEmpty() && !care.pendingAction,"busy")
-        val info = wire.request(candidate,HostCall("host.info"))
+        val info = if (nearby == null) wire.request(candidate, HostCall("host.info")) else {
+            val transport = wire as? NearbyWire ?: throw HostFailure("unsupported")
+            val epoch = generation
+            hostCheck(phase == "offline" && address === nearby.address, "stale")
+            nearby.verify()
+            val result = withTimeoutOrNull(4_000L) { transport.verifyNearby(candidate, nearby) }
+                ?: throw HostFailure("offline")
+            hostCheck(phase == "offline" && generation == epoch, "stale")
+            nearby.verify()
+            result
+        }
         candidate.checkInfo(info)
         coroutineContext.ensureActive()
         hostCheck(scope.isActive && !relocating && device === previous,"stale")
@@ -211,8 +232,11 @@ internal class DesktopHost(
             var wait = 1_500L
             while (isActive && generation == epoch) {
                 try {
+                    // 仅计量经证书和授权范围核验的这次请求，排除助手版本检查和会话长轮询。
+                    val started = monotonicMs()
                     val info = request(HostCall("host.info"))
                     device.checkInfo(info)
+                    val verifiedMs = (monotonicMs() - started).coerceAtLeast(0L)
                     val tools = device.inventory(request(HostCall("host.agents")),info.canInstall(device))
                     val first = fetch(null)
                     if (generation != epoch) break
@@ -227,6 +251,7 @@ internal class DesktopHost(
                     agents = tools
                     val connectedBefore = connected()
                     phase = "online"
+                    connectMs = verifiedMs
                     problem = ""
                     if (!connectedBefore) {
                         teamReadConnection = randomId()
@@ -697,7 +722,7 @@ internal class DesktopHost(
 
     fun header(): DesktopFrame = mapOf(
         "id" to key.id, "anchor" to anchor, "name" to name, "kind" to kind, "current" to selected(),
-        "online" to connected(), "phase" to phase, "platform" to device.platform,
+        "online" to connected(), "phase" to phase, "platform" to device.platform, "connectMs" to connectMs,
         "running" to sessions.count { it.active }, "attention" to sessions.count { it.approval != null },
         "unread" to sessions.count { observer.unread(this, it) },
         "agents" to if (connected()) groups() else emptyList<DesktopFrame>(),
@@ -712,7 +737,7 @@ internal class DesktopHost(
             "terminal" to (terminalPermit != null && connected()),
             "terminalCode" to if (connected()) device.deviceId.take(8) else "",
             "terminalTemporary" to (terminalPermit?.temporary == true && connected()),
-            "phase" to phase, "problem" to problem, "tools" to agents.map { it.frame() },
+            "phase" to phase, "problem" to problem, "connectMs" to connectMs, "tools" to agents.map { it.frame() },
             "care" to care.panel(), "memory" to memory, "uptime" to uptime, "permissions" to device.permissions,
             "busy" to (foreground in jobs), "error" to error?.let(::desktopProblem).orEmpty(),
             "uncertain" to (error == "unconfirmed"), "draft" to drafts[foreground].orEmpty(),

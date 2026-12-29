@@ -62,16 +62,22 @@ internal fun readPastedComputerCode(value: String): ComputerCode {
     return ComputerCode.DirectSsh(login + target.address)
 }
 
+/** 找回已配对电脑时，只接受豆芽电脑端生成的码，避免转入其他协议的登录或授权。 */
+internal fun readRecoveryCode(value: String): ComputerCode.Host {
+    pairRequire(value.length in 1..8192, "请使用电脑生成的配对码")
+    val raw = value.trim()
+    pairRequire(raw.startsWith("douya-host://"), "请扫原电脑上豆芽电脑端的新二维码")
+    return try {
+        ComputerCode.Host(com.tanuki.host.net.HostInvitation.parse(raw))
+    } catch (_: Exception) {
+        throw PairProblem("豆芽配对信息不完整，请在电脑端按 p 重新生成")
+    }
+}
+
 internal fun readComputerCode(value: String): ComputerCode {
     pairRequire(value.length in 1..8192, "请使用电脑生成的配对码")
     val raw = value.trim()
-    if (raw.startsWith("douya-host://")) {
-        return try {
-            ComputerCode.Host(com.tanuki.host.net.HostInvitation.parse(raw))
-        } catch (_: Exception) {
-            throw PairProblem("豆芽配对信息不完整，请在电脑端按 p 重新生成")
-        }
-    }
+    if (raw.startsWith("douya-host://")) return readRecoveryCode(raw)
     if (raw.startsWith("ssh://")) {
         // 先核对数值内网地址，再复用手输解析。扫码只预填登录表单，不接受凭据和信任指令。
         val lan = raw == value.trim(' ', '\r', '\n') && desktopAddress(raw.substringAfter('@', "")) != null
@@ -117,7 +123,8 @@ private enum class ScanStep { PREPARE, SCAN, HELP }
 
 @Composable
 internal fun ComputerScanner(
-    start: ComputerEntry, onCancel: () -> Unit, onAddress: () -> Unit, onCode: (ComputerCode) -> Unit
+    start: ComputerEntry, onCancel: () -> Unit, onAddress: () -> Unit,
+    recovering: Boolean = false, onCode: (ComputerCode) -> Unit,
 ) {
     var step by remember { mutableStateOf(if (start == ComputerEntry.GUIDE) ScanStep.PREPARE else ScanStep.SCAN) }
     var manual by remember { mutableStateOf(start == ComputerEntry.PASTE) }
@@ -180,7 +187,11 @@ internal fun ComputerScanner(
         if (!active() || typed != manual || (typed && !canType())) return
         pasted = ""
         try {
-            val code = if (typed) readPastedComputerCode(text) else readComputerCode(text)
+            val code = when {
+                recovering -> readRecoveryCode(text)
+                typed -> readPastedComputerCode(text)
+                else -> readComputerCode(text)
+            }
             try { currentCode(code) }
             catch (failure: Exception) {
                 if (code is ComputerCode.Desktop) code.link.close()
@@ -211,7 +222,12 @@ internal fun ComputerScanner(
             finally { reading = false }
         }
     }
-    SecureComputerSheet(if (manual) "粘贴连接信息" else "扫码连接电脑", close = {
+    val title = when {
+        manual -> if (recovering) "粘贴电脑端新链接" else "粘贴连接信息"
+        recovering -> "扫码找回电脑"
+        else -> "扫码连接电脑"
+    }
+    SecureComputerSheet(title, close = {
         if (active()) {
             pasted = ""
             closed = true
@@ -219,9 +235,10 @@ internal fun ComputerScanner(
         }
     }) {
         if (!manual && !reading) {
-            Text("只扫自己电脑上的码。没有二维码时，在豆芽电脑端按 p 生成。", style = MaterialTheme.typography.bodyMedium)
+            Text(if (recovering) "在原电脑的豆芽电脑端按 p，扫描新二维码。"
+                else "只扫自己电脑上的码。没有二维码时，在豆芽电脑端按 p 生成。", style = MaterialTheme.typography.bodyMedium)
             TanukiResponsiveActionRow {
-                TextButton(onClick = {
+                if (!recovering) TextButton(onClick = {
                     if (active() && !manual && !reading) step = ScanStep.HELP
                 }) { Text("二维码在哪？") }
                 TextButton(onClick = {
@@ -237,7 +254,7 @@ internal fun ComputerScanner(
                 if (!canType()) return@OutlinedTextField
                 if (it.length <= 8192) { pasted = it; error = null }
                 else { pasted = ""; error = "链接过长，请重新复制" }
-            }, modifier = Modifier.fillMaxWidth(), label = { Text("SSH 地址或电脑配对链接") },
+            }, modifier = Modifier.fillMaxWidth(), label = { Text(if (recovering) "原电脑的新配对链接" else "SSH 地址或电脑配对链接") },
                 supportingText = { Text("仅识别连接信息，不会执行命令或自动连接") },
                 singleLine = true, visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))

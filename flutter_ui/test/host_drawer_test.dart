@@ -153,6 +153,29 @@ void main() {
     calls.clear();
   }
 
+  testWidgets('设备时延仅属于在线电脑，离线和旧 SSH 不显示', (t) async {
+    final local = _device('pc', '书房', kind: 'desktop')
+      ..['phase'] = 'online'
+      ..['connectMs'] = 28;
+    final ssh = _device('ssh', '服务器')
+      ..['phase'] = 'online'
+      ..['connectMs'] = 19;
+    await open(t, [_phone(), local, ssh]);
+    await expand(t);
+    expect(find.textContaining('上次核验 28 ms'), findsOneWidget);
+    expect(find.textContaining('19 ms'), findsNothing);
+    chat.apply({
+      'hosts': [
+        _phone(),
+        {...local, 'online': false, 'phase': 'paused'},
+        ssh,
+      ],
+    });
+    await t.pumpAndSettle();
+    expect(find.textContaining('上次核验'), findsNothing);
+    expect(find.text('已断开'), findsOneWidget);
+  });
+
   testWidgets('只有手机直接连接电脑，桌面中继不显示多设备操作', (t) async {
     await open(t, [_phone()]);
     expect(find.byTooltip('展开设备'), findsNothing);

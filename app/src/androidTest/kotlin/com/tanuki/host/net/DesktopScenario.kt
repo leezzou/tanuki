@@ -111,6 +111,12 @@ internal suspend fun exerciseDesktops(
         }
         until("connect") { owner.all.size == 2 && owner.all.all { it.connected() } }
         val (a,b) = owner.all
+        for (host in listOf(a,b)) {
+            val latency = checkNotNull(host.connectMs)
+            check(latency >= 0 && host.panel()["connectMs"] == latency)
+            check(owner.links.value.paired.single { it.anchor == host.anchor }.connectMs == latency)
+        }
+        stage("timing-verified")
         check(a.name == "Lab A" && b.name == "Lab B" && a.key != b.key)
         check(a.device.cwd != b.device.cwd && a.device.hostId != b.device.hostId)
         check(a.device.deviceId != b.device.deviceId && a.anchor != b.anchor)
@@ -259,6 +265,8 @@ internal suspend fun exerciseDesktops(
         stage("drop-a")
         check(control("stop-a").getString("data") == "stopped")
         until("lost-a") { !a.connected() }
+        check(a.connectMs == null && b.connectMs != null)
+        check(owner.links.value.paired.single { it.anchor == a.anchor }.connectMs == null)
         check(b.connected() && b.selected())
         // 让协作将第二轮交给非前台电脑。断开的 A 不能收到消息，B 只接收一次。
         owner.leave()
@@ -311,6 +319,8 @@ internal suspend fun exerciseDesktops(
         val next = owner.all.single { it.name == "Lab B" }
         check(next.device.port == newPort && next.device.sameBinding(b.device))
         until("restore-b") { next.connected() && next.sessions.singleOrNull()?.id == two }
+        check(next.connectMs != null)
+        stage("timing-restored")
         owner.show(next.anchor,two)
         check(runCatching { owner.action(previous) }.isFailure)
         until("restore-history") { next.panel()["loaded"] == true }
