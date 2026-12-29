@@ -290,6 +290,55 @@ void main() {
     expect(selection['id'], 'oak');
     expect(t.takeException(), isNull);
   });
+  testWidgets('电脑任务的临时状态随本轮推进移除，权限记录留在原位', (t) async {
+    final events = <Wire>[];
+    void add(String type, String text, [String task = 'task-A']) {
+      final i = events.length + 1;
+      events.add({
+        'id': 'event-$i',
+        'seq': i,
+        'task': task,
+        'type': type,
+        'text': text,
+      });
+    }
+
+    Wire frame({String task = 'task-A', bool running = true}) => _panel(
+      task: task,
+      running: running,
+      events: List<Wire>.of(events),
+      seq: events.length,
+    );
+    add('user', '试一下');
+    add('progress', '正在处理');
+    add('progress', '正在重试');
+    await show(t, frame());
+    expect(find.text('正在重试'), findsOneWidget);
+    expect(find.text('正在处理'), findsNothing);
+    add('progress', '已拒绝超出授权范围的请求');
+    add('delta', '第一段');
+    add('progress', '正在处理');
+    add('delta', '第二段');
+    add('complete', '');
+    chat.apply({'desktop': frame(running: false)});
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 600));
+    expect(find.text('正在重试'), findsNothing);
+    expect(find.text('正在处理'), findsNothing);
+    expect(find.text('已拒绝超出授权范围的请求'), findsOneWidget);
+    expect(find.textContaining('第一段第二段', findRichText: true), findsWidgets);
+    add('user', '再试一下', 'task-B');
+    add('progress', '正在重试', 'task-B');
+    chat.apply({'desktop': frame(task: 'task-B')});
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 600));
+    expect(find.text('正在重试'), findsOneWidget);
+    chat.apply({'desktop': frame(task: 'task-B', running: false)});
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 600));
+    expect(find.text('正在重试'), findsNothing);
+    expect(t.takeException(), isNull);
+  });
   testWidgets('同任务的增量回复连续渲染，并在停止前核对任务编号', (t) async {
     final before = _panel(
       task: 'task-A',

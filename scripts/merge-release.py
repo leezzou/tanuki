@@ -350,6 +350,10 @@ def extra_attachments(version):
         extras["douya-ssh.mjs"] = "--include-ssh-helper"
     if patch >= 58:
         extras["douya-host.zip"] = "--include-host"
+    if patch >= 65:
+        for system in ("windows", "macos", "linux"):
+            for cpu in ("x64", "arm64"):
+                extras[f"douya-host-{system}-{cpu}.zip"] = "--include-host"
     return extras
 
 
@@ -530,7 +534,7 @@ class Executor:
         directory = self.checkout / "artifacts/releases" / job["version"]
         command = [sys.executable, "scripts/prepare-app-release.py", "--version", job["version"],
                    "--version-code", str(job["code"]), "--channel", "workspacecheck", "--source-commit", job["sha"],
-                   "--merge-base", parent, *extra_attachments(job["version"]).values()]
+                   "--merge-base", parent, *dict.fromkeys(extra_attachments(job["version"]).values())]
         # 已封装完成的候选由 inventory 固定，失败后的完整 APK 通过固定字节模式复用。
         candidate = self.checkout / "app/build/outputs/apk/modern/release/app-modern-release.apk"
         receipt = self.home / "candidates" / (job["sha"] + ".json")

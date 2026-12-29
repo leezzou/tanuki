@@ -2,7 +2,7 @@
 
 ## 电脑端附件
 
-从 0.1.58 起，本项目手工发布时使用 --include-ssh-helper 和 --include-host，额外核对 douya-host.zip、SHA 清单与源码的一致性。电脑端依赖用户设备的 Node.js 和官方 CLI。确认不包含本机配置、安装缓存、账号或其他生成文件。带有电脑服务改动时检查 Host platform 的每个系统结果。
+从 0.1.58 起，本项目手工发布时使用 --include-ssh-helper 和 --include-host，额外核对 douya-host.zip、SHA 清单与源码的一致性。从 0.1.65 起，--include-host 同时生成 Windows、macOS 和 Linux 的 x64 与 ARM64 六个独立包，手工与队列发布都要逐一比对文件名、实际长度和摘要。仅 douya-host.zip 需要用户另外安装 Node.js。详见[构建及校验](../host-service/bundle/BUILD.md)。确认不包含本机配置、安装缓存、账号或其他生成文件。带有电脑服务改动时检查 Host platform 的每个系统结果。
 
 ## 从 Tanuki 0.1.21 升级到豆芽
 

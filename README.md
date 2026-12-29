@@ -10,7 +10,7 @@
 
 豆芽跟踪 npm 官方 latest 版本的 DSH，也支持 Codex、Claude Code、Gemini CLI、OpenCode、Antigravity、Qwen Code、Goose、Pi 和自定义命令行程序。Claude Code 和 Gemini CLI 需要选择可用的模型渠道，不提供订阅登录。本机可从项目导入 Python、Node.js 或 Shell 脚本。
 
-点「[连接电脑](docs/REMOTE-HOST.md)」，第一次连接可先选「电脑怎么准备？」查看自己电脑系统的操作。电脑端拖入项目，核对助手和地址后输入 p 显示二维码。已有配对码或 SSH 命令可以直接扫码或粘贴。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。要换账号，点电脑卡片上的「修改登录」。通过 SSH 连上后，在空白对话点「电脑终端」或「选择 Agent」。豆芽电脑端独立运行，不要求安装 DSH 或 DSH Go。
+点「[连接电脑](docs/REMOTE-HOST.md)」，第一次连接可选「电脑怎么准备？」按系统与处理器下载[豆芽电脑端](docs/DESKTOP-HOST.md)。Windows、Mac 和 Linux 都有自带 Node.js 的版本。电脑端拖入项目，核对助手和地址后输入 p 显示二维码。已有配对码或 SSH 命令可以直接扫码或粘贴。也可以先填地址，点「检查连接」，确认电脑能响应后再输入登录信息。要换账号，点电脑卡片上的「修改登录」。通过 SSH 连上后，在空白对话点「电脑终端」或「选择 Agent」。豆芽电脑端独立运行，不要求安装 DSH 或 DSH Go。
 
 下载 Android ARM64 开发签名预发布版，请前往 [Releases](https://github.com/leezzou/tanuki/releases)。
 

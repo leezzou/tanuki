@@ -371,16 +371,21 @@ class MergeReleaseTests(unittest.TestCase):
     def test_desktop_kit_and_helper_follow_release_version(self):
         six = r.attachment_names("0.1.46")
         self.assertEqual(6, len(six))
-        for version in ("0.1.47", "0.1.57", "0.1.58", "0.1.100"):
+        for version in ("0.1.47", "0.1.57", "0.1.58", "0.1.64", "0.1.65", "0.1.100"):
             names = r.attachment_names(version)
             self.assertIn("douya-ssh.mjs", names)
             self.assertEqual("douya-host.zip" in names, r.version_key(version) >= 58)
-            self.assertEqual(len(names), 8 if r.version_key(version) >= 58 else 7)
+            patch = r.version_key(version)
+            self.assertEqual(len(names), 14 if patch >= 65 else 8 if patch >= 58 else 7)
+            if patch >= 65:
+                expected = {f"douya-host-{os_name}-{arch}.zip" for os_name in ("windows", "macos", "linux")
+                            for arch in ("x64", "arm64")}
+                self.assertEqual(expected, {item for item in names if item.startswith("douya-host-")})
             folder = self.home / "bundles" / version
             job = dict(self.job, version=version)
             fixture(folder, job)
             self.assertEqual(set(r.bundle_inventory(folder, job)), names)
-            extra = "douya-host.zip" if r.version_key(version) >= 58 else "douya-ssh.mjs"
+            extra = "douya-host-linux-arm64.zip" if patch >= 65 else "douya-host.zip" if patch >= 58 else "douya-ssh.mjs"
             (folder / extra).unlink()
             with self.assertRaisesRegex(r.ReleaseError, "附件"):
                 r.bundle_inventory(folder, job)

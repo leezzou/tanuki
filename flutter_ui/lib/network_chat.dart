@@ -980,8 +980,22 @@ class _NetworkChatState extends State<_NetworkChat>
   Widget _timeline(ThemeData theme) {
     final events = records(messages['events']);
     final items = <_NetworkLine>[];
+    final runningNow = newest && live && desk['status'] == 'running';
+    var retrying = false;
     for (final event in events) {
       if (event['type'] == 'complete') continue;
+      if (event['type'] == 'progress') {
+        // 电脑会把瞬时提示写进可补读的历史。处理状态由当前任务显示，权限和文件变更说明仍须保留。
+        if (event['text'] == '正在处理') continue;
+        if (event['text'] == '正在重试') {
+          if (!runningNow ||
+              event['task'] != desk['task'] ||
+              !identical(event, events.last)) {
+            continue;
+          }
+          retrying = true;
+        }
+      }
       if (items.isNotEmpty && items.last.append(event)) continue;
       items.add(_NetworkLine(event));
     }
@@ -1004,10 +1018,11 @@ class _NetworkChatState extends State<_NetworkChat>
       );
     }
     final working =
-        newest &&
-        live &&
-        desk['status'] == 'running' &&
-        (items.isEmpty || items.last.type != 'delta');
+        runningNow &&
+        !retrying &&
+        (items.isEmpty ||
+            items.last.type != 'delta' ||
+            items.last.row['task'] != desk['task']);
     return Stack(
       alignment: Alignment.bottomCenter,
       children: [

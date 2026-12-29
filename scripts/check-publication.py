@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -136,6 +138,52 @@ def limited_read(stream):
     return data
 
 
+def desktop_runtime(archive, target):
+    """仅认可由官方原件独立复算的整个运行时，不能使用附件自带的摘要授信。"""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    base = ROOT / "host-service/bundle"
+    trees = json.loads((base / "runtime-trees.json").read_text("utf8"))
+    spec = trees["runtimes"][target]
+    if (trees["nodeLock"] != digest(json.loads((base / "node-lock.json").read_text("utf8")))
+            or not 0 < spec["bytes"] <= 160 * 1024 * 1024 or not 0 < spec["members"] <= MAX_MEMBERS
+            or archive.comment or len(archive.infolist()) > MAX_MEMBERS):
+        raise ValueError
+    prefix = "Douya-Host-" + target + "/"
+    seen, verified, rows = set(), set(), []
+    size = 0
+    for item in archive.infolist():
+        path = item.filename.removeprefix(prefix)
+        key = path.removesuffix("/").casefold()
+        if (not item.filename.startswith(prefix) or item.orig_filename != item.filename or key in seen
+                or not re.fullmatch(r"[a-zA-Z0-9@+_./-]+", path) or item.extra or item.comment
+                or any(not part or part.endswith(".") for part in key.split("/"))):
+            raise ValueError
+        seen.add(key)
+        if not path.startswith("runtime/"):
+            if key.split("/")[0] == "runtime" or item.is_dir() or not stat.S_ISREG(item.external_attr >> 16):
+                raise ValueError
+            continue
+        size += item.file_size
+        if size > spec["bytes"] or item.file_size > MAX_ARCHIVE_BYTES or len(rows) >= spec["members"]:
+            raise ValueError
+        checksum = hashlib.sha256()
+        count = 0
+        with archive.open(item) as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                count += len(block)
+                checksum.update(block)
+        if count != item.file_size:
+            raise ValueError
+        # Unix 类型位、权限、目录标记及每个相对路径均纳入摘要。包括许可证和来源文件。
+        rows.append([path, item.create_system, item.external_attr, count, checksum.hexdigest()])
+        verified.add(item)
+    if size != spec["bytes"] or len(rows) != spec["members"] or digest(sorted(rows)) != spec["sha256"]:
+        raise ValueError
+    return verified
+
+
 def scan_blob(name: str, data: bytes, markers: tuple[bytes, ...], depth: int = 0, budget=None):
     member = name.split("!")[-1].removeprefix("./")
     attribution = (member.startswith("licenses/") or "/licenses/" in member
@@ -153,10 +201,16 @@ def scan_blob(name: str, data: bytes, markers: tuple[bytes, ...], depth: int = 0
     try:
         if name.endswith(ZIP_SUFFIXES):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                # 只有顶层六个独立发布包使用单独的运行时字节预算。其他内容仍递归检查。
+                system = re.fullmatch(r"douya-host-((?:windows|macos|linux)-(?:arm64|x64))\.zip", name)
+                try:
+                    official = desktop_runtime(archive, system[1]) if depth == 0 and system else set()
+                except (KeyError, TypeError, ValueError, OSError, zipfile.BadZipFile):
+                    return results + [(name, 0, "desktop-runtime-mismatch")]
                 for entry in archive.infolist():
-                    if not budget.consume(entry.file_size):
+                    if not budget.consume(0 if entry in official else entry.file_size):
                         return results + [(name, 0, "archive-limit")]
-                    if not entry.is_dir():
+                    if not entry.is_dir() and entry not in official:
                         with archive.open(entry) as stream:
                             content = limited_read(stream)
                         if len(content) != entry.file_size:

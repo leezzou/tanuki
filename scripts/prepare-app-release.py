@@ -137,8 +137,27 @@ def desktop_kit(root, directory, version):
     return output
 
 
+def desktop_bundles(directory, version, kit):
+    # 与同版手机里的下载链接对应。旧版重试只保留当时承诺的附件。
+    if tuple(map(int, version.split("-")[0].split("."))) < (0, 1, 65):
+        return []
+    outputs = [directory / f"douya-host-{system}-{cpu}.zip" for system in ("windows", "macos", "linux")
+               for cpu in ("x64", "arm64")]
+    if (any(path.is_symlink() or path not in outputs or not path.is_file()
+            for path in directory.glob("douya-host-*.zip"))):
+        raise ValueError("电脑端系统包路径冲突，请检查发布目录")
+    cache = Path(os.environ.get("DOUYA_PORTABLE_CACHE", ROOT / ".build" / "desktop-node"))
+    offline = ["--offline"] if os.environ.get("DOUYA_PORTABLE_OFFLINE") == "1" else []
+    run([sys.executable, "-B", "scripts/package-desktop-host.py", "--kit", kit,
+         "--output", directory, "--cache", cache, "--platform", "all", *offline], "按系统打包豆芽电脑端")
+    if any(path.is_symlink() or not path.is_file() or not path.stat().st_size for path in outputs):
+        raise ValueError("电脑端附件缺少必需的系统包")
+    run([sys.executable, "-B", "host-service/ci/portable.py", *outputs], "逐包核对电脑端入口和运行时")
+    return outputs
+
+
 def ssh_helper_source(root, directory, requested):
-    # 自动队列沿用六个附件。手工流程也可绑定 merge-base，只有显式请求才增加电脑端脚本。
+    # SSH 帮助脚本独立于电脑端服务包，旧版发布可按原附件集合复现。
     source = root / "scripts/douya-ssh.mjs"
     output = directory / source.name
     if output.is_symlink() or (output.exists() and (not requested or not output.is_file())):
@@ -278,7 +297,7 @@ def main():
     parser.add_argument("--verified-apk", type=Path, help="已完成测试的 APK；只封装固定字节，不重新构建")
     parser.add_argument("--verified-apk-sha256", help="已测 APK 的完整 SHA-256，必须与 --verified-apk 成对提供")
     parser.add_argument("--force-native", action="store_true", help="缓存身份不匹配时仅强制原生task，不跳过原生产物")
-    parser.add_argument("--include-host", action="store_true", help="在发布目录附带同版豆芽电脑端 douya-host.zip")
+    parser.add_argument("--include-host", action="store_true", help="随包附带电脑端，0.1.65 起包含六个系统包与便携源码版")
     parser.add_argument("--include-ssh-helper", action="store_true", help="在发布目录附带同版电脑端脚本 douya-ssh.mjs")
     options = parser.parse_args()
     if options.force_native and (options.channel != "workspacecheck" or options.verified_apk):
@@ -363,7 +382,9 @@ def prepare(options, tested_apk, pinned):
     if helper is not None:
         selected.append(copy_ssh_helper(helper, directory, options.version))
     if options.include_host:
-        selected.append(desktop_kit(ROOT, directory, options.version))
+        kit = desktop_kit(ROOT, directory, options.version)
+        selected.append(kit)
+        selected.extend(desktop_bundles(directory, options.version, kit))
     (directory / "RELEASE-SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in selected))
     if options.source_commit and pinned_source(options.source_commit) != source_tree:
         raise ValueError("打包期间源码树发生变化")

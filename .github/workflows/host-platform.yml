@@ -5,10 +5,16 @@ on:
     branches: [main]
     paths:
       - 'host-service/**'
+      - 'scripts/package-desktop-host.py'
+      - 'scripts/prepare-app-release.py'
+      - 'scripts/check-publication.py'
       - '.github/workflows/host-platform.yml'
   pull_request:
     paths:
       - 'host-service/**'
+      - 'scripts/package-desktop-host.py'
+      - 'scripts/prepare-app-release.py'
+      - 'scripts/check-publication.py'
       - '.github/workflows/host-platform.yml'
   workflow_dispatch:
 
@@ -116,3 +122,35 @@ jobs:
           DOUYA_SUITE: terminal
           DOUYA_IMAGE: ${{ matrix.os }}
         run: ./host-service/ci/windows.ps1
+
+  portable:
+    name: Portable (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: 仅使用 GitHub 托管环境
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: exit 1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            host-service
+            scripts
+      - name: 校验整包和无全局 Node 的独立启动
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -B host-service/ci/build-portable.py
+          else
+            python3 -B host-service/ci/build-portable.py
+          fi

@@ -349,7 +349,8 @@ private fun ComputerForm(
                             onAddress = { leaveGuide {} },
                             onScan = onScan?.let { launch -> { leaveGuide(launch) } },
                             onPaste = onPaste?.let { launch -> { leaveGuide(launch) } },
-                            showNetworks = showNetworks
+                            showNetworks = showNetworks,
+                            fromAddress = true
                         )
                     } else {
                         val outcome = checkState.result.takeIf { checkedHere }
