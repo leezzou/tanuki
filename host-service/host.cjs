@@ -9,8 +9,9 @@ if (major < 22 || major === 22 && minor < 13) {
 }
 const {networkInterfaces} = require('node:os');
 const {isIP} = require('node:net');
-const {resolve,isAbsolute} = require('node:path');
+const {resolve,isAbsolute,parse:parsePath} = require('node:path');
 const keys = require('./key-menu.cjs');
+const updates = require('./desktop-update.cjs');
 const {stdin:input,stdout:output} = require('node:process');
 const {knownAgents,check,name} = require('./protocol.cjs');
 const {standardUser,storageRoot,privateDir,workspace} = require('./identity.cjs');
@@ -20,12 +21,13 @@ const {discover,claudeConfigured,geminiConfigured} = require('./adapters.cjs');
 const {createMaintenance,maintainedAgents,managedStatus} = require('./maintenance.cjs');
 const maintenanceUI = require('./maintenance-ui.cjs');
 const terminalUI = require('./terminal-ui.cjs');
-const {lanInterface} = require('./lan-presence.cjs');
+const {folderPicker,networkPlan,waitForQr} = require('./first-connect.cjs');
 
-const help = '豆芽电脑端\n\n直接运行 node host.cjs 选择项目、助手和连接方式。\n' +
-  '核对范围后输入 p 启动并显示二维码，y 仅启动，回车退出。文件管理、安装申请和终端默认关闭。\n' +
+const help = '豆芽电脑端\n\n运行 node host.cjs，拖入可信项目文件夹或输入完整路径。有 o 选项时也可打开选择框。\n' +
+  '核对项目、助手和网络后输入 p 扫码连接，y 仅启动，回车退出。文件管理、安装申请和终端默认关闭。\n' +
   '输入 s 启动并记住本次设置。下次直接打开，核对后输入 y 启动。\n' +
   '服务运行时，n 查看地址，p 配对新手机，l 让已配对手机找回电脑，f 忘记设置，q 停止。\n' +
+  '电脑端输入 u 检查更新，也可单独运行 node host.cjs --check-update，--version 查看版本。\n' +
   '本机单独安装或更新    node host.cjs --install CODEX    node host.cjs --update PI\n' +
   '服务专用副本仅支持 CODEX、CLAUDE 和 PI，须在电脑确认。\n' +
   '也可接入电脑已有的 QWEN 0.32.0 和 OPENCODE 2.6.7。仅限可信项目，详见 NATIVE-ASSISTANTS.md。\n' +
@@ -53,20 +55,26 @@ function addresses(interfaces) {
   }
   return [...v4,...v6,'127.0.0.1'];
 }
-// 只提示唯一、常见的内网 IPv4。隧道、虚拟接口、多地址和不明确的网卡交给用户手选。
 function suggestAddress(interfaces) {
-  if (!interfaces) {
-    try { interfaces=networkInterfaces(); } catch { return ''; }
-  }
-  const candidates=addresses(interfaces).filter(address=>!loopback(address));
-  if (candidates.length!==1) return '';
-  const address=candidates[0];
-  if (isIP(address)!==4 || address.startsWith('100.') || /\.(0|255)$/.test(address)) return '';
-  const matches=Object.entries(interfaces).filter(([,rows])=>rows?.some(row=>!row.internal && row.address===address));
-  return matches.length===1 && lanInterface(matches[0][0]) ? address : '';
+  return networkPlan(interfaces).preferred?.address || '';
+}
+
+function unchangedNetwork(proposal,ui) {
+  const prior=proposal?.network;
+  if (!prior) return true;
+  const plan=ui.networkPlan?.();
+  const now=prior.manual?plan?.choices?.get(prior.address):plan?.preferred;
+  return now?.address===prior.address && now.link===prior.link;
+}
+
+function manualNetwork(ui,address) {
+  const current=ui.networkPlan?.().choices?.get(address);
+  return current?{...current,manual:true}:undefined;
 }
 
 function parse(args) {
+  if (args.length===1 && args[0]==='--version') return {hostVersion:true};
+  if (args.length===1 && args[0]==='--check-update') return {checkDesktop:true};
   const flags = {};
   for (let i=0;i<args.length;i++) {
     const key = args[i].slice(2);
@@ -120,7 +128,7 @@ const hint = {
   busy:'这个主机已在运行。请在原窗口操作。',
   capacity:'已达到配对数量上限，请先撤销不用的设备。',
   unavailable:'已选助手不可用。重开时若有上次设置，先按 c。可在助手列表按 m 安装或更新。',
-  stale:'电脑身份、项目或启动设置已变化，请重新核对。',
+  stale:'电脑身份、项目、助手或网络已变化，请重新核对启动设置。',
   unsupported:'系统缺少所需组件。请检查 Node.js 版本及系统 OpenSSL 或 Windows .NET。',
 };
 function explain(e) {
@@ -143,17 +151,40 @@ function folderText(text,platform=process.platform) {
 function project(root,dir) {
   check(dir && !hidden.test(dir));
   const found=workspace(root,resolve(dir));
-  check(!hidden.test(found.cwd));
+  check(!hidden.test(found.cwd) && parsePath(found.cwd).root!==found.cwd);
   return {dir:found.cwd,workspaceId:found.workspaceId};
+}
+
+// 只在本机启动和操作菜单识别更新命令，不把授权、确认或密钥输入当成菜单项。
+async function checkedUpdate(text,ui) {
+  if (command(text)!=='u' || !ui.checkDesktop) return false;
+  await ui.checkDesktop();
+  return true;
 }
 
 async function chooseProject(flags,ui) {
   if (flags.workspace) return project(ui.root,flags.workspace);
+  ui.print('连接手机 · 选择一个你信任的项目');
   while (!ui.stopped()) {
-    const text=folderText(await ui.ask('项目文件夹（可拖入） '));
-    if (!text) return null;
+    ui.print((ui.pickFolder?'o 打开文件夹选择框    ':'')+'可输入完整路径    回车退出');
+    const input=await ui.ask('项目文件夹（可拖入） ');
+    if (await checkedUpdate(input,ui)) continue;
+    const action=command(input);
+    if (!action || action==='q') return null;
+    let text;
+    if (action==='o') {
+      if (!ui.pickFolder) {ui.print('当前无法打开选择框，请拖入项目文件夹。');continue;}
+      try { text=await ui.pickFolder(ui.signal); }
+      catch {
+        if (ui.stopped()) return null;
+        ui.print('文件夹选择失败，请拖入文件夹或手动输入路径。');
+        continue;
+      }
+      if (ui.stopped()) return null;
+      if (!text) { ui.print('已取消选择，尚未启动。'); continue; }
+    } else text=folderText(input);
     try { return project(ui.root,text); }
-    catch { ui.print('请选择可访问的项目文件夹，回车退出。'); }
+    catch { ui.print('请选择可访问的项目文件夹，不要选择主目录或私有配置目录。'); }
   }
 }
 
@@ -173,8 +204,10 @@ async function chooseAgents(flags,dir,ui,quick=false,firstInventory) {
     const rows=inventory.map(item=>({...item,...managedStatus(ui.root,item.id)}))
       .filter(item=>item.available || (install && item.maintainable))
       .sort((a,b)=>Number(b.available)-Number(a.available));
-    if (quick && rows.length===1 && rows[0].available) {
-      return {agents:[rows[0].id],install:false,quick:true,suggested:rows[0]};
+    const plan=quick && ui.networkPlan?.(),network=plan?.preferred;
+    // 保持官方清单顺序，只建议一个已经可用的助手。必须在核对页确认，不自动启用其余助手。
+    if (quick && rows[0]?.available && (rows.length===1 || network || plan?.choices?.size)) {
+      return {agents:[rows[0].id],install:false,quick:true,suggested:rows[0],options:rows,network,inventory};
     }
     if (!rows.length && allowed.some(id=>id==='QWEN' || id==='OPENCODE')) {
       ui.print('已有 Qwen Code 或 OpenCode？请核对版本和本机配置，详见 NATIVE-ASSISTANTS.md。');
@@ -194,6 +227,7 @@ async function chooseAgents(flags,dir,ui,quick=false,firstInventory) {
     while (!ui.stopped()) {
       const choice=command(await ui.ask(rows.length?'助手编号（逗号多选，回车退出） ':'输入选项 '));
       if (!choice) return null;
+      if (await checkedUpdate(choice,ui)) continue;
       if (quick && choice==='c') return chooseAgents(flags,dir,ui,false,inventory);
       if (choice==='k' && canManage) { await keys.menu(allowed,ui); break; }
       if (choice==='m' && supported) { await ui.install(allowed); break; }
@@ -208,27 +242,29 @@ async function chooseAgents(flags,dir,ui,quick=false,firstInventory) {
 
 async function chooseAddress(ui,reusing=false) {
   while (!ui.stopped()) {
-    const offers=ui.offers();
-    ui.print(offers.length>1?'选择手机能访问的电脑地址':'未找到局域网地址，请检查网络。');
-    offers.forEach((address,i)=>ui.print((i+1)+'. '+address+(loopback(address)?'  仅本机或隧道':'')));
+    const offers=ui.offers(),choices=ui.networkPlan?.().choices;
+    ui.print(offers.length>1?'选择与手机在同一可信网络的电脑地址。':'未找到局域网地址。请先让电脑和手机连接到同一可信网络。');
+    ui.print('r 刷新本机地址');
+    offers.forEach((address,i)=>ui.print((i+1)+'. '+address+'  '+
+      (loopback(address)?'仅本机或隧道':choices?.get(address)?.label || '其他网络，请核对')));
     if (reusing) ui.print('c 重新设置    f 忘记');
     const value=command(await ui.ask('地址编号（回车退出） '));
     if (!value) return null;
+    if (value==='r' || await checkedUpdate(value,ui)) continue;
     if (reusing && ['c','f'].includes(value)) return value;
     if (/^[1-9]\d*$/.test(value) && offers[+value-1]) return offers[+value-1];
     ui.print('请输入一个地址编号。');
   }
 }
 
-async function fresh(flags,ui,quick,selectedFolder) {
+async function fresh(flags,ui,quick,selectedFolder,inventory) {
   const folder=selectedFolder || await chooseProject(flags,ui);
   if (!folder) return null;
   const interactive=!flags.headless;
-  const selection=interactive ? await chooseAgents(flags,folder.dir,ui,quick) :
+  const selection=interactive ? await chooseAgents(flags,folder.dir,ui,quick,inventory) :
     {agents:[...new Set(flags.agents)],install:!!flags['allow-install']};
   if (!selection) return null;
-  const suggested=selection.quick && ui.suggestAddress?.();
-  const address=flags.listen || suggested || (interactive ? await chooseAddress(ui) : '127.0.0.1');
+  const address=flags.listen || selection.network?.address || (interactive ? await chooseAddress(ui) : '127.0.0.1');
   if (!address) return null;
   let files=selection.quick ? 'none' : flags.files;
   if (interactive && !files) {
@@ -238,6 +274,7 @@ async function fresh(flags,ui,quick,selectedFolder) {
     ui.print(sameVolume?'3 另可上传新文件':'项目在其他卷，暂不能上传。');
     while (!files && !ui.stopped()) {
       const choice=command(await ui.ask('文件权限 [1] ')) || '1';
+      if (await checkedUpdate(choice,ui)) continue;
       if ((sameVolume ? /^[123]$/ : /^[12]$/).test(choice)) files=['none','read','write'][+choice-1];
       else ui.print('请输入列表中的编号。');
     }
@@ -251,7 +288,9 @@ async function fresh(flags,ui,quick,selectedFolder) {
   check(!hidden.test(label));
   const config={root:ui.root,label,...folder,agents:selection.agents,address,port:flags.port,permissions,
     allowExtensions:interactive || !!flags['trust-cli'],headless:!interactive,foreground:interactive};
-  return {config,folder,proposal:selection.quick ? {address:suggested,agent:selection.suggested} : null};
+  const proposal=selection.quick?{network:selection.network || manualNetwork(ui,address),agent:selection.suggested,
+    options:selection.options,inventory:selection.inventory}:null;
+  return {config,folder,proposal};
 }
 
 function summary(config,print,proposal) {
@@ -260,16 +299,27 @@ function summary(config,print,proposal) {
     permissions.includes('files.read') ? '浏览和下载' : '关闭';
   print('电脑  '+label);
   print('项目  '+dir);
-  print('助手  '+(proposal?.agent ? proposal.agent.name+' '+proposal.agent.version+'（唯一可用，建议）' : agents.join('、')));
-  print('文件  '+files);
-  if (!permissions.includes('terminal')) print('终端  关闭');
+  const agent=proposal?.agent;
+  const suggested=agent && agent===proposal.options?.[0]?'（建议）':'';
+  print('助手  '+(agent ? agent.name+' '+agent.version+' · '+(agent.managedVersion?'专用副本':'系统安装')+suggested : agents.join('、')));
+  const chatOnly=proposal && permissions.length===1 && permissions.includes('chat');
+  if (chatOnly) {
+    print('授权  仅对话'+(agents.includes('CODEX')?' · Codex 使用只读策略':''));
+    if (proposal.options?.length>1) print('输入编号换助手  '+proposal.options.map((item,i)=>
+      (i+1)+' '+item.name+(item===agent?'（已选）':'')).join('    '));
+    print('文件  关闭    终端  关闭    安装申请  关闭');
+  } else {
+    print('文件  '+files);
+    if (!permissions.includes('terminal')) print('终端  关闭');
+    print('安装申请  '+(permissions.includes('install')?'允许，须逐次批准':'关闭'));
+  }
   if (agents.some(id=>id==='QWEN' || id==='OPENCODE')) {
     const scope=permissions.includes('files.write')?'读写文件需逐次确认':
       permissions.includes('files.read')?'读取文件需逐次确认':'仅对话';
     print('Qwen Code / OpenCode  '+scope+'，仅限可信项目。');
   }
-  print('安装申请  '+(permissions.includes('install')?'允许，须逐次批准':'关闭'));
-  print('地址  '+joinAddress(address,port)+(proposal?.address ? '（建议，请确认与手机同网）' : ''));
+  if (proposal?.network) print('网络  '+proposal.network.label+' · '+joinAddress(address,port)+'（请确认与手机同网）');
+  else print('地址  '+joinAddress(address,port));
   if (loopback(address)) print('仅本机或已配置的隧道能访问。');
 }
 
@@ -299,7 +349,7 @@ function remember({config,server,memory},ui) {
 // 记住范围与允许启动是独立选择。地址失效时必须重新选，不按网卡顺序替换。
 async function review(config,memory,ui,reusing,verifyAddress=true,proposal=null) {
   const missing=()=>verifyAddress && !loopback(config.address) &&
-    (!ui.offers().includes(config.address) || (proposal?.address && ui.suggestAddress()!==config.address));
+    (!ui.offers().includes(config.address) || !unchangedNetwork(proposal,ui));
   let changed=!reusing, select=false;
   while (!ui.stopped()) {
     if (select || missing()) {
@@ -312,11 +362,11 @@ async function review(config,memory,ui,reusing,verifyAddress=true,proposal=null)
         continue;
       }
       config={...config,address};
-      if (proposal) proposal.address='';
+      if (proposal) proposal.network=manualNetwork(ui,address);
       changed=true;
       select=false;
     }
-    ui.print(reusing && !changed?'\n上次启动设置':'\n核对启动设置');
+    ui.print(proposal?'\n扫码连接 · 核对本次授权':reusing && !changed?'\n上次启动设置':'\n核对启动设置');
     summary(config,ui.print,proposal);
     if (config.permissions.includes('terminal')) {
       ui.print('本次启用终端，须逐次批准。');
@@ -329,16 +379,30 @@ async function review(config,memory,ui,reusing,verifyAddress=true,proposal=null)
     ui.print('配对后手机可向上述助手发送任务，可能产生费用。');
     ui.print('CLI 可访问项目外文件，仅限可信网络。');
     const canSave=changed && memory.writable && localAddress(config.address);
-    if (proposal) ui.print('a 换地址    c 更换助手、配置 Key 或调整权限');
+    if (proposal) ui.print('a 换网络    o 换项目    c 多选助手、配置 Key 或调整权限');
     if (canSave) ui.print((memory.present ? 's 启动并更新记忆' : 's 启动并记住')+'    sp 同时显示二维码（不记住终端）');
     const canManage=keys.enabled(config.agents,ui);
     const needsKey=canManage && keys.review(config,ui);
     if (canManage) ui.print('k 专用 API Key 和模型');
     if (reusing) ui.print('a 换地址    c 重新设置    f 忘记');
-    ui.print('p 启动并显示二维码（3 分钟，一次有效）    y 仅启动');
+    if (ui.checkDesktop) ui.print('u 检查电脑端更新');
+    ui.print('p 扫码连接 · 启动并显示二维码（3 分钟，一次有效）    y 仅启动');
     const choice=command(await ui.ask('选择操作（回车退出） '));
     if (!choice || choice==='n' || choice==='q') return null;
-    if (choice==='k' && canManage) { await keys.menu(config.agents,ui); continue; }
+    if (await checkedUpdate(choice,ui)) continue;
+    if (choice==='k' && canManage) {
+      await keys.menu(config.agents,ui);
+      if (proposal) proposal.inventory=undefined;
+      continue;
+    }
+    if (proposal?.options?.length>1 && /^[1-9]\d*$/.test(choice)) {
+      const row=proposal.options[Number(choice)-1];
+      if (!row?.available) {ui.print('请按列表中的编号选择。');continue;}
+      config={...config,agents:[row.id]};
+      proposal.agent=row;
+      continue;
+    }
+    if (proposal && choice==='o') return 'fresh';
     if (proposal && choice==='c') return 'detail';
     if (reusing && choice==='c') return 'fresh';
     if (reusing && choice==='f') {
@@ -351,7 +415,7 @@ async function review(config,memory,ui,reusing,verifyAddress=true,proposal=null)
     if (confirmation(choice) || save || invite) {
       if (missing()) continue;
       if (needsKey) { await keys.menu(config.agents,ui); continue; }
-      return {config,save,reusing,invite};
+      return {config,save,reusing,invite,proposal};
     }
     ui.print('未启动，请按提示选择。');
   }
@@ -369,7 +433,9 @@ async function reuse(memory,ui) {
     }
     ui.print('原项目不可用或已替换。未启动。');
   } else ui.print('启动设置不可用。未启动。');
-  const action=command(await ui.ask('c 重新设置    f 忘记    回车退出 '));
+  let action;
+  do { action=command(await ui.ask('c 重新设置    f 忘记    回车退出 ')); }
+  while (await checkedUpdate(action,ui) && !ui.stopped());
   if (action==='f') await forget(memory,ui);
   return action==='c'?'fresh':null;
 }
@@ -379,27 +445,41 @@ async function openHost(flags,ui) {
   const memory=flags.headless ? null : startupProfile(ui.root);
   if (memory && !memory.writable) ui.print('无法安全读取启动设置。本次不会沿用或写入。');
   let choice=ui.defaultLaunch && memory?.present ? await reuse(memory,ui) : 'fresh';
-  let selectedFolder;
+  let selectedFolder,inventory;
   while (choice==='fresh') {
     // 仅无参数首次交互提供快捷方案，明确参数、无界面模式和已保存的授权仍走原流程。
     const quick=!flags.headless && ui.defaultLaunch && !memory?.present && !selectedFolder;
-    const setup=await fresh(flags,ui,quick,selectedFolder);
+    const setup=await fresh(flags,ui,quick,selectedFolder,inventory);
     if (!setup || ui.stopped()) return null;
     const {config,folder,proposal}=setup;
     choice=flags.headless ? {config,save:false} : await review(config,memory,ui,false,!flags.listen,proposal);
-    if (choice==='detail') { selectedFolder=folder; choice='fresh'; }
+    if (choice==='detail') { selectedFolder=folder; inventory=proposal?.inventory; choice='fresh'; }
   }
   if (!choice || ui.stopped()) return null;
-  const {config,save,reusing}=choice;
+  const {config,save,reusing,proposal}=choice;
   if (reusing) memory.requireSame();
   checkProject(ui.root,config);
   if (!flags.headless) ui.print('正在核对助手并启动…');
-  const server=await ui.start(config);
+  // 复用服务实际启动时的检测结果。查询期间退出、换网或更换助手均不得沿用先前确认。
+  const verify=initial=>{
+    ui.signal?.throwIfAborted();
+    check(!ui.stopped(),'cancelled');
+    if (reusing) memory.requireSame();
+    checkProject(ui.root,config);
+    if (proposal) check(!missingAddress(config.address,ui) && unchangedNetwork(proposal,ui),'stale');
+    const agent=proposal?.agent;
+    if (agent) {
+      const current=initial.find(item=>item.id===agent.id);
+      check(current?.available && current.version===agent.version &&
+        managedStatus(ui.root,agent.id).managedVersion===agent.managedVersion,'stale');
+    }
+  };
+  const server=await ui.start(config,verify);
   try {
     if (ui.stopped()) { await server.close(); return null; }
     if (reusing) memory.requireSame();
     checkStarted(config,server);
-    const session={server,config,memory,invite:choice.invite===true};
+    const session={server,config,memory,invite:choice.invite===true,network:proposal?.network};
     if (save) remember(session,ui);
     return session;
   } catch(e) {
@@ -423,13 +503,13 @@ function showAddress(server,ui,details=false,inviting=false) {
     ui.print('输入 q 停止，重开并选择新地址。');
   } else if (inviting) return;
   else if (details || server.devices().length) {
-    ui.print('已配对手机换地址，无需重新配对。');
+    ui.print('已配对手机只换地址时无需重新配对。保留会话请沿用原项目、助手和权限。');
     ui.print('连接电脑 → 豆芽电脑端 → 更改地址');
     ui.print('粘贴上方地址，或在电脑按 p 后扫新码。');
   } else ui.print('在电脑输入 p，让手机扫码。');
 }
 
-async function displayInvite(server,ui) {
+async function displayInvite(server,ui,network) {
   if (missingAddress(server.address,ui)) return showAddress(server,ui,true);
   const {terminalCode}=await import('../scripts/douya-ssh.mjs');
   const {ask,print}=ui;
@@ -437,25 +517,32 @@ async function displayInvite(server,ui) {
   const options=await terminalUI.invitation(server,ask);
   if (ui.stopped()) return;
   if (missingAddress(server.address,ui)) return showAddress(server,ui,true);
-  const {link}=server.pair(options);
+  const current=()=>unchangedNetwork({network},ui);
+  if (!current()) {print('网络已变化，本次未生成二维码。请核对地址后重新启动。');return;}
+  const {link,expires}=server.pair(options);
   const qr=terminalCode(link);
   print('\n手机打开「连接电脑」，选「扫码连接电脑」或「粘贴连接信息」。');
-  if (server.devices().length) print('已配对手机选「更改地址」，保留原授权。');
+  if (server.devices().length) print('只换地址时选「更改地址」。保留会话请沿用原项目、助手和权限。');
   print('扫码或粘贴一次性链接，3 分钟内有效。');
   print('请勿分享二维码和链接。');
   if (options.terminal) print('允许申请终端。每次仍需电脑批准。');
   else if (!server.terminal.available) print('需要终端时，先按 t 启用，再按 p 配对。');
   // 把二维码放在链接之后，只为主机指纹和操作提示各留一行。
-  const {columns,rows}=ui.size || output;
-  const fits=columns > qr[0].length && (!rows || rows >= qr.length+2);
-  if (!fits) print('窗口较小。请复制链接，或放大后按 p 重新生成。');
+  const screen=ui.size || output, width=qr[0].length+1, height=qr.length+2;
+  const fits=()=>screen.columns>=width && (!screen.rows || screen.rows>=height);
+  const draw=()=>{for (const row of qr) print('\x1b[30;107m'+row+'\x1b[0m');};
+  const fingerprint=()=>print('核对主机指纹  '+server.fingerprint);
+  if (!fits()) print('可复制链接，或将窗口放大到 '+width+' 列、'+height+' 行查看二维码。');
   print(link);
-  if (fits) for (const row of qr) print('\x1b[30;107m'+row+'\x1b[0m');
-  print('核对主机指纹  '+server.fingerprint);
+  if (fits()) {draw();fingerprint();return;}
+  fingerprint();
+  return waitForQr({screen,expires,signal:ui.signal,fits,
+    live:()=>!ui.stopped() && !missingAddress(server.address,ui) && current(),
+    draw:()=>{print('');draw();fingerprint();ui.refresh?.();}});
 }
 
-async function requestInvite(server,ui) {
-  try { await displayInvite(server,ui); }
+async function requestInvite(server,ui,network) {
+  try { return await displayInvite(server,ui,network); }
   catch (error) {
     if (error.name==='AbortError') throw error;
     // 邀请失败不影响已配对的手机或正在执行的任务，也不自动再签发。
@@ -471,6 +558,7 @@ async function menu(session,ui) {
   function commands() {
     print('p 邀请    n 地址    d 设备');
     print('m 助手    t 终端    q 停止');
+    if (ui.checkDesktop) print('u 检查电脑端更新');
     if (server.presence) print(server.presence.active ? 'l 关闭附近找回' : 'l 让已配对手机找回电脑');
     if (canManage) print('k 专用 API Key 和模型');
     const options=[];
@@ -483,13 +571,16 @@ async function menu(session,ui) {
   session.invite=false;
   showAddress(server,ui,false,requested);
   commands();
-  if (requested && !ui.stopped()) await requestInvite(server,ui);
+  if (requested && !ui.stopped()) ui.cancelQr=await requestInvite(server,ui,session.network);
   while (!ui.stopped()) {
-    const key=command(await ask('操作（? 帮助） '));
+    let key;
+    try { key=command(await ask('操作（? 帮助） ')); }
+    finally { ui.cancelQr?.(); ui.cancelQr=undefined; }
+    if (await checkedUpdate(key,ui)) { commands(); continue; }
     if (key==='k' && canManage) { await keys.menu(config.agents,ui,true); commands(); continue; }
     if (key==='n') { showAddress(server,ui,true); continue; }
     if (key==='l' && server.presence) { await server.presence.toggle(ui,confirmation); continue; }
-    if (key==='p') { await requestInvite(server,ui); continue; }
+    if (key==='p') { ui.cancelQr=await requestInvite(server,ui,session.network); continue; }
     if (key==='s' && canSave) {
       summary(config,print);
       if (confirmation(await ask('记住以上启动设置？不含终端 [y/N] '))) remember(session,ui);
@@ -524,13 +615,18 @@ async function menu(session,ui) {
 
 async function main(argv) {
   const flags = parse(argv);
-  if (flags.help) { line(help); return; }
+  const local=updates.current();
+  if (flags.help || flags.hostVersion) {
+    if (flags.help) line(help);
+    line(updates.label(local));
+    return;
+  }
   // 在检查系统权限、生成身份和运行任何子进程之前收起电脑端的私有配置。
-  const ready = claudeConfigured();
-  const geminiReady = geminiConfigured();
+  const ready = !flags.checkDesktop && claudeConfigured();
+  const geminiReady = !flags.checkDesktop && geminiConfigured();
   standardUser();
-  check(flags.headless || (input.isTTY && output.isTTY),flags.install||flags.update?'interactive_only':'invalid_request');
-  line('豆芽电脑端');
+  check(flags.headless || (input.isTTY && output.isTTY),flags.install||flags.update||flags.checkDesktop?'interactive_only':'invalid_request');
+  if (!flags.checkDesktop) line(updates.label(local));
   if (flags.headless && !ready && (!flags.agents || flags.agents.includes('CLAUDE'))) {
     line('Claude Code 暂不可用。请在电脑设置独立的 DOUYA_ANTHROPIC_API_KEY，检查服务地址后重启。不使用订阅登录。');
   }
@@ -573,18 +669,24 @@ async function main(argv) {
       await manager.close();
     }
   }
+  const checkDesktop=()=>updates.check(local,{
+    ask,print:line,signal:quit.signal,cancel:(until,phase)=>ask(phase+'时按回车取消'+(server?'，原服务保持运行':'')+'。\n',until),
+  });
   try {
+    if (flags.checkDesktop) return await checkDesktop();
     if (flags.install || flags.update) {
       const agentId=flags.install||flags.update;
       const job=await install([agentId],{agentId,action:flags.install?'install':'update'});
       if (job?.state!=='ready') process.exitCode=1;
       return;
     }
+    if (!flags.headless) line('u 检查电脑端更新');
     const ui={
-      root:privateDir(storageRoot()),defaultLaunch:argv.length===0,
-      ask,secret,print:line,install,discover,offers:addresses,suggestAddress,stopped:()=>stopped,signal:quit.signal,
-      start:config=>startHost({...config, change:(event,job) => {
-        if (event==='paired') line('\n手机已配对。请在手机上选择助手。');
+      root:privateDir(storageRoot()),checkDesktop:flags.headless?undefined:checkDesktop,defaultLaunch:argv.length===0,
+      ask,secret,print:line,install,discover,offers:addresses,networkPlan,stopped:()=>stopped,signal:quit.signal,
+      pickFolder:flags.headless?undefined:folderPicker(),refresh:()=>dialog?.prompt(true),
+      start:(config,beforeListen)=>startHost({...config,beforeListen, change:(event,job) => {
+        if (event==='paired') { ui.cancelQr?.(); line('\n手机已配对。请在手机上选择助手。'); }
         if (event==='revoked') line('\n已撤销设备授权。');
         if (event==='maintenance') maintenanceUI.progress(job,line);
         if (event==='terminal') terminalUI.progress(job,line);

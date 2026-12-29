@@ -21,11 +21,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="Douya CI ") as folder:
         dest = Path(folder).resolve()
         # 在临时目录只归档发布脚本允许的电脑端文件，复用正式发布的比对逻辑。
-        version = "0.1.65-ci"
+        version = "0.0.1"
         with zipfile.ZipFile(dest / f"Tanuki-{version}-source.zip", "w") as source:
             for name in release["HOST_KIT"]:
                 source.write(ROOT / name, "Tanuki-" + version + "/" + name)
-        kit = release["desktop_kit"](ROOT, dest, version)
+        kit = release["desktop_kit"](ROOT, dest, version, "workspacecheck")
         cache = os.environ.get("DOUYA_PORTABLE_CACHE") or str(dest / "cache")
         options = ["--offline"] if os.environ.get("DOUYA_PORTABLE_OFFLINE") == "1" else []
         subprocess.run([sys.executable, "-B", str(scripts / "package-desktop-host.py"),

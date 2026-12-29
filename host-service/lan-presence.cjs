@@ -179,4 +179,4 @@ function createPresence({address,port,paired},{interfaces=networkInterfaces,sock
   }
   return {toggle,recheck,stop,get active(){return !!active;}};
 }
-module.exports={createPresence,lanInterface};
+module.exports={createPresence,lanInterface,selectedLink};

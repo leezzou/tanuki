@@ -107,14 +107,17 @@ class AppReleaseTests(unittest.TestCase):
             archive.writestr("Tanuki-0.1.1/host-service/test/private.cjs", "excluded")
             archive.writestr("Tanuki-0.1.1/host-service/ci/pty.cjs", "excluded")
             archive.writestr("Tanuki-0.1.1/host-service/terminal-runtime/node_modules/node-pty/pty.node", "excluded")
-        result = release.desktop_kit(root, directory, "0.1.1")
+        result = release.desktop_kit(root, directory, "0.1.1", "workspacecheck")
         self.assertEqual(directory / "douya-host.zip", result)
         original = result.read_bytes()
-        self.assertEqual(original, release.desktop_kit(root, directory, "0.1.1").read_bytes())
+        self.assertEqual(original, release.desktop_kit(root, directory, "0.1.1", "workspacecheck").read_bytes())
         with zipfile.ZipFile(result) as kit:
             expected = {"Douya-Host/" + name for name in release.HOST_KIT.values()}
-            self.assertEqual(expected, set(kit.namelist()))
-            self.assertEqual(len(expected), len(release.HOST_KIT))
+            stamp = "Douya-Host/host-service/release.json"
+            self.assertEqual(expected | {stamp}, set(kit.namelist()))
+            self.assertEqual(len(kit.namelist()), len(release.HOST_KIT) + 1)
+            self.assertEqual(json.loads(kit.read(stamp)), dict(schemaVersion=1, version="0.1.1", channel="workspacecheck"))
+            self.assertNotIn("host-service/release.json", release.HOST_KIT)
             for name in ("startup-profile.cjs", "lan-presence.cjs", "terminal.cjs", "terminal-runtime.cjs", "terminal-ui.cjs",
                          "terminal-install.cjs", "TERMINAL.md", "native-assistants.cjs", "opencode-assistant.cjs", "gemini-assistant.cjs", "key-store.cjs", "key-menu.cjs",
                          "qwen-approval.json", "NATIVE-ASSISTANTS.md"):
@@ -124,21 +127,30 @@ class AppReleaseTests(unittest.TestCase):
             self.assertTrue(kit.getinfo("Douya-Host/start.command").external_attr >> 16 & 0o100)
             for origin, name in release.HOST_KIT.items():
                 self.assertEqual((root / origin).read_bytes(), kit.read("Douya-Host/" + name))
+        (root / "host-service/release.json").write_bytes(b"not used")
+        result = release.desktop_kit(root, directory, "0.1.1", "production")
+        with zipfile.ZipFile(result) as kit:
+            self.assertEqual(json.loads(kit.read(stamp))["channel"], "production")
+            self.assertIn("Douya-Host/host-service/desktop-update.cjs", kit.namelist())
+        self.assertEqual(original, release.desktop_kit(root, directory, "0.1.1", "workspacecheck").read_bytes())
+        for v, ch in (("0.1.01", "workspacecheck"), ("1.2.3-ci", "production"), ("1.0.2", "invalid")):
+            with self.assertRaisesRegex(ValueError, "版本号"):
+                release.desktop_kit(root, directory, v, ch)
         terminal = root / "host-service/terminal-runtime.cjs"
         data = terminal.read_bytes()
         terminal.write_bytes(b"x" * len(data))
         with self.assertRaises(ValueError):
-            release.desktop_kit(root, directory, "0.1.1")
+            release.desktop_kit(root, directory, "0.1.1", "workspacecheck")
         self.assertEqual(original, result.read_bytes())
         terminal.write_bytes(data)
         (root / "host-service/host.cjs").write_text("mismatch")
         with self.assertRaises(ValueError):
-            release.desktop_kit(root, directory, "0.1.1")
+            release.desktop_kit(root, directory, "0.1.1", "workspacecheck")
         self.assertEqual(original, result.read_bytes())
         with zipfile.ZipFile(source, "w") as archive:
             archive.writestr("Tanuki-0.1.1/README.md", "unrelated")
         with self.assertRaises(ValueError):
-            release.desktop_kit(root, directory, "0.1.1")
+            release.desktop_kit(root, directory, "0.1.1", "workspacecheck")
         self.assertEqual(original, result.read_bytes())
 
     def test_cli_missing_version_cannot_trigger_a_build(self):

@@ -564,10 +564,23 @@ test('手机可直接复制非默认端口的 IPv6 地址，已配对时不提�
   await f.use(session,'n','q');
   assert.equal(f.lines.filter(s=>s==='[fd12:3456::12]:41356').length,2);
   assert.equal(f.lines.filter(s=>s.includes('连接电脑 → 豆芽电脑端 → 更改地址')).length,2);
-  assert.ok(f.lines.some(s=>s.includes('无需重新配对')));
+  assert.equal(f.lines.filter(s=>s.includes('只换地址') && s.includes('无需重新配对')).length,2);
+  assert.equal(f.lines.filter(s=>s.includes('原项目、助手和权限')).length,2);
   assert.ok(f.lines.some(s=>s.includes('p') && s.includes('扫新码')));
   assert.equal(f.ops.includes('pair'),false);
   assert.ok(!f.lines.some(s=>s.includes('合成手机') || s.includes('fixture')));
+});
+
+test('扫码时不能把其他项目的配对记录当作当前授权',async t=>{
+  const f=oneOption(t);
+  const session=await f.open([f.dir,'p']);
+  session.server.devices=()=>[{name:'原项目的手机',id:'fixture',created:Date.now()}];
+  session.server.fingerprint='fixture';
+  session.server.pair=()=>({link:'douya-host://fixture',expires:Date.now()+120000});
+  await f.use(session,'q');
+  assert.ok(f.lines.some(s=>s.includes('只换地址') && s.includes('更改地址')));
+  assert.ok(f.lines.some(s=>s.includes('原项目、助手和权限')));
+  assert.ok(!f.lines.some(s=>s.includes('已配对手机选「更改地址」，保留原授权')));
 });
 
 test('确认期间旧记忆已被忘记时不使用预览里的旧设置启动',async t=>{
@@ -600,8 +613,9 @@ test('切换网络后运行中的旧窗口无法用失效地址覆盖已有记�
   assert.equal(f.ops.includes('pair'),false);
 });
 
-test('首次建议仅限一个常见物理网络的内网地址，不推荐虚拟、多地址或不明接口',()=>{
-  const card=(...values)=>network(...values).synthetic;
+test('首次建议须能核对局域网地址和网卡，不选虚拟、同级多地址或不明接口',()=>{
+  const card=(...values)=>network(...values).synthetic.map(row=>({...row,netmask:'255.255.255.0'}));
+  assert.equal(suggestAddress({en0:card(homeAddress),wg0:card(otherAddress)}),homeAddress);
   for (const nic of ['en0','wlan0','enp0s31f6','Ethernet 2','Wi-Fi','以太网']) {
     assert.equal(suggestAddress({[nic]:card(homeAddress)}),homeAddress);
   }
@@ -609,17 +623,100 @@ test('首次建议仅限一个常见物理网络的内网地址，不推荐虚�
     {}, {utun1:card(homeAddress)}, {unknown:card(homeAddress)}, {vEthernet:card(homeAddress)},
     {en0:card('100.82.1.2')}, {en0:card('127.0.0.1')}, {en0:card('203.0.113.8')},
     {eth0:card('192.168.1.255')}, {en0:card(homeAddress,otherAddress)},
-    {en0:card(homeAddress),eth0:card(homeAddress)}, {en0:card(homeAddress),wg0:card(otherAddress)},
+    {en0:card(homeAddress),eth0:card(homeAddress)}, {en0:card(homeAddress),eth0:card(otherAddress)},
   ]) assert.equal(suggestAddress(interfaces),'');
 });
 
 function oneOption(t) {
   const f=sample(t);
-  f.ui.suggestAddress=()=>homeAddress;
+  f.ui.networkPlan=()=>({preferred:{address:homeAddress,label:'局域网 · en0',link:'en0/24'}});
   const discover=f.ui.discover;
   f.ui.discover=async scope=>(await discover(scope)).slice(0,1);
   return f;
 }
+
+test('系统选择只返回目录，取消、错误和敏感目录都不能监听，拖入仍然可用',async t=>{
+  const f=oneOption(t);
+  const privateFolder=path.join(f.base,'.ssh');
+  fs.mkdirSync(privateFolder);
+  const answers=[null,Error('synthetic-private'),privateFolder,f.root,f.dir];
+  f.ui.pickFolder=async()=>{
+    const next=answers.shift();
+    if(next instanceof Error)throw next;
+    return next;
+  };
+  assert.equal(await f.open(['o','o','o','o','']),null);
+  assert.equal(f.runs.length,0);
+  assert.deepEqual(f.ops,[]);
+  assert.ok(!f.lines.join('\n').includes('synthetic-private'));
+  assert.equal(await f.open(['o','']),null);
+  assert.equal(f.runs.length,0);
+  assert.ok(!fs.existsSync(f.record));
+  const result=await f.open(['"'+f.dir+'"','p']);
+  assert.equal(result.config.dir,f.dir);
+  assert.ok(result.invite);
+});
+
+test('多个助手及多网卡可直接核对、换助手再扫码，只允许已选一个对话助手',async t=>{
+  const f=sample(t);
+  f.ui.pickFolder=async()=>f.dir;
+  f.ui.offers=()=>[homeAddress,otherAddress,'127.0.0.1'];
+  f.ui.networkPlan=()=>({preferred:{address:homeAddress,label:'无线网络 · WLAN',link:'WLAN/24'}});
+  assert.equal(await f.open(['o','']),null);
+  assert.ok(!f.runs.length && !fs.existsSync(f.record));
+  assert.equal(f.ops.length,1);
+  const text=f.lines.join('\n');
+  for(const marker of ['扫码连接',f.dir,'Codex','1.0.0','Pi','只读','文件  关闭','终端  关闭','安装申请  关闭',
+    '无线网络 · WLAN',homeAddress+':48428','可能产生费用'])assert.ok(text.includes(marker),marker);
+  const first=await f.open(['o','p']);
+  assert.equal(f.prompts.length,2);
+  assert.ok(first.invite);
+  assert.deepEqual(first.config.agents,['CODEX']);
+  assert.deepEqual(first.config.permissions,['chat']);
+  assert.equal(first.config.address,homeAddress);
+  const second=await f.open([f.dir,'2','p']);
+  assert.equal(f.prompts.length,3);
+  assert.ok(second.invite);
+  assert.deepEqual(second.config.agents,['PI']);
+  assert.deepEqual(second.config.permissions,['chat']);
+  assert(!fs.existsSync(f.record));
+  assert.equal(f.ops.filter(v=>v==='discover').length,3);
+  assert(!f.ops.includes('pair'));
+});
+
+test('建议网卡归属变化或助手版本变化都要重新确认，不能偷换地址或程序',async t=>{
+  const f=oneOption(t);
+  const add=link=>{f.ui.networkPlan=()=>({preferred:{address:homeAddress,label:'局域网 · en0',link}});};
+  add('en0/24');
+  assert.equal(await f.open([f.dir,()=>{add('en1/24');return 'p';},'']),null);
+  assert.equal(f.runs.length,0);
+  f.ui.start=async(config,verify)=>{
+    verify([{id:'CODEX',name:'Codex',version:'2.0.0',available:true}]);
+    assert.fail('不能在助手更换后继续');
+  };
+  await assert.rejects(f.open([f.dir,'p']),{code:'stale'});
+  assert(!fs.existsSync(f.record));
+});
+
+test('小窗口放大时仅展示正在等待的二维码，取消和换页后不再绘制',async t=>{
+  const {EventEmitter}=require('node:events');
+  const f=oneOption(t);
+  const session=await f.open([f.dir,'p']);
+  let issued=0;
+  session.server.fingerprint='fixture';
+  session.server.pair=()=>{issued++;return {link:'douya-host://fixture',expires:Date.now()+120000};};
+  const size=f.ui.size=Object.assign(new EventEmitter(),{columns:50,rows:10});
+  const enlarge=()=>{size.columns=120;size.rows=60;size.emit('resize');};
+  await f.use(session,()=>{enlarge();return 'q';});
+  assert.equal(issued,1);
+  assert(f.lines.some(text=>text.includes('\x1b')));
+  assert.equal(size.listenerCount('resize'),0);
+  size.rows=10;
+  await f.use(session,'p','n',()=>{enlarge();return 'q';});
+  assert.equal(issued,2);
+  assert(!f.lines.some(text=>text.includes('\x1b')));
+  assert.equal(size.listenerCount('resize'),0);
+});
 
 test('首次只需目录和 p，范围核对后仅邀请一次，回车和仅启动均不签发邀请',async t=>{
   const f=oneOption(t);
@@ -655,7 +752,7 @@ test('首次只需目录和 p，范围核对后仅邀请一次，回车和仅启
   assert(!f.lines.includes(link));
 });
 
-test('多助手必须输入编号，多个地址不能跳过选择。换地址后再次确认',async t=>{
+test('没有唯一可信建议时仍需手选助手和地址，换地址后再次确认',async t=>{
   const f=sample(t);
   assert.equal(await f.open([f.dir,'']),null);
   f.ui.offers=()=>[homeAddress,otherAddress,'127.0.0.1'];
@@ -670,9 +767,9 @@ test('多助手必须输入编号，多个地址不能跳过选择。换地址�
 
 test('快捷建议发生变化时不沿用 p，启动后网络断开也不签发邀请',async t=>{
   const f=oneOption(t);
-  assert.equal(await f.open([f.dir,()=>{ f.ui.suggestAddress=()=>''; return 'p'; },'']),null);
+  assert.equal(await f.open([f.dir,()=>{ f.ui.networkPlan=()=>({}); return 'p'; },'']),null);
   assert(!f.runs.length);
-  f.ui.suggestAddress=()=>homeAddress;
+  f.ui.networkPlan=()=>({preferred:{address:homeAddress,label:'局域网 · en0',link:'en0/24'}});
   const session=await f.open([f.dir,'p']);
   f.ui.offers=()=>['127.0.0.1'];
   await f.use(session,'q');
@@ -725,4 +822,43 @@ test('两个入口脚本共用最低 Node 版本和官方安装入口，不会�
       assert.equal(result,wanted);
     }
   }
+});
+
+test('同级局域网无法推荐时只需选地址，确认前仍能更换项目或退回详细设置',async t=>{
+  const f=sample(t);
+  const choices=new Map([homeAddress,otherAddress].map((address,i)=>[address,
+    {address,label:'局域网 · en'+i,link:'en'+i+'/24'}]));
+  f.ui.networkPlan=()=>({choices});
+  f.ui.offers=()=>[homeAddress,otherAddress,'127.0.0.1'];
+  const session=await f.open([f.dir,'2','p']);
+  assert.equal(f.prompts.length,3);
+  assert.equal(session.config.address,otherAddress);
+  assert.deepEqual(session.config.permissions,['chat']);
+  assert.deepEqual(session.config.agents,['CODEX']);
+  assert(f.lines.some(s=>s.includes('en1') && s.includes(otherAddress)));
+  assert(!fs.existsSync(f.record));
+  assert.equal(await f.open([f.dir,'1','o','']),null);
+  const last=await f.open([f.dir,'1','c','','1,2','2','1','p']);
+  assert.deepEqual(last.config.agents,['CODEX','PI']);
+  assert.deepEqual(last.config.permissions,['chat']);
+  assert.equal(f.ops.filter(v=>v==='discover').length,3);
+  assert.equal(f.runs.length,2);
+});
+
+test('只有回环时能刷新本机地址，网络归属再次变化不得签发邀请',async t=>{
+  const f=oneOption(t);
+  f.ui.networkPlan=()=>({choices:new Map()});
+  f.ui.offers=()=>['127.0.0.1'];
+  const session=await f.open([f.dir,()=>{
+    const current={address:homeAddress,label:'局域网 · en0',link:'en0/24'};
+    f.ui.networkPlan=()=>({choices:new Map([[homeAddress,current]]),preferred:current});
+    f.ui.offers=()=>[homeAddress,'127.0.0.1'];
+    return 'r';
+  },'1','p']);
+  assert.equal(session.config.address,homeAddress);
+  assert.ok(session.invite);
+  f.ui.networkPlan=()=>({choices:new Map()});
+  await f.use(session,'q');
+  assert.ok(!f.ops.includes('pair'));
+  assert(f.lines.some(line=>line.includes('网络已变化')));
 });

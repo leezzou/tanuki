@@ -18,7 +18,7 @@ const phases = [
   'npm timeout',
   'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout', 'service display name',
   'Windows identity generation', 'TLS context', 'HTTPS peer verification',
-  'PTY test installation', 'native PTY', 'PTY HTTPS approval', 'PTY installer tests', 'synthetic nearby announcements',
+  'PTY test installation', 'native PTY', 'PTY HTTPS approval', 'PTY installer tests', 'synthetic nearby announcements', 'synthetic desktop updates', 'synthetic first connection',
 ];
 const required = [
   '官方 Codex app-server', '官方 Codex 生成原生本轮审批', '官方 Codex 中止',
@@ -184,6 +184,10 @@ async function run() {
     tests(env, 'service');
     phase = 32;
     tests(env, 'lan-presence');
+    phase = 33;
+    tests(env, 'desktop-update');
+    phase = 34;
+    tests(env, 'first-connect');
     phase = 3;
     install(root, env);
     phase = 5;

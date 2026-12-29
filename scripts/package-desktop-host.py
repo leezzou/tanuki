@@ -119,7 +119,7 @@ KIT = {"LICENSE", "THIRD_PARTY_NOTICES", "README.md", "start.cmd", "start.comman
 KIT.update("host-service/" + name for name in """
 host.cjs protocol.cjs identity.cjs access.cjs adapters.cjs service.cjs sessions.cjs session-store.cjs
 files.cjs FILES.md SESSIONS.md maintenance.cjs maintenance-ui.cjs MAINTENANCE.md startup-profile.cjs lan-presence.cjs
-native-assistants.cjs opencode-assistant.cjs gemini-assistant.cjs key-store.cjs key-menu.cjs
+native-assistants.cjs opencode-assistant.cjs gemini-assistant.cjs key-store.cjs key-menu.cjs desktop-update.cjs first-connect.cjs release.json
 qwen-approval.json NATIVE-ASSISTANTS.md terminal.cjs terminal-runtime.cjs terminal-ui.cjs
 terminal-install.cjs TERMINAL.md
 """.split())
@@ -130,6 +130,26 @@ def checkout(path):
     require(file.is_file() and file.resolve() == file and 0 < file.stat().st_size <= 2 * BLOCK,
             f"缺少源码或来源异常 {path}")
     return file.read_bytes()
+
+
+def check_stamp(data):
+    message = "电脑端版本标记不完整，请用同一渠道重新生成便携包"
+    require(0 < len(data) <= 512, message)
+
+    def unique(pairs):
+        row = dict(pairs)
+        require(len(row) == len(pairs), message)
+        return row
+
+    try:
+        row = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    part = r"(?:0|[1-9][0-9]{0,7})"
+    require(isinstance(row, dict) and set(row) == {"schemaVersion", "version", "channel"}
+            and type(row["schemaVersion"]) is int and row["schemaVersion"] == 1
+            and isinstance(row["version"], str) and re.fullmatch(rf"{part}\.{part}\.{part}", row["version"])
+            and row["channel"] in ("workspacecheck", "production"), message)
 
 
 def load_kit(kit):
@@ -144,8 +164,13 @@ def load_kit(kit):
                     "便携包包含无效文件")
             name = item.filename[len(PREFIX):]
             relative = "host-service/" + name if name in ("README.md", "start.cmd", "start.command") else name
-            data = source.read(item)
-            require(checkout(relative) == data, f"便携包与本次源码不一致 {relative}")
+            if name == "host-service/release.json":
+                require(item.file_size <= 512, "电脑端版本标记超过长度限制")
+                data = source.read(item)
+                check_stamp(data)
+            else:
+                data = source.read(item)
+                require(checkout(relative) == data, f"便携包与本次源码不一致 {relative}")
             if name not in ("start.cmd", "start.command"):
                 files[name] = data
     return files

@@ -4,27 +4,31 @@
 
 ## 第一次使用
 
-手机点「连接电脑 → 电脑怎么准备？ → 豆芽电脑端」。选**电脑**的系统和处理器，点「复制电脑端下载链接」，在电脑打开链接。已经有二维码时直接点「去扫码」。
+手机打开「连接电脑」。如果电脑已显示二维码，点第一项「扫码连接电脑」。第一次使用可点「电脑怎么准备？ → 豆芽电脑端」。选**电脑**的系统和处理器，点「复制电脑端下载链接」，在电脑打开链接。
 
-也可以直接在电脑上下载对应的 0.1.65 版本。以下六个包均含 Node.js 和 npm，无需全局安装。它们不包含助手、账号或配对信息。
+也可以直接在电脑上下载对应的 0.1.71 版本。以下六个包均含 Node.js 和 npm，无需全局安装。它们不包含助手、账号或配对信息。
 
 | 系统 | Intel 或 AMD | ARM64 | 启动 |
 |---|---|---|---|
-| Windows | [Intel / AMD](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host-windows-x64.zip) | [Windows ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host-windows-arm64.zip) | 双击 `start.cmd` |
-| Mac | [Intel](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host-macos-x64.zip) | [Apple 芯片](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host-macos-arm64.zip) | 打开 `start.command` |
-| Linux | [x64](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host-linux-x64.zip) | [ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host-linux-arm64.zip) | 在解压目录运行 `./start.sh` |
+| Windows | [Intel / AMD](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host-windows-x64.zip) | [Windows ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host-windows-arm64.zip) | 双击 `start.cmd` |
+| Mac | [Intel](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host-macos-x64.zip) | [Apple 芯片](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host-macos-arm64.zip) | 打开 `start.command` |
+| Linux | [x64](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host-linux-x64.zip) | [ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host-linux-arm64.zip) | 在解压目录运行 `./start.sh` |
 
-Windows 看「系统 → 关于 → 系统类型」。Mac 在苹果菜单选择「关于本机」。Linux 的 aarch64 对应 ARM64。请核对[同版附件和摘要](https://github.com/leezzou/tanuki/releases/tag/v0.1.65)，完整解压到新目录，使用普通用户打开。系统要求与升级见[电脑端说明](../host-service/bundle/PORTABLE.md)。已有 Node.js 22.13 或更新版也可以选 [douya-host.zip](https://github.com/leezzou/tanuki/releases/download/v0.1.65/douya-host.zip)，其 Linux 入口为 `./start.command`。
+Windows 看「系统 → 关于 → 系统类型」。Mac 在苹果菜单选择「关于本机」。Linux 的 aarch64 对应 ARM64。请核对[同版附件和摘要](https://github.com/leezzou/tanuki/releases/tag/v0.1.71)，完整解压到新目录，使用普通用户打开。系统要求与升级见[电脑端说明](../host-service/bundle/PORTABLE.md)。已有 Node.js 22.13 或更新版也可以选 [douya-host.zip](https://github.com/leezzou/tanuki/releases/download/v0.1.71/douya-host.zip)，其 Linux 入口为 `./start.command`。
 
-1. 启动后将可信项目文件夹拖到窗口，按回车。电脑会查找已安装的官方 CLI。没有可用助手时按 m 并按提示确认安装。Claude Code 和 Gemini CLI 用电脑专用的 [API Key](../host-service/README.md#在电脑配置-claude-和-gemini)。
-2. 核对项目、助手和地址。文件、终端和安装申请默认关闭，需要更改时输入 c。Linux 和 macOS 首次配对需要 OpenSSL，Windows 使用系统 PowerShell 与 .NET。
-3. 电脑输入 p 启动并显示二维码。看到 sp 选项时也可以用它记住设置并邀请。打开手机的「连接电脑」，扫码或粘贴连接信息。没显示二维码或已过期时，放大电脑窗口再按 p，旧码随即失效。二维码和链接三分钟内有效，只能用一次。不要发给其他人。
+1. 打开启动窗口。看到 `o` 选项时输入 `o` 并按回车，通过系统选择可信的项目文件夹。也能拖入文件夹或输入完整路径。电脑会列出已安装的助手。没有可用助手时在助手列表按 `m`。Claude Code 和 Gemini CLI 使用电脑专用的 [API Key](../host-service/README.md#在电脑配置-claude-和-gemini)。
+2. 核对项目、助手、地址和权限。可以用列表编号改助手、用 `a` 改网络。在快捷设置里按 `c` 查看详细权限。文件浏览、远程终端和安装申请默认关闭。Linux 和 macOS 首次配对需要 OpenSSL，Windows 使用系统 PowerShell 与 .NET。
+3. 输入 `p` 并回车启动，出现二维码后用手机扫码，核对电脑身份再确认。窗口过小时先放大。过期后按 `p` 发出新邀请，旧码随即失效。每次邀请三分钟内有效且仅能使用一次，不要发给别人。看到 `sp` 选项时，可以同时记住下次启动设置。只有地址变化且项目、助手与权限未变时，才可按原授权更改地址。
 4. 在左侧栏点这台电脑和助手。新建对话，发送消息。要切换设备，直接从侧栏选择即可。临时断网时电脑可以继续执行，回来后先看原任务，不重复发送。
 5. 在电脑窗口输入 p 为另一部手机配对，输入 d 检查设备并撤销授权，输入 q 主动退出。退出服务可能中断仍在执行的工作。
 
 电脑端由豆芽独立实现，直接使用本机官方 CLI。手机与电脑通过独立协议建立连接，配对和任务管理都不依赖 DSH 或 DSH Go。
 
 想记住项目和权限，在电脑端输入 s 保存。下次打开电脑端，确认范围并按 y。手机使用原配对。换了网络可以在电脑输入 n 查看地址，在手机「连接电脑 → 豆芽电脑端 → 更改地址」输入新地址。只有原身份和证书核验通过才会保存。更换授权前先在电脑按 d 撤销旧设备，再在手机移除旧连接。新配对不继承旧会话。
+
+## 检查电脑端更新
+
+在项目选择、核对设置或运行时输入 `u`，查看当前渠道的版本和对应系统包。确认下载前核对系统、处理器和文件名。按 `y` 下载，检查或下载时按回车可取消，服务仍在运行。校验完成后请手动解压到新目录，待任务结束停止旧服务再启动新版本。保留普通账号与原项目，不要把旧配对文件发到其他设备。详情见[更新说明](../host-service/README.md#更新电脑端)。
 
 ## 已配对的电脑换了网络
 

@@ -32,9 +32,10 @@ function terminal(input, output, signal) {
     hidden?.cancel();
     keyboard.destroy();
   });
-  async function ask(question) {
+  async function ask(question, until) {
     waiting = true;
-    try { return await dialog.question(question, { signal }); }
+    // 下载完成时只撤销这一行的取消提示，保留原服务的对话和退出信号。
+    try { return await dialog.question(question, { signal: until ? AbortSignal.any([signal, until]) : signal }); }
     finally { waiting = false; }
   }
   function secret() {

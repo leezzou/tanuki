@@ -81,7 +81,7 @@ class ComputerConnectionDeviceTest {
 
     private class Choices {
         var scanner by mutableStateOf(ComputerScanSession())
-        var guideFirst by mutableStateOf(true)
+        var promoteGuide by mutableStateOf(true)
         var desktopReviews = 0
         var enabled by mutableStateOf(true)
         var address by mutableStateOf<String?>(null)
@@ -123,7 +123,7 @@ class ComputerConnectionDeviceTest {
                     Column(Modifier.width(260.dp).height(240.dp).verticalScroll(rememberScrollState())) {
                         ComputerEntryCard(
                             enabled = fixture.enabled && fixture.address == null,
-                            guideFirst = fixture.guideFirst,
+                            promoteGuide = fixture.promoteGuide,
                             scanner = fixture.scanner,
                             onAddress = { fixture.address = "" }
                         ) { code ->
@@ -636,13 +636,21 @@ class ComputerConnectionDeviceTest {
         }
     }
 
-    @Test fun noHistoryShowsTheGuideFirstEvenOnANarrowScreen() {
+    @Test fun scanFirstWithPreparationBeforeAdvancedSetupOnANarrowScreen() {
         val fixture = choices()
-        compose.onNodeWithText("电脑怎么准备？").assertIsDisplayed()
-        compose.onNodeWithText("粘贴连接信息").assertIsNotDisplayed()
-        compose.runOnIdle { fixture.guideFirst = false }
-        compose.onNodeWithText("输入电脑地址").assertIsDisplayed()
-        compose.onNodeWithText("电脑怎么准备？").assertIsNotDisplayed()
+        val scan = compose.onNodeWithText("扫码连接电脑")
+        val guide = compose.onNodeWithText("电脑怎么准备？")
+        val address = compose.onNodeWithText("输入电脑地址")
+        scan.assertIsDisplayed().assertHasClickAction()
+        guide.assertExists()
+        assertTrue(scan.fetchSemanticsNode().positionInRoot.y < guide.fetchSemanticsNode().positionInRoot.y)
+        assertTrue(guide.fetchSemanticsNode().positionInRoot.y < address.fetchSemanticsNode().positionInRoot.y)
+        val paste = compose.onNodeWithText("粘贴连接信息")
+        assertTrue(guide.fetchSemanticsNode().positionInRoot.y < paste.fetchSemanticsNode().positionInRoot.y)
+        compose.runOnIdle { fixture.promoteGuide = false }
+        scan.assertIsDisplayed()
+        guide.assertIsNotDisplayed()
+        assertTrue(address.fetchSemanticsNode().positionInRoot.y < guide.fetchSemanticsNode().positionInRoot.y)
         compose.runOnIdle {
             assertNull(fixture.scanner.request)
             assertEquals(0, fixture.launches)
@@ -765,6 +773,9 @@ class ComputerConnectionDeviceTest {
                 val download = ComputerDownload(system, cpu)
                 compose.onNodeWithText(download.file).performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText(system.launcher, substring = true).assertExists()
+                compose.onNodeWithText("有 o 选项时", substring = true).assertExists()
+                compose.onNodeWithText("输入完整路径", substring = true).assertExists()
+                compose.onNodeWithText("核对项目、助手和网络", substring = true).assertExists()
                 compose.onNodeWithText("Douya-Host 文件夹", substring = true).assertDoesNotExist()
                 compose.onNodeWithText("复制电脑端下载链接").assertHasClickAction()
                 compose.onNodeWithText("node ", substring = true).assertDoesNotExist()

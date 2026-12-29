@@ -330,3 +330,16 @@ test('新电脑证书声明可验证的本机 DNS 名，重启仍然使用同一
   assert.equal(again.hostId,server.hostId);
   assert.equal(again.fingerprint,server.fingerprint);
 });
+
+test('启动时助手核对失效，监听前终止并释放本机资源',async t=>{
+  const f=setup(t);
+  const listen=t.mock.method(https.Server.prototype,'listen',()=>assert.fail('不能监听'));
+  await assert.rejects(f.start({beforeListen:rows=>{
+    assert.deepEqual(rows.map(item=>[item.id,item.version,item.available]),[['CODEX','1.0',true]]);
+    throw Object.assign(Error('stale'),{code:'stale'});
+  }}),{code:'stale'});
+  assert.equal(listen.mock.callCount(),0);
+  listen.mock.restore();
+  const server=await f.start();
+  assert.deepEqual(server.devices(),[]);
+});
