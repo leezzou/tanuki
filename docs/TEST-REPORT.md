@@ -20,6 +20,12 @@
 
 未测真实相机扫码、家庭局域网、跨公网、Root、Windows 图形桌面、Mac 从浏览器下载后的系统安全提示。此处的 Codex 用真实 CLI 和合成推理，未在桌面上使用私人账号或计费渠道。
 
+### 电脑端证书兼容性修订
+
+- 首次平台检查 52510654497 中 8 项通过，macOS 15 便携包的 TLS 初始化失败。本地复现于 Python 3.14 和 OpenSSL 4.1.1，Python 3.9 和 LibreSSL 2.8.3 未复现。原证书没有主机名，新增主机名回归在旧实现失败。
+- 新建的电脑身份使用带 douya-host.localhost 域名的自签名证书。Unix 使用临时配置，Windows 使用 .NET SubjectAlternativeNameBuilder。仍以配对时核对的指纹验证主机。实测先用旧程序创建身份再换新程序，原 Host ID 和指纹不变。
+- 修订后 node --test host-service/test/service.test.cjs 共 6 项通过。macOS ARM64 的两套 TLS 环境均通过 portable.py --run，离线 Ubuntu ARM64 容器也通过。重做一次 Mac 便携包到手机的图片配对、证书确认、官方 Codex 两轮合成任务及撤销，观测到两次模型请求。已清理临时图和测试端口。此次修订未改 Android 代码，沿用以上签名包。
+
 ## 2026-12-29 · 豆芽 0.1.64 · 流式回复、文件差异与对话设置
 
 基线 f2455251ad26e770c8a1e3b50c051d58e4da277d 是 0.1.63 的合并提交。该版修订经独立复核、GitHub verify 52502129378 通过。八份预发布附件摘要已核对。

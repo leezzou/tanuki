@@ -160,7 +160,7 @@ def paired(home, port, invite, project):
                      id=str(uuid.uuid4()), method=method, params=params)
         body = json.dumps(frame).encode("ascii")
         with socket.create_connection(("127.0.0.1", port), timeout=10) as connection:
-            with context.wrap_socket(connection, server_hostname="Douya Host") as tls:
+            with context.wrap_socket(connection, server_hostname="douya-host.localhost") as tls:
                 digest = hashlib.sha256(tls.getpeercert(binary_form=True)).digest()
                 check(base64.urlsafe_b64encode(digest).decode().rstrip("=") == pin)
                 header = (f"POST /v1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"

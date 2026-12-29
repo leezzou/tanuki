@@ -78,8 +78,10 @@ function makeIdentity(root, target) {
       // 由系统 CNG 在内存中生成本服务的密钥。只在专属目录落盘，不向标准输出或系统证书库写密钥。
       // 直接生成 Node.js 能加载的 PEM，避开不同 Windows 版本的 PFX 默认算法差异。
       ps('$k=[Security.Cryptography.RSACng]::new(2048);try{' +
-        '$r=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=Douya Host",$k,'+
+        '$r=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=douya-host.localhost",$k,'+
         '[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1);' +
+        '$san=[Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new();'+
+        '$san.AddDnsName("douya-host.localhost");$r.CertificateExtensions.Add($san.Build());'+
         '$c=$r.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5),[DateTimeOffset]::UtcNow.AddYears(2));' +
         'function Write-Pem($file,$label,[byte[]]$bytes){' +
         '$p=[IO.Path]::Combine($env:DOUYA_ACL_PATH,$file);' +
@@ -94,9 +96,18 @@ function makeIdentity(root, target) {
     } else {
       const openssl = ['/usr/bin/openssl','/usr/local/bin/openssl','/opt/homebrew/bin/openssl'].find(f => fs.existsSync(f));
       check(openssl, 'unsupported');
+      // OpenSSL 4 拒绝带空格的服务器名称。只给新身份写入本机 DNS 名，已有设备继续按原指纹配对。
+      // 用配置文件声明 SAN，兼容不支持 -addext 的系统 LibreSSL。
+      write('host.cnf', [
+        '[req]', 'distinguished_name=subject', 'x509_extensions=server', 'prompt=no',
+        '[subject]', 'CN=douya-host.localhost', '[server]', 'subjectAltName=DNS:douya-host.localhost',
+        'basicConstraints=critical,CA:FALSE',
+        'extendedKeyUsage=serverAuth', 'subjectKeyIdentifier=hash', ''
+      ].join('\n'));
       execFileSync(openssl, ['req','-new','-x509','-newkey','rsa:2048','-nodes','-sha256','-days','730',
-        '-subj','/CN=Douya Host','-keyout','identity.key','-out','certificate'],
+        '-config','host.cnf','-keyout','identity.key','-out','certificate'],
         {cwd:dir, env:{PATH:'/usr/bin:/bin'}, timeout:30000, stdio:'ignore'});
+      fs.unlinkSync(path.join(dir,'host.cnf'));
       for (const f of ['identity.key','certificate']) fs.chmodSync(path.join(dir,f),0o600);
     }
     fs.renameSync(dir,target);

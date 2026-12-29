@@ -316,3 +316,17 @@ test('两台手机刷新并同时发送时共享探测，目标助手无需等�
   await until(()=>launched===3);
   assert.deepEqual(calls,['PI','CODEX','CODEX']);
 });
+
+test('新电脑证书声明可验证的本机 DNS 名，重启仍然使用同一身份', async t => {
+  const lab = setup(t);
+  const server = await lab.start();
+  const file = path.join(lab.root,'identity','certificate');
+  const cert = new X509Certificate(fs.readFileSync(file));
+  assert.equal(cert.checkHost('douya-host.localhost',{subject:'never'}),'douya-host.localhost');
+  assert.equal(cert.checkHost('other.localhost'),undefined);
+  assert.equal(hash(cert.raw),server.fingerprint);
+  await server.close();
+  const again = await lab.start();
+  assert.equal(again.hostId,server.hostId);
+  assert.equal(again.fingerprint,server.fingerprint);
+});
