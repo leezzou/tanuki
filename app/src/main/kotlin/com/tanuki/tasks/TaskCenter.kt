@@ -165,8 +165,17 @@ internal class TaskCenter(
         return true
     }
 
+    /** 只为原生 DSH 通知读取范围。设置尚在恢复时不按默认值放行，失败沿用静默策略。 */
+    suspend fun dshMode(host: String, session: String): String {
+        prepared.join()
+        return if (prepared.isCancelled) "quiet" else alerts.effective(dshAlertScope(host, session))
+    }
+
     private fun update(): TaskPage {
-        val page = book.refresh(lanes())
+        val current = lanes()
+        val page = book.refresh(current)
+        // 重试可能直接完成且更换任务号。即使记录已恢复、没有新增事件，也要核对旧待确认卡。
+        alerts.reconcileWaiting(current)
         if (page.dirty) save()
         for (change in page.changes) {
             val now = change.now

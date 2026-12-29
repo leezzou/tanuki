@@ -30,6 +30,16 @@ import kotlinx.coroutines.withContext
 internal interface HostVault {
     suspend fun read(): List<HostCredential>
     suspend fun write(all: List<HostCredential>)
+    suspend fun replaceAddress(expected: HostCredential, address: DesktopAddress)
+}
+
+// 只能替换刚刚通过身份核对的原设备的地址，授权内容一律从锁内重读的记录取得。
+internal fun List<HostCredential>.withVerifiedAddress(
+    expected: HostCredential, address: DesktopAddress,
+): List<HostCredential> {
+    val old = singleOrNull { it.deviceId == expected.deviceId } ?: throw HostFailure("stale")
+    hostCheck(old.sameBinding(expected) && old.endpoint != address.text, "stale")
+    return map { if (it === old) old.atAddress(address) else it }
 }
 
 private fun privateDirectory(context: Context): () -> File {
@@ -49,7 +59,7 @@ internal class EncryptedHostVault(
     private val root by lazy(directory)
     private val pending = Ciphertext()
     private val vault by lazy { factory(pending) }
-    private var observed: Set<Pair<String, String>>? = null
+    private var observed: Set<Triple<String, String, String>>? = null
 
     private class Ciphertext : KeyValueStore {
         var value: String? = null
@@ -120,15 +130,26 @@ internal class EncryptedHostVault(
         hostCheck(all.size <= MAX_HOSTS, "capacity")
         val devices = all.toList()
         hostCheck(unique(devices), "conflict")
-        access { file, context ->
-            // 先核对原档。密钥失效时绝不能误当首次使用，用空快照覆盖已有电脑。
-            val before = load(file)
-            // 另一实例可能在本次读取后增加了电脑。旧清单不得误删其他实例刚刚提交的记录。
-            hostCheck(observed == null || observed == identities(before), "stale")
+        commit { before ->
             for (device in devices) {
                 val previous = before.firstOrNull { it.hostId == device.hostId || it.deviceId == device.deviceId }
                 hostCheck(previous == null || previous.sameBinding(device), "conflict")
             }
+            devices
+        }
+    }
+
+    override suspend fun replaceAddress(expected: HostCredential, address: DesktopAddress) {
+        commit { before -> before.withVerifiedAddress(expected, address) }
+    }
+
+    private suspend fun commit(transform: (List<HostCredential>) -> List<HostCredential>) {
+        access { file, context ->
+            // 先核对原档。密钥失效时绝不能误当首次使用，用空快照覆盖已有电脑。
+            val before = load(file)
+            // 另一实例可能已新增、移除电脑或更新地址。旧清单不得覆盖后续提交。
+            hostCheck(observed == null || observed == identities(before), "stale")
+            val devices = transform(before)
             pending.value = null
             context.ensureActive()
             HostCredential.seal(devices, vault)
@@ -153,7 +174,7 @@ internal class EncryptedHostVault(
         const val CIPHER_LIMIT = 2 * 1024 * 1024
         const val MAX_HOSTS = 16
 
-        fun identities(all: List<HostCredential>) = all.map { it.hostId to it.deviceId }.toSet()
+        fun identities(all: List<HostCredential>) = all.map { Triple(it.hostId, it.deviceId, it.endpoint) }.toSet()
 
         fun unique(all: List<HostCredential>) =
             all.map { it.hostId }.toSet().size == all.size && all.map { it.deviceId }.toSet().size == all.size

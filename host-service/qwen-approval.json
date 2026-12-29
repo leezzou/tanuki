@@ -1,0 +1,7 @@
+{
+  "$version": 4,
+  "tools": { "approvalMode": "default" },
+  "memory": { "enableManagedAutoMemory": false, "enableManagedAutoDream": false },
+  "general": { "enableAutoUpdate": false },
+  "permissions": { "ask": ["Read", "read_file", "Write", "write_file", "Edit", "edit"] }
+}

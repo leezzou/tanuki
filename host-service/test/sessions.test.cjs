@@ -985,3 +985,19 @@ test('回执丢失只补历史，旧界面不能在下一轮结束后再补发�
   await tick();
   assert.equal((await f.history(req)).filter(row => row.type === 'user').length, 2);
 });
+
+test('电脑停用单款助手时只中断它的任务，其他会话继续接收结果', async t => {
+  const f = fixture(t);
+  const codex = await f.active();
+  const sessionId = (await f.call(open('CLAUDE'))).sessionId;
+  const task = { ...turn(sessionId), agentId: 'CLAUDE' };
+  await f.call(task);
+  await tick();
+  const claude = f.adapters.at(-1);
+  await f.engine.resetAgent('CLAUDE');
+  assert.deepEqual(f.calls.filter(([name]) => name === 'close'), [['close', sessionId]]);
+  assert.equal(await claude.emit(task, 'complete'), false);
+  assert.equal(await codex.adapter.emit(codex.req, 'complete'), true);
+  const status = Object.fromEntries((await f.list()).map(s => [s.agentId, s.state]));
+  assert.deepEqual(status, { CODEX: 'completed', CLAUDE: 'interrupted' });
+});

@@ -14,6 +14,30 @@ const {startHost} = require('../service.cjs');
 
 function verify(condition) { if (!condition) throw new Error('invalid fixture state'); }
 
+// 只给受控设备提供一个收发固定字符的内存端口。这里绝不加载原生终端或执行手机输入。
+function echoTerminal() {
+  const seen = [];
+  const runtime = {probe:()=>({available:true,reason:''}),open(_root,spec,sink) {
+    verify(!seen.length && spec.cols===80 && spec.rows===24);
+    seen.push('open');
+    return {ready:Promise.resolve(),
+      async resize(cols,rows){verify(cols===91 && rows===31);seen.push('size');},
+      async write(text){verify(text==='一');seen.push('write');sink.data('已收一');},
+      async close(){seen.push('close');}
+    };
+  }};
+  const source = require('node:vm').compileFunction(fs.readFileSync(path.join(__dirname,'../terminal.cjs'),'utf8'),
+    ['module','require']);
+  const loaded={exports:{}};
+  source(loaded,k=>{
+    if (k==='./terminal-runtime.cjs') return runtime;
+    if (k==='./identity.cjs' || k==='./protocol.cjs') return require('../'+k.slice(2));
+    verify(['node:fs','node:path'].includes(k));
+    return require(k);
+  });
+  return {seen,create:loaded.exports.createTerminal};
+}
+
 async function run(real) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'douya-device-')));
   const home = path.join(root,'home');
@@ -24,7 +48,7 @@ async function run(real) {
   process.env = {HOME:home, USERPROFILE:home, CODEX_HOME:path.join(home,'.codex'),
     TMPDIR:temp,TMP:temp,TEMP:temp,LANG:'en_US.UTF-8',APPDATA:home,LOCALAPPDATA:home,PATH:env.PATH,
     ...(process.platform==='win32'?{SystemRoot:env.SystemRoot,WINDIR:env.WINDIR}:{})};
-  let a, b, api, control, issued=false, released=false, answered=false, finishedA=false, fault=false;
+  let a, b, api, control, reserve, issued=false, released=false, answered=false, finishedA=false, fault=false;
   const count={A:0,B:0};
   const gate = Promise.withResolvers();
   const stop = Promise.withResolvers();
@@ -96,12 +120,29 @@ async function run(real) {
       await once(api,'listening');
       configureCodex({home},'http://127.0.0.1:'+api.address().port+'/v1');
     }
-    a=await startHost({...folder('A'),adapters:mock('A'),permissions:['chat','files.read','files.write']});
-    b=await startHost({...folder('B'),...(real?{allowExtensions:true}:{adapters:mock('B')})});
+    const echo=echoTerminal();
+    a=await startHost({...folder('A'),adapters:mock('A'),permissions:['chat','files.read','files.write','terminal'],
+      foreground:true,newTerminal:echo.create});
+    const optionsB={...folder('B'),...(real?{allowExtensions:true}:{adapters:mock('B')})};
+    b=await startHost(optionsB);
+    // 在 adb 设置映射前保留新端口。先完成第一轮，再以相同会话库和身份启动新的服务实例。
+    reserve=net.createServer(socket=>socket.destroy());
+    reserve.listen(0,'127.0.0.1');
+    await once(reserve,'listening');
     async function command(operation){
       if(operation==='begin'&&!issued) {
         issued=true;
-        return [a.pair().link,b.pair().link];
+        return [a.pair({terminal:true}).link,b.pair().link];
+      }
+      if(operation==='allow-echo' && issued && !released) {
+        const [item]=a.terminal.list();
+        verify(!echo.seen.length && item?.state==='pending');
+        verify((await a.terminal.approve(item.terminalId)).state==='running');
+        return 'echo';
+      }
+      if(operation==='echo-done' && issued && !released) {
+        verify(echo.seen.join(',')==='open,size,write,close');
+        return 'closed';
       }
       if(operation==='release'&&issued&&!released){
         for (let n=0;n<1800&&(!answered||!count.B)&&!fault;n++) await delay(20);
@@ -111,6 +152,15 @@ async function run(real) {
         for(let n=0;n<1500&&(!finishedA||b.stats().active)&&!fault;n++) await delay(20);
         verify(!fault && finishedA && !b.stats().active);
         return 'released';
+      }
+      if(operation==='restart-b'&&released&&reserve?.listening) {
+        verify(count.B===1 && !b.stats().active && b.devices().length===1);
+        const port=reserve.address().port;
+        await b.close();
+        await new Promise(resolve=>reserve.close(resolve));
+        b=await startHost({...optionsB,port});
+        verify(b.devices().length===1 && b.port===port && count.B===1);
+        return port;
       }
       if(operation==='stop-a'&&finishedA){
         await a.close();
@@ -122,7 +172,7 @@ async function run(real) {
       }
       throw new Error('unexpected');
     }
-    // 合成命令只接收固定的四个动作，测试数据不进入 instrumentation 命令行或诊断输出。
+    // 合成命令只接收固定的七个动作，测试数据不进入 instrumentation 命令行或诊断输出。
     control=net.createServer(socket=>{
       sockets.add(socket);
       socket.on('close',()=>sockets.delete(socket));
@@ -140,7 +190,7 @@ async function run(real) {
     });
     control.listen(0,'127.0.0.1');
     await once(control,'listening');
-    process.stdout.write(JSON.stringify({ports:[control.address().port,a.port,b.port]})+'\n');
+    process.stdout.write(JSON.stringify({ports:[control.address().port,a.port,b.port,reserve.address().port]})+'\n');
     process.stdin.once('end',stop.resolve);
     process.stdin.once('data',stop.resolve);
     process.once('SIGTERM',stop.resolve);
@@ -153,6 +203,7 @@ async function run(real) {
     gate.resolve();
     for(const item of sockets) item.destroy();
     control?.close();
+    if(reserve?.listening) reserve.close();
     await Promise.allSettled([a?.close(),b?.close()]);
     api?.closeAllConnections();
     api?.close();

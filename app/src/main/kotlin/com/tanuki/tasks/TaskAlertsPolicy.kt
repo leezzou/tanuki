@@ -12,6 +12,9 @@ internal data class AlertScope(val host: String, val agent: String = "", val ses
     override fun toString() = "AlertScope"
 }
 
+/** 任务列表与原生 DSH 事件必须使用同一个设备键。通知点击链接的主机摘要是另一套标识。 */
+internal fun dshAlertScope(host: String, session: String) = AlertScope(host, "DSH", session)
+
 private fun digest(text: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(
     MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
 )
@@ -153,6 +156,23 @@ internal class TaskAlertPolicy {
         visible.remove(slot)
         visible[slot] = TaskAlertNotice(slot, state, UUID.randomUUID().toString(), branch, key, receipt)
         return true
+    }
+
+    /** 同一在线会话只暴露一个当前回合。切换回合时仅撤销过期的待确认卡，保留历史结果。
+     * 掉线、目录缺失或身份冲突都不代表审批已处理。不能把上次显示的标题当作身份。 */
+    fun reconcileWaiting(lanes: List<TaskLane>): Boolean {
+        if (visible.values.none { it.state == "waiting" }) return false
+        var changed = false
+        for ((scope, candidates) in lanes.groupBy { it.scope }) {
+            val lane = candidates.singleOrNull() ?: continue
+            if (!lane.online || !lane.canOpen || lane.silent) continue
+            val branch = scope.branch() ?: continue
+            val now = lane.pulse
+            val waiting = now?.takeIf { it.state == "waiting" }?.let { taskKey(branch, it.id) }
+            if (visible.values.removeAll { it.state == "waiting" && it.branch == branch && it.task != waiting })
+                changed = true
+        }
+        return changed
     }
 
     fun clear(scope: AlertScope, task: String): Boolean {

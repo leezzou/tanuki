@@ -81,6 +81,8 @@ class AppReleaseTests(unittest.TestCase):
                 item.write_bytes(f"synthetic {name}".encode())
                 archive.write(item, "Tanuki-0.1.1/" + name)
             archive.writestr("Tanuki-0.1.1/host-service/test/private.cjs", "excluded")
+            archive.writestr("Tanuki-0.1.1/host-service/ci/pty.cjs", "excluded")
+            archive.writestr("Tanuki-0.1.1/host-service/terminal-runtime/node_modules/node-pty/pty.node", "excluded")
         result = release.desktop_kit(root, directory, "0.1.1")
         self.assertEqual(directory / "douya-host.zip", result)
         original = result.read_bytes()
@@ -89,9 +91,22 @@ class AppReleaseTests(unittest.TestCase):
             expected = {"Douya-Host/" + name for name in release.HOST_KIT.values()}
             self.assertEqual(expected, set(kit.namelist()))
             self.assertEqual(len(expected), len(release.HOST_KIT))
+            for name in ("startup-profile.cjs", "terminal.cjs", "terminal-runtime.cjs", "terminal-ui.cjs",
+                         "terminal-install.cjs", "TERMINAL.md", "native-assistants.cjs", "opencode-assistant.cjs", "gemini-assistant.cjs", "key-store.cjs", "key-menu.cjs",
+                         "qwen-approval.json", "NATIVE-ASSISTANTS.md"):
+                self.assertIn("Douya-Host/host-service/" + name, kit.namelist())
+            self.assertFalse(any("/ci/" in name or "/test/" in name or "/node_modules/" in name or
+                                 name.endswith(".node") for name in kit.namelist()))
             self.assertTrue(kit.getinfo("Douya-Host/start.command").external_attr >> 16 & 0o100)
             for origin, name in release.HOST_KIT.items():
                 self.assertEqual((root / origin).read_bytes(), kit.read("Douya-Host/" + name))
+        terminal = root / "host-service/terminal-runtime.cjs"
+        data = terminal.read_bytes()
+        terminal.write_bytes(b"x" * len(data))
+        with self.assertRaises(ValueError):
+            release.desktop_kit(root, directory, "0.1.1")
+        self.assertEqual(original, result.read_bytes())
+        terminal.write_bytes(data)
         (root / "host-service/host.cjs").write_text("mismatch")
         with self.assertRaises(ValueError):
             release.desktop_kit(root, directory, "0.1.1")

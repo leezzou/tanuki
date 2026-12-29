@@ -207,6 +207,27 @@ internal class DeepSeekBroker(
         catch (_: Exception) { false }
     }
 
+    // 只允许本机账号本人确认的一次固定短句。这里不接受外部正文，也不生成可供助手使用的授权。
+    suspend fun probe(pick: ModelProbePick, owner: () -> Boolean, started: () -> Unit, output: ProbeReply) {
+        require(validDeepSeekId(pick.id) && pick.agent.isEmpty())
+        val checked = deepSeekRequest(pick.model, ModelProbes.prompt(pick.model, false), allowThinking = false)
+        var usedToken: String? = null
+        try {
+            ModelProbes.asOwner(pick) {
+                val token = withContext(agentStorageIo) {
+                    val row = profiles.get(pick.id)
+                    check(owner() && row.isDeepSeek() && pick.matches(row))
+                    credential(pick.id)
+                }
+                usedToken = token
+                api.stream(token, checked, started, output)
+            }
+        } catch (error: PlanApiFailure) {
+            if (error.status == 401) usedToken?.let { invalidate(pick.id, it, pick.revision) }
+            throw error
+        }
+    }
+
     suspend fun stream(choice: PlanSelection, data: ByteArray, started: () -> Unit, output: OutputStream) {
         var usedToken: String? = null
         try {

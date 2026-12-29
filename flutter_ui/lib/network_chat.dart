@@ -38,11 +38,209 @@ bool _downloads(Wire desk) =>
     desk['permissions'] is List &&
     (desk['permissions'] as List).contains('files.read');
 
+String _desktopAgentDetail(Wire desk, Wire item) {
+  final gemini = item['id'] == 'GEMINI';
+  final fileApprovals = item['id'] == 'QWEN' || item['id'] == 'OPENCODE';
+  if (item['available'] != true) {
+    if (gemini) return '请在电脑上检查 CLI 版本、API Key 和模型';
+    return fileApprovals ? '请在电脑上检查版本和配置' : '未找到可用的程序';
+  }
+  final version = item['version'] as String? ?? '';
+  final installed = version.isEmpty ? '已安装' : version;
+  if (gemini) return '$installed · 仅对话 · 电脑 API Key';
+  if (!fileApprovals) return installed;
+  // 文件权限属于本次配对，不能沿用本机或另一台电脑的设置。
+  final permissions = desk['permissions'];
+  final scope = permissions is List && permissions.contains('files.write')
+      ? '读写文件需确认'
+      : _downloads(desk)
+      ? '读取文件需确认'
+      : '仅对话';
+  return '$installed · $scope';
+}
+
+bool _hasDesktopTerminal(Wire desk) =>
+    desk['phase'] == 'online' &&
+    desk['terminal'] == true &&
+    desk['ticket'] is String &&
+    (desk['ticket'] as String).isNotEmpty &&
+    desk['permissions'] is List &&
+    // 临时许可由宿主核对当前设备和配对版本，不能写入二维码签发的长期权限。
+    ((desk['permissions'] as List).contains('terminal') ||
+        desk['terminalTemporary'] == true);
+
+bool _hasDesktopCode(Wire desk) =>
+    desk['phase'] == 'online' &&
+    desk['terminalCode'] is String &&
+    RegExp(r'^[0-9a-f]{8}$').hasMatch(desk['terminalCode'] as String);
+
+void _openDesktopTerminal(BuildContext context, ChatModel chat, Wire shown) {
+  bool current() {
+    final now = chat.desktop;
+    return _hasDesktopTerminal(now) &&
+        now['ticket'] == shown['ticket'] &&
+        now['id'] == shown['id'];
+  }
+
+  if (!_hasDesktopTerminal(shown) || !current()) return;
+  TerminalPage page() => TerminalPage(
+    desktopScope: shown['ticket'] as String,
+    desktopName: shown['name'] as String? ?? '电脑',
+    sessionId: 'desktop',
+    onSession: (_) {},
+    stillConnected: current,
+  );
+  FocusManager.instance.primaryFocus?.unfocus();
+  chat.home.currentState?.closeDrawer();
+  unawaited(
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ListenableBuilder(
+          listenable: chat,
+          child: page(),
+          // 只有原连接失效时更新终端，避免每个聊天增量都触发终端重建。
+          builder: (_, child) => current() ? child! : page(),
+        ),
+      ),
+    ),
+  );
+}
+
+// 刷新时宿主会重连并换票。面板只跟踪原设备、项目和会话，每次操作仍用当前票据。
+Future<void> _desktopConnection(
+  BuildContext context,
+  ChatModel chat,
+  Wire shown,
+) async {
+  if (!_hasDesktopCode(shown) || chat.desktop['ticket'] != shown['ticket'])
+    return;
+  FocusManager.instance.primaryFocus?.unfocus();
+  var expired = false;
+  var hadTerminal = _hasDesktopTerminal(shown);
+  final chosen = await showModalBottomSheet<Wire>(
+    context: context,
+    showDragHandle: true,
+    useSafeArea: true,
+    isScrollControlled: true,
+    sheetAnimationStyle: panelMotion(context),
+    builder: (ctx) => ListenableBuilder(
+      listenable: chat,
+      builder: (ctx, _) {
+        final now = chat.desktop;
+        final online = now['phase'] == 'online';
+        if (!const ['id', 'session', 'cwd'].every((k) => now[k] == shown[k]) ||
+            online && now['terminalCode'] != shown['terminalCode']) {
+          expired = true;
+        }
+        if (expired || !online) {
+          return SafeArea(
+            top: false,
+            child: ListTile(
+              title: Text(
+                expired
+                    ? '连接已变化，请重新打开'
+                    : now['phase'] == 'connecting'
+                    ? '正在刷新电脑能力…'
+                    : '电脑已断开，请重新连接',
+              ),
+              onTap: () => Navigator.pop(ctx),
+            ),
+          );
+        }
+        final terminal = _hasDesktopTerminal(now);
+        final temporary = terminal && now['terminalTemporary'] == true;
+        final paired =
+            now['permissions'] is List &&
+            (now['permissions'] as List).contains('terminal');
+        hadTerminal |= terminal;
+        final theme = Theme.of(ctx);
+        final status = temporary
+            ? '临时允许申请终端'
+            : terminal
+            ? '已允许申请终端'
+            : hadTerminal
+            ? '终端许可已失效'
+            : '终端尚未开放';
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('连接与权限', style: theme.textTheme.titleLarge),
+                const SizedBox(height: 6),
+                Text(
+                  '${now['name']} · ${now['cwd']}',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Text('本机编号', style: theme.textTheme.labelLarge),
+                Text(
+                  now['terminalCode'] as String,
+                  style: theme.textTheme.headlineMedium?.copyWith(
+                    letterSpacing: 2,
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Text(status, style: theme.textTheme.titleMedium),
+                const SizedBox(height: 4),
+                Text(
+                  terminal
+                      ? temporary
+                            ? '停用终端或退出电脑服务后，临时许可失效。新建终端仍需电脑批准。'
+                            : '每次新建终端都需电脑批准。'
+                      : paired
+                      ? '在电脑输入 t 启用终端，然后刷新。'
+                      : '在电脑输入 t 启用终端，再输入 t 选 a，填入本机编号。确认后在这里刷新。',
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  children: [
+                    if (terminal)
+                      FilledButton(
+                        onPressed: () => Navigator.pop(ctx, now),
+                        child: const Text('打开电脑终端'),
+                      ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => chat.desktopAction(now, 'refresh'),
+                      icon: const Icon(Icons.sync_rounded, size: 18),
+                      label: const Text('刷新电脑能力'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+  // 刷新、更换票据后原对话组件已重新创建，用当前主页打开，入口再核对新票据。
+  final home = chat.home.currentContext;
+  if (home != null &&
+      home.mounted &&
+      !expired &&
+      chosen != null &&
+      ModalRoute.of(home)?.isCurrent == true) {
+    _openDesktopTerminal(home, chat, chosen);
+  }
+}
+
 List<(String, IconData, String)> _networkShortcuts(Wire desk) => [
   ('hosts', Icons.devices_rounded, '设备'),
   if (_downloads(desk) && desk['phase'] == 'online')
     ('files', Icons.folder_outlined, '文件'),
-  ('refresh', Icons.sync_rounded, desk['phase'] == 'paused' ? '重新连接' : '刷新'),
+  if (_hasDesktopTerminal(desk))
+    ('desktopTerminal', Icons.terminal_rounded, '终端')
+  else
+    ('refresh', Icons.sync_rounded, desk['phase'] == 'paused' ? '重新连接' : '刷新'),
   ('back', Icons.arrow_back_rounded, '返回'),
 ];
 
@@ -420,6 +618,17 @@ class _NetworkChatState extends State<_NetworkChat>
       return;
     final text = _input.text;
     if (text.trim().isEmpty) return;
+    // 电脑端仍独立核验。先在手机提示，保留草稿以便改正。
+    if (shown['agent'] == 'QWEN') {
+      if (RegExp(r'^\s*[!/]').hasMatch(text)) {
+        chat.message('远程 Qwen Code 不支持以 ! 或 / 开头的指令');
+        return;
+      }
+      if (RegExp(r'(^|[^\\])@').hasMatch(text)) {
+        chat.message(r'远程 Qwen Code 不展开文件引用，普通 @ 请写成 \@');
+        return;
+      }
+    }
     if (utf8.encode(text).length > 65536) {
       chat.message('单条消息最多 64 KiB，请分开发送');
       return;
@@ -514,7 +723,11 @@ class _NetworkChatState extends State<_NetworkChat>
               PopupMenuButton<String>(
                 tooltip: '对话操作',
                 onSelected: (op) {
-                  if (op == 'care') {
+                  if (op == 'desktopTerminal') {
+                    _openDesktopTerminal(context, chat, desk);
+                  } else if (op == 'connection') {
+                    unawaited(_desktopConnection(context, chat, desk));
+                  } else if (op == 'care') {
                     _openCare();
                   } else if (op == 'close') {
                     unawaited(_confirm(op));
@@ -527,6 +740,16 @@ class _NetworkChatState extends State<_NetworkChat>
                 itemBuilder: (_) => [
                   if (_hasCare)
                     const PopupMenuItem(value: 'care', child: Text('助手与会话')),
+                  if (_hasDesktopCode(desk))
+                    const PopupMenuItem(
+                      value: 'connection',
+                      child: Text('连接与权限'),
+                    ),
+                  if (_hasDesktopTerminal(desk))
+                    const PopupMenuItem(
+                      value: 'desktopTerminal',
+                      child: Text('电脑终端'),
+                    ),
                   if (online && _downloads(desk))
                     const PopupMenuItem(value: 'files', child: Text('项目文件')),
                   const PopupMenuItem(value: 'hosts', child: Text('管理电脑')),
@@ -720,11 +943,7 @@ class _NetworkChatState extends State<_NetworkChat>
                     title: Text(
                       item['name'] as String? ?? item['id'] as String,
                     ),
-                    subtitle: Text(
-                      item['available'] == true
-                          ? (item['version'] as String? ?? '已安装')
-                          : '未找到可用的程序',
-                    ),
+                    subtitle: Text(_desktopAgentDetail(desk, item)),
                     enabled: !busy && !_pending && item['available'] == true,
                     trailing: const Icon(Icons.add_rounded),
                     onTap: () => _invoke('create', {'program': item['id']}),

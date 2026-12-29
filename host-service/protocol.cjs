@@ -11,6 +11,12 @@ const fields = ['v','hostId','agentId','sessionId','taskId','id','seq','method',
 const spec = Object.freeze({
   'host.pair':['invite','name'], 'host.info':[], 'host.agents':[], 'host.revoke':[],
   'agents.request':['action'], 'agents.status':['jobId'], 'agents.cancel':['jobId'],
+  'terminal.list':['workspaceId'], 'terminal.request':['workspaceId','cols','rows'],
+  'terminal.attach':['workspaceId','terminalId','expectedEpoch'],
+  'terminal.read':['workspaceId','terminalId','epoch','after','waitMs'],
+  'terminal.write':['workspaceId','terminalId','epoch','inputSeq','data'],
+  'terminal.resize':['workspaceId','terminalId','epoch','inputSeq','cols','rows'],
+  'terminal.close':['workspaceId','terminalId','epoch'],
   'files.list':['workspaceId','path','limit','cursor'],
   'files.read':['workspaceId','path','offset','limit','version'],
   'files.upload.begin':['workspaceId','path','size','sha256'],
@@ -51,7 +57,7 @@ function validate(r, hostId) {
   check(r.id && Number.isSafeInteger(r.seq) && r.seq >= 0 && typeof r.method === 'string');
   check(Object.hasOwn(spec, r.method), 'unsupported');
   check(object(r.params, spec[r.method]));
-  if (r.method.startsWith('host.') || r.method.startsWith('files.') ||
+  if (r.method.startsWith('host.') || r.method.startsWith('files.') || r.method.startsWith('terminal.') ||
       r.method === 'sessions.list' || r.method === 'sessions.page') {
     check(!r.agentId && !r.sessionId && !r.taskId && r.seq === 0);
   }

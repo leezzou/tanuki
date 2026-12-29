@@ -1,5 +1,35 @@
 # 测试现状
 
+## 2026-12-29 · 豆芽 0.1.62 · 电脑终端与模型调用修复
+
+基于 main 587d9602c2d4e98d4f3e9d67403623a9dcd327ef。上版 PR #152 的 Android 与桌面检查通过，0.1.61 八份附件摘要与本地一致。本次使用 Android 14 ARM64 的 Pixel_7_API_34_arm64，序列号 emulator-5582。仪器测试目标是独立的 com.tanuki.modern.rewrite.workspacecheck，豆芽环境中没有安装 DSH。参考应用单独安装，账号与文件没有互通。
+
+### 模型与浏览器
+
+- 初版调试包 SHA-256 为 34cc93a413be150b396235f769b01e46bd0dc303bf44313ec70ec1290b9f2d13。PRoot 中分别运行 OfficialCliTest#localGatewayTurn，在获授权的本地模型服务调用同一款 DeepSeek Flash。两种模型清单接口均能查询到三个选项，只选定具体模型，未启用自动路由。每个助手使用独立临时配置。下表为单次真实文字任务，首条答复和完成均从该次测试计时点起算。没有复用个人订阅。
+
+| 官方 CLI | 首条答复 | 完成 |
+|---|---:|---:|
+| Codex | 4877 ms | 6192 ms |
+| Claude Code | 2052 ms | 2120 ms |
+| Gemini CLI | 10068 ms | 11225 ms |
+| OpenCode | 4542 ms | 4594 ms |
+
+- Claude Code 的 BrowserLoopbackDeviceTest#claudeReadsPageMarker 通过。真实模型三轮推理，打开和读取模拟器中的测试网页，工具结果回传后回答包含该页标记，耗时 4425 ms。回收了测试配置。这不能证明用户个人登录渠道上的 403 已经消失。
+- SharedChannelDeviceTest#codexAndClaudeKeepPinnedModels 与 #deepSeekUnauthorizedOnlyBlocksSharedLogin 分别通过。两助手固定到各自模型并发调用、暂停授权、错误类型为 text/plain 的流、403 与 401 的影响范围均以合成上游验证。Node 的 test-plan 与 test-model-gateway 选定回归分别 21 与 20 项，包含工具调用后才出现的上游错误。未将文字、工具及合成请求合计成全流程。
+- BrowserColdStartDeviceTest 首次手动可见 5416 ms，工具首次调用 70 ms、可见 3349 ms。整页截图、尾部像素和 AI 缩放测试通过。DshCookieIsolationTest 使用合成凭据通过三项。TaskCenterDeviceTest#watchStopAndRouteAnApproval 通过。
+
+### 电脑、终端与切换地址
+
+- 在独立的 macOS ARM64 测试目录，电脑端 node --test 最后一轮 220 项中 218 项通过，两项实际 CLI 回环另行启用并通过。Qwen Code 0.32.0 和 OpenCode 2.6.7 调用合成模型。ci/platform.cjs --pty 实际安装 node-pty，验证了 macOS 的原生 PTY 与 HTTPS 审批。新增并发探测另测 29 项，计数有重叠。六项合成慢查询的调度时间一次由 46.51 秒降到 15.50 秒，单项延迟 120 ms 的五次中位数均为 121.7 ms。真实电脑耗时还受 CLI 和网络影响。
+- 在 macOS 真实 TTY 下用合成助手和网卡检查简化配对。只有一个常用地址和一位助手时，从七次输入简化为项目路径与确认两次。未用实体手机扫码。
+- scripts/test-desktop-hosts.py --clean-base-emulator emulator-5582 --codex 初跑在 restart-address 失败。Android 加密存储把修改地址也视作重新绑定。改为持锁核对旧身份及地址后只替换地址，常规保存仍禁止改变绑定。修订调试包 SHA-256 为 fa22be04d1238922411c66103aba2b5c5d69beeb0365a04d0e931744cde65361。重跑两个本机 HTTPS 服务、官方 Codex 合成模型、改端口、拒绝冒名主机、掉线补读与终端授权代次检查通过，模拟器网络已恢复。此处的终端为内存回显，真实 PTY 见上项。
+- JVM 首轮 48 项通过。修订版选定 HostVaultTest、DesktopAddressTest、ModelProbesTest 共 27 项，26 项通过，1 项断言错误。改用等价绑定比较解密后重建的对象，单独补跑该用例通过。Flutter 修复终端路由、尺寸和登录入口后，desktop_terminal_test.dart、network_chat_test.dart 共 54 项通过。
+
+### 交付与性能
+
+开发签名 ARM64 预发布包 com.tanuki.modern.workspacecheck，versionCode 67，minSdk 26，targetSdk 28。构建 4 分 19 秒，54,093,563 字节，SHA-256 为 2ce27e480061d737d6e5027376d0f0957a4910738e0bc9a663f986c836540077。通过 APK 原生组件和 Magpie 打包检查。确认发布包签名与上版一致，adb install -r 覆盖 0.1.61，核对安装前后摘要、应用身份与首次安装时间。冷启动成功，仍显示原 Codex 与合成模型。三次 am start -S -W 的 TotalTime 为 1393、1374、1578 ms，中位数 1393 ms，0.1.61 为 1518 ms。期间另装参考应用并在测量前停止其引擎。样本少，不据此推定普遍加速。未验证物理手机、Root 容器、跨公网穿透、个人付费渠道与实体多电脑。Windows 与 Linux 结果以本版后续 CI 为准。
+
 ## 2026-12-29 · 豆芽 0.1.61 · 跨设备协作与开机启动
 
 ### 基线及参数

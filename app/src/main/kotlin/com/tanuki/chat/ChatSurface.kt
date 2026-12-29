@@ -257,6 +257,7 @@ internal fun ChatSurface(
                 .collect { channel.invokeMethod("keyboardPixels", it) }
         }
     }
+    val terminalOwner by rememberUpdatedState(hostView)
     DisposableEffect(engine) {
         val connection = holder.acquire()
         val tools = if (agents.relayOnly) null else ToolsBridge(
@@ -265,6 +266,7 @@ internal fun ChatSurface(
                 currentHub?.submitTeam(session, child, modelSession(), submit) == true
             }
         )
+        tools?.desktopTarget = { terminalOwner?.desktop }
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->

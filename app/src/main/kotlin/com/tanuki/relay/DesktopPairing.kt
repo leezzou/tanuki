@@ -3,14 +3,19 @@ package com.tanuki.relay
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.tanuki.host.net.DesktopAddress
 import com.tanuki.host.net.DesktopNetwork
+import com.tanuki.host.net.endpoint
 import com.tanuki.host.net.DesktopFiles
 import com.tanuki.host.net.DesktopFileSelection
 import com.tanuki.host.net.HostInvitation
@@ -49,18 +54,34 @@ internal fun DesktopInvitation(
     var removing by remember(invitation, known?.anchor) { mutableStateOf(false) }
     var attempted by remember(invitation) { mutableStateOf(false) }
     var waiting by remember(invitation) { mutableStateOf(false) }
-    val address = if (':' in invitation.address) "[${invitation.address}]" else invitation.address
+    val previous = state.paired.singleOrNull { it.anchor == known?.anchor }
     SecureComputerSheet("连接豆芽电脑端", close = { if (!waiting) close() }, closeLabel = "返回") {
-        Text("$address:${invitation.port}", style = MaterialTheme.typography.titleLarge)
+        Text(invitation.endpoint, style = MaterialTheme.typography.titleLarge)
         Text("请与电脑屏幕上的身份指纹核对。", style = MaterialTheme.typography.bodyMedium)
         Text(invitation.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
         if (state.loading || waiting) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(if (waiting) "正在配对并保存" else "正在检查本机记录")
+            Text(when {
+                !waiting -> "正在检查本机记录"
+                known != null -> "正在验证电脑身份与工作区"
+                else -> "正在配对并保存"
+            })
         } else if (known != null) {
-            if (known.device.fingerprint != invitation.fingerprint || known.device.address != invitation.address ||
-                known.device.port != invitation.port) {
-                Text("与已保存的电脑记录不一致，未更换原连接。请先核实电脑身份和地址。", color = MaterialTheme.colorScheme.error)
+            if (known.device.fingerprint != invitation.fingerprint || previous == null) {
+                Text("与已保存的电脑身份不符，已保留原连接。", color = MaterialTheme.colorScheme.error)
+            } else if (previous.endpoint != invitation.endpoint) {
+                Text("已配对「${known.name}」 · 原地址 ${previous.endpoint}")
+                Text("使用原来的授权核验新地址，保留工作区和会话。")
+                Button(modifier = Modifier.fillMaxWidth(), enabled = network.canEdit, onClick = {
+                    if (waiting || !network.canEdit) return@Button
+                    val destination = DesktopAddress.verified(known.device,invitation)
+                    waiting = true
+                    attempted = true
+                    scope.launch {
+                        try { network.relocate(previous,destination).join() } finally { waiting = false }
+                    }
+                }) { Text("核验并更新地址") }
+                if (attempted && state.problem.isNotBlank()) Text(state.problem, color = MaterialTheme.colorScheme.error)
             } else if (known.phase == "blocked") {
                 Text(known.problem.ifBlank { "请重新检查这台电脑的授权" }, color = MaterialTheme.colorScheme.error)
                 if (removing) {
@@ -112,9 +133,11 @@ internal fun DesktopInvitation(
 internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: () -> Unit) {
     val state by network.links.collectAsState()
     var pending by remember(network) { mutableStateOf<PairedDesktop?>(null) }
+    var moving by remember(network) { mutableStateOf<PairedDesktop?>(null) }
+    moving?.let { target -> AddressSheet(network,target) { moving = null } }
     var project by remember(network) { mutableStateOf<DesktopFileSelection?>(null) }
     project?.let { selection -> DesktopFiles(selection) { project = null } }
-    val available = enabled && !state.loading && !state.editing && pending == null && project == null
+    val available = enabled && !state.loading && !state.editing && pending == null && project == null && moving == null
     if (state.paired.isNotEmpty()) {
         Text("豆芽电脑端", style = MaterialTheme.typography.titleMedium)
         state.paired.forEach { item -> key(item.anchor) {
@@ -136,7 +159,10 @@ internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: 
                     Text(item.workspace, style = MaterialTheme.typography.bodyMedium)
                     if (item.problem.isNotBlank()) Text(item.problem, color = MaterialTheme.colorScheme.error)
                     TanukiDetails("连接与权限") {
-                        Text(item.endpoint)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(item.endpoint, modifier = Modifier.weight(1f))
+                            TextButton(enabled = available, onClick = { moving = item }) { Text("更改地址") }
+                        }
                         Text(item.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                         Text(item.agents.joinToString(" · "))
                         Text(when {
@@ -194,5 +220,57 @@ internal fun PairedDesktopList(network: DesktopNetwork, enabled: Boolean, open: 
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun AddressSheet(network: DesktopNetwork, previous: PairedDesktop, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val state by network.links.collectAsState()
+    var address by remember(previous) { mutableStateOf("") }
+    var waiting by remember(previous) { mutableStateOf(false) }
+    var issue by remember(previous) { mutableStateOf("") }
+    val destination = remember(address) {
+        try { DesktopAddress.parse(address.trim()) } catch (_: com.tanuki.host.net.HostFailure) { null }
+    }
+    SecureComputerSheet("更改地址", close = { if (!waiting) close() }) {
+        Text(previous.label,style = MaterialTheme.typography.titleLarge)
+        Text("原地址 ${previous.endpoint}")
+        Text("在电脑端按 n 查看地址。仍使用这台电脑的授权、工作区和会话。")
+        OutlinedTextField(
+            value = address, onValueChange = {
+                if (it.length <= 80) { address = it; issue = "" }
+            },
+            enabled = !waiting, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            label = { Text("新地址与端口") }, placeholder = { Text("192.168.1.23:48428") },
+            supportingText = { Text(when {
+                destination?.text == previous.endpoint -> "地址与已保存的相同"
+                destination == null && address.isNotBlank() -> "请填写 IP 和端口，例如 192.168.1.23:48428"
+                else -> "IPv6 地址需加方括号"
+            }) },
+        )
+        if (waiting) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text("正在验证电脑身份与工作区")
+        } else {
+            Button(enabled = network.canEdit && destination != null && destination.text != previous.endpoint,
+                modifier = Modifier.fillMaxWidth(), onClick = {
+                    if (waiting || !network.canEdit || destination == null) return@Button
+                    focus.clearFocus()
+                    waiting = true
+                    issue = ""
+                    scope.launch {
+                        try {
+                            network.relocate(previous,destination).join()
+                            val saved = network.links.value
+                            if (saved.paired.any { it.anchor == previous.anchor && it.endpoint == destination.text }) close()
+                            else issue = saved.problem.ifBlank { "地址未更新，请重试" }
+                        } finally { waiting = false }
+                    }
+                }) { Text("核验并更新地址") }
+        }
+        if (issue.isNotBlank()) Text(issue,color = MaterialTheme.colorScheme.error)
     }
 }

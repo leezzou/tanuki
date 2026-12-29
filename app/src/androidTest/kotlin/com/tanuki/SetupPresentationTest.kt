@@ -323,6 +323,7 @@ class SetupPresentationTest {
                     (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
             }
             val wrapper = ContextThemeWrapper(context.createConfigurationContext(config), R.style.Theme_Tanuki)
+            com.tanuki.browser.browserDrawing.prepare()
             view = WebView(wrapper).apply {
                 settings.javaScriptEnabled = true
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING))

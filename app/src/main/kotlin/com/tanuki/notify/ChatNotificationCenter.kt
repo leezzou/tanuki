@@ -38,7 +38,7 @@ class ChatNotificationCenter(
         refresh()
     }
 
-    fun onSignal(signal: ChatSignal, hostId: String) {
+    fun onSignal(signal: ChatSignal, hostId: String, taskMode: String) {
         if (!ChatNotificationRouting.validSessionId(signal.sessionId) || !ChatNotificationRouting.validHostId(hostId)) return
         // 不同主机可能使用同名会话，上一条连接的运行状态不能触发当前主机的完成通知。
         if (sourceId != signal.sourceId) {
@@ -50,27 +50,30 @@ class ChatNotificationCenter(
         when (signal.kind) {
             ChatSignalKind.STATUS -> {
                 val running = signal.running ?: return
-                if (!turns.observeStatus(sessionId, running)) return
+                val completed = turns.observeScopedStatus(sessionId, running, taskMode) {
+                    notifier.clearWaiting(sessionId, hostId)
+                }
+                if (!completed) return
                 emit(
                     ChatEvent(ChatEventType.TURN_COMPLETED, sessionId,
                         java.util.UUID.randomUUID().toString(), version, hostId),
-                    signal.visibleSessionId,
+                    signal.visibleSessionId, taskMode,
                 )
             }
             ChatSignalKind.ERROR -> emit(
                 ChatEvent(ChatEventType.ERROR, sessionId,
                     java.util.UUID.randomUUID().toString(), version, hostId),
-                signal.visibleSessionId,
+                signal.visibleSessionId, taskMode,
             )
             ChatSignalKind.APPROVAL -> emit(
                 ChatEvent(ChatEventType.PERMISSION_REQUEST, sessionId,
                     signal.eventId ?: return, version, hostId),
-                signal.visibleSessionId,
+                signal.visibleSessionId, taskMode,
             )
             ChatSignalKind.QUESTION -> emit(
                 ChatEvent(ChatEventType.WAITING_CONFIRMATION, sessionId,
                     signal.eventId ?: return, version, hostId),
-                signal.visibleSessionId,
+                signal.visibleSessionId, taskMode,
             )
         }
     }
@@ -83,12 +86,13 @@ class ChatNotificationCenter(
         )
     }
 
-    private fun emit(event: ChatEvent, visibleSessionId: String?) {
+    private fun emit(event: ChatEvent, visibleSessionId: String?, taskMode: String) {
         val decision = policy.decide(
             event = event,
             appForeground = appForeground,
             visibleSessionId = visibleSessionId.orEmpty(),
             permission = notifier.permissionState(),
+            taskMode = taskMode,
         )
         if (decision.notify) {
             try {
@@ -100,6 +104,7 @@ class ChatNotificationCenter(
                 lastSuppression = notifier.permissionState().blockedReason() ?: ChatSuppression.RUNTIME_PERMISSION_MISSING
             }
         } else {
+            if (event.type == ChatEventType.TURN_COMPLETED) notifier.clearWaiting(event.sessionId, event.hostId)
             lastSuppression = decision.suppression
         }
         refresh()

@@ -13,10 +13,10 @@ import tempfile
 PACKAGE = "com.tanuki.modern.rewrite.workspacecheck"
 TEST = "com.tanuki.host.net.DesktopHostsDeviceTest#independentHostsRecoverWithoutResending"
 ROOT = Path(__file__).resolve().parents[1]
-STAGES = ("pair", "connect", "two-files", "create", "waiting", "both-active", "return", "answer",
+STAGES = ("pair", "connect", "two-files", "terminal-epoch", "create", "waiting", "both-active", "return", "answer",
           "finish-a", "resume-b", "catch-up", "drop-a", "lost-a", "second-b", "recreate", "restore-b", "restore-history",
           "files-roundtrip", "two-tasks", "team-read-interrupted", "team-background", "team-result", "keep-paused", "catch-up-a", "archived", "restored", "archived-history", "archive-verified",
-          "key-store-restored")
+          "key-store-restored", "reject-wrong-address", "restart-address")
 
 
 def require(value, message):
@@ -55,7 +55,7 @@ def main(serial, native):
                 ready = service.stdout.readline(512)
                 require(ready, "service-start")
                 ports = json.loads(ready)["ports"]
-                require(len(ports) == len(set(ports)) == 3 and
+                require(len(ports) == len(set(ports)) == 4 and
                         all(type(n) == int and 1024 <= n <= 65535 for n in ports), "ports")
                 with contextlib.ExitStack() as pipes:
                     for port in ports:

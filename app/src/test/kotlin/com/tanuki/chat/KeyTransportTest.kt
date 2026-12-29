@@ -267,6 +267,22 @@ class KeyTransportTest {
         Unit
     }
 
+    @Test fun recognizesStreamFramesAcrossHttpChunksWhenGatewayLabelsThemAsPlainText() = runBlocking {
+        for (type in listOf("Content-Type: text/plain; charset=utf-8\r\n", "", "Content-Type: application/json\r\n")) {
+            for (prefix in listOf("data: ", "event: error\n", ": comment\n\n", "id: x\n", "retry: 100\n")) {
+                val body = "\r\n" + prefix + "{}\n\n"
+                // HTTP 分块边界和 SSE 字段无关。标识之前不可提前上报 JSON，标识字节也不能丢。
+                val chunks = body.map { "1\r\n$it\r\n" }.joinToString("")
+                exchange(reply = "HTTP/1.1 200 OK\r\n" + type + "Transfer-Encoding: chunked\r\n\r\n" +
+                    chunks + "0\r\n\r\n", expected = 200 to true, content = body)
+            }
+            for (body in listOf("", "  \n{}", "[]", "{\"text\":\"data: x\"}", "demo")) {
+                exchange(reply = "HTTP/1.1 200 OK\r\n" + type + "Content-Length: ${body.length}\r\n\r\n" + body,
+                    expected = 200 to false, content = body)
+            }
+        }
+    }
+
     @Test fun noReplayOnDisconnectOrAmbiguousFraming() = runBlocking {
         for (partial in listOf("", "HTTP/1.1 200 OK\r\nContent-Length: 29\r\n\r\nfixture",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",

@@ -59,6 +59,7 @@ enum class ChatSuppression {
     NONE,
     INVALID_EVENT,
     USER_DISABLED,
+    TASK_MODE,
     RUNTIME_PERMISSION_MISSING,
     APP_NOTIFICATIONS_DISABLED,
     CHANNEL_DISABLED,
@@ -86,6 +87,7 @@ class ChatNotificationPolicy(private val maxRemembered: Int = 256) {
         appForeground: Boolean,
         visibleSessionId: String,
         permission: ChatPermissionState,
+        taskMode: String = "results",
     ): ChatNotificationDecision {
         if (!ChatNotificationRouting.validSessionId(event.sessionId) ||
             !ChatNotificationRouting.validHostId(event.hostId) || !isSafeIdentity(event.eventId) ||
@@ -95,6 +97,13 @@ class ChatNotificationPolicy(private val maxRemembered: Int = 256) {
         }
         val key = "${event.hostId}\u0000${event.dshVersion}\u0000${event.sessionId}\u0000${event.type.name}\u0000${event.eventId}"
         permission.blockedReason()?.let { return ChatNotificationDecision(false, it, key) }
+        val attention = event.type == ChatEventType.PERMISSION_REQUEST ||
+            event.type == ChatEventType.WAITING_CONFIRMATION
+        if (taskMode != "results" && !(taskMode == "attention" && attention)) {
+            // 静默期间的事件不能在随后开放通知时补发。
+            remember(key)
+            return ChatNotificationDecision(false, ChatSuppression.TASK_MODE, key)
+        }
         // 前台且对应会话已打开时不重复弹；离开该会话或退到后台后才会提醒。
         if (appForeground && visibleSessionId == event.sessionId) {
             return ChatNotificationDecision(false, ChatSuppression.FOREGROUND_SESSION_VISIBLE, key)
@@ -127,6 +136,7 @@ class ChatNotificationPolicy(private val maxRemembered: Int = 256) {
  */
 class ChatTurnState {
     private val running = HashSet<String>()
+    private val results = HashSet<String>()
 
     fun observeStatus(sessionId: String, running: Boolean): Boolean {
         if (running) {
@@ -136,6 +146,20 @@ class ChatTurnState {
         return this.running.remove(sessionId)
     }
 
+    /** 只有实际观察到开启结果提醒的运行与结束，才发送完成提醒。 */
+    internal fun observeScopedStatus(
+        sessionId: String, active: Boolean, taskMode: String, silentEnd: () -> Unit = {},
+    ): Boolean {
+        if (active) {
+            if (taskMode != "results") results.remove(sessionId)
+            else if (!isRunning(sessionId)) results.add(sessionId)
+        }
+        if (!observeStatus(sessionId, active)) return false
+        if (results.remove(sessionId) && taskMode == "results") return true
+        silentEnd()
+        return false
+    }
+
     fun isRunning(sessionId: String): Boolean = running.contains(sessionId)
 }
 
@@ -143,6 +167,7 @@ fun ChatSuppression.description(): String = when (this) {
     ChatSuppression.NONE -> "通知已开启"
     ChatSuppression.INVALID_EVENT -> "事件格式无效，已忽略"
     ChatSuppression.USER_DISABLED -> "应用内聊天通知已关闭"
+    ChatSuppression.TASK_MODE -> "已按任务通知设置静默"
     ChatSuppression.RUNTIME_PERMISSION_MISSING -> "未授予通知权限"
     ChatSuppression.APP_NOTIFICATIONS_DISABLED -> "系统已关闭本应用通知"
     ChatSuppression.CHANNEL_DISABLED -> "系统已关闭 DSH 会话通知渠道"

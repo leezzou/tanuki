@@ -374,8 +374,37 @@ internal object KeyTransport {
             if (!sse && media != null && media != "application/json" && media != "text/plain" && !media.endsWith("+json"))
                 throw NonModelContent()
             owner.ensureActive()
-            started(200, sse)
+            // 一些兼容网关将 SSE 标为 text/plain、JSON 或省略类型。先解开 HTTP 分块，
+            // 再把真实格式交给桥。只看第一个字段，最多暂存 512 字节，原始数据逐字节保留。
+            val prefix = ByteArray(512)
+            var size = 0
+            var ready = false
+            var field = -1
+            val markers = listOf("data:", "event:", ":", "id:", "retry:")
+            fun announce(events: Boolean) {
+                if (ready) return
+                ready = true
+                started(200, events)
+                if (size > 0) output.write(prefix, 0, size)
+            }
+            if (sse) announce(true)
             val block = ByteArray(16384)
+            fun forward(count: Int) {
+                var offset = 0
+                while (!ready && offset < count) {
+                    val byte = block[offset++]
+                    prefix[size++] = byte
+                    if (field < 0 && byte.toInt().toChar() !in " \t\r\n") field = size - 1
+                    if (field >= 0) {
+                        val name = String(prefix, field, size - field, Charsets.US_ASCII)
+                        if (name in markers) announce(true)
+                        else if (markers.none { it.startsWith(name) }) announce(false)
+                    }
+                    if (size == prefix.size) announce(false)
+                }
+                if (offset < count) output.write(block, offset, count - offset)
+                if (ready) output.flush()
+            }
             fun copy(size: Long?) {
                 var left = size ?: Long.MAX_VALUE
                 while (left > 0) {
@@ -384,12 +413,15 @@ internal object KeyTransport {
                     if (count < 0 && size == null) break
                     require(count > 0)
                     owner.ensureActive()
-                    output.write(block, 0, count)
-                    output.flush()
+                    forward(count)
                     left -= count
                 }
             }
-            if (!chunked) return copy(length)
+            if (!chunked) {
+                copy(length)
+                announce(false)
+                return
+            }
             while (true) {
                 owner.ensureActive()
                 budget = 4096
@@ -399,6 +431,7 @@ internal object KeyTransport {
                 if (n == 0L) {
                     budget = 65536
                     while (line().isNotEmpty()) owner.ensureActive()
+                    announce(false)
                     return
                 }
                 copy(n)

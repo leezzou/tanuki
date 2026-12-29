@@ -507,10 +507,13 @@ class MainActivity : ComponentActivity() {
                         endpointProvider = nativeEndpointProvider,
                         scope = lifecycleScope,
                         onChatSignal = { signal ->
-                            if (nativeEndpointProvider() != null) {
+                            if (nativeEndpointProvider() != null && hostView.current()) lifecycleScope.launch {
+                                // 设置恢复可能挂起。投递前复核原主机和端点，不把旧连接的提醒套到新设备。
+                                val mode = manager.hosts.tasks.dshMode(hostView.page.key.id, signal.sessionId)
+                                if (!hostView.current() || nativeEndpointProvider() == null) return@launch
                                 val visible = nativeController.state.value.selectedId.takeIf { agents.current == null }
                                 (application as TanukiApp).chatNotifications.onSignal(
-                                    signal.copy(visibleSessionId = visible), notificationHost)
+                                    signal.copy(visibleSessionId = visible), notificationHost, mode)
                             }
                         },
                         toolLookup = { sessionId, callId -> nativeController.tool(sessionId, callId) }

@@ -3,11 +3,17 @@ part of 'tools.dart';
 /// xterm 会在每次布局时同步重排两个缓冲区。先等键盘或分屏动画稳定，
 /// 再将相同的行列数交给本地缓冲区和主机，避免折返时反复改变滚动位置。
 class _TerminalScreen extends Terminal {
-  _TerminalScreen(int cols, int rows, String screen) : super(maxLines: 3000) {
+  _TerminalScreen(int cols, int rows, String screen, {this.desktop = false})
+    : super(maxLines: 3000) {
     super.resize(cols, rows);
     write(screen);
   }
 
+  final bool desktop;
+  // 同一次分屏布局中，屏幕缓冲区和实际 PTY 必须约定相同的网格。
+  (int, int) grid(int width, int height) => desktop
+      ? (width.clamp(10, 500), height.clamp(3, 250))
+      : (width.clamp(2, 500), height.clamp(1, 200));
   Timer? _delay;
   (int, int)? _pending;
   bool _syncAfterLayout = false;
@@ -25,10 +31,11 @@ class _TerminalScreen extends Terminal {
   void resize(int width, int height, [int? pixelWidth, int? pixelHeight]) {
     // 转义序列的尺寸请求没有像素信息，必须与前后控制字符按原顺序处理。
     if (pixelWidth == null || pixelHeight == null) {
-      _resizeScreen(width, height, pixelWidth, pixelHeight);
+      final size = desktop ? grid(width, height) : (width, height);
+      _resizeScreen(size.$1, size.$2, pixelWidth, pixelHeight);
       return;
     }
-    final size = (width.clamp(2, 500), height.clamp(1, 200));
+    final size = grid(width, height);
     if (_pending == size) return;
     _delay?.cancel();
     _pending = null;
@@ -78,13 +85,24 @@ class TerminalPage extends StatefulWidget {
     this.local = false,
     this.sshScope,
     this.sshName = '',
+    this.desktopScope,
+    this.desktopName = '',
     this.stillConnected,
     this.manageConnection,
   }) : assert(
-         sshScope == null || (!local && sessionId == 'ssh' && sshScope != ''),
+         (sshScope == null ||
+                 (!local && sessionId == 'ssh' && sshScope != '')) &&
+             (desktopScope == null ||
+                 (!local &&
+                     sshScope == null &&
+                     sessionId == 'desktop' &&
+                     desktopScope != '' &&
+                     stillConnected != null)),
        );
   final String? sshScope;
   final String sshName;
+  final String? desktopScope;
+  final String desktopName;
   final bool Function()? stillConnected;
   final VoidCallback? manageConnection;
   final bool local;
@@ -94,18 +112,48 @@ class TerminalPage extends StatefulWidget {
   State<TerminalPage> createState() => _TerminalPageState();
 }
 
+// 让连接换代销毁旧页面，同时避免把连接票据写入调试树。
+class _TerminalBinding extends LocalKey {
+  const _TerminalBinding(this.scope);
+  final String scope;
+  @override
+  bool operator ==(Object other) =>
+      other is _TerminalBinding && scope == other.scope;
+  @override
+  int get hashCode => scope.hashCode;
+}
+
 class _TerminalPageState extends State<TerminalPage> {
   // 即使父路由复用了这个页面，会话变更时也必须销毁旧连接及其全部异步回调。
   @override
-  Widget build(BuildContext context) => _TerminalPane(
-    key: ValueKey((widget.sessionId, widget.local, widget.sshScope)),
-    sshScope: widget.sshScope,
-    sshName: widget.sshName,
-    stillConnected: widget.stillConnected,
-    manageConnection: widget.manageConnection,
-    sessionId: widget.sessionId,
-    local: widget.local,
-  );
+  Widget build(BuildContext context) {
+    final scope = widget.desktopScope;
+    if ((scope != null || widget.sessionId == 'desktop') &&
+        (scope == null ||
+            scope.isEmpty ||
+            widget.sessionId != 'desktop' ||
+            widget.local ||
+            widget.sshScope != null ||
+            widget.stillConnected == null)) {
+      return const StudioToolPage(
+        title: Text('电脑终端'),
+        body: Center(child: Text('电脑连接已失效')),
+      );
+    }
+    return _TerminalPane(
+      key: scope == null
+          ? ValueKey((widget.sessionId, widget.local, widget.sshScope))
+          : _TerminalBinding(scope),
+      desktopScope: scope,
+      desktopName: widget.desktopName,
+      sshScope: widget.sshScope,
+      sshName: widget.sshName,
+      stillConnected: widget.stillConnected,
+      manageConnection: widget.manageConnection,
+      sessionId: widget.sessionId,
+      local: widget.local,
+    );
+  }
 }
 
 class _TerminalPane extends StatefulWidget {
@@ -115,11 +163,15 @@ class _TerminalPane extends StatefulWidget {
     required this.local,
     required this.sshScope,
     required this.sshName,
+    required this.desktopScope,
+    required this.desktopName,
     required this.stillConnected,
     required this.manageConnection,
   });
   final String? sshScope;
   final String sshName;
+  final String? desktopScope;
+  final String desktopName;
   final bool Function()? stillConnected;
   final VoidCallback? manageConnection;
   final bool local;
@@ -134,8 +186,15 @@ class _TerminalPaneState extends State<_TerminalPane>
     widget.sessionId,
     local: widget.local,
     sshScope: widget.sshScope,
+    desktopScope: widget.desktopScope,
   );
   bool get ssh => widget.sshScope != null;
+  bool get desktop => widget.desktopScope != null;
+  bool get streamed => widget.local || ssh || desktop;
+  bool foreground = true;
+  bool expired = false;
+  // 跨后台作废所有在途读取、创建和弹窗，不能因稍后又回前台而继续接入。
+  int visibilityEpoch = 0;
   bool askingExit = false;
   bool leaving = false;
   late final StreamSubscription<dynamic> subscription;
@@ -171,7 +230,7 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   void showKeyboard() {
     final current = emulator;
-    if (!mounted || !writable || current == null || ticket == null) return;
+    if (!currentPage || !writable || current == null || ticket == null) return;
     if (!focus.hasFocus) {
       requestOnFocus = true;
       focus.requestFocus();
@@ -184,7 +243,7 @@ class _TerminalPaneState extends State<_TerminalPane>
       ime = _TerminalIme(
         current,
         () =>
-            mounted &&
+            currentPage &&
             writable &&
             focus.hasFocus &&
             generation == permissionEpoch &&
@@ -304,7 +363,11 @@ class _TerminalPaneState extends State<_TerminalPane>
   bool uncertainCreation = false;
   String? creationError;
   bool get currentPage =>
-      mounted && !leaving && (!ssh || widget.stillConnected?.call() != false);
+      mounted &&
+      !leaving &&
+      (!ssh || widget.stillConnected?.call() != false) &&
+      (!desktop ||
+          foreground && !expired && widget.stillConnected?.call() == true);
   bool get firstSsh =>
       ssh && listed && !uncertainCreation && items.isEmpty && selected == null;
   bool get canCreate =>
@@ -324,12 +387,21 @@ class _TerminalPaneState extends State<_TerminalPane>
   @override
   void initState() {
     super.initState();
-    if (widget.local || ssh) WidgetsBinding.instance.addObserver(this);
+    if (streamed) WidgetsBinding.instance.addObserver(this);
+    if (desktop) {
+      final state = WidgetsBinding.instance.lifecycleState;
+      foreground = state == null || state == AppLifecycleState.resumed;
+      expired = widget.stillConnected?.call() != true;
+    }
     focus.addListener(focusChanged);
     scroll.addListener(scrollChanged);
     subscription = _Tools.events.listen(
       event,
       onError: (Object e) {
+        if (desktop) {
+          if (currentPage) dropDesktop('电脑终端已断开，请刷新列表。', suspend: true);
+          return;
+        }
         if (mounted)
           setState(() {
             error = _error(e);
@@ -344,8 +416,18 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   @override
+  void didUpdateWidget(_TerminalPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 即使没有后续事件，父页面一旦报告电脑失效，也要立刻清除旧画面和输入。
+    if (desktop && !expired && widget.stillConnected?.call() != true) {
+      expired = true;
+      dropDesktop('电脑连接已失效');
+    }
+  }
+
+  @override
   void dispose() {
-    if (widget.local || ssh) WidgetsBinding.instance.removeObserver(this);
+    if (streamed) WidgetsBinding.instance.removeObserver(this);
     pausedDisplay = null;
     emulator?.detach();
     focus.removeListener(focusChanged);
@@ -361,7 +443,8 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   Future<void> request(Future<void> Function() run) async {
-    if (busy || !mounted || leaving) return;
+    if (busy || !mounted || leaving || desktop && !desktopLive()) return;
+    final visibility = visibilityEpoch;
     setState(() {
       busy = true;
       error = null;
@@ -370,13 +453,18 @@ class _TerminalPaneState extends State<_TerminalPane>
     try {
       await run();
     } catch (e) {
+      if (desktop) {
+        if (desktopLive(visibility)) dropDesktop(_error(e), suspend: true);
+        return;
+      }
       if (mounted)
         setState(() {
           connecting = false;
           error = _error(e);
         });
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted && visibility == visibilityEpoch)
+        setState(() => busy = false);
     }
   }
 
@@ -388,9 +476,13 @@ class _TerminalPaneState extends State<_TerminalPane>
       emptyRevision++;
       listed = false;
     }
+    final visibility = visibilityEpoch;
     final rows = (await api.call<List>('terminals')).cast<_Row>();
-    if (!currentPage) return;
+    if (!currentPage || visibility != visibilityEpoch) return;
     final next = {for (final row in rows) row['id'] as String: row};
+    if (desktop &&
+        (next.length != rows.length || rows.any((r) => !validDesktopRow(r))))
+      throw StateError('无法核对电脑终端');
     items
       ..clear()
       ..addAll(next);
@@ -398,7 +490,13 @@ class _TerminalPaneState extends State<_TerminalPane>
     creationError = null;
     listed = true;
     recent.removeWhere((id) => items[id]?['state'] != 'running');
-    if (!items.containsKey(selected)) clearScreen();
+    if (!items.containsKey(selected) ||
+        desktop && selected != null && !canAttach(info)) {
+      if (desktop) pauseTicket();
+      clearScreen();
+    } else if (desktop && info?['state'] != 'running' && writable) {
+      revoke();
+    }
   }
 
   void clearScreen() {
@@ -411,6 +509,61 @@ class _TerminalPaneState extends State<_TerminalPane>
     connecting = false;
     emulator = null;
     ticket = selected = null;
+  }
+
+  static const desktopStates = {
+    'pending': '等待电脑批准',
+    'running': '运行中',
+    'exited': '已退出',
+    'denied': '已拒绝',
+    'expired': '申请已过期',
+    'failed': '启动失败',
+    'closed': '已关闭',
+  };
+  bool canAttach(_Row? row) =>
+      const {'pending', 'running', 'exited'}.contains(row?['state']);
+  bool validDesktopRow(_Row row) =>
+      row['id'] is String &&
+      (row['id'] as String).isNotEmpty &&
+      row['title'] is String &&
+      row['cwd'] is String &&
+      desktopStates.containsKey(row['state']);
+  bool desktopLive([int? expected]) {
+    if (!mounted ||
+        leaving ||
+        expired ||
+        !foreground ||
+        expected != null && expected != visibilityEpoch)
+      return false;
+    if (widget.stillConnected?.call() == true) return true;
+    expired = true;
+    dropDesktop('电脑连接已失效');
+    return false;
+  }
+
+  void pauseTicket() {
+    final current = ticket;
+    if (current != null) {
+      unawaited(
+        api.call<void>('suspend', {'attachment': current}).catchError((_) {}),
+      );
+    }
+  }
+
+  void dropDesktop(String reason, {bool suspend = false}) {
+    if (!mounted || leaving) return;
+    if (suspend) pauseTicket();
+    setState(() {
+      visibilityEpoch++;
+      clearScreen();
+      _touches.clear();
+      candidate.value = '';
+      recent.clear();
+      items.clear();
+      listed = false;
+      busy = false;
+      error = reason;
+    });
   }
 
   bool firstActionAllowed(int revision) =>
@@ -430,6 +583,20 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   Future<void> create() async {
     if (!canCreate || firstSsh) return;
+    final visibility = visibilityEpoch;
+    if (desktop) {
+      if (!await _confirm(
+            context,
+            '申请电脑终端？',
+            '请在「$desktopHost」批准。命令以普通用户权限运行，无沙箱隔离。返回仅分离，进程继续。',
+            '提交申请',
+          ) ||
+          !desktopLive(visibility) ||
+          !canCreate)
+        return;
+      await createTerminal();
+      return;
+    }
     if (!await _confirm(
           context,
           '新建终端？',
@@ -446,9 +613,10 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   Future<void> createTerminal() async {
     await request(() async {
+      final visibility = visibilityEpoch;
       // 仅沿用当前可写窗口已稳定且宿主已接收的网格。首次创建、旋转中或旧回包未到时重新测量。
       final measured =
-          (widget.local || ssh) &&
+          streamed &&
               writable &&
               !connecting &&
               ticket != null &&
@@ -465,7 +633,10 @@ class _TerminalPaneState extends State<_TerminalPane>
           'cols': measured?.$1 ?? 80,
           'rows': measured?.$2 ?? 24,
         });
-        if (!currentPage) return;
+        if (!currentPage || visibility != visibilityEpoch) return;
+        if (desktop && (!validDesktopRow(item) || item['state'] != 'pending')) {
+          throw StateError('申请未确认，请核对终端列表');
+        }
         id = item['id'] as String;
         items[id] = item;
       } catch (e) {
@@ -488,13 +659,32 @@ class _TerminalPaneState extends State<_TerminalPane>
     });
   }
 
-  void select(String id) {
-    if (id == selected && ticket != null && error == null) return;
-    request(() => attach(id));
+  void select(String id, {bool reconnect = false}) {
+    if (!reconnect && id == selected && ticket != null && error == null) return;
+    if (!desktop) {
+      request(() => attach(id));
+      return;
+    }
+    if (!desktopLive() ||
+        !canAttach(items[id]) ||
+        ModalRoute.of(context)?.isCurrent != true)
+      return;
+    final visibility = visibilityEpoch;
+    request(() async {
+      // 重新接入前只读核对原窗口，不能用其他窗口代替。
+      await readWindows();
+      if (!desktopLive(visibility) ||
+          !canAttach(items[id]) ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      await attach(id);
+    });
   }
 
   Future<void> attach(String id) async {
-    if (!items.containsKey(id)) return;
+    if (!items.containsKey(id) ||
+        desktop && (!desktopLive() || !canAttach(items[id])))
+      return;
     clearScreen();
     setState(() {
       connecting = true;
@@ -507,7 +697,17 @@ class _TerminalPaneState extends State<_TerminalPane>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) resumeWhenVisible();
+    if (!desktop) {
+      if (state == AppLifecycleState.resumed) resumeWhenVisible();
+      return;
+    }
+    if (state == AppLifecycleState.resumed) {
+      if (!foreground && mounted) setState(() => foreground = true);
+    } else if (foreground) {
+      // 分屏失焦时 Android 宿主已停止读取，可能直接从 inactive 恢复。
+      foreground = false;
+      dropDesktop('已分离，请刷新列表后手动选择终端。', suspend: true);
+    }
   }
 
   // 恢复事件和宿主的断开通知可能先后任意到达。等一帧再检查当前页面和原标签。
@@ -561,36 +761,107 @@ class _TerminalPaneState extends State<_TerminalPane>
     }
   }
 
+  // 等待批准的快照只给出编号。收到对应的正式快照以前，按键和控制序列均不得进入终端。
+  bool acceptDesktopEvent(_Row value) {
+    if (!desktopLive()) return false;
+    switch (value['type']) {
+      case 'output':
+        return emulator != null &&
+            const {'running', 'exited'}.contains(info?['state']) &&
+            value['displaySequence'] is int &&
+            value['data'] is String;
+      case 'disconnected':
+      case 'refused':
+        final message = value['message'];
+        dropDesktop(
+          message is String && message.isNotEmpty
+              ? message
+              : '电脑终端已断开，请刷新列表后重新选择。',
+        );
+        return false;
+      case 'state':
+      case 'snapshot':
+        final row = value['info'];
+        if (row is! _Row || row['id'] != selected || !validDesktopRow(row))
+          return false;
+        if (!canAttach(row)) {
+          dropDesktop(desktopStates[row['state']] ?? '终端已断开');
+          return false;
+        }
+        if (row['state'] == 'pending') {
+          if (emulator == null &&
+              value['type'] == 'snapshot' &&
+              value['writable'] != true) {
+            setState(() {
+              items[selected!] = row;
+              connecting = false;
+              revoke();
+            });
+          }
+          return false;
+        }
+        if (info?['state'] == 'exited' && row['state'] != 'exited')
+          return false;
+        if (value['type'] == 'state') return emulator != null;
+        final cols = row['cols'], rows = row['rows'];
+        return cols is int &&
+            cols >= 10 &&
+            cols <= 500 &&
+            rows is int &&
+            rows >= 3 &&
+            rows <= 250 &&
+            value['screen'] is String;
+      default:
+        return false;
+    }
+  }
+
   void event(dynamic value) {
     if (!mounted ||
         ticket == null ||
         value is! _Row ||
         value['attachment'] != ticket ||
+        (desktop
+            ? value['desktopScope'] != widget.desktopScope ||
+                  value['page'] != api.page ||
+                  value.containsKey('local') ||
+                  value.containsKey('sshScope')
+            : value.containsKey('desktopScope')) ||
         (ssh
             ? (value['sshScope'] != widget.sshScope ||
                   value['page'] != api.page)
             : value.containsKey('sshScope')))
       return;
+    if (desktop && !acceptDesktopEvent(value)) return;
     if (value['type'] == 'output') {
-      final sequence = widget.local || ssh ? value['displaySequence'] : null;
+      final sequence = streamed ? value['displaySequence'] : null;
       final current = ticket;
-      emulator?.enqueue(
-        value['data'] as String,
-        afterParse: sequence is int && current != null
-            ? () {
-                if (!mounted || ticket != current) return;
-                // 解析回执不重复发送；界面离开或通道失效时，宿主会释放本条显示连接。
-                unawaited(
-                  api
-                      .call<void>('displayConsumed', {
-                        'attachment': current,
-                        'displaySequence': sequence,
-                      })
-                      .catchError((_) {}),
-                );
-              }
-            : null,
-      );
+
+      final data = value['data'] as String;
+      final VoidCallback? consumed = sequence is int && current != null
+          ? () {
+              if (!mounted || ticket != current || desktop && !desktopLive())
+                return;
+              // 回执不重发。电脑端依次等待每一批的回执，出现异常需要重新选择终端。
+              unawaited(
+                api
+                    .call<void>('displayConsumed', {
+                      'attachment': current,
+                      'displaySequence': sequence,
+                    })
+                    .catchError((_) {
+                      if (desktop && current == ticket && desktopLive()) {
+                        dropDesktop('输出确认失败，请刷新列表后重新选择终端。', suspend: true);
+                      }
+                    }),
+              );
+            }
+          : null;
+      if (desktop && data.isEmpty) {
+        consumed?.call();
+      } else {
+        emulator?.enqueue(data, afterParse: consumed);
+      }
       return;
     }
     if (value['type'] == 'snapshot' || value['type'] == 'state') {
@@ -626,7 +897,10 @@ class _TerminalPaneState extends State<_TerminalPane>
           final row = value['info'] as _Row;
           items[row['id'] as String] = row;
           final wasWritable = writable;
-          writable = value['writable'] == true && row['state'] == 'running';
+          writable =
+              value['writable'] == true &&
+              row['state'] == 'running' &&
+              (!desktop || value['type'] == 'snapshot' || wasWritable);
           if (!writable && wasWritable) revoke();
           if (writable && selected != null) {
             recent
@@ -646,8 +920,9 @@ class _TerminalPaneState extends State<_TerminalPane>
               cols,
               rows,
               value['screen'] as String,
+              desktop: desktop,
             );
-            if (widget.local || ssh) {
+            if (streamed) {
               newTerminal.history = scroll;
               newTerminal.allowExtra = () =>
                   mounted &&
@@ -705,11 +980,15 @@ class _TerminalPaneState extends State<_TerminalPane>
   Future<void> send(String method, _Row fields) async {
     final current = ticket;
     final generation = permissionEpoch;
-    if (!writable || current == null) return;
+    if (!writable || current == null || desktop && !desktopLive()) return;
     try {
       await api.call<void>(method, {'attachment': current, ...fields});
     } catch (e) {
       if (mounted && current == ticket && generation == permissionEpoch) {
+        if (desktop) {
+          dropDesktop('输入未确认，请重新选择终端并核对输出。', suspend: true);
+          return;
+        }
         setState(() {
           revoke();
           ticket = null;
@@ -731,12 +1010,13 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   Future<void> paste([String? supplied]) async {
-    if (pasting || !writable || ticket == null) return;
+    if (pasting || !writable || ticket == null || desktop && !desktopLive())
+      return;
     if (choosing) return _toast(context, '请先完成输入法选词');
     final current = ticket;
     final generation = permissionEpoch;
     bool valid() =>
-        mounted &&
+        currentPage &&
         writable &&
         !choosing &&
         current == ticket &&
@@ -778,6 +1058,7 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   Future<void> copy() async {
+    if (desktop && !desktopLive()) return;
     final range = controller.selection;
     if (range == null || emulator == null) {
       _toast(context, '请长按并选中需要复制的内容');
@@ -801,6 +1082,40 @@ class _TerminalPaneState extends State<_TerminalPane>
   Future<void> closeTerminal() async {
     final id = selected;
     if (id == null) return;
+    if (desktop) {
+      if (!desktopLive() || busy || ticket == null) return;
+      final old = ticket;
+      final state = info?['state'];
+      final pending = state == 'pending';
+      final yes = await _confirm(
+        context,
+        pending ? '撤回电脑终端申请？' : '结束电脑终端？',
+        pending
+            ? '将撤回「${labelFor(id)}」的待批准申请。'
+            : '将结束「${labelFor(id)}」及其运行的进程。返回页面只会分离连接。',
+        pending ? '确认撤回' : '结束',
+      );
+      // 电脑可能在确认框打开期间批准申请。撤回的意向不得套用到已启动的进程。
+      if (!yes ||
+          !desktopLive() ||
+          old != ticket ||
+          selected != id ||
+          state != info?['state'] ||
+          ModalRoute.of(context)?.isCurrent != true)
+        return;
+      await request(() async {
+        await api.call<void>('close', {
+          'id': id,
+          'pending': pending,
+          'attachment': old,
+        });
+        if (!desktopLive() || old != ticket || selected != id) return;
+        items.remove(id);
+        recent.remove(id);
+        clearScreen();
+      });
+      return;
+    }
     final back = recent.reversed
         .where(
           (previous) =>
@@ -831,6 +1146,7 @@ class _TerminalPaneState extends State<_TerminalPane>
   }
 
   Future<void> rename([String? target]) async {
+    if (desktop) return;
     final id = target ?? selected;
     if (id == null || !items.containsKey(id)) return;
     var title = items[id]!['title'] as String;
@@ -882,8 +1198,210 @@ class _TerminalPaneState extends State<_TerminalPane>
     return writable ? '可输入' : '只读';
   }
 
+  String get desktopHost =>
+      widget.desktopName.trim().isEmpty ? '当前电脑' : widget.desktopName;
+
+  Widget desktopRoute(Widget page) => PopScope<void>(
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop) return;
+      // 退场动画还没结束时也不再处理迟到的创建结果和输入。
+      leaving = true;
+      visibilityEpoch++;
+      revoke();
+    },
+    child: page,
+  );
+
+  Widget desktopLobby(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final note = theme.textTheme.bodyMedium?.copyWith(
+      color: colors.onSurfaceVariant,
+      height: 1.55,
+    );
+    final active = currentPage;
+    final epoch = visibilityEpoch;
+    final id = selected;
+    final picking = active && listed && id == null;
+    final pending = id != null && info?['state'] == 'pending';
+    final loading = busy || connecting && !pending;
+    final number = id == null ? '' : id.substring(0, id.length.clamp(0, 8));
+    return StudioToolPage(
+      title: const Text('电脑终端', maxLines: 1, overflow: TextOverflow.ellipsis),
+      actions: [
+        if (picking)
+          IconButton(
+            tooltip: '刷新列表',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: busy ? null : refresh,
+          ),
+      ],
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(22, 16, 22, 28),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Icon(
+                    pending ? Icons.schedule_rounded : Icons.terminal_rounded,
+                    size: 44,
+                    color: colors.primary,
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    desktopHost,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleLarge,
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 12),
+                  if (picking) ...[
+                    Text(
+                      '命令以普通用户权限运行，无沙箱隔离。\n新建需电脑批准。返回仅分离，进程继续。',
+                      style: note,
+                      textAlign: TextAlign.center,
+                    ),
+                    if (items.isNotEmpty) ...[
+                      const SizedBox(height: 18),
+                      Material(
+                        color: colors.surface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                          side: BorderSide(color: colors.outlineVariant),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Column(
+                          children: [
+                            for (final entry in items.entries)
+                              ListTile(
+                                enabled: !busy && canAttach(entry.value),
+                                title: Text(labelFor(entry.key)),
+                                subtitle: Text(
+                                  desktopStates[entry.value['state']]!,
+                                ),
+                                trailing: canAttach(entry.value)
+                                    ? const Icon(Icons.chevron_right_rounded)
+                                    : null,
+                                onTap: !busy && canAttach(entry.value)
+                                    ? () {
+                                        if (desktopLive(epoch) &&
+                                            selected == null)
+                                          select(entry.key);
+                                      }
+                                    : null,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 20),
+                    FilledButton.icon(
+                      onPressed: !busy
+                          ? () {
+                              if (desktopLive(epoch) &&
+                                  canCreate &&
+                                  selected == null)
+                                createTerminal();
+                            }
+                          : null,
+                      icon: const Icon(Icons.add_rounded),
+                      label: const Text('申请新终端'),
+                    ),
+                  ] else if (active && pending) ...[
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        '等待电脑批准',
+                        style: theme.textTheme.titleMedium,
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '编号 $number',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        color: colors.primary,
+                        fontFamily: 'monospace',
+                        letterSpacing: 1,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '请在电脑核对编号。返回不会撤回申请。',
+                      style: note,
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 20),
+                    OutlinedButton(
+                      onPressed: busy ? null : closeTerminal,
+                      child: const Text('撤回申请'),
+                    ),
+                    if (items.length > 1)
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () {
+                                if (!desktopLive(epoch) ||
+                                    id != selected ||
+                                    info?['state'] != 'pending' ||
+                                    busy)
+                                  return;
+                                dropDesktop('', suspend: true);
+                                refresh();
+                              },
+                        child: const Text('查看其他终端'),
+                      ),
+                  ] else ...[
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        !active
+                            ? (foreground ? '电脑连接已失效' : '已暂停显示')
+                            : error ??
+                                  (listed
+                                      ? '正在连接终端…'
+                                      : busy
+                                      ? '正在读取终端列表…'
+                                      : '请刷新列表后选择终端。'),
+                        style: note,
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    if (active && !loading) ...[
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: refresh,
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('刷新列表'),
+                      ),
+                    ],
+                  ],
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    height: 2,
+                    child: active && loading
+                        ? const LinearProgressIndicator()
+                        : null,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (desktop && (!currentPage || emulator == null || selected == null))
+      return desktopRoute(desktopLobby(context));
     final colors = Theme.of(context).colorScheme;
     final disabled = busy || widget.sessionId.isEmpty;
     final waitingForList = !listed || (uncertainCreation && items.isEmpty);
@@ -919,6 +1437,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                   CheckedPopupMenuItem(
                     value: entry.key,
                     checked: selected == entry.key,
+                    enabled: !desktop || canAttach(entry.value),
                     child: Text(
                       labelFor(entry.key),
                       maxLines: 1,
@@ -942,7 +1461,7 @@ class _TerminalPaneState extends State<_TerminalPane>
               ),
             )
           : Text(
-              ssh
+              ssh || desktop
                   ? '电脑终端'
                   : widget.local
                   ? '本机终端'
@@ -962,7 +1481,7 @@ class _TerminalPaneState extends State<_TerminalPane>
           ),
         if (listed && !firstSsh && !uncertainCreation)
           IconButton(
-            tooltip: '新建终端',
+            tooltip: desktop ? '申请新终端' : '新建终端',
             icon: const Icon(Icons.add_rounded),
             onPressed: disabled ? null : create,
           ),
@@ -984,7 +1503,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                 case 'rename':
                   rename();
                 case 'attach':
-                  request(() => attach(selected!));
+                  if (selected != null) select(selected!, reconnect: true);
                 case 'close':
                   closeTerminal();
               }
@@ -997,7 +1516,8 @@ class _TerminalPaneState extends State<_TerminalPane>
               ],
               const PopupMenuItem(value: 'refresh', child: Text('刷新列表')),
               const PopupMenuItem(value: 'attach', child: Text('重新连接')),
-              const PopupMenuItem(value: 'rename', child: Text('重命名')),
+              if (!desktop)
+                const PopupMenuItem(value: 'rename', child: Text('重命名')),
               PopupMenuItem(
                 value: 'larger',
                 enabled: fontSize < 22,
@@ -1043,7 +1563,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                                       key: entry.key == selected
                                           ? activeTab
                                           : ValueKey(entry.key),
-                                      onLongPress: disabled
+                                      onLongPress: disabled || desktop
                                           ? null
                                           : () => rename(entry.key),
                                       child: ChoiceChip(
@@ -1078,7 +1598,10 @@ class _TerminalPaneState extends State<_TerminalPane>
                                             overflow: TextOverflow.ellipsis,
                                           ),
                                         ),
-                                        onSelected: disabled
+                                        onSelected:
+                                            disabled ||
+                                                desktop &&
+                                                    !canAttach(entry.value)
                                             ? null
                                             : (_) => select(entry.key),
                                       ),
@@ -1099,7 +1622,7 @@ class _TerminalPaneState extends State<_TerminalPane>
                               ? null
                               : selected == null
                               ? refresh
-                              : () => request(() => attach(selected!)),
+                              : () => select(selected!, reconnect: true),
                         ),
                       if (info != null)
                         Container(
@@ -1109,7 +1632,11 @@ class _TerminalPaneState extends State<_TerminalPane>
                             children: [
                               Expanded(
                                 child: Text(
-                                  info!['cwd'] as String,
+                                  desktop
+                                      ? (info!['cwd'] == ''
+                                            ? desktopHost
+                                            : '$desktopHost · ${info!['cwd']}')
+                                      : info!['cwd'] as String,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
@@ -1133,7 +1660,8 @@ class _TerminalPaneState extends State<_TerminalPane>
                                 TextButton(
                                   onPressed: disabled
                                       ? null
-                                      : () => request(() => attach(selected!)),
+                                      : () =>
+                                            select(selected!, reconnect: true),
                                   child: const Text('重连'),
                                 ),
                             ],
@@ -1343,6 +1871,7 @@ class _TerminalPaneState extends State<_TerminalPane>
         ),
       ),
     );
+    if (desktop) return desktopRoute(page);
     if (!ssh) return page;
     return PopScope<void>(
       canPop:

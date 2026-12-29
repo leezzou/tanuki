@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1638-host-team.md",
-  "recordSha256": "5b4d4c118c988b7cec6b7c59b52fe8efed985eb8eaf551bd07ae0ff48f8f5a1f",
-  "sourceFingerprint": "d86aec8598adbb902efb7f4cfe33fe86b198c19d0168a6b908d78c43ec40f781",
-  "evidenceFingerprint": "2ab3e4f04cdc2a14384f58c3978a079d8a4a5fe62028ad90d236a7a35dea1b7f",
-  "fileCount": 1626
+  "record": "docs/handoffs/20261229-1726-desktop-terminal.md",
+  "recordSha256": "002df230bba376b4f16b120cad74f1ca3af6855eea2023d8b201839117731b63",
+  "sourceFingerprint": "1200f2e40fb4d2b96a825d20fa1622641bb83d9c3e573c67a75ef82df10f666d",
+  "evidenceFingerprint": "428e04b051000585d5172c35894fd1e219112ad51f61d681fe5f75b8e5a19de0",
+  "fileCount": 1660
 }

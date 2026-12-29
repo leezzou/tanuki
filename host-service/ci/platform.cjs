@@ -18,6 +18,7 @@ const phases = [
   'npm timeout',
   'service pairing', 'service parallel hosts', 'service console', 'service TLS', 'service file access', 'service policy', 'service timeout', 'service display name',
   'Windows identity generation', 'TLS context', 'HTTPS peer verification',
+  'PTY test installation', 'native PTY', 'PTY HTTPS approval', 'PTY installer tests',
 ];
 const required = [
   '官方 Codex app-server', '官方 Codex 生成原生本轮审批', '官方 Codex 中止',
@@ -54,14 +55,19 @@ function environment(root) {
   return env;
 }
 
-function install(root, env) {
-  const prefix = directory(root, 'cli');
-  const user = join(root, 'user.npmrc'), global = join(root, 'global.npmrc');
-  for (const file of [user, global]) fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+function tools() {
   const node = path.isAbsolute(process.argv0) ? process.argv0 : process.execPath;
   verify(fs.realpathSync.native(node) === fs.realpathSync.native(process.execPath));
   const modules = windows ? path.dirname(node) : path.resolve(path.dirname(node), '..', 'lib');
   const npm = join(modules, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  verify(fs.statSync(npm).isFile());
+  return {node,npm};
+}
+function install(root, env) {
+  const prefix = directory(root, 'cli');
+  const user = join(root, 'user.npmrc'), global = join(root, 'global.npmrc');
+  for (const file of [user, global]) fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+  const {npm} = tools();
   // 官方包把平台二进制列为可选依赖。显式安装当前平台的固定别名，避免下载失败仍报告安装成功。
   const platform = process.platform + '-' + process.arch;
   verify(['win32-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'].includes(platform));
@@ -144,6 +150,8 @@ function tests(env, file) {
 }
 
 async function run() {
+  const pty=process.argv.length===3 && process.argv[2]==='--pty';
+  verify(pty || process.argv.length===2);
   const [major, minor] = process.versions.node.split('.').map(Number);
   verify(major > 22 || (major === 22 && minor >= 13));
   const { DatabaseSync } = require('node:sqlite');
@@ -153,9 +161,24 @@ async function run() {
   require('../identity.cjs').standardUser();
   phase = 2;
   if (!windows) process.umask(0o077);
-  const root = fs.mkdtempSync(join(os.tmpdir(), 'dy-cli-'));
+  const root = fs.mkdtempSync(join(os.tmpdir(), pty?'dy-pty-':'dy-cli-'));
   try {
     const env = environment(root);
+    if (pty) {
+      phase = 28;
+      // os.homedir() 读取进程的原生环境。替换整个 JS 对象不会切换它看到的用户目录。
+      Object.assign(process.env,env);
+      const fixture=await require('./pty.cjs').installPty(env,verify);
+      const isolated={...env,DOUYA_TEST_PTY:'isolated',DOUYA_TEST_PTY_DIR:fixture};
+      phase = 31;
+      tests(env,'terminal-install');
+      // 每组都必须包含真实 PTY 验证。遗漏显式开关时即使模拟用例全过也算失败。
+      phase = 29;
+      verify(tests(isolated,'terminal').some(name=>name.startsWith('官方 node-pty 合成工作区真实终端')));
+      phase = 30;
+      verify(tests(isolated,'terminal-wire').some(name=>name.startsWith('官方 node-pty 经实际 HTTPS 配对')));
+      return;
+    }
     // 先验证独立服务，不让安装 CLI 改变服务的运行环境。
     phase = 9;
     tests(env, 'service');

@@ -182,6 +182,7 @@ class AgentBrowserController private constructor(private val context: Context, v
 
     init {
         uiThread()
+        browserDrawing.prepare()
         check(WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) { "独立浏览器需要支持 MULTI_PROFILE 的 WebView" }
         server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }

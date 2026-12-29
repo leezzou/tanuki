@@ -183,8 +183,8 @@ private fun DouyaComputerHelp() {
     val context = LocalContext.current
     val link = "https://github.com/${AppUpdatePolicy.REPOSITORY}/releases/download/v${BuildConfig.VERSION_NAME}/douya-host.zip"
     var result by remember { mutableStateOf<String?>(null) }
-    Text("1. 在电脑上安装 Node.js 22.13 或更新版本，准备一个已登录的助手。")
-    Text("2. 下载并解压豆芽电脑端。Windows 打开 start.cmd，Mac 打开 start.command。")
+    Text("1. 手机和电脑连到同一网络。电脑需要 Node.js 22.13 或更高版本。")
+    Text("2. 解压豆芽电脑端。Windows 打开 start.cmd，Mac 打开 start.command。")
     TextButton(onClick = {
         result = try {
             context.getSystemService(ClipboardManager::class.java)
@@ -197,6 +197,9 @@ private fun DouyaComputerHelp() {
         Text("在解压后的 host-service 文件夹打开终端，运行")
         ComputerCommand("node host.cjs")
     }
-    Text("3. 选择项目、助手和同一网络的地址。手机扫电脑上的码，或粘贴连接信息。保持电脑端运行。")
-    Text("没看到码或已过期？放大电脑窗口，按 p 重新生成，旧码随即失效。")
+    Text("3. 把项目文件夹拖进窗口，回车。核对助手、地址和权限后输入 p，手机扫码连接。")
+    TanukiDetails("配置助手或重新扫码") {
+        Text("按 c 进入详细设置。在助手列表按 k 为 Claude 或 Gemini 配置专用 API Key 和模型。")
+        Text("保持电脑端运行。二维码过期后按 p 重新生成，也可以粘贴完整连接信息。")
+    }
 }

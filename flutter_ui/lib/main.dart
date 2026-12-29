@@ -629,7 +629,9 @@ class _WorkbenchState extends State<Workbench> {
     FocusManager.instance.primaryFocus?.unfocus();
     final desktop = chat.desktop;
     if (desktop.isNotEmpty) {
-      if (method == 'hosts' || method == 'appUpdate') {
+      if (method == 'desktopTerminal') {
+        _openDesktopTerminal(context, chat, desktop);
+      } else if (method == 'hosts' || method == 'appUpdate') {
         unawaited(chat.action(method));
       } else if (const {
         'create',

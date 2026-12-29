@@ -19,7 +19,8 @@ part 'team.dart';
 typedef _Row = Map<Object?, Object?>;
 
 class _Tools {
-  _Tools(this.session, {this.local = false, this.sshScope});
+  _Tools(this.session, {this.local = false, this.sshScope, this.desktopScope});
+  final String? desktopScope;
   final String? sshScope;
 
   final bool local;
@@ -33,10 +34,21 @@ class _Tools {
   ).receiveBroadcastStream();
 
   Future<T> call<T>(String method, [_Row args = const {}]) async {
+    // 电脑终端有独立的绑定，不允许退回手机、SSH 或普通会话工具。
+    if (desktopScope != null &&
+        (desktopScope!.isEmpty ||
+            local ||
+            sshScope != null ||
+            session != 'desktop' ||
+            args.containsKey('local') ||
+            args.containsKey('sshScope'))) {
+      throw StateError('电脑终端连接已变化');
+    }
     final result = await _methods.invokeMethod<T>(method, {
+      ...args,
       'page': page,
       'session': session,
-      ...args,
+      if (desktopScope != null) 'desktopScope': desktopScope,
       if (local) 'local': true,
       if (sshScope != null) 'sshScope': sshScope,
     });
@@ -95,6 +107,7 @@ Future<bool> _confirm(
       context: context,
       animationStyle: panelMotion(context),
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(title),
         content: Text(message),
         actions: [

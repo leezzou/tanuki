@@ -497,6 +497,7 @@ const managedGateway = (() => {
     for await (const event of packets(response,'responses')) {
       // SSE 分隔符和最后一条事件都要完整。重复终帧或结束后的错误不能放行候选动作。
       ensure(!terminal);
+      streamError(event);
       ensure(!event.error && !['error','response.failed','response.cancelled'].includes(event.type));
       const id=key(event.output_index);
       const item=event.item;
@@ -631,6 +632,7 @@ const managedGateway = (() => {
       if(!res.write('data: '+JSON.stringify(event)+'\n\n'))await once(res,'drain',{signal});
     };
     for await (const event of packets(response,'responses')) {
+      streamError(event);
       ensure(!terminal && !event.error && !event.response?.error &&
         !['error','response.failed','response.cancelled'].includes(event.type));
       if(event.type==='response.incomplete')
@@ -955,7 +957,7 @@ const managedGateway = (() => {
     for await (const chunk of response) {
       total += Buffer.byteLength(chunk);
       ensure(total<=32*1024*1024);
-      if (typedEvents) {
+      if (!json && !ndjson) {
         // SSE 的换行可为 CR、LF 或 CRLF，最后一种可能跨两个数据包。
         const part=afterCR && chunk.startsWith('\n')?chunk.slice(1):chunk;
         afterCR=chunk.endsWith('\r');
@@ -966,9 +968,12 @@ const managedGateway = (() => {
       buffer=lines.pop();
       for (const line of lines) {
         if (ndjson) { if (line.trim()) yield JSON.parse(line);continue; }
-        if (typedEvents && line.startsWith('event:')) eventType=line.slice(6).trimStart();
-        else if (line.startsWith('data:')) event+=line.slice(5).trimStart()+'\n';
+        if (line.startsWith('event:')) {
+          const kind=line.slice(6).trim();
+          if (typedEvents || kind==='error') eventType=kind;
+        } else if (line.startsWith('data:')) event+=line.slice(5).trimStart()+'\n';
         else if (typedEvents ? !line : !line.trim()) {
+          if (eventType==='error') streamError(JSON.parse(event),true);
           if (event.trim()==='[DONE]') {ensure(!eventType || eventType==='done');return;}
           if (event) {
             const packet=JSON.parse(event);
@@ -983,12 +988,11 @@ const managedGateway = (() => {
       const item=JSON.parse(buffer);
       if (Array.isArray(item)) yield* item;
       else yield item;
-    } else if (ndjson && buffer.trim()) yield JSON.parse(buffer);
-    // 未收到分隔空行的尾帧不完整，尤其不能把其中的 message_stop 当作执行许可。
-    else if (typedEvents) ensure(!event && !buffer.startsWith('data:'));
-    else {
-      if (buffer.startsWith('data:')) event+=buffer.slice(5);
-      if (event.trim() && event.trim()!=='[DONE]') yield JSON.parse(event);
+    } else if (ndjson) {
+      if (buffer.trim()) yield JSON.parse(buffer);
+    } else {
+      // EOF 不能替代 SSE 空行。尤其不能漏掉迟到的错误、把未封口的尾帧当作执行许可。
+      ensure(!event && !eventType && !buffer.startsWith('data:') && !buffer.startsWith('event:'));
     }
   }
 
@@ -1045,12 +1049,22 @@ const managedGateway = (() => {
   // 只在上游确认完成后发送结束帧。工具名和参数可能分散在任意多个 TCP 包里。
   const messageFailure=Symbol();
   function incomplete(cause) { throw {[messageFailure]:cause}; }
-  function streamError(packet) {
-    if (!packet?.error && packet?.type!=='error') return;
-    // HTTP 200 之后只取已识别的错误类型，不能猜状态码或把服务端的错误正文交给 CLI。
-    const type=packet.error?.type;
-    incomplete(['permission_error','authentication_error','rate_limit_error','overloaded_error',
-      'invalid_request_error','api_error'].includes(type)?type:'stream');
+  function streamError(packet,errorEvent=false) {
+    const detail=packet?.error??packet?.response?.error;
+    if (!errorEvent && !detail && packet?.type!=='error' && packet?.type!=='response.failed') return;
+    // 只采纳错误对象内的固定标识。HTTP 200 后的错误不能编造 HTTP 码或回显服务端原文。
+    const error=detail??packet;
+    for (const value of [error?.code,error?.status,error?.type]) {
+      if (typeof value!=='string' || value.length>64) continue;
+      switch(value.toLowerCase()) {
+        case 'permission_denied': case 'permission_error': incomplete('permission_error'); break;
+        case 'invalid_api_key': case 'unauthenticated': case 'authentication_error': incomplete('authentication_error'); break;
+        case 'insufficient_quota': case 'resource_exhausted': case 'rate_limit_exceeded':
+        case 'rate_limit_error': incomplete('rate_limit_error'); break;
+        case 'overloaded_error': case 'invalid_request_error': case 'api_error': incomplete(value.toLowerCase()); break;
+      }
+    }
+    incomplete('stream');
   }
 
   // 原生 Messages 需要保留签名、事件顺序和供应商的扩展字段。按 SSE 空行切帧，
@@ -1088,7 +1102,8 @@ const managedGateway = (() => {
     const headers={'content-type':'text/event-stream','cache-control':'no-store','x-should-retry':'false'};
     let held='',tool=false,finished=false,ended=false;
     for await(const {raw,event,data} of messageFrames(response)) {
-      ensure(!signal.aborted && event!=='error');
+      ensure(!signal.aborted);
+      if (event==='error') streamError(JSON.parse(data),true);
       if (data?.trim()==='[DONE]') {
         ensure(finished && !ended);
         ended=true;
@@ -1150,7 +1165,7 @@ const managedGateway = (() => {
       if(data?.trim()==='[DONE]') ensure(state.done && (!event || event==='done'));
       else if(data) {
         const packet=JSON.parse(data);
-        streamError(packet);
+        streamError(packet,event==='error');
         ensure(typeof packet.type==='string' && (!event || event===packet.type));
         trackMessage(state,packet);
         ensure(!state.invalid);
@@ -1176,7 +1191,7 @@ const managedGateway = (() => {
     const message=protocol==='messages'?(record?.[signed]??messageState()):null;
     let finish='',hasOutput=false,input=0,output=0;
     for await(const p of packets(response,protocol)) {
-      if (message || protocol==='chat') streamError(p);
+      if (message || protocol==='chat' || protocol==='gemini') streamError(p);
       else ensure(!p.error && p.type!=='error');
       if (protocol==='dsh') {
         yield p;

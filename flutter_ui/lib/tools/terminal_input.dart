@@ -60,7 +60,12 @@ final _confirmPaste = RegExp(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]');
 
 /// 仅供会话终端使用。系统登录终端有独立的输入生命周期。
 class _SessionTerminal extends _TerminalScreen {
-  _SessionTerminal(super.cols, super.rows, super.screen);
+  _SessionTerminal(
+    super.cols,
+    super.rows,
+    super.screen, {
+    required super.desktop,
+  });
   final view = GlobalKey<TerminalViewState>();
   final _incoming = StringBuffer();
   int? _frame;
@@ -362,8 +367,7 @@ class _SessionTerminal extends _TerminalScreen {
         pixelWidth != null &&
         pixelWidth > 0) {
       // 只采纳布局传来的网格，不让主机输出的控制序列决定另一个窗口的初始尺寸。
-      if (width >= 2 && height >= 1)
-        _measured = (width.clamp(2, 500), height.clamp(1, 200));
+      if (width >= 2 && height >= 1) _measured = grid(width, height);
       final before = _lastHeight;
       final after =
           view.currentState?.renderTerminal.lineHeight ??

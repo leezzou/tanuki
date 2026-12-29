@@ -842,6 +842,7 @@ class _AccountsState extends State<_Accounts> {
                         _load,
                         (row) => _access(row),
                         deepSeek: true,
+                        testModel: (row) => _change('test', row),
                       ),
                       if (data != null)
                         _AccountControls(
@@ -3205,7 +3206,7 @@ class _ModelPickerState extends State<_ModelPicker> {
   );
 }
 
-// 手填渠道只检验本人保存的模型。登录账号沿用已分配的助手和模型，绝不自动扩大授权。
+// 手填渠道和本机 DeepSeek 只测试本人选定的已存模型。方案账号仍需已分配的助手。
 Map<String, String> _probeTargets(Wire row) {
   if (row['enabled'] == false ||
       row['available'] == false ||
@@ -3213,15 +3214,16 @@ Map<String, String> _probeTargets(Wire row) {
       row['id'] is! String) {
     return {};
   }
-  if (row['account'] != true) {
-    if (row['hasKey'] != true && row['noAuth'] != true) return {};
+  final personal = row['account'] != true
+      ? row['hasKey'] == true || row['noAuth'] == true
+      : _isDeepSeek(row) && row['signedIn'] == true && row['models'] is List;
+  if (personal) {
     return {
       for (final id in _channelModels(row))
         if (id.isNotEmpty) id: '',
     };
   }
-  if ((!_isDeepSeek(row) && !_isPlan(row)) || row['signedIn'] != true)
-    return {};
+  if (!_isPlan(row) || row['signedIn'] != true) return {};
   final targets = <String, String>{};
   for (final agent
       in (row['agents'] as List? ?? const []).whereType<String>()) {
@@ -3368,6 +3370,7 @@ class _TestModelDialogState extends State<_TestModelDialog> {
           else
             Text(model),
           if (agent.isNotEmpty) Text('使用 ${_sourceName(agent)} 已有的渠道授权'),
+          if (_isDeepSeek(widget.row)) const Text('仅测试此账号，不更改助手授权。'),
           const SizedBox(height: 12),
           if (ready)
             const Text('将向此模型发送一次简短测试，可能消耗额度。')
