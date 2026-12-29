@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("pair", "connect", "two-files", "terminal-epoch", "create", "waiting", "both-active", "return", "answer",
           "finish-a", "resume-b", "catch-up", "drop-a", "lost-a", "second-b", "recreate", "restore-b", "restore-history",
           "files-roundtrip", "two-tasks", "team-read-interrupted", "team-background", "team-result", "keep-paused", "catch-up-a", "archived", "restored", "archived-history", "archive-verified",
-          "key-store-restored", "reject-wrong-address", "restart-address", "timing-verified", "timing-restored")
+          "key-store-restored", "reject-wrong-address", "restart-address", "timing-verified", "timing-restored",
+          "team-index-restored", "team-index-forgotten")
 
 
 def require(value, message):
@@ -83,7 +84,7 @@ def main(serial, native):
                     service.wait(10)
             require(service.returncode == 0, "shutdown")
         require(not adb("reverse", "--list").strip(), "cleanup")
-    print("通过两台 HTTPS 电脑、跨任务审批、断线补读、配对重载和撤权检查", ok)
+    print("通过两台 HTTPS 电脑、跨任务审批、断线补读、配对重载、协作历史重开、移除和撤权检查", ok)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ internal fun DesktopHost.teamPeer(row: DesktopSession): TeamPeer {
         model = row.model.ifBlank { "跟随电脑设置" }, route = device.revision + "/" + agent?.version.orEmpty(),
         workspace = TeamWorkspace(device.hostId,device.platform,device.cwd,device.workspaceId),
         ready = freeForTeam(row), busy = reserved(row), followsDesktopModel = row.model.isBlank(),
+        authorization = device.revision,
     )
 }
 

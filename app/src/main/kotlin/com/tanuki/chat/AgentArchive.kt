@@ -22,6 +22,8 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
                 lastUsed = obj.optLong("lastUsed")
                 activeModel = obj.optString("model")
                 restoreHistory(this, obj)
+                // 旧存档、无法识别的回执不影响会话本身恢复。
+                teamReceipts.restore(obj.optJSONArray("teamTurns"))
                 if (local) restorePlainHistory(this, obj)
             }
         }.getOrNull()
@@ -33,6 +35,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
         val name = thread.title
         val program = thread.program.name
         val history = thread.history.toList()
+        val teamTurns = thread.teamReceipts.snapshot()
         val draft = thread.draft
         val lastUsed = thread.lastUsed
         val session = thread.archiveSession
@@ -50,6 +53,7 @@ internal class AgentArchive(private val names: (String) -> List<String>, private
             val value = JSONObject().put("scope", prefix).put("id", id).put("title", name)
                 .put("program", program).put("draft", draft).put("sessionId", session).put("lastUsed", lastUsed)
                 .put("route", route).put("model", model).put("history", rows).put("deliveryVersion", 2)
+            if (teamTurns.isNotEmpty()) value.put("teamTurns", TeamReceipts.encode(teamTurns))
             if (customIdentity != null) value.put("customIdentity", customIdentity)
             if (pinned != null) value.put("modelPin", CliModelSwitch.encode(pinned))
             if (modelPending) value.put("modelPending", true)

@@ -34,12 +34,28 @@ internal fun ChannelBinding.confirmedDeepSeekLogout(row: JSONObject?): Boolean =
     hosted && !plan && row?.isDeepSeek() == true && row.opt("id") == id && row.opt("signedIn") == false &&
         (row.opt("revision") as? String)?.let { it.isNotBlank() && it != revision } == true
 
+private const val THREAD_TEXT_LIMIT = 262144
+private const val TRUNCATED_REPLY = "\n\n［回复过长，已截断显示］"
+
+// 会话列表、协作摘要和正文的长度限制不同。截取时保留完整的 UTF-16 字符。
+private fun CharSequence.textPrefix(limit: Int, suffix: String = ""): String {
+    if (length <= limit) return toString()
+    val count = limit - suffix.length
+    val end = if (count > 0 && this[count - 1].isHighSurrogate()) count - 1 else count
+    return substring(0, end) + suffix
+}
+
 /** 每个 CLI 独享进程、对话和通知。只在主线程修改界面投影。 */
 internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + UUID.randomUUID()) {
     var pulse: com.tanuki.tasks.TaskPulse? = null
         private set
+    // 只有原会话也承认这个回合，才可从协作历史跳转。回执不含任务正文或模型决策。
+    val teamReceipts = TeamReceipts()
     private fun finishPulse(state: String) {
-        pulse?.takeIf { it.active }?.let { pulse = it.copy(state = state, time = System.currentTimeMillis()) }
+        pulse?.takeIf { it.active }?.let {
+            pulse = it.copy(state = state, time = System.currentTimeMillis())
+            if (teamTurn == it.id) teamReceipts.record(it.id,state)
+        }
     }
 
     var connection = ""
@@ -143,14 +159,15 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     var response = 0
     var latest = ""
     // 已归档且末轮没有回复时，预览回退到历史正文。协作不会读取预览来生成汇总。
-    val preview: String? get() = latest.take(180).ifBlank {
+    val preview: String? get() = latest.textPrefix(180).ifBlank {
         if (archived) history.lastOrNull { it["user"] != true && it["text"] is String }
-            ?.get("text")?.toString()?.take(180) else null
+            ?.get("text")?.toString()?.textPrefix(180) else null
     }
     var edit = 0
     private var seq = 0
     val history = ArrayList<Frame>()
     val stream = StringBuilder()
+    private var truncated = false
     @Volatile var session: CliSession? = null
     @Volatile var job: Job? = null
 
@@ -177,7 +194,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         val text = row.getString("text")
         if (!user && text.isEmpty()) return
         // 分支仍需显示上一条回复摘要，但不能增加实际回复计数。
-        latest = if (user) "" else text.take(262144)
+        latest = if (user) "" else text.textPrefix(THREAD_TEXT_LIMIT, TRUNCATED_REPLY)
         append(buildMap {
             if (user) put("user", true)
             put("text", if (user) text else latest)
@@ -214,6 +231,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         stageSend(text, false)
         pulse = checkNotNull(pulse).copy(id = turn)
         teamTurn = turn
+        teamReceipts.record(turn,"running")
     }
     fun teamAnswer(turn: String): String {
         check(teamTurn == turn && pulse?.id == turn && pulse?.state == "completed")
@@ -282,11 +300,12 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         append(buildMap {
             put("text", latest)
             put("time", System.currentTimeMillis())
-            if (partial) put("partial", true)
+            if (partial || truncated) put("partial", true)
             // 工具前的文字也是分段，只有真正中断的输出需要显示提示。
             if (interrupted) put("interrupted", true)
         })
         stream.clear()
+        truncated = false
     }
     fun update(event: Frame) {
         if (pending != null) when (event["type"]) {
@@ -303,7 +322,17 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
             }
             "chunk" -> {
                 val text = event["text"] as? String ?: return
-                stream.append(text.take(262144 - stream.length))
+                if (truncated) return
+                val room = THREAD_TEXT_LIMIT - stream.length
+                if (text.length <= room) stream.append(text) else {
+                    // 先按预算追加，再留出提示空间。之后的分片一律忽略，直到本段提交。
+                    stream.append(text, 0, room)
+                    val end = THREAD_TEXT_LIMIT - TRUNCATED_REPLY.length
+                    stream.setLength(if (stream[end - 1].isHighSurrogate()) end - 1 else end)
+                    stream.append(TRUNCATED_REPLY)
+                    truncated = true
+                    models.loseContext(CliCarryIssue.LIMIT)
+                }
             }
             "tool" -> {
                 models.loseContext(CliCarryIssue.TOOLS)
@@ -338,7 +367,7 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                     }
                 }
                 if (running && !interrupted && teamTurn.isNotEmpty() && teamTurn == pulse?.id) {
-                    teamText = stream.take(64000).toString()
+                    teamText = stream.textPrefix(64000, TRUNCATED_REPLY)
                 }
                 commit(partial = interrupted, interrupted = interrupted)
                 contextMarker = if (running && event["type"] == "error" &&

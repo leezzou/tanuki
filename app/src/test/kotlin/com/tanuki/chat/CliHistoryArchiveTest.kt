@@ -50,6 +50,54 @@ class CliHistoryArchiveTest {
         update(mapOf("type" to "done", "historyKind" to "text"))
     }
 
+    @Test fun 回复截断提示不拆开表情也不重复追加() {
+        val thread = ready()
+        val limit = 262144
+        val notice = "\n\n［回复过长，已截断显示］"
+        val before = "a".repeat(limit - notice.length - 1)
+        val longText = before + "🌱" + "b".repeat(notice.length)
+        thread.stageSend("大段输出")
+        thread.dispatchPrompt()
+        thread.update(mapOf("type" to "authorized"))
+        thread.update(mapOf("type" to "chunk", "text" to before))
+        thread.update(mapOf("type" to "chunk", "text" to longText.drop(before.length)))
+        thread.update(mapOf("type" to "chunk", "text" to "不能再追加"))
+        assertTrue(thread.stream.toString() == before + notice)
+        thread.update(mapOf("type" to "done", "historyKind" to "text"))
+        assertTrue(thread.latest == before + notice)
+        assertTrue(thread.history.last()["partial"] == true)
+        assertNull(thread.models.archiveAccess())
+        thread.text(answer = "下一条")
+        assertEquals("下一条", thread.latest)
+        assertNull(thread.history.last()["partial"])
+    }
+
+    @Test fun 刚好达到显示上限不截断且预览保留完整表情() {
+        val thread = ready()
+        val answer = "a".repeat(179) + "🌱" + "b".repeat(262144 - 181)
+        thread.text(answer = answer)
+        assertTrue(thread.latest == answer)
+        assertNull(thread.history.last()["partial"])
+        assertEquals("a".repeat(179), thread.preview)
+        thread.text(answer = "a".repeat(262143) + "🌱")
+        assertTrue(thread.latest.endsWith("［回复过长，已截断显示］"))
+        assertTrue(Charsets.UTF_8.newEncoder().canEncode(thread.latest))
+    }
+
+    @Test fun 过长的协作成员汇总在原有限额内标注截断() {
+        val thread = ready()
+        val notice = "\n\n［回复过长，已截断显示］"
+        val prefix = "a".repeat(64000 - notice.length - 1)
+        thread.stageTeam("turn-synthetic", "概括")
+        thread.dispatchPrompt()
+        thread.update(mapOf("type" to "authorized"))
+        val answer = prefix + "🌱" + "b".repeat(notice.length)
+        thread.update(mapOf("type" to "chunk", "text" to answer))
+        thread.update(mapOf("type" to "done", "historyKind" to "text"))
+        assertTrue(prefix + notice == thread.teamAnswer("turn-synthetic"))
+        assertTrue(answer == thread.latest)
+    }
+
     private fun reopen(thread: AgentThread, edit: (JSONObject) -> Unit = {}): AgentThread {
         entries.keys.removeAll { it.startsWith("threads_") }
         archive.snapshot(thread)()

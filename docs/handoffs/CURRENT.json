@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2102-long-replies.md",
-  "recordSha256": "0baf685404c1d4e3860b01f7fd39958b598e26911f0f9e6c34c25175f0f3cf73",
-  "sourceFingerprint": "c4e506909bb0e756bbec42b8ca8d012356b75a1282cb0c9a0048defb81ff60b4",
-  "evidenceFingerprint": "026f45caa63e2527ec5ec1156d0395c48e4d5ffedb0ea49b7b450b1e03652f0d",
-  "fileCount": 1727
+  "record": "docs/handoffs/20261229-2129-team-history.md",
+  "recordSha256": "2f29bc89552c5320bf65e0ba6ff6b3a25dff6dabc9bdb25337091b55109749e7",
+  "sourceFingerprint": "b43c440d2b5ad48ac6712c5e592826d81623ab056a7d3e2bacebc520889d2c77",
+  "evidenceFingerprint": "2a3c01783164c014465832118b7467999a21412cacadeeed5e842245a80218c4",
+  "fileCount": 1735
 }

@@ -9,6 +9,7 @@ internal data class TeamPeer(
     val turn: String, val model: String, val route: String, val workspace: TeamWorkspace,
     val ready: Boolean, val busy: Boolean = false, val hostName: String = "", val title: String = "",
     val followsDesktopModel: Boolean = false,
+    val authorization: String = "",
 ) {
     internal val available get() = ready && !busy && workspace.valid &&
         listOf(id, host, lease, agent, session, turn, model, route).none { it.isBlank() }
@@ -16,7 +17,7 @@ internal data class TeamPeer(
     internal fun sameBinding(other: TeamPeer) = id == other.id && host == other.host &&
         lease == other.lease && agent == other.agent && session == other.session &&
         route == other.route && model == other.model && workspace == other.workspace &&
-        followsDesktopModel == other.followsDesktopModel
+        followsDesktopModel == other.followsDesktopModel && authorization == other.authorization
 
     internal fun frame() = mapOf(
         "id" to id, "host" to host, "hostName" to hostName, "agent" to agent,
@@ -120,6 +121,18 @@ internal class TeamPlan(
     }
 
     private val stages = mutableListOf<Stage>()
+    // 只投影确认过的轮次，不包含待确认的计划和任何正文。
+    fun checkpoint(): TeamRoom? {
+        val first = stages.firstOrNull() ?: return null
+        return TeamRoom(first.id, stages.map { stage ->
+            TeamPhase(stage.phase, stage.time, stage.members.map { member ->
+                val peer = member.peer
+                TeamEntry(member.run, peer.host, peer.authorization, peer.agent, peer.session, member.turn,
+                    member.pick.role, member.state)
+            })
+        })
+    }
+
     private val slots get() = stages.flatMap { it.members }
     private var pending: Stage? = null
     private var stopped = false
