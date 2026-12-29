@@ -436,6 +436,9 @@ class _TeamBoardState extends State<TeamBoard> {
       'peers',
       'releasable',
       'retryableReads',
+      'historyRevision',
+      'historyUnavailable',
+      'history',
       'phases',
       'preview',
     ].every((k) => identical(before.data[k], next[k])))
@@ -644,7 +647,14 @@ class _TeamBoardState extends State<TeamBoard> {
         '确认移出',
       ),
       'stop' => ('停止协作？', '将停止本轮全部任务。原会话保留，清空协作后才能重新开始。', '确认停止'),
-      _ => ('清空协作记录？', '将移除这里的目标、分工和结果，原会话不会被删除。', '确认清空'),
+      _ => (
+        '清空当前协作？',
+        _historyRevision(shown.data) != null ||
+                shown.data['historyUnavailable'] == true
+            ? '将移除当前目标、分工和结果。协作历史和原会话会保留。'
+            : '将移除这里的目标、分工和结果，原会话不会被删除。',
+        '确认清空',
+      ),
     };
     final yes = await showDialog<bool>(
       context: context,
@@ -693,6 +703,36 @@ class _TeamBoardState extends State<TeamBoard> {
       Navigator.of(context).popUntil((r) => r.isFirst);
   }
 
+  bool get _resume =>
+      !_editing &&
+      !_view.reviewing &&
+      _view.phases.isEmpty &&
+      _view.peers.isEmpty &&
+      _historyRevision(_view.data) != null &&
+      (_view.data['history'] as List).isNotEmpty;
+
+  void _openHistory() {
+    if (!mounted ||
+        _sending ||
+        ModalRoute.isCurrentOf(context) != true ||
+        _historyRevision(chat.teamBoard) == null ||
+        chat.has('relayOnly'))
+      return;
+    final owner = chat;
+    final scope = _teamHistoryScope(owner);
+    FocusScope.of(context).unfocus();
+    Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => _TeamHistory(
+          chat: owner,
+          scope: scope,
+          attached: () => mounted && identical(owner, chat),
+        ),
+      ),
+    );
+  }
+
   void _followup(Wire entry) {
     final live = _TeamView(chat.teamBoard);
     final row = live.runs[entry['runId']];
@@ -732,8 +772,39 @@ class _TeamBoardState extends State<TeamBoard> {
     final available = _view.peers.values.where(_view.available).length;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    if (_resume)
+      return _teamScroll([
+        const SizedBox(height: 36),
+        Icon(Icons.history_rounded, size: 48, color: colors.primary),
+        const SizedBox(height: 12),
+        Text(
+          '之前的协作',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.titleLarge,
+        ),
+        const Padding(
+          padding: EdgeInsets.all(14),
+          child: Text('查看各轮进度，或打开成员的原会话。', textAlign: TextAlign.center),
+        ),
+        Center(
+          child: Tooltip(
+            message: '协作历史',
+            child: FilledButton(
+              onPressed: _sending ? null : _openHistory,
+              child: const Text('查看协作历史'),
+            ),
+          ),
+        ),
+        Center(
+          child: TextButton(
+            onPressed: () => Navigator.maybePop(context),
+            child: const Text('返回聊天'),
+          ),
+        ),
+      ]);
     if (first && _view.peers.isEmpty)
       return _teamScroll([
+        if (_view.data['historyUnavailable'] == true) _teamHistoryWarning,
         const SizedBox(height: 36),
         Icon(Icons.group_add_outlined, size: 48, color: colors.primary),
         const SizedBox(height: 12),
@@ -757,6 +828,7 @@ class _TeamBoardState extends State<TeamBoard> {
         ),
       ]);
     return _teamScroll([
+      if (_view.data['historyUnavailable'] == true) _teamHistoryWarning,
       if (first)
         _teamField(
           '协作目标',
@@ -1153,6 +1225,7 @@ class _TeamBoardState extends State<TeamBoard> {
     final current = _view.last;
     final done = current.where((e) => e['active'] != true).length;
     return _teamScroll([
+      if (_view.data['historyUnavailable'] == true) _teamHistoryWarning,
       _goalCard(_view.goal),
       if (_view.active) ...[
         _teamHeading(context, '当前进度 · $done / ${current.length} 已结束'),
@@ -1243,9 +1316,21 @@ class _TeamBoardState extends State<TeamBoard> {
       child: StudioToolPage(
         title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          if (!reviewing &&
+              !_editing &&
+              !_resume &&
+              _historyRevision(_view.data) != null)
+            Tooltip(
+              message: '协作历史',
+              child: TextButton.icon(
+                onPressed: _sending ? null : _openHistory,
+                icon: const Icon(Icons.history_rounded, size: 20),
+                label: const Text('历史'),
+              ),
+            ),
           if (history && !_view.active)
             IconButton(
-              tooltip: '清空记录',
+              tooltip: _historyRevision(_view.data) == null ? '清空记录' : '清空当前协作',
               onPressed: _sending ? null : () => _manage('reset'),
               icon: const Icon(Icons.delete_outline_rounded),
             ),

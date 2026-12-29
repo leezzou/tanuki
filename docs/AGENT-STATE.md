@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.69 Codex 首段与长回复](handoffs/20261229-2102-long-replies.md)。起点为合并 0.1.68 的 e9c90d5f23ad8e9cc20de7614bae316458f248e0。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 76。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
+当前交接为 [0.1.70 协作历史与原会话定位](handoffs/20261229-2129-team-history.md)。起点为合并 0.1.69 的 1d5047dfbb724cee0734aff20a20578d4b942a5e。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 77。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-29 | [协作历史与原会话定位](handoffs/20261229-2129-team-history.md) | 本机加密记录协作索引。按原回合核对本机和电脑成员，重开不重发。超长回复和协作摘要标明截断。 |
 | 2026-12-29 | [Codex 首段与长回复](handoffs/20261229-2102-long-replies.md) | 本机 Codex 首个可核实的模型请求提前显示正文。长回复仅更新活动段落，工具、推理与官方完成回执分开验证。 |
 | 2026-12-29 | [换网找回电脑与连接耗时](handoffs/20261229-2043-nearby-host.md) | 已配对电脑离线后可由手机发起同网查找。Mac 二维码、两轮 Codex、断线补读、重启及撤销已验。跨机 Wi-Fi 发现待真机。 |
 | 2026-12-29 | [逐模型详情与输出上限](handoffs/20261229-2004-model-specs.md) | 支持逐模型查看目录能力、限制输出并恢复默认。实际核验 Codex 和 Claude Code 的六次网页工具请求及模型拒答提示。 |
 | 2026-12-29 | [渠道用量与健康](handoffs/20261229-1939-channel-usage.md) | 手机端按渠道、模型和助手查看实际请求、已知用量和健康记录。Claude Code 与 Codex 经测试账号完成浏览器读回和受控拒绝。 |
-| 2026-12-29 | [电脑端独立启动与扫码引导](handoffs/20261229-1858-desktop-portable.md) | Windows、Mac、Linux 解压即可用。手机按电脑系统和处理器选包，远程任务完成后收起临时提示。 |
 
 ## 全局未验证与暂停项
 

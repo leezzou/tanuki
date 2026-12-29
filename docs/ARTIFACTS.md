@@ -1,5 +1,19 @@
 # 豆芽构建产物
 
+## 0.1.70 协作历史与原会话定位
+
+[下载豆芽 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.70/Tanuki-0.1.70-workspacecheck-arm64-release.apk) 或使用应用内更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 77，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.69。请保留数据安装。
+
+APK 共 54,317,975 字节，SHA-256 `f960d742f0c3f50f0bcea5e0c0b8322cb5d6a85498fbb14a10af6867dcf5e878`。
+
+[十四份附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.70) 对应本机 artifacts/releases/0.1.70/。包括 APK、app-update.json、[电脑端源码版](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host.zip)、[SSH 地址卡](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-ssh.mjs)、源码 ZIP、原生对应源码与两份摘要清单，另有六个自带 Node.js 的电脑端系统包。电脑升级前请退出服务并备份。详见[多设备和会话](HOSTS.md)和[连接电脑](DESKTOP-HOST.md)。
+
+| 系统 | Intel 或 AMD | ARM64 |
+|---|---|---|
+| Windows | [x64](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host-windows-x64.zip) | [ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host-windows-arm64.zip) |
+| Mac | [x64](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host-macos-x64.zip) | [ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host-macos-arm64.zip) |
+| Linux | [x64](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host-linux-x64.zip) | [ARM64](https://github.com/leezzou/tanuki/releases/download/v0.1.70/douya-host-linux-arm64.zip) |
+
 ## 0.1.69 Codex 首段与长回复
 
 [下载豆芽 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.69/Tanuki-0.1.69-workspacecheck-arm64-release.apk) 或使用应用内更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 76，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.68。请保留数据安装。

@@ -3,6 +3,10 @@ package com.tanuki.host.net
 
 import java.io.DataInputStream
 import com.tanuki.chat.tasks
+import com.tanuki.chat.TeamHistory
+import com.tanuki.chat.TeamEntry
+import com.tanuki.chat.resolveDesktop
+import com.tanuki.runtime.SecretVault
 import com.tanuki.chat.TeamControl
 import com.tanuki.chat.teamPort
 import com.tanuki.chat.teamPeer
@@ -16,6 +20,7 @@ import org.json.JSONObject
 /** 仅供受控模拟器和 JVM 回环。两个端口分别是真实的 Node HTTPS 服务和独立 SQLite 目录。 */
 internal suspend fun exerciseDesktops(
     port: Int, native: Boolean, createVault: (() -> HostVault)? = null, cache: java.io.File? = null,
+    historyVault: (() -> SecretVault)? = null,
     stage: (String) -> Unit,
 ) = coroutineScope {
     val memory = object : HostVault {
@@ -310,6 +315,27 @@ internal suspend fun exerciseDesktops(
         check(b.events().filterIsInstance<Map<*, *>>().map { it["id"] }.distinct().size == b.events().size)
         check(b.events().none { "alpha-" in it.toString() })
         if (native) check(b.current?.model == "gpt-5.4")
+        val snapshot = checkNotNull(group.checkpoint())
+        val receipt = snapshot.phases.single().entries.single()
+        check(receipt.session == two && receipt.turn == b.current?.task)
+        check(receipt.resolveDesktop(owner).state == "done")
+        val memoryBook = object : SecretVault {
+            val values = mutableMapOf<String, String>()
+            override fun get(name: String) = values[name]
+            override fun put(name: String, value: String) { values[name] = value }
+            override fun remove(name: String) { values.remove(name) }
+        }
+        fun teamStore() = TeamHistory(this, historyVault ?: { memoryBook }, { error("协作索引写入失败") })
+        fun locate(row: TeamEntry) = row.resolveDesktop(owner)
+        val oldBook = teamStore()
+        oldBook.open()
+        oldBook.observe(group.revision, group::checkpoint)
+        oldBook.open()
+        val beforeBook = oldBook.frame(::locate)
+        check("bravo-" !in beforeBook.toString() && "Lab B" in beforeBook.toString())
+        val oldAddress = mapOf("roomId" to snapshot.id, "runId" to receipt.runId,
+            "historyRevision" to beforeBook.getValue("historyRevision"))
+        check(oldBook.destination(oldAddress,::locate) == receipt)
         val previous = b.op("send","text" to "bravo-3")
         stage("recreate")
         val before = b.events()
@@ -321,6 +347,15 @@ internal suspend fun exerciseDesktops(
         until("restore-b") { next.connected() && next.sessions.singleOrNull()?.id == two }
         check(next.connectMs != null)
         stage("timing-restored")
+        val restoredBook = teamStore()
+        restoredBook.open()
+        check(runCatching { restoredBook.destination(oldAddress, ::locate) }.isFailure)
+        val afterBook = restoredBook.frame(::locate)
+        val currentAddress = oldAddress + ("historyRevision" to afterBook.getValue("historyRevision"))
+        check(restoredBook.destination(currentAddress, ::locate) == receipt)
+        check(receipt.copy(generation = java.util.UUID.randomUUID().toString()).resolveDesktop(owner).state == "revoked")
+        check(!receipt.copy(turn = java.util.UUID.randomUUID().toString()).resolveDesktop(owner).canOpen)
+        stage("team-index-restored")
         owner.show(next.anchor,two)
         check(runCatching { owner.action(previous) }.isFailure)
         until("restore-history") { next.panel()["loaded"] == true }
@@ -339,6 +374,7 @@ internal suspend fun exerciseDesktops(
         owner.action(archive)
         until("archived") { care()["busy"] == false && next.sessions.isEmpty() }
         check(care()["problem"] == "" && (care()["saved"] as List<*>).size == 1)
+        check(!locate(receipt).canOpen && runCatching { restoredBook.destination(currentAddress, ::locate) }.isFailure)
         check(runCatching { owner.action(archive) }.isFailure)
         next.act("care","nonce" to care()["nonce"],"action" to "restore",*args)
         until("restored") { care()["busy"] == false && next.sessions.singleOrNull()?.id == two }
@@ -348,8 +384,16 @@ internal suspend fun exerciseDesktops(
         check(next.events() == before)
         check(allTasks().rows.any { it.lane.scope.host == next.key.id && it.state == "completed" })
         stage("archive-verified")
+        check(restoredBook.destination(currentAddress, ::locate) == receipt)
         owner.remove(next.anchor, revoke = true).join()
         check(owner.current == null && owner.all.size == 1 && vault().read().single().hostId == first.hostId)
+        check(!locate(receipt).canOpen && runCatching { restoredBook.destination(currentAddress, ::locate) }.isFailure)
+        check("Lab B" !in restoredBook.frame(::locate).toString())
+        restoredBook.forget(currentAddress - "runId")
+        val emptyBook = teamStore()
+        emptyBook.open()
+        check((emptyBook.frame(::locate)["history"] as List<*>).isEmpty())
+        stage("team-index-forgotten")
         val error = runCatching { wire.request(next.device, HostCall("host.info")) }.exceptionOrNull()
         check(error is HostFailure && error.code == "forbidden")
         check(control("check").getString("data") == "checked")

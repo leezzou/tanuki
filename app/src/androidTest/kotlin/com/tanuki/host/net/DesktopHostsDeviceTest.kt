@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.tanuki.host.net
 
+import android.content.ContextWrapper
 import android.net.ConnectivityManager
+import com.tanuki.chat.AgentFiles
 import android.os.Bundle
 import com.tanuki.runtime.AndroidKeystoreVault
 import java.nio.file.Files
@@ -25,24 +27,30 @@ class DesktopHostsDeviceTest {
         // 只创建和清理由这个测试生成的临时目录及 KeyStore 条目。
         val alias = "douya.test.host." + UUID.randomUUID()
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        check(!keys.containsAlias(alias))
+        val teamAlias = "douya.test.team." + UUID.randomUUID()
+        check(!keys.containsAlias(alias) && !keys.containsAlias(teamAlias))
         val temp = Files.createTempDirectory(context.cacheDir.toPath(), "test-host-vault-").toFile()
         try {
             val vault = { EncryptedHostVault({ temp }) { AndroidKeystoreVault(it, alias) } }
+            val teamContext = object : ContextWrapper(context) {
+                override fun getNoBackupFilesDir() = temp
+            }
+            val history = { AndroidKeystoreVault(AgentFiles(teamContext), teamAlias) }
             runBlocking {
                 withTimeout(220_000) {
                     withContext(Dispatchers.Main) {
-                        exerciseDesktops(port, params.getString("codex") == "yes", vault, temp) {
+                        exerciseDesktops(port, params.getString("codex") == "yes", vault, temp, history) {
                             runner.sendStatus(0, Bundle().apply { putString("desktopFixture", it) })
                         }
                     }
                 }
             }
-            check(keys.containsAlias(alias))
+            check(keys.containsAlias(alias) && keys.containsAlias(teamAlias))
         } finally {
+            if (keys.containsAlias(teamAlias)) keys.deleteEntry(teamAlias)
             if (keys.containsAlias(alias)) keys.deleteEntry(alias)
             check(temp.deleteRecursively())
-            check(!keys.containsAlias(alias))
+            check(!keys.containsAlias(alias) && !keys.containsAlias(teamAlias))
         }
         runner.sendStatus(0, Bundle().apply { putString("desktopFixture", "key-store-restored") })
     }

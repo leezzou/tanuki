@@ -103,6 +103,9 @@ internal class HostManager(
     private var choosing = false
     private var center: TaskCenter? = null
     private val team = TeamControl(scope, ::teamPorts, ::changed)
+    private val teamHistory = TeamHistory(scope, {
+        com.tanuki.runtime.AndroidKeystoreVault(AgentFiles(runtime.context))
+    }, ::changed)
     val dshGate = DshSubmissionGate { team.active }
     val desktops = createDesktops?.invoke(scope, ::changed)?.also { network ->
         network.teamBusy = { computer,row -> team.active && team.occupied(computer.teamPeer(row)) }
@@ -189,6 +192,7 @@ internal class HostManager(
         revision.value++
         center?.changed()
         team.refresh()
+        teamHistory.observe(team.revision, team::checkpoint)
     }
 
     private fun Seat.member(thread: AgentThread): TeamPort {
@@ -213,15 +217,49 @@ internal class HostManager(
 
     // 仅在用户打开协作页后投影回复和预览，普通聊天帧只带入口状态。
     private var teamView: HostView? = null
+
+    // 主机名和当前页面都不能用于寻找旧会话。只有原授权、会话、助手和回合全部匹配才可跳转。
+    private fun historyTarget(row: TeamEntry): TeamDestination {
+        if (row.generation.isNotEmpty()) return row.resolveDesktop(desktops)
+        val key = directory.keys.singleOrNull { it.id == row.host } ?: return TeamDestination("offline")
+        val seat = directory.require(key)
+        if (!seat.host.connected()) return TeamDestination("offline")
+        val thread = seat.pool.threads.singleOrNull { it.id == row.session }
+            ?: return TeamDestination("unavailable")
+        if (thread.program.name != row.agent) return TeamDestination("unavailable")
+        val receipt = thread.teamReceipts[row.turn] ?: return TeamDestination("unconfirmed")
+        val status = if (thread.pulse?.id == row.turn) seat.member(thread).status(row.turn) else receipt
+        return row.resolve(status, if (key == HostKey.Phone) "这台手机" else "SSH 主机")
+    }
+
+    private suspend fun openTeamThread(view: HostView, host: String, session: String, agent: String) {
+        val lane = taskLanes().single {
+            it.scope.host == host && it.scope.session == session && it.scope.agent == agent && it.online && it.canOpen
+        }
+        locate(view,lane)
+        if (teamView === view) teamView = null
+    }
     fun teamFrame(view: HostView): Frame =
-        if (view === teamView) team.frame() else mapOf("active" to team.active)
+        if (view === teamView) team.frame() + teamHistory.frame(::historyTarget) else mapOf("active" to team.active)
 
     suspend fun teamAction(view: HostView, args: Map<*,*>) {
         check(view.current() && !view.agents.relayOnly)
         when (args["op"]) {
             "openPanel" -> {
+                teamHistory.open()
+                check(view.current() && !view.agents.relayOnly)
                 teamView = view
                 changed()
+            }
+            "locateHistory", "forgetHistory" -> {
+                check(view === teamView)
+                try {
+                    if (args["op"] == "forgetHistory") teamHistory.forget(args)
+                    else {
+                        val row = teamHistory.destination(args, ::historyTarget)
+                        openTeamThread(view,row.host,row.session,row.agent)
+                    }
+                } finally { changed() }
             }
             "closePanel" -> if (view === teamView) {
                 teamView = null
@@ -232,12 +270,7 @@ internal class HostManager(
                 // 回执尚未到达时会话列表可能仍显示空闲。已启动团队的停止等操作不受影响。
                 if (!team.active) dshGate.checkTeamStart()
                 team.action(args) { peer ->
-                    val lane = taskLanes().single {
-                        it.scope.host == peer.host && it.scope.session == peer.session &&
-                            it.scope.agent == peer.agent && it.online && it.canOpen
-                    }
-                    locate(view,lane)
-                    teamView = null
+                    openTeamThread(view,peer.host,peer.session,peer.agent)
                 }
             }
         }

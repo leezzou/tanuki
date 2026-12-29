@@ -22,6 +22,7 @@ part 'desktop.dart';
 part 'host_drawer.dart';
 part 'task_inbox.dart';
 part 'team_board.dart';
+part 'team_history.dart';
 part 'desktop_care.dart';
 part 'network_chat.dart';
 part 'conversation.dart';

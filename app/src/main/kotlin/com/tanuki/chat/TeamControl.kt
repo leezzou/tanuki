@@ -65,6 +65,8 @@ internal class TeamControl(
     private var expire: Job? = null
     private var scheduled = false
     val active get() = plan.active
+    val revision get() = plan.revision
+    fun checkpoint() = plan.checkpoint()
     fun occupied(peer: TeamPeer) = plan.occupied(peer)
 
     fun frame(): Map<String, Any> {
