@@ -5,6 +5,8 @@ import android.system.OsConstants
 import com.tanuki.agents.DeviceTools
 import com.tanuki.agents.LocalExtensions
 import com.tanuki.runtime.AgentProgram
+import com.tanuki.runtime.CommandKind
+import com.tanuki.runtime.GuestCommand
 import com.tanuki.runtime.RuntimeManager
 import com.tanuki.runtime.SecretVault
 import com.tanuki.runtime.usingPhone
@@ -15,10 +17,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
-/** 每次调用只建立一个合成项目、一个文件、一轮临时授权。既不提供手机工具，也不允许浏览、创建。 */
+/** 每次调用只建立一个合成项目、一个文件、逐轮临时授权。既不提供手机工具，也不允许浏览、创建。 */
 internal class ProjectEditFixture(
     private val runtime: RuntimeManager, vault: SecretVault, private val program: AgentProgram,
-    private val stage: (String) -> Unit
+    private val stage: (String) -> Unit, private val readTwice: Boolean = false
 ) {
     companion object {
         const val TASK = "Fix the arithmetic bug in sum.js using only the two workspace tools. " +
@@ -41,6 +43,8 @@ internal class ProjectEditFixture(
     private val generation = runtime.backends.workspaceGeneration.value
     private var inode: Long? = null
     private var approvals: Job? = null
+    private val reads = if (readTwice) 2 else 1
+    private var turns = 0
     private var prompts = 0
     @Volatile private var version: String? = null
     @Volatile private var candidate: String? = null
@@ -82,31 +86,36 @@ internal class ProjectEditFixture(
                 val card = cards[thread] ?: return@collect
                 val id = card.getValue("request") as String
                 check(!library.approvals.decide("wrong", id, true))
-                val allow = ++prompts == 1 && card["title"] == "读取项目文件" &&
+                val allow = ++prompts == turns && prompts <= reads && card["title"] == "读取项目文件" &&
                     card["target"] == directory.name + "/" + FILE && sameHost() && contents() == BEFORE
                 check(library.approvals.decide(thread, id, allow))
                 check(allow && !library.approvals.decide(thread, id, true))
             }
         }
         return object : DeviceTools by bound {
-            override fun beginTurn() = bound.beginTurn().also { check(it == Companion.names.toSet()) }
+            override fun beginTurn() = bound.beginTurn().also {
+                check(it == Companion.names.toSet() && ++turns <= reads)
+                if (turns == 2) check(handled == 1 && returned == 1 && contents() == BEFORE)
+            }
             override suspend fun invoke(
                 name: String, method: String, params: JSONObject, active: () -> Boolean
             ): JSONObject {
                 val index = handled
-                check(index == returned && name == Companion.names.getOrNull(index))
-                validate(index, method, params)
+                check(index == returned && index <= reads && turns == minOf(index + 1, reads))
+                val tool = if (index == reads) 1 else 0
+                check(name == Companion.names[tool])
+                validate(tool, method, params)
                 val reply = bound.invoke(name, method, params, active)
                 check(reply.optBoolean("ok") && contents() == BEFORE)
                 val result = reply.getJSONObject("result")
-                if (index == 0) {
-                    version = result.getString("version").also { check(it.matches(Regex("[a-f0-9]{32}"))) }
+                if (tool == 0) {
+                    version = result.getString("version").also { check(it != version && it.matches(Regex("[a-f0-9]{32}"))) }
                 } else {
                     candidate = params.getString("text")
                     val draft = checkNotNull(edits.state.value[thread])
                     check(edits.blocked(thread, draft.id) != null && runtime.localAgentCount > 0)
                 }
-                checkResult(index, result)
+                checkResult(tool, result)
                 handled++
                 stage("tool-$handled")
                 return reply
@@ -149,39 +158,8 @@ internal class ProjectEditFixture(
     /** 只从下一次模型请求取结果。Codex 会在 MCP JSON 前加一段计时信息，不能用宿主记录代替。 */
     fun upstream(index: Int, value: Any): JSONObject {
         check(index == returned && handled == index + 1)
-        val items = mutableListOf<JSONObject>()
-        fun unpack(input: Any, depth: Int) {
-            check(depth <= 7)
-            when (input) {
-                is String -> {
-                    check(input.length <= 8192)
-                    val start = input.indexOfFirst { it == '{' || it == '[' }
-                    if (start < 0) {
-                        check(input.length <= 256)
-                        return
-                    }
-                    check(start <= 256)
-                    val reader = JSONTokener(input.substring(start))
-                    val child = reader.nextValue()
-                    check(!reader.more() || reader.nextClean().code == 0)
-                    unpack(child,depth + 1)
-                }
-                is JSONArray -> {
-                    check(input.length() in 1..4)
-                    for (i in 0 until input.length()) unpack(input.get(i),depth + 1)
-                }
-                is JSONObject -> when {
-                    input.has("project") -> items.add(input)
-                    input.optString("type") in setOf("text","input_text") -> unpack(input.get("text"), depth + 1)
-                    input.has("content") -> unpack(input.get("content"), depth + 1)
-                    else -> error("工具回包结构不符")
-                }
-                else -> error("工具回包类型不符")
-            }
-        }
-        unpack(value,0)
-        val result = items.single()
-        checkResult(index, result)
+        val result = toolReceipt(value,"project")
+        checkResult(if (index == reads) 1 else 0, result)
         returned++
         stage("upstream-$returned")
         return result
@@ -189,7 +167,8 @@ internal class ProjectEditFixture(
 
     suspend fun review(outcome: String) {
         approvals?.cancelAndJoin()
-        check(prompts == 1 && returned == 2 && handled == 2 && library.approvals.state.value.isEmpty())
+        check(prompts == reads && turns == reads && returned == reads + 1 && handled == returned)
+        check(library.approvals.state.value.isEmpty())
         val draft = checkNotNull(edits.state.value[thread])
         val selected = library.projects.current(program.name)
         fun active() = sameHost() && library.projects.current(program.name) == selected &&
@@ -217,6 +196,19 @@ internal class ProjectEditFixture(
         check(directory.list()?.toList() == listOf(FILE))
     }
 
+    /** 固定命令只核对审批后的文件。可执行路径、选项和匹配文本均为测试常量，不执行模型代码。 */
+    suspend fun verifyAppliedFile() {
+        check(sameHost() && runtime.localAgentCount == 0 && !runtime.hasLiveChild)
+        check(readTwice && contents() == candidate && contents() in setOf(AFTER, AFTER + "\n"))
+        val result = runtime.backends.current.execute(GuestCommand(
+            runtime.paths.root, listOf("/usr/bin/grep", "-Fxc", "--", AFTER, "/workspaces/${directory.name}/$FILE"),
+            runtime.paths.home, File(runtime.paths.runtime, "cli-data"), runtime.paths.workspaces, runtime.paths.engines,
+            kind = CommandKind.CLIENT
+        ))
+        check(result.exitCode == 0 && result.stdout.trim() == "1" && sameHost() && contents() == candidate)
+        stage("fixed-check-confirmed")
+    }
+
     suspend fun cleanup() {
         approvals?.cancelAndJoin()
         edits.revoke(thread)
@@ -225,4 +217,40 @@ internal class ProjectEditFixture(
         if (code.exists() && contents() in listOf(BEFORE, AFTER, AFTER + "\n", OTHER)) check(code.delete())
         check(directory.delete())
     }
+}
+
+/** 解包官方 CLI 的 MCP 计时和文本包装，验收方还需逐字段校验唯一回包。 */
+internal fun toolReceipt(value: Any, field: String): JSONObject {
+    val items = mutableListOf<JSONObject>()
+    fun unpack(input: Any, depth: Int) {
+        check(depth <= 7)
+        when (input) {
+            is String -> {
+                check(input.length <= 8192)
+                val start = input.indexOfFirst { it == '{' || it == '[' }
+                if (start < 0) {
+                    check(input.length <= 256)
+                    return
+                }
+                check(start <= 256)
+                val reader = JSONTokener(input.substring(start))
+                val child = reader.nextValue()
+                check(!reader.more() || reader.nextClean().code == 0)
+                unpack(child,depth + 1)
+            }
+            is JSONArray -> {
+                check(input.length() in 1..4)
+                for (i in 0 until input.length()) unpack(input.get(i),depth + 1)
+            }
+            is JSONObject -> when {
+                input.has(field) -> items.add(input)
+                input.optString("type") in setOf("text","input_text") -> unpack(input.get("text"), depth + 1)
+                input.has("content") -> unpack(input.get("content"), depth + 1)
+                else -> error("工具回包结构不符")
+            }
+            else -> error("工具回包类型不符")
+        }
+    }
+    unpack(value,0)
+    return items.single()
 }

@@ -52,6 +52,48 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 /** 在选择器打开后更换密钥、删除模型或收紧范围时，不得借旧选择启动新的付费连接。 */
 internal data class AgentModelChoice(val id: String, val revision: String, val model: String)
 
+/** 仅当发起确认的前台窗口、主机和会话始终没变，才可以提交。无需已连接的 DSH。 */
+internal class ModelGrantWindow(
+    private val foreground: () -> Boolean, private val selection: () -> Int
+) {
+    @Volatile private var epoch = Any()
+    fun invalidate() { epoch = Any() }
+
+    fun capture(owner: () -> Boolean): () -> Boolean {
+        val screen = epoch
+        val session = selection()
+        if (!foreground() || !owner()) return { false }
+        return { epoch === screen && foreground() && selection() == session && owner() }
+    }
+}
+
+/** 账号页只提交本人确认的助手、模型和版本，不接收地址、密钥或可见范围表。 */
+internal class CliModelGrant private constructor(
+    val scope: String, val program: AgentProgram, val id: String, val revision: String,
+    val editRevision: String, val model: String, val previousId: String, val previousEditRevision: String,
+) {
+    companion object {
+        private val programs = setOf(AgentProgram.CODEX, AgentProgram.CLAUDE, AgentProgram.GEMINI,
+            AgentProgram.QWEN, AgentProgram.PI, AgentProgram.GOOSE, AgentProgram.OPENCODE)
+
+        fun read(fields: Map<*, *>): CliModelGrant {
+            require(fields.keys == setOf("id", "scope", "program", "profileId", "revision", "editRevision",
+                "model", "previousId", "previousEditRevision", "confirmed"))
+            require(fields["id"] is String && fields["confirmed"] == true)
+            fun text(name: String, optional: Boolean = false) = requireNotNull(fields[name] as? String).also {
+                require(it.length <= 180 && (it.isNotBlank() || optional && it.isEmpty()))
+            }
+            val program = AgentProgram.valueOf(text("program"))
+            val model = text("model")
+            val previous = text("previousId", true)
+            val edit = text("previousEditRevision", true)
+            require(program in programs && ChannelAccess.valid(model) && previous.isEmpty() == edit.isEmpty())
+            return CliModelGrant(text("scope"), program, text("profileId"), text("revision"),
+                text("editRevision"), model, previous, edit)
+        }
+    }
+}
+
 internal class LegacyDshChanged : IllegalStateException()
 
 internal fun resolvedCliRoute(route: String) = route.isNotBlank() && route != "pending" && route != "invalid"
@@ -508,6 +550,51 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     fun selected(id: String, name: String): JSONObject = get(id).also { row ->
         row.put("model",ChannelAccess.selected(row,name))
     }
+    /** 在同一次串行读写中核对并保存可见范围和默认模型，不启动助手或操作旧会话。 */
+    fun grantModel(pick: CliModelGrant, currentScope: () -> String?) {
+        check(currentScope() == pick.scope)
+        val rows = records()
+        val agent = pick.program.name
+        val target = rows.single { it.getString("id") == pick.id }
+        checkedEdit(target, pick.editRevision)
+        check(target.getString("revision") == pick.revision && ChannelAccess.enabled(target) &&
+            ChannelAccess.available(target) && pick.model in target.getJSONArray("models").strings())
+        if (target.optBoolean("account")) {
+            check(target.isDeepSeek() && target.opt("signedIn") == true)
+        } else {
+            check(target.getString("provider") in compatible && !target.optBoolean("noAuth") &&
+                !(target.opt("apiKey") as? String).isNullOrBlank())
+        }
+
+        // 未分配和已分配给同一渠道也要复核。不能把多份默认值当成尚未选择。
+        val matches = rows.filter { agent in it.getJSONArray("agents").strings() }
+        check(matches.size <= 1)
+        val previous = matches.singleOrNull()
+        check(previous?.getString("id").orEmpty() == pick.previousId)
+        if (previous != null) checkedEdit(previous, pick.previousEditRevision)
+
+        if (agent !in ChannelAccess.visible(target)) {
+            // 隐藏时只新增这一个模型，不恢复历史范围，也不按界面投影重建其他助手的授权。
+            val access = if (target.has("modelAccess")) target.getJSONObject("modelAccess") else JSONObject()
+            target.getJSONArray("visible").put(agent)
+            target.put("modelAccess", access.put(agent, JSONArray(listOf(pick.model))))
+        }
+        // 已可见时完全沿用当前范围，包括明确设为空列表的情形。
+        validate(pick.program, target, pick.model)
+        if (previous !== target) {
+            if (previous != null) {
+                previous.put("agents", JSONArray(previous.getJSONArray("agents").strings() - agent))
+                previous.optJSONObject("choices")?.remove(agent)
+                edited(previous)
+            }
+            target.getJSONArray("agents").put(agent)
+        }
+        choose(target, agent, pick.model)
+        edited(target)
+        check(currentScope() == pick.scope)
+        write(rows)
+    }
+
     // 账号页还允许用户主动选择旧版 DSH 登录和自定义 CLI，安装引导仍只允许 bindChoice。
     fun applySelection(program: AgentProgram, selection: CliSelection) {
         val pick = selection.pick

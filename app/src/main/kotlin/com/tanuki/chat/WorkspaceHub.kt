@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import io.flutter.plugin.common.MethodCall
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -505,7 +506,8 @@ internal class WorkspaceHub(
     }
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
-                       modelCurrent: (String) -> Boolean, permissionAvailable: () -> Boolean): Any? {
+                       modelCurrent: (String) -> Boolean, permissionAvailable: () -> Boolean,
+                       grantCurrent: (() -> Boolean)? = null): Any? {
         if (call.method == "hubRecovery") return recover(call)
         if (call.method == "hubCustomCli") return agents.customScripts(requireNotNull(call.arguments as? Map<*, *>))
         if (call.method in setOf("hubExtEditReview","hubExtEditApply","hubExtEditDismiss")) {
@@ -671,6 +673,22 @@ internal class WorkspaceHub(
                     verifier(modelCurrent).select(pick) { verify -> transport.selectAndConfirm(selected, choice, verify) }
                 }
                 showConfirmed(selected, choice, projection)
+                null
+            }
+            "hubGrantModel" -> {
+                val pick = CliModelGrant.read(requireNotNull(call.arguments as? Map<*, *>))
+                val current = requireNotNull(grantCurrent)
+                require(!agents.remote && runtime.state.value.remote.usingPhone && pick.scope == agents.scopeId &&
+                    current())
+                mutations.withLock {
+                    withContext(agentStorageIo) {
+                        profiles.grantModel(pick) {
+                            agents.scopeId.takeIf {
+                                isActive && current() && runtime.state.value.remote.usingPhone
+                            }
+                        }
+                    }
+                }
                 null
             }
             "hubBindAgent" -> mutations.withLock {

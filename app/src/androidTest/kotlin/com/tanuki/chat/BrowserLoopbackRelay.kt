@@ -1,5 +1,6 @@
 package com.tanuki.chat
 
+import com.tanuki.runtime.AgentProgram
 import java.io.Closeable
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -10,9 +11,11 @@ import org.json.JSONTokener
 
 /**
  * 仅供指定测试。上游通过原有 ProjectEditHttp 固定匿名访问本机 3425，不带请求头、不跟随跳转。
- * 不转发 Claude 的系统上下文、设备信息、文件或未核对的工具。模型自己给出调用参数和最终回答。
+ * 不转发 CLI 的系统上下文、设备信息、文件或未核对的工具。模型自己给出调用参数和最终回答。
  */
-internal class BrowserLoopbackRelay(private val stage: (String) -> Unit) : Closeable {
+internal class BrowserLoopbackRelay(
+    private val stage: (String) -> Unit, private val agent: AgentProgram = AgentProgram.CLAUDE,
+) : Closeable {
     private val http = ProjectEditHttp()
     val endpoint get() = http.url
     val capability get() = http.capability
@@ -21,8 +24,10 @@ internal class BrowserLoopbackRelay(private val stage: (String) -> Unit) : Close
     val url = "https://127.0.0.1/fixture/" + UUID.randomUUID()
     val names = listOf("browser_action","browser_view")
     private val methods = listOf("navigate","snapshot")
-    val task = "Use douya browser tools only. First call mcp__douya__browser_action once with action navigate " +
-        "and url $url . After its accepted receipt call mcp__douya__browser_view once with action snapshot " +
+    private val aliases = mutableListOf<String>()
+    private val prefix = if (agent == AgentProgram.CLAUDE) "mcp__douya__" else ""
+    val task = "Use douya browser tools only. First call ${prefix}browser_action once with action navigate " +
+        "and url $url . After its accepted receipt call ${prefix}browser_view once with action snapshot " +
         "and no other fields. Then reply with just the exact single visible word on the page. " +
         "Do not output any other text. Do not repeat calls or use other tools."
     private val ids = mutableListOf<String>()
@@ -88,7 +93,7 @@ internal class BrowserLoopbackRelay(private val stage: (String) -> Unit) : Close
         check(id.matches(Regex("[a-zA-Z0-9_.:-]{1,160}")))
         val fn = call.getJSONObject("function")
         val name = fn.getString("name")
-        check(name == "mcp__douya__" + names[index])
+        check(name == aliases[index])
         val args = fn.getString("arguments")
         val params = parse(args)
         validate(index,names[index],params.remove("action") as String,params)
@@ -98,9 +103,17 @@ internal class BrowserLoopbackRelay(private val stage: (String) -> Unit) : Close
 
     // 仅从实际 CLI 工具目录取已授权的方法，缩小参数集合，不替模型填入实际地址。
     private fun definition(index: Int, tools: List<JSONObject>): JSONObject {
-        val name = "mcp__douya__" + names[index]
-        val fn = tools.single { it.opt("type") == "function" &&
-            it.optJSONObject("function")?.opt("name") == name }.getJSONObject("function")
+        val fn = tools.single {
+            val name = it.optJSONObject("function")?.optString("name").orEmpty()
+            it.opt("type") == "function" && when (agent) {
+                AgentProgram.CLAUDE -> name == "mcp__douya__" + names[index]
+                AgentProgram.CODEX -> name.endsWith(names[index]) && name.matches(Regex("[a-zA-Z0-9_-]{1,64}"))
+                else -> false
+            }
+        }.getJSONObject("function")
+        val name = fn.getString("name")
+        check(aliases.size == index)
+        aliases.add(name)
         val offered = fn.getJSONObject("parameters").getJSONObject("properties")
         val action = methods[index]
         val choices = offered.getJSONObject("action").getJSONArray("enum")
@@ -137,7 +150,9 @@ internal class BrowserLoopbackRelay(private val stage: (String) -> Unit) : Close
             check(prior.opt("role") == "assistant" && receipt.opt("role") == "tool")
             val tool = toolCall(i,prior)
             check(tool.opt("id") == ids[i] && receipt.opt("tool_call_id") == ids[i])
-            val result = validateResult(i,parse(receipt.getString("content")))
+            val raw = receipt.getString("content")
+            val result = validateResult(i, if (agent == AgentProgram.CODEX)
+                toolReceipt(raw, if (i == 0) "accepted" else "scope") else parse(raw))
             safe.put(JSONObject().put("role","assistant").put("content",JSONObject.NULL)
                 .put("tool_calls",JSONArray().put(tool)))
             safe.put(JSONObject().put("role","tool").put("tool_call_id",ids[i]).put("content",result.toString()))

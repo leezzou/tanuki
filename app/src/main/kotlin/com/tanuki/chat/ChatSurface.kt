@@ -35,7 +35,7 @@ import kotlinx.coroutines.*
 
 // 账号页可能先完成本机写入，再因目录或 DSH 同步失败返回。模型列表也补查异步登录和其他窗口的写入。
 private val channelActions = setOf(
-    "hubBindAgent", "hubAccess", "hubSave", "hubDelete", "hubApplyDsh", "hubRemoveDsh",
+    "hubBindAgent", "hubGrantModel", "hubAccess", "hubSave", "hubDelete", "hubApplyDsh", "hubRemoveDsh",
     "hubProfiles", "hubLaunchOptions", "hubCatalog", "hubSavedModels", "hubSelectModel",
 )
 
@@ -259,6 +259,10 @@ internal fun ChatSurface(
     }
     val terminalOwner by rememberUpdatedState(hostView)
     DisposableEffect(engine) {
+        val lifecycleState = activity.lifecycle.currentStateFlow
+        val grantWindow = ModelGrantWindow(
+            { lifecycleState.value == Lifecycle.State.RESUMED }, { controller.selectionGeneration }
+        )
         val connection = holder.acquire()
         val tools = if (agents.relayOnly) null else ToolsBridge(
             activity, engine.dartExecutor.binaryMessenger, transport, agents::sshTerminalOwner,
@@ -270,6 +274,9 @@ internal fun ChatSurface(
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
+            // 在收到确认时绑定当前窗口，不能等到协程真正开始执行时重新取归属。
+            val grantCurrent = if (call.method == "hubGrantModel")
+                grantWindow.capture(agents.browserWindow()) else null
             if (call.method == "ready") {
                 holder.ready = true
                 result.success(null)
@@ -342,11 +349,12 @@ internal fun ChatSurface(
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
                         val response = withChannelRefresh(call.method, agents::refreshChannels) {
-                            checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession()) {
+                            checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession(),
+                                grantCurrent = grantCurrent, permissionAvailable = {
                                 val active = controller.state.value
                                 connected && agents.current == null && active.selectedId == selected &&
                                     !active.running && !active.sending && !active.stopping && !active.loading
-                            }
+                            })
                         }
                         result.success(response)
                     } else {
@@ -396,6 +404,7 @@ internal fun ChatSurface(
                         "questionReply" -> "提问状态已变化或未收到确认，请查看当前会话"
                         "hubModels", "hubSavedModels" -> "无法获取模型，请检查地址、协议和密钥"
                         "hubSave" -> "保存失败，请检查名称和模型 ID。更换地址或供应商需重新输入密钥"
+                        "hubGrantModel" -> "未能分配模型，请刷新账号并核对原渠道和可用模型"
                         "hubDelete", "hubAccess" -> "渠道已变化或无法保存，请重新核对渠道"
                         "hubRemoveDsh" -> "未移除渠道，请核对当前配置和本机 DSH 连接"
                         "hubApplyDsh" -> "未能同步，请打开本机 DSH 对话并检查渠道设置"
@@ -419,6 +428,7 @@ internal fun ChatSurface(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> { engine.lifecycleChannel.appIsResumed(); voice.resume() }
                 Lifecycle.Event.ON_PAUSE -> {
+                    grantWindow.invalidate()
                     hub?.dismissRecovery()
                     voice.pause()
                     engine.lifecycleChannel.appIsInactive()
@@ -456,6 +466,7 @@ internal fun ChatSurface(
         }
         activity.onBackPressedDispatcher.addCallback(activity, back)
         onDispose {
+            grantWindow.invalidate()
             back.release()
             hub?.dismissRecovery()
             activity.lifecycle.removeObserver(observer)

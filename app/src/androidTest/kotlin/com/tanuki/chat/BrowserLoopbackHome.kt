@@ -14,7 +14,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import kotlinx.coroutines.sync.withLock
 
-/** 与受管 Claude 启动器独立计算同一 HOME。目录必须由本次创建且为空，不查阅既有账号或设置。 */
+/** 与受管 CLI 启动器独立计算同一 HOME。目录必须由本次创建且为空，不查阅既有账号或设置。 */
 internal class BrowserLoopbackHome(private val runtime: RuntimeManager) {
     private var owned: File? = null
     private var sign: Pair<Long,Long>? = null
@@ -22,14 +22,15 @@ internal class BrowserLoopbackHome(private val runtime: RuntimeManager) {
 
     suspend fun create(route: ChannelBinding) = runtime.mutation.withLock {
         runtime.backends.changes.commit {
-            check(owned == null && route.agent == AgentProgram.CLAUDE && !route.account && !route.hosted)
+            check(owned == null && route.agent in setOf(AgentProgram.CLAUDE, AgentProgram.CODEX) && !route.account && !route.hosted)
             val parent = File(runtime.paths.home,".local/share/douya-cli/profiles")
             check(parent.canonicalFile == parent && (parent.isDirectory || parent.mkdir()))
             val config = route.config()
             val revision = config.getString("profileRevision")
             val model = config.getString("model")
             check(revision == route.revision + "|" + model && !config.has("sessionId") && !config.has("history"))
-            val input = """["CLAUDE","anthropic","managed","$revision","$model"]"""
+            val provider = if (route.agent == AgentProgram.CODEX) "openai" else "anthropic"
+            val input = """["${route.agent.name}","$provider","managed","$revision","$model"]"""
             val hash = MessageDigest.getInstance("SHA-256").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
             val dir = File(parent,hash)
             check(dir.mkdir())

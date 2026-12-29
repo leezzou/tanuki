@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1726-desktop-terminal.md",
-  "recordSha256": "678fd9313a2489a569d1750435dcbddfbd6ee0750fec1e70b63f74ae0a2f539b",
-  "sourceFingerprint": "d2633b2150be25163042528062a36228d330e61e89eda5012c291f9f3ffdb542",
-  "evidenceFingerprint": "37f6e8b45fc03470efd75d4c647c3197d75fda3cca72af773202025717a14de4",
-  "fileCount": 1660
+  "record": "docs/handoffs/20261229-1756-model-assignment.md",
+  "recordSha256": "6d6020d9107fb2ce0e6247db540a807b0da6b7011b1e9f1fff3faff5120e000a",
+  "sourceFingerprint": "9a10da4c21e1cb9393ebdd101b0de0a6ff9b1316aa9fbf007c7027acd3206700",
+  "evidenceFingerprint": "80b8f1f7b8858e60da2fdbfea2892f180e847038c65f97ea678a9fc17131cd6c",
+  "fileCount": 1668
 }

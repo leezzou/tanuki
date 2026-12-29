@@ -1,5 +1,13 @@
 # 豆芽构建产物
 
+## 0.1.63 登录后直接分配模型
+
+[下载豆芽 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.63/Tanuki-0.1.63-workspacecheck-arm64-release.apk) 或使用应用内更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 68，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.62。请保留数据安装。
+
+APK 共 54,107,175 字节，SHA-256 `87a96fc1a749b8dd6384b86adb80ca41c9c199e0637487e6d43d49b8c931cc33`。
+
+[八份附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.63) 对应本机 artifacts/releases/0.1.63/。包括 APK、app-update.json、[豆芽电脑端](https://github.com/leezzou/tanuki/releases/download/v0.1.63/douya-host.zip)、[SSH 地址卡](https://github.com/leezzou/tanuki/releases/download/v0.1.63/douya-ssh.mjs)、源码 ZIP、原生对应源码与两份摘要清单。电脑升级前请退出服务并备份。详见[多设备和会话](HOSTS.md)和[连接电脑](DESKTOP-HOST.md)。
+
 ## 0.1.62 电脑终端与模型调用修复
 
 [下载豆芽 Android ARM64 APK](https://github.com/leezzou/tanuki/releases/download/v0.1.62/Tanuki-0.1.62-workspacecheck-arm64-release.apk) 或使用应用内更新。开发签名预发布包 com.tanuki.modern.workspacecheck，版本码 67，最低 Android 8.0，targetSdk 28，可覆盖同签名的 0.1.61。请保留数据安装。

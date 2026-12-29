@@ -108,7 +108,7 @@ class DshNativeController(
     private var liveAttempt = 0L
     /** 终止性错误即使尚在任务收尾，也不能再被受理回调视为健康连接。 */
     private var liveInvalidated = false
-    private var generation = 0
+    @Volatile private var generation = 0
     /** 切走再打开同一会话也属于新一代，旧语音回合不能再停止它。 */
     internal val selectionGeneration get() = generation
     private var stopAttempt = 0L
