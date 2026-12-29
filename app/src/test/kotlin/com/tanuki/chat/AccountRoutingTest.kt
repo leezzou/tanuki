@@ -26,6 +26,23 @@ class AccountRoutingTest {
         store.changeAccess(key, mapOf("visible" to listOf("CODEX")))
     }
 
+    @Test fun sshKeyOnlyRoutesNeverReceivePhoneKeyOrCrossHostApproval() {
+        for (action in listOf("agent", "parallelAdd")) {
+            val args = mapOf("program" to "CLAUDE", "sshScope" to "host-A", "sshRevision" to "A1".repeat(16))
+            val call = MethodCall(action, args)
+            assertNull(requestedCliLaunch(call, true, "host-A"))
+            assertThrows(CliSelectionChanged::class.java) { requestedCliLaunch(call, true, "host-B") }
+            assertThrows(CliSelectionChanged::class.java) { requestedCliLaunch(call, false, "host-A") }
+            for (bad in listOf(args - "sshScope", args - "sshRevision", args + ("program" to "CODEX"),
+                    args + ("sshRevision" to "ABC"), args + ("apiKey" to "synthetic"), args + ("model" to "fake"),
+                    args + ("useDefault" to true), args + ("sessionId" to "personal"))) {
+                assertThrows(CliSelectionChanged::class.java) {
+                    requestedCliLaunch(MethodCall(action, bad), true, "host-A")
+                }
+            }
+        }
+    }
+
     @Test fun apiOnlyProgramsRejectPersonalLoginWithoutDroppingAnApprovedSelection() {
         store.deepSeek(id, models)
         store.changeAccess(id, mapOf("visible" to listOf("CLAUDE", "GEMINI")))

@@ -8,6 +8,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AgentSetupTest {
+    @Test fun sshInventoryAcceptsOnlyTrustedProgramShapeAndOpaqueRevision() {
+        val marker = "A1".repeat(16)
+        fun parse(program: AgentProgram, row: String): Frame {
+            val text = AgentProgram.entries.joinToString("\n", "START\n", "\nDONE\n") {
+                it.name + " " + if (it == program) row else "MISSING"
+            }
+            return readProgramInventory(text.byteInputStream()).getValue(program)
+        }
+        for (program in listOf(AgentProgram.CLAUDE, AgentProgram.GEMINI)) {
+            assertEquals(marker, parse(program, "AVAILABLE SSH_$marker")["sshRevision"])
+            assertEquals(marker, parse(program, "INSTALLED 1.2.3 1.2.4 ONLINE SSH_$marker")["sshRevision"])
+            assertNull(parse(program, "INSTALLED 1.2.3 1.2.4 ONLINE")["sshRevision"])
+            for (invalid in listOf("MISSING SSH_$marker", "AVAILABLE SSH_AB", "AVAILABLE SSH_" + "G".repeat(32),
+                    "AVAILABLE SSH_" + marker + "Z", "AVAILABLE SSH_$marker SSH_$marker"))
+                assertTrue(runCatching { parse(program, invalid) }.isFailure)
+        }
+        assertTrue(runCatching { parse(AgentProgram.CODEX, "AVAILABLE SSH_$marker") }.isFailure)
+    }
+
     @Test fun versionsAreBoundedOrderedAndNeverCommands() {
         fun parse(row: String): Frame {
             val text = AgentProgram.entries.joinToString("\n", "START\n", "\nDONE\n") {

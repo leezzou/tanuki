@@ -61,6 +61,10 @@ export FLUTTER_ROOT="$sdk_parent/flutter"
 
 ## 3. 第一次构建（不操作设备）
 
+日常改动先跑相关回归。Kotlin 使用 Gradle 的 <code>:app:testModernDebugUnitTest --tests '完整测试类名'</code>，Flutter 在 flutter_ui 中指定受影响的 test 文件，电脑端和桥接用 Node 指定对应测试文件。只改文字或工作流触发条件时检查差异、引用和对应脚本即可。避免反复对同一输入使用 <code>--rerun</code>。需要设备复现时才构建并安装调试与仪器包。用户数据、授权、运行后端、跨设备会话和升级等变更保留对应端到端验证。
+
+GitHub 在面向 main 的 PR 上验证候选，合入后验证 main 的实际提交。电脑端变化另测 Windows、macOS 和 Linux。功能分支推送及版本标签不重复触发相同构建。等待 CI 时可在独立工作目录继续开发，合并前复查对应提交和检查结果。下方完整检查命令供跨模块验证和排障使用。
+
 无需JDK/SDK的宿主流程自测：`python3 scripts/test-check-handoff.py`（交接三模式）、`python3 scripts/test-agent-workflow.py`、发布清单/版本回归 `python3 scripts/test-app-release.py`；上传过滤/脱敏回归为 `python3 scripts/test-publication.py`，合并前门禁离线回归为 `python3 scripts/test-development-gates.py`，发布前按 [上传检查](PUBLICATION.md) 检查候选文件。它只在临时目录使用模拟ADB/Gradle/gh/ao，验证交接过期检测、默认不操作设备、包名/target保护、失败/跳过/中断判定和门禁拒绝边界，不代表Android产品测试。
 
 ```bash
@@ -103,6 +107,8 @@ source scripts/env.sh
 `scripts/build-debug.sh`、`scripts/install-and-launch.sh` 是标准包历史入口，后者硬编码启动 `.modern`；不要用它给当前用户保留的 `.workspacecheck` 安装/启动。非debuggable probe与正式release测试也不是此回归脚本的范围。
 
 ## 4. 设备验证（模拟器已获许可，真机另行确认）
+
+用[专门的合成测试数据](TEST-REPORT.md)验证多主机任务。无 DSH 的测试只安装基础环境与目标 CLI。装有 DSH 的专用套件单独运行。任务中心仪器测试使用预览调试包 com.tanuki.modern.rewrite.workspacecheck，在授权了系统通知且没有在途任务的专用模拟器上运行 com.tanuki.tasks.TaskCenterDeviceTest，参数 taskTest 为 isolated。该测试会启动前台服务和发出真实通知。电脑服务的归档、审批、助手维护分别见 host-service/test，SSH 渠道使用 node --test scripts/test-ssh-channel.mjs。
 
 用户已允许用模拟器测试代码，**每台开发机优先复用同一个现有测试 ARM64 AVD，不得每任 Agent 都新建**。先列出现有 AVD、确认数据可测且无安装/真实任务；本开发机沿用 `Pixel_7_API_34_arm64`。记录启动后的明确 serial，不必反复询问是否可启动；只有没有可用测试 AVD 时才新建。不得 wipe、恢复旧快照、清空已有安装或覆盖未确认数据的 AVD。真机与真实账号仍需另外授权；模拟器结果不等于真机验收。首次专用 AVD 未装运行环境时，可先运行不依赖 Ubuntu/Node/DSH 的合成 WebView/浏览器/更新安全测试，环境相关用例仍需满足下列前置条件。
 

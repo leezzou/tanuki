@@ -17,6 +17,14 @@
 
 如果电脑已经有助手，可以先试[豆芽电脑端](DESKTOP-HOST.md)。豆芽独立电脑端的 Claude Code 需单独配置电脑上的 API Key。旧版第三方网关的账号由对方管理。电脑端和 SSH 分开管理，手机不会自动尝试别的设备、账号或网络。
 
+## SSH 上的 Claude Code 和 Gemini CLI
+
+只想扫码连接时，优先选[豆芽电脑端](DESKTOP-HOST.md)。以下配置只用于通过 SSH 直连的 Mac 或 Linux 普通用户，和手机渠道、电脑端配置分开。
+
+1. 登录自己有权使用的电脑。用该普通用户创建 <code>~/.douya-ssh</code>，权限设为 700。分别使用 <code>claude.json</code> 或 <code>gemini.json</code>，文件权限设为 600。目录和文件必须归这个用户所有，不接受链接。请在电脑本地用安全编辑器填写，避免在命令行、手机聊天或配对码中输入密钥。
+2. 填写一个 JSON 对象，例如 <code>{"apiKey":"专用密钥","model":"模型ID"}</code>。请换成自己获准使用的 API Key 和模型。默认使用官方 API，也可以添加 <code>baseUrl</code> 指向同协议的 HTTPS 服务或该电脑的回环地址。Claude 使用 Messages，Gemini 使用 Gemini API。不接受这两个服务的订阅登录。
+3. 在手机上选 SSH 主机和助手，点「重新检测」。这两种 SSH 会话支持文字和续聊，不能读写项目或调用工具。修改配置后请重新选择。删除配置会拒绝后续请求。其他 SSH 命令仍只受电脑原有用户权限控制。
+
 ## 已连接一台电脑，想再加一台
 
 从左侧栏打开「连接或管理电脑」。输入另一台电脑的地址，核对指纹后登录。两台电脑可以同时保持连接。直接点另一台设备继续聊天。主动断开当前的 SSH 可能会中断这台电脑的任务。详见[设备与会话](HOSTS.md)。
@@ -66,7 +74,7 @@
 
 **电脑上有 DSH Go** 就用「设备 → 连接手机」。手机点「扫码连接电脑」，只扫描自己电脑上刚显示的二维码，核对名称和局域网地址后选择助手。如果想直接运行 Shell 命令，请走下面的 SSH 方式。
 
-**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.59)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.59/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
+**电脑开启了 SSH** 就点「输入电脑地址」粘贴登录命令。也可以从[同版 GitHub 发布页](https://github.com/leezzou/tanuki/releases/tag/v0.1.60)下载 [douya-ssh.mjs](https://github.com/leezzou/tanuki/releases/download/v0.1.60/douya-ssh.mjs)。也可以在手机上的准备指引里选择电脑系统，展开「用电脑生成二维码」，点「复制下载链接」。电脑不需要安装豆芽。请在电脑进入下载目录，用已安装的 Node.js 运行下列命令。
 
 ```sh
 node douya-ssh.mjs

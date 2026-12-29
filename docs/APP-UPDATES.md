@@ -1,5 +1,9 @@
 # 应用内更新
 
+## 从 0.1.59 更新至 0.1.60
+
+在 Pixel_7_API_34_arm64 测试模拟器上先核对原安装与已发布的 0.1.59 APK 摘要和新旧证书，再用 adb install -r 覆盖安装 com.tanuki.modern.workspacecheck，版本码从 64 增加到 65。安装后核对 APK 摘要、版本、原安装身份和首次安装时间，启动豆芽。电脑服务的会话库另有迁移，升级前请[关闭服务并备份](DESKTOP-HOST.md)。未测试物理设备系统安装器或卸载重装。
+
 ## 从 0.1.58 更新至 0.1.59
 
 Android 14 ARM64 专用模拟器，使用 adb install -r，应用为 com.tanuki.modern.workspacecheck。先从已发布的 0.1.58 覆盖到首次 0.1.59 候选（SHA-256 为 `f08e3ce7e6939489c61d06b85ce8272fc28789185d36ccf8187ec4ef90fce80b`），再覆盖到[最终 APK](ARTIFACTS.md)。两次均复核证书和安装前后摘要。首次安装时间与应用标识不变。最终包冷启动单次记录为 2311 毫秒。原有 Model-Lab 合成渠道保持启用，仍显示两个模型、两个可见助手。展开「账号登录 → CLI 专属登录」，没有 Claude 或 Gemini 的个人订阅登录选项。两个官方程序仍可用独立授权渠道。

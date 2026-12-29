@@ -200,6 +200,11 @@ class ChatModel extends ChangeNotifier {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
+  Wire get taskBoard {
+    final raw = _state['tasks'];
+    return raw is Map ? Wire.from(raw) : const {};
+  }
+
   Wire get desktop {
     final raw = _state['desktop'];
     if (raw is! Map ||

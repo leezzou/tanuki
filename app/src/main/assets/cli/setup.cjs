@@ -384,7 +384,7 @@ async function run(args,info = {}) {
     if (args.length !== 1 && (!online || args.length !== 2 || only === 'CUSTOM' ||
         !Object.prototype.hasOwnProperty.call(programs,only))) return 'UNSUPPORTED';
     const rows = await Promise.all(Object.keys(programs).map(key=>inventoryItem(key,online && (!only || key === only))));
-    for (const row of rows) say(row);
+    for (const row of rows) say(typeof douyaSshChannel==='undefined' ? row : douyaSshChannel.inventory(row));
     return 'DONE';
   }
   const [action,key,from,to] = args;

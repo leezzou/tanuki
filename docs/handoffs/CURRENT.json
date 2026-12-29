@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1439-magpie-gateway.md",
-  "recordSha256": "c85591f995eec970a06db21e2815b9fcb06cc60b602f0ef126a8256cdf0504b6",
-  "sourceFingerprint": "9ae121069bad80619ee7dfd924d36c4f54e331131c08890c8816addf23e67573",
-  "evidenceFingerprint": "a3761ffa0242f85c6eb4bed77dfda7b4c509635b0a35b42652f543f8a5e01d1e",
-  "fileCount": 1582
+  "record": "docs/handoffs/20261229-1606-task-center.md",
+  "recordSha256": "4f131d4e6f4bf00c797c430baa6623fa206975c97b2ebe113d3c761f460e3476",
+  "sourceFingerprint": "e95d8aa1951567b52a6d478643d911c3426e21dd7c5e6423be3c1aa17c2a099a",
+  "evidenceFingerprint": "bff4ebd49ef90cdf2bb5f58b02a7f055ce894ceb2f89ff73d8975f2206f90b31",
+  "fileCount": 1610
 }

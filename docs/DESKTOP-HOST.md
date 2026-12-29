@@ -4,7 +4,7 @@
 
 ## 第一次使用
 
-1. 电脑上下载并解压 [douya-host.zip](https://github.com/leezzou/tanuki/releases/download/v0.1.59/douya-host.zip)。需要 Node.js 22.13 或更高版本。安装好要用的官方 CLI。使用 Claude Code 时请先按[专用密钥配置说明](../host-service/README.md#claude-code-只用独立-api-key)启动服务。Linux 和 macOS 要有 openssl，Windows 使用系统 PowerShell 与 .NET。
+1. 电脑上下载并解压 [douya-host.zip](https://github.com/leezzou/tanuki/releases/download/v0.1.60/douya-host.zip)。需要 Node.js 22.13 或更高版本。安装好要用的官方 CLI。使用 Claude Code 时请先按[专用密钥配置说明](../host-service/README.md#claude-code-只用独立-api-key)启动服务。Linux 和 macOS 要有 openssl，Windows 使用系统 PowerShell 与 .NET。
 2. 在完整解压的文件夹里启动。Windows 双击 start.cmd，Mac 双击 start.command，Linux 运行 ./start.command。也可以在终端运行 `node host-service/host.cjs`。选择一个项目、允许的助手、地址和权限。不要使用管理员账号。
 3. 打开手机的「连接电脑」，扫码或粘贴连接信息。没显示二维码或已过期时，放大电脑窗口再按 p，旧码随即失效。二维码和链接三分钟内有效，只能用一次。不要发给其他人。
 4. 在左侧栏点这台电脑和助手。新建对话，发送消息。要切换设备，直接从侧栏选择即可。临时断网时电脑可以继续执行，回来后先看原任务，不重复发送。
@@ -13,6 +13,12 @@
 电脑端由豆芽独立实现，直接使用本机官方 CLI。手机与电脑通过独立协议建立连接，配对和任务管理都不依赖 DSH 或 DSH Go。
 
 要继续原会话，请保留原配对并用原项目、助手、地址和权限重新启动。更换授权前先在电脑按 d 撤销旧设备，再在手机移除旧连接。新配对不继承旧会话。
+
+## 查看和维护电脑上的助手
+
+点电脑会话菜单中的「助手与会话」。在「可归档」中收起已结束且没有草稿的会话，从「已归档」中恢复。升级电脑端前请退出服务并备份原数据，服务首次启动会升级旧版会话库，新库无法用旧版打开。
+
+要安装或更新服务专用的助手副本，请在电脑选择助手时输入 m。电脑也可允许新配对手机提交申请，每次必须在电脑上单独批准。已有配对不会因此获得额外权限。只有专用副本支持更新，安装专用副本会改变后续新会话使用的程序。系统已有的 CLI、账号和项目保留。详见[安装流程和限制](../host-service/MAINTENANCE.md)与[归档规则](../host-service/SESSIONS.md)。
 
 ## 选哪种连接
 

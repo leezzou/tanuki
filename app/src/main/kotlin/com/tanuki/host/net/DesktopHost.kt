@@ -58,6 +58,41 @@ internal class DesktopHost(
     var agents = emptyList<DesktopAgent>()
         private set
 
+    private val care = DesktopCare(scope,device,::request,{ agents },{ agents = it },{
+        directory.values.filter { row ->
+            !row.active && row.approval == null && (row.status != "idle" || row.closed) &&
+                row.id !in jobs && row.id !in uncertain && drafts[row.id].isNullOrEmpty()
+        }
+    }, ::committedMove, ::reload, changed)
+
+    private fun committedMove(item: DesktopSession, remove: Boolean) {
+        serial++
+        poll++
+        if (remove) {
+            directory.remove(item.id)
+            errors.remove(item.id)
+            releaseHidden()
+        } else {
+            val old = directory[item.id]
+            validHost(old == null || old.agent == item.agent && old.seq >= item.seq)
+            if (old == null) {
+                directory[item.id] = item
+                observer.update(this,null,item)
+            }
+        }
+        changed()
+    }
+
+    private fun releaseHidden() {
+        if (foreground.isNotEmpty() && current == null) {
+            foreground = ""
+            events?.cancel()
+            events = null
+            timeline = null
+            identity()
+        }
+    }
+
     private fun randomId() = UUID.randomUUID().toString()
     private fun identity() {
         nonce = randomId()
@@ -109,6 +144,7 @@ internal class DesktopHost(
     }
 
     private fun reconnect() {
+        care.reset()
         transport?.cancel()
         events?.cancel()
         events = null
@@ -123,7 +159,7 @@ internal class DesktopHost(
                 try {
                     val info = request(HostCall("host.info"))
                     device.checkInfo(info)
-                    val tools = device.inventory(request(HostCall("host.agents")))
+                    val tools = device.inventory(request(HostCall("host.agents")),info.canInstall(device))
                     val first = fetch(null)
                     if (generation != epoch) break
                     fileLimits = if ("files.read" in device.permissions) {
@@ -138,6 +174,7 @@ internal class DesktopHost(
                     phase = "online"
                     problem = ""
                     if (!connectedBefore) identity()
+                    care.prepare(info)
                     apply(first)
                     wait = 1_500L
                     var cursor: String? = first.cursor
@@ -168,6 +205,7 @@ internal class DesktopHost(
     }
 
     private fun fail(cause: Exception): Boolean {
+        care.reset()
         val code = (cause as? HostFailure)?.code ?: "protocol"
         val retry = code in setOf("offline", "unavailable", "busy", "capacity", "internal", "cancelled")
         phase = if (retry) "offline" else "blocked"
@@ -187,6 +225,7 @@ internal class DesktopHost(
 
     fun pause() {
         if (phase == "paused") return
+        care.reset()
         generation++
         transport?.cancel()
         transport = null
@@ -209,7 +248,7 @@ internal class DesktopHost(
         val next = index.sessions.associateByTo(linkedMapOf()) { it.id }
         validHost(directory.values.all { old ->
             val row = next[old.id]
-            row != null && row.agent == old.agent && row.seq >= old.seq && row.floor >= old.floor &&
+            if (row == null) care.acceptsRemoval(old) else row.agent == old.agent && row.seq >= old.seq && row.floor >= old.floor &&
                 (!old.closed || row.closed)
         })
         // 目录长轮询可能比另一次刷新先带回新状态。使更早发起的刷新失效，
@@ -217,6 +256,8 @@ internal class DesktopHost(
         serial++
         val before = directory
         directory = next
+        care.reconciled(directory.values)
+        releaseHidden()
         for (row in index.sessions) {
             confirm(row)
             if (row != before[row.id]) observer.update(this, before[row.id], row)
@@ -302,6 +343,8 @@ internal class DesktopHost(
             }
         }
     }
+    fun hasUnread(session: DesktopSession) = observer.unread(this,session)
+
     fun markRead(session: String, seq: Long) {
         val row = current ?: return
         if (!selected() || !connected() || row.id != session || seq != row.seq ||
@@ -397,6 +440,10 @@ internal class DesktopHost(
             return
         }
         check(connected())
+        if (op == "care") {
+            care.act(args)
+            return
+        }
         if (op == "new") {
             focus(null, true)
             return
@@ -412,6 +459,7 @@ internal class DesktopHost(
             return
         }
         val row = checkNotNull(current)
+        check(!care.writing(row.id) || op == "read")
         val page = checkNotNull(timeline)
         check(row.id == args["session"] && row.id == page.sessionId)
         if (op == "send" || op == "approve" || op == "deny" || op == "close" || op == "discardDraft") {
@@ -488,7 +536,7 @@ internal class DesktopHost(
         return mapOf(
             "id" to key.id, "ticket" to nonce, "name" to name, "platform" to device.platform, "cwd" to device.cwd,
             "phase" to phase, "problem" to problem, "tools" to agents.map { it.frame() },
-            "memory" to memory, "uptime" to uptime, "permissions" to device.permissions,
+            "care" to care.panel(), "memory" to memory, "uptime" to uptime, "permissions" to device.permissions,
             "busy" to (foreground in jobs), "error" to error?.let(::desktopProblem).orEmpty(),
             "uncertain" to (error == "unconfirmed"), "draft" to drafts[foreground].orEmpty(),
             "session" to row?.id.orEmpty(), "agent" to row?.agent.orEmpty(), "task" to row?.task.orEmpty(),

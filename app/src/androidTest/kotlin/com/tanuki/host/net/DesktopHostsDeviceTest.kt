@@ -32,7 +32,7 @@ class DesktopHostsDeviceTest {
             runBlocking {
                 withTimeout(220_000) {
                     withContext(Dispatchers.Main) {
-                        exerciseDesktops(port, params.getString("codex") == "yes", vault) {
+                        exerciseDesktops(port, params.getString("codex") == "yes", vault, temp) {
                             runner.sendStatus(0, Bundle().apply { putString("desktopFixture", it) })
                         }
                     }

@@ -1,5 +1,9 @@
 # 运行环境、程序与模型
 
+## 0.1.60 任务状态
+
+HostManager 从各设备汇集真实任务与审批状态，TaskCenter 处理提醒与定位。只有用户主动开启后台接收才保持电脑订阅，通知和阅读状态按归属隔离。手机停止接收不会发送取消。电脑端维护专用 CLI 副本，与本机 RuntimeBackend 生命周期分开。
+
 ## 0.1.58 远程执行
 
 [DesktopHost](../app/src/main/kotlin/com/tanuki/host/net/DesktopHost.kt) 按配对身份管理目录、事件和文件。电脑端通过[独立适配器](../host-service/adapters.cjs)在普通用户权限下使用已安装的 CLI。手机的 Ubuntu、DSH 和本机账号均可未初始化。

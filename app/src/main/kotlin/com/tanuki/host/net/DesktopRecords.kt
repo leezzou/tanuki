@@ -62,14 +62,24 @@ internal fun HostCredential.checkInfo(info: JSONObject) {
         !info.sameSet("agents", agents) || !info.sameSet("permissions", permissions)) throw HostFailure("stale")
 }
 
-internal data class DesktopAgent(val id: String, val name: String, val available: Boolean, val version: String) {
-    fun frame(): DesktopFrame = mapOf("id" to id, "name" to name, "available" to available, "version" to version)
+internal data class DesktopAgent(val id: String, val name: String, val available: Boolean, val version: String,
+    val maintainable: Boolean = false, val managedVersion: String = "", val install: DesktopInstall? = null,
+) {
+    fun frame(): DesktopFrame = mapOf("id" to id, "name" to name, "available" to available, "version" to version,
+        "maintainable" to maintainable, "managedVersion" to managedVersion, "maintenance" to install?.frame())
     override fun toString() = "DesktopAgent(available=$available)"
 }
 
-internal fun HostCredential.inventory(result: JSONObject): List<DesktopAgent> {
+internal fun HostCredential.inventory(result: JSONObject, installEnabled: Boolean = false): List<DesktopAgent> {
     val list = result.rows("agents", agents.size).map {
-        DesktopAgent(it.atom("id"), it.literal("name", 64), it.flag("available"), it.literal("version", 64, empty = true))
+        val program = it.atom("id")
+        val maintain = installEnabled && "install" in permissions && it.opt("maintainable") == true
+        val own = if ("install" in permissions && it.has("managedVersion")) it.privateVersion("managedVersion") else ""
+        val job = if (maintain && !it.isNull("maintenance")) {
+            DesktopInstall.parse(it.optJSONObject("maintenance") ?: throw HostFailure("protocol"),program)
+        } else null
+        DesktopAgent(program, it.literal("name", 64), it.flag("available"), it.literal("version", 64, empty = true),
+            maintain,own,job)
     }
     validHost(list.map { it.id }.sorted() == agents.sorted())
     return list

@@ -7,7 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 // 日志允许裁剪，操作回执不允许裁剪，否则旧请求可能被再次投递。
-// 接近总额时只接收结束操作，给每个现存会话保留取消、关闭的余量。
+// 接近总额时只接收结束操作，最后一段优先留给仍在执行的任务。
 const MAX_SESSIONS = 128;
 const MAX_RECEIPTS = 32768;
 const MAX_EVENTS = 4096;
@@ -82,14 +82,24 @@ function openDatabase(root, hostId) {
       PRAGMA journal_size_limit = 2097152;
       BEGIN EXCLUSIVE;
     `);
+    let version = 1;
     if (existing) {
       const host = db.prepare('SELECT id, version FROM host').get();
-      if (!host || host.version !== 1) reject('unavailable');
+      if (!host || ![1, 2].includes(host.version)) reject('unavailable');
       if (host.id !== hostId) reject('forbidden');
+      version = host.version;
     } else {
       db.exec(SCHEMA);
       db.prepare('INSERT INTO host VALUES (?, 1)').run(hostId);
     }
+    // 升级只增加目录标记和索引。旧会话默认全部可见，不改事件和回执。
+    if (version === 1) db.exec(`
+      ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0
+        CHECK (archived=0 OR (archived=1 AND approval IS NULL AND
+          state NOT IN ('running','waiting','cancelling')));
+      CREATE INDEX session_directory ON sessions(deviceId,scope,archived,updatedAt DESC,sessionId DESC);
+      UPDATE host SET version=2;
+    `);
     db.exec('COMMIT');
     return db;
   } catch (error) {
@@ -126,8 +136,37 @@ function createStore(root, hostId, now) {
     return sql('SELECT * FROM sessions WHERE sessionId=?').get(sessionId);
   }
 
+  function room(deviceId, scope) {
+    const { n } = sql('SELECT COUNT(*) AS n FROM sessions WHERE deviceId=? AND scope=? AND archived=0')
+      .get(deviceId, scope);
+    if (n >= MAX_SESSIONS) reject('capacity');
+  }
+
+  function setArchived(row, archived, releasing) {
+    if (!archived) room(row.deviceId, row.scope);
+    row.archived = Number(archived);
+    // 先持久化禁止附着。只有原进程明确退出才解除，避免在回收期间断电后重复附着。
+    sql('UPDATE sessions SET archived=?, resumeBlocked=? WHERE sessionId=?')
+      .run(row.archived, releasing ? 1 : row.resumeBlocked, row.sessionId);
+  }
+
+  function released(sessionId) {
+    sql('UPDATE sessions SET resumeBlocked=0 WHERE sessionId=? AND archived=1').run(sessionId);
+  }
+
+  // 先限定授权再翻页。使用稳定的次序定位下一页，同毫秒更新也不漏项。
+  function rows(auth, archived = false, anchor = null, limit = MAX_SESSIONS) {
+    const scope = [auth.deviceId, auth.scope, Number(archived), JSON.stringify([...auth.agents])];
+    const query = `SELECT * FROM sessions WHERE deviceId=? AND scope=? AND archived=?
+      AND agentId IN (SELECT value FROM json_each(?))`;
+    const order = ' ORDER BY updatedAt DESC, sessionId DESC LIMIT ?';
+    if (!anchor) return sql(query + order).all(...scope, limit);
+    return sql(query + ' AND (updatedAt, sessionId) < (?, ?)' + order)
+      .all(...scope, anchor.updatedAt, anchor.sessionId, limit);
+  }
+
   function create(deviceId, scope, workspaceId, agentId) {
-    if (sql('SELECT COUNT(*) AS n FROM sessions').get().n >= MAX_SESSIONS) reject('capacity');
+    room(deviceId, scope);
     const id = randomUUID();
     const title = agentId + ' · ' + id.slice(0, 8);
     sql(`INSERT INTO sessions
@@ -194,7 +233,8 @@ function createStore(root, hostId, now) {
 
   function remember(deviceId, req, digest, result) {
     const ending = req.method === 'task.cancel' || req.method === 'session.close';
-    const limit = ending ? MAX_RECEIPTS : MAX_RECEIPTS - 2 * MAX_SESSIONS;
+    const reserve = ending ? (req.taskId ? 0 : MAX_SESSIONS) : 2 * MAX_SESSIONS;
+    const limit = MAX_RECEIPTS - reserve;
     if (sql('SELECT COUNT(*) AS n FROM receipts').get().n >= limit) reject('capacity');
     sql('INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(deviceId, req.id, req.method, result.sessionId, req.taskId,
@@ -204,8 +244,7 @@ function createStore(root, hostId, now) {
   return {
     write, create, get, save, append, page, remember,
     close: () => db.close(),
-    rows: (deviceId, scope) => sql('SELECT * FROM sessions WHERE deviceId=? AND scope=? ORDER BY updatedAt DESC')
-      .all(deviceId, scope),
+    rows, setArchived, released,
     active: () => sql("SELECT * FROM sessions WHERE state IN ('running','waiting','cancelling')").all(),
     counts: () => sql(`SELECT COUNT(*) AS sessions,
       COUNT(*) FILTER (WHERE state IN ('running','waiting','cancelling')) AS active,
@@ -222,4 +261,4 @@ function createStore(root, hostId, now) {
   };
 }
 
-module.exports = { createStore, SessionFailure, reject };
+module.exports = { createStore, SessionFailure, reject, PAGE_BYTES };

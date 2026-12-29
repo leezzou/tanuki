@@ -47,6 +47,19 @@ internal class DesktopNetwork(
     private var editing = false
     private var issue = ""
     private var storageFailure = false
+    private var observing = true
+    var onRemoved: (String) -> Unit = {}
+
+    /** 退到后台时只停止订阅。用户暂停的设备不会因切换前后台而重连。 */
+    fun observe(enabled: Boolean) {
+        if (observing == enabled) return
+        observing = enabled
+        for (host in all) {
+            if (host.phase == "blocked") continue
+            if (!enabled) host.pause()
+            else if (!preferences.paused(host.device.deviceId)) host.resume()
+        }
+    }
     val canEdit get() = scope.isActive && ready && !storageFailure && !editing
     private val restore = scope.launch { restore() }
 
@@ -54,7 +67,7 @@ internal class DesktopNetwork(
         check(device.hostId !in devices && devices.values.none { it.device.deviceId == device.deviceId })
         val host = DesktopHost(scope, device, wire, { current === it }, ::publish, preferences)
         devices[device.hostId] = host
-        if (!preferences.paused(device.deviceId)) host.resume()
+        if (observing && !preferences.paused(device.deviceId)) host.resume()
         return host
     }
 
@@ -185,6 +198,7 @@ internal class DesktopNetwork(
         if (host === current) current = null
         devices.remove(device.hostId)
         host.close()
+        onRemoved(host.key.id)
         preferences.forget(device.deviceId)
     }
 

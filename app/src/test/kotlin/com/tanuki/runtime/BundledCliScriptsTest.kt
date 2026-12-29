@@ -41,6 +41,16 @@ class BundledCliScriptsTest {
         assertFalse(scripts.tools.value.contains("process.env"))
     }
 
+    @Test fun sshCredentialsStayOnTheHostAndNeverUseThePhoneToolBundle() {
+        val channel = asset("cli/ssh-channel.cjs").decodeToString()
+        val gateway = asset("cli/model-gateway.cjs").decodeToString()
+        assertEquals("$channel\n" + scripts.setup, unpack(scripts.sshInventory.value))
+        assertEquals("$gateway\n$channel\n" + scripts.bridge, unpack(scripts.sshBridge.value))
+        assertFalse(unpack(scripts.basic.value).contains(channel))
+        assertFalse(unpack(scripts.tools.value).contains(channel))
+        assertFalse(unpack(scripts.install.value).contains(channel))
+    }
+
     @Test fun oversizedSourceIsAllowedOnlyWhenTheFinalArgumentFitsAndNeverTruncated() {
         val large = "/*中文*/".repeat(30_000)
         val scripts = BundledCliScripts { large.toByteArray() }
@@ -48,7 +58,8 @@ class BundledCliScriptsTest {
         assertEquals(large, unpack(scripts.install.value))
         val noise = ByteArray(180_000).also(Random(7)::nextBytes)
         val rejected = BundledCliScripts { Base64.getEncoder().encode(noise) }
-        for (entry in listOf(rejected.basic, rejected.tools, rejected.install, rejected.login)) {
+        for (entry in listOf(rejected.basic, rejected.tools, rejected.install, rejected.login,
+                rejected.sshBridge, rejected.sshInventory)) {
             assertThrows(IllegalStateException::class.java) { entry.value }
         }
         assertThrows(IllegalStateException::class.java) { rejected.probe }

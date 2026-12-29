@@ -844,7 +844,48 @@ void main() {
     ('CLAUDE', 'Claude Code'),
     ('GEMINI', 'Gemini CLI'),
   ]) {
+    testWidgets('$title SSH 未授权只显示远端配置说明并可重新检测', (tester) async {
+      await open(tester, {
+        'id': 'one',
+        'host': '开发机',
+        'sshOnly': true,
+        'agentScope': 'ssh-A',
+        'agentSetup': [
+          {'program': program, 'state': 'AVAILABLE'},
+        ],
+      });
+      final before = inspections;
+      await tap(tester, find.text(title));
+      expect(find.text('$title · SSH 渠道'), findsOneWidget);
+      expect(find.textContaining('~/.douya-ssh/'), findsOneWidget);
+      expect(find.text('登录终端'), findsNothing);
+      await tap(tester, find.text('重新检测'));
+      expect(inspections, before + 1);
+      expect(calls, isEmpty);
+    });
     for (final member in [true, false]) {
+      testWidgets('$title SSH 专用渠道只发送目标主机和修订号，协作成员 $member', (tester) async {
+        parallel = member;
+        const revision = '0123456789ABCDEF0123456789ABCDEF';
+        await open(tester, {
+          'id': 'one',
+          'host': '开发机',
+          'sshOnly': true,
+          'agentScope': 'ssh-A',
+          'agentSetup': [
+            {'program': program, 'state': 'AVAILABLE', 'sshRevision': revision},
+          ],
+        });
+        await tap(tester, find.text(title));
+        expect(calls.single.$1, member ? 'parallelAdd' : 'agent');
+        expect(calls.single.$2, {
+          'id': 'one',
+          'program': program,
+          'sshScope': 'ssh-A',
+          'sshRevision': revision,
+        });
+      });
+
       testWidgets('$title 未授权模型时只进入渠道配置，协作成员 $member', (tester) async {
         parallel = member;
         launchOptions = {'profiles': []};

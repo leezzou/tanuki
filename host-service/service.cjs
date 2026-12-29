@@ -9,8 +9,9 @@ const protocol = require('./protocol.cjs');
 const {statuses, check, name, knownAgents, validate, envelope, error} = protocol;
 const {standardUser,storageRoot,privateDir,identity,workspace} = require('./identity.cjs');
 const {createAccess} = require('./access.cjs');
+const {createMaintenance,managedStatus} = require('./maintenance.cjs');
 
-const allowed = ['chat','files.read','files.write'];
+const allowed = ['chat','files.read','files.write','install'];
 function policy({root,dir,agents,permissions}) {
   check(Array.isArray(agents) && agents.length && agents.every(a => knownAgents.includes(a)));
   check(Array.isArray(permissions) && permissions.every(p => allowed.includes(p)) && permissions.includes('chat'));
@@ -59,11 +60,14 @@ function safeAgents(list,grant,allowExtensions) {
     return {id, name:name(item?.name || id), version, available, inheritsExtensions};
   });
 }
-function info(label,grant,hostId) {
+function info(label,grant,hostId,headless,initial) {
   return {hostId, name:label, platform:process.platform, arch:process.arch, workspaceId:grant.workspaceId,
     cwd:grant.cwd, agents:grant.agents, permissions:grant.permissions, version:1,
-    capabilities:['chat','resume','cancel','approval',...grant.permissions.filter(p => p !== 'chat')],
-    inheritsExtensions:grant.trust && grant.agents.some(id => id !== 'CLAUDE'), uptimeSeconds:Math.floor(process.uptime()), memoryBytes:process.memoryUsage().rss};
+    capabilities:['chat','resume','cancel','approval',...grant.permissions.filter(p =>
+      p !== 'chat' && !(headless && p === 'install'))],
+    // 信任工作区仅允许沿用原有设置。实际是否需要扩展由本次授权的各适配器声明。
+    inheritsExtensions:grant.trust && initial.some(row => row.inheritsExtensions && grant.agents.includes(row.id)),
+    uptimeSeconds:Math.floor(process.uptime()), memoryBytes:process.memoryUsage().rss};
 }
 // 系统主机名可能含很长的域后缀。显示名缩短不影响设备 ID 和证书校验。
 function defaultLabel() {
@@ -78,12 +82,12 @@ async function startHost({
   root=storageRoot(), address='127.0.0.1', port=48428, dir, agents=['CODEX'], permissions=['chat'],
   label=defaultLabel(), allowExtensions=false, now=Date.now,
   adapters=require('./adapters.cjs'), newSessions=require('./sessions.cjs').createSessions,
-  newFiles, change=()=>{},
+  newFiles, newMaintenance=createMaintenance, headless=false, change=()=>{},
 }) {
   standardUser();
   check(net.isIP(address) && !address.includes('%') && address !== '0.0.0.0' && address !== '::');
   check(Number.isInteger(port) && port >= 0 && port <= 65535);
-  check(typeof dir === 'string' && typeof allowExtensions === 'boolean');
+  check(typeof dir === 'string' && typeof allowExtensions === 'boolean' && typeof headless === 'boolean');
   label = name(label);
   root = privateDir(root);
   const {hostId,fingerprint,options} = identity(root);
@@ -94,35 +98,52 @@ async function startHost({
     const w = workspace(root, grant.cwd);
     check(w.cwd === grant.cwd && w.workspaceId === grant.workspaceId,'stale');
   };
-  let inventory;
+  let inventory, generation=0;
   async function discover() {
     fresh();
+    const current=generation;
     if (!inventory) {
-      inventory = Promise.resolve().then(() => adapters.discover(grant))
-        .then(list => safeAgents(list,grant,allowExtensions)).finally(() => { inventory = null; });
+      // 发布完成后不得把旧版本探测结果配上新版本号。换代不影响已有会话。
+      const probe = Promise.resolve().then(() => adapters.discover(grant,root))
+        .then(list => safeAgents(list,grant,allowExtensions)).finally(() => {
+          if (inventory === probe) inventory = null;
+        });
+      inventory = probe;
     }
-    return inventory;
+    const rows=await inventory;
+    return generation === current ? rows : discover();
   }
   const initial = await discover();
   // 工作区和信任范围在电脑上选择，手机不能通过别的请求放宽。
   check(initial.every(item => !item.inheritsExtensions || allowExtensions),'forbidden');
-  check(initial.some(item => item.available),'unavailable');
+  check(initial.some(item => item.available) || (!headless && grant.permissions.includes('install') &&
+    initial.some(item=>managedStatus(root,item.id).maintainable)),'unavailable');
   const launch = async args => {
     check(args.cwd === grant.cwd && args.workspaceId === grant.workspaceId &&
-      grant.agents.includes(args.agentId) && args.permissions.every(p => grant.permissions.includes(p)), 'forbidden');
+      grant.agents.includes(args.agentId) && args.permissions.every(p => p!=='install' && grant.permissions.includes(p)), 'forbidden');
     check((await discover()).some(a => a.id === args.agentId && a.available),'unsupported');
     fresh();
-    return adapters.launch(args);
+    return adapters.launch(args,root);
   };
   const sessions = newSessions({root,hostId,launch,now});
   const inflight = new Map();
-  let access,files,server,ending=false;
+  let access,files,maintenance,server,ending=false;
+  async function agentsFor(deviceId,permit,issuedPermissions) {
+    const rows=await discover();
+    if (!issuedPermissions.includes('install')) return rows;
+    const enabled=permit.permissions.includes('install') && !headless;
+    return rows.map(row=>{
+      const {maintainable,managedVersion}=managedStatus(root,row.id);
+      return {...row,maintainable:enabled && maintainable,managedVersion,
+        maintenance:enabled ? maintenance.latest(deviceId,row.id,permit) : null};
+    });
+  }
   async function revoke(id) {
     check(!ending,'unavailable');
     const removed = access.revoke(id);
     if (removed) {
       for (const [abort,owner] of inflight) if (owner === id) abort.abort();
-      await Promise.all([sessions.revoke(id),files?.revoke(id)]);
+      await Promise.all([sessions.revoke(id),files?.revoke(id),maintenance?.revoke(id)]);
       change('revoked');
     }
     return removed;
@@ -132,22 +153,33 @@ async function startHost({
       check(header === undefined);
       const device = access.pair(request.params);
       change('paired');
-      return envelope(request,{...info(label,grant,hostId),...device});
+      return envelope(request,{...info(label,grant,hostId,headless,initial),...device});
     }
-    const {deviceId,grant:permit} = access.authorize(header);
+    const {deviceId,grant:permit,issuedPermissions} = access.authorize(header);
     if (request.method === 'host.revoke') {
       return envelope(request,{revoked:await revoke(deviceId)});
     }
     check([...inflight.values()].filter(d => d === deviceId).length < 16,'capacity');
     inflight.set(interrupt,deviceId);
     let answer;
-    if (request.method === 'host.info') answer = envelope(request,{...info(label,permit,hostId),revision:permit.revision,fileLimits});
-    else if (request.method === 'host.agents') answer = envelope(request,{agents:await discover()});
-    else if (request.method.startsWith('files.')) {
+    if (request.method === 'host.info') {
+      answer = envelope(request,{...info(label,permit,hostId,headless,initial),permissions:issuedPermissions,
+        revision:permit.revision,fileLimits,sessionArchive:permit.permissions.includes('chat')});
+    } else if (request.method === 'host.agents') {
+      answer = envelope(request,{agents:await agentsFor(deviceId,permit,issuedPermissions)});
+    } else if (request.method.startsWith('agents.')) {
+      check(permit.permissions.includes('install') && permit.agents.includes(request.agentId),'forbidden');
+      check(maintenance && !headless,'unavailable');
+      answer = await maintenance.dispatch(deviceId,request,permit,interrupt.signal);
+    } else if (request.method.startsWith('files.')) {
       const writing = request.method.startsWith('files.upload.');
       check(files && permit.permissions.includes(writing ? 'files.write' : 'files.read'),'forbidden');
       answer = await files.dispatch(deviceId,request,permit,interrupt.signal);
-    } else answer = await sessions.dispatch(deviceId,request,permit,interrupt.signal);
+    } else {
+      // 维护是配对设备的能力，绝不传给助手。切换维护开关不改变对话绑定范围。
+      const chatGrant={...permit,permissions:permit.permissions.filter(p=>p!=='install')};
+      answer = await sessions.dispatch(deviceId,request,chatGrant,interrupt.signal);
+    }
     // 离线不取消已接收的回合。撤权后不能读取正在返回的响应。
     check(!ending && !interrupt.signal.aborted,'cancelled');
     check(access.authorize(header).grant.revision === permit.revision,'forbidden');
@@ -180,14 +212,23 @@ async function startHost({
     const stopped = server?.listening ? new Promise(resolve => server.close(resolve)) : undefined;
     server?.closeAllConnections();
     for (const ac of inflight.keys()) ac.abort();
+    const maintenanceStopped = maintenance?.close();
     await Promise.allSettled([...tasks]);
-    try { await Promise.all([sessions.close(),files?.close(),stopped]); }
+    try { await Promise.all([sessions.close(),files?.close(),maintenanceStopped,stopped]); }
     finally { access?.close(); }
   }
   function close() { return closing ??= finish(); }
   try {
     access = createAccess({root,hostId,fingerprint,grant,now});
-    if (permissions.some(s => s.startsWith('files.'))) {
+    if (!headless) {
+      maintenance = newMaintenance({root,hostId,now,
+        authorized:(deviceId,revision,agentId)=>!ending && access.canMaintain(deviceId,revision,agentId),
+        change:job=>{
+          if (job.state==='ready') { generation++; inventory=null; }
+          return change('maintenance',job);
+        }});
+    }
+    if (grant.permissions.some(s => s.startsWith('files.'))) {
       files = (newFiles || require('./files.cjs').createFiles)({root,hostId,now});
     }
     server = https.createServer({...options, requestTimeout:15000, headersTimeout:10000,
@@ -202,11 +243,11 @@ async function startHost({
     server.listen({host:address,port,exclusive:true});
     await once(server,'listening');
     port = server.address().port;
-    return {hostId, address, port, fingerprint, grant, initial, close, revoke,
+    return {hostId, address, port, fingerprint, grant, initial, close, revoke, maintenance,
       stats:() => sessions.stats(),
       devices:() => access.list(),
       pair:() => {
-        check(!ending && server.listening,'unavailable');
+        check(!headless && !ending && server.listening,'unavailable');
         return access.issue(address,port);
       }};
   } catch (e) {

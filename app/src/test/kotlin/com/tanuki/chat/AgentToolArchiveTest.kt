@@ -30,6 +30,37 @@ class AgentToolArchiveTest {
         return (row.getValue("steps") as List<*>).single() as Map<*, *>
     }
 
+    @Test fun readingHistoryAndCreatingBranchesNeverSubmitsATask() {
+        val original = AgentThread(AgentProgram.CLAUDE).apply {
+            begin("问题")
+            update(mapOf("type" to "chunk", "text" to "答复"))
+            update(mapOf("type" to "done"))
+        }
+        val completed = requireNotNull(original.pulse)
+        assertEquals("completed", completed.state)
+        val saved = archive(original)
+        repeat(2) {
+            val reopened = restore(saved)
+            assertNull(reopened.pulse)
+            assertEquals(original.history, reopened.history)
+            val branch = AgentThread(AgentProgram.CLAUDE)
+            for (i in 0 until saved.length()) branch.restoreMessage(saved.getJSONObject(i))
+            assertNull(branch.pulse)
+            assertEquals(0, branch.response)
+            assertEquals("答复", branch.preview)
+            assertFalse(branch.running)
+            assertEquals(original.history, branch.history)
+            reopened.begin("接着做")
+            assertEquals("running", reopened.pulse?.state)
+            assertNotEquals(completed.id, reopened.pulse?.id)
+        }
+        original.begin("未完成")
+        val partial = restore(archive(original))
+        assertNull(partial.pulse)
+        assertFalse(partial.running)
+        assertEquals(original.history, partial.history)
+    }
+
     @Test fun adjacentStepsSurviveWithoutChangingBranchModelOrRetry() {
         val original = AgentThread(AgentProgram.CLAUDE).apply {
             route = "test"

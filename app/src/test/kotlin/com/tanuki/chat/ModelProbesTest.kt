@@ -86,6 +86,8 @@ class ModelProbesTest {
     @Test fun onlyRealTextSucceedsAndNothingIsAssignedToAnAgent() {
         val sse = """data: {"choices":[{"delta":{"content":"private-body"}}]}
 
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
 data: [DONE]
 
 """
@@ -94,7 +96,7 @@ data: [DONE]
         val body = """{"choices":[{"message":{"role":"assistant","content":"private-body"}}]}"""
         assertEquals(true, roundTrip(200, "application/json", body, true)["ok"])
         assertEquals(false, roundTrip(200, "application/json", "{}")["ok"])
-        assertEquals(false, roundTrip(200, "text/event-stream", sse.substringBefore("[DONE]").substringBeforeLast("data:"))["ok"])
+        assertEquals(false, roundTrip(200, "text/event-stream", sse.substringBefore("\n\n"))["ok"])
         assertTrue("网页" in roundTrip(200, "text/html", "<html>private-body</html>")["message"].toString())
         for (status in listOf(302, 401, 403, 404, 429, 502)) {
             val result = roundTrip(status, "application/json", "private-body")
@@ -168,6 +170,45 @@ data: [DONE]
             assertThrows(java.net.SocketTimeoutException::class.java) { listener.accept().close() }
             Unit
         }
+    }
+
+    @Test fun transportSentinelNeverReplacesProtocolCompletion() {
+        fun reply(protocol: String, vararg records: String) = ProbeReply().apply {
+            for (entry in records) write("data: $entry\n\n".toByteArray())
+        }.check(protocol, true)
+        val deltas = listOf(
+            Triple("responses", """{"type":"response.output_text.delta","delta":"ok"}""",
+                """{"type":"response.completed"}"""),
+            Triple("messages", """{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}""",
+                """{"type":"message_stop"}"""),
+            Triple("chat", """{"choices":[{"delta":{"content":"ok"}}]}""",
+                """{"choices":[{"delta":{},"finish_reason":"stop"}]}"""),
+            Triple("gemini", """{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}""",
+                """{"candidates":[{"finishReason":"STOP"}]}""")
+        )
+        for ((protocol, delta, complete) in deltas) {
+            assertEquals(protocol, ProbeReply.State.ERROR, reply(protocol, delta, "[DONE]"))
+            assertEquals(protocol, ProbeReply.State.ERROR, reply(protocol, delta, "[DONE]", complete))
+            assertEquals(protocol, ProbeReply.State.OK, reply(protocol, delta, complete, "[DONE]"))
+            assertEquals(protocol, ProbeReply.State.OK, reply(protocol, delta, complete))
+        }
+    }
+
+    @Test fun probesRejectTruncationAndRefusalDespiteText() {
+        fun rejected(protocol: String, delta: String, ending: String) {
+            val result = ProbeReply().apply {
+                write("data: $delta\n\ndata: $ending\n\ndata: [DONE]\n\n".toByteArray())
+            }.check(protocol, true)
+            assertEquals(protocol, ProbeReply.State.ERROR, result)
+        }
+        rejected("responses", """{"type":"response.output_text.delta","delta":"a"}""",
+            """{"type":"response.output_item.done","status":"completed"}""")
+        rejected("messages", """{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}""",
+            """{"type":"message_stop","stop_reason":"refusal"}""")
+        rejected("gemini", """{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}""",
+            """{"candidates":[{"finishReason":"STOP","safetyRatings":[{"blocked":true}]}]}""")
+        rejected("chat", """{"choices":[{"delta":{"content":"partial"}}]}""",
+            """{"choices":[{"delta":{},"finish_reason":"length"}]}""")
     }
 
     @Test fun recognizesOnlyAssistantTextForEachWireProtocol() {

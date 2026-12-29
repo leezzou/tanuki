@@ -220,6 +220,9 @@ internal class ProbeReply : ByteArrayOutputStream() {
     fun check(protocol: String, events: Boolean): State {
         val body = toString("UTF-8").trim()
         if (body.isEmpty()) return State.EMPTY
+        // 部分兼容网关用 text/plain 发送 SSE。完成条件要与实际推理所用的协议一致。
+        val stream = events || body.startsWith("data:") || body.startsWith("event:") || body.startsWith(":")
+        var ended = false
         var recognized = false
         var text = false
         var done = false
@@ -227,7 +230,13 @@ internal class ProbeReply : ByteArrayOutputStream() {
         fun string(item: Any?) = item is String && item.isNotBlank()
         fun objectList(root: JSONObject, name: String) = root.optJSONArray(name)?.objects().orEmpty()
         fun read(json: String) {
-            if (json == "[DONE]") { done = true; return }
+            if (ended) { error = true; return }
+            // [DONE] 只表示传输停止。模型仍须按自身协议结束，不能用后续帧补齐截断的回复。
+            if (json == "[DONE]") {
+                ended = true
+                if (!done) error = true
+                return
+            }
             ModelChannel.checkDepth(json)
             val item = JSONObject(json)
             val type = item.optString("type")
@@ -238,10 +247,16 @@ internal class ProbeReply : ByteArrayOutputStream() {
                     recognized = true
                     if (message != null && message.optString("role", "assistant") == "assistant" &&
                         string(message.opt("content"))) text = true
-                    if (choice.optString("finish_reason") == "stop") done = true
-                    if (choice.optString("finish_reason") == "content_filter") error = true
+                    if (done || choice.optInt("index", 0) != 0 || string(message?.opt("refusal"))) error = true
+                    if (!choice.isNull("finish_reason")) {
+                        if (choice.optString("finish_reason") == "stop") done = true else error = true
+                    }
                 }
                 "messages" -> {
+                    if (done && type != "ping") error = true
+                    val meta = if (type == "message_delta") item.optJSONObject("delta") else item
+                    if (meta != null && !meta.isNull("stop_reason") &&
+                        meta.optString("stop_reason") !in setOf("end_turn", "stop_sequence")) error = true
                     if (type == "message_stop") done = true
                     if (type == "content_block_start") {
                         val block = item.getJSONObject("content_block")
@@ -259,30 +274,38 @@ internal class ProbeReply : ByteArrayOutputStream() {
                     }
                 }
                 "responses" -> {
+                    if (done || type == "response.cancelled" || type.startsWith("response.refusal.")) error = true
                     if (type == "response.output_text.delta") {
                         recognized = true
                         if (string(item.opt("delta"))) text = true
                     }
                     val response = item.optJSONObject("response") ?: item
-                    if (type == "response.completed" || response.optString("status") == "completed") done = true
-                    if (response.optString("status") in setOf("failed", "incomplete", "cancelled")) error = true
+                    if (type == "response.completed") done = true
+                    if (response.optString("status") in setOf("failed", "incomplete", "cancelled") ||
+                        (done && !response.isNull("status") && response.optString("status") != "completed")) error = true
                     for (out in objectList(response, "output")) {
                         if (out.optString("role") != "assistant") continue
                         recognized = true
                         if (objectList(out, "content").any { it.optString("type") == "output_text" && string(it.opt("text")) }) text = true
                     }
                 }
-                "gemini" -> for (candidate in objectList(item, "candidates")) {
-                    recognized = true
-                    val content = candidate.optJSONObject("content") ?: continue
-                    if (content.optString("role", "model") == "model" &&
-                        objectList(content, "parts").any { !it.optBoolean("thought") && string(it.opt("text")) }) text = true
-                    if (candidate.optString("finishReason") == "STOP") done = true
+                "gemini" -> {
+                    if (string(item.optJSONObject("promptFeedback")?.opt("blockReason"))) error = true
+                    for (candidate in objectList(item, "candidates")) {
+                        recognized = true
+                        if (done || candidate.optInt("index", 0) != 0 ||
+                            objectList(candidate, "safetyRatings").any { it.optBoolean("blocked") }) error = true
+                        // 结束事件可能只有 finishReason，没有 content。
+                        if (!candidate.isNull("finishReason")) {
+                            if (candidate.optString("finishReason") == "STOP") done = true else error = true
+                        }
+                        val content = candidate.optJSONObject("content") ?: continue
+                        if (content.optString("role", "model") == "model" &&
+                            objectList(content, "parts").any { !it.optBoolean("thought") && string(it.opt("text")) }) text = true
+                    }
                 }
             }
         }
-        // 部分兼容网关用 text/plain 发送标准 SSE。仍须识别协议中的模型文字和结束事件。
-        val stream = events || body.startsWith("data:") || body.startsWith("event:") || body.startsWith(":")
         if (stream) {
             val frame = StringBuilder()
             for (line in body.lineSequence() + sequenceOf("")) {
@@ -290,6 +313,7 @@ internal class ProbeReply : ByteArrayOutputStream() {
                     read(frame.toString().trim())
                     frame.clear()
                 } else if (line.startsWith("data:")) frame.appendLine(line.removePrefix("data:").trimStart())
+                else if (line.startsWith("event:") && line.removePrefix("event:").trim() == "error") error = true
             }
         } else read(body)
         return when {

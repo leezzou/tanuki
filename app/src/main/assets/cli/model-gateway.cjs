@@ -1562,6 +1562,12 @@ const managedGateway = (() => {
       ensure(live() && !controller.signal.aborted);
       const route=await authorize();
       if (!route) {onDenied();throw Error('denied');}
+      if (route.sshKeyOnly===true) {
+        // SSH 专用授权只接受当前 CLI 原生对话协议，不公布或转发远端工具。
+        ensure(protocol===(route.provider==='anthropic'?'messages':'gemini') &&
+          (!Object.hasOwn(body,'model') || body.model===model));
+        for (const key of ['tools','tool_choice','toolChoice','toolConfig','tool_config','mcp_servers']) delete body[key];
+      }
       ensure(live() && !controller.signal.aborted);
       // 每次都核对获得授权的实际渠道和 CLI 实发值，防止旧版忽略或改写用户选项。
       if(reasoningEffort!==undefined && (protocol!=='responses' || !acceptsEffort(model,reasoningEffort) ||
@@ -1630,7 +1636,7 @@ const managedGateway = (() => {
       const start=()=>{
         if(session?.next)turnCatalogs.set(server,session.next);
         chatMessages=source==='chat' && protocol==='messages';
-        guardRetry=key || hosted || chatMessages || pass && protocol==='messages';
+        guardRetry=key || hosted || route.sshKeyOnly===true || chatMessages || pass && protocol==='messages';
         onModelStart?.();
       };
       if (key) {
@@ -1676,7 +1682,14 @@ const managedGateway = (() => {
       onModelStatus?.(200);
       // 已发 200 后宿主断流也会表现为正常 EOF。原生 Responses 必须等到完整终帧再交付工具。
       const sse=String(response.headers['content-type']??'').toLowerCase().includes('text/event-stream');
-      if (pass && protocol==='responses' && (sse || route.provider==='plan')) {
+      if (route.sshKeyOnly===true) {
+        // SSH 渠道只交付文字。即使上游主动返回未声明的操作，也不能交给 CLI 或触发再一次请求。
+        checkedStream=true;
+        streamingMessages=stream && protocol==='messages';
+        keyEvents=stream && protocol==='gemini';
+        await sendReply(res,translated(response,source,null,onModelIncomplete),protocol,stream,model,body,
+          controller.signal,(_text,calls)=>ensure(!calls.length));
+      } else if (pass && protocol==='responses' && (sse || route.provider==='plan')) {
         checkedStream=directResponses=true;
         await relayResponses(response,res,controller.signal,body,text=>{
           if(partial.length<1024*1024)partial+=text.slice(0,1024*1024-partial.length);

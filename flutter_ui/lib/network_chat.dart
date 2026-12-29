@@ -145,6 +145,22 @@ class _NetworkChatState extends State<_NetworkChat>
   bool get busy => desk['busy'] == true;
   bool get canAct => online && !busy && !_sending && !_pending;
   bool get ready => newest && canAct && desk['loaded'] == true;
+  bool get _hasCare => online && _networkMap(desk['care']).isNotEmpty;
+
+  void _openCare() {
+    if (!_hasCare || !mounted) return;
+    final shown = desk;
+    final owner = chat;
+    FocusManager.instance.primaryFocus?.unfocus();
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DesktopCare(chat: owner, shown: shown),
+        ),
+      ),
+    );
+  }
+
   // 电脑持续输出时目录会领先于消息页，停止只绑定这次任务。
   bool get canCancel =>
       newest &&
@@ -498,7 +514,9 @@ class _NetworkChatState extends State<_NetworkChat>
               PopupMenuButton<String>(
                 tooltip: '对话操作',
                 onSelected: (op) {
-                  if (op == 'close') {
+                  if (op == 'care') {
+                    _openCare();
+                  } else if (op == 'close') {
                     unawaited(_confirm(op));
                   } else if (op == 'hosts') {
                     unawaited(chat.action('hosts'));
@@ -507,6 +525,8 @@ class _NetworkChatState extends State<_NetworkChat>
                   }
                 },
                 itemBuilder: (_) => [
+                  if (_hasCare)
+                    const PopupMenuItem(value: 'care', child: Text('助手与会话')),
                   if (online && _downloads(desk))
                     const PopupMenuItem(value: 'files', child: Text('项目文件')),
                   const PopupMenuItem(value: 'hosts', child: Text('管理电脑')),
@@ -654,7 +674,20 @@ class _NetworkChatState extends State<_NetworkChat>
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 26, 18, 28),
       children: [
-        Text('选择助手', style: theme.textTheme.titleLarge),
+        Wrap(
+          spacing: 12,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text('选择助手', style: theme.textTheme.titleLarge),
+            if (_hasCare)
+              TextButton.icon(
+                onPressed: _openCare,
+                icon: const Icon(Icons.tune_rounded, size: 18),
+                label: const Text('助手与会话'),
+              ),
+          ],
+        ),
         const SizedBox(height: 6),
         Text(
           '在 $host 上运行，使用电脑上的模型和账号。',

@@ -94,5 +94,14 @@
         <service android:name=".runtime.RuntimeService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-started on-device development agent and Linux environment initialization" />
         </service>
+        <service
+            android:name=".tasks.TaskWatchService"
+            android:exported="false"
+            android:stopWithTask="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="用户主动开启后，在后台接收已配对电脑的任务确认与结果，常驻通知可立即停用" />
+        </service>
     </application>
 </manifest>

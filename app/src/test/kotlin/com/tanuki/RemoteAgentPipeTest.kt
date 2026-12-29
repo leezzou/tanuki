@@ -10,8 +10,8 @@ import javax.crypto.KeyGenerator
 
 class RemoteAgentPipeTest {
     @Test fun onlyKnownProgramsMayReachSsh() {
-        assertEquals("${sshSearchPath(AgentProgram.GEMINI)} && pwd -P && exec 'gemini'", remoteAgentCommand(listOf("gemini")))
-        for (argv in listOf(listOf("sh"), listOf("gemini","; id"), listOf("codex-acp'"), emptyList())) {
+        assertEquals("${sshSearchPath(AgentProgram.CODEX)} && pwd -P && exec 'codex'", remoteAgentCommand(listOf("codex")))
+        for (argv in listOf(listOf("sh"), listOf("gemini"), listOf("claude"), listOf("gemini","; id"), listOf("codex-acp'"), emptyList())) {
             assertTrue(runCatching { remoteAgentCommand(argv) }.isFailure)
         }
     }
@@ -48,6 +48,10 @@ class RemoteAgentPipeTest {
             controller.attempt(cfg, true)
             controller.confirmHostKeyNow()
             val connection = machine.status.agentConnectionId!!
+            for (program in listOf(AgentProgram.CLAUDE, AgentProgram.GEMINI)) {
+                assertTrue(runCatching { controller.openAgent(program.argv, connection) }.isFailure)
+            }
+            assertEquals(0, launched)
             assertTrue(runCatching { controller.openAgent(argv, 17612) }.isFailure)
             assertTrue(runCatching { controller.openAgent(listOf("sh"), connection) }.isFailure)
             assertEquals(0, launched)

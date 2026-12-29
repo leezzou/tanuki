@@ -153,7 +153,11 @@ internal class CliSession(
                 require(model.isNotBlank() && revision.substringBefore('|').isNotBlank() && revision.substringAfter('|', "") == model)
             }
         }
-        require(!remote || config.keys().asSequence().all { it == "history" || it == "sessionId" })
+        val sshChannel = remote && program.requiresModelChannel && config.has("sshRevision")
+        if (sshChannel) require((config.opt("sshRevision") as? String)?.matches(Regex("[A-F0-9]{32}")) == true)
+        require(!remote || config.keys().asSequence().all {
+            it == "history" || if (sshChannel) it == "sshRevision" else it == "sessionId"
+        })
         val closer = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { close() }
         }
@@ -177,6 +181,8 @@ internal class CliSession(
                 if (ready && beforeModel && (type == "text" || type == "tool" || type == "session")) continue
                 val kind = if (beforeModel && type == "done" && frame.optString("reason") != "cancelled") "error" else type
                 if (!ready) {
+                    if (sshChannel && kind == "error" && frame.optString("reason") == "sshChannel")
+                        throw Failure("SSH 主机专用渠道已变化或不可用，请重新检测并新建对话")
                     if (agyVersion(frame)) throw Failure(AGY_VERSION)
                     if (!remote && kind == "error" && program.requiresModelChannel &&
                         frame.optString("reason") == "channelRequired")
@@ -279,6 +285,12 @@ internal class CliSession(
                         val managedCodex = kind == "error" && program == AgentProgram.CODEX &&
                             !remote && authorize != null
                         val message = when {
+                            sshChannel && reason in setOf("sshChannel", "channel") ->
+                                "SSH 主机专用渠道已变化或不可用，请重新检测并新建对话"
+                            sshChannel && reason == "modelRequest" ->
+                                "远端模型请求未完成，请检查 SSH 主机配置的 API Key、模型和地址"
+                            sshChannel && kind == "error" ->
+                                "远端对话未完成，请检查 SSH 主机的 CLI 版本和豆芽专用渠道"
                             oversized -> "本机请求过大，未发送给模型。请精简上下文或图片后重试"
                             failure != null -> failure
                             incomplete != null -> incomplete
