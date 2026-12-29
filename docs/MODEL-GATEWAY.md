@@ -85,6 +85,14 @@ Android 宿主 ─── 复核助手、账号版本、模型、权限、当前�
 - [内置桥](../app/src/main/assets/cli/model-gateway.cjs) 处理上游回复、流式事件、工具结果和本轮权限。命名空间工具、私有推理块和受限工具先在桥内按原权限整理。账号凭据或密钥不通过这条受管请求路径下发到 CLI。使用个人脚本、SSH、独立电脑服务或 DSH 自己的供应商设置时，各自的账号和运行范围仍然适用。
 - [KeyTransport](../app/src/main/kotlin/com/tanuki/chat/KeyTransport.kt) 只访问用户指定的模型服务，禁用重定向和自动补发。官方 DeepSeek Key 按实际协议访问 Chat、[Responses](https://api-docs.deepseek.com/guides/responses_api/) 或 [Messages](https://api-docs.deepseek.com/guides/anthropic_api/)。DeepSeek 登录仅使用账号授权的 Messages 端点，不能把登录票据当作任意接口的 API Key。服务商返回的权限、模型和额度限制仍然有效。
 
+## Codex 的首段回复
+
+使用本机 Codex 和已明确授权的模型渠道时，豆芽可先显示本轮第一个模型请求里可核实的正文。线程、模型和末条用户输入都必须匹配。原生 Responses 还要核对条目身份和正文阶段。工具参数、隐藏思考、其他线程的文字不参与预览。
+
+只有官方 CLI 确认整条消息后，豆芽才完成这一段。相同前缀只显示一次。正式消息与已显示内容不一致、CLI 失败或缺少结束信号时不把任务标成成功。取消后不会重试原任务。
+
+工具执行后的后续请求、摘要、无法核对的消息和非流式供应商仍按 CLI 的实际事件显示。使用电脑端时不经过手机模型网关。
+
 ## 请求失败时
 
 - 模型列表返回 403 表示目录访问被拒绝。推理请求被拒绝和本机渠道已撤权都有独立提示。不要把浏览器已打开之后的模型拒绝当成网页打开失败。

@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2043-nearby-host.md",
-  "recordSha256": "a69d0ee5733b34c8fd60ee337f9bdf135bf7c944cd3aa5cecf749f1293cf3b92",
-  "sourceFingerprint": "e227e0df7a5923eaa63544299edadfd26d625e0a2fc583e72c098628b859a0fb",
-  "evidenceFingerprint": "6aed43d2c21a60128ca4c0fffd2ed5e5271ce2d7d5ee00ccfb58b47039f5382f",
-  "fileCount": 1725
+  "record": "docs/handoffs/20261229-2102-long-replies.md",
+  "recordSha256": "0baf685404c1d4e3860b01f7fd39958b598e26911f0f9e6c34c25175f0f3cf73",
+  "sourceFingerprint": "c4e506909bb0e756bbec42b8ca8d012356b75a1282cb0c9a0048defb81ff60b4",
+  "evidenceFingerprint": "026f45caa63e2527ec5ec1156d0395c48e4d5ffedb0ea49b7b450b1e03652f0d",
+  "fileCount": 1727
 }

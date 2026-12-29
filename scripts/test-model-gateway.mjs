@@ -1883,7 +1883,7 @@ test('Claude 中途丢弃已出字的 Messages 请求时及时断开，禁止同
 });
 
 // 这里只替换 Android 的抽象套接字；授权、重建、流式回包和失败归因都经过真实 Node 桥。
-async function keyFixture(t, route, answer) {
+async function keyFixture(t, route, answer, codex) {
   const net=(await import('node:net')).default;
   const token=randomUUID(),address='douya-host-'+randomUUID(),model='fixture/second';
   const events=[],requests=[],tickets=new Set(),partial=[];
@@ -1917,7 +1917,7 @@ async function keyFixture(t, route, answer) {
       return original({host:'127.0.0.1',port:host.address().port,signal:options.signal});
     return original(options,...rest);
   });
-  const url=await listen(t,(req,res)=>gateway.handle({req,res,model,token,live:()=>live,
+  const url=await listen(t,(req,res)=>gateway.handle({req,res,model,token,codex,live:()=>live,
     authorize:async()=>{
       grants++;
       const ticket=randomUUID();
@@ -1933,11 +1933,60 @@ async function keyFixture(t, route, answer) {
     const path=protocol==='chat'?'/v1/chat/completions':protocol==='gemini'?
       '/v1beta/models/'+model+(body.stream?':streamGenerateContent?alt=sse':':generateContent'):'/v1/'+protocol;
     const auth=protocol==='gemini'?{'x-goog-api-key':token}:{authorization:'Bearer '+token};
+    if(codex) auth['thread-id']=codex.thread;
     return fetch(url+path,{method:'POST',headers:{...auth,'content-type':'application/json'},
       body:JSON.stringify({...sample(protocol,false),...body,model})});
   };
   return {events,requests,send,partial,grants:()=>grants};
 }
+
+test('Codex 回环票据只推送当前助手正文，工具、思考及无身份的消息沿用原协议',async t=>{
+  const frame=p=>'data: '+JSON.stringify(p)+'\n\n';
+  const raw=(source,frames)=>'+200 '+source+' sse\n'+frames.map(frame).join('');
+  const direct=(role,phase)=>{
+    const note={type:'reasoning',id:'r',summary:[]};
+    const item={type:'message',id:'m',role,phase};
+    const fields={output_index:1,item_id:'m',content_index:0};
+    const part={type:'output_text',text:'原生'};
+    return raw('responses',[
+      {type:'response.output_item.added',output_index:0,item:note},
+      {type:'response.reasoning_summary_text.delta',item_id:'r',output_index:0,delta:'私有'},
+      {type:'response.output_item.added',output_index:1,item:{...item,content:[]}},
+      {type:'response.content_part.added',...fields,part:{...part,text:''}},
+      {type:'response.output_text.delta',...fields,delta:part.text},
+      {type:'response.output_text.done',...fields,text:part.text},
+      {type:'response.completed',response:{status:'completed',output:[note,{...item,content:[part]}]}}
+    ]);
+  };
+  const chat=raw('chat',[
+    {choices:[{delta:{role:'assistant',reasoning_content:'私有',content:'兼容'}}]},
+    {choices:[{delta:{tool_calls:[chatTool('call_1','私有')]},finish_reason:'tool_calls'}]}
+  ]);
+  const messages=raw('messages',[
+    {type:'message_start',message:{role:'assistant',content:[]}},
+    {type:'content_block_start',index:0,content_block:{type:'thinking',thinking:'私有'}},
+    {type:'content_block_stop',index:0},
+    {type:'content_block_start',index:1,content_block:{type:'text',text:''}},
+    {type:'content_block_delta',index:1,delta:{type:'text_delta',text:'账号'}},
+    {type:'content_block_stop',index:1},
+    {type:'message_delta',delta:{stop_reason:'end_turn'}},{type:'message_stop'}
+  ]);
+  const gemini=raw('gemini',[{candidates:[{content:{role:'model',parts:[
+    {thought:true,text:'私有'},{text:'谷歌'}]},finishReason:'STOP'}]}]);
+  const shown=[],codex={input:'synthetic request',thread:'fixture-thread',show:text=>shown.push(text)};
+  const cases=[[chat,'兼容'],[messages,'账号'],[gemini,'谷歌'],[direct('assistant','final_answer'),'原生'],
+    [direct('assistant','commentary')],[direct('developer')],[direct(undefined)],
+    [raw('responses',[{type:'response.output_text.delta',delta:'未归属'},
+      {type:'response.completed',response:{status:'completed',output:[]}}])]];
+  const f=await keyFixture(t,{provider:'openai',mode:'openai'},(socket,n)=>socket.end(cases[n-1][0]),codex);
+  for(const [,expected] of cases) {
+    const result=await f.send('responses',{stream:true});
+    assert.match(await result.text(),/response\.completed/);
+    assert.deepEqual(shown.splice(0),expected?[expected]:[]);
+  }
+  assert.equal(f.grants(),cases.length);
+  assert.deepEqual(f.events,cases.flatMap(()=>['started',200]));
+});
 
 test('仅携带单次票据的 Codex 请求交给 Go 转换，Chat 的回答仍按 Responses 送回',async t=>{
   const fixture=await keyFixture(t,{provider:'openai',mode:'chat'},socket=>{

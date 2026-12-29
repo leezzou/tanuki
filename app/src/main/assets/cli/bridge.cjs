@@ -668,6 +668,49 @@ function inspectHistory(turn,e) {
   unknown();
 }
 
+// 官方快照与实时正文共用过滤器。分片边界可能落在凭据或一个 UTF-16 字符中间。
+function showText(turn,value) {
+  if (!value) return;
+  // 留下与密钥前缀重合的尾部，防止一次回显被分散在相邻帧中。
+  turn.pending += value;
+  let keep = 0;
+  for (const secret of secrets(turn)) {
+    turn.pending = turn.pending.split(secret).join('[已隐藏]');
+    for (let n = Math.min(secret.length-1,turn.pending.length); n > 0; n--) {
+      if (turn.pending.endsWith(secret.slice(0,n))) { keep = Math.max(keep,n); break; }
+    }
+  }
+  let ready = turn.pending.length - keep;
+  if (ready && /[\ud800-\udbff]/.test(turn.pending[ready-1])) ready--;
+  // 限制 JSON 转义后的单帧大小，避免很长的总结超过宿主读取上限。
+  for (let i = 0; i < ready;) {
+    let end = Math.min(i + 32768,ready);
+    if (end < ready && /[\ud800-\udbff]/.test(turn.pending[end-1])) end--;
+    send({type:'text',text:turn.pending.slice(i,end)});
+    i = end;
+  }
+  turn.pending = turn.pending.slice(ready);
+}
+
+// exec --json 仅在助手块完成后上报正文。只让本机首个模型请求提前展示文字，
+// 不生成 CLI 事件、恢复标识或历史回执。没有官方快照就不算完成。
+function codexPreview(turn,input) {
+  if (program!=='CODEX' || sshKeyOnly || !config.verifyPlainHistory) return;
+  const first=!turn.previewOffered,thread=turn.id;
+  turn.previewOffered=true;
+  return {input,thread,show(value) {
+    if (!first || active!==turn || !turn.authorized || !turn.modelStarted || turn.modelRequests!==1 ||
+        !turn.codexStarted || turn.id!==thread || turn.answer || turn.denied || turn.stopping || turn.failed ||
+        turn.cancelled || turn.modelStopped || turn.reasoningError || typeof value!=='string') return;
+    const prior=turn.preview??'';
+    // 超出上限的部分交给原有整段输出，避免为核对前缀再保留一份超长回答。
+    const next=value.slice(0,1024*1024-prior.length);
+    if (!next) return;
+    turn.preview=prior+next;
+    showText(turn,next);
+  }};
+}
+
 // 各厂商的流事件名和文本字段不同。只消费可展示的助手正文，避免把最终快照重复追加。
 function readEvent(turn,event) {
   if (turn.denied || !event || typeof event !== 'object') return;
@@ -680,26 +723,20 @@ function readEvent(turn,event) {
     if (apiOnly && config.managed && (!turn.authorized || turn.pendingModel)) return;
     if (sshKeyOnly && (turn.modelStatus || turn.modelStopped)) return;
     if (config.verifyPlainHistory && !turn.modelStarted) turn.unknownHistory=true;
+    let visible=value;
+    // exec --json 仍是正式回答的唯一来源。已展示的前缀不再发送，冲突不能拼到同一条历史。
+    if (turn.preview) {
+      if (turn.failed || !value.startsWith(turn.preview)) {
+        turn.modelIncomplete ??= 'stream';
+        turn.failed=turn.modelStopped=true;
+        return;
+      }
+      visible=value.slice(turn.preview.length);
+      turn.preview=undefined;
+    }
     turn.answer += value;
     check(turn.answer.length <= 4 * 1024 * 1024);
-    // 留下与密钥前缀重合的尾部，防止一次回显被分散在相邻帧中。
-    turn.pending += value;
-    let keep = 0;
-    for (const secret of secrets(turn)) {
-      turn.pending = turn.pending.split(secret).join('[已隐藏]');
-      for (let n = Math.min(secret.length-1,turn.pending.length); n > 0; n--) {
-        if (turn.pending.endsWith(secret.slice(0,n))) { keep = Math.max(keep,n); break; }
-      }
-    }
-    const ready = turn.pending.length - keep;
-    // 限制 JSON 转义后的单帧大小，避免很长的总结超过宿主读取上限。
-    for (let i = 0; i < ready;) {
-      let end = Math.min(i + 32768,ready);
-      if (end < ready && /[\ud800-\udbff]/.test(turn.pending[end-1])) end--;
-      send({type:'text',text:turn.pending.slice(i,end)});
-      i = end;
-    }
-    turn.pending = turn.pending.slice(ready);
+    showText(turn,visible);
   }
   const type = event.type;
   // Codex 会在自动重试过程中发出 error，只有 turn.failed 或退出失败才是终态。
@@ -868,9 +905,8 @@ function finish(turn,code) {
     return send(!turn.modelStarted && !turn.toolCompleted
       ? {type:'error',reason:'requestTooLarge'} : {type:'error',reason:'modelIncomplete',cause:'localLimit'});
   if (turn.modelIncomplete) {
-    // Codex 只上报完整的助手块。中断时补回尚未显示的正文，仍走分片和凭据过滤。
-    if(turn.partialResponse && !turn.answer)readEvent(turn,{type:'item.completed',
-      item:{type:'agent_message',text:turn.partialResponse}});
+    // 旧调用方没有本机线程核对。仅在异常结束时显示原有的断流摘要，不补造官方完成事件。
+    if (turn.partialResponse && !turn.answer) showText(turn,turn.partialResponse);
     return send({type:'error',reason:'modelIncomplete',cause:turn.modelIncomplete});
   }
   if ((incomplete || sshKeyOnly) && turn.modelStatus) return send({type:'error',reason:'modelRequest',status:turn.modelStatus});
@@ -1017,6 +1053,7 @@ function prompt(text,approve,tools,reasoningEffort) {
     if (config.managed) {
       managedGateway.handle({req,res,token:turn.token,model:config.model,antigravity:turn.agy?.tools,authorize:()=>authorize(turn),
         conversation:turn.conversation,reasoningEffort:turn.reasoningEffort,
+        codex:codexPreview(turn,request.input),
         claudeTools:program==='CLAUDE'?(turn.device?.names??[]):undefined,
         onReasoningUnavailable:reason=>{turn.reasoningError=reason;},
         onModelStart:()=>{
@@ -1030,7 +1067,7 @@ function prompt(text,approve,tools,reasoningEffort) {
           if (turn.modelStopped) return;
           // 断流或已拒绝时不允许 CLI 以非流式回退、自动续写或再次执行工具。
           turn.modelIncomplete=cause;
-          if(program==='CODEX' && partial) turn.partialResponse=partial;
+          if(program==='CODEX' && !config.verifyPlainHistory && partial) turn.partialResponse=partial;
           turn.modelStopped=true;
         },
         onModelStatus:(status,origin)=>{

@@ -632,9 +632,9 @@ const managedGateway = (() => {
 
   // Codex 的原生 Responses 保留命名空间、自定义工具与推理项。先转发正文，完整终帧确认后
   // 才放行可执行的工具块。仅握手成功或一条 output_item.done 都不能代表本轮完成。
-  async function relayResponses(response,res,signal,body,partial) {
+  async function relayResponses(response,res,signal,body,partial,show) {
     const held=[],slots=new Map(),owners=new Map();
-    let terminal,refused=false;
+    let terminal,refused=false,assistant;
     const action=item=>item?.type==='function_call'||item?.type==='custom_tool_call';
     // 原生客户端会消费每个参数分片。按输出位置固定身份，同一标识也不能跨位置复用。
     function observe(index,type,id) {
@@ -699,6 +699,11 @@ const managedGateway = (() => {
         const slot=observe(index,item.type,item.id);
         ensure(!slot.closed && !(added && slot.added));
         if(action(item))toolItem(slot,item,added);
+        // 原生 Responses 可能交错发送思考、工具与多条消息，只观察首个明确的助手正文。
+        if (show && added && item.type==='message' && !assistant) {
+          assistant=slot;
+          if (item.role!=='assistant' || !item.id || item.phase!=null && item.phase!=='final_answer') show=null;
+        }
         if(added)slot.added=true;
         else slot.closed=true;
       } else ensure(!action(item));
@@ -720,7 +725,19 @@ const managedGateway = (() => {
       if(held.length || action(item) || args) {
         ensure(held.length<32768);
         held.push(event);
-      } else await write(event);
+      } else {
+        await write(event);
+        if (!show) continue;
+        const matches=assistant && !assistant.closed && slots.get(event.output_index)===assistant &&
+          event.item_id===assistant.id && event.content_index===0;
+        if (event.type==='response.content_part.added' && matches)
+          assistant.text=event.part?.type==='output_text' && !event.part.text;
+        if (event.type==='response.content_part.done' || event.type==='response.output_text.done') show=null;
+        if (event.type==='response.output_text.delta') {
+          if (matches && assistant.text && typeof event.delta==='string') show(event.delta);
+          else show=null;
+        }
+      }
     }
     const final=terminal?.response;
     ensure(final && !final.incomplete_details && (final.status==null||final.status==='completed'));
@@ -1407,7 +1424,7 @@ const managedGateway = (() => {
   }
 
   // 保持各 CLI 原生的流式事件顺序。未要求流式时仅在结束后生成一份完整响应。
-  async function sendReply(res,events,protocol,stream,model,body,signal,complete) {
+  async function sendReply(res,events,protocol,stream,model,body,signal,complete,show) {
     const key=id('msg'), rid=id('resp'), cid=id('chatcmpl'), created=Math.floor(Date.now()/1000);
     const calls=[], items=[];
     let text='', started=false, hasText=false, index=0, sequence=0, input=0, output=0;
@@ -1458,7 +1475,11 @@ const managedGateway = (() => {
         }
         text+=e.text;
         if (protocol==='messages') await emit({index,delta:{type:'text_delta',text:e.text}},'content_block_delta');
-        if (protocol==='responses') await emit({item_id:key,output_index:0,content_index:0,delta:e.text},'response.output_text.delta');
+        if (protocol==='responses') {
+          await emit({item_id:key,output_index:0,content_index:0,delta:e.text},'response.output_text.delta');
+          // 这里只能看到转换后的正文，工具参数、私有思考及用量不会经过此分支。
+          show?.(e.text);
+        }
         if (protocol==='chat') await answer({content:e.text});
         if (protocol==='gemini') await emit(google([{text:e.text}]));
       }
@@ -1646,7 +1667,7 @@ const managedGateway = (() => {
   }
 
   async function handle({req,res,model,token,authorize,live,onDenied,antigravity,conversation,
-    reasoningEffort,onReasoningUnavailable,onModelStart,onModelStatus,onModelIncomplete,claudeTools}) {
+    reasoningEffort,onReasoningUnavailable,onModelStart,onModelStatus,onModelIncomplete,claudeTools,codex}) {
     let stage = 'input', checkedStream=false, streamingMessages=false, directResponses=false, keyEvents=false, partial='';
     const controller=new AbortController();
     let guardRetry=false,chatMessages=false;
@@ -1800,6 +1821,13 @@ const managedGateway = (() => {
       onModelStatus?.(200);
       // 已发 200 后宿主断流也会表现为正常 EOF。原生 Responses 必须等到完整终帧再交付工具。
       const sse=String(response.headers['content-type']??'').toLowerCase().includes('text/event-stream');
+      // 官方线程标识与本次完整输入均须一致。摘要、工具续答和非流式重放仍只等 CLI 的整条消息。
+      const last=array(body.input).at(-1);
+      const show=codex?.thread && req.headers['thread-id']===codex.thread &&
+        (req.headers['session-id']==null || req.headers['session-id']===codex.thread) &&
+        stream && sse && protocol==='responses' && last?.type==='message' &&
+        last.role==='user' && array(last.content).length===1 && last.content[0]?.type==='input_text' &&
+        last.content[0].text===codex.input ? codex.show : undefined;
       if (route.sshKeyOnly===true) {
         // SSH 渠道只交付文字。即使上游主动返回未声明的操作，也不能交给 CLI 或触发再一次请求。
         checkedStream=true;
@@ -1810,8 +1838,8 @@ const managedGateway = (() => {
       } else if (pass && protocol==='responses' && (sse || route.provider==='plan')) {
         checkedStream=directResponses=true;
         await relayResponses(response,res,controller.signal,body,text=>{
-          if(partial.length<1024*1024)partial+=text.slice(0,1024*1024-partial.length);
-        });
+          if(!codex && partial.length<1024*1024)partial+=text.slice(0,1024*1024-partial.length);
+        },show);
       } else if (pass && key && sse && protocol!=='messages') {
         checkedStream=keyEvents=true;
         await relayKeyEvents(response,res,controller.signal,protocol);
@@ -1848,7 +1876,7 @@ const managedGateway = (() => {
               }
             }
             saved?.complete(text,calls);
-          });
+          },['chat','messages','gemini'].includes(source)?show:undefined);
       }
     } catch (error) {
       controller.abort();
