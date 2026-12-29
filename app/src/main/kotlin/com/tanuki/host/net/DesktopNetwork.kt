@@ -49,6 +49,7 @@ internal class DesktopNetwork(
     private var storageFailure = false
     private var observing = true
     var onRemoved: (String) -> Unit = {}
+    var teamBusy: (DesktopHost,DesktopSession) -> Boolean = { _,_ -> false }
 
     /** 退到后台时只停止订阅。用户暂停的设备不会因切换前后台而重连。 */
     fun observe(enabled: Boolean) {
@@ -66,6 +67,7 @@ internal class DesktopNetwork(
     private fun add(device: HostCredential): DesktopHost {
         check(device.hostId !in devices && devices.values.none { it.device.deviceId == device.deviceId })
         val host = DesktopHost(scope, device, wire, { current === it }, ::publish, preferences)
+        host.teamBusy = { row -> teamBusy(host,row) }
         devices[device.hostId] = host
         if (observing && !preferences.paused(device.deviceId)) host.resume()
         return host

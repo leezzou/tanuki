@@ -207,6 +207,19 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
         pending = Pending(row, edit.takeIf { clearDraft && draft == message })
     }
 
+    private var teamTurn = ""
+    private var teamText = ""
+    fun stageTeam(turn: String, text: String) {
+        require(turn.isNotBlank() && turn != pulse?.id)
+        stageSend(text, false)
+        pulse = checkNotNull(pulse).copy(id = turn)
+        teamTurn = turn
+    }
+    fun teamAnswer(turn: String): String {
+        check(teamTurn == turn && pulse?.id == turn && pulse?.state == "completed")
+        return teamText
+    }
+
     fun dispatchPrompt() { pending?.dispatched = true }
 
     private fun commitPrompt() {
@@ -244,6 +257,8 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
     }
 
     private fun startTurn() {
+        teamTurn = ""
+        teamText = ""
         contextMarker = ""
         trustMarker = ""
         error = ""
@@ -321,6 +336,9 @@ internal class AgentThread(val program: AgentProgram, val id: String = "cli-" + 
                             history[i] = row + ("steps" to listOf(ended))
                         }
                     }
+                }
+                if (running && !interrupted && teamTurn.isNotEmpty() && teamTurn == pulse?.id) {
+                    teamText = stream.take(64000).toString()
                 }
                 commit(partial = interrupted, interrupted = interrupted)
                 contextMarker = if (running && event["type"] == "error" &&
@@ -481,6 +499,18 @@ internal class AgentPool(
     val remote get() = connectionId != null || relayOnly
     val threads get() = all.values
     fun changed() { changes.value++ }
+    var teamBusy: (AgentThread) -> Boolean = { false }
+
+    fun sendTeam(thread: AgentThread, turn: String, message: String) {
+        check(taskOwner() && all[thread.id] === thread && !rounds.active && !thread.models.blocked &&
+            thread.live && !thread.loading && !thread.running && thread.trustMarker.isEmpty())
+        val session = checkNotNull(thread.session)
+        val text = message.trim()
+        require(text.length in 1..64000 && text.toByteArray().size <= 65536)
+        thread.models.checkSend(thread.models.ticket)
+        thread.stageTeam(turn,text)
+        submit(thread,session,text,trustWorkspace = false)
+    }
 
     private val originalHost = if (host == null) runtime.state.value.remote else null
     init {
@@ -1259,6 +1289,7 @@ internal class AgentPool(
         val text = message.trim()
         val session = checkNotNull(thread.session) { "Agent 未连接" }
         check(!thread.models.blocked && thread.live && !thread.running && text.length in 1..64000) { "请等待 Agent 就绪，消息最多 64000 字" }
+        check(!teamBusy(thread)) { "协作正在使用这个工作区" }
         thread.stageSend(message, clearDraft)
         return submit(thread, session, text, trustWorkspace = false, original = message.takeIf { clearDraft }, effort = effort)
     }
@@ -1267,6 +1298,7 @@ internal class AgentPool(
         check(!remote && sameHost() && current === thread && !rounds.active)
         val session = checkNotNull(thread.session)
         check(!thread.models.blocked)
+        check(!teamBusy(thread)) { "协作正在使用这个工作区" }
         val text = thread.trustRetry(marker)
         submit(thread, session, text, trustWorkspace = true)
     }

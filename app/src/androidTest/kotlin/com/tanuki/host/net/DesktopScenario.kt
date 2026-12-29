@@ -3,6 +3,9 @@ package com.tanuki.host.net
 
 import java.io.DataInputStream
 import com.tanuki.chat.tasks
+import com.tanuki.chat.TeamControl
+import com.tanuki.chat.teamPort
+import com.tanuki.chat.teamPeer
 import com.tanuki.tasks.TaskBook
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -198,7 +201,32 @@ internal suspend fun exerciseDesktops(
         check(control("stop-a").getString("data") == "stopped")
         until("lost-a") { !a.connected() }
         check(b.connected() && b.selected())
-        b.act("send","text" to "bravo-2")
+        // 让协作将第二轮交给非前台电脑。断开的 A 不能收到消息，B 只接收一次。
+        owner.leave()
+        check(!b.selected())
+        val group = TeamControl(this, {
+            owner.all.flatMap { host -> host.sessions.map { host.teamPort(it) } }
+        }, {})
+        owner.teamBusy = { host,row -> group.occupied(host.teamPeer(row)) }
+        val peer = b.teamPeer(b.sessions.single())
+        check(peer.available)
+        group.action(mapOf("op" to "preview","revision" to 0, "goal" to "bravo-2",
+            "phase" to "work","picks" to listOf(mapOf("id" to peer.id)))) { error("preview") }
+        val review = group.frame()["preview"] as Map<*,*>
+        val confirm = mapOf("op" to "confirm","token" to review["token"],"independent" to emptyList<String>())
+        group.action(confirm) { error("confirm") }
+        check(runCatching { group.action(confirm) {} }.isFailure)
+        until("team-background") {
+            group.refresh()
+            !group.active
+        }
+        check(!b.selected() && prefs.unread(b,b.sessions.single()))
+        val round = (group.frame()["phases"] as List<*>).single() as Map<*,*>
+        val result = (round["entries"] as List<*>).single() as Map<*,*>
+        check(result["id"] == peer.id && result["state"] == "done" && result["answer"] == "bravo-reply-2")
+        check(!group.occupied(peer))
+        owner.show(b.anchor,two)
+        stage("team-result")
         until("second-b") {
             b.current?.status == "completed" && b.panel()["loaded"] == true &&
                 b.events().size >= 6 && b.panel()["busy"] == false

@@ -15,7 +15,7 @@ TEST = "com.tanuki.host.net.DesktopHostsDeviceTest#independentHostsRecoverWithou
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("pair", "connect", "two-files", "create", "waiting", "both-active", "return", "answer",
           "finish-a", "resume-b", "catch-up", "drop-a", "lost-a", "second-b", "recreate", "restore-b", "restore-history",
-          "files-roundtrip", "two-tasks", "keep-paused", "catch-up-a", "archived", "restored", "archived-history", "archive-verified",
+          "files-roundtrip", "two-tasks", "team-background", "team-result", "keep-paused", "catch-up-a", "archived", "restored", "archived-history", "archive-verified",
           "key-store-restored")
 
 
@@ -32,7 +32,7 @@ def main(serial, native):
         return result.stdout.replace(b"\r", b"")
 
     require(re.fullmatch("emulator-[0-9]+", serial), "emulator")
-    require(adb("emu", "avd", "name").splitlines()[0] == b"Pixel_7_API_34_arm64", "avd")
+    require(adb("emu", "avd", "name").splitlines()[:1] == [b"Pixel_7_API_34_arm64"], "avd")
     require(adb("shell", "am", "get-current-user").strip() == b"0", "user")
     require(not adb("reverse", "--list").strip(), "reverse-occupied")
     require(b"ActiveInstrumentation" not in adb("shell", "dumpsys", "activity"), "busy")

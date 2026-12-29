@@ -279,10 +279,14 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
     }
 
     // 运行在 IO 线程的独占事务内。返回成功前必须写盘，否则进程重建后会重新读出旧的启停状态。
-    private fun saveStopped(value: Boolean) {
+    private fun saveStopped(value: Boolean) = synchronized(manager.control) {
         val old = stopped
-        if (!prefs.edit().putBoolean("stopped", value).commit()) {
-            prefs.edit().putBoolean("stopped", old).commit()
+        val serial = manager.control.bootGeneration
+        // 用户停机后即便马上手动启动，也不能执行之前排队的开机任务。
+        val edit = prefs.edit().putBoolean("stopped", value)
+        if (value) edit.putLong("bootGeneration", serial + 1)
+        if (!edit.commit()) {
+            prefs.edit().putBoolean("stopped", old).putLong("bootGeneration", serial).commit()
             error("运行状态保存失败，请检查可用空间")
         }
     }
@@ -312,10 +316,14 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             return@exclusive
         }
         if (restart) transition(invalidateWorkspace = true) { saveStopped(true) }
-        val probe = checkedProbe(backend)
-        check(probe.available && probe.elapsedMillis != null) { probe.reason.ifBlank { "环境自检未通过" } }
+        requireStartProbe(backend)
         transition { saveStopped(false) }
         manager.event("${backend.title} 启动检查通过")
+    }
+
+    private suspend fun requireStartProbe(backend: RuntimeBackend) {
+        val probe = checkedProbe(backend)
+        check(probe.available && probe.elapsedMillis != null) { probe.reason.ifBlank { "环境自检未通过" } }
     }
 
     suspend fun pause(backend: RuntimeBackend) = exclusive { commitPause(backend) { true } }
@@ -455,6 +463,49 @@ internal class RuntimeCoordinator(val manager: RuntimeManager) {
             terminalChecks = TerminalChecks(profile,grant,verified)
         }
         Unit
+    }
+
+    /** 和手动启动共用启动探针。无常驻进程的后端在此完成完整工具与桥接复核，供首次打开直接使用。 */
+    suspend fun activateAtBoot(ticket: BootActivation): BootResult = exclusive {
+        val control = manager.control
+        val backend = registry[ticket.target] ?: return@exclusive BootResult(BootStatus.CHANGED)
+        if (accessOf(backend).privileged) return@exclusive BootResult(BootStatus.UNAVAILABLE)
+        val workspace = workspaceGeneration.value
+        fun refusal(): BootStatus? {
+            val state = manager.state.value
+            return when {
+                !control.accepts(ticket) -> BootStatus.INTERRUPTED
+                state.update.protectsData || changes.recoveryPending || manager.components.journalPending() ->
+                    BootStatus.RECOVERING
+                !state.remote.usingPhone || manager.localStopBusy || manager.hasLiveChild ||
+                    manager.fileTransfers.state.value.isNotEmpty() -> BootStatus.BUSY
+                workspace != workspaceGeneration.value || picker().bootCandidate() != backend.id -> BootStatus.CHANGED
+                state.environment != EnvironmentState.READY || !backend.maintenance.baseReady() -> BootStatus.NOT_READY
+                else -> null
+            }
+        }
+        prepareBootActivation(backend.id, ::refusal, preflight = {
+            requireStartProbe(backend)
+            true
+        }, activate = {
+            manager.components.verification.verifyForBoot(backend::checkInstalledBase) { passed, sign ->
+                var accepted = false
+                transition {
+                    synchronized(control) {
+                        if (refusal() == null) {
+                            if (passed) {
+                                manager.publishRequiredTools(emptyList())
+                                check(manager.components.toolsMatch())
+                                saveStopped(false)
+                            }
+                            sign()
+                            accepted = true
+                        }
+                    }
+                }
+                accepted
+            }
+        })
     }
 
     suspend fun inspectAtBoot(allowed: () -> Boolean): BootResult = exclusive {

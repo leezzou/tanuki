@@ -30,6 +30,8 @@ internal class HostView(
     private val tickets = mutableMapOf<HostManager.Target, String>()
     val revision get() = manager.revision
     val taskBoard get() = manager.tasks.state
+    fun teamFrame() = manager.teamFrame(this)
+    suspend fun teamAction(args: Map<*,*>) = manager.teamAction(this,args)
 
     fun attachDsh(tasks: DshTasks) = manager.attachDsh(tasks)
     suspend fun taskAction(activity: android.app.Activity,args: Map<*,*>) {
@@ -99,12 +101,20 @@ internal class HostManager(
     private var active: HostView? = null
     private var choosing = false
     private var center: TaskCenter? = null
-    val desktops = createDesktops?.invoke(scope, ::changed)
+    private val team = TeamControl(scope, ::teamPorts, ::changed)
+    val desktops = createDesktops?.invoke(scope, ::changed)?.also { network ->
+        network.teamBusy = { computer,row -> team.active && team.occupied(computer.teamPeer(row)) }
+    }
     val tasks by lazy {
         TaskCenter(runtime.context, scope, ::taskLanes) { enabled -> desktops?.observe(enabled) }.also { hub ->
             center = hub
             desktops?.onRemoved = hub::forget
-            scope.launch { runtime.extensions.approvals.state.collect { hub.changed() } }
+            scope.launch {
+                runtime.extensions.approvals.state.collect {
+                    hub.changed()
+                    team.refresh()
+                }
+            }
         }
     }
     private var selectedDsh: DshTasks? = null
@@ -126,6 +136,9 @@ internal class HostManager(
         val pool = openPool(host)
         val anchor = UUID.randomUUID().toString()
         val drafts = com.tanuki.ui.MemoryDshDraftStore()
+        init {
+            pool.teamBusy = { thread -> team.active && team.occupied(member(thread).peer) }
+        }
         // 后台输出只在标题、任务状态等侧栏字段变化时刷新，不转发消息正文和草稿。
         private val watch = scope.launch {
             pool.changes.map { headline(pool) }.distinctUntilChanged().collect { changed() }
@@ -173,6 +186,57 @@ internal class HostManager(
     fun changed() {
         revision.value++
         center?.changed()
+        team.refresh()
+    }
+
+    private fun Seat.member(thread: AgentThread): TeamPort {
+        val phone = host.key == HostKey.Phone
+        val approval = phone && runtime.extensions.approvals.state.value[thread.id]?.get("request") != null
+        return pool.teamPort(thread,host.key.id,host.name,anchor,host.connected(),approval)
+    }
+
+    private fun teamPorts(): List<TeamPort> = buildList {
+        for (key in directory.keys) {
+            val seat = directory.require(key)
+            for (thread in seat.pool.threads) {
+                if (thread.live || thread.running || thread.loading || thread.pulse != null) add(seat.member(thread))
+            }
+            selectedDsh?.takeIf { it.view.page.key == key }?.rows(seat.host.name,seat.anchor)
+                ?.filter { it.pulse?.active == true }?.forEach { add(it.teamBlocker()) }
+        }
+        desktops?.all?.forEach { host ->
+            for (row in host.sessions) if (!row.closed && (!row.ended || row.active)) add(host.teamPort(row))
+        }
+    }
+
+    // 仅在用户打开协作页后投影回复和预览，普通聊天帧只带入口状态。
+    private var teamView: HostView? = null
+    fun teamFrame(view: HostView): Frame =
+        if (view === teamView) team.frame() else mapOf("active" to team.active)
+
+    suspend fun teamAction(view: HostView, args: Map<*,*>) {
+        check(view.current() && !view.agents.relayOnly)
+        when (args["op"]) {
+            "openPanel" -> {
+                teamView = view
+                changed()
+            }
+            "closePanel" -> if (view === teamView) {
+                teamView = null
+                changed()
+            }
+            else -> {
+                check(view === teamView)
+                team.action(args) { peer ->
+                    val lane = taskLanes().single {
+                        it.scope.host == peer.host && it.scope.session == peer.session &&
+                            it.scope.agent == peer.agent && it.online && it.canOpen
+                    }
+                    locate(view,lane)
+                    teamView = null
+                }
+            }
+        }
     }
 
     private fun taskLanes(): List<TaskLane> = buildList {
@@ -231,6 +295,7 @@ internal class HostManager(
         val page = directory.select(key, refresh = true)
         val seat = directory.require(key)
         val next = HostView(this, page, seat.pool, seat.drafts, status)
+        teamView = null
         active = next
         applyIntent(next)
         return next
@@ -272,6 +337,9 @@ internal class HostManager(
             add(s.needsAttention())
             add(s.pulse ?: "")
             add(s.activeModel)
+            add(s.workspace)
+            add(s.channelIssue.isNotEmpty())
+            add(s.connection)
         }
     }
 

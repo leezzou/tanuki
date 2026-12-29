@@ -76,6 +76,7 @@ void main() {
     var stopped = false;
     var background = false;
     var boot = bootEnabled;
+    String? bootTarget;
     String? mapped = staleMapping || replacedOnOpen ? '示例' : null;
     var mappingRevision = 0;
     refuse = false;
@@ -212,7 +213,13 @@ void main() {
         }
         if (action == 'stop') stopped = true;
         if (action == 'start') stopped = false;
-        if (action == 'boot') boot = args['enabled'] as bool;
+        if (action == 'boot') {
+          boot = args['enabled'] as bool;
+          if (!boot) bootTarget = null;
+        }
+        if (action == 'bootStart') {
+          bootTarget = args['enabled'] == true ? args['value'] as String : null;
+        }
         if (action == 'background') background = args['enabled'] as bool;
         if (action == 'projects') {
           mappingRevision++;
@@ -324,7 +331,13 @@ void main() {
           'selinux': 'Enforcing',
           'kernel': '6.1',
           'boot': boot,
-          if (boot) 'bootResult': 'tawcroot 检查通过',
+          'bootStart': bootTarget != null,
+          'bootTarget': bootTarget,
+          'canBootStart': ready && !stopped && !unavailable,
+          if (boot)
+            'bootResult': bootTarget == null
+                ? 'tawcroot 检查通过'
+                : 'tawcroot 已启动，按需运行',
           'background': background,
           'mapped': mapped,
           'mappedExists': mapped != null && !staleMapping,
@@ -648,6 +661,80 @@ void main() {
       calls.where((e) => ['start', 'root'].contains(e['action'])),
       isEmpty,
     );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('开机启动单独授权给当前免 Root 方式，关闭检查一并撤销', (t) async {
+    await show(t);
+    await tap(t, '高级与诊断');
+    expect(find.text('开启开机检查后，可启动指定的免 Root 环境'), findsOneWidget);
+    await tap(t, '开机检查环境');
+    expect(calls.where((e) => e['action'] == 'bootStart'), isEmpty);
+    expect(find.textContaining('启动 tawcroot 并检查开发工具'), findsOneWidget);
+    await tap(t, '开机启动环境');
+    final auth = calls.where((e) => e['action'] == 'bootStart').single;
+    expect(auth['value'], 'TAWCROOT');
+    expect(auth['enabled'], isTrue);
+    expect(find.text('上次启动 · tawcroot 已启动，按需运行'), findsOneWidget);
+    await tap(t, '开机检查环境');
+    expect(find.text('开启开机检查后，可启动指定的免 Root 环境'), findsOneWidget);
+    await tap(t, '开机检查环境');
+    expect(find.textContaining('上次启动'), findsNothing);
+    expect(
+      calls.where((r) => ['root', 'start', 'automatic'].contains(r['action'])),
+      isEmpty,
+    );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('已停机时不能新增开机启动授权', (t) async {
+    await show(t, bootEnabled: true);
+    await tap(t, '停止');
+    await tap(t, '高级与诊断');
+    expect(find.text('已手动停止，开机将跳过启动'), findsOneWidget);
+    await tap(t, '开机启动环境');
+    expect(calls.where((e) => e['action'] == 'bootStart'), isEmpty);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('选中的 Root 后端不会触发开机提权或替换为其他方式', (t) async {
+    await show(t, bootEnabled: true, su: true, allow: true);
+    await tap(t, '检测 Root 环境');
+    await tap(t, '继续检测');
+    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, 'chroot');
+    await tap(t, '高级与诊断');
+    expect(find.text('请先选择已就绪的免 Root 方式'), findsOneWidget);
+    await tap(t, '开机启动环境');
+    expect(calls.where((e) => e['action'] == 'bootStart'), isEmpty);
+    expect(calls.where((e) => e['action'] == 'root'), hasLength(1));
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('授权后修改运行方式不自动授权新后端，仍可撤销旧授权', (t) async {
+    await show(t, bootEnabled: true);
+    await tap(t, '高级与诊断');
+    await tap(t, '开机启动环境');
+    await tap(t, 'tawcroot · 已就绪');
+    await tap(t, '自动选择');
+    expect(find.text('启动方式已变化，关闭后可重新选择'), findsOneWidget);
+    await tap(t, '开机启动环境');
+    final requests = calls.where((e) => e['action'] == 'bootStart');
+    expect(requests.map((e) => e['value']), ['TAWCROOT', null]);
+    expect(requests.last['enabled'], isFalse);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('取消开机启动不影响原本的检查开关', (t) async {
+    await show(t, bootEnabled: true);
+    await tap(t, '高级与诊断');
+    await tap(t, '开机启动环境');
+    await tap(t, '开机启动环境');
+    final request = calls.where((e) => e['action'] == 'bootStart').last;
+    expect(request['enabled'], isFalse);
+    expect(request.containsKey('value'), isFalse);
+    expect(find.text('上次检查 · tawcroot 检查通过'), findsOneWidget);
+    expect(calls.where((e) => e['action'] == 'boot'), isEmpty);
     await t.pumpWidget(const SizedBox.shrink());
   });
 
