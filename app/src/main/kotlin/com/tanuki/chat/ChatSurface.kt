@@ -259,6 +259,10 @@ internal fun ChatSurface(
     }
     val terminalOwner by rememberUpdatedState(hostView)
     DisposableEffect(engine) {
+        val lifecycleState = activity.lifecycle.currentStateFlow
+        val grantWindow = ModelGrantWindow(
+            { lifecycleState.value == Lifecycle.State.RESUMED }, { controller.selectionGeneration }
+        )
         val connection = holder.acquire()
         val tools = if (agents.relayOnly) null else ToolsBridge(
             activity, engine.dartExecutor.binaryMessenger, transport, agents::sshTerminalOwner,
@@ -270,6 +274,9 @@ internal fun ChatSurface(
         val login = if (!agents.remote) CliLoginTerminal((activity.application as com.tanuki.TanukiApp).runtime,
             engine.dartExecutor.binaryMessenger) else null
         channel.setMethodCallHandler { call, result ->
+            // 在收到确认时绑定当前窗口，不能等到协程真正开始执行时重新取归属。
+            val grantCurrent = if (call.method == "hubGrantModel")
+                grantWindow.capture(agents.browserWindow()) else null
             if (call.method == "ready") {
                 holder.ready = true
                 result.success(null)
@@ -342,11 +349,12 @@ internal fun ChatSurface(
                         val selected = controller.state.value.selectedId
                         require(call.argument<String>("id") == (agents.current?.id ?: selected.orEmpty()))
                         val response = withChannelRefresh(call.method, agents::refreshChannels) {
-                            checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession()) {
+                            checkNotNull(hub).handle(call, selected.takeIf { connected }, hubCommand, modelSession(),
+                                grantCurrent = grantCurrent, permissionAvailable = {
                                 val active = controller.state.value
                                 connected && agents.current == null && active.selectedId == selected &&
                                     !active.running && !active.sending && !active.stopping && !active.loading
-                            }
+                            })
                         }
                         result.success(response)
                     } else {
@@ -420,6 +428,7 @@ internal fun ChatSurface(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> { engine.lifecycleChannel.appIsResumed(); voice.resume() }
                 Lifecycle.Event.ON_PAUSE -> {
+                    grantWindow.invalidate()
                     hub?.dismissRecovery()
                     voice.pause()
                     engine.lifecycleChannel.appIsInactive()
@@ -457,6 +466,7 @@ internal fun ChatSurface(
         }
         activity.onBackPressedDispatcher.addCallback(activity, back)
         onDispose {
+            grantWindow.invalidate()
             back.release()
             hub?.dismissRecovery()
             activity.lifecycle.removeObserver(observer)

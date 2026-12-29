@@ -506,7 +506,8 @@ internal class WorkspaceHub(
     }
 
     suspend fun handle(call: MethodCall, selected: String?, command: (String) -> Unit,
-                       modelCurrent: (String) -> Boolean, permissionAvailable: () -> Boolean): Any? {
+                       modelCurrent: (String) -> Boolean, permissionAvailable: () -> Boolean,
+                       grantCurrent: (() -> Boolean)? = null): Any? {
         if (call.method == "hubRecovery") return recover(call)
         if (call.method == "hubCustomCli") return agents.customScripts(requireNotNull(call.arguments as? Map<*, *>))
         if (call.method in setOf("hubExtEditReview","hubExtEditApply","hubExtEditDismiss")) {
@@ -676,17 +677,14 @@ internal class WorkspaceHub(
             }
             "hubGrantModel" -> {
                 val pick = CliModelGrant.read(requireNotNull(call.arguments as? Map<*, *>))
-                val lifecycle = activity.lifecycle.currentStateFlow
+                val current = requireNotNull(grantCurrent)
                 require(!agents.remote && runtime.state.value.remote.usingPhone && pick.scope == agents.scopeId &&
-                    lifecycle.value == androidx.lifecycle.Lifecycle.State.RESUMED)
-                // 复用本机页面的归属检查。等待其他窗口完成写入时，切走再切回也须重新确认。
-                val current = agents.browserWindow()
+                    current())
                 mutations.withLock {
                     withContext(agentStorageIo) {
                         profiles.grantModel(pick) {
                             agents.scopeId.takeIf {
-                                isActive && current() && runtime.state.value.remote.usingPhone &&
-                                    lifecycle.value == androidx.lifecycle.Lifecycle.State.RESUMED
+                                isActive && current() && runtime.state.value.remote.usingPhone
                             }
                         }
                     }

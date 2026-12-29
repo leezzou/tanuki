@@ -52,6 +52,21 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 /** 在选择器打开后更换密钥、删除模型或收紧范围时，不得借旧选择启动新的付费连接。 */
 internal data class AgentModelChoice(val id: String, val revision: String, val model: String)
 
+/** 仅当发起确认的前台窗口、主机和会话始终没变，才可以提交。无需已连接的 DSH。 */
+internal class ModelGrantWindow(
+    private val foreground: () -> Boolean, private val selection: () -> Int
+) {
+    @Volatile private var epoch = Any()
+    fun invalidate() { epoch = Any() }
+
+    fun capture(owner: () -> Boolean): () -> Boolean {
+        val screen = epoch
+        val session = selection()
+        if (!foreground() || !owner()) return { false }
+        return { epoch === screen && foreground() && selection() == session && owner() }
+    }
+}
+
 /** 账号页只提交本人确认的助手、模型和版本，不接收地址、密钥或可见范围表。 */
 internal class CliModelGrant private constructor(
     val scope: String, val program: AgentProgram, val id: String, val revision: String,

@@ -6,12 +6,13 @@
 
 ### 账号和模型
 
-- 定向构建 assembleModernDebug、assembleModernDebugAndroidTest 和 testModernDebugUnitTest，用时 4 分 34 秒。ModelGrantTest、AccountProfilesTest、AccountRoutingTest、ChannelPassesTest、CliModelSwitchTest、DeepSeekAccountTest 共 108 项通过，无跳过。Flutter 定向 model_grant、account_consent、channel_scope、model_actions 共 149 项通过。包括无环境配置、隐藏渠道只开放一个模型、已可见范围保留、过期页面、其他助手和模型不变、撤销与切换。
+- 首版定向构建 assembleModernDebug、assembleModernDebugAndroidTest 和 testModernDebugUnitTest，用时 4 分 34 秒。ModelGrantTest、AccountProfilesTest、AccountRoutingTest、ChannelPassesTest、CliModelSwitchTest、DeepSeekAccountTest 共 108 项通过，无跳过。Flutter 定向 model_grant、account_consent、channel_scope、model_actions 共 149 项通过。包括无环境配置、隐藏渠道只开放一个模型、已可见范围保留、过期页面、其他助手和模型不变、撤销与切换。
 - Android 14 ARM64 的 Pixel_7_API_34_arm64（emulator-5582）在同签名 0.1.62 上覆盖安装。原 Codex 和合成渠道仍在。打开「登录 / API Key → 按渠道 → 分配给助手」。用原有两个模型、两个助手的合成密钥渠道为 OpenCode 明确选定一个模型。确认后可见助手变为三位，Codex、Claude Code 的默认值不变。进入「按 Agent」，OpenCode 仅列出已选的一个模型。尚未分配的 Gemini CLI 能通过空状态直接进入「账号登录」。没有接触个人订阅。
+- 审查修订使已排队的确认在离开前台、切换会话或销毁页面后失效。再次构建调试、仪器 APK 并定向执行 ModelGrantTest，3 分 44 秒，11 项全部通过，包含先离开后返回的两项新回归。调试包 SHA-256 为 f7d32f0429c77c84bd564ac0b80cb5f6096bb4ec0e320bf9d959421fa9f12b1c。重新运行 switchThenRevoke，用时 7.204 秒。两次真实推理后停用，未增加第三次请求。
 
 ### Codex 真实工具任务
 
-仪器目标为 com.tanuki.modern.rewrite.workspacecheck，调试 APK SHA-256 为 5cc46c88f273e24fce3684520aa1a5a92227a799689d7de0609770534708e4d8。在豆芽 Linux 环境未安装 DSH 时，运行 CodexWorkDeviceTest。独立的官方 Codex、手机模型网关、工具、会话和审批路径使用测试目录与受控渠道。核对已授权测试服务列出的 Flash 和 Pro 模型，再临时建立端口映射。每条测试结束撤回映射。三项合计十次真实推理，未登录 ChatGPT。
+以下三项在首版候选执行。仪器目标为 com.tanuki.modern.rewrite.workspacecheck，调试 APK SHA-256 为 5cc46c88f273e24fce3684520aa1a5a92227a799689d7de0609770534708e4d8。在豆芽 Linux 环境未安装 DSH 时，运行 CodexWorkDeviceTest。独立的官方 Codex、手机模型网关、工具、会话和审批路径使用测试目录与受控渠道。核对已授权测试服务列出的 Flash 和 Pro 模型，再临时建立端口映射。每条测试结束撤回映射。三项合计十次真实推理，未登录 ChatGPT。
 
 | 方法 | 推理次数 | 经过的步骤 | 仪器耗时 |
 |---|---:|---|---:|
@@ -23,7 +24,7 @@
 
 ### 预发布包
 
-assembleModernRelease 用时 3 分 51 秒。开发签名 com.tanuki.modern.workspacecheck，版本码 68，Android ARM64，minSdk 26、targetSdk 28。54,106,571 字节，SHA-256 为 7af2e5ea432401db2864996c28f4fb84bc87cdd8e0ff50bdc4b2f6cff956a055。签名、包身份、Magpie 与原生资源检查通过。adb install -r 升级核对首次安装时间、应用身份及升级前后 APK 摘要，首次启动成功，TotalTime 1823 ms。未做物理手机、Root 设备或整套桌面回归。本版界面参考实测另见[对照记录](PRODUCT-REFERENCES.md)，不能计入豆芽端到端验收。
+修订后 assembleModernRelease 用时 3 分 12 秒。开发签名 com.tanuki.modern.workspacecheck，版本码 68，Android ARM64，minSdk 26、targetSdk 28。54,107,175 字节，SHA-256 为 87a96fc1a749b8dd6384b86adb80ca41c9c199e0637487e6d43d49b8c931cc33。签名、包身份、Magpie 与原生资源检查通过。adb install -r 升级核对首次安装时间、应用身份及升级前后 APK 摘要，从 0.1.62 升到首个候选后冷启动 TotalTime 1823 ms。再用同版本修订包覆盖，冷启动 2331 ms。模拟器中三份原分配仍在。选择第四位助手 Gemini CLI 的另一款合成模型，确认前回桌面再返回，点确认后仅该助手获得新默认值。没有人为在设备上阻塞存储，排队失效由 JVM 用例覆盖。未做物理手机、Root 设备或整套桌面回归。本版界面参考实测另见[对照记录](PRODUCT-REFERENCES.md)，不能计入豆芽端到端验收。
 
 ## 2026-12-29 · 豆芽 0.1.62 · 电脑终端与模型调用修复
 

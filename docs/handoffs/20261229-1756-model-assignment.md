@@ -21,6 +21,8 @@ PR #153 后基线为 765c29a9eb69527179b07a85026ace7e8bbae888。AccountProfiles�
 
 实际步骤见[测试报告](../TEST-REPORT.md)。调试、仪器、预发布包构建成功。108 项 JVM、149 项 Flutter 通过。无 DSH 模拟器中，官方 Codex 对真实服务完成受控文件修改、网页回传、换模及停用。0.1.62 保留数据升级后操作双模型测试渠道，第三位助手只看到明确选定的一款。
 
+审查首版候选时发现排队确认可能跨越前后台或 DSH 选择变化。修订在收件时捕获前台窗口与会话代次，暂停或销毁即失效。补跑 ModelGrantTest 11 项和官方 Codex 真实切换及撤权测试。首个草稿未公开，重新打包后按新提交逐项校验。
+
 ## 未完成与暂停项
 
 个人账号 403、真实账单、其他助手的完整组合、跨公网、真机和 Root 未验证。
@@ -35,4 +37,4 @@ PR #153 后基线为 765c29a9eb69527179b07a85026ace7e8bbae888。AccountProfiles�
 
 ## 产物与校验
 
-0.1.63，开发签名 com.tanuki.modern.workspacecheck，版本码 68，ARM64，54,106,571 字节，SHA-256 为 7af2e5ea432401db2864996c28f4fb84bc87cdd8e0ff50bdc4b2f6cff956a055。交付目录 artifacts/releases/0.1.63/，以[公开附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.63)和摘要核对为准。
+0.1.63，开发签名 com.tanuki.modern.workspacecheck，版本码 68，ARM64，54,107,175 字节，SHA-256 为 87a96fc1a749b8dd6384b86adb80ca41c9c199e0637487e6d43d49b8c931cc33。交付目录 artifacts/releases/0.1.63/，以[公开附件](https://github.com/leezzou/tanuki/releases/tag/v0.1.63)和摘要核对为准。

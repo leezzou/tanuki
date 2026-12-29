@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261229-1756-model-assignment.md",
-  "recordSha256": "43cd3923bb3c3df871c8d1c85676498e8c8f0517d75e713132d30352e67b13fc",
-  "sourceFingerprint": "113996d9f037cd568c4d9c3ad5a99727fb45ad7d10f26962cff1088cb1b102e7",
-  "evidenceFingerprint": "1fef3335a2dae3e45650218989f3b54e7b73c1b226f41ae8cdf980060d06c385",
+  "recordSha256": "6d6020d9107fb2ce0e6247db540a807b0da6b7011b1e9f1fff3faff5120e000a",
+  "sourceFingerprint": "9a10da4c21e1cb9393ebdd101b0de0a6ff9b1316aa9fbf007c7027acd3206700",
+  "evidenceFingerprint": "80b8f1f7b8858e60da2fdbfea2892f180e847038c65f97ea678a9fc17131cd6c",
   "fileCount": 1668
 }

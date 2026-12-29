@@ -193,6 +193,42 @@ class ModelGrantTest {
         rejected(fields) { if (++checks == 1) scope else null }
     }
 
+    @Test fun 确认等待时退到后台又恢复或切回原会话都不能继续写入() {
+        var foreground = true
+        var selection = 1
+        val view = ModelGrantWindow({ foreground }, { selection })
+        val fields = request(key())
+        val previous = view.capture { true }
+        foreground = false
+        view.invalidate()
+        val background = view.capture { true }
+        foreground = true
+        rejected(fields) { scope.takeIf { previous() } }
+        rejected(fields) { scope.takeIf { background() } }
+        val different = view.capture { true }
+        selection += 2
+        rejected(fields) { scope.takeIf { different() } }
+        val next = view.capture { true }
+        grant(fields) { scope.takeIf { next() } }
+        assertEquals("second", store.binding(codex)?.model)
+    }
+
+    @Test fun 排队时窗口销毁或保存前切换助手必须重新确认() {
+        val view = ModelGrantWindow({ true }, { 0 })
+        val fields = request(key())
+        val closed = view.capture { true }
+        view.invalidate()
+        rejected(fields) { scope.takeIf { closed() } }
+        var allowed = true
+        val changed = view.capture { allowed }
+        var reads = 0
+        rejected(fields) {
+            if (++reads == 2) allowed = false
+            scope.takeIf { changed() }
+        }
+        assertEquals(2, reads)
+    }
+
     @Test fun 旧页面不能覆盖期间新增或改动的默认值也不能使用失效凭据() {
         val target = key()
         val stale = request(target)
