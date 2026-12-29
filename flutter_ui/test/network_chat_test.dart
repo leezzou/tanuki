@@ -267,6 +267,54 @@ void main() {
     expect(find.text('仅允许这次'), findsNothing);
     expect(sent('read'), hasLength(1));
   });
+  testWidgets('找回电脑只传原连接的票据，过时按钮不能打开另一台电脑', (t) async {
+    final page = _panel(phase: 'offline')..['connectMs'] = 41;
+    await show(t, page);
+    expect(find.textContaining('上次核验'), findsNothing);
+    final action = find.widgetWithText(OutlinedButton, '电脑换了网络？');
+    final oldTap = t.widget<OutlinedButton>(action).onPressed!;
+    await t.tap(action);
+    await t.pump();
+    expect(sent('recover').single, containsPair('ticket', 'first'));
+    expect(sent('recover').single, containsPair('id', 'oak'));
+    expect(sent('recover').single, isNot(contains('address')));
+    expect(sent('resume'), isEmpty);
+    expect(sent('send'), isEmpty);
+    expect(calls.any((e) => e.$1 == 'hosts'), isFalse);
+    chat.apply({'desktop': _panel(id: 'pine', phase: 'paused', ticket: 'new')});
+    await t.pump();
+    oldTap();
+    await t.pump();
+    expect(sent('recover'), hasLength(1));
+    await t.tap(action);
+    expect(sent('recover').last['id'], 'pine');
+    expect(sent('recover').last['ticket'], 'new');
+  });
+
+  testWidgets('显示已核验电脑的时延，正在重连及异常值不显示上次读数', (t) async {
+    await show(t, _panel(session: '')..['connectMs'] = 37);
+    expect(find.textContaining('上次核验 37 ms'), findsOneWidget);
+    for (final phase in ['connecting', 'offline', 'blocked']) {
+      chat.apply({
+        'desktop': _panel(session: '', phase: phase)..['connectMs'] = 37,
+      });
+      await t.pump();
+      expect(find.textContaining('上次核验'), findsNothing);
+      expect(
+        find.text('电脑换了网络？'),
+        phase == 'connecting' ? findsNothing : findsOneWidget,
+      );
+    }
+    for (final invalid in [null, -1, 'unknown']) {
+      chat.apply({'desktop': _panel(session: '')..['connectMs'] = invalid});
+      await t.pump();
+      expect(find.textContaining('上次核验'), findsNothing);
+    }
+    chat.apply({'desktop': _panel(session: '')..['connectMs'] = 0});
+    await t.pump();
+    expect(find.textContaining('上次核验 <1 ms'), findsOneWidget);
+  });
+
   testWidgets('窄屏和大号文字能显式重连，离线没有投递按钮', (t) async {
     await show(t, _panel(phase: 'offline'), size: const Size(320, 538));
     t.platformDispatcher.textScaleFactorTestValue = 1.6;
@@ -465,17 +513,23 @@ void main() {
   };
 
   testWidgets('原配对仅对话，按本机编号临时授权，重连后可申请，停用后收回入口', (t) async {
-    await show(t, permissionFrame(), size: const Size(320, 536));
+    await show(
+      t,
+      permissionFrame()..['connectMs'] = 18,
+      size: const Size(320, 536),
+    );
     await tap(t, find.byTooltip('对话操作'));
     expect(find.text('电脑终端'), findsNothing);
     await tap(t, find.text('连接与权限'));
     expect(find.text('0ab983de'), findsOneWidget);
+    expect(find.textContaining('上次核验 18 ms'), findsOneWidget);
     expect(find.text('打开电脑终端'), findsNothing);
     await tap(t, find.text('刷新电脑能力'));
     expect(sent('refresh').single['ticket'], 'first');
     expect(sent('refresh').single['id'], 'oak');
     await next(t, _panel(phase: 'connecting', ticket: 'connecting'));
     expect(find.text('正在刷新电脑能力…'), findsOneWidget);
+    expect(find.textContaining('上次核验'), findsNothing);
     expect(find.text('0ab983de'), findsNothing);
     final approved = permissionFrame(
       ticket: 'verified',

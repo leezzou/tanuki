@@ -143,7 +143,7 @@ internal fun HostCredential.index(result: JSONObject): SessionIndex {
 
 internal fun desktopProblem(code: String): String = when (code) {
     "stale" -> "连接或会话已变化。刷新后仍无法连接时，请用原项目、助手和权限重启电脑端"
-    "offline" -> "联系不到电脑，请确认电脑端正在运行，且网络可达"
+    "offline" -> "请确认电脑端已打开，网络已连接"
     "forbidden" -> "邀请已失效或这台手机未获授权，请在电脑端重新配对"
     "identity" -> "电脑身份与配对记录不符，已停止连接"
     "storage" -> "无法保存配对记录，请检查手机存储后重试"

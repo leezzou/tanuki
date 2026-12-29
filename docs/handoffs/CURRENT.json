@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-2004-model-specs.md",
-  "recordSha256": "d7e686500981444977963493efe0d23d417f1d91a4d994624461f1f0c11eec9b",
-  "sourceFingerprint": "c2dd35943af169275bf93c0a01cb10e568819d6a99c3c47d1ff8c10a3ecb694d",
-  "evidenceFingerprint": "8afc13cfd54eb9bafe2ec1e1e9f33edf1b829af5c1557e08f9756863f313e58e",
-  "fileCount": 1717
+  "record": "docs/handoffs/20261229-2043-nearby-host.md",
+  "recordSha256": "a69d0ee5733b34c8fd60ee337f9bdf135bf7c944cd3aa5cecf749f1293cf3b92",
+  "sourceFingerprint": "e227e0df7a5923eaa63544299edadfd26d625e0a2fc583e72c098628b859a0fb",
+  "evidenceFingerprint": "6aed43d2c21a60128ca4c0fffd2ed5e5271ce2d7d5ee00ccfb58b47039f5382f",
+  "fileCount": 1725
 }

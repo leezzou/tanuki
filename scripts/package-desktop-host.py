@@ -118,7 +118,7 @@ def official_sums(cache, lock, offline):
 KIT = {"LICENSE", "THIRD_PARTY_NOTICES", "README.md", "start.cmd", "start.command", "scripts/douya-ssh.mjs"}
 KIT.update("host-service/" + name for name in """
 host.cjs protocol.cjs identity.cjs access.cjs adapters.cjs service.cjs sessions.cjs session-store.cjs
-files.cjs FILES.md SESSIONS.md maintenance.cjs maintenance-ui.cjs MAINTENANCE.md startup-profile.cjs
+files.cjs FILES.md SESSIONS.md maintenance.cjs maintenance-ui.cjs MAINTENANCE.md startup-profile.cjs lan-presence.cjs
 native-assistants.cjs opencode-assistant.cjs gemini-assistant.cjs key-store.cjs key-menu.cjs
 qwen-approval.json NATIVE-ASSISTANTS.md terminal.cjs terminal-runtime.cjs terminal-ui.cjs
 terminal-install.cjs TERMINAL.md

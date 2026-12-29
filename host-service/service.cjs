@@ -12,6 +12,7 @@ const {standardUser,storageRoot,privateDir,identity,workspace} = require('./iden
 const {createAccess} = require('./access.cjs');
 const {createMaintenance,managedStatus} = require('./maintenance.cjs');
 const {createTerminal} = require('./terminal.cjs');
+const {createPresence} = require('./lan-presence.cjs');
 
 const allowed = ['chat','files.read','files.write','install','terminal'];
 const forAgent = p => p !== 'install' && p !== 'terminal';
@@ -161,7 +162,7 @@ async function startHost({
     return sessions.resetAgent(id);
   });
   const inflight = new Map();
-  let access,files,maintenance,terminal,terminalStopping,server,ending=false;
+  let access,files,maintenance,terminal,terminalStopping,server,presence,ending=false;
   const interactive = foreground && !headless;
   const terminalEnabled = () => interactive && !ending && terminal?.available===true;
   function makeTerminal(enabled) {
@@ -197,6 +198,7 @@ async function startHost({
     check(!ending,'unavailable');
     const removed = access.revoke(id);
     if (removed) {
+      presence?.recheck();
       for (const [abort,owner] of inflight) if (owner === id) abort.abort();
       await Promise.all([sessions.revoke(id),files?.revoke(id),maintenance?.revoke(id),terminal?.revoke(id)]);
       change('revoked');
@@ -274,6 +276,7 @@ async function startHost({
   let closing;
   async function finish() {
     ending = true;
+    const withdrawn = presence?.stop();
     unwatch();
     const stopped = server?.listening ? new Promise(resolve => server.close(resolve)) : undefined;
     server?.closeAllConnections();
@@ -281,7 +284,7 @@ async function startHost({
     const maintenanceStopped = maintenance?.close();
     const terminalStopped = terminal?.close();
     await Promise.allSettled([...tasks]);
-    try { await Promise.all([sessions.close(),files?.close(),maintenanceStopped,terminalStopped,stopped]); }
+    try { await Promise.all([sessions.close(),files?.close(),maintenanceStopped,terminalStopped,stopped,withdrawn]); }
     finally { access?.close(); }
   }
   function close() { return closing ??= finish(); }
@@ -311,7 +314,12 @@ async function startHost({
     server.listen({host:address,port,exclusive:true});
     await once(server,'listening');
     port = server.address().port;
-    return {hostId, address, port, fingerprint, grant, initial, close, revoke, maintenance,
+    // 前台菜单专用，不向 RPC 注册，也不改变 HTTPS 监听或配对范围。
+    if (interactive) presence=createPresence({address,port,paired:()=>{
+      const live=server.address();
+      return !ending && server.listening && live?.address===address && live.port===port && access.hasCurrentPairing();
+    }});
+    return {hostId, address, port, fingerprint, grant, initial, close, revoke, maintenance, presence,
       get terminal(){return terminal;},enableTerminal,disableTerminal,
       allowTerminal:id=>{
         check(terminalEnabled() && !terminalStopping && server.listening,'unavailable');

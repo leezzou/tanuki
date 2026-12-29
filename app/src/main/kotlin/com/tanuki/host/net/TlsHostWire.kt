@@ -26,7 +26,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
-internal class TlsHostWire : HostWire {
+internal class TlsHostWire : HostWire, NearbyWire {
+    override suspend fun verifyNearby(device: HostCredential, permit: NearbyPermit): JSONObject {
+        hostCheck(device.endpoint == permit.address.text && device.fingerprint == permit.previous.fingerprint, "stale")
+        permit.verify()
+        return hostExchange(device, HostCall("host.info"), permit)
+    }
+
     override suspend fun pair(invite: HostInvitation, phoneName: String) = invite.pair(phoneName)
 
     override suspend fun request(device: HostCredential, call: HostCall) = hostExchange(device, call)
@@ -43,7 +49,9 @@ internal fun HostCall.readTimeoutMs(): Int = when (method) {
 }
 
 /** 每次只在已配对的地址做一次交换。取消直接关闭原始 TCP，解除握手、读写或长轮询阻塞。 */
-private suspend fun hostExchange(target: HostEndpoint, call: HostCall): JSONObject {
+private suspend fun hostExchange(
+    target: HostEndpoint, call: HostCall, nearby: NearbyPermit? = null,
+): JSONObject {
     val readMs = call.readTimeoutMs()
     val raw = AtomicReference<Socket?>()
     val stopped = AtomicBoolean()
@@ -60,6 +68,8 @@ private suspend fun hostExchange(target: HostEndpoint, call: HostCall): JSONObje
                 try {
                     raw.set(socket)
                     hostCheck(!stopped.get(), "offline")
+                    // 只绑定本次经用户确认的核验套接字，不改变进程或其他连接的默认网络。
+                    nearby?.bind(socket)
                     socket.connect(address, 7500)
                     socket.soTimeout = 10_000
                     val context = SSLContext.getInstance("TLS")
@@ -72,6 +82,7 @@ private suspend fun hostExchange(target: HostEndpoint, call: HostCall): JSONObje
                         tls.startHandshake()
                         hostCheck(tls.session.protocol in protocols, "identity")
                         tls.soTimeout = readMs
+                        nearby?.verify()
                         writeRequest(target, body, tls)
                         val response = HostResponse(DataInputStream(BufferedInputStream(tls.inputStream)))
                         response.read(target, request.call)

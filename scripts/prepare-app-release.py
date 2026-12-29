@@ -102,7 +102,7 @@ HOST_KIT = {
         "host.cjs", "protocol.cjs", "identity.cjs", "access.cjs", "adapters.cjs", "service.cjs",
         "sessions.cjs", "session-store.cjs", "files.cjs", "FILES.md", "SESSIONS.md",
         "maintenance.cjs", "maintenance-ui.cjs", "MAINTENANCE.md",
-        "startup-profile.cjs",
+        "startup-profile.cjs", "lan-presence.cjs",
         "native-assistants.cjs", "opencode-assistant.cjs", "gemini-assistant.cjs", "key-store.cjs", "key-menu.cjs", "qwen-approval.json", "NATIVE-ASSISTANTS.md",
         "terminal.cjs", "terminal-runtime.cjs", "terminal-ui.cjs", "terminal-install.cjs", "TERMINAL.md",
     )},

@@ -68,14 +68,14 @@ try {
     }
     $files = @('adapters.cjs', 'sessions.cjs', 'session-store.cjs', 'identity.cjs', 'protocol.cjs',
         'native-assistants.cjs', 'opencode-assistant.cjs', 'gemini-assistant.cjs', 'key-store.cjs', 'key-menu.cjs', 'qwen-approval.json',
-        'access.cjs', 'service.cjs', 'ci\platform.cjs', 'files.cjs', 'maintenance.cjs',
+        'access.cjs', 'service.cjs', 'lan-presence.cjs', 'ci\platform.cjs', 'files.cjs', 'maintenance.cjs',
         'terminal.cjs', 'terminal-runtime.cjs', 'host.cjs', 'startup-profile.cjs', 'terminal-ui.cjs', 'terminal-install.cjs', 'maintenance-ui.cjs')
     if ($pty) {
         $files += @('ci\pty.cjs',
             'test\terminal.test.cjs', 'test\terminal-wire.test.cjs', 'test\terminal-install.test.cjs')
     } else {
         $files += @('test\adapters.test.cjs', 'test\discovery.test.cjs', 'test\synthetic.cjs',
-            'test\sessions.test.cjs', 'test\service.test.cjs')
+            'test\sessions.test.cjs', 'test\service.test.cjs', 'test\lan-presence.test.cjs')
     }
     foreach ($file in $files) {
         $src = Get-Item -LiteralPath (Join-Path $source $file)

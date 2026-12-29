@@ -3,6 +3,9 @@ package com.tanuki.chat
 import android.Manifest
 import com.tanuki.host.net.DesktopFiles
 import com.tanuki.host.net.DesktopFileSelection
+import com.tanuki.host.net.DesktopNetwork
+import com.tanuki.host.net.PairedDesktop
+import com.tanuki.relay.DesktopRecoverySheet
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.ComponentActivity
@@ -86,6 +89,12 @@ internal fun ChatSurface(
     val desktop = remember(hostView, directoryRevision) { hostView?.desktop?.panel().orEmpty() }
     var project by remember(hostView) { mutableStateOf<DesktopFileSelection?>(null) }
     project?.let { selection -> DesktopFiles(selection) { project = null } }
+    var recovery by remember(hostView) { mutableStateOf<Pair<DesktopNetwork, PairedDesktop>?>(null) }
+    recovery?.let { (network, previous) ->
+        if (hostView?.desktop?.anchor == previous.anchor && network.current === hostView.desktop) {
+            DesktopRecoverySheet(network, previous, { recovery = null })
+        } else LaunchedEffect(previous) { recovery = null }
+    }
     val opening = hostView?.composer?.takeIf { desktop.isEmpty() && devices.any { it["current"] == true && it["busy"] == false } }.orEmpty()
     val thread = remember(version) { agents.current }
     val id = thread?.id ?: s.selectedId.orEmpty()
@@ -302,8 +311,13 @@ internal fun ChatSurface(
                         val view = checkNotNull(hostView)
                         val args = call.arguments as Map<*, *>
                         if (args["op"] == "files") {
-                            check(project == null)
+                            check(project == null && recovery == null)
                             project = checkNotNull(view.desktop).openFiles(args)
+                        } else if (args["op"] == "recover") {
+                            check(project == null && recovery == null)
+                            val network = checkNotNull((activity.application as com.tanuki.TanukiApp).runtime.hosts.desktops)
+                            check(network.current === view.desktop)
+                            recovery = network to network.recoveryTarget(args)
                         } else view.desktopAction(args)
                         result.success(null)
                     } else if (call.method == "hostPick" || call.method == "hostDisconnect") {

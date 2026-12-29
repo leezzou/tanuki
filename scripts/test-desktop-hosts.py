@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("pair", "connect", "two-files", "terminal-epoch", "create", "waiting", "both-active", "return", "answer",
           "finish-a", "resume-b", "catch-up", "drop-a", "lost-a", "second-b", "recreate", "restore-b", "restore-history",
           "files-roundtrip", "two-tasks", "team-read-interrupted", "team-background", "team-result", "keep-paused", "catch-up-a", "archived", "restored", "archived-history", "archive-verified",
-          "key-store-restored", "reject-wrong-address", "restart-address")
+          "key-store-restored", "reject-wrong-address", "restart-address", "timing-verified", "timing-restored")
 
 
 def require(value, message):

@@ -108,10 +108,16 @@ function createAccess({root, hostId, fingerprint, grant, now = Date.now,
     temporary.delete(id);
     return db.prepare('UPDATE device SET revoked=?,digest=id WHERE id=? AND revoked IS NULL').run(now(),id).changes === 1;
   }
+  // 附近找回只需要判断当前工作区是否还有可用授权，不读取设备名、设备标识或口令。
+  function hasCurrentPairing() {
+    ensureScope();
+    return db.prepare('SELECT 1 FROM device WHERE revoked IS NULL AND scope IN (?,?,?,?) LIMIT 1')
+      .get(...scopes.keys())!==undefined;
+  }
   function list() {
     return db.prepare('SELECT id,name,created FROM device WHERE revoked IS NULL ORDER BY created,id').all();
   }
-  return {issue,pair,authorize,canMaintain,canTerminal,allowTerminal,cancelTerminalInvite,revoke,list,
+  return {issue,pair,authorize,canMaintain,canTerminal,allowTerminal,cancelTerminalInvite,revoke,list,hasCurrentPairing,
     close(){ invitation = null; temporary.clear(); db.close(); }};
 }
 module.exports = {createAccess};

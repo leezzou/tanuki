@@ -55,11 +55,16 @@ class _DrawerHost {
     if (busy)
       '处理中'
     else if (!online)
-      '离线'
+      kind == 'desktop' &&
+              const ['paused', 'blocked', 'connecting'].contains(data['phase'])
+          ? _networkLabel(data['phase'] as String)
+          : '离线'
     else ...[
       if (attention > 0) '$attention 待确认',
       if (running > 0) '$running 运行中',
       if (running + attention == 0) '在线',
+      if (kind == 'desktop' && running + attention == 0)
+        ?_desktopVerification(data),
       if ((data['unread'] as int? ?? 0) > 0) '${data['unread']} 未读',
     ],
   ].join(' · ');

@@ -33,6 +33,13 @@ String _networkLabel(String? value) => switch (value) {
   _ => value ?? '',
 };
 
+// 仅展示当前连接的身份核验耗时，不是持续探测的网速。
+String? _desktopVerification(Wire frame) {
+  final ms = frame['connectMs'];
+  if (frame['phase'] != 'online' || ms is! int || ms < 0) return null;
+  return '上次核验 ${ms == 0 ? '<1' : ms} ms';
+}
+
 Wire _networkMap(dynamic value) => value is Map ? Wire.from(value) : const {};
 bool _downloads(Wire desk) =>
     desk['permissions'] is List &&
@@ -177,6 +184,13 @@ Future<void> _desktopConnection(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
+                if (_desktopVerification(now) case final String elapsed)
+                  Text(
+                    elapsed,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
                 const SizedBox(height: 18),
                 Text('本机编号', style: theme.textTheme.labelLarge),
                 Text(
@@ -664,7 +678,11 @@ class _NetworkChatState extends State<_NetworkChat>
     final model = desk['model'] as String? ?? '';
     final heading = id.isEmpty ? host : agent;
     final subtitle = id.isEmpty
-        ? '${_networkLabel(desk['platform'] as String?)} · ${_networkLabel(desk['phase'] as String?)}'
+        ? [
+            _networkLabel(desk['platform'] as String?),
+            _networkLabel(desk['phase'] as String?),
+            ?_desktopVerification(desk),
+          ].join(' · ')
         : '$host · ${model.isEmpty ? '电脑默认模型' : model}';
     final viewport = MediaQuery.sizeOf(context);
     final tiny = viewport.height < 246 || viewport.width < 274;
@@ -848,6 +866,7 @@ class _NetworkChatState extends State<_NetworkChat>
   }
 
   Widget _unavailable(ThemeData theme) {
+    final shown = desk;
     final detail = desk['problem'] as String? ?? '';
     final connecting = desk['phase'] == 'connecting';
     return ListView(
@@ -867,7 +886,13 @@ class _NetworkChatState extends State<_NetworkChat>
         if (detail.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Text(detail, textAlign: TextAlign.center),
+            child: Text(
+              detail,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
           ),
         if (!connecting)
           Center(
@@ -879,11 +904,30 @@ class _NetworkChatState extends State<_NetworkChat>
                   onPressed: () => chat.action('hosts'),
                   child: const Text('管理电脑'),
                 ),
-                FilledButton.tonal(
+                FilledButton(
                   onPressed: _pending ? null : () => _invoke('resume'),
                   child: const Text('重新连接'),
                 ),
               ],
+            ),
+          ),
+        if (!connecting)
+          Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: Center(
+              child: OutlinedButton.icon(
+                onPressed: _pending
+                    ? null
+                    : () {
+                        if (!mounted ||
+                            desk['ticket'] != shown['ticket'] ||
+                            desk['id'] != shown['id'])
+                          return;
+                        _invoke('recover');
+                      },
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                label: const Text('电脑换了网络？'),
+              ),
             ),
           ),
       ],
