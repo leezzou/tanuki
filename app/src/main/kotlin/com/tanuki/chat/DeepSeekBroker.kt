@@ -220,7 +220,10 @@ internal class DeepSeekBroker(
                     credential(pick.id)
                 }
                 usedToken = token
-                api.stream(token, checked, started, output)
+                val probe = PlanSelection(pick.id, pick.revision, pick.model, "PROBE")
+                profiles.streamMeasuredHosted(probe, "messages", started, output) { ready, body ->
+                    api.stream(token, checked, ready, body)
+                }
             }
         } catch (error: PlanApiFailure) {
             if (error.status == 401) usedToken?.let { invalidate(pick.id, it, pick.revision) }
@@ -242,7 +245,9 @@ internal class DeepSeekBroker(
                     credential(choice.id)
                 }
                 usedToken = token
-                api.stream(token,checked,started,output)
+                profiles.streamMeasuredHosted(choice, "messages", started, output) { ready, body ->
+                    api.stream(token, checked, ready, body)
+                }
             }
         } catch (e: PlanApiFailure) {
             // 先退出本次在途登记。失效操作仍须取消同一旧授权的其他请求，但不能把当前 401 覆盖为取消。

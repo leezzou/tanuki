@@ -19,7 +19,8 @@ internal object ChannelAccess {
     fun catalog(row: JSONObject): List<String> = row.optJSONArray("models")?.strings()
         ?: listOfNotNull(row.optString("model").takeIf(::valid))
     // 旧版“全部助手”和缺省可见范围均只覆盖原程序。新程序必须由用户单独授权。
-    fun supportsAgy(row: JSONObject) = row.has("models") &&
+    fun supportsAgy(row: JSONObject) = managedGateway(row)
+    fun managedGateway(row: JSONObject) = row.has("models") &&
         if (row.optBoolean("account")) row.isHosted() else row.optBoolean("noAuth") || row.has("apiKey")
     fun visible(row: JSONObject): List<String> {
         val declared = row.optJSONArray("visible")?.strings() ?: defaults

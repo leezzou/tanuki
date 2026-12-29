@@ -20,9 +20,14 @@ internal class BrowserLoopbackHome(private val runtime: RuntimeManager) {
     private var sign: Pair<Long,Long>? = null
     private fun identity(file: File) = Os.lstat(file.absolutePath).let { it.st_dev to it.st_ino }
 
-    suspend fun create(route: ChannelBinding) = runtime.mutation.withLock {
+    suspend fun create(route: ChannelBinding, syntheticAccount: Boolean = false) = runtime.mutation.withLock {
         runtime.backends.changes.commit {
-            check(owned == null && !route.account && !route.hosted && !route.direct)
+            check(owned == null && !route.direct && !route.plan)
+            check(route.account == syntheticAccount && route.hosted == syntheticAccount)
+            if (syntheticAccount) {
+                check(route.agent == AgentProgram.CODEX || route.agent == AgentProgram.CLAUDE)
+                check(validDeepSeekId(route.id) && route.model == "deepseek-flash")
+            }
             val parent = File(runtime.paths.home,".local/share/douya-cli/profiles")
             check(parent.canonicalFile == parent && (parent.isDirectory || parent.mkdir()))
             val config = route.config()

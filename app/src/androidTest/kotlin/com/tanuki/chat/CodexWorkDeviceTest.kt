@@ -94,18 +94,21 @@ class CodexWorkDeviceTest {
     }
 
     private fun verify(
-        cleanup: String? = null, scenario: String? = null, synthetic: Boolean = false, test: suspend CoroutineScope.() -> Unit
+        cleanup: String? = null, scenario: String? = null, synthetic: Boolean = false,
+        account: AgentProgram? = null, test: suspend CoroutineScope.() -> Unit
     ): Unit = runBlocking(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("douyaFixture") == "clean-base")
         assumeTrue(when {
+            account != null -> account in setOf(codex,AgentProgram.CLAUDE) && !synthetic && cleanup == null &&
+                args.getString("accountBrowser") == "127.0.0.1:3425" && args.getString("accountCase") == scenario
             synthetic -> scenario in setOf("gemini-browser","opencode-browser") &&
                 args.getString("browserContract") == scenario && !args.containsKey("realMore")
             cleanup != null -> args.getString("codexCleanup") == cleanup
             scenario != null -> args.getString("realMore") == "127.0.0.1:3425" && args.getString("agentCase") == scenario
             else -> args.getString("codexWork") == "127.0.0.1:3425"
         })
-        val required = when (scenario) {
+        val required = if (account != null) setOf(account) else when (scenario) {
             "claude-edit" -> setOf(AgentProgram.CLAUDE)
             "gemini-browser" -> setOf(AgentProgram.GEMINI)
             "opencode-browser" -> setOf(AgentProgram.OPENCODE)
@@ -124,7 +127,7 @@ class CodexWorkDeviceTest {
         } catch (error: Throwable) {
             // 异常可能带请求内容或路径，只回报固定阶段和行号。
             val line = error.stackTrace.firstOrNull { frame ->
-                listOf("CodexWork","ProjectEdit","BrowserLoopback","ApprovedRead","GeminiWork").any { frame.fileName?.startsWith(it) == true }
+                listOf("CodexWork","ProjectEdit","BrowserLoopback","ApprovedRead","GeminiWork","AccountBrowser").any { frame.fileName?.startsWith(it) == true }
             }
             throw AssertionError("CLI 验收失败 $phase ${line?.fileName}:${line?.lineNumber} ${error.javaClass.simpleName}")
         } finally {
@@ -144,7 +147,7 @@ class CodexWorkDeviceTest {
         grant(id, models.first(), program)
     }
 
-    private suspend fun grant(id: String, model: String, program: AgentProgram): ChannelBinding {
+    private suspend fun grant(id: String, model: String, program: AgentProgram, account: Boolean = false): ChannelBinding {
         val row = profiles.get(id)
         val before = ChannelAccess.visible(row)
         check(program.name !in before && !ChannelAccess.allowed(row, program.name, model))
@@ -153,12 +156,13 @@ class CodexWorkDeviceTest {
             "id" to "", "scope" to scope, "program" to program.name, "profileId" to id,
             "revision" to row.getString("revision"), "editRevision" to ChannelAccess.editRevision(row),
             "model" to model, "confirmed" to true, "previousId" to "", "previousEditRevision" to ""
-        ))) { scope }
+        ))) { scope.takeIf { runtime.state.value.remote.usingPhone } }
         val saved = profiles.get(id)
         check(ChannelAccess.visible(saved) == before + program.name)
         check(ChannelAccess.filter(saved,program.name) == listOf(model))
         val binding = checkNotNull(profiles.binding(program))
-        check(binding.id == id && binding.model == model && !binding.account && !binding.direct)
+        check(binding.id == id && binding.model == model && binding.account == account && !binding.direct)
+        check(binding.hosted == account && !binding.plan && saved.isDeepSeek() == account)
         check(!binding.config().has("apiKey") && binding.ensureEngine(runtime))
         return binding
     }
@@ -167,10 +171,10 @@ class CodexWorkDeviceTest {
         while (runtime.hasLiveChild || runtime.localAgentCount != 0) delay(50)
     }
 
-    private suspend fun useHome(route: ChannelBinding, test: suspend () -> Unit) {
+    private suspend fun useHome(route: ChannelBinding, syntheticAccount: Boolean = false, test: suspend () -> Unit) {
         val home = BrowserLoopbackHome(runtime)
         try {
-            home.create(route)
+            home.create(route, syntheticAccount = syntheticAccount)
             test()
             drain()
             home.verify()
@@ -186,7 +190,7 @@ class CodexWorkDeviceTest {
 
     private suspend fun talk(
         route: ChannelBinding, tools: DeviceTools?, prompts: List<String>, answers: List<String>, expectedRequests: Int,
-        revoke: (suspend () -> Unit)? = null,
+        refused: Boolean = false, revoke: (suspend () -> Unit)? = null,
     ): Unit = coroutineScope {
         pipe(route.agent) { pipe, checkEmpty ->
             val done = CompletableDeferred<Boolean>()
@@ -197,6 +201,7 @@ class CodexWorkDeviceTest {
             var session: String? = null
             var trustConfirmed = false
             var revoked = false
+            var refusedOnce = false
             var denials = 0
             var revokedAttempts = 0
             lateinit var cli: CliSession
@@ -215,10 +220,21 @@ class CodexWorkDeviceTest {
                 check(++grants <= expectedRequests)
                 route.authorize(profiles).also {
                     check(it.getString("ticket").isNotBlank() && !it.has("apiKey") && !it.has("baseUrl"))
+                    if (route.hosted) {
+                        check(it.opt("provider") == DEEPSEEK_PROVIDER && it.opt("statusOrigin") == true)
+                        check(!it.has("token") && !it.has("profileId") && route.id !in it.toString())
+                        check(if (route.agent == codex) it.opt("reasoningRevision") == route.revision
+                            else !it.has("reasoningRevision"))
+                    }
                 }
             }, tools, verifyTools = { withContext(agentStorageIo) { route.issue(profiles).isEmpty() } }) { event ->
                 when (event["type"]) {
-                    "ready" -> { stage("ready"); cli.prompt(prompts.first()) }
+                    "ready" -> {
+                        stage("ready")
+                        // 受控账号测试只验证工具回传，不为模型伪造思考签名。
+                        val effort = if (route.hosted && route.agent == codex) "none" else null
+                        cli.prompt(prompts.first(), reasoningEffort = effort)
+                    }
                     "authorized" -> check(++authorized == turn + 1)
                     "session" -> {
                         val id = event["id"] as String
@@ -230,7 +246,7 @@ class CodexWorkDeviceTest {
                         text.append(event["text"] as String)
                     }
                     "done" -> {
-                        check(session != null && text.toString().trim() == answers[turn])
+                        check(!refused && session != null && text.toString().trim() == answers[turn])
                         text.clear()
                         stage("turn-${++turn}-confirmed")
                         when {
@@ -246,6 +262,16 @@ class CodexWorkDeviceTest {
                     "error" -> {
                         val reason = event["reason"] as? String
                         when {
+                            refused -> {
+                                check(route.hosted && !refusedOnce && !done.isCompleted && text.isEmpty())
+                                check(reason == "modelRequest" && event["errorBrowser"] == true &&
+                                    event["errorAccounts"] == true && event["checkDeepSeekLogin"] != true)
+                                val message = event["message"] as String
+                                check("DeepSeek（403）" in message && "浏览器" in message && "登录" !in message)
+                                refusedOnce = true
+                                stage("account-refusal-confirmed")
+                                done.complete(true)
+                            }
                             reason == "workspaceTrust" && route.agent == AgentProgram.GEMINI && !trustConfirmed -> {
                                 check(InstrumentationRegistry.getArguments().getString("trustTestWorkspace") == "true")
                                 check(turn == 0 && text.isEmpty() && grants == 0 && authorized == 0)
@@ -272,7 +298,8 @@ class CodexWorkDeviceTest {
             }
             try {
                 check(done.await() && authorized == prompts.size && grants == expectedRequests)
-                check(turn == prompts.size && revokedAttempts == denials && denials == if (revoke == null) 0 else 1)
+                check(refusedOnce == refused && turn == if (refused) 0 else prompts.size)
+                check(revokedAttempts == denials && denials == if (revoke == null) 0 else 1)
             } finally {
                 withContext(NonCancellable) { cli.close(); reader.cancelAndJoin() }
             }
@@ -335,6 +362,43 @@ class CodexWorkDeviceTest {
         } finally {
             withContext(NonCancellable) {
                 try { relay.close(); listener.cancelAndJoin() } finally { page.close() }
+            }
+        }
+    }
+
+    @Test fun claudeAccountReadsPage() = accountBrowser(AgentProgram.CLAUDE, false)
+    @Test fun codexAccountReadsPage() = accountBrowser(codex, false)
+    @Test fun claudeAccountRefusedAfterRead() = accountBrowser(AgentProgram.CLAUDE, true)
+    @Test fun codexAccountRefusedAfterRead() = accountBrowser(codex, true)
+
+    // 只允许单场景显式启动。登录、换票、目录和拒绝均合成，工具决定及成功路径的回答来自匿名回环。
+    private fun accountBrowser(program: AgentProgram, refused: Boolean) = verify(
+        scenario = program.name.lowercase() + if (refused) "-403" else "-read", account = program
+    ) {
+        val relay = BrowserLoopbackRelay(::stage,program)
+        val page = BrowserLoopbackPage(runtime,relay,::stage)
+        val account = AccountBrowserService(memory,relay,refused,::stage)
+        try {
+            val id = account.login(profiles,program)
+            val route = withContext(agentStorageIo) { grant(id,account.model,program,account = true) }
+            check(route.agent == program && route.config().optString("model") == account.model)
+            stage("account-granted")
+            PlanPort.attach(runtime,account.service)
+            try {
+                useHome(route, syntheticAccount = true) {
+                    talk(route,page.open(program),listOf(relay.task),listOf(relay.marker),3,refused = refused)
+                    page.verify()
+                }
+                // 等进程彻底退出后再核对累计次数及登录状态，避免首个失败事件掩盖重放。
+                account.verify(profiles,route)
+                page.verify()
+                stage(if (refused) "account-403-no-replay" else "account-marker-confirmed")
+            } finally {
+                PlanPort.attach(runtime,app.planAccounts.broker)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                try { relay.close() } finally { page.close() }
             }
         }
     }

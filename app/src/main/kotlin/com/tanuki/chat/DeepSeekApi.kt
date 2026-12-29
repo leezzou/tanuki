@@ -56,6 +56,7 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
     ): T {
         require(endpoint.needsGrant == (token != null))
         val stream = endpoint == Endpoint.MESSAGES
+        val usage = if (stream) owner?.coroutineContext?.get(UsageDispatch) else null
         require(stream == (messages != null) && (!stream || platformBody == null))
         val data = messages?.body ?: platformBody
         val connection = URL(endpoint.address).openConnection() as HttpsURLConnection
@@ -92,9 +93,14 @@ internal object OfficialDeepSeekApi : DeepSeekApi {
                 connection.setRequestProperty("Content-Type","application/json")
                 connection.setFixedLengthStreamingMode(data.size)
                 owner?.ensureActive()
-                connection.outputStream.use { owner?.ensureActive(); it.write(data) }
+                connection.outputStream.use {
+                    owner?.ensureActive()
+                    usage?.sent = true
+                    it.write(data)
+                }
             }
             val code = connection.responseCode
+            usage?.status = code
             if (code != 200) throw PlanApiFailure(code)
             if (stream && !connection.contentType.orEmpty().substringBefore(';').trim()
                     .equals("text/event-stream",true)) throw PlanApiFailure(502)

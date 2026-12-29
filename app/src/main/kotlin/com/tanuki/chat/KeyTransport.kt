@@ -77,6 +77,7 @@ internal object KeyTransport {
         started: (Int, Boolean) -> Unit, output: OutputStream
     ) = withContext(Dispatchers.IO) {
         val owner = coroutineContext.job
+        val usage = coroutineContext[UsageDispatch]
         owner.ensureActive()
         val (url, header) = try {
             require(body.size in 1..MAX_BODY && !profile.optBoolean("account") &&
@@ -127,13 +128,14 @@ internal object KeyTransport {
                     connection.getOutputStream().apply {
                         write(header)
                         owner.ensureActive()
+                        usage?.sent = true
                         write(body)
                         flush()
                     }
                 } finally {
                     timer.cancel()
                 }
-                Response(connection.getInputStream().buffered(), owner).receive(started, output)
+                Response(connection.getInputStream().buffered(), owner, usage).receive(started, output)
                 owner.ensureActive()
             }
         } catch (cancelled: CancellationException) {
@@ -313,7 +315,9 @@ internal object KeyTransport {
     }
 
     /** HTTP/1.1 单次响应。错误正文、Cookie、重定向地址和诊断文本不出本层。 */
-    private class Response(private val input: BufferedInputStream, private val owner: Job) {
+    private class Response(
+        private val input: BufferedInputStream, private val owner: Job, private val usage: UsageDispatch?
+    ) {
         private var budget = 65536
         private fun line(): String {
             val value = StringBuilder()
@@ -340,6 +344,7 @@ internal object KeyTransport {
                 if (status == 101) break
                 if (status < 200) while (line().isNotEmpty()) owner.ensureActive()
             } while (status < 200)
+            usage?.status = status
             if (status != 200) {
                 owner.ensureActive()
                 started(status, false)

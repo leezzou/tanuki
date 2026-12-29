@@ -36,6 +36,8 @@ internal class BrowserLoopbackRelay(
     private val calls = AtomicInteger()
     private val handled = AtomicInteger()
     private val rejected = AtomicBoolean()
+    private val refused = AtomicBoolean()
+    private val attempts = AtomicInteger()
     @Volatile private var phase = "request"
 
     fun serve() = http.serve({ input ->
@@ -143,7 +145,13 @@ internal class BrowserLoopbackRelay(
             .put("parameters",schema))
     }
 
-    private fun exchange(input: JSONObject): JSONObject {
+    // 账号的 Messages 已由 Android 正式入口核验。复用同一工具、回执和上行白名单。
+    fun accountExchange(input: JSONObject, refuseAfterRead: Boolean): JSONObject {
+        check(!synthetic && agent in setOf(AgentProgram.CLAUDE,AgentProgram.CODEX))
+        return exchange(input, refuseAfterRead)
+    }
+
+    private fun exchange(input: JSONObject, refuseAfterRead: Boolean = false): JSONObject {
         val step = calls.getAndIncrement()
         phase = "request"
         check(step in 0..2 && input.opt("model") == model && input.opt("stream") == true)
@@ -206,9 +214,18 @@ internal class BrowserLoopbackRelay(
         val safeRequest = JSONObject().put("model",model).put("stream",false).put("messages",safe)
         if (step < 2) safeRequest.put("tools",JSONArray().put(definition(step,tools)))
         check((marker in safeRequest.toString()) == (step == 2))
+        if (step == 2 && refuseAfterRead) {
+            // 此时已实读页面，也已核验两次工具回包。第三次请求仅本机注入拒绝，不消耗推理额度。
+            check(!synthetic && attempts.get() == 2 && refused.compareAndSet(false,true))
+            stage("fixture-403-after-snapshot")
+            throw PlanApiFailure(403)
+        }
         phase = "model"
         stage((if (synthetic) "fixture-" else "request-") + (step + 1))
-        val result = if (synthetic) fixture(step) else http.ask(safeRequest)
+        val result = if (synthetic) fixture(step) else {
+            check(attempts.incrementAndGet() <= if (refuseAfterRead) 2 else 3)
+            http.ask(safeRequest)
+        }
         phase = "reply"
         val choice = result.getJSONArray("choices").objects().single()
         check(!choice.has("delta") && !result.has("error"))
@@ -247,7 +264,9 @@ internal class BrowserLoopbackRelay(
             .put("created", 1).put("model", model).put("choices", JSONArray().put(choice))
     }
 
-    fun verify() {
-        check(!rejected.get() && calls.get() == 3 && handled.get() == 2 && sequence.get() == 10)
+    fun verify(refuseAfterRead: Boolean = false) {
+        check(!rejected.get() && calls.get() == 3 && handled.get() == 2)
+        check(refused.get() == refuseAfterRead && sequence.get() == if (refuseAfterRead) 9 else 10)
+        check(attempts.get() == if (synthetic) 0 else if (refuseAfterRead) 2 else 3)
     }
 }

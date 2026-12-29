@@ -2,6 +2,7 @@ package com.tanuki.chat
 
 import android.net.LocalSocket
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,10 @@ internal class KeyPasses(
         val expires: Long
     ) {
         val choice = PlanSelection(binding.id, binding.revision, binding.model, binding.agent.name)
+
+        suspend fun stream(
+            row: JSONObject, wire: MagpieCodec.Wire, started: (Int, Boolean) -> Unit, output: OutputStream
+        ) = store.streamMeasuredKey(choice, row, wire, started, output)
 
         suspend fun checked(): JSONObject = withContext(agentStorageIo) {
             check(owner?.invoke() != false)
@@ -131,7 +136,7 @@ internal object KeyPort {
                         failure = "502L"
                         output.write(43)
                         output.flush()
-                        KeyTransport.stream(row, grant.binding.model, wire.protocol, wire.stream, wire.bytes,
+                        grant.stream(row, wire,
                             { code, sse -> status("$code " + wire.protocol + if (sse) " sse" else " json") }, output)
                     }
                 }

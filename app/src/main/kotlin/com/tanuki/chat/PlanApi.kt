@@ -50,6 +50,7 @@ internal object OpenAiPlanApi : PlanApi {
         )
         require((token != null) == address.startsWith("$PLAN_API/"))
         val stream = owner != null
+        val usage = owner?.coroutineContext?.get(UsageDispatch)
         val connection = URL(address).openConnection() as HttpsURLConnection
         val transport = owner?.streamTransport(connection::disconnect)
         try {
@@ -81,9 +82,14 @@ internal object OpenAiPlanApi : PlanApi {
                 connection.doOutput = true
                 connection.setFixedLengthStreamingMode(payload.size)
                 owner?.ensureActive()
-                connection.outputStream.use { owner?.ensureActive(); it.write(payload) }
+                connection.outputStream.use {
+                    owner?.ensureActive()
+                    usage?.sent = true
+                    it.write(payload)
+                }
             }
             val status = connection.responseCode
+            usage?.status = status
             if (status != 200) {
                 val limited =
                     runCatching {

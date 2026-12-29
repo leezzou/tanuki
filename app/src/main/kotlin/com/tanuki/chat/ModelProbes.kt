@@ -175,7 +175,8 @@ internal class ModelProbes(
                 val current = checked()
                 job.ensureActive()
                 failure = "本机渠道未通过请求校验，请核对模型、协议和地址。"
-                KeyTransport.stream(current, pick.model, wire.protocol, wire.stream, wire.bytes,
+                val probe = PlanSelection(pick.id, pick.revision, pick.model, "PROBE")
+                store.streamMeasuredKey(probe, current, wire,
                     { code, events -> status = code; sse = events }, output)
                 wire.protocol
             }

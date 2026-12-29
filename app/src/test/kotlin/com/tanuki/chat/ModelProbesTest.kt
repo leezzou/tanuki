@@ -21,6 +21,17 @@ class ModelProbesTest {
     private val vault = InMemoryPlanVault()
     private val store = AccountProfiles(vault)
     private val model = "example/second"
+    private fun usage(pick: ModelProbePick) = ChannelUsageLedger(vault).summary(pick.id, pick.revision, 1)
+    private fun verifyProbe(pick: ModelProbePick, client: String, status: Int?) {
+        val summary = usage(pick)
+        assertEquals(1L, summary["requests"])
+        assertEquals(1L, summary["tests"])
+        assertEquals(status, summary["lastStatus"])
+        val group = (summary["groups"] as List<*>).single() as Map<*, *>
+        assertEquals(client, group["client"])
+        assertEquals(model, group["model"])
+        assertEquals(true, group["test"])
+    }
     private fun profile(base: String, noAuth: Boolean = false): String = store.saveFromEditor(mapOf(
         "name" to "测试", "provider" to "openai", "baseUrl" to base,
         "apiKey" to if (noAuth) "" else "key-fixture", "noAuth" to noAuth,
@@ -75,11 +86,52 @@ class ModelProbesTest {
             }
             val result = withTimeout(6000) { probes().test(check) { true } }
             sent.await()
+            verifyProbe(check, "PROBE", code)
+            if (result["ok"] == false) assertNotEquals("SUCCESS", usage(check)["lastOutcome"])
+            if (code != 200) assertEquals(usageHttpFailure(code).name, usage(check)["lastOutcome"])
+            if (content == "text/html") assertEquals("PROTOCOL", usage(check)["lastOutcome"])
             assertFalse(result.toString().contains("key-fixture") || result.toString().contains("private-body"))
             assertNull(store.binding(AgentProgram.CODEX))
             assertTrue(store.get(id).getJSONArray("visible").length() == 0)
             assertEquals("first", store.get(id).getString("model"))
             result
+        }
+    }
+
+    @Test fun regularKeyCallUsesActualResponseTypeWithoutAddingATestOrASecondCharge() = runBlocking {
+        server().use { listener ->
+            val id = profile(listener.base, noAuth = true)
+            store.changeAccess(id, mapOf("visible" to listOf("CODEX")))
+            store.assign(AgentProgram.CODEX, id, model)
+            val row = store.get(id)
+            val binding = checkNotNull(store.binding(AgentProgram.CODEX))
+            val passes = KeyPasses({ "synthetic" })
+            val ticket = passes.issue(binding, row, store, null, null).getString("ticket")
+            val grant = checkNotNull(passes.redeem(ticket))
+            assertNull(passes.redeem(ticket))
+            val wire = MagpieCodec.Wire("chat", true, ModelProbes.prompt(model, false))
+            val answer = """{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"""
+            val sent = async(Dispatchers.IO) {
+                listener.accept().use { socket ->
+                    inspect(socket, noAuth = true)
+                    val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${answer.length}\r\n\r\n"
+                    socket.getOutputStream().write((head + answer).toByteArray())
+                }
+            }
+            val sink = java.io.ByteArrayOutputStream()
+            val markers = mutableListOf<Pair<Int, Boolean>>()
+            withTimeout(6000) {
+                grant.stream(grant.checked(), wire, { code, sse -> markers.add(code to sse) }, sink)
+            }
+            sent.await()
+            assertEquals(answer, sink.toString("UTF-8"))
+            assertEquals(listOf(200 to false), markers)
+            val summary = ChannelUsageLedger(vault).summary(id, grant.choice.revision, 1)
+            assertEquals(1L, summary["requests"])
+            assertEquals(0L, summary["tests"])
+            assertEquals(8L, summary["totalTokens"])
+            assertEquals(1L, summary["success"])
+            assertEquals("CODEX", ((summary["groups"] as List<*>).single() as Map<*, *>)["client"])
         }
     }
 
@@ -96,6 +148,8 @@ data: [DONE]
         val body = """{"choices":[{"message":{"role":"assistant","content":"private-body"}}]}"""
         assertEquals(true, roundTrip(200, "application/json", body, true)["ok"])
         assertEquals(false, roundTrip(200, "application/json", "{}")["ok"])
+        val empty = """{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"""
+        assertEquals(false, roundTrip(200, "application/json", empty)["ok"])
         assertEquals(false, roundTrip(200, "text/event-stream", sse.substringBefore("\n\n"))["ok"])
         assertTrue("网页" in roundTrip(200, "text/html", "<html>private-body</html>")["message"].toString())
         for (status in listOf(302, 401, 403, 404, 429, 502)) {
@@ -172,6 +226,8 @@ data: [DONE]
             assertEquals(false, result["ok"])
             assertTrue((if (revoke) "权限" else "取消") in result["message"].toString())
             assertEquals(-1, withTimeout(3000) { done.await() })
+            verifyProbe(check, "PROBE", null)
+            assertEquals(1L, usage(check)["cancelled"])
         }
     }
 
@@ -182,6 +238,7 @@ data: [DONE]
         val failed = ModelProbes(store, { error("无账号") }, prepare = { _,_,_,_,_ -> error("private-body") })
         val message = failed.test(pick) { true }["message"].toString()
         assertTrue("转换失败" in message && "private-body" !in message)
+        assertEquals(0L, usage(pick)["requests"])
     }
 
     @Test fun checksOwnershipAgainAfterConversionBeforeOpeningTheSocket() = runBlocking {
@@ -292,7 +349,11 @@ data: {"type":"response.failed"}""", true))
             onRequest()
             if (status != 200) throw PlanApiFailure(status)
             started()
-            output.write("""data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"private-body"}}
+            output.write("""data: {"type":"message_start","message":{"usage":{"input_tokens":2}}}
+
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"private-body"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
 
 data: {"type":"message_stop"}
 
@@ -323,7 +384,11 @@ data: {"type":"message_stop"}
         var checks = 0
         assertEquals(false, service.test(pick) { ++checks == 1 }["ok"])
         assertEquals(0, loginApi.count)
+        assertEquals(0L, usage(pick)["requests"])
         val result = service.test(pick) { true }
+        verifyProbe(pick, "PROBE", 200)
+        assertEquals("SUCCESS", usage(pick)["lastOutcome"])
+        assertEquals(3L, usage(pick)["totalTokens"])
         assertEquals(true, result["ok"])
         assertFalse("private-body" in result.toString())
         assertEquals(1, loginApi.count)
@@ -392,7 +457,7 @@ data: {"type":"message_stop"}
                 started()
                 output.write("""data: {"type":"response.output_text.delta","delta":"ok"}
 
-data: {"type":"response.completed"}
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":2}}}
 
 """.toByteArray())
             }
@@ -409,7 +474,11 @@ data: {"type":"response.completed"}
                 if (expired) throw PlanApiFailure(401)
                 count++
                 started()
-                output.write("""data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}
+                output.write("""data: {"type":"message_start","message":{"usage":{"input_tokens":7}}}
+
+data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
 
 data: {"type":"message_stop"}
 
@@ -433,6 +502,9 @@ data: {"type":"message_stop"}
             val selected = ModelProbePick.read(fields(id, "CODEX"))
             assertEquals(false, service.test(ModelProbePick.read(fields(id, "CLAUDE"))) { true }["ok"])
             assertEquals(true, service.test(selected) { true }["ok"])
+            verifyProbe(selected, "CODEX", 200)
+            assertEquals(1L, usage(selected)["success"])
+            assertEquals(9L, usage(selected)["totalTokens"])
             if (id == loginId) {
                 expired = true
                 val failure = service.test(selected) { true }

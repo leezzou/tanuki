@@ -60,6 +60,8 @@ class SharedPreferencesKeyValueStore(private val preferences: SharedPreferences)
 interface SecretVault {
     fun put(name: String, value: String)
     fun get(name: String): String?
+    // 用量和设置需要区分“未保存”与“无法解密”，不能把损坏的记录当成空值覆盖。
+    fun getStrict(name: String): String? = get(name)
     fun remove(name: String)
 }
 
@@ -98,6 +100,9 @@ class AesGcmSecretVault(private val key: SecretKey, private val backing: KeyValu
     override fun put(name: String, value: String) = backing.putString(name, SecretCipher.encrypt(key, value))
 
     override fun get(name: String): String? = backing.getString(name)?.let { SecretCipher.decrypt(key, it) }
+    override fun getStrict(name: String): String? = backing.getString(name)?.let {
+        checkNotNull(SecretCipher.decrypt(key, it)) { "本机记录无法解密" }
+    }
 
     override fun remove(name: String) {
         backing.remove(name)
@@ -114,6 +119,9 @@ class AndroidKeystoreVault(private val backing: KeyValueStore, private val alias
     override fun put(name: String, value: String) = backing.putString(name, SecretCipher.encrypt(key, value))
 
     override fun get(name: String): String? = backing.getString(name)?.let { SecretCipher.decrypt(key, it) }
+    override fun getStrict(name: String): String? = backing.getString(name)?.let {
+        checkNotNull(SecretCipher.decrypt(key, it)) { "本机记录无法解密" }
+    }
 
     override fun remove(name: String) {
         backing.remove(name)

@@ -675,6 +675,20 @@ internal class WorkspaceHub(
                 showConfirmed(selected, choice, projection)
                 null
             }
+            "hubChannelUsage" -> {
+                val current = requireNotNull(grantCurrent)
+                val scope = arg("scope")
+                fun selected() = !agents.remote && runtime.state.value.remote.usingPhone &&
+                    scope.isNotBlank() && scope == agents.scopeId && current()
+                require(selected())
+                val report = withContext(agentStorageIo) {
+                    check(selected())
+                    profiles.usageSummary(arg("profileId"), arg("revision"), arg("editRevision"),
+                        requireNotNull(call.argument<Int>("days")))
+                }
+                check(selected())
+                report
+            }
             "hubGrantModel" -> {
                 val pick = CliModelGrant.read(requireNotNull(call.arguments as? Map<*, *>))
                 val current = requireNotNull(grantCurrent)
