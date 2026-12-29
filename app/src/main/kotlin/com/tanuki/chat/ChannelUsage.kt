@@ -4,7 +4,7 @@ package com.tanuki.chat
 import java.io.OutputStream
 
 internal enum class UsageOutcome {
-    SUCCESS, AUTH, FORBIDDEN, RATE_LIMIT, MODEL, UPSTREAM, NETWORK, PROTOCOL, INTERRUPTED, CANCELLED,
+    SUCCESS, AUTH, FORBIDDEN, RATE_LIMIT, MODEL, UPSTREAM, NETWORK, PROTOCOL, INTERRUPTED, CANCELLED, REFUSAL,
 }
 
 /** 一个上游请求只产生一条记录。输入已包含缓存，输出已包含推理，明细不能再加一次。 */

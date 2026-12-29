@@ -54,6 +54,7 @@ internal class ChannelUsageJson(private val emit: (Map<String, Any>) -> Unit) {
                 "true", "false" -> name?.let {
                     // 不让布尔值冒充 response、message 等对象已出现的标记。
                     if (it.endsWith(".magpie_cache_unknown")) fields[it] = literal == "true"
+                    if (it == "candidates.safetyRatings.blocked" && literal == "true") fields["geminiRefusal"] = true
                     if (literal == "true" && (it == "error" || it == "response.error")) fields[it] = true
                 }
                 else -> {
@@ -117,7 +118,7 @@ internal class ChannelUsageJson(private val emit: (Map<String, Any>) -> Unit) {
         val array = first == '['
         val branch = when {
             path.isNullOrEmpty() -> path
-            path == "choices" || path == "candidates" -> path.takeIf { stack.last().array != array }
+            path in arrays -> path.takeIf { stack.last().array != array }
             array -> null
             else -> path
         }
@@ -162,7 +163,11 @@ internal class ChannelUsageJson(private val emit: (Map<String, Any>) -> Unit) {
                 } else {
                     name?.let {
                         if (it == "error" || it == "response.error") fields[it] = true
-                        else if (word.length <= 64 && it in text) fields[it] = word.toString()
+                        else if (word.length <= 64 && it in text) {
+                            val value = word.toString()
+                            if (it in responseParts && value == "refusal") fields["responsesRefusal"] = true
+                            else if (it !in responseParts) fields[it] = value
+                        }
                     }
                 }
             }
@@ -174,6 +179,12 @@ internal class ChannelUsageJson(private val emit: (Map<String, Any>) -> Unit) {
     }
 
     private fun append(c: Char) {
+        // 拒答只记录非空标记，正文不复制到字段表，后续普通片段也不能冲掉拒答。
+        if (!key && (name == "choices.message.refusal" || name == "choices.delta.refusal")) {
+            fields["chatRefusal"] = true
+            name = null
+            return
+        }
         if (word.length <= 64 && (key && stack.last().path != null || !key && name != null && name in text)) {
             word.append(c)
         }
@@ -184,7 +195,10 @@ internal class ChannelUsageJson(private val emit: (Map<String, Any>) -> Unit) {
         val number = Regex("""-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?""")
         val objects = setOf("usage", "message", "message.usage", "response", "response.usage",
             "usageMetadata", "error", "response.error")
-        val text = setOf(
+        val arrays = setOf("choices", "candidates", "candidates.safetyRatings",
+            "output", "output.content", "response.output", "response.output.content", "item.content")
+        val responseParts = setOf("part.type", "item.content.type", "output.content.type", "response.output.content.type")
+        val text = responseParts + setOf(
             "type", "status", "stop_reason", "delta.stop_reason", "response.status", "message.stop_reason",
             "choices.finish_reason", "candidates.finishReason", "promptFeedback.blockReason",
             "code", "error.type", "error.code", "error.status",
@@ -193,6 +207,9 @@ internal class ChannelUsageJson(private val emit: (Map<String, Any>) -> Unit) {
         // 路径是固定集合。工具参数、消息正文里的同名字段不会参与结算。
         val retained = buildSet {
             addAll(text)
+            addAll(arrays)
+            addAll(listOf("part", "item", "choices.message", "choices.delta",
+                "choices.message.refusal", "choices.delta.refusal", "candidates.safetyRatings.blocked"))
             addAll(objects)
             addAll(listOf("response", "choices", "message", "delta", "promptFeedback", "candidates", "usageMetadata"))
             for (key in listOf("promptTokenCount", "toolUsePromptTokenCount", "cachedContentTokenCount",

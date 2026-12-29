@@ -270,6 +270,23 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
+  testWidgets('HTTP 成功而模型拒答时显示决策和已报告用量', (t) async {
+    await mount(
+      t,
+      login: true,
+      request: (days) async => {
+        ...data(days),
+        ...stats(failed: 1, health: 'REFUSAL', status: 200, total: 31),
+        'groups': <Wire>[],
+      },
+    );
+    await open(t, login: true);
+    expect(find.textContaining('模型拒绝回答'), findsOneWidget);
+    expect(find.textContaining('31 Token'), findsOneWidget);
+    expect(find.textContaining('调用成功'), findsNothing);
+    expect(find.textContaining('HTTP 200'), findsNothing);
+  });
+
   testWidgets('登录页支持同一入口，320dp 系统大字可以换周期，零和缺失分别展示', (t) async {
     await mount(
       t,

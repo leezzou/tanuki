@@ -1,8 +1,8 @@
 {
   "schema": 2,
   "record": "docs/handoffs/20261229-1939-channel-usage.md",
-  "recordSha256": "568277ef5e194eefc990d83c7c2eddd6b8daed13312be879dc9aad86b3b28175",
-  "sourceFingerprint": "65f77ac544615844c4fcc9a378def7e931f698657f4722d393e62aa2dd481d07",
-  "evidenceFingerprint": "538dda4835c1efe9a98ae3fb47d2a542dde7c1d363c0e511524a4117c96bb874",
+  "recordSha256": "fb7782967fc91633813738c72de7dd6fdde000daa32544d593af276d11b64b04",
+  "sourceFingerprint": "48df983658c7131ebaadeac0524ae269697d49d38b13f16524d76b8a768bb224",
+  "evidenceFingerprint": "023e8dd759b0d472fd0329c5443044b16f51b21f8c018475f99b5cd9ef4639da",
   "fileCount": 1705
 }

@@ -47,15 +47,18 @@ internal class ChannelUsagePackets {
         when (protocol) {
             "chat" -> {
                 openAi(item, "usage", chat = true)
+                if (item["chatRefusal"] == true) reject(UsageOutcome.REFUSAL)
                 when (item["choices.finish_reason"]) {
                     null -> Unit
                     "stop", "tool_calls", "function_call" -> complete = true
                     "length" -> reject(UsageOutcome.INTERRUPTED)
-                    "content_filter" -> reject(UsageOutcome.MODEL)
+                    "content_filter" -> reject(UsageOutcome.REFUSAL)
                     else -> reject(UsageOutcome.PROTOCOL)
                 }
             }
             "responses" -> {
+                if (item["responsesRefusal"] == true || type == "response.refusal.delta" ||
+                    type == "response.refusal.done") reject(UsageOutcome.REFUSAL)
                 openAi(item, "usage", chat = false)
                 openAi(item, "response.usage", chat = false)
                 when {
@@ -77,7 +80,7 @@ internal class ChannelUsagePackets {
                 when (item["delta.stop_reason"] ?: item["stop_reason"]) {
                     null -> Unit
                     "end_turn", "stop_sequence", "tool_use" -> messageReason = true
-                    "refusal" -> reject(UsageOutcome.MODEL)
+                    "refusal" -> reject(UsageOutcome.REFUSAL)
                     "max_tokens", "model_context_window_exceeded", "pause_turn" -> reject(UsageOutcome.INTERRUPTED)
                     else -> reject(UsageOutcome.PROTOCOL)
                 }
@@ -88,10 +91,13 @@ internal class ChannelUsagePackets {
             "gemini" -> {
                 gemini = true
                 geminiCounts(item)
-                if ("promptFeedback.blockReason" in item) reject(UsageOutcome.MODEL)
+                if (item["geminiRefusal"] == true || "promptFeedback.blockReason" in item)
+                    reject(UsageOutcome.REFUSAL)
                 when (item["candidates.finishReason"]) {
                     null -> Unit
                     "STOP" -> complete = true
+                    "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "RECITATION", "IMAGE_SAFETY" ->
+                        reject(UsageOutcome.REFUSAL)
                     "MAX_TOKENS" -> reject(UsageOutcome.INTERRUPTED)
                     else -> reject(UsageOutcome.MODEL)
                 }
@@ -158,13 +164,19 @@ internal class ChannelUsagePackets {
         cached = n("cachedContentTokenCount") ?: cached
     }
 
-    private fun cacheWrites() = creation ?: sum(shortCache, longCache)
+    // 供应商可以只报告一种缓存寿命。总项存在时优先，分项完全缺失时保留未知。
+    private fun cacheWrites(): Long? {
+        creation?.let { return it }
+        if (shortCache == null && longCache == null) return null
+        return sum(shortCache ?: 0L, longCache ?: 0L)
+    }
 
     fun result(outcome: UsageOutcome, http: Int?, test: Boolean): ChannelUsage {
         val write = cacheWrites()
         // Messages 将缓存读写与普通输入分列。Gemini 的提示已含缓存，思考与候选输出分列。
         val prompt = when {
             estimatedInput -> null
+            messages && write == null && shortCache != null && longCache != null -> null
             messages -> sum(sum(input, cached ?: 0), write ?: 0)
             gemini -> sum(input, toolInput ?: 0)
             else -> input

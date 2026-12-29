@@ -99,7 +99,7 @@ class ChannelUsageTest {
         assertEquals(UsageOutcome.PROTOCOL, parse("chat", "<html>请登录</html>").outcome)
         assertEquals(UsageOutcome.PROTOCOL, parse("chat", data(chatEnd) + data("{broken"), true).outcome)
         assertEquals(UsageOutcome.PROTOCOL, parse("responses", """{"status":"completed"} garbage""").outcome)
-        assertEquals(UsageOutcome.MODEL, parse("gemini", """{"promptFeedback":{"blockReason":"SAFETY"}}""").outcome)
+        assertEquals(UsageOutcome.REFUSAL, parse("gemini", """{"promptFeedback":{"blockReason":"SAFETY"}}""").outcome)
     }
 
     @Test fun structuredFailureAfterCompletionDoesNotDiscloseTextOrInventStatus() {
@@ -305,5 +305,52 @@ class ChannelUsageTest {
         val row = capture.finish()!!
         assertEquals(UsageOutcome.SUCCESS, row.outcome)
         counts(row, 12, 17, 29)
+    }
+
+    @Test fun typedRefusalsBeatSuccessWithoutDiscardingTokenReceipts() {
+        val long = "拒绝".repeat(90)
+        val first = """{"choices":[{"delta":{"refusal":"$long"}}]}"""
+        val reply = """{"choices":[{"message":{"refusal":"$long"},"finish_reason":"stop"}],"usage":{"total_tokens":31}}"""
+        val items = """[{"type":"message","content":[{"type":"refusal","refusal":"不支持"},{"type":"output_text","text":"尾部"}]}]"""
+        val full = """{"status":"completed","output":$items,"usage":{"total_tokens":31}}"""
+        val end = """{"type":"response.completed","response":{"status":"completed","usage":{"total_tokens":31}}}"""
+        val blocked = """{"candidates":[{"safetyRatings":[{"blocked":true},{"blocked":false}],"finishReason":"STOP"}],"usageMetadata":{"totalTokenCount":31}}"""
+        val cases = listOf(
+            parse("chat", reply),
+            parse("chat", data(first) + data(chatEnd) + data(total) + done, true, 1),
+            parse("responses", full),
+            parse("responses", data("""{"type":"response.completed","response":$full}"""), true),
+            parse("responses", data("""{"type":"response.content_part.done","part":{"type":"refusal"}}""") + data(end), true),
+            parse("responses", data("""{"type":"response.output_item.done","item":{"content":[{"type":"refusal"}]}}""") + data(end), true),
+            parse("responses", data("""{"type":"response.refusal.delta","delta":"$long"}""") + data(end), true),
+            parse("responses", data("""{"type":"response.refusal.done"}""") + data(end), true),
+            parse("gemini", blocked), parse("gemini", data(blocked), true),
+        )
+        for ((index, result) in cases.withIndex()) {
+            assertEquals("case $index", "REFUSAL", result.outcome.name)
+            assertEquals(31L, result.totalTokens)
+        }
+    }
+
+    @Test fun unrelatedRefusalFieldsInsideToolArgumentsAndEmptyValuesAreNotDecisions() {
+        val tool = """{"refusal":"无关","type":"refusal","blocked":true,"safetyRatings":[{"blocked":true}]}"""
+        for (result in listOf(
+            parse("chat", """{"choices":[{"message":{"refusal":null,"tool_calls":[$tool]},"delta":{"refusal":""},"finish_reason":"tool_calls"}]}"""),
+            parse("responses", """{"status":"completed","output":[{"type":"function_call","arguments":$tool}]}"""),
+            parse("gemini", """{"candidates":[{"safetyRatings":[{"blocked":false}],"content":{"parts":[$tool]},"finishReason":"STOP"}]}""")
+        )) assertEquals(UsageOutcome.SUCCESS, result.outcome)
+    }
+
+    @Test fun messageCacheCanReportOneOrBothIntervalsOrAnExplicitTotal() {
+        fun capture(detail: String) = parse("messages", """{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3,$detail}}""")
+        for (period in listOf("5m", "1h")) {
+            val detail = """"cache_creation":{"ephemeral_${period}_input_tokens":7}"""
+            counts(capture(detail), 9, 3, 12, write = 7)
+            counts(capture(""""cache_creation_input_tokens":3,$detail"""), 5, 3, 8, write = 3)
+        }
+        counts(capture(""""cache_creation":{}"""), 2, 3, 5)
+        counts(capture(""""cache_creation":{"ephemeral_5m_input_tokens":0}"""), 2, 3, 5, write = 0)
+        counts(capture(""""cache_creation":{"ephemeral_5m_input_tokens":7,"ephemeral_1h_input_tokens":1}"""),
+            10, 3, 13, write = 8)
     }
 }

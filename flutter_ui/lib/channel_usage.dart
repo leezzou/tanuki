@@ -332,6 +332,7 @@ const _usageOutcomes = {
   'FORBIDDEN': '模型服务拒绝请求',
   'RATE_LIMIT': '达到调用限制',
   'MODEL': '模型不可用',
+  'REFUSAL': '模型拒绝回答',
   'UPSTREAM': '上游服务异常',
   'NETWORK': '网络异常',
   'PROTOCOL': '响应格式异常',
@@ -381,7 +382,11 @@ class _UsageStats extends StatelessWidget {
     final outcome = _usageOutcomes[health] ?? '尚无完成的调用';
     final headline = [
       outcome,
-      if (status is int && status >= 100 && status < 600) 'HTTP $status',
+      if (status is int &&
+          status >= 100 &&
+          status < 600 &&
+          (health != 'REFUSAL' || status != 200))
+        'HTTP $status',
     ].join(' · ');
     final missing = <int, List<String>>{};
     for (final (key, label) in const [
