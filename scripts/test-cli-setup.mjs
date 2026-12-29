@@ -991,6 +991,167 @@ test('\u53d7\u7ba1 Codex \u540c\u4e00\u4f1a\u8bdd\u8de8\u4e24\u8f6e\u968f\u7aef\
   assert.equal(calls,2);
 });
 
+// 模拟 exec --json：上游最后一帧前不会交付 agent_message。门闩由手机已收到的正文打开。
+test('本机受管 Codex 正文先于终帧，官方结果只确认一次，失败、取消及无关请求不串流',{timeout:18000},async t=>{
+  async function codex(){
+    const text=require('node:fs').readFileSync(0,'utf8'),name=text.trim();
+    const base=process.argv.find(s=>s.startsWith('model_providers.douya=')).split('base_url="')[1].split('"')[0];
+    const emit=value=>console.log(JSON.stringify(value));
+    emit({type:'thread.started',thread_id:'fixture-thread'});
+    emit({type:'turn.started'});
+    for(let i=0;i<(name==='twice'?2:1);i++) {
+      const input=[{type:'message',role:'user',content:[{type:'input_text',text:name==='unrelated'?'别的问题':text}]}];
+      const reply=await fetch(base+'/responses',{method:'POST',headers:{authorization:'Bearer '+process.env.DOUYA_GATEWAY_KEY,
+        'thread-id':name==='wrongThread'?'other-thread':'fixture-thread'},
+        body:JSON.stringify({model:'fixture',input,stream:true})});
+      if(!reply.ok || !(await reply.text()).includes('response.completed'))return emit({type:'turn.failed'});
+    }
+    if(name!=='missing') emit({type:'item.completed',item:{type:'agent_message',
+      text:['unrelated','wrongThread'].includes(name)?'官方消息':name==='conflict'?'冲突':name==='normal'?'首段 synthetic-secret🌱尾段':'首段'}});
+    emit({type:'turn.completed'});
+  }
+  let release,calls=0;
+  const server=createServer(async(req,res)=>{
+    const chunks=[];
+    for await(const b of req)chunks.push(b);
+    const input=JSON.parse(Buffer.concat(chunks)).messages.at(-1).content.trim();
+    const first=++calls===1;
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const write=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{index:0,delta,finish_reason}]})+'\n\n');
+    write({role:'assistant',reasoning_content:'synthetic-private'});
+    if(first) {
+      write({content:'首段 synthetic-'});
+      await new Promise(resolve=>{release=resolve;res.once('close',resolve);});
+      write({content:'secret\ud83c'});
+      write({content:'\udf31尾段'});
+    } else if(input==='cancel') {
+      write({content:'首段'});
+      return;
+    } else write({content:input==='别的问题'||input==='wrongThread'||input==='twice'&&calls===3?'synthetic-private':'首段'});
+    write({},'stop');res.end('data: [DONE]\n\n');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const {send,read}=harness(t,'CODEX','codex','('+codex.toString()+')().catch(()=>process.exit(2))');
+  send({type:'init',managed:true,verifyPlainHistory:true,profileRevision:'synthetic',model:'fixture'});
+  assert.equal((await read()).type,'ready');
+  const allow=p=>send({type:'access',request:p.request,route:{provider:'openai',apiKey:'synthetic-secret',
+    baseUrl:'http://127.0.0.1:'+server.address().port+'/v1'}});
+  for(const name of ['normal','twice','unrelated','wrongThread','missing','conflict','cancel']) {
+    const other=['unrelated','wrongThread'].includes(name);
+    send({type:'prompt',text:name});
+    const ticket=await read();
+    assert.equal(ticket.type,'channel');
+    allow(ticket);
+    assert.deepEqual(await read(),{type:'modelStarted'});
+    let text='';
+    if(name==='normal'||name==='cancel') {
+      const first=await read();
+      assert.deepEqual(first,{type:'text',text:name==='normal'?'首段 ':'首段'});
+      text=first.text;
+      if(name==='normal')release();else send({type:'cancel'});
+    }
+    for(;;) {
+      const event=await read();
+      if(event.type==='channel' && name==='twice')allow(event);
+      else if(event.type==='text') {
+        assert.equal(Buffer.from(event.text).toString(),event.text);
+        text+=event.text;
+      } else if(event.type==='session')assert.equal(name,'normal');
+      else {
+        if(name==='missing'||name==='conflict')assert.equal(event.type,'error');
+        else if(name==='cancel')assert.deepEqual(event,{type:'done',reason:'cancelled'});
+        else assert.deepEqual(event,{type:'done',historyKind:other?'text':'unknown'});
+        assert.equal(text,name==='normal'?'首段 [已隐藏]🌱尾段':other?'官方消息':'首段');
+        break;
+      }
+    }
+  }
+  assert.equal(calls,8);
+});
+
+test('本机受管 Codex 原生 Responses 断流保留已确认正文一次，不展示其他线程和工具',{timeout:12000},async t=>{
+  const {createServer:listen}=await import('node:net');
+  const {randomUUID}=await import('node:crypto');
+  const address='douya-host-'+randomUUID(),tickets=new Set();
+  const frame=data=>'data: '+JSON.stringify(data)+'\n\n';
+  const message={type:'message',role:'assistant',id:'msg_1',phase:'final_answer',content:[]};
+  const slot={item_id:message.id,output_index:0,content_index:0};
+  const wire='200\n'+frame({type:'response.output_item.added',output_index:0,item:message})+
+    frame({type:'response.content_part.added',...slot,part:{type:'output_text',text:''}})+
+    frame({type:'response.output_text.delta',...slot,delta:'先到'})+
+    frame({type:'response.output_text.delta',...slot,delta:'🌱'})+
+    frame({type:'response.output_item.added',output_index:1,item:{
+      id:'f_1',type:'function_call',name:'inspect',call_id:'call_1',arguments:''}});
+  let calls=0;
+  const service=listen(socket=>{
+    let raw='';
+    socket.setEncoding('utf8');
+    socket.on('data',part=>{
+      raw+=part;
+      const end=raw.indexOf('\n');
+      if(end<0)return;
+      const [prefix,kind,ticket,size]=raw.slice(0,end).split(' ');
+      if(Buffer.byteLength(raw.slice(end+1))<Number(size))return;
+      assert.equal(prefix+' '+kind,'plan cli2');
+      assert.ok(tickets.delete(ticket));
+      calls++;
+      // 刻意在尚未收到工具参数和终帧时断开。
+      socket.end(wire);
+    });
+  });
+  service.listen(0,'127.0.0.1');
+  await once(service,'listening');
+  t.after(()=>service.close());
+  const adapter="const net=require('node:net'),connect=net.createConnection;"+
+    "net.createConnection=(o,...args)=>o?.path==='\\0"+address+"'?connect({host:'127.0.0.1',port:"+
+    service.address().port+",signal:o.signal}):connect(o,...args);\n"+bridge;
+  async function codex(){
+    const text=require('node:fs').readFileSync(0,'utf8');
+    const emit=value=>console.log(JSON.stringify(value));
+    const base=process.argv.find(s=>s.startsWith('model_providers.douya=')).split('base_url="')[1].split('"')[0];
+    emit({type:'thread.started',thread_id:'fixture-thread'});
+    emit({type:'turn.started'});
+    const input=[{role:'user',type:'message',content:[{type:'input_text',text}]}];
+    for(let i=0;i<2;i++) {
+      try{
+        const res=await fetch(base+'/responses',{method:'POST',
+          headers:{authorization:'Bearer '+process.env.DOUYA_GATEWAY_KEY,
+            'thread-id':text.trim()==='匹配'?'fixture-thread':'other-thread'},
+          body:JSON.stringify({model:'fixture',stream:true,input,
+            tools:[{type:'function',name:'inspect',parameters:{type:'object'}}]})});
+        if((await res.text()).includes('call_1'))emit({type:'item.completed',item:{type:'agent_message',text:'未完成工具'}});
+      }catch{}
+    }
+    emit({type:'turn.failed'});
+  }
+  const {read,send}=harness(t,'CODEX','codex','('+codex.toString()+')().catch(()=>process.exit(2))','work',adapter);
+  send({type:'init',managed:true,verifyPlainHistory:true,profileRevision:'revision',model:'fixture'});
+  assert.equal((await read()).type,'ready');
+  for(const text of ['匹配','不匹配']) {
+    send({type:'prompt',text});
+    const access=await read(),ticket=randomUUID();
+    assert.equal(access.type,'channel');
+    tickets.add(ticket);
+    send({type:'access',request:access.request,route:{provider:'plan',address,ticket,statusOrigin:true}});
+    assert.deepEqual(await read(),{type:'modelStarted'});
+    let value='';
+    for(;;) {
+      const row=await read();
+      if(row.type==='text') value+=row.text;
+      else {
+        assert.deepEqual(row,{type:'error',reason:'modelIncomplete',cause:'stream'});
+        break;
+      }
+    }
+    assert.equal(value,text==='匹配'?'先到🌱':'');
+  }
+  assert.equal(calls,2);
+  assert.equal(tickets.size,0);
+});
+
+
 test('本机受管 Codex 只为完整纯文字回合给出回执，内置操作不向界面传递命令',{timeout:18000},async t=>{
   const service=createServer((req,res)=>{
     req.resume();

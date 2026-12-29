@@ -1,6 +1,6 @@
 part of 'main.dart';
 
-/// 同一次回答使用同一棵排版树。渲染器只推进收到的内容，结束时追上余下的文字。
+/// 一条回复共用一个选择区域。流式追加时复用已完成的排版和绘制层。
 class _ReplyBody extends StatefulWidget {
   const _ReplyBody({
     required this.text,
@@ -15,76 +15,105 @@ class _ReplyBody extends StatefulWidget {
 
   @override
   State<_ReplyBody> createState() => _ReplyBodyState();
+}
 
-  Widget _document(BuildContext context) {
+// 每块只持有自己的原文，避免在链接和代码回调里保留之前的整篇快照。
+class _ReplyPage extends StatelessWidget {
+  const _ReplyPage({
+    required this.text,
+    required this.chat,
+    required this.streaming,
+    required this.reveal,
+  });
+  final ChatModel chat;
+  final String text;
+  final bool streaming;
+  final bool reveal;
+
+  static const _size = 16.0;
+  static const _spacing = 11.0;
+
+  static double gap(BuildContext context) => md.blockGap(
+    context,
+    const md.GptMarkdownConfig(
+      style: TextStyle(fontSize: _size),
+      styleSheet: md.GptMarkdownStyleSheet(blockSpacing: _spacing),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final motion = reveal && !MediaQuery.disableAnimationsOf(context);
     final style = TextStyle(
-      fontSize: 16,
+      fontSize: _size,
       height: 1.58,
       letterSpacing: .05,
       color: colors.onSurface,
     );
     final accent = colors.surfaceContainerLow;
-    return SelectionArea(
-      child: md.GptMarkdown(
-        text,
-        style: style,
-        isStreaming: streaming,
-        animation: motion
-            ? md.GptMarkdownAnimation.fade
-            : md.GptMarkdownAnimation.none,
-        charactersPerSecond: 120,
-        revealFadeSeconds: .16,
-        // 消息不触发网络图片或 HTML 资源加载，链接交给宿主检查。
-        html: false,
-        autolinkSchemes: const {'https', 'http'},
-        imageBuilder: (context, url, width, height) => const Text('〔图片〕'),
-        onLinkTap: (url, title) => chat.action('link', {'url': url}),
-        styleSheet: md.GptMarkdownStyleSheet(
-          blockSpacing: 11,
-          heading: md.HeadingStyle(
-            showDivider: false,
-            textStyle: style.copyWith(
-              fontSize: 18,
-              height: 1.42,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          inlineCode: md.InlineCodeStyle(
-            color: colors.onSurface,
-            fontFamily: 'monospace',
-            fontSizeFactor: .84,
-            backgroundColor: colors.surface.withValues(alpha: .65),
-            borderColor: colors.outlineVariant.withValues(alpha: .45),
-            borderRadius: const Radius.circular(5),
+    return md.GptMarkdown(
+      text,
+      style: style,
+      isStreaming: streaming,
+      animation: motion
+          ? md.GptMarkdownAnimation.fade
+          : md.GptMarkdownAnimation.none,
+      charactersPerSecond: 120,
+      revealFadeSeconds: .16,
+      // 消息不触发网络图片或 HTML 资源加载，链接交给宿主检查。
+      html: false,
+      autolinkSchemes: const {'https', 'http'},
+      imageBuilder: (context, url, width, height) => const Text('〔图片〕'),
+      onLinkTap: (url, title) => chat.action('link', {'url': url}),
+      styleSheet: md.GptMarkdownStyleSheet(
+        blockSpacing: _spacing,
+        // 表头与正文共用豆芽主题，避免系统与应用明暗设置不同时失去对比度。
+        table: md.TableStyle(
+          headerBackground: colors.surfaceContainerHighest,
+          borderColor: colors.outline.withValues(alpha: .55),
+        ),
+        heading: md.HeadingStyle(
+          showDivider: false,
+          textStyle: style.copyWith(
+            fontSize: 18,
+            height: 1.42,
+            fontWeight: FontWeight.w700,
           ),
         ),
-        codeBuilder: (context, name, code, closed) {
-          final source = code.endsWith('\n')
-              ? code.substring(0, code.length - 1)
-              : code;
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              color: Color.alphaBlend(
-                colors.surface.withValues(alpha: .55),
-                accent,
-              ),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: colors.outlineVariant.withValues(alpha: .66),
-              ),
-            ),
-            child: _CodeCard(
-              chat: chat,
-              text: source,
-              language: name.trim().split(RegExp(r'\s+')).first,
-              closed: closed,
-            ),
-          );
-        },
+        inlineCode: md.InlineCodeStyle(
+          color: colors.onSurface,
+          fontFamily: 'monospace',
+          fontSizeFactor: .84,
+          backgroundColor: colors.surface.withValues(alpha: .65),
+          borderColor: colors.outlineVariant.withValues(alpha: .45),
+          borderRadius: const Radius.circular(5),
+        ),
       ),
+      codeBuilder: (context, name, code, closed) {
+        final source = code.endsWith('\n')
+            ? code.substring(0, code.length - 1)
+            : code;
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: Color.alphaBlend(
+              colors.surface.withValues(alpha: .55),
+              accent,
+            ),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: colors.outlineVariant.withValues(alpha: .66),
+            ),
+          ),
+          child: _CodeCard(
+            chat: chat,
+            text: source,
+            language: name.trim().split(RegExp(r'\s+')).first,
+            closed: closed,
+          ),
+        );
+      },
     );
   }
 }
@@ -93,9 +122,127 @@ class _ReplyBody extends StatefulWidget {
 class _ReplyBodyState extends State<_ReplyBody> {
   static const _interval = Duration(milliseconds: 32);
   Widget? _document;
-  late _ReplyBody _shown;
+  _ReplyBody? _shown;
   late Duration _drawnAt;
   Timer? _trailing;
+
+  // 解析器内部会缓存段落，但每次仍要遍历全文，尾部淡入时还会重绘所有段落。
+  // 一块至少约千字，避免短段落各占一个图层。历史静态消息沿用单个文档。
+  static const _pageSize = 1024;
+  static final _plainStart = RegExp(r'^[\p{L}\p{N}]', unicode: true);
+  static final _interactive = RegExp(r'[\x60~|\\<\[]|://');
+  final _pages = <Widget>[];
+  int _tail = 0;
+  bool _live = false;
+  bool _keepTogether = false;
+  bool _selecting = false;
+  Set<_ReplyBodyState>? _selectionOwner;
+
+  // 从底部开始选取时，后续增量也要保持原文的屏幕坐标，避免选区首行被滚掉。
+  void _selectionChanged(bool active) {
+    if (_selecting == active) return;
+    _selecting = active;
+    if (active) {
+      _selectionOwner = context
+          .findAncestorStateOfType<_ConversationState>()
+          ?._selectedReplies;
+      _selectionOwner?.add(this);
+    } else {
+      _selectionOwner?.remove(this);
+      _selectionOwner = null;
+    }
+  }
+
+  Widget _page(String text, {bool sealed = false}) => _ReplyPage(
+    text: text,
+    chat: widget.chat,
+    streaming: !sealed && widget.streaming,
+    // 新块挂载时会立即显示。已完成部分同时收尾，不能让结论先于正文出现。
+    reveal: !sealed && widget.reveal,
+  );
+
+  // 读屏保留各段、链接等子节点，更新尾段时不再合并前面各块的语义树。
+  Widget _isolate(Widget page) => Semantics(
+    container: true,
+    explicitChildNodes: true,
+    child: RepaintBoundary(child: page),
+  );
+
+  void _seal(String text, int shownLength) {
+    // 已显示的内容不能搬到新块。缩短旧块会重播前文，还会丢失选区和表格滚动位置。
+    final earliest = math.max(shownLength, _tail + _pageSize);
+    if (_keepTogether ||
+        text.length <= earliest ||
+        text.indexOf('\n\n', earliest - 2) < 0) {
+      return;
+    }
+    if (shownLength > _tail &&
+        widget.reveal &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      // 退出逐字动画会替换段落外层。已有选区、代码卡或可横滑内容时保留原树。
+      if (_selecting) return;
+      if (_interactive.hasMatch(text.substring(_tail, shownLength))) {
+        _keepTogether = true;
+        return;
+      }
+    }
+    final active = text.substring(_tail);
+    // 原文偏移必须和解析器一致；遇到换行归一化时留在同一文档。
+    if (active.contains('\r')) {
+      _keepTogether = true;
+      return;
+    }
+    final segments = md.splitStreamSegments(
+      active.trim(),
+      html: md.MarkdownHtml.none,
+    );
+    var end = _tail;
+    for (final segment in segments) {
+      final start = text.indexOf(segment, end);
+      if (start < 0) return;
+      // 只在解析器确认独立、边界没有缩进或尾空格、下一段已有正文时落块。
+      if (start >= earliest &&
+          start - _tail >= _pageSize &&
+          start == end + 2 &&
+          text.startsWith('\n\n', end) &&
+          text[end - 1].trim().isNotEmpty &&
+          _plainStart.hasMatch(segment)) {
+        _pages.add(_isolate(_page(text.substring(_tail, start), sealed: true)));
+        _tail = start;
+      }
+      // 引用链接和脚注的定义可出现在任意后续段落，从首个可能的引用起不再切分。
+      if (segment.contains('[')) {
+        _keepTogether = true;
+        return;
+      }
+      end = start + segment.length;
+    }
+  }
+
+  Widget _body(BuildContext context, _ReplyBody? shown) {
+    _live |= widget.streaming;
+    if (!_live) return _page(widget.text);
+
+    final append =
+        shown != null &&
+        shown.chat == widget.chat &&
+        shown.reveal == widget.reveal &&
+        widget.text.startsWith(shown.text);
+    if (!append) {
+      _pages.clear();
+      _tail = 0;
+      _keepTogether = false;
+    }
+    if (widget.streaming) _seal(widget.text, append ? shown.text.length : 0);
+    final last = _page(widget.text.substring(_tail));
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      textDirection: TextDirection.ltr,
+      spacing: _ReplyPage.gap(context),
+      children: [..._pages, _isolate(last)],
+    );
+  }
 
   @override
   void didChangeDependencies() {
@@ -106,6 +253,7 @@ class _ReplyBodyState extends State<_ReplyBody> {
   @override
   void dispose() {
     _trailing?.cancel();
+    _selectionOwner?.remove(this);
     super.dispose();
   }
 
@@ -113,11 +261,13 @@ class _ReplyBodyState extends State<_ReplyBody> {
   Widget build(BuildContext context) {
     final now = WidgetsBinding.instance.currentFrameTimeStamp;
     final document = _document;
+    final shown = _shown;
     if (document != null &&
-        _shown.chat == widget.chat &&
-        _shown.streaming == widget.streaming &&
-        _shown.reveal == widget.reveal) {
-      if (widget.text == _shown.text) {
+        shown != null &&
+        shown.chat == widget.chat &&
+        shown.streaming == widget.streaming &&
+        shown.reveal == widget.reveal) {
+      if (widget.text == shown.text) {
         _trailing?.cancel();
         _trailing = null;
         return document;
@@ -126,7 +276,7 @@ class _ReplyBodyState extends State<_ReplyBody> {
       if (widget.streaming &&
           !MediaQuery.disableAnimationsOf(context) &&
           remaining > Duration.zero &&
-          widget.text.startsWith(_shown.text)) {
+          widget.text.startsWith(shown.text)) {
         // 以首帧为准，后续增量不重置截止时间。绘制时再取最新内容。
         _trailing ??= Timer(remaining, () {
           _trailing = null;
@@ -141,7 +291,11 @@ class _ReplyBodyState extends State<_ReplyBody> {
     _drawnAt = now;
     return _document = _ReplyPhase(
       streaming: widget.streaming,
-      child: widget._document(context),
+      child: SelectionArea(
+        onSelectionChanged: (selection) =>
+            _selectionChanged(selection?.plainText.isNotEmpty ?? false),
+        child: _body(context, shown),
+      ),
     );
   }
 }
@@ -193,12 +347,15 @@ class _SourceListing extends StatelessWidget {
               child: body,
             );
     }
-    return syntax.CodeView(
-      text,
-      language: grammar,
-      wrap: wrap,
-      padding: EdgeInsets.zero,
-      style: style,
+    return syntax.CodeTheme(
+      data: syntax.CodeThemeData(brightness: Theme.of(context).brightness),
+      child: syntax.CodeView(
+        text,
+        language: grammar,
+        wrap: wrap,
+        padding: EdgeInsets.zero,
+        style: style,
+      ),
     );
   }
 }

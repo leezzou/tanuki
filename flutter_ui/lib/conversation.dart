@@ -12,6 +12,7 @@ class _ConversationState extends State<Conversation> {
   ChatModel get chat => widget.chat;
   final _scroll = ScrollController();
   final _pointers = <int>{};
+  final _selectedReplies = <_ReplyBodyState>{};
   bool _reading = false;
   bool _away = false;
   int _attempt = 0;
@@ -216,6 +217,7 @@ class _ConversationState extends State<Conversation> {
   double? _heldOffset() {
     if (!_scroll.hasClients) return null;
     if (!_reading &&
+        _selectedReplies.isEmpty &&
         _pointers.isEmpty &&
         !(_anchoring?.isAfter(DateTime.now()) ?? false))
       return null;
@@ -297,7 +299,11 @@ class _ConversationState extends State<Conversation> {
   void _syncViewport() {
     if (!mounted || !_scroll.hasClients) return;
     // 只在主动上翻时显示按钮，展开卡片产生的补偿不能遮住折叠入口。
-    if (_scroll.offset <= 2) _reading = false;
+    if (_scroll.offset <= 2) {
+      _reading = false;
+    } else if (_selectedReplies.isNotEmpty) {
+      _reading = true;
+    }
     final away = _reading && _scroll.offset > (_away ? 18 : 96);
     if (away != _away) {
       setState(() => _away = away);
@@ -1313,6 +1319,19 @@ class _CodeCardState extends State<_CodeCard> {
         widget.closed ||
         context.dependOnInheritedWidgetOfExactType<_ReplyPhase>()?.streaming ==
             false;
+    final source = ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: expanded ? 480 : 220),
+      child: SingleChildScrollView(
+        primary: false,
+        padding: const EdgeInsets.all(12),
+        child: _SourceListing(
+          text: widget.text,
+          language: widget.language,
+          ready: ready,
+          wrap: wrap,
+        ),
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -1370,26 +1389,16 @@ class _CodeCardState extends State<_CodeCard> {
           ),
         ),
         const Divider(),
-        AnimatedSize(
-          duration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          alignment: Alignment.topCenter,
-          curve: Curves.easeOutCubic,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: expanded ? 480 : 220),
-            child: SingleChildScrollView(
-              primary: false,
-              padding: const EdgeInsets.all(12),
-              child: _SourceListing(
-                text: widget.text,
-                language: widget.language,
-                ready: ready,
-                wrap: wrap,
-              ),
-            ),
+        // 低动态时直接布局。零时长的尺寸动画在换行或改字号时会同步触发二次布局。
+        if (MediaQuery.disableAnimationsOf(context))
+          source
+        else
+          AnimatedSize(
+            duration: const Duration(milliseconds: 160),
+            alignment: Alignment.topCenter,
+            curve: Curves.easeOutCubic,
+            child: source,
           ),
-        ),
         if (long)
           TextButton.icon(
             icon: Icon(expanded ? Icons.expand_less : Icons.expand_more),

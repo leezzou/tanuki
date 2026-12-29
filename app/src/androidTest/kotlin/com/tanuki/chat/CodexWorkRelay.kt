@@ -31,11 +31,12 @@ internal class CodexWorkRelay(
         else -> listOf(
             "Use workspace_read once with action read and path sum.js. Do not change anything. " +
                 "After reading, reply only ${answers[0]}. Do not use any other tools.",
-            "Continue with the same file. The previous version expired. First use workspace_read again " +
-                "with action read and path sum.js. Then use workspace_write once with action propose_edit, " +
-                "path sum.js, expectedVersion from the NEW read and text containing the complete file. " +
-                "Replace only the minus operator with plus. Never execute commands. After pending_review, " +
-                "reply only PENDING_REVIEW."
+            "This is a new turn. I now authorize an edit proposal for sum.js, subject to my review. " +
+                "First call workspace_read again with action read and path sum.js. " +
+                "Then call workspace_write once using the available function with action propose_edit, " +
+                "path sum.js, expectedVersion from this latest read and text containing the complete file. " +
+                "Replace only the minus operator with plus. Do not describe or simulate a tool call. " +
+                "Never execute commands. Only after the tool returns pending_review, reply only PENDING_REVIEW."
         )
     }
     private val received = AtomicInteger()
@@ -107,7 +108,17 @@ internal class CodexWorkRelay(
             check(choice.opt("finish_reason") == "stop" && message.optJSONArray("tool_calls")?.length() in listOf(null, 0))
             check(message.getString("content").trim() == answers[turn])
         } else {
-            check(choice.opt("finish_reason") == "tool_calls")
+            // 仅记录结束类型与调用数，不带模型输出、推理或工具参数。
+            val finish = choice.opt("finish_reason")
+            if (finish != "tool_calls") {
+                val reason = when (finish) {
+                    "stop", "length", "content_filter" -> finish
+                    else -> "other"
+                }
+                val count = message.optJSONArray("tool_calls")?.length() ?: 0
+                stage("expected-tool-${index + 1}-$reason-$count")
+            }
+            check(finish == "tool_calls")
             val call = validateCall(message, tool, if (index == 3) 1 else 0)
             check(calls.none { it.getString("id") == call.getString("id") })
             calls.add(call)
@@ -182,10 +193,16 @@ internal class CodexWorkRelay(
             safe.put(row("tool", receipts[i].toString()).put("tool_call_id", call.getString("id")))
             if (i == 0 && index >= 2) safe.put(row("assistant", answers.first())).put(row("user", prompts.last()))
         }
-        if (index == 1 || index == 4) return null
-        val suffix = ProjectEditFixture.names[if (index == 3) 1 else 0]
-        val required = if (index == 3) listOf("action","path","expectedVersion","text") else listOf("action","path")
-        return offer(input,request,suffix,required,if (index == 3) "propose_edit" else "read")
+        // 同轮内保持目录不变。仅第二轮向模型提供提议编辑，是否调用和何时调用由模型决定。
+        val read = offer(input, request, ProjectEditFixture.names[0], listOf("action", "path"), "read")
+        val write = if (index >= 2) offer(
+            input, request, ProjectEditFixture.names[1], listOf("action", "path", "expectedVersion", "text"), "propose_edit"
+        ) else null
+        return when (index) {
+            0, 2 -> read
+            3 -> checkNotNull(write)
+            else -> null
+        }
     }
 
     private fun offer(
@@ -208,9 +225,18 @@ internal class CodexWorkRelay(
         }
         val schema = JSONObject().put("type","object").put("properties",properties)
             .put("required",JSONArray(required)).put("additionalProperties",false)
-        val description = if (action == null) "Use the approved read only. arguments is an object encoded as a JSON string." else suffix
+        // 保留审批和版本约束的含义，不转发用户环境中的工具说明。
+        val description = when (action) {
+            null -> "Use the approved read only. arguments is an object encoded as a JSON string."
+            "read" -> "Read a file in the permitted workspace and return its text and current version."
+            "propose_edit" -> "Propose the complete replacement content for a previously read workspace file. " +
+                "Use version from the most recent read as expectedVersion. This tool only proposes an edit. " +
+                "The user must review and approve the change before it can be written."
+            else -> error("测试未授权此工具动作")
+        }
         val fn = JSONObject().put("name",name).put("parameters",schema).put("description",description)
-        request.put("tools",JSONArray().put(JSONObject().put("type","function").put("function",fn)))
+        val tools = request.optJSONArray("tools") ?: JSONArray().also { request.put("tools", it) }
+        tools.put(JSONObject().put("type","function").put("function",fn))
         return name
     }
 }
