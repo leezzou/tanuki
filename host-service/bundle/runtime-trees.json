@@ -1,0 +1,35 @@
+{
+  "nodeLock": "dbd7ae6b6e7162f73e0f736298f32ad7c61b0e18cf3b5279cf6291f0b9ca8bed",
+  "runtimes": {
+    "linux-arm64": {
+      "bytes": 135966139,
+      "members": 1938,
+      "sha256": "1e5f43aad58c5a306c7f34e4dc475253bf8739d253561702dd11911608646d59"
+    },
+    "linux-x64": {
+      "bytes": 139464495,
+      "members": 1938,
+      "sha256": "b8ae5c6b29220cbb3219f983fb9fe8d6304574b8645bb81f4c9a36dd1173c3f8"
+    },
+    "macos-arm64": {
+      "bytes": 135298129,
+      "members": 1932,
+      "sha256": "9e8276f595ce617e7e385a8c6e889ead8e3df149a696b682da982ee79727c1c6"
+    },
+    "macos-x64": {
+      "bytes": 138747229,
+      "members": 1932,
+      "sha256": "fadeb75269a966b1c0a9a7fbf954d02e978bcadba3775e466020112a64375809"
+    },
+    "windows-arm64": {
+      "bytes": 93282381,
+      "members": 1932,
+      "sha256": "fb8c7fee5470663619a5ddace0f22bf25493dd40668f985e3ea20232f2c33f11"
+    },
+    "windows-x64": {
+      "bytes": 103865417,
+      "members": 1932,
+      "sha256": "0e993ce89f3068bd9e72a43ac0f738b47aa2678e399345262e91816f517ea2a9"
+    }
+  }
+}

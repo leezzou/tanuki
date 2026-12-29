@@ -1,5 +1,25 @@
 # 测试现状
 
+## 2026-12-29 · 豆芽 0.1.65 · 电脑端独立启动与扫码引导
+
+基线 47f5031a3469da6d88207c4ae25ea84da666bfff 是 0.1.64 的合并提交。上一版最终提交 55fc07365e0f3a7b69bbb67f801ddc867765c33a 经独立复审，GitHub verify 52507150580 成功。测试仅使用隔离目录、获准的模拟器和合成账号。
+
+### 电脑端和发布链
+
+- 自研 host-service 沿用受限源码清单，捆绑上游 Node 24.24.0 和 npm 11.21.3。普通用户不必另外安装 Node。权限仍在电脑上单独确认。Windows、Unix 入口各自使用同一目录下的运行时。
+- Python 运行 host-service/test/portable_package_test.py、scripts/test-publication.py、scripts/test-app-release.py、scripts/test-merge-release.py 分别通过 4、27、35、47 项。旧实现上复现版本化附件清单错误，再核对旧发布重试与 14 份新附件。
+- scripts/test-publication-runtime.py --cache <官方归档缓存> --packages <六包目录> 对候选逐平台复算 Windows、macOS、Linux 各 x64 和 ARM64。核对已固定的原件、运行时树与公开内容，六包通过。独立复核各入口与源码，Windows 批处理按 CRLF 比对。
+- python3 -B host-service/ci/build-portable.py 在 Mac ARM64 普通用户、Docker 内 Ubuntu ARM64 无外网普通用户上通过，分别打包、自校验和实际启动。测试 PATH 无全局 Node，解压路径含空格和汉字。执行内置 Node、npm 和帮助，确认回车退出及输入 p 前未监听。版本查询用合成助手，核对回环邀请、TLS 指纹、权限、撤销和端口释放。另见下方真实 Codex 验收。
+
+### 手机引导和跨设备会话
+
+- Android 14 ARM64，Pixel_7_API_34_arm64，emulator-5582。assembleModernDebug、assembleModernDebugAndroidTest 和 testModernDebugUnitTest 定向 ComputerDownloadTest 共 248 秒，3 项通过。调试包 4aa1a936d7b4f95af53db9849e6ffaa601c2b36b3ad5f1ae995065d1b246f10c。ComputerConnectionDeviceTest 定向 6 项全部通过，64.725 秒。覆盖 6 个下载入口、已有电脑跳过下载、窄屏、保留 SSH 地址与 SSH 地址卡。实际打开发布包，走到 Mac 的「Apple 芯片」和「复制电脑端下载链接」，保留安全弹窗的截屏保护。
+- 在 Mac 便携包内发现并启动官方 Codex 0.180.0。使用临时项目和新 HOME，隔离 Responses 回环只接受两条指定问题，第二条须带第一条回执。文件、安装申请、终端默认关闭。把电脑终端实际生成的二维码按黑白格转为临时图片，手机系统选择器「从图片识别」，逐字核对应用呈现的证书指纹与此次临时证书，然后「确认配对」。模拟器通过 ADB 反向映射到 Mac 本机回环。连续两轮均读到指定回执，实际发生两次合成推理请求。
+- 发现完成后仍展示「正在处理」。新增回归在原界面复现，修正后 flutter test --no-pub test/network_chat_test.dart 共 32 项通过，flutter analyze 定向两文件无问题。保留授权拒绝及变更记录，只有本轮最新重试提示在运行时显示。手动断开后覆盖安装修订包，重连原设备并打开最近对话，两条历史和回复均恢复，旧提示消失，模型请求仍为两次。执行「撤销并移除」后退出电脑程序，临时图片、测试 HOME 和反向映射均已清理。
+- Android ARM64 开发签名 com.tanuki.modern.workspacecheck，版本码 70，minSdk 26、targetSdk 28。初次 assembleModernRelease 201 秒，Flutter 修订后增量 46 秒。最终包 54,143,471 字节，SHA-256 为 2c4e0d1273ba2b6b7215dd0d2c964bf8212607383ac70ace16d84eb03b5d0be0。签名、Magpie 和原生资源检查通过。从 0.1.64 到 0.1.65 再到修订版两次安装身份与首次时间相同，冷启动 TotalTime 2256、1574 ms，仅单次观测。
+
+未测真实相机扫码、家庭局域网、跨公网、Root、Windows 图形桌面、Mac 从浏览器下载后的系统安全提示。此处的 Codex 用真实 CLI 和合成推理，未在桌面上使用私人账号或计费渠道。
+
 ## 2026-12-29 · 豆芽 0.1.64 · 流式回复、文件差异与对话设置
 
 基线 f2455251ad26e770c8a1e3b50c051d58e4da277d 是 0.1.63 的合并提交。该版修订经独立复核、GitHub verify 52502129378 通过。八份预发布附件摘要已核对。

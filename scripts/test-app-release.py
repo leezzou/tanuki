@@ -69,6 +69,30 @@ class AppReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.certificate_digest(unsafe)
 
+    def test_desktop_bundles_follow_phone_links_and_reject_stale_or_missing_zips(self):
+        root = Path(self.temp.name)
+        expected = {f"douya-host-{system}-{cpu}.zip" for system in ("windows", "macos", "linux")
+                    for cpu in ("arm64", "x64")}
+        kit = root / "douya-host.zip"
+        kit.write_bytes(b"fixture")
+        with mock.patch.object(release, "run") as command:
+            self.assertEqual([], release.desktop_bundles(root, "0.1.64", kit))
+            command.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                release.desktop_bundles(root, "0.1.65", kit)
+            self.assertEqual(1, command.call_count)
+            command.reset_mock()
+            for name in expected:
+                (root / name).write_bytes(b"fixture")
+            bundles = release.desktop_bundles(root, "0.1.65", kit)
+            self.assertEqual(expected, {path.name for path in bundles})
+            self.assertIn("scripts/package-desktop-host.py", command.call_args_list[0][0][0])
+            self.assertIn("host-service/ci/portable.py", command.call_args_list[1][0][0])
+            self.assertEqual(6, len(release.desktop_bundles(root, "0.1.100", kit)))
+            (root / "douya-host-unknown-x64.zip").write_bytes(b"fixture")
+            with self.assertRaisesRegex(ValueError, "冲突"):
+                release.desktop_bundles(root, "0.1.65", kit)
+
     def test_desktop_kit_is_reproducible_and_only_contains_verified_public_files(self):
         root = Path(self.temp.name)
         directory = root / "out"

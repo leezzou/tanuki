@@ -712,6 +712,7 @@ class ComputerConnectionDeviceTest {
         choose("跨网络怎么连？")
         compose.onNodeWithText("电脑终端和助手").assertExists()
         // 不能断定超时一定是跨网，用户也能回到同一局域网的准备步骤。
+        choose("SSH 直连")
         choose("Linux")
         compose.onNodeWithText("电脑终端和助手").assertDoesNotExist()
         choose("去填写地址")
@@ -731,6 +732,7 @@ class ComputerConnectionDeviceTest {
         choose("不在同一网络")
         val oldPaste = checkNotNull(compose.onNodeWithText("粘贴配对链接")
             .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        choose("SSH 直连")
         choose("Linux")
         compose.runOnIdle { oldPaste.invoke() }
         compose.onNodeWithText("SSH 地址或电脑配对链接").assertDoesNotExist()
@@ -748,9 +750,58 @@ class ComputerConnectionDeviceTest {
         compose.runOnIdle { assertEquals(0, fixture.launches) }
     }
 
+    @Test fun desktopDownloadsRequireTheComputerSystemAndItsProcessor() {
+        val fixture = choices()
+        choose("电脑怎么准备？")
+        compose.onNodeWithText("复制电脑端下载链接").assertDoesNotExist()
+        compose.onNodeWithText("去填写地址").assertDoesNotExist()
+        compose.onNodeWithText("去扫码").assertHasClickAction()
+        for (system in ComputerSystem.entries) {
+            choose(system.label)
+            // 切换系统后，必须重新选处理器，不能沿用手机或上一个系统的架构。
+            compose.onNodeWithText("复制电脑端下载链接").assertDoesNotExist()
+            for (cpu in system.processors) {
+                choose(system.labelFor(cpu))
+                val download = ComputerDownload(system, cpu)
+                compose.onNodeWithText(download.file).performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText(system.launcher, substring = true).assertExists()
+                compose.onNodeWithText("Douya-Host 文件夹", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("复制电脑端下载链接").assertHasClickAction()
+                compose.onNodeWithText("node ", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("ipconfig", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("从图片识别").assertDoesNotExist()
+                choose("查看下载链接")
+                val url = download.link(com.tanuki.BuildConfig.VERSION_NAME)
+                compose.onNodeWithText(url).performScrollTo().assertIsDisplayed()
+                choose("查看下载链接")
+            }
+        }
+        compose.runOnIdle {
+            assertNull(fixture.address)
+            assertEquals(0, fixture.launches)
+        }
+        choose("去扫码")
+        compose.onNodeWithText("从图片识别").assertExists()
+        compose.onNodeWithText("复制电脑端下载链接").assertDoesNotExist()
+    }
+
+    @Test fun existingDesktopCanScanWithoutDownloadingOrGuessingAPackage() {
+        val fixture = choices()
+        choose("电脑怎么准备？")
+        compose.onNodeWithText("输入 p 并回车", substring = true).assertExists()
+        compose.onNodeWithText("复制电脑端下载链接").assertDoesNotExist()
+        choose("去扫码")
+        compose.onNodeWithText("从图片识别").assertExists()
+        compose.runOnIdle {
+            assertNull(fixture.address)
+            assertEquals(0, fixture.launches)
+        }
+    }
+
     @Test fun preparingComputerCanShowQrInstructionsBeforeOpeningScanner() {
         val fixture = choices()
         choose("电脑怎么准备？")
+        choose("SSH 直连")
         val target = "https://github.com/leezzou/tanuki/releases/download/v${com.tanuki.BuildConfig.VERSION_NAME}/douya-ssh.mjs"
         for (platform in listOf("Mac", "Windows", "Linux")) {
             choose(platform)
@@ -779,6 +830,7 @@ class ComputerConnectionDeviceTest {
         choose("电脑怎么准备？")
         compose.onNodeWithText("从图片识别").assertDoesNotExist()
         compose.onNodeWithText("电脑地址").assertDoesNotExist()
+        choose("SSH 直连")
         choose("Mac")
         compose.onNodeWithText("远程登录", substring = true).assertExists()
         compose.onNodeWithText("ipconfig", substring = true).assertDoesNotExist()
@@ -829,6 +881,8 @@ class ComputerConnectionDeviceTest {
         assertTrue(compose.onNode(secret).fetchSemanticsNode().config[SemanticsProperties.EditableText].isNotEmpty())
         choose("地址和用户名在哪？")
         choose("豆芽电脑端")
+        choose("Mac")
+        choose("Apple 芯片")
         compose.onNodeWithText("复制电脑端下载链接").assertHasClickAction()
         choose("去扫码")
         compose.onNodeWithText("从图片识别").assertExists()
@@ -847,15 +901,18 @@ class ComputerConnectionDeviceTest {
         val visit = compose.runOnIdle { fixture.scanner.request }
         choose("二维码在哪？")
         compose.onNodeWithText("从图片识别").assertDoesNotExist()
+        choose("SSH 直连")
         choose("Linux")
         compose.onNodeWithText("复制下载链接").assertHasClickAction()
         compose.onNodeWithText("node douya-ssh.mjs").performScrollTo().assertIsDisplayed()
         choose("豆芽电脑端")
         compose.onNodeWithText("node douya-ssh.mjs").assertDoesNotExist()
+        choose("Linux")
+        choose("ARM64")
         compose.onNodeWithText("复制电脑端下载链接").assertHasClickAction()
         compose.onNodeWithText("旧码随即失效", substring = true).assertExists()
         compose.onNodeWithText("DSH Go 电脑版").assertDoesNotExist()
-        compose.onNodeWithText("指纹", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("核对电脑上的身份指纹", substring = true).assertExists()
         choose("返回扫码")
         compose.runOnIdle { assertSame(visit, fixture.scanner.request) }
         choose("粘贴配对链接")
@@ -873,7 +930,9 @@ class ComputerConnectionDeviceTest {
         choose("扫码连接电脑")
         val previous = compose.runOnIdle { checkNotNull(fixture.scanner.request) }
         choose("二维码在哪？")
+        choose("SSH 直连")
         choose("Mac")
+        compose.onNodeWithText("远程登录", substring = true).assertExists()
         compose.runOnIdle { fixture.enabled = false }
         compose.waitForIdle()
         compose.onNodeWithText("远程登录", substring = true).assertDoesNotExist()

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """公开源码过滤的离线回归，所有看似敏感的数据均为合成值。"""
+import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,7 +230,6 @@ class PublicationTests(unittest.TestCase):
         return root, env
 
     def test_index_batch_keeps_duplicate_names_and_rejects_unexpected_objects(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             root, env = self.make_git_fixture(directory)
             def store_blob(data):
@@ -286,6 +288,98 @@ class PublicationTests(unittest.TestCase):
             (root / "docs/keep.md").write_text("# Kept\n")
             readme.write_text("[kept](docs/keep.md#section) [web](https://example.com) [gone](docs/gone.md)\n")
             self.assertEqual([("README.md", 1, "broken-local-link")], SCAN.link_findings(root, [readme]))
+
+
+class DesktopRuntimeTests(unittest.TestCase):
+    target = "linux-x64"
+    name = "douya-host-linux-x64.zip"
+    root = "Douya-Host-linux-x64/"
+    runtime = [("runtime/bin/node", 0o100755, b"synthetic\0-----" + b"BEGIN PRIVATE KEY" + b"-----"),
+               ("runtime/LICENSE", 0o100644, b"attribution@" + b"upstream.test")]
+    ordinary = [("start.sh", 0o100755, b"a")]
+
+    @staticmethod
+    def digest(obj):
+        return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        swap = patch.object(SCAN, "ROOT", root)
+        swap.start()
+        self.addCleanup(swap.stop)
+        self.bundle = root / "host-service/bundle"
+        self.bundle.mkdir(parents=True)
+        lock = {"fixture": True}
+        (self.bundle / "node-lock.json").write_text(json.dumps(lock))
+        rows = sorted([name, 3, mode << 16, len(body), hashlib.sha256(body).hexdigest()]
+                      for name, mode, body in self.runtime)
+        spec = {"sha256": self.digest(rows), "bytes": sum(row[3] for row in rows), "members": len(rows)}
+        (self.bundle / "runtime-trees.json").write_text(json.dumps({
+            "nodeLock": self.digest(lock), "runtimes": {self.target: spec}
+        }))
+
+    def archive(self, runtime=None, extra=(), root=None):
+        buf = io.BytesIO()
+        rows = (self.runtime if runtime is None else runtime) + self.ordinary + list(extra)
+        with zipfile.ZipFile(buf, "w") as output:
+            for name, mode, data in rows:
+                item = zipfile.ZipInfo((root or self.root) + name)
+                item.create_system = 3
+                item.external_attr = mode << 16
+                output.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED)
+        return buf.getvalue()
+
+    def test_only_pinned_runtime_has_a_separate_byte_budget(self):
+        data = self.archive()
+        self.assertEqual([], SCAN.scan_blob(self.name, data, (), budget=SCAN.ArchiveBudget(max_bytes=1)))
+        for limit in (SCAN.ArchiveBudget(max_bytes=0), SCAN.ArchiveBudget(max_members=2)):
+            self.assertIn((self.name, 0, "archive-limit"), SCAN.scan_blob(self.name, data, (), budget=limit))
+        generic = SCAN.scan_blob("ordinary.zip", data, ())
+        self.assertEqual({"review-email", "private-key"}, {rule for _, _, rule in generic})
+        self.assertIn(("ordinary.zip", 0, "archive-limit"),
+                      SCAN.scan_blob("ordinary.zip", data, (), budget=SCAN.ArchiveBudget(max_bytes=1)))
+
+    def test_runtime_does_not_trust_the_archive_or_its_own_checksums(self):
+        (node, mode, data), notice = self.runtime
+        changed = b"A" + data[1:]
+        new_sum = (hashlib.sha256(changed).hexdigest() + "  " + node).encode()
+        for runtime in [
+            [(node, mode, changed), notice], [(node, mode, data + b"x"), notice],
+            [(node + "2", mode, data), notice], [(node, 0o100644, data), notice],
+            [(node, 0o120755, data), notice], [notice], self.runtime + [("runtime/extra", 0o100644, b"")],
+            self.runtime + [("Runtime/bin/node", mode, data)],
+            self.runtime + [("runtime/bin/NODE", mode, data)],
+            self.runtime + [("host-service/invalid", 0o120777, b"target")],
+            self.runtime + [("runtime/../bin/node", mode, data)],
+        ]:
+            blob = self.archive(runtime, [("SHA256SUMS", 0o100644, new_sum)])
+            self.assertIn((self.name, 0, "desktop-runtime-mismatch"), SCAN.scan_blob(self.name, blob, ()))
+
+    def test_target_identity_lock_and_supplied_metadata_are_checked(self):
+        for blob in (self.archive(root="Douya-Host-linux-arm64/"), self.archive(runtime=[])):
+            self.assertIn((self.name, 0, "desktop-runtime-mismatch"), SCAN.scan_blob(self.name, blob, ()))
+        (self.bundle / "node-lock.json").write_text("{}")
+        self.assertIn((self.name, 0, "desktop-runtime-mismatch"), SCAN.scan_blob(self.name, self.archive(), ()))
+        (self.bundle / "runtime-trees.json").unlink()
+        self.assertIn((self.name, 0, "desktop-runtime-mismatch"), SCAN.scan_blob(self.name, self.archive(), ()))
+
+    def test_first_party_and_nested_content_still_get_full_checks(self):
+        marker = b"synthetic-private-user"
+        other = self.archive()
+        data = self.archive(extra=[
+            ("host-service/host.cjs", 0o100644, b"sk-" + b"x" * 32 + b"\n" + marker),
+            ("README.md", 0o100644, b"personal@" + b"audit.test"),
+            ("nested/" + self.name, 0o100644, other),
+        ])
+        rows = SCAN.scan_blob(self.name, data, (marker,))
+        files = {(name.split("!")[-1], rule) for name, _, rule in rows}
+        for file, rule in (("host-service/host.cjs", "api-key"), ("host-service/host.cjs", "local-identity"),
+                           ("README.md", "review-email"), ("runtime/bin/node", "private-key"),
+                           ("runtime/LICENSE", "review-email")):
+            self.assertIn((self.root + file, rule), files)
+        self.assertNotIn(marker.decode(), repr(rows))
 
 
 if __name__ == "__main__":

@@ -4,14 +4,24 @@
 
 ## 第一次连接
 
-1. 完整解压 `douya-host.zip`。Windows 双击 `start.cmd`，macOS 打开 `start.command`，Linux 在解压目录运行 `./start.command`。若提示缺少 Node.js 或版本过低，请从 [Node.js 官网](https://nodejs.org/) 安装长期支持版（至少 22.13），再打开电脑端。
+优先下载对应系统的免安装版。Apple 芯片和 Windows ARM 电脑选 `arm64`，Intel 或 AMD 电脑选 `x64`。安装包不含助手或账号。
+
+| 电脑 | Intel 或 AMD | ARM64 | 完整解压后 |
+|---|---|---|---|
+| Windows | `douya-host-windows-x64.zip` | `douya-host-windows-arm64.zip` | 双击 `start.cmd` |
+| macOS | `douya-host-macos-x64.zip` | `douya-host-macos-arm64.zip` | 打开 `start.command` |
+| Linux | `douya-host-linux-x64.zip` | `douya-host-linux-arm64.zip` | 在解压目录运行 `./start.sh` |
+
+免安装版自带 Node.js 和 npm，详见解压目录的 `PORTABLE.md`。另有便携源码包 `douya-host.zip`，需要本机安装 [Node.js](https://nodejs.org/) 22.13 或更高版本，Linux 入口为 `./start.command`。
+
+1. 用普通用户打开启动程序，保持整个解压目录完整。
 2. 将可信项目文件夹拖入窗口，按回车。只有一个可用助手或一个明确的局域网地址时，会在核对页显示建议。其他情况按提示选助手和手机能访问的地址。请确认两台设备在同一个可信网络。`127.0.0.1` 仅限本机或已配置的隧道。
 3. 核对项目、助手、地址和权限，输入 **`p`** 并回车，启动后直接显示二维码。文件管理、终端和安装申请默认关闭。配对后手机可发送任务，助手可能使用电脑已有的账号、插件和额度。需要调整时可输入 `a` 换地址或 `c` 详细设置。
 4. 手机打开「连接电脑 → 扫码连接电脑」，扫码并核对指纹。窗口较小时可选「粘贴连接信息」粘贴完整链接。邀请三分钟内一次有效，请勿转发。手机侧栏选择这台电脑，打开助手并新建对话。使用期间让电脑窗口保持运行。
 
 只想启动时输入 `y`，直接回车退出。核对页显示保存选项时，`s` 启动并记住设置，`sp` 还会显示二维码。记忆不含二维码、专用 Key 或终端权限。启动后仍可输入 `p` 单独邀请。
 
-在助手列表按 `k` 配置 Claude Code 或 Gemini CLI 的专用 API Key 和模型，按 `m` 安装或更新 Codex、Claude Code 或 Pi。若入口直接显示建议助手，按 `c` 进入详细设置后可找到助手列表。三种系统均可在解压目录运行 `node host-service/host.cjs`。Linux 和 macOS 还需要 OpenSSL，Windows 使用系统 PowerShell 和 .NET。
+在助手列表按 `k` 配置 Claude Code 或 Gemini CLI 的专用 API Key 和模型，按 `m` 安装或更新 Codex、Claude Code 或 Pi。若入口直接显示建议助手，按 `c` 进入详细设置后可找到助手列表。已安装 Node.js 的用户也可在解压目录运行 `node host-service/host.cjs`。Linux 和 macOS 还需要 OpenSSL，Windows 使用系统 PowerShell 和 .NET。
 
 电脑端也能接入本机已安装的 **Qwen Code 0.32.0** 和 **OpenCode 2.6.7**。请在电脑上完成登录，只选择可信的项目。默认仅对话。若允许文件操作，每次请求还需在手机批准。支持的版本、限制和排查步骤见发布包中的 `host-service/NATIVE-ASSISTANTS.md`，在源码中与本页同目录。
 

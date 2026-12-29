@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1823-chat-controls.md",
-  "recordSha256": "b83ee0f1f307b7cc46f695f8b9eae61c27ed679d35e7d5981914260368f353a5",
-  "sourceFingerprint": "0357c3b0f9b71fd93b1764260434fd714c73ab0b39e0b2e1a38979e9bd88d08b",
-  "evidenceFingerprint": "002025610915e7d76a3ceeed4136d82af911767149dc627147b870fde88af3ab",
-  "fileCount": 1674
+  "record": "docs/handoffs/20261229-1858-desktop-portable.md",
+  "recordSha256": "e58e3c0ccc756e4305d7a98a1b5ea56b9ab3598714a720a6b0138ce266ff5724",
+  "sourceFingerprint": "d841dcb5c7489c35983217a7ef76ef16365d094bcb4b1e29ec2914baabec6911",
+  "evidenceFingerprint": "e03ab0a7304e885d386a2c0fbea5dc0579a05a2d48e4c089a228316fa4962060",
+  "fileCount": 1689
 }
