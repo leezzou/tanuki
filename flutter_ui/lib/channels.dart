@@ -448,12 +448,8 @@ class _ChannelScopeState extends State<_ChannelScope> {
     }
     setState(() {
       editedLimits.add(id);
-      // 首次从模型列表开通时，只授权本次点选的模型，不自动包括将来新增的模型。
-      if (visible && result.length == catalog.length) {
-        limits.remove(id);
-      } else {
-        limits[id] = result;
-      }
+      // 手动选满当前目录仍然只授权这些模型。分次勾选不能变成授权将来新增的模型。
+      limits[id] = result;
       if (result.isEmpty) {
         active.remove(id);
       } else {

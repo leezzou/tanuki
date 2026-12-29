@@ -710,6 +710,16 @@ class _AccountsState extends State<_Accounts> {
         chat.desktop.isNotEmpty)
       return;
     final scope = chat.text('agentScope');
+    final owner = _usageOwner.value;
+    final directory = data;
+    bool current() =>
+        owner != null &&
+        owner == _usageOwner.value &&
+        owner == _localUsageOwner(chat, _request) &&
+        identical(directory, data) &&
+        !working &&
+        error == null;
+    if (!current()) return;
     final values = enabled == null
         ? await _editVisibility(context, row, clients, specs: _specs(row))
         : <String, dynamic>{'enabled': enabled};
@@ -720,6 +730,12 @@ class _AccountsState extends State<_Accounts> {
         chat.desktop.isNotEmpty ||
         scope != chat.text('agentScope'))
       return;
+    // 保存前再次确认打开编辑器时的目录仍有效。切回同一主机也不能复活旧授权。
+    if (!current()) {
+      chat.message('渠道已变更，请重新选择助手和模型');
+      if (_usageOwner.value == null && !working) await _load();
+      return;
+    }
     setState(() => working = true);
     try {
       final saved = await _saveVisibility(chat, scope, row, values);

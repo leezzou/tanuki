@@ -964,6 +964,29 @@ void main() {
     expect(access['modelAccess']['CODEX'], ['local/pro']);
   });
 
+  for (final hidden in [true, false]) {
+    testWidgets('分两次勾满当前模型仍保留白名单，起初隐藏为 $hidden', (tester) async {
+      await mount(tester);
+      if (hidden) rows.first['visible'] = ['DSH'];
+      await tap(tester, '登录 / API Key');
+      await tap(tester, 'DeepSeek 账号');
+      await tap(tester, 'Codex');
+      if (hidden) await tap(tester, 'local/pro');
+      await tap(tester, 'local/fast');
+      await tap(tester, '确定（2）');
+      await tap(tester, 'Codex');
+      await tap(tester, 'local/extra');
+      await tap(tester, '确定（3）');
+      await tap(tester, '保存');
+      final access = writes.single.$2['access'] as Map;
+      expect(
+        access['modelAccess']['CODEX'],
+        unorderedEquals(['local/pro', 'local/fast', 'local/extra']),
+      );
+      expect(access['modelAccess']['DSH'], ['local/fast', 'local/extra']);
+    });
+  }
+
   testWidgets('原模型暂时下架后再次开启可见性不自动开放其他模型', (tester) async {
     await mount(tester);
     rows.first.addAll({

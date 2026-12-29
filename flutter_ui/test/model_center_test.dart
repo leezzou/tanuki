@@ -253,6 +253,36 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
+  for (final roundTrip in [true, false]) {
+    testWidgets('无密钥网关保存前发生${roundTrip ? '切换主机并返回' : '目录刷新'}，丢弃旧的可见范围', (
+      t,
+    ) async {
+      await show(t, [
+        {
+          ...profile(key: true, assigned: false, hidden: true),
+          'provider': 'magpie',
+          'hasKey': false,
+          'noAuth': true,
+        },
+      ]);
+      await tap(t, '选择助手');
+      await tap(t, 'Codex');
+      await tap(t, '轻量模型');
+      await tap(t, '确定（1）');
+      if (roundTrip) {
+        chat.apply({'agentScope': 'other'});
+        chat.apply({'agentScope': 'phone'});
+      } else {
+        chat.apply({'channelRevision': 2});
+      }
+      await t.pumpAndSettle();
+      await tap(t, '保存');
+      expect(actions(), isNot(contains('hubAccess')));
+      expect(actions(), isNot(contains('hubGrantModel')));
+      expect(t.takeException(), isNull);
+    });
+  }
+
   testWidgets('暂停无密钥渠道后不提供分配或选择入口', (t) async {
     await show(t, [
       {
