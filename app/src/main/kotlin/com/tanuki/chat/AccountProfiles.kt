@@ -5,6 +5,8 @@ import android.util.AtomicFile
 import com.tanuki.runtime.*
 import com.tanuki.storage.DataSnapshots
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -122,6 +124,24 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     constructor(vault: SecretVault, paths: Paths) : this(vault, { DataSnapshots.cliSessionLogin(paths, "") })
 
     val waiting = WaitingDshModels(vault)
+    private val usageLedger = ChannelUsageLedger(vault)
+
+    // 已发送的请求即使被取消也要结算。写入与账号编辑共用队列，防止旧请求复活已删除的账本。
+    internal suspend fun recordUsage(id: String, revision: String, model: String, client: String, usage: ChannelUsage) =
+        withContext(NonCancellable + agentStorageIo) {
+            val row = find(id) ?: return@withContext
+            if (row.optString("revision") == revision && ChannelAccess.managedGateway(row)) {
+                usageLedger.record(id, revision, model, client, usage)
+            }
+        }
+
+    fun usageSummary(id: String, revision: String, editRevision: String, days: Int): Frame {
+        val row = requireNotNull(find(id))
+        require(revision.isNotBlank() && editRevision.isNotBlank() && row.optString("revision") == revision &&
+            ChannelAccess.editRevision(row) == editRevision && ChannelAccess.managedGateway(row))
+        return usageLedger.summary(id, revision, days)
+    }
+
     companion object {
         val compatible = mapOf(
             "openai" to listOf("CODEX", "QWEN"), "anthropic" to listOf("CLAUDE"),
@@ -161,6 +181,9 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     private fun write(rows: List<JSONObject>, removed: JSONObject? = null) {
         vault.put("profiles", JSONArray(rows).toString())
         ActiveModelRequests.changed(rows, removed)
+        removed?.getString("id")?.let { id ->
+            if (rows.none { it.optString("id") == id }) usageLedger.forget(id)
+        }
     }
     // 保持已有会话的连接身份，避免旧设置页覆盖之后保存的渠道、授权和默认绑定。
     private fun edited(row: JSONObject) {
@@ -169,7 +192,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
     fun get(id: String) = records().single { it.getString("id") == id }
     fun find(id: String) = records().singleOrNull { it.getString("id") == id }
     fun list() = records().map { row ->
-        val visible = ChannelAccess.projection(row)
+        val visible = ChannelAccess.projection(row) + ("usageAvailable" to ChannelAccess.managedGateway(row))
         val pending = row.getJSONArray("agents").strings().filter { pendingDsh(row, it) }
         if (pending.isEmpty()) visible else visible + ("reviewDsh" to pending)
     }
@@ -334,7 +357,7 @@ internal class AccountProfiles(private val vault: SecretVault, private val dshHo
         val rows = records()
         val row = rows.single { it.getString("id") == id }
         check(row.isDeepSeek() && !row.optBoolean("signedIn"))
-        write(rows.filterNot { it === row })
+        write(rows.filterNot { it === row }, row)
         waiting.drop(id)
     }
 

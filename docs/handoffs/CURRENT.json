@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "record": "docs/handoffs/20261229-1858-desktop-portable.md",
-  "recordSha256": "ff3b0c6bd81eb76f9a34d9ea8258b95b747d2831160e3018837c17d652da2d28",
-  "sourceFingerprint": "9c3fffc753d97cbc45c8e026f4689ae501cc124de27bb4b6ff2b5e4ebc121e2a",
-  "evidenceFingerprint": "c8b13e32483848cf6f6785281da75e5e22d1ab4879a940a9a76f3d1bd88f4d90",
-  "fileCount": 1689
+  "record": "docs/handoffs/20261229-1939-channel-usage.md",
+  "recordSha256": "fb7782967fc91633813738c72de7dd6fdde000daa32544d593af276d11b64b04",
+  "sourceFingerprint": "48df983658c7131ebaadeac0524ae269697d49d38b13f16524d76b8a768bb224",
+  "evidenceFingerprint": "023e8dd759b0d472fd0329c5443044b16f51b21f8c018475f99b5cd9ef4639da",
+  "fileCount": 1705
 }

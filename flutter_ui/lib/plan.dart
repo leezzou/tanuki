@@ -78,10 +78,12 @@ class _AccountControls extends StatefulWidget {
     this.deepSeek = false,
     this.testModel,
     this.grantActions,
+    this.usageItem,
   });
   final bool deepSeek;
   final Future<void> Function(Wire row)? testModel;
   final Widget? Function(Wire, bool)? grantActions;
+  final PopupMenuItem<String>? Function(Wire)? usageItem;
   final ChatModel chat;
   final List<Wire> rows;
   final Wire initial;
@@ -475,6 +477,7 @@ class _AccountControlsState extends State<_AccountControls>
       onSelected: (key) => _menu(key, row),
       itemBuilder: (_) => [
         if (active) const PopupMenuItem(value: 'refresh', child: Text('刷新模型')),
+        if (widget.usageItem?.call(row) case final item?) item,
         const PopupMenuItem(value: 'scope', child: Text('可见范围')),
         const PopupMenuItem(value: 'rename', child: Text('修改名称')),
         if (!widget.deepSeek)

@@ -301,7 +301,9 @@ internal class PlanBroker(
                 ActiveModelRequests.run(choice) {
                     // 续期后先登记在途请求，再核对最新范围，避免撤权落在检查与登记之间。
                     withContext(agentStorageIo) { requireSelection(choice) }
-                    api.stream(session.access, checked, started, relay)
+                    profiles.streamMeasuredHosted(choice, "responses", started, relay, output as? ProbeReply) { ready, body ->
+                        api.stream(session.access, checked, ready, body)
+                    }
                 }
             } catch (error: PlanApiFailure) {
                 if (error.limited) usage(choice.id, true)

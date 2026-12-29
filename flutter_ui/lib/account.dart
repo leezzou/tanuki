@@ -242,6 +242,7 @@ class _AccountsState extends State<_Accounts> {
   String? error;
   bool working = false;
   late int _channelRevision;
+  final _usageOwner = ValueNotifier<_UsageOwner?>(null);
   // 刷新本机目录时替换缓存，避免每条聊天事件都重新计算每个助手的可用模型。
   final _grantCache = <String, List<_GrantTarget>>{};
 
@@ -256,6 +257,10 @@ class _AccountsState extends State<_Accounts> {
 
   // 连接恢复早于设置落盘。收到新回执才更新已打开的列表，不轮询或重置用户所在的页签。
   void _onChannelApplied() {
+    final owner = _usageOwner.value;
+    if (owner != null && owner != _localUsageOwner(chat, owner.request)) {
+      _usageOwner.value = null;
+    }
     final revision = chat.number('channelRevision');
     if (revision == _channelRevision) return;
     _channelRevision = revision;
@@ -265,18 +270,23 @@ class _AccountsState extends State<_Accounts> {
   @override
   void dispose() {
     chat.removeListener(_onChannelApplied);
+    _usageOwner.dispose();
     super.dispose();
   }
 
   Future<void> _load({bool checkLinkedAccount = false}) async {
     if (_changed) return;
     final request = ++_request;
+    _usageOwner.value = null;
+    final owner = _localUsageOwner(chat, request);
     try {
       final result = Wire.from(await chat.query('hubProfiles') as Map);
       if (mounted && !_changed && request == _request)
         setState(() {
           _grantCache.clear();
           data = result;
+          if (owner == _localUsageOwner(chat, request))
+            _usageOwner.value = owner;
           // 首个账号授权成功后仍留在登录页，直接展示选择助手的入口。
           if (_view == null &&
               !chat.has('remote') &&
@@ -359,6 +369,11 @@ class _AccountsState extends State<_Accounts> {
 
   List<String> get clients =>
       (data?['accessClients'] as List?)?.cast<String>() ?? const [];
+
+  PopupMenuItem<String>? _usageItem(Wire row) =>
+      _changed || working || error != null
+      ? null
+      : _usageEntry(context, chat, _usageOwner, row);
 
   Widget? _grantActions(Wire row, bool disabled) {
     final directory = data;
@@ -863,6 +878,7 @@ class _AccountsState extends State<_Accounts> {
                                         value: 'test',
                                         child: Text('测试模型'),
                                       ),
+                                    if (_usageItem(row) case final item?) item,
                                     if (clients.isNotEmpty && !remote)
                                       const PopupMenuItem(
                                         value: 'scope',
@@ -953,6 +969,7 @@ class _AccountsState extends State<_Accounts> {
                         deepSeek: true,
                         testModel: (row) => _change('test', row),
                         grantActions: _grantActions,
+                        usageItem: _usageItem,
                       ),
                       if (data != null)
                         _AccountControls(
@@ -961,6 +978,7 @@ class _AccountsState extends State<_Accounts> {
                           _planState,
                           _load,
                           (row) => _access(row),
+                          usageItem: _usageItem,
                         ),
                     ]),
                   if (!remote && data != null && view == _AccountView.signIn)
