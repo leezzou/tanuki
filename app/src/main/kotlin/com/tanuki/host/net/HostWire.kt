@@ -203,14 +203,17 @@ internal class HostCredential(
             return decode(record, record.hostString("address"), port.toInt(), record.hostString("fingerprint"))
         }
 
-        internal fun seal(devices: List<HostCredential>, vault: SecretVault) {
+        internal fun seal(
+            devices: List<HostCredential>, vault: SecretVault, routes: Map<String, List<String>> = emptyMap(),
+        ) {
             val records = JSONArray()
             for (device in devices) with(device) {
                 records.put(JSONObject().put("deviceId", deviceId).put("hostId", hostId)
                     .put("address", address).put("port", port).put("fingerprint", fingerprint)
                     .put("name", label).put("platform", platform).put("workspaceId", workspaceId)
                     .put("cwd", cwd).put("revision", revision).put("agents", JSONArray(agents))
-                    .put("permissions", JSONArray(permissions)).put("secret", secret))
+                    .put("permissions", JSONArray(permissions)).put("secret", secret)
+                    .apply { routes[deviceId]?.let { put("savedRoutes", JSONArray(it)) } })
             }
             val payload = JSONObject().put("version", 1).put("hosts", records).toString()
             hostCheck(payload.toByteArray().size <= 1024 * 1024, "storage")

@@ -1,6 +1,6 @@
 # 豆芽当前状态
 
-当前交接为 [0.1.74 断线时保留电脑会话](handoffs/20261229-2151-view-offline.md)。起点为合并 0.1.73 的 c37835c8a9a3f11f629f3e04fcadeef9af8645f7。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 81。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
+当前交接为 [0.1.75 核对电脑连接与常用地址](handoffs/20261229-2211-desktop-routes.md)。起点为合并 0.1.74 的 366bae79f53987ee33971b4ff22257d28fb4ffaa。Android ARM64 开发签名预发布版 com.tanuki.modern.workspacecheck，版本码 82。见[取包说明](ARTIFACTS.md)、[测试记录](TEST-REPORT.md)和[多设备与会话](HOSTS.md)。
 
 当前 Android ARM64 实现、配置和限制见[工作台架构](WORKBENCH.md)、[启动](RUNTIME-LAUNCH.md)、[远程连接](REMOTE-CONNECT.md)、[终端和手机协助](WORKBENCH-TOOLS.md)。本机发布服务目录在这台开发机上不存在，发布前仍需检查实际远程 tag、附件和其他执行器占用。新执行器需要独立安装并固定 Flutter SDK。
 
@@ -8,11 +8,11 @@
 
 | 日期 | 记录 | 接手重点 |
 |---|---|---|
+| 2026-12-30 | [核对电脑连接与常用地址](handoffs/20261229-2211-desktop-routes.md) | 指定一个地址核对配对身份、工作区和权限。可选择保留原地址，核验后再切换。 |
 | 2026-12-30 | [断线时保留电脑会话](handoffs/20261229-2151-view-offline.md) | 暂时断网仍可阅读当前页，重连后继续原会话。设备与项目更易辨认，主机授权变化及时收起内容。 |
 | 2026-12-29 | [更新续传与命令回执](handoffs/20261229-2151-updates.md) | 更新页显示下载速度和剩余大小。手机 Codex 分开显示命令结果，可按助手开启版本查询并逐项确认。 |
 | 2026-12-29 | [首次登录与快速选模型](handoffs/20261229-2151-first-launch.md) | 欢迎页可先登录账号或添加密钥。渠道旁直接查看模型、用量和分配，保留每个助手的授权边界。 |
 | 2026-12-29 | [扫码连接电脑与电脑端更新](handoffs/20261229-2131-desktop-update.md) | 手机先扫码，电脑可选项目文件夹、核对助手和网络后出码。电脑可按需检查、下载和核验更新，不自动替换。 |
-| 2026-12-29 | [协作历史与原会话定位](handoffs/20261229-2129-team-history.md) | 本机加密记录协作索引。按原回合核对本机和电脑成员，重开不重发。超长回复和协作摘要标明截断。 |
 
 ## 全局未验证与暂停项
 

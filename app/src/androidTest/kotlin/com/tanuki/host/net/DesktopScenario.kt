@@ -129,7 +129,7 @@ internal suspend fun exerciseDesktops(
         stage("reject-wrong-address")
         val routeB = owner.links.value.paired.single { it.anchor == b.anchor }
         val ticketBefore = b.ticket
-        owner.relocate(routeB,DesktopAddress.parse(a.device.endpoint)).join()
+        owner.relocate(routeB,DesktopAddress.parse(a.device.endpoint)) { true }.join()
         check(owner.links.value.problem == desktopProblem("identity"))
         check(b.connected() && b.ticket == ticketBefore && b.device.endpoint == routeB.endpoint)
         check(a.connected() && a.device.deviceId != b.device.deviceId)
@@ -241,7 +241,7 @@ internal suspend fun exerciseDesktops(
         stage("restart-address")
         val newPort = control("restart-b").getInt("data")
         val originalIdentity = b.device
-        owner.relocate(routeB,DesktopAddress.parse("127.0.0.1:$newPort")).join()
+        owner.relocate(routeB,DesktopAddress.parse("127.0.0.1:$newPort")) { true }.join()
         check(owner.links.value.problem.isEmpty() && b.device.port == newPort)
         check(b.device.atAddress(DesktopAddress.parse(routeB.endpoint)).sameBinding(originalIdentity))
         check(!b.connected() && prefs.paused(b.device.deviceId) && a.connected())

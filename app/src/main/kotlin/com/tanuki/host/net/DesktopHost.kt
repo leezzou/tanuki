@@ -174,6 +174,7 @@ internal class DesktopHost(
         address: DesktopAddress,
         reconnectAfter: () -> Boolean,
         nearby: NearbyPermit? = null,
+        owner: () -> Boolean = { true },
         persist: suspend () -> Unit,
     ) {
         val previous = device
@@ -193,7 +194,7 @@ internal class DesktopHost(
         }
         candidate.checkInfo(info)
         coroutineContext.ensureActive()
-        hostCheck(scope.isActive && !relocating && device === previous,"stale")
+        hostCheck(scope.isActive && !relocating && device === previous && owner(),"stale")
         // 探测期间仍可使用旧连接，提交前再次检查，不能丢掉发送、审批或归档的回执。
         hostCheck(jobs.isEmpty() && !care.pendingAction,"busy")
         relocating = true
